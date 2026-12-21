@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
@@ -14,28 +14,42 @@ use anyhow::{Context, bail};
 #[derive(Debug)]
 pub struct RustscaleProcess {
     child: Child,
+    bin: PathBuf,
+    socket: PathBuf,
     port: u16,
     log: Arc<Mutex<String>>,
     _config_dir: tempfile::TempDir,
 }
 
 impl RustscaleProcess {
-    /// Start the `rustscale` binary at `bin` on a free port.
-    pub fn start(bin: &Path) -> anyhow::Result<Self> {
+    /// Start the `rustscale` binary at `bin` on a free port. `extra_config`
+    /// is appended to the generated config file, e.g.
+    /// [`DerpRelay::rustscale_config`](crate::DerpRelay::rustscale_config).
+    pub fn start(bin: &Path, extra_config: &str) -> anyhow::Result<Self> {
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let config_dir = tempfile::tempdir()?;
         let config_path = config_dir.path().join("config.toml");
+        let socket = config_dir.path().join("admin.sock");
         std::fs::write(
             &config_path,
             format!(
-                "server_url = \"http://host.docker.internal:{port}\"\nlisten_addr = \"0.0.0.0:{port}\"\n"
+                "server_url = \"http://host.docker.internal:{port}\"\n\
+                 listen_addr = \"0.0.0.0:{port}\"\n\
+                 noise_private_key_path = {key:?}\n\
+                 admin_socket = {socket:?}\n\
+                 {extra_config}",
+                key = config_dir.path().join("noise.key"),
             ),
         )?;
 
         let mut child = Command::new(bin)
-            .args(["serve", "--config"])
+            .arg("--config")
             .arg(&config_path)
-            .env("RUST_LOG", "info")
+            .arg("serve")
+            .env(
+                "RUST_LOG",
+                "info,rustscale_server=debug,rustscale_core=debug",
+            )
             .env("NO_COLOR", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -48,6 +62,8 @@ impl RustscaleProcess {
 
         let process = Self {
             child,
+            bin: bin.to_owned(),
+            socket,
             port,
             log,
             _config_dir: config_dir,
@@ -70,6 +86,52 @@ impl RustscaleProcess {
     /// URL for clients inside containers.
     pub fn login_server(&self) -> String {
         format!("http://host.docker.internal:{}", self.port)
+    }
+
+    /// Run an admin CLI command against this server and return its JSON output.
+    pub fn admin(&self, args: &[&str]) -> anyhow::Result<serde_json::Value> {
+        let out = Command::new(&self.bin)
+            .arg("--socket")
+            .arg(&self.socket)
+            .args(["--output", "json"])
+            .args(args)
+            .output()
+            .with_context(|| format!("running {}", self.bin.display()))?;
+        if !out.status.success() {
+            bail!(
+                "rustscale {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        if out.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_slice(&out.stdout)
+            .with_context(|| format!("parsing output of rustscale {args:?}"))
+    }
+
+    pub fn create_user(&self, name: &str) -> anyhow::Result<()> {
+        self.admin(&["users", "create", name]).map(drop)
+    }
+
+    /// Create a pre-auth key for `user`. `flags` are extra CLI flags such
+    /// as `--reusable` or `--ephemeral`.
+    pub fn create_auth_key(&self, user: &str, flags: &[&str]) -> anyhow::Result<String> {
+        let mut args = vec!["preauthkeys", "create", "--user", user];
+        args.extend_from_slice(flags);
+        let out = self.admin(&args)?;
+        out["key"]
+            .as_str()
+            .map(str::to_owned)
+            .context("no key in preauthkeys create output")
+    }
+
+    /// The nodes the server knows, as the admin API reports them.
+    pub fn nodes(&self) -> anyhow::Result<Vec<serde_json::Value>> {
+        match self.admin(&["nodes", "list"])? {
+            serde_json::Value::Array(nodes) => Ok(nodes),
+            other => bail!("unexpected nodes list output: {other}"),
+        }
     }
 
     pub fn logs(&self) -> String {

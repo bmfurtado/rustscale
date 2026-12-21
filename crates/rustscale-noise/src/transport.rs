@@ -1,0 +1,252 @@
+//! Record layer: framing and encryption after the handshake.
+
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+
+const MSG_TYPE_ERROR: u8 = 3;
+const MSG_TYPE_RECORD: u8 = 4;
+const HEADER_LEN: usize = 3;
+const TAG_LEN: usize = 16;
+/// Largest frame, header included.
+const MAX_MESSAGE: usize = 4096;
+/// Largest plaintext carried in one record.
+pub const MAX_PLAINTEXT: usize = MAX_MESSAGE - HEADER_LEN - TAG_LEN;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("i/o: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("unexpected frame type {0}")]
+    FrameType(u8),
+    #[error("frame of {0} bytes exceeds the maximum")]
+    TooBig(usize),
+    #[error("record failed authentication")]
+    Decrypt,
+    #[error("nonce space exhausted")]
+    NonceExhausted,
+}
+
+/// One direction's cipher and message counter.
+pub struct CipherState {
+    aead: ChaCha20Poly1305,
+    counter: u64,
+}
+
+impl std::fmt::Debug for CipherState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CipherState")
+            .field("counter", &self.counter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CipherState {
+    pub(crate) fn new(key: [u8; 32]) -> Self {
+        Self {
+            aead: ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key"),
+            counter: 0,
+        }
+    }
+
+    /// Tailscale encodes the counter big-endian in the last 8 nonce bytes.
+    fn next_nonce(&mut self) -> Result<Nonce, TransportError> {
+        if self.counter == u64::MAX {
+            return Err(TransportError::NonceExhausted);
+        }
+        let mut n = [0u8; 12];
+        n[4..].copy_from_slice(&self.counter.to_be_bytes());
+        self.counter += 1;
+        Ok(Nonce::from(n))
+    }
+
+    /// Encrypt `plaintext` (at most [`MAX_PLAINTEXT`] bytes) into one frame.
+    pub fn seal_record(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        assert!(plaintext.len() <= MAX_PLAINTEXT, "record too large");
+        let nonce = self.next_nonce().expect("nonce space exhausted");
+        let ct = self
+            .aead
+            .encrypt(&nonce, plaintext)
+            .expect("encryption cannot fail");
+        let mut frame = Vec::with_capacity(HEADER_LEN + ct.len());
+        frame.push(MSG_TYPE_RECORD);
+        frame.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&ct);
+        frame
+    }
+
+    /// Decrypt one whole frame (header included).
+    pub fn open_record(&mut self, frame: &[u8]) -> Result<Vec<u8>, TransportError> {
+        if frame.len() < HEADER_LEN + TAG_LEN {
+            return Err(TransportError::Decrypt);
+        }
+        if frame[0] != MSG_TYPE_RECORD {
+            return Err(TransportError::FrameType(frame[0]));
+        }
+        let nonce = self.next_nonce()?;
+        self.aead
+            .decrypt(&nonce, &frame[HEADER_LEN..])
+            .map_err(|_| TransportError::Decrypt)
+    }
+}
+
+/// An unauthenticated error frame, sent instead of a handshake response.
+pub fn error_frame(message: &str) -> Vec<u8> {
+    let msg = &message.as_bytes()[..message.len().min(u16::MAX as usize)];
+    let mut out = Vec::with_capacity(HEADER_LEN + msg.len());
+    out.push(MSG_TYPE_ERROR);
+    out.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    out.extend_from_slice(msg);
+    out
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<bool, TransportError> {
+    let mut header = [0u8; HEADER_LEN];
+    match r.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    if header[0] != MSG_TYPE_RECORD {
+        return Err(TransportError::FrameType(header[0]));
+    }
+    let len = usize::from(u16::from_be_bytes([header[1], header[2]]));
+    if HEADER_LEN + len > MAX_MESSAGE {
+        return Err(TransportError::TooBig(HEADER_LEN + len));
+    }
+    buf.clear();
+    buf.extend_from_slice(&header);
+    buf.resize(HEADER_LEN + len, 0);
+    r.read_exact(&mut buf[HEADER_LEN..]).await?;
+    Ok(true)
+}
+
+/// Run the record layer over `io` and return the plaintext side as an
+/// in-memory stream. Bytes written to the returned stream are encrypted to
+/// the peer; bytes the peer sends can be read from it. Two tasks are
+/// spawned; they end when either side closes or a record fails to decrypt.
+pub fn spawn_transport<S>(io: S, mut tx: CipherState, mut rx: CipherState) -> DuplexStream
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (plain_app, plain_net) = tokio::io::duplex(64 * 1024);
+    let (mut net_r, mut net_w) = tokio::io::split(io);
+    let (mut plain_r, mut plain_w) = tokio::io::split(plain_net);
+
+    tokio::spawn(async move {
+        let mut frame = Vec::with_capacity(MAX_MESSAGE);
+        let result: Result<(), TransportError> = async {
+            while read_frame(&mut net_r, &mut frame).await? {
+                let plaintext = rx.open_record(&frame)?;
+                plain_w.write_all(&plaintext).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::debug!(error = %e, "noise read side closed");
+        }
+        let _ = plain_w.shutdown().await;
+    });
+
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; MAX_PLAINTEXT];
+        let result: Result<(), TransportError> = async {
+            loop {
+                let n = plain_r.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                net_w.write_all(&tx.seal_record(&buf[..n])).await?;
+                net_w.flush().await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::debug!(error = %e, "noise write side closed");
+        }
+        let _ = net_w.shutdown().await;
+    });
+
+    plain_app
+}
+
+#[cfg(test)]
+mod tests {
+    use x25519_dalek::StaticSecret;
+
+    use super::*;
+    use crate::{ControlKey, accept, client_initiate};
+
+    fn pair() -> ((CipherState, CipherState), (CipherState, CipherState)) {
+        let control = ControlKey::generate().unwrap();
+        let (init, client) =
+            client_initiate(&StaticSecret::from([3u8; 32]), &control.public(), 130);
+        let accepted = accept(&control, &init).unwrap();
+        let client = client.finish(&accepted.response).unwrap();
+        ((accepted.tx, accepted.rx), client)
+    }
+
+    #[test]
+    fn nonce_is_big_endian_counter() {
+        let mut cs = CipherState::new([0; 32]);
+        cs.counter = 0x0102;
+        let n = cs.next_nonce().unwrap();
+        assert_eq!(n.as_slice(), &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]);
+        cs.counter = u64::MAX;
+        assert!(matches!(
+            cs.next_nonce(),
+            Err(TransportError::NonceExhausted)
+        ));
+    }
+
+    #[test]
+    fn replayed_or_reordered_records_fail() {
+        let ((_, mut srx), (mut ctx, _)) = pair();
+        let first = ctx.seal_record(b"one");
+        let second = ctx.seal_record(b"two");
+        assert!(matches!(
+            srx.open_record(&second),
+            Err(TransportError::Decrypt)
+        ));
+        // The failed attempt consumed nonce 0, so even the right record now fails:
+        // a peer that sees a bad record must drop the connection.
+        assert!(srx.open_record(&first).is_err());
+    }
+
+    #[tokio::test]
+    async fn transport_carries_large_writes_both_ways() {
+        let ((stx, srx), (mut ctx, mut crx)) = pair();
+        let (server_io, mut client_io) = tokio::io::duplex(1 << 20);
+        let mut app = spawn_transport(server_io, stx, srx);
+
+        // Client -> server: 10 KB split into max-size records.
+        let data: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+        for chunk in data.chunks(MAX_PLAINTEXT) {
+            client_io.write_all(&ctx.seal_record(chunk)).await.unwrap();
+        }
+        let mut got = vec![0u8; data.len()];
+        app.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, data);
+
+        // Server -> client.
+        app.write_all(&data).await.unwrap();
+        let mut received = Vec::new();
+        let mut frame = Vec::new();
+        while received.len() < data.len() {
+            assert!(read_frame(&mut client_io, &mut frame).await.unwrap());
+            assert!(frame.len() <= MAX_MESSAGE);
+            received.extend(crx.open_record(&frame).unwrap());
+        }
+        assert_eq!(received, data);
+    }
+
+    #[test]
+    fn error_frame_layout() {
+        assert_eq!(error_frame("no"), vec![3, 0, 2, b'n', b'o']);
+    }
+}

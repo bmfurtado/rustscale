@@ -4,15 +4,17 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use rustscale_plugin_api::{NewNode, PluginError, PluginResult, Store, async_trait};
-use rustscale_types::{MachineKey, Node, NodeId, User, UserId};
+use rustscale_plugin_api::{NewAuthKey, NewNode, PluginError, PluginResult, Store, async_trait};
+use rustscale_types::{AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, User, UserId};
 
 #[derive(Debug, Default)]
 struct State {
     next_user: u64,
     next_node: u64,
+    next_key: u64,
     users: BTreeMap<UserId, User>,
     nodes: BTreeMap<NodeId, Node>,
+    auth_keys: BTreeMap<AuthKeyId, AuthKey>,
 }
 
 #[derive(Debug, Default)]
@@ -27,8 +29,8 @@ impl MemoryStore {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        // A panic while holding the lock cannot leave State half-updated in a
-        // way later calls would misread, so recover from poisoning.
+        // Every mutation below is a single insert or field write, so a panic
+        // while locked cannot leave State half-updated: recover from poison.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -57,6 +59,10 @@ impl Store for MemoryStore {
         Ok(self.lock().users.get(&id).cloned())
     }
 
+    async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>> {
+        Ok(self.lock().users.values().find(|u| u.name == name).cloned())
+    }
+
     async fn list_users(&self) -> PluginResult<Vec<User>> {
         Ok(self.lock().users.values().cloned().collect())
     }
@@ -79,9 +85,15 @@ impl Store for MemoryStore {
             hostname: new.hostname,
             machine_key: new.machine_key,
             node_key: new.node_key,
+            disco_key: new.disco_key,
             ipv4: new.ipv4,
             ipv6: new.ipv6,
             tags: new.tags,
+            endpoints: new.endpoints,
+            hostinfo: new.hostinfo,
+            ephemeral: new.ephemeral,
+            created_at: new.created_at,
+            key_expiry: new.key_expiry,
         };
         s.nodes.insert(node.id, node.clone());
         Ok(node)
@@ -111,6 +123,15 @@ impl Store for MemoryStore {
             .cloned())
     }
 
+    async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>> {
+        Ok(self
+            .lock()
+            .nodes
+            .values()
+            .find(|n| &n.node_key == key)
+            .cloned())
+    }
+
     async fn list_nodes(&self) -> PluginResult<Vec<Node>> {
         Ok(self.lock().nodes.values().cloned().collect())
     }
@@ -118,13 +139,59 @@ impl Store for MemoryStore {
     async fn delete_node(&self, id: NodeId) -> PluginResult<bool> {
         Ok(self.lock().nodes.remove(&id).is_some())
     }
+
+    async fn create_auth_key(&self, new: NewAuthKey) -> PluginResult<AuthKey> {
+        let mut s = self.lock();
+        if !s.users.contains_key(&new.user) {
+            return Err(PluginError::NotFound(format!("user {}", new.user.0)));
+        }
+        if s.auth_keys.values().any(|k| k.prefix == new.prefix) {
+            return Err(PluginError::Conflict("auth key prefix exists".into()));
+        }
+        s.next_key += 1;
+        let key = AuthKey {
+            id: AuthKeyId(s.next_key),
+            prefix: new.prefix,
+            secret_hash: new.secret_hash,
+            user: new.user,
+            reusable: new.reusable,
+            ephemeral: new.ephemeral,
+            used: false,
+            tags: new.tags,
+            created_at: new.created_at,
+            expires_at: new.expires_at,
+        };
+        s.auth_keys.insert(key.id, key.clone());
+        Ok(key)
+    }
+
+    async fn auth_key_by_prefix(&self, prefix: &str) -> PluginResult<Option<AuthKey>> {
+        Ok(self
+            .lock()
+            .auth_keys
+            .values()
+            .find(|k| k.prefix == prefix)
+            .cloned())
+    }
+
+    async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>> {
+        Ok(self.lock().auth_keys.values().cloned().collect())
+    }
+
+    async fn mark_auth_key_used(&self, id: AuthKeyId) -> PluginResult<bool> {
+        let mut s = self.lock();
+        let key = s
+            .auth_keys
+            .get_mut(&id)
+            .ok_or_else(|| PluginError::NotFound(format!("auth key {}", id.0)))?;
+        Ok(!std::mem::replace(&mut key.used, true))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-
-    use rustscale_types::NodeKey;
+    use std::time::SystemTime;
 
     use super::*;
 
@@ -134,9 +201,28 @@ mod tests {
             hostname: format!("host{byte}"),
             machine_key: MachineKey::from_bytes([byte; 32]),
             node_key: NodeKey::from_bytes([byte; 32]),
+            disco_key: None,
             ipv4: None,
             ipv6: None,
             tags: BTreeSet::new(),
+            endpoints: vec![],
+            hostinfo: None,
+            ephemeral: false,
+            created_at: SystemTime::UNIX_EPOCH,
+            key_expiry: None,
+        }
+    }
+
+    fn new_key(user: UserId, prefix: &str) -> NewAuthKey {
+        NewAuthKey {
+            prefix: prefix.into(),
+            secret_hash: [0; 32],
+            user,
+            reusable: false,
+            ephemeral: false,
+            tags: BTreeSet::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            expires_at: None,
         }
     }
 
@@ -150,6 +236,7 @@ mod tests {
             store.create_user("alice").await,
             Err(PluginError::Conflict(_))
         ));
+        assert_eq!(store.user_by_name("bob").await.unwrap(), Some(bob));
         assert_eq!(store.list_users().await.unwrap().len(), 2);
     }
 
@@ -161,6 +248,11 @@ mod tests {
 
         let found = store
             .node_by_machine_key(&MachineKey::from_bytes([1; 32]))
+            .await
+            .unwrap();
+        assert_eq!(found.as_ref(), Some(&node));
+        let found = store
+            .node_by_node_key(&NodeKey::from_bytes([1; 32]))
             .await
             .unwrap();
         assert_eq!(found.as_ref(), Some(&node));
@@ -190,5 +282,26 @@ mod tests {
             store.create_node(new_node(alice.id, 1)).await,
             Err(PluginError::Conflict(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn auth_key_can_be_marked_used_only_once() {
+        let store = MemoryStore::new();
+        let alice = store.create_user("alice").await.unwrap();
+        let key = store
+            .create_auth_key(new_key(alice.id, "abc"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.create_auth_key(new_key(alice.id, "abc")).await,
+            Err(PluginError::Conflict(_))
+        ));
+        assert_eq!(
+            store.auth_key_by_prefix("abc").await.unwrap().map(|k| k.id),
+            Some(key.id)
+        );
+        assert!(store.mark_auth_key_used(key.id).await.unwrap());
+        assert!(!store.mark_auth_key_used(key.id).await.unwrap());
+        assert!(store.auth_key_by_prefix("abc").await.unwrap().unwrap().used);
     }
 }

@@ -13,11 +13,13 @@
 //! - `RUSTSCALE_TS_VERSION`: Tailscale image tag (default `stable`).
 //! - `RUSTSCALE_HEADSCALE_IMAGE`: reference Headscale image.
 
+mod derp;
 mod docker;
 mod headscale;
 mod rustscale;
 mod tailscale;
 
+pub use derp::DerpRelay;
 pub use docker::{Container, Network, docker_available, unique_name};
 pub use headscale::Headscale;
 pub use rustscale::RustscaleProcess;

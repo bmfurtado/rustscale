@@ -1,0 +1,534 @@
+//! The Tailscale control protocol: `/key`, the `/ts2021` Noise upgrade, and
+//! the HTTP/2 endpoints served inside the Noise channel.
+
+use std::convert::Infallible;
+use std::time::{Duration, SystemTime};
+
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Extension, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::service::TowerToHyperService;
+use rustscale_core::{NetMap, RegisterInput, RegisterOutcome};
+use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
+use rustscale_types::{DiscoKey, MachineKey, NodeKey};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use crate::AppState;
+use crate::tailcfg::{self, parse_key};
+
+/// How often an idle map stream gets a keep-alive. Clients treat a stream
+/// silent for two minutes as dead.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(50);
+/// Largest request body accepted inside the Noise channel. Requests carry
+/// a `Hostinfo` that is stored and sent on to every peer, so it is kept
+/// small; real clients send a few kilobytes.
+const MAX_REQUEST_BYTES: usize = 256 * 1024;
+/// Endpoints kept per node; clients put the preferred ones first.
+const MAX_ENDPOINTS: usize = 256;
+
+/// Routes served over plain HTTP(S).
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/key", get(noise_key))
+        .route("/ts2021", any(upgrade))
+}
+
+/// The client identity established by the Noise handshake.
+#[derive(Debug, Clone, Copy)]
+struct Session {
+    machine_key: MachineKey,
+}
+
+async fn noise_key(State(state): State<AppState>) -> Json<tailcfg::OverTlsPublicKeyResponse> {
+    Json(tailcfg::OverTlsPublicKeyResponse {
+        legacy_public_key: MachineKey::from_bytes([0; 32]).to_string(),
+        public_key: MachineKey::from_bytes(state.control_key.public()).to_string(),
+    })
+}
+
+async fn upgrade(State(state): State<AppState>, mut req: Request) -> Response {
+    let wants_ts2021 = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case(UPGRADE_PROTOCOL));
+    if !wants_ts2021 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "expected Upgrade: tailscale-control-protocol",
+        )
+            .into_response();
+    }
+    let init = req.headers().get(HANDSHAKE_HEADER).and_then(|v| {
+        base64::engine::general_purpose::STANDARD
+            .decode(v.as_bytes())
+            .ok()
+    });
+    let Some(init) = init else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "missing or invalid handshake header",
+        )
+            .into_response();
+    };
+    let accepted = match rustscale_noise::accept(&state.control_key, &init) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::debug!(error = %e, "noise handshake rejected");
+            return (StatusCode::BAD_REQUEST, "handshake failed").into_response();
+        }
+    };
+
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let io = match on_upgrade.await {
+            Ok(upgraded) => TokioIo::new(upgraded),
+            Err(e) => {
+                tracing::debug!(error = %e, "ts2021 upgrade failed");
+                return;
+            }
+        };
+        let machine_key = MachineKey::from_bytes(accepted.machine_key);
+        tracing::debug!(%machine_key, version = accepted.protocol_version, "noise session opened");
+        if let Err(e) = serve_session(state, io, accepted).await {
+            tracing::debug!(%machine_key, error = %e, "noise session ended");
+        }
+    });
+
+    let mut res = StatusCode::SWITCHING_PROTOCOLS.into_response();
+    res.headers_mut()
+        .insert(header::UPGRADE, HeaderValue::from_static(UPGRADE_PROTOCOL));
+    res.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    res
+}
+
+async fn serve_session<S>(
+    state: AppState,
+    mut io: S,
+    accepted: rustscale_noise::Accepted,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    io.write_all(&accepted.response).await?;
+    io.flush().await?;
+    let session = Session {
+        machine_key: MachineKey::from_bytes(accepted.machine_key),
+    };
+    let mut app = rustscale_noise::spawn_transport(io, accepted.tx, accepted.rx);
+
+    // Clients accept an optional early payload before HTTP/2 starts. The
+    // challenge is only used by clients that sign their node key with it,
+    // which nothing here verifies yet, but Tailscale's server always sends one.
+    let challenge = ControlKey::generate()?.public();
+    let early = serde_json::to_vec(&tailcfg::EarlyNoise {
+        node_key_challenge: format!("chalpub:{}", hex(&challenge)),
+    })?;
+    app.write_all(&rustscale_noise::early_payload(&early))
+        .await?;
+
+    let router = noise_routes().with_state(state).layer(Extension(session));
+    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(app), TowerToHyperService::new(router))
+        .await?;
+    Ok(())
+}
+
+/// Routes served over HTTP/2 inside the Noise channel.
+fn noise_routes() -> Router<AppState> {
+    Router::new()
+        .route("/machine/register", post(register))
+        .route("/machine/map", post(map))
+        .fallback(unknown_noise_endpoint)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+}
+
+async fn unknown_noise_endpoint(req: Request) -> StatusCode {
+    tracing::debug!(method = %req.method(), path = %req.uri().path(), "unhandled noise endpoint");
+    StatusCode::NOT_FOUND
+}
+
+fn bad_request(msg: impl Into<String>) -> Response {
+    (StatusCode::BAD_REQUEST, msg.into()).into_response()
+}
+
+async fn register(
+    State(state): State<AppState>,
+    Extension(session): Extension<Session>,
+    body: Bytes,
+) -> Response {
+    let req: tailcfg::RegisterRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return bad_request(format!("invalid register request: {e}")),
+    };
+    let Ok(Some(node_key)) = parse_key::<NodeKey>(&req.node_key) else {
+        return bad_request("invalid NodeKey");
+    };
+    let Ok(old_node_key) = parse_key::<NodeKey>(&req.old_node_key) else {
+        return bad_request("invalid OldNodeKey");
+    };
+    if !req.followup.is_empty() {
+        return Json(register_error("interactive login is not supported")).into_response();
+    }
+    let hostname = req
+        .hostinfo
+        .as_ref()
+        .and_then(|h| h.get("Hostname"))
+        .and_then(|h| h.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let input = RegisterInput {
+        machine_key: session.machine_key,
+        node_key,
+        old_node_key,
+        hostname,
+        hostinfo: req.hostinfo,
+        auth_key: req.auth.map(|a| a.auth_key).filter(|k| !k.is_empty()),
+        expiry: req.expiry,
+    };
+
+    let outcome = match state.tailnet.register(input).await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::error!(error = %e, "registration failed");
+            return Json(register_error("internal error")).into_response();
+        }
+    };
+    let resp = match outcome {
+        RegisterOutcome::Authorized { user, .. } => tailcfg::RegisterResponse {
+            user: tailcfg::TsUser {
+                id: user.id.0,
+                display_name: user.name.clone(),
+            },
+            login: tailcfg::Login {
+                id: user.id.0,
+                provider: String::new(),
+                login_name: user.name.clone(),
+                display_name: user.name,
+            },
+            machine_authorized: true,
+            ..Default::default()
+        },
+        RegisterOutcome::LoggedOut => tailcfg::RegisterResponse {
+            node_key_expired: true,
+            ..Default::default()
+        },
+        RegisterOutcome::Interactive { url } => tailcfg::RegisterResponse {
+            auth_url: url,
+            ..Default::default()
+        },
+        RegisterOutcome::Denied { reason } => {
+            tracing::info!(machine_key = %session.machine_key, %reason, "registration denied");
+            register_error(&reason)
+        }
+    };
+    Json(resp).into_response()
+}
+
+/// Clients show `Error` to the user; the HTTP status must stay 200.
+fn register_error(msg: &str) -> tailcfg::RegisterResponse {
+    tailcfg::RegisterResponse {
+        error: msg.to_owned(),
+        ..Default::default()
+    }
+}
+
+async fn map(
+    State(state): State<AppState>,
+    Extension(session): Extension<Session>,
+    body: Bytes,
+) -> Response {
+    let mut req: tailcfg::MapRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return bad_request(format!("invalid map request: {e}")),
+    };
+    let Ok(Some(node_key)) = parse_key::<NodeKey>(&req.node_key) else {
+        return bad_request("invalid NodeKey");
+    };
+    let Ok(disco_key) = parse_key::<DiscoKey>(&req.disco_key) else {
+        return bad_request("invalid DiscoKey");
+    };
+    let tailnet = &state.tailnet;
+    tracing::debug!(
+        %node_key,
+        stream = req.stream,
+        omit_peers = req.omit_peers,
+        endpoints = req.endpoints.len(),
+        "map request"
+    );
+
+    let node = match tailnet
+        .node_for_session(&session.machine_key, &node_key)
+        .await
+    {
+        Ok(Some(node)) => node,
+        Ok(None) if req.stream => {
+            // The client does not know its node is gone. Clients only leave
+            // the map loop for a self node with an expired key.
+            let frame = encode_frame(&req.compress, &deleted_node(&node_key));
+            return stream_body(vec![frame]);
+        }
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "looking up node");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    req.endpoints.truncate(MAX_ENDPOINTS);
+    if let Err(e) = tailnet
+        .update_endpoints(
+            node.id,
+            disco_key,
+            std::mem::take(&mut req.endpoints),
+            req.hostinfo.take(),
+        )
+        .await
+    {
+        tracing::error!(error = %e, "updating endpoints");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    if !req.stream {
+        if req.omit_peers {
+            // An endpoint update: the client only checks the status.
+            return StatusCode::OK.into_response();
+        }
+        return match tailnet.netmap(node.id).await {
+            Ok(Some(netmap)) => stream_body(vec![encode_frame(
+                &req.compress,
+                &map_response(&netmap, None),
+            )]),
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "building netmap");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        };
+    }
+
+    let (tx, rx) = mpsc::channel::<Bytes>(4);
+    let tailnet = tailnet.clone();
+    tokio::spawn(async move {
+        // Held for the life of the stream: the node is online while it lives.
+        let _connection = tailnet.connect(node.id);
+        let mut changes = tailnet.subscribe();
+        changes.mark_changed();
+        let start = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
+        let mut keepalive = tokio::time::interval_at(start, KEEPALIVE_INTERVAL);
+        let mut last_sent: Option<NetMap> = None;
+        // TODO(#13): every change resends the full map; send deltas instead.
+        loop {
+            let frame = tokio::select! {
+                () = tx.closed() => break,
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    match tailnet.netmap(node.id).await {
+                        Ok(Some(netmap)) if last_sent.as_ref() == Some(&netmap) => continue,
+                        Ok(Some(netmap)) => {
+                            let frame = encode_frame(&req.compress, &map_response(&netmap, last_sent.as_ref()));
+                            last_sent = Some(netmap);
+                            frame
+                        }
+                        Ok(None) => {
+                            let _ = tx.send(encode_frame(&req.compress, &deleted_node(&node_key))).await;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::error!(node = node.id.0, error = %e, "building netmap");
+                            break;
+                        }
+                    }
+                }
+                _ = keepalive.tick(), if req.keep_alive => {
+                    encode_frame(&req.compress, &tailcfg::MapResponse { keep_alive: true, ..Default::default() })
+                }
+            };
+            if tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+        tracing::debug!(node = node.id.0, "map stream closed");
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|b| (Ok::<_, Infallible>(b), rx))
+    });
+    Response::new(Body::from_stream(stream))
+}
+
+fn stream_body(frames: Vec<Bytes>) -> Response {
+    let stream = futures_util::stream::iter(frames.into_iter().map(Ok::<_, Infallible>));
+    Response::new(Body::from_stream(stream))
+}
+
+/// The self node of a node the server no longer knows, expired so that the
+/// client stops polling and asks the user to log in again.
+fn deleted_node(node_key: &NodeKey) -> tailcfg::MapResponse {
+    tailcfg::MapResponse {
+        node: Some(tailcfg::Node {
+            key: node_key.to_string(),
+            key_expiry: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            expired: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// One map response on the wire: a little-endian `u32` length, then the
+/// JSON body, zstd-compressed if the client asked for it.
+fn encode_frame(compress: &str, msg: &tailcfg::MapResponse) -> Bytes {
+    let json = serde_json::to_vec(msg).expect("map responses always serialize");
+    let body = if compress == "zstd" {
+        ruzstd::encoding::compress_to_vec(
+            json.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        )
+    } else {
+        json
+    };
+    let len = u32::try_from(body.len()).expect("map response under 4 GiB");
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&body);
+    Bytes::from(out)
+}
+
+/// The full map for a node. `previous` is what the same stream sent last,
+/// if anything.
+fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapResponse {
+    let domain = &netmap.base_domain;
+    // A non-empty `Peers` replaces the client's peer list, but an empty one
+    // means "no change", so the last peers have to be removed by id.
+    let peers_removed = match previous {
+        Some(previous) if netmap.peers.is_empty() => {
+            previous.peers.iter().map(|(n, _)| n.id.0).collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut peers: Vec<tailcfg::Node> = netmap
+        .peers
+        .iter()
+        .map(|(n, online)| ts_node(n, domain, Some(*online)))
+        .collect();
+    peers.sort_by_key(|p| p.id);
+    tailcfg::MapResponse {
+        node: Some(ts_node(&netmap.node, domain, None)),
+        derp_map: Some(derp_map(&netmap.derp)),
+        peers: Some(peers),
+        peers_removed,
+        domain: domain.clone(),
+        packet_filter: Some(netmap.filter.iter().map(filter_rule).collect()),
+        user_profiles: netmap
+            .users
+            .iter()
+            .map(|u| tailcfg::UserProfile {
+                id: u.id.0,
+                login_name: u.name.clone(),
+                display_name: u.name.clone(),
+            })
+            .collect(),
+        control_time: Some(SystemTime::now()),
+        ..Default::default()
+    }
+}
+
+fn ts_node(node: &rustscale_types::Node, domain: &str, online: Option<bool>) -> tailcfg::Node {
+    let mut addresses = Vec::new();
+    if let Some(v4) = node.ipv4 {
+        addresses.push(format!("{v4}/32"));
+    }
+    if let Some(v6) = node.ipv6 {
+        addresses.push(format!("{v6}/128"));
+    }
+    let home_derp = node
+        .hostinfo
+        .as_ref()
+        .and_then(|h| h.pointer("/NetInfo/PreferredDERP"))
+        .and_then(|d| d.as_u64())
+        .and_then(|d| u32::try_from(d).ok())
+        .unwrap_or(0);
+    tailcfg::Node {
+        id: node.id.0,
+        stable_id: node.id.0.to_string(),
+        name: format!("{}.{domain}.", node.hostname),
+        user: node.user.0,
+        key: node.node_key.to_string(),
+        key_expiry: node.key_expiry,
+        machine: node.machine_key.to_string(),
+        disco_key: node.disco_key.map(|k| k.to_string()),
+        allowed_ips: addresses.clone(),
+        addresses,
+        endpoints: node.endpoints.clone(),
+        home_derp,
+        hostinfo: node.hostinfo.clone(),
+        created: Some(node.created_at),
+        tags: node.tags.iter().cloned().collect(),
+        online,
+        machine_authorized: true,
+        expired: node.key_expiry.is_some_and(|t| t <= SystemTime::now()),
+    }
+}
+
+fn derp_map(map: &rustscale_types::DerpMap) -> tailcfg::DerpMap {
+    tailcfg::DerpMap {
+        regions: map
+            .regions
+            .iter()
+            .map(|r| {
+                let region = tailcfg::DerpRegion {
+                    region_id: r.id,
+                    region_code: r.code.clone(),
+                    region_name: r.name.clone(),
+                    nodes: r
+                        .nodes
+                        .iter()
+                        .map(|n| tailcfg::DerpNode {
+                            name: n.name.clone(),
+                            region_id: r.id,
+                            host_name: n.host_name.clone(),
+                            ipv4: n.ipv4.map(|a| a.to_string()).unwrap_or_default(),
+                            ipv6: n.ipv6.map(|a| a.to_string()).unwrap_or_default(),
+                            stun_port: n.stun_port.map_or(0, i32::from),
+                            derp_port: i32::from(n.derp_port),
+                        })
+                        .collect(),
+                };
+                (r.id.to_string(), region)
+            })
+            .collect(),
+    }
+}
+
+fn filter_rule(rule: &rustscale_types::FilterRule) -> tailcfg::FilterRule {
+    tailcfg::FilterRule {
+        src_ips: rule.sources.iter().map(ToString::to_string).collect(),
+        dst_ports: rule
+            .destinations
+            .iter()
+            .map(|(net, ports)| tailcfg::NetPortRange {
+                ip: net.to_string(),
+                ports: tailcfg::PortRange {
+                    first: ports.first,
+                    last: ports.last,
+                },
+            })
+            .collect(),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests;

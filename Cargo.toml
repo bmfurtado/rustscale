@@ -13,18 +13,28 @@ repository = "https://github.com/bmfurtado/rustscale"
 rustscale-types = { path = "crates/rustscale-types", version = "0.0.1" }
 rustscale-plugin-api = { path = "crates/rustscale-plugin-api", version = "0.0.1" }
 rustscale-store-memory = { path = "crates/rustscale-store-memory", version = "0.0.1" }
+rustscale-noise = { path = "crates/rustscale-noise", version = "0.0.1" }
+rustscale-auth-preauth = { path = "crates/rustscale-auth-preauth", version = "0.0.1" }
 rustscale-core = { path = "crates/rustscale-core", version = "0.0.1" }
 rustscale-harness = { path = "crates/rustscale-harness", version = "0.0.1" }
 
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
-clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 ipnet = { version = "2", features = ["serde"] }
+ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util"] }
 toml = "0.9"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"

@@ -7,11 +7,27 @@ features Headscale lacks: the Tailscale API v2 (so the official Kubernetes
 operator works), a web admin UI, VPN-provider exit nodes (Mullvad first) and
 device posture checks.
 
-> **Status: pre-alpha.** The server answers `/health` and nothing else
-> yet. Official clients reach it but cannot register until the TS2021
-> transport is implemented ([#2](https://github.com/bmfurtado/rustscale/issues/2)).
+> **Status: pre-alpha.** Official Tailscale clients can register with a
+> pre-auth key, see each other and connect. State is kept in memory only,
+> there is no access policy (every node can reach every other), and you
+> have to bring your own DERP relay. Not ready for real use; see
+> [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.
+
+## Trying it
+
+```sh
+cargo build --release
+cp config-example.toml config.toml     # set server_url and a DERP region
+./target/release/rustscale -c config.toml serve
+
+# in another shell
+rustscale -c config.toml users create alice
+rustscale -c config.toml preauthkeys create --user alice --reusable
+tailscale up --login-server <server_url> --authkey <key>
+rustscale -c config.toml nodes list
+```
 
 ## Layout
 
@@ -19,10 +35,12 @@ rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 | --- | --- |
 | `crates/rustscale-types` | Shared domain types (keys, nodes, users, DERP map, filter rules) |
 | `crates/rustscale-plugin-api` | Every trait the core calls through; what plugin authors depend on |
-| `crates/rustscale-core` | Tailnet state, auth chain, netmap building |
+| `crates/rustscale-core` | Tailnet state: registration, address allocation, netmap building |
+| `crates/rustscale-noise` | Server side of the TS2021 Noise transport |
 | `crates/rustscale-store-memory` | In-memory `Store` plugin |
-| `crates/rustscale-server` | The `rustscale` binary: config, HTTP front end |
-| `crates/rustscale-harness` | Conformance harness: official clients and reference Headscale in Docker |
+| `crates/rustscale-auth-preauth` | Pre-auth key `AuthProvider` plugin |
+| `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
+| `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale and a DERP relay in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance`: checks the manifest |
 | `docs/decisions` | Design decisions and their reasons |

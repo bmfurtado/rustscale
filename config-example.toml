@@ -1,0 +1,46 @@
+# Example rustscale configuration. Every key is shown with its default,
+# except `server_url` and the DERP region, which have none.
+
+# URL clients use to reach this server: `tailscale up --login-server <url>`.
+server_url = "https://rustscale.example.com"
+
+# Address the control server listens on. rustscale does not terminate TLS
+# itself; put a reverse proxy that passes HTTP upgrades in front of it.
+listen_addr = "0.0.0.0:8080"
+
+# The server's Noise private key, created on first start. Clients pin the
+# matching public key: if this file is lost, every node has to log in again.
+noise_private_key_path = "/var/lib/rustscale/noise_private.key"
+
+# Unix socket of the admin API the `rustscale` CLI talks to. Anyone who can
+# open it administers the server; it is created with mode 0660.
+admin_socket = "/var/run/rustscale/rustscale.sock"
+
+# Address ranges nodes are allocated from.
+[prefixes]
+v4 = "100.64.0.0/10"
+v6 = "fd7a:115c:a1e0::/48"
+
+[dns]
+# Nodes are named `<hostname>.<base_domain>`.
+base_domain = "rustscale.internal"
+
+# Node, user and key storage. `memory` loses everything on restart.
+[store]
+backend = "memory"
+
+# DERP relays. Clients need at least one region: they relay through it
+# until they find a direct path, and do not come up without a home relay.
+[[derp.regions]]
+id = 900
+code = "home"
+name = "Home relay"
+
+[[derp.regions.nodes]]
+name = "900a"
+host_name = "derp.example.com"
+derp_port = 443
+stun_port = 3478
+# Optional fixed addresses, so clients need no DNS lookup:
+# ipv4 = "203.0.113.10"
+# ipv6 = "2001:db8::10"

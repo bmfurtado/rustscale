@@ -37,6 +37,9 @@ impl TailscaleNode {
                 hostname,
                 // Lets the client reach a control server running on the host.
                 "--add-host=host.docker.internal:host-gateway",
+                // Test relays speak DERP over plain HTTP.
+                "--env",
+                "TS_DEBUG_USE_DERP_HTTP=true",
                 "--entrypoint",
                 "tailscaled",
                 &image,

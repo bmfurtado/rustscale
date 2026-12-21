@@ -1,10 +1,15 @@
 //! Server configuration, read from a TOML file.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use ipnet::{Ipv4Net, Ipv6Net};
+use rustscale_types::DerpRegion;
 use serde::Deserialize;
+
+/// Where the admin socket lives unless the config says otherwise.
+pub const DEFAULT_ADMIN_SOCKET: &str = "/var/run/rustscale/rustscale.sock";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,8 +18,67 @@ pub struct Config {
     pub server_url: String,
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
+    /// The server's Noise private key. Created on first start. Clients pin
+    /// the matching public key, so losing it forces every node to log in again.
+    #[serde(default = "default_noise_key_path")]
+    pub noise_private_key_path: PathBuf,
+    /// Unix socket of the admin API used by the CLI. Anyone who can open
+    /// it administers the server.
+    #[serde(default = "default_admin_socket")]
+    pub admin_socket: PathBuf,
+    #[serde(default)]
+    pub prefixes: Prefixes,
+    #[serde(default)]
+    pub dns: Dns,
+    #[serde(default)]
+    pub derp: Derp,
     #[serde(default)]
     pub store: StoreConfig,
+}
+
+/// Address ranges nodes are allocated from.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prefixes {
+    #[serde(default = "default_v4")]
+    pub v4: Ipv4Net,
+    #[serde(default = "default_v6")]
+    pub v6: Ipv6Net,
+}
+
+impl Default for Prefixes {
+    fn default() -> Self {
+        Self {
+            v4: default_v4(),
+            v6: default_v6(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dns {
+    /// Domain node names live under: `<hostname>.<base_domain>`.
+    #[serde(default = "default_base_domain")]
+    pub base_domain: String,
+}
+
+impl Default for Dns {
+    fn default() -> Self {
+        Self {
+            base_domain: default_base_domain(),
+        }
+    }
+}
+
+/// DERP relays clients are told to use. Clients need at least one region:
+/// they relay through it until a direct path is found, and do not report
+/// themselves as running before they have a home relay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Derp {
+    #[serde(default)]
+    pub regions: Vec<DerpRegion>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -27,6 +91,26 @@ pub enum StoreConfig {
 
 fn default_listen_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 8080))
+}
+
+fn default_noise_key_path() -> PathBuf {
+    PathBuf::from("/var/lib/rustscale/noise_private.key")
+}
+
+fn default_admin_socket() -> PathBuf {
+    PathBuf::from(DEFAULT_ADMIN_SOCKET)
+}
+
+fn default_v4() -> Ipv4Net {
+    "100.64.0.0/10".parse().expect("valid")
+}
+
+fn default_v6() -> Ipv6Net {
+    "fd7a:115c:a1e0::/48".parse().expect("valid")
+}
+
+fn default_base_domain() -> String {
+    "rustscale.internal".into()
 }
 
 impl Config {
@@ -50,6 +134,10 @@ mod tests {
         let cfg = Config::from_toml(r#"server_url = "https://ts.example.com""#).unwrap();
         assert_eq!(cfg.listen_addr, default_listen_addr());
         assert_eq!(cfg.store, StoreConfig::Memory);
+        assert_eq!(cfg.admin_socket, Path::new(DEFAULT_ADMIN_SOCKET));
+        assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
+        assert_eq!(cfg.dns.base_domain, "rustscale.internal");
+        assert!(cfg.derp.regions.is_empty());
     }
 
     #[test]
@@ -58,12 +146,46 @@ mod tests {
             r#"
             server_url = "http://127.0.0.1:9000"
             listen_addr = "127.0.0.1:9000"
+            noise_private_key_path = "/tmp/noise.key"
+            admin_socket = "/tmp/rustscale.sock"
+            [prefixes]
+            v4 = "100.80.0.0/16"
+            [dns]
+            base_domain = "ts.example.com"
             [store]
             backend = "memory"
+            [[derp.regions]]
+            id = 900
+            code = "home"
+            name = "Home relay"
+            [[derp.regions.nodes]]
+            name = "900a"
+            host_name = "derp.example.com"
+            derp_port = 443
+            stun_port = 3478
             "#,
         )
         .unwrap();
         assert_eq!(cfg.listen_addr.port(), 9000);
+        let node = &cfg.derp.regions[0].nodes[0];
+        assert_eq!(
+            (node.derp_port, node.stun_port, node.ipv4),
+            (443, Some(3478), None)
+        );
+        assert_eq!(cfg.prefixes.v4.to_string(), "100.80.0.0/16");
+        assert_eq!(cfg.prefixes.v6, default_v6());
+        assert_eq!(cfg.dns.base_domain, "ts.example.com");
+    }
+
+    #[test]
+    fn example_config_parses_and_documents_the_defaults() {
+        let example = include_str!("../../../config-example.toml");
+        let cfg = Config::from_toml(example).unwrap();
+        let mut defaults =
+            Config::from_toml(r#"server_url = "https://rustscale.example.com""#).unwrap();
+        assert_eq!(cfg.derp.regions.len(), 1);
+        defaults.derp = cfg.derp.clone();
+        assert_eq!(cfg, defaults);
     }
 
     #[test]

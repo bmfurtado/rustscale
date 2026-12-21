@@ -1,0 +1,555 @@
+//! The control protocol end to end over real sockets, with a test client
+//! built from the Noise crate's initiator. Interoperability with official
+//! clients is covered by `tests/official_clients.rs`.
+
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::client::conn::{http1, http2};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustscale_noise::{ControlKey, EARLY_PAYLOAD_MAGIC, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
+use rustscale_types::NodeId;
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use x25519_dalek::StaticSecret;
+
+use crate::config::Config;
+use crate::{AppState, build_tailnet, router};
+
+struct Server {
+    addr: std::net::SocketAddr,
+    state: AppState,
+}
+
+async fn server() -> Server {
+    let config = Config::from_toml(r#"server_url = "http://localhost""#).unwrap();
+    let state = AppState {
+        tailnet: build_tailnet(&config),
+        control_key: Arc::new(ControlKey::generate().unwrap()),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server { addr, state }
+}
+
+impl Server {
+    async fn auth_key(&self, user: &str, opts: rustscale_auth_preauth::KeyOptions) -> String {
+        let store = &self.state.tailnet.plugins().store;
+        let user = match store.user_by_name(user).await.unwrap() {
+            Some(u) => u,
+            None => store.create_user(user).await.unwrap(),
+        };
+        rustscale_auth_preauth::create_key(&**store, user.id, opts)
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn http1(&self, req: hyper::Request<Full<Bytes>>) -> hyper::Response<Incoming> {
+        let stream = TcpStream::connect(self.addr).await.unwrap();
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+        tokio::spawn(conn.with_upgrades());
+        sender.send_request(req).await.unwrap()
+    }
+
+    /// Open a Noise session as the machine with private key `[machine; 32]`.
+    async fn connect(&self, machine: u8) -> NoiseClient {
+        let secret = StaticSecret::from([machine; 32]);
+        let (init, handshake) =
+            rustscale_noise::client_initiate(&secret, &self.state.control_key.public(), 130);
+        let req = hyper::Request::post("/ts2021")
+            .header("host", "localhost")
+            .header("upgrade", UPGRADE_PROTOCOL)
+            .header("connection", "upgrade")
+            .header(HANDSHAKE_HEADER, base64_encode(&init))
+            .body(Full::default())
+            .unwrap();
+        let res = self.http1(req).await;
+        assert_eq!(res.status(), 101);
+        assert_eq!(res.headers()["upgrade"], UPGRADE_PROTOCOL);
+        let mut io = TokioIo::new(hyper::upgrade::on(res).await.unwrap());
+
+        let mut response = [0u8; 51];
+        io.read_exact(&mut response).await.unwrap();
+        let (tx, rx) = handshake.finish(&response).unwrap();
+        let mut app = rustscale_noise::spawn_transport(io, tx, rx);
+
+        let mut header = [0u8; 9];
+        app.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..5], EARLY_PAYLOAD_MAGIC);
+        let len = u32::from_be_bytes(header[5..].try_into().unwrap()) as usize;
+        let mut early = vec![0u8; len];
+        app.read_exact(&mut early).await.unwrap();
+        let early: Value = serde_json::from_slice(&early).unwrap();
+        assert!(
+            early["nodeKeyChallenge"]
+                .as_str()
+                .unwrap()
+                .starts_with("chalpub:")
+        );
+
+        let (sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(app))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        NoiseClient { sender }
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn node_key(n: u8) -> String {
+    format!("nodekey:{}", format!("{n:02x}").repeat(32))
+}
+
+struct NoiseClient {
+    sender: http2::SendRequest<Full<Bytes>>,
+}
+
+impl NoiseClient {
+    async fn post(&mut self, path: &str, body: Value) -> hyper::Response<Incoming> {
+        let req = hyper::Request::post(format!("http://localhost{path}"))
+            .body(Full::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        self.sender.send_request(req).await.unwrap()
+    }
+
+    async fn register(&mut self, node: u8, hostname: &str, auth_key: Option<&str>) -> Value {
+        let mut body = json!({
+            "Version": 130,
+            "NodeKey": node_key(node),
+            "OldNodeKey": node_key(0),
+            "Expiry": "0001-01-01T00:00:00Z",
+            "Hostinfo": {"Hostname": hostname, "NetInfo": {"PreferredDERP": 7}},
+        });
+        if let Some(key) = auth_key {
+            body["Auth"] = json!({"AuthKey": key});
+        }
+        let res = self.post("/machine/register", body).await;
+        assert_eq!(res.status(), 200, "clients require 200 even for refusals");
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    async fn map_stream(&mut self, node: u8, compress: &str) -> MapStream {
+        let res = self
+            .post(
+                "/machine/map",
+                json!({
+                    "Version": 130,
+                    "Compress": compress,
+                    "KeepAlive": true,
+                    "NodeKey": node_key(node),
+                    "DiscoKey": format!("discokey:{}", format!("{node:02x}").repeat(32)),
+                    "Stream": true,
+                    "Endpoints": [format!("192.0.2.{node}:41641")],
+                }),
+            )
+            .await;
+        assert_eq!(res.status(), 200);
+        MapStream {
+            body: res.into_body(),
+            buf: Vec::new(),
+            zstd: compress == "zstd",
+        }
+    }
+}
+
+struct MapStream {
+    body: Incoming,
+    buf: Vec<u8>,
+    zstd: bool,
+}
+
+impl MapStream {
+    /// The next map response, or `None` if the server ended the stream.
+    async fn next(&mut self) -> Option<Value> {
+        loop {
+            if self.buf.len() >= 4 {
+                let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+                if self.buf.len() >= 4 + len {
+                    let frame: Vec<u8> = self.buf.drain(..4 + len).skip(4).collect();
+                    let json = if self.zstd {
+                        let mut out = Vec::new();
+                        ruzstd::decoding::StreamingDecoder::new(frame.as_slice())
+                            .unwrap()
+                            .read_to_end(&mut out)
+                            .unwrap();
+                        out
+                    } else {
+                        frame
+                    };
+                    return Some(serde_json::from_slice(&json).unwrap());
+                }
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(10), self.body.frame())
+                .await
+                .expect("timed out waiting for a map response")?
+                .unwrap();
+            if let Ok(data) = frame.into_data() {
+                self.buf.extend_from_slice(&data);
+            }
+        }
+    }
+
+    /// Skip responses until one satisfies `pred`.
+    async fn until(&mut self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let msg = self
+                .next()
+                .await
+                .unwrap_or_else(|| panic!("stream ended before: {what}"));
+            if pred(&msg) {
+                return msg;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn key_endpoint_returns_the_noise_public_key() {
+    let server = server().await;
+    let req = hyper::Request::get("/key?v=130")
+        .header("host", "x")
+        .body(Full::default())
+        .unwrap();
+    let res = server.http1(req).await;
+    assert_eq!(res.status(), 200);
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let public: String = server
+        .state
+        .control_key
+        .public()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(body["publicKey"], format!("mkey:{public}"));
+    assert_eq!(body["legacyPublicKey"], format!("mkey:{}", "0".repeat(64)));
+}
+
+#[tokio::test]
+async fn upgrade_is_refused_without_a_valid_handshake() {
+    let server = server().await;
+    let upgrade = |handshake: Option<String>| {
+        let mut req = hyper::Request::post("/ts2021")
+            .header("host", "x")
+            .header("upgrade", UPGRADE_PROTOCOL)
+            .header("connection", "upgrade");
+        if let Some(h) = handshake {
+            req = req.header(HANDSHAKE_HEADER, h);
+        }
+        req.body(Full::default()).unwrap()
+    };
+    assert_eq!(server.http1(upgrade(None)).await.status(), 400);
+    assert_eq!(
+        server
+            .http1(upgrade(Some("not base64!".into())))
+            .await
+            .status(),
+        400
+    );
+
+    // A well-formed initiation made for a different server key.
+    let other = ControlKey::generate().unwrap();
+    let (init, _) =
+        rustscale_noise::client_initiate(&StaticSecret::from([1; 32]), &other.public(), 130);
+    assert_eq!(
+        server
+            .http1(upgrade(Some(base64_encode(&init))))
+            .await
+            .status(),
+        400
+    );
+
+    let plain = hyper::Request::post("/ts2021")
+        .header("host", "x")
+        .body(Full::default())
+        .unwrap();
+    assert_eq!(server.http1(plain).await.status(), 400);
+}
+
+#[tokio::test]
+async fn register_over_noise_with_preauth_key() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut client = server.connect(1).await;
+
+    let res = client.register(1, "Laptop One", Some(&key)).await;
+    assert_eq!(res["MachineAuthorized"], true, "{res}");
+    assert_eq!(res["User"]["DisplayName"], "alice");
+    assert_eq!(res["Login"]["LoginName"], "alice");
+    assert!(res.get("Error").is_none());
+
+    let nodes = server
+        .state
+        .tailnet
+        .plugins()
+        .store
+        .list_nodes()
+        .await
+        .unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].hostname, "laptop-one");
+    // The machine key is the one the Noise handshake authenticated.
+    let expected = x25519_dalek::PublicKey::from(&StaticSecret::from([1; 32])).to_bytes();
+    assert_eq!(nodes[0].machine_key.as_bytes(), &expected);
+}
+
+#[tokio::test]
+async fn register_refusals_are_reported_in_the_error_field() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    let mut b = server.connect(2).await;
+
+    let res = a.register(1, "a", None).await;
+    assert!(!res["Error"].as_str().unwrap().is_empty(), "{res}");
+    assert_eq!(res["MachineAuthorized"], false);
+
+    let forged = format!("{}0", &key[..key.len() - 1]);
+    let res = a.register(1, "a", Some(&forged)).await;
+    assert!(!res["Error"].as_str().unwrap().is_empty(), "{res}");
+
+    assert_eq!(
+        a.register(1, "a", Some(&key)).await["MachineAuthorized"],
+        true
+    );
+    // The key was single-use.
+    let res = b.register(2, "b", Some(&key)).await;
+    assert!(!res["Error"].as_str().unwrap().is_empty(), "{res}");
+    assert_eq!(
+        server
+            .state
+            .tailnet
+            .plugins()
+            .store
+            .list_nodes()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn map_stream_sends_self_then_peer_updates() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "zstd").await;
+
+    let first = stream_a.next().await.unwrap();
+    assert_eq!(first["Node"]["Name"], "node-a.rustscale.internal.");
+    assert_eq!(first["Node"]["Key"], node_key(1));
+    assert_eq!(
+        first["Node"]["Addresses"],
+        json!(["100.64.0.1/32", "fd7a:115c:a1e0::1/128"])
+    );
+    assert_eq!(first["Node"]["AllowedIPs"], first["Node"]["Addresses"]);
+    assert_eq!(first["Node"]["MachineAuthorized"], true);
+    assert_eq!(first["Node"]["HomeDERP"], 7);
+    assert_eq!(first["Domain"], "rustscale.internal");
+    assert_eq!(first["UserProfiles"][0]["LoginName"], "alice");
+    assert_eq!(
+        first["PacketFilter"][0]["SrcIPs"],
+        json!(["0.0.0.0/0", "::/0"])
+    );
+    assert_eq!(
+        first["PacketFilter"][0]["DstPorts"][0]["Ports"],
+        json!({"First": 0, "Last": 65535})
+    );
+    assert!(first["DERPMap"]["Regions"].is_object());
+
+    // A second node joins: the first stream learns about it, online, with
+    // the endpoints and disco key it reported.
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let mut stream_b = b.map_stream(2, "").await;
+    let update = stream_a
+        .until("peer b online with endpoints", |m| {
+            m["Peers"][0]["Online"] == true && m["Peers"][0]["Endpoints"].is_array()
+        })
+        .await;
+    let peer = &update["Peers"][0];
+    assert_eq!(peer["Key"], node_key(2));
+    assert_eq!(peer["Addresses"][0], "100.64.0.2/32");
+    assert_eq!(peer["Endpoints"], json!(["192.0.2.2:41641"]));
+    assert_eq!(peer["DiscoKey"], format!("discokey:{}", "02".repeat(32)));
+
+    // The uncompressed stream carries the same data.
+    let seen_by_b = stream_b
+        .until("peer a", |m| m["Peers"][0]["Key"] == node_key(1))
+        .await;
+    assert_eq!(seen_by_b["Node"]["Key"], node_key(2));
+
+    // An endpoint update on a separate request reaches the peer's stream.
+    let res = b
+        .post(
+            "/machine/map",
+            json!({"NodeKey": node_key(2), "OmitPeers": true, "Endpoints": ["198.51.100.9:1"]}),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    stream_a
+        .until("new endpoints", |m| {
+            m["Peers"][0]["Endpoints"] == json!(["198.51.100.9:1"])
+        })
+        .await;
+
+    // Closing b's stream marks it offline for a.
+    drop(stream_b);
+    drop(b);
+    stream_a
+        .until("peer b offline", |m| m["Peers"][0]["Online"] == false)
+        .await;
+}
+
+#[tokio::test]
+async fn map_requests_are_bound_to_the_sessions_machine() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+
+    // Another machine that knows a's node key (node keys are public to
+    // peers) must not be able to read a's map or change its endpoints.
+    let mut mallory = server.connect(9).await;
+    let res = mallory
+        .post(
+            "/machine/map",
+            json!({"NodeKey": node_key(1), "OmitPeers": true, "Endpoints": ["203.0.113.1:1"]}),
+        )
+        .await;
+    assert_eq!(res.status(), 404);
+    let res = mallory
+        .post("/machine/map", json!({"NodeKey": node_key(1)}))
+        .await;
+    assert_eq!(res.status(), 404);
+    let node = server
+        .state
+        .tailnet
+        .plugins()
+        .store
+        .get_node(NodeId(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(node.endpoints.is_empty());
+
+    // Streaming for a node this machine does not own only yields an
+    // expired self node, never the real map.
+    let mut stream = mallory.map_stream(1, "").await;
+    let msg = stream.next().await.unwrap();
+    assert_eq!(msg["Node"]["Expired"], true);
+    assert!(
+        msg.get("Peers").is_none() && msg["Node"].get("Addresses").is_none_or(|a| a == &json!([]))
+    );
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn removed_peers_and_deleted_nodes_are_signalled() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "zstd").await;
+    let mut stream_b = b.map_stream(2, "zstd").await;
+    stream_a.until("peer b", |m| m["Peers"][0]["ID"] == 2).await;
+
+    // Clients read an empty Peers list as "unchanged", so losing the last
+    // peer has to be sent as PeersRemoved.
+    assert!(server.state.tailnet.delete_node(NodeId(2)).await.unwrap());
+    stream_a
+        .until("peer b removed", |m| m["PeersRemoved"] == json!([2]))
+        .await;
+
+    // The deleted node's own stream ends with an expired self node, which
+    // is what makes a client stop and ask for a new login.
+    let last = stream_b
+        .until("expired self", |m| m["Node"]["Expired"] == true)
+        .await;
+    assert_eq!(last["Node"]["Key"], node_key(2));
+    assert!(stream_b.next().await.is_none());
+}
+
+#[tokio::test]
+async fn oversized_requests_are_refused() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+
+    let huge = json!({
+        "NodeKey": node_key(1),
+        "OmitPeers": true,
+        "Hostinfo": {"Hostname": "x".repeat(super::MAX_REQUEST_BYTES)},
+    });
+    let res = a.post("/machine/map", huge).await;
+    assert_eq!(res.status(), 413);
+    let node = server
+        .state
+        .tailnet
+        .plugins()
+        .store
+        .get_node(NodeId(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(node.hostinfo.unwrap()["Hostname"], "node-a");
+}
+
+#[tokio::test]
+async fn logout_removes_the_node() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+
+    let res = a
+        .post(
+            "/machine/register",
+            json!({"NodeKey": node_key(1), "Expiry": "1970-01-01T00:00:01Z"}),
+        )
+        .await;
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["NodeKeyExpired"], true);
+    assert!(
+        server
+            .state
+            .tailnet
+            .plugins()
+            .store
+            .list_nodes()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
