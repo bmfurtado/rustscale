@@ -1,8 +1,9 @@
 name: Code review
 
 # Claude reviews each PR against the reviewer checklist in AGENTS.md and
-# comments its findings. Needs the ANTHROPIC_API_KEY repository secret, the
-# same one the security review uses. The review reads AGENTS.md from the PR
+# comments its findings. Needs the CLAUDE_CODE_OAUTH_TOKEN repository secret
+# (created with `claude setup-token` on a Claude subscription), the same one
+# the security review uses. The review reads AGENTS.md from the PR
 # itself and PR text can steer the model, so only run it on trusted PRs: keep
 # "Require approval for all external contributors" on once the repository is
 # public.
@@ -23,23 +24,27 @@ concurrency:
 jobs:
   review:
     runs-on: ubuntu-latest
-    # Skip cleanly until the secret exists, and never for fork PRs.
+    # Never for fork PRs, which get no secrets.
     if: github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - name: Check for API key
-        id: key
+      - name: Check for the Claude token
         env:
-          KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: echo "present=$([ -n "$KEY" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-      # Pinned to a commit (v1.0.298): this action receives an API key and PR
-      # write access.
+          KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -z "$KEY" ]; then
+            # Fail rather than skip: a green job would look as if the review
+            # ran and found nothing.
+            echo "::error title=Claude code review did not run::The CLAUDE_CODE_OAUTH_TOKEN repository secret is not set."
+            exit 1
+          fi
+      # Pinned to a commit (v1.0.298): this action receives the Claude token
+      # and PR write access.
       - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23
-        if: steps.key.outputs.present == 'true'
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # The workflow token is enough to comment, so the Claude GitHub App
           # does not have to be installed on the repository.
           github_token: ${{ secrets.GITHUB_TOKEN }}

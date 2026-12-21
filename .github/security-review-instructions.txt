@@ -21,7 +21,7 @@ Pay particular attention to:
 5. Secrets: private keys, auth keys and API keys must never be logged, returned
    by list endpoints, or stored unhashed where a hash would do.
 
-Unlike the default filter, report denial-of-service issues that an
+Also report denial-of-service issues that an
 unauthenticated client can trigger on the Noise or registration endpoints
 (unbounded allocation from attacker-controlled lengths, missing timeouts).
 Code under crates/rustscale-harness and xtask is test tooling and lower priority.
