@@ -1,0 +1,51 @@
+# 0003: SQLite storage through rusqlite, one crate per database
+
+Status: proposed (2026-12-21)
+
+## Decision
+
+`rustscale-store-sqlite` implements `Store` on a SQLite file and is the
+default backend. `memory` remains for tests.
+
+- **rusqlite with bundled SQLite**, not an async driver or an ORM. The
+  server compiles in a known SQLite version and needs nothing installed.
+  SQLite itself is C: it is the one place the server's state depends on
+  memory-unsafe code, accepted because no Rust-native embedded database is
+  as proven. All use goes through rusqlite's safe API.
+- **One connection behind a mutex, run on tokio's blocking pool.** A
+  control server writes rarely (registrations, endpoint changes) and reads
+  small tables, so serialising every operation costs little and removes a
+  class of locking bugs. If reads ever contend, add read-only connections;
+  WAL mode already allows it.
+- **WAL with `synchronous = FULL`.** An acknowledged change, such as a
+  spent single-use key, survives power loss. Headscale's default is the
+  faster `NORMAL`, which can lose the last transactions; revisit if write
+  latency shows up in profiles.
+- **Plain SQL, forward-only migrations.** `schema.rs` holds an append-only
+  list of scripts; `PRAGMA user_version` counts how many have run. Each
+  runs in a transaction. A database from a newer rustscale is refused
+  rather than guessed at. There are no down-migrations: roll back by
+  restoring a backup.
+- **Encoding.** Keys are 32-byte blobs, times are integer nanoseconds
+  since the Unix epoch, and tags, endpoints and Hostinfo are JSON text.
+  Tables are `STRICT`, ids are `AUTOINCREMENT` so a deleted node's id is
+  never reused, and foreign keys are enforced.
+- **The file is created with mode 0600.** It holds pre-auth key hashes
+  and everything about the tailnet.
+- **One crate per database.** Postgres will be its own `Store` crate with
+  its own SQL, not a second dialect behind a shared query layer. The two
+  share only the trait and its conformance suite.
+
+## Every store passes the same suite
+
+`rustscale_plugin_api::testing::store` (feature `testing`) holds what any
+`Store` must do. Each backend calls every function of the suite from its
+own tests, so the in-memory store used by most tests cannot drift from
+the one used in production, and third-party stores can hold themselves to
+the same behaviour.
+
+## Not decided here
+
+- Moving data between backends (memory or Headscale's database to
+  SQLite, SQLite to Postgres).
+- Backups. For now: stop the server, or use `sqlite3 db.sqlite ".backup"`.

@@ -118,7 +118,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
     let state = AppState {
-        tailnet: rustscale_server::build_tailnet(&config),
+        tailnet: rustscale_server::build_tailnet(&config)?,
         control_key: Arc::new(control_key),
     };
 

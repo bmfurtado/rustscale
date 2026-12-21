@@ -1,0 +1,143 @@
+use std::sync::Arc;
+
+use rustscale_plugin_api::testing::store as suite;
+
+use super::*;
+
+fn store() -> SqliteStore {
+    SqliteStore::in_memory().unwrap()
+}
+
+#[tokio::test]
+async fn users_get_sequential_ids_and_unique_names() {
+    suite::users_get_sequential_ids_and_unique_names(&store()).await;
+}
+
+#[tokio::test]
+async fn node_lifecycle() {
+    suite::node_lifecycle(&store()).await;
+}
+
+#[tokio::test]
+async fn node_fields_round_trip() {
+    suite::node_fields_round_trip(&store()).await;
+}
+
+#[tokio::test]
+async fn node_creation_validates_user_and_machine_key() {
+    suite::node_creation_validates_user_and_machine_key(&store()).await;
+}
+
+#[tokio::test]
+async fn node_ids_are_never_reused() {
+    suite::node_ids_are_never_reused(&store()).await;
+}
+
+#[tokio::test]
+async fn auth_key_lifecycle() {
+    suite::auth_key_lifecycle(&store()).await;
+}
+
+#[tokio::test]
+async fn auth_key_can_be_marked_used_only_once() {
+    suite::auth_key_can_be_marked_used_only_once(&store()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_use_of_a_key_has_one_winner() {
+    suite::concurrent_use_of_a_key_has_one_winner(Arc::new(store())).await;
+}
+
+#[tokio::test]
+async fn state_survives_reopening_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+
+    let store = SqliteStore::open(&path).unwrap();
+    let alice = store.create_user("alice").await.unwrap();
+    let node = store
+        .create_node(suite::new_node(alice.id, 1))
+        .await
+        .unwrap();
+    let deleted = store
+        .create_node(suite::new_node(alice.id, 2))
+        .await
+        .unwrap();
+    store.delete_node(deleted.id).await.unwrap();
+    let key = store
+        .create_auth_key(suite::new_key(alice.id, "abc"))
+        .await
+        .unwrap();
+    assert!(store.mark_auth_key_used(key.id).await.unwrap());
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(store.list_users().await.unwrap(), vec![alice.clone()]);
+    assert_eq!(store.list_nodes().await.unwrap(), vec![node]);
+    // A spent key stays spent, and ids keep counting from where they were.
+    assert!(!store.mark_auth_key_used(key.id).await.unwrap());
+    let next = store
+        .create_node(suite::new_node(alice.id, 3))
+        .await
+        .unwrap();
+    assert!(next.id > deleted.id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn database_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    store.create_user("alice").await.unwrap();
+
+    let mut checked = 0;
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{:?}", entry.file_name());
+        checked += 1;
+    }
+    assert!(checked >= 2, "expected the database and its WAL");
+}
+
+#[tokio::test]
+async fn open_fails_cleanly_on_a_bad_path_or_file() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(SqliteStore::open(&dir.path().join("missing").join("db.sqlite")).is_err());
+
+    let garbage = dir.path().join("garbage.sqlite");
+    std::fs::write(&garbage, b"this is not a database, just some bytes").unwrap();
+    assert!(SqliteStore::open(&garbage).is_err());
+}
+
+#[tokio::test]
+async fn rows_cannot_reference_missing_users() {
+    // The trait methods check the user first; this checks the schema
+    // itself refuses, so no other writer can create orphans either.
+    let store = store();
+    let result = store
+        .with(|conn| {
+            conn.execute(
+                "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, \
+                 used, tags, created_at) VALUES ('p', zeroblob(32), 42, 0, 0, 0, '[]', 0)",
+                [],
+            )
+            .map_err(backend)
+        })
+        .await;
+    assert!(result.is_err());
+}
+
+#[test]
+fn times_round_trip_through_nanoseconds() {
+    let after = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 123_456_789);
+    let before = SystemTime::UNIX_EPOCH - Duration::new(5, 1);
+    for t in [SystemTime::UNIX_EPOCH, after, before] {
+        assert_eq!(from_nanos(to_nanos(t).unwrap()), t);
+    }
+    let far = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX) * 1000);
+    assert!(matches!(to_nanos(far), Err(PluginError::Invalid(_))));
+}

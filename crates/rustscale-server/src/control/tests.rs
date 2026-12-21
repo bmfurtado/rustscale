@@ -27,9 +27,11 @@ struct Server {
 }
 
 async fn server() -> Server {
-    let config = Config::from_toml(r#"server_url = "http://localhost""#).unwrap();
+    let config =
+        Config::from_toml("server_url = \"http://localhost\"\n[store]\nbackend = \"memory\"")
+            .unwrap();
     let state = AppState {
-        tailnet: build_tailnet(&config),
+        tailnet: build_tailnet(&config).unwrap(),
         control_key: Arc::new(ControlKey::generate().unwrap()),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -316,7 +318,9 @@ async fn register_refusals_are_reported_in_the_error_field() {
     assert!(!res["Error"].as_str().unwrap().is_empty(), "{res}");
     assert_eq!(res["MachineAuthorized"], false);
 
-    let forged = format!("{}0", &key[..key.len() - 1]);
+    // The real key with its last hex digit changed.
+    let last = if key.ends_with('0') { '1' } else { '0' };
+    let forged = format!("{}{last}", &key[..key.len() - 1]);
     let res = a.register(1, "a", Some(&forged)).await;
     assert!(!res["Error"].as_str().unwrap().is_empty(), "{res}");
 

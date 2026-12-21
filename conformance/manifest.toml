@@ -391,7 +391,15 @@ id = "storage.sqlite"
 area = "storage"
 source = "headscale"
 description = "SQLite storage"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::nodes_survive_a_server_restart",
+    "rustscale-store-sqlite::state_survives_reopening_the_file",
+    "rustscale-store-sqlite::node_fields_round_trip",
+    "rustscale-store-sqlite::concurrent_use_of_a_key_has_one_winner",
+    "rustscale-store-sqlite::migrations_apply_once_and_in_order",
+    "rustscale-store-sqlite::newer_database_is_refused",
+]
 
 [[feature]]
 id = "storage.postgres"

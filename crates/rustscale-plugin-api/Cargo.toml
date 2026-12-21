@@ -13,6 +13,11 @@ rustscale-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+
+[features]
+# Conformance suites that plugin crates run against their implementations.
+testing = ["dep:tokio"]
 
 [lints]
 workspace = true

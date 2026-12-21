@@ -23,6 +23,9 @@ mod policy;
 mod posture;
 mod store;
 
+#[cfg(feature = "testing")]
+pub mod testing;
+
 pub use async_trait::async_trait;
 
 pub use auth::{AuthDecision, AuthProvider, Grant, RegistrationRequest};

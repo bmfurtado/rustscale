@@ -27,6 +27,7 @@ rustscale-core.workspace = true
 rustscale-noise.workspace = true
 rustscale-plugin-api.workspace = true
 rustscale-store-memory.workspace = true
+rustscale-store-sqlite.workspace = true
 rustscale-types.workspace = true
 ruzstd.workspace = true
 serde.workspace = true
