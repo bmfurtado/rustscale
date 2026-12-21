@@ -16,7 +16,8 @@ noise_private_key_path = "/var/lib/rustscale/noise_private.key"
 # open it administers the server; it is created with mode 0660.
 admin_socket = "/var/run/rustscale/rustscale.sock"
 
-# Address ranges nodes are allocated from.
+# Address ranges nodes are allocated from. They must lie inside the ranges
+# shown here: Tailscale clients accept no other tailnet addresses.
 [prefixes]
 v4 = "100.64.0.0/10"
 v6 = "fd7a:115c:a1e0::/48"
