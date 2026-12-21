@@ -318,7 +318,9 @@ async fn register_refusals_are_reported_in_the_error_field() {
     assert!(!res["Error"].as_str().unwrap().is_empty(), "{res}");
     assert_eq!(res["MachineAuthorized"], false);
 
-    let forged = format!("{}0", &key[..key.len() - 1]);
+    // The real key with its last hex digit changed.
+    let last = if key.ends_with('0') { '1' } else { '0' };
+    let forged = format!("{}{last}", &key[..key.len() - 1]);
     let res = a.register(1, "a", Some(&forged)).await;
     assert!(!res["Error"].as_str().unwrap().is_empty(), "{res}");
 
