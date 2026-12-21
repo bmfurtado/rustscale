@@ -26,7 +26,16 @@ jobs:
         id: key
         env:
           KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: echo "present=$([ -n "$KEY" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            # Make the skip visible: without this the job is green and looks
+            # as if the review ran and found nothing.
+            echo "::warning title=Claude security review skipped::The ANTHROPIC_API_KEY repository secret is not set, so no review ran."
+            echo "Claude security review skipped: the \`ANTHROPIC_API_KEY\` repository secret is not set." >> "$GITHUB_STEP_SUMMARY"
+          fi
       # Pinned to a commit: this action receives an API key and PR write access.
       - uses: anthropics/claude-code-security-review@0c6a49f1fa56a1d472575da86a94dbc1edb78eda
         if: steps.key.outputs.present == 'true'
