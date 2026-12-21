@@ -1,0 +1,32 @@
+[package]
+name = "rustscale-server"
+description = "The rustscale control server binary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rustscale"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+rustscale-core.workspace = true
+rustscale-plugin-api.workspace = true
+rustscale-store-memory.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rustscale-harness.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, unit tests, conformance manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # rust-toolchain.toml pins the version; this installs it with components.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Coverage manifest (testing layer 4)
+        run: cargo xtask conformance --markdown compatibility.md
+      - run: cat compatibility.md >> "$GITHUB_STEP_SUMMARY"
+
+  deny:
+    name: licenses and advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  integration:
+    name: real clients (tailscale ${{ matrix.tailscale }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # TODO(#10): add pinned older releases once the support window is decided.
+        tailscale: [stable, unstable]
+    env:
+      RUSTSCALE_TS_VERSION: ${{ matrix.tailscale }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: docker pull tailscale/tailscale:${{ matrix.tailscale }}
+      - name: Harness against reference Headscale, then rustscale smoke test
+        run: cargo test -p rustscale-harness -p rustscale-server -- --ignored --test-threads=2

@@ -1,0 +1,18 @@
+[package]
+name = "rustscale-store-memory"
+description = "In-memory Store for rustscale, for tests and ephemeral setups"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustscale-plugin-api.workspace = true
+rustscale-types.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

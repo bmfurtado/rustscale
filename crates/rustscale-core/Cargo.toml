@@ -1,0 +1,20 @@
+[package]
+name = "rustscale-core"
+description = "Tailnet state and netmap building for rustscale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustscale-plugin-api.workspace = true
+rustscale-types.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rustscale-store-memory.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,37 @@
+//! Conformance harness (testing-strategy layers 1 and 2).
+//!
+//! Runs official, unmodified `tailscaled` clients in Docker containers and
+//! points them at a control server: either rustscale, running as a local
+//! process, or a reference Headscale in a container. Tests then assert on
+//! what users and tools observe (`tailscale status`, `tailscale ping`).
+//!
+//! The harness drives the `docker` CLI directly rather than a Docker API
+//! client, to keep its dependencies small and its behaviour easy to
+//! reproduce by hand.
+//!
+//! Environment variables:
+//! - `RUSTSCALE_TS_VERSION`: Tailscale image tag (default `stable`).
+//! - `RUSTSCALE_HEADSCALE_IMAGE`: reference Headscale image.
+
+mod docker;
+mod headscale;
+mod rustscale;
+mod tailscale;
+
+pub use docker::{Container, Network, docker_available, unique_name};
+pub use headscale::Headscale;
+pub use rustscale::RustscaleProcess;
+pub use tailscale::{TailscaleNode, UpOutcome, tailscale_version};
+
+/// Skip a test with a message when Docker is not reachable. Integration tests
+/// are `#[ignore]`d by default and run explicitly in CI, but this keeps a
+/// local `--ignored` run from failing confusingly.
+#[macro_export]
+macro_rules! require_docker {
+    () => {
+        if !$crate::docker_available() {
+            eprintln!("skipping: docker is not available");
+            return;
+        }
+    };
+}

@@ -1,0 +1,27 @@
+Project context: rustscale is a Tailscale-compatible control server in Rust. It
+decides which devices may join a private network and what each device may reach,
+so authentication and policy bugs are the highest-impact class of issue.
+
+Pay particular attention to:
+
+1. TS2021 Noise handshake and transport (Noise_IK_25519_ChaChaPoly_BLAKE2s, then
+   HTTP/2 inside the channel): static key handling, nonce reuse or overflow,
+   accepting messages before the handshake completes, mixing up machine keys and
+   node keys, and trusting identity claims that do not come from the handshake.
+2. Authentication providers (pre-auth keys, OIDC, OAuth clients for API v2):
+   key comparison in constant time, expiry and single-use enforcement, reusable
+   keys, OIDC state/nonce/issuer/audience validation, and the provider chain in
+   rustscale-core falling through to "authorized" by mistake.
+3. Authorization in API v2 and admin endpoints: tailnet scoping, OAuth scopes,
+   tag ownership (a credential must not mint tags it does not own), and
+   insecure direct object references on device and key ids.
+4. Policy engine (ACLs, grants, tags, SSH rules): any change that can widen the
+   packet filter or peer visibility, e.g. wrong default-allow, tag/user
+   confusion, CIDR or port-range parsing errors, autogroup expansion.
+5. Secrets: private keys, auth keys and API keys must never be logged, returned
+   by list endpoints, or stored unhashed where a hash would do.
+
+Unlike the default filter, report denial-of-service issues that an
+unauthenticated client can trigger on the Noise or registration endpoints
+(unbounded allocation from attacker-controlled lengths, missing timeouts).
+Code under crates/rustscale-harness and xtask is test tooling and lower priority.
