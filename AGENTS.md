@@ -1,0 +1,77 @@
+# Guide for agents (and humans) working on rustscale
+
+rustscale is developed with heavy AI assistance. This file is for any coding
+agent writing or reviewing changes here. `CLAUDE.md` imports it, so there is
+one source of truth.
+
+## Orientation
+
+- Read `README.md` for the layout, `docs/testing.md` for how conformance is
+  checked, and `docs/decisions/` before changing anything those notes cover.
+- Plugin seams are traits in `crates/rustscale-plugin-api`. The core
+  (`crates/rustscale-core`) only talks to plugins through them.
+- Open work is tracked in GitHub issues and marked in code as
+  `TODO(#<issue>)`.
+
+## Commands
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo xtask conformance
+cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker
+```
+
+Run the first four before every push, and the Docker tests when you touch
+anything a Tailscale client can observe.
+
+## Rules for authors
+
+- Before claiming a feature works, add or update its entry in
+  `conformance/manifest.toml` with the tests that prove it, and run
+  `cargo xtask conformance`.
+- Check behaviour visible to Tailscale clients against official clients
+  through `crates/rustscale-harness`, not only against our own unit tests.
+  Where Headscale implements the feature, compare against it.
+- Never weaken, skip or `#[ignore]` a test to get CI green. Integration
+  tests are ignored by default only because they need Docker; CI runs them.
+- Design decisions with real trade-offs go in `docs/decisions/` as a short
+  proposed note, and are discussed with the maintainer before code depends
+  on them.
+- Never copy code from projects with incompatible licenses (see
+  `docs/decisions/0001-language-and-license.md`). Porting from Headscale
+  (BSD-3-Clause) is fine with attribution in the file header.
+- `unsafe` is forbidden workspace-wide. New dependencies must pass
+  `cargo deny check`; prefer well-maintained crates and say why one is
+  needed in the PR.
+- Don't refer to project plan phases or steps in code, comments, commit
+  messages or docs. Unfinished work gets a GitHub issue and a
+  `TODO(#<issue>)` comment where it belongs.
+- PRs are squash-merged with the PR title and commit messages, so write
+  both as permanent history: what changed and why, no review chatter.
+
+## Rules for reviewers
+
+Check, in this order:
+
+1. **Claims match evidence.** Every manifest entry moved to `partial` or
+   `implemented` names tests that actually exercise the behaviour through
+   an official client or a trait-level test, not a test that only runs the
+   code. A green CI run with the Docker jobs skipped proves nothing about
+   client behaviour.
+2. **Security-sensitive paths.** Noise handshake and transport, auth
+   providers, API authorization (tailnet scoping, tag ownership), the
+   policy engine, and anything handling keys. Look for widened access,
+   trust in client-supplied identity, missing expiry checks, and secrets in
+   logs. `.github/security-review-instructions.txt` has the full list.
+3. **Plugin boundaries.** The core must not depend on a concrete plugin
+   crate. Trait changes are API changes: they need a reason in the PR and,
+   if they are trade-offs, a decision note.
+4. **Tests weren't weakened.** Deleted or loosened assertions, new
+   `#[ignore]`, or widened timeouts need an explanation.
+5. **Licensing and provenance.** No code from noncommercial or otherwise
+   incompatible sources; Headscale ports carry attribution.
+
+Report a finding with the file and line, what goes wrong, and how to fix it.
+Don't comment on formatting or lint issues; CI enforces those.

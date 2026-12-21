@@ -26,6 +26,7 @@ rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance`: checks the manifest |
 | `docs/decisions` | Design decisions and their reasons |
+| `AGENTS.md` | Rules for coding agents writing or reviewing changes |
 
 ## Development
 

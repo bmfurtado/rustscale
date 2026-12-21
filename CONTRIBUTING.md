@@ -6,7 +6,7 @@
   directly. PRs are squash-merged, so each lands as one commit.
 - CI must be green: fmt, clippy, unit tests, the conformance manifest,
   `cargo-deny`, and the Docker integration tests.
-- See [CLAUDE.md](CLAUDE.md) for the rules that keep AI-assisted changes
+- See [AGENTS.md](AGENTS.md) for the rules that keep AI-assisted changes
   honest; they apply to human contributors too.
 
 ## Signed commits
