@@ -1,0 +1,131 @@
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use anyhow::{Context, bail};
+
+/// Whether `docker info` succeeds.
+pub fn docker_available() -> bool {
+    Command::new("docker")
+        .arg("info")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A name unique to this process and call, so parallel tests don't collide.
+pub fn unique_name(role: &str) -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("rsh-{}-{n}-{role}", std::process::id())
+}
+
+/// Run `docker <args>`; error if it exits non-zero.
+pub(crate) fn docker<I, S>(args: I) -> anyhow::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let out = docker_unchecked(args)?;
+    if !out.status.success() {
+        bail!(
+            "docker failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out)
+}
+
+/// Run `docker <args>` and return its output whatever the exit code.
+pub(crate) fn docker_unchecked<I, S>(args: I) -> anyhow::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    Command::new("docker")
+        .args(args)
+        .output()
+        .context("running docker")
+}
+
+/// A Docker bridge network, removed on drop.
+#[derive(Debug)]
+pub struct Network {
+    name: String,
+}
+
+impl Network {
+    pub fn create() -> anyhow::Result<Self> {
+        let name = unique_name("net");
+        docker(["network", "create", &name])?;
+        Ok(Self { name })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        let _ = docker_unchecked(["network", "rm", &self.name]);
+    }
+}
+
+/// A running container, force-removed on drop.
+#[derive(Debug)]
+pub struct Container {
+    name: String,
+}
+
+impl Container {
+    /// `docker run -d --name <name> <args>`.
+    pub fn run(name: String, args: &[&str]) -> anyhow::Result<Self> {
+        let mut full = vec!["run", "-d", "--name", &name];
+        full.extend_from_slice(args);
+        docker(&full)?;
+        Ok(Self { name })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `docker exec`, returning the output whatever the exit code.
+    pub fn exec(&self, cmd: &[&str]) -> anyhow::Result<Output> {
+        let mut full = vec!["exec", &self.name];
+        full.extend_from_slice(cmd);
+        docker_unchecked(&full)
+    }
+
+    /// `docker exec`, failing on a non-zero exit code.
+    pub fn exec_ok(&self, cmd: &[&str]) -> anyhow::Result<String> {
+        let out = self.exec(cmd)?;
+        if !out.status.success() {
+            bail!(
+                "{:?} in {} failed: {}{}",
+                cmd,
+                self.name,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    pub fn logs(&self) -> String {
+        docker_unchecked(["logs", &self.name])
+            .map(|o| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        let _ = docker_unchecked(["rm", "-f", &self.name]);
+    }
+}

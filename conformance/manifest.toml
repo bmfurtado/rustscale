@@ -1,0 +1,434 @@
+# Conformance manifest: testing-strategy layer 4.
+# Every feature rustscale aims to support. `cargo xtask conformance` fails if an
+# entry marked partial or implemented has no tests, or names a test that does not exist.
+# Tests are written `crate-name::test_fn_name`.
+
+[[feature]]
+id = "server.health"
+area = "server"
+source = "headscale"
+description = "Health endpoint"
+status = "partial"
+tests = ["rustscale-server::health_returns_ok"]
+
+[[feature]]
+id = "cli.configtest"
+area = "cli"
+source = "headscale"
+description = "Validate the config file (`configtest`)"
+status = "partial"
+tests = ["rustscale-server::minimal_config_uses_defaults", "rustscale-server::unknown_keys_are_rejected"]
+
+[[feature]]
+id = "protocol.client-reaches-server"
+area = "protocol"
+source = "tailscale-client"
+description = "Official client contacts the server"
+status = "partial"
+tests = ["rustscale-server::official_client_reaches_server_and_requests_noise_key"]
+
+[[feature]]
+id = "protocol.ts2021"
+area = "protocol"
+source = "tailscale-client"
+description = "TS2021 Noise transport (`/key`, `/ts2021`)"
+status = "planned"
+
+[[feature]]
+id = "protocol.register-authkey"
+area = "protocol"
+source = "tailscale-client"
+description = "Register a node with a pre-auth key"
+status = "planned"
+
+[[feature]]
+id = "protocol.register-interactive"
+area = "protocol"
+source = "tailscale-client"
+description = "Interactive registration via login URL"
+status = "planned"
+
+[[feature]]
+id = "protocol.map-stream"
+area = "protocol"
+source = "tailscale-client"
+description = "Streaming network map updates"
+status = "planned"
+
+[[feature]]
+id = "protocol.derp-map"
+area = "protocol"
+source = "tailscale-client"
+description = "DERP map delivery"
+status = "planned"
+
+[[feature]]
+id = "protocol.ephemeral"
+area = "protocol"
+source = "headscale"
+description = "Ephemeral nodes removed after inactivity"
+status = "planned"
+
+[[feature]]
+id = "protocol.key-expiry"
+area = "protocol"
+source = "headscale"
+description = "Node key expiry and re-authentication"
+status = "planned"
+
+[[feature]]
+id = "cli.users.create"
+area = "users"
+source = "headscale"
+description = "Create a user"
+status = "planned"
+
+[[feature]]
+id = "cli.users.destroy"
+area = "users"
+source = "headscale"
+description = "Delete a user"
+status = "planned"
+
+[[feature]]
+id = "cli.users.list"
+area = "users"
+source = "headscale"
+description = "List users"
+status = "planned"
+
+[[feature]]
+id = "cli.users.rename"
+area = "users"
+source = "headscale"
+description = "Rename a user"
+status = "planned"
+
+[[feature]]
+id = "cli.nodes.approve-routes"
+area = "nodes"
+source = "headscale"
+description = "Approve advertised routes"
+status = "planned"
+
+[[feature]]
+id = "cli.nodes.backfillips"
+area = "nodes"
+source = "headscale"
+description = "Backfill missing node IPs"
+status = "planned"
+
+[[feature]]
+id = "cli.nodes.delete"
+area = "nodes"
+source = "headscale"
+description = "Delete a node"
+status = "planned"
+
+[[feature]]
+id = "cli.nodes.expire"
+area = "nodes"
+source = "headscale"
+description = "Expire (log out) a node"
+status = "planned"
+
+[[feature]]
+id = "cli.nodes.list"
+area = "nodes"
+source = "headscale"
+description = "List nodes"
+status = "planned"
+
+[[feature]]
+id = "cli.nodes.list-routes"
+area = "nodes"
+source = "headscale"
+description = "List advertised and approved routes"
+status = "planned"
+
+[[feature]]
+id = "cli.nodes.rename"
+area = "nodes"
+source = "headscale"
+description = "Rename a node"
+status = "planned"
+
+[[feature]]
+id = "cli.nodes.tag"
+area = "nodes"
+source = "headscale"
+description = "Set node tags"
+status = "planned"
+
+[[feature]]
+id = "cli.preauthkeys.create"
+area = "auth-keys"
+source = "headscale"
+description = "Create a pre-auth key"
+status = "planned"
+
+[[feature]]
+id = "cli.preauthkeys.delete"
+area = "auth-keys"
+source = "headscale"
+description = "Delete a pre-auth key"
+status = "planned"
+
+[[feature]]
+id = "cli.preauthkeys.expire"
+area = "auth-keys"
+source = "headscale"
+description = "Expire a pre-auth key"
+status = "planned"
+
+[[feature]]
+id = "cli.preauthkeys.list"
+area = "auth-keys"
+source = "headscale"
+description = "List pre-auth keys"
+status = "planned"
+
+[[feature]]
+id = "cli.apikeys.create"
+area = "api-keys"
+source = "headscale"
+description = "Create an API key"
+status = "planned"
+
+[[feature]]
+id = "cli.apikeys.delete"
+area = "api-keys"
+source = "headscale"
+description = "Delete an API key"
+status = "planned"
+
+[[feature]]
+id = "cli.apikeys.expire"
+area = "api-keys"
+source = "headscale"
+description = "Expire an API key"
+status = "planned"
+
+[[feature]]
+id = "cli.apikeys.list"
+area = "api-keys"
+source = "headscale"
+description = "List API keys"
+status = "planned"
+
+[[feature]]
+id = "cli.policy.check"
+area = "policy"
+source = "headscale"
+description = "Check a policy file"
+status = "planned"
+
+[[feature]]
+id = "cli.policy.get"
+area = "policy"
+source = "headscale"
+description = "Print the current policy"
+status = "planned"
+
+[[feature]]
+id = "cli.policy.set"
+area = "policy"
+source = "headscale"
+description = "Replace the policy"
+status = "planned"
+
+[[feature]]
+id = "auth.oidc"
+area = "auth"
+source = "headscale"
+description = "OIDC login"
+status = "planned"
+
+[[feature]]
+id = "policy.acls"
+area = "policy"
+source = "headscale"
+description = "ACL rules compiled to packet filters"
+status = "planned"
+
+[[feature]]
+id = "policy.grants"
+area = "policy"
+source = "headscale"
+description = "Grants syntax"
+status = "planned"
+
+[[feature]]
+id = "policy.tags"
+area = "policy"
+source = "headscale"
+description = "Tag owners and tagged nodes"
+status = "planned"
+
+[[feature]]
+id = "policy.ssh"
+area = "policy"
+source = "headscale"
+description = "Tailscale SSH rules"
+status = "planned"
+
+[[feature]]
+id = "policy.autoapprovers"
+area = "policy"
+source = "headscale"
+description = "Auto-approvers for routes and exit nodes"
+status = "planned"
+
+[[feature]]
+id = "dns.magicdns"
+area = "dns"
+source = "headscale"
+description = "MagicDNS names"
+status = "planned"
+
+[[feature]]
+id = "dns.nameservers"
+area = "dns"
+source = "headscale"
+description = "Global and split nameservers"
+status = "planned"
+
+[[feature]]
+id = "dns.extra-records"
+area = "dns"
+source = "headscale"
+description = "Extra DNS records"
+status = "planned"
+
+[[feature]]
+id = "routes.subnet"
+area = "routes"
+source = "headscale"
+description = "Subnet routers"
+status = "planned"
+
+[[feature]]
+id = "routes.exit-node"
+area = "routes"
+source = "headscale"
+description = "Exit nodes"
+status = "planned"
+
+[[feature]]
+id = "routes.ha"
+area = "routes"
+source = "headscale"
+description = "High-availability subnet routes"
+status = "planned"
+
+[[feature]]
+id = "derp.embedded"
+area = "derp"
+source = "headscale"
+description = "Embedded DERP relay and STUN"
+status = "planned"
+
+[[feature]]
+id = "derp.urls"
+area = "derp"
+source = "headscale"
+description = "DERP maps fetched from URLs"
+status = "planned"
+
+[[feature]]
+id = "storage.sqlite"
+area = "storage"
+source = "headscale"
+description = "SQLite storage"
+status = "planned"
+
+[[feature]]
+id = "storage.postgres"
+area = "storage"
+source = "headscale"
+description = "Postgres storage"
+status = "planned"
+
+[[feature]]
+id = "server.tls-acme"
+area = "server"
+source = "headscale"
+description = "TLS with ACME (Let's Encrypt)"
+status = "planned"
+
+[[feature]]
+id = "server.metrics"
+area = "server"
+source = "headscale"
+description = "Prometheus metrics"
+status = "planned"
+
+[[feature]]
+id = "server.taildrop"
+area = "server"
+source = "headscale"
+description = "Taildrop file sharing"
+status = "planned"
+
+[[feature]]
+id = "api.oauth-token"
+area = "api-v2"
+source = "tailscale-api"
+description = "OAuth client-credentials token (`POST /api/v2/oauth/token`)"
+status = "planned"
+
+[[feature]]
+id = "api.keys.create"
+area = "api-v2"
+source = "tailscale-api"
+description = "Create auth keys with tags (`POST /api/v2/tailnet/{tailnet}/keys`)"
+status = "planned"
+
+[[feature]]
+id = "api.devices.list"
+area = "api-v2"
+source = "tailscale-api"
+description = "List devices (`GET /api/v2/tailnet/{tailnet}/devices`)"
+status = "planned"
+
+[[feature]]
+id = "api.device.delete"
+area = "api-v2"
+source = "tailscale-api"
+description = "Delete a device (`DELETE /api/v2/device/{id}`)"
+status = "planned"
+
+[[feature]]
+id = "api.device.tags"
+area = "api-v2"
+source = "tailscale-api"
+description = "Set device tags (`POST /api/v2/device/{id}/tags`)"
+status = "planned"
+
+[[feature]]
+id = "api.k8s-operator-e2e"
+area = "api-v2"
+source = "tailscale-api"
+description = "Official Kubernetes operator exposes a Service on the tailnet"
+status = "planned"
+
+[[feature]]
+id = "ext.web-ui"
+area = "web-ui"
+source = "rustscale"
+description = "Web admin UI"
+status = "planned"
+
+[[feature]]
+id = "ext.mullvad-exit-nodes"
+area = "exit-providers"
+source = "rustscale"
+description = "Mullvad servers as exit nodes"
+status = "planned"
+
+[[feature]]
+id = "ext.posture-checks"
+area = "posture"
+source = "rustscale"
+description = "Device posture conditions in policy"
+status = "planned"

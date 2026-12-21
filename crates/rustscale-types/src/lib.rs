@@ -1,0 +1,16 @@
+//! Shared domain types for rustscale.
+//!
+//! These types are the vocabulary shared by the core, the plugin API and the
+//! front ends. They deliberately carry no behaviour beyond parsing and
+//! formatting, so that plugin crates can depend on them without pulling in
+//! the rest of the server.
+
+mod derp;
+mod keys;
+mod node;
+mod policy;
+
+pub use derp::{DerpMap, DerpNode, DerpRegion};
+pub use keys::{KeyParseError, MachineKey, NodeKey};
+pub use node::{Node, NodeId, User, UserId};
+pub use policy::{FilterRule, PortRange};

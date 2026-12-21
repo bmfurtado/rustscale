@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97"
+license = "BSD-3-Clause"
+repository = "https://github.com/bmfurtado/rustscale"
+
+[workspace.dependencies]
+rustscale-types = { path = "crates/rustscale-types", version = "0.0.1" }
+rustscale-plugin-api = { path = "crates/rustscale-plugin-api", version = "0.0.1" }
+rustscale-store-memory = { path = "crates/rustscale-store-memory", version = "0.0.1" }
+rustscale-core = { path = "crates/rustscale-core", version = "0.0.1" }
+rustscale-harness = { path = "crates/rustscale-harness", version = "0.0.1" }
+
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+ipnet = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+toml = "0.9"
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

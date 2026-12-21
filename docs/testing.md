@@ -1,0 +1,25 @@
+# Testing strategy
+
+Conformance means no official Tailscale client or tool can tell rustscale
+apart from Headscale, or from Tailscale's own API where Headscale has no
+equivalent. Five layers check this.
+
+1. **Real-client scenarios.** Official `tailscaled` containers, across a
+   version matrix, against our server. Assert only on what users observe.
+   `crates/rustscale-harness`. Scenarios get ported from Headscale's
+   `integration/` suite.
+2. **Differential testing against Headscale.** The harness runs a pinned
+   Headscale (`headscale_two_nodes_register_and_ping` proves the harness
+   against it). Planned: diff normalised netmaps from both servers (#5),
+   and fuzz the policy engine against Headscale's with `proptest` (#6).
+3. **API v2 contracts.** Tailscale's OpenAPI schema, the Kubernetes operator
+   in kind, and the Terraform provider's acceptance tests. Planned (#8).
+4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
+   CLI command, config key and endpoint. `cargo xtask conformance` fails if a
+   feature marked `partial` or `implemented` has no test, or names one that
+   doesn't exist. CI publishes the table in the job summary.
+5. **Test quality.** `cargo-mutants` on core and policy crates, so tests
+   written alongside the code are shown to check behaviour. Planned (#7).
+
+Integration tests are `#[ignore]`d so `cargo test` stays fast and
+Docker-free; CI runs them with `--ignored`.
