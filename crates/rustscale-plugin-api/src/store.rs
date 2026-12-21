@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::SystemTime;
 
-use rustscale_types::{MachineKey, Node, NodeId, NodeKey, User, UserId};
+use rustscale_types::{
+    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
+};
 
 use crate::{PluginResult, async_trait};
 
@@ -12,9 +15,28 @@ pub struct NewNode {
     pub hostname: String,
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
+    pub disco_key: Option<DiscoKey>,
     pub ipv4: Option<Ipv4Addr>,
     pub ipv6: Option<Ipv6Addr>,
     pub tags: BTreeSet<String>,
+    pub endpoints: Vec<SocketAddr>,
+    pub hostinfo: Option<serde_json::Value>,
+    pub ephemeral: bool,
+    pub created_at: SystemTime,
+    pub key_expiry: Option<SystemTime>,
+}
+
+/// Fields needed to create a pre-auth key; the store assigns the id.
+#[derive(Debug, Clone)]
+pub struct NewAuthKey {
+    pub prefix: String,
+    pub secret_hash: [u8; 32],
+    pub user: UserId,
+    pub reusable: bool,
+    pub ephemeral: bool,
+    pub tags: BTreeSet<String>,
+    pub created_at: SystemTime,
+    pub expires_at: Option<SystemTime>,
 }
 
 /// Persistent tailnet state. Implementations: in-memory (tests), SQLite,
@@ -26,6 +48,7 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// Fails with [`crate::PluginError::Conflict`] if the name is taken.
     async fn create_user(&self, name: &str) -> PluginResult<User>;
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>>;
+    async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>>;
     async fn list_users(&self) -> PluginResult<Vec<User>>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the machine key is
@@ -34,7 +57,16 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn update_node(&self, node: Node) -> PluginResult<()>;
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>>;
     async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>>;
+    async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>>;
     async fn list_nodes(&self) -> PluginResult<Vec<Node>>;
     /// Returns whether a node was deleted.
     async fn delete_node(&self, id: NodeId) -> PluginResult<bool>;
+
+    /// Fails with [`crate::PluginError::Conflict`] if the prefix is taken.
+    async fn create_auth_key(&self, key: NewAuthKey) -> PluginResult<AuthKey>;
+    async fn auth_key_by_prefix(&self, prefix: &str) -> PluginResult<Option<AuthKey>>;
+    async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>>;
+    /// Atomically mark a key used. Returns `false` if it was already used,
+    /// so a single-use key can be spent only once even under concurrency.
+    async fn mark_auth_key_used(&self, id: AuthKeyId) -> PluginResult<bool>;
 }

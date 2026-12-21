@@ -1,0 +1,22 @@
+[package]
+name = "rustscale-auth-preauth"
+description = "Pre-auth key authentication for rustscale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+getrandom = "0.3"
+rustscale-plugin-api.workspace = true
+rustscale-types.workspace = true
+sha2 = "0.11"
+subtle = "2"
+
+[dev-dependencies]
+rustscale-store-memory.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

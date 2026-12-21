@@ -8,13 +8,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ipnet.workspace = true
 rustscale-plugin-api.workspace = true
 rustscale-types.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 rustscale-store-memory.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

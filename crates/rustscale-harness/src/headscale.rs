@@ -8,10 +8,10 @@ use anyhow::{Context, bail};
 use crate::docker::{Container, Network, unique_name};
 
 /// Pinned so differential results don't move under us; bump deliberately.
-const DEFAULT_IMAGE: &str = "headscale/headscale:0.29.8";
+pub(crate) const DEFAULT_IMAGE: &str = "headscale/headscale:0.29.8";
 
 const CONFIG: &str = r#"
-server_url: http://headscale:8080
+server_url: http://@HOST@:8080
 listen_addr: 0.0.0.0:8080
 metrics_listen_addr: 127.0.0.1:9090
 grpc_listen_addr: 127.0.0.1:50443
@@ -28,6 +28,7 @@ derp:
     region_name: Embedded
     stun_listen_addr: 0.0.0.0:3478
     private_key_path: /var/lib/headscale/derp_server_private.key
+    verify_clients: @VERIFY@
     automatically_add_embedded_derp_region: true
   urls: []
   paths: []
@@ -49,6 +50,29 @@ policy:
   path: ""
 "#;
 
+/// Headscale config with `host` as its network alias. `verify_clients`
+/// limits the embedded relay to nodes registered with this Headscale.
+pub(crate) fn config(host: &str, verify_clients: bool) -> String {
+    CONFIG
+        .replace("@HOST@", host)
+        .replace("@VERIFY@", &verify_clients.to_string())
+}
+
+pub(crate) fn wait_ready(container: &Container) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if container
+            .exec(&["headscale", "users", "list"])?
+            .status
+            .success()
+        {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(250));
+    }
+    bail!("headscale did not become ready:\n{}", container.logs())
+}
+
 #[derive(Debug)]
 pub struct Headscale {
     container: Container,
@@ -62,7 +86,10 @@ impl Headscale {
         let image =
             std::env::var("RUSTSCALE_HEADSCALE_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
         let config_dir = tempfile::tempdir()?;
-        std::fs::write(config_dir.path().join("config.yaml"), CONFIG)?;
+        std::fs::write(
+            config_dir.path().join("config.yaml"),
+            config("headscale", true),
+        )?;
         let mount = format!("{}:/etc/headscale:ro", config_dir.path().display());
         let container = Container::run(
             unique_name("headscale"),
@@ -81,24 +108,8 @@ impl Headscale {
             container,
             _config_dir: config_dir,
         };
-        hs.wait_ready()?;
+        wait_ready(&hs.container)?;
         Ok(hs)
-    }
-
-    fn wait_ready(&self) -> anyhow::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if self
-                .container
-                .exec(&["headscale", "users", "list"])?
-                .status
-                .success()
-            {
-                return Ok(());
-            }
-            sleep(Duration::from_millis(250));
-        }
-        bail!("headscale did not become ready:\n{}", self.container.logs())
     }
 
     pub fn login_server(&self) -> &'static str {

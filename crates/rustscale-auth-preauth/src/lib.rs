@@ -1,0 +1,244 @@
+//! Pre-auth keys (`tailscale up --authkey`).
+//!
+//! A key looks like `rskey-auth-<prefix>-<secret>`. The prefix is a public
+//! lookup id; only a SHA-256 of the secret is stored, and it is compared in
+//! constant time. The secret is 256 random bits, so a fast hash is enough:
+//! there is nothing to brute-force that a slow hash would protect.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use rustscale_plugin_api::{
+    AuthDecision, AuthProvider, Grant, NewAuthKey, PluginError, PluginResult, RegistrationRequest,
+    Store, async_trait,
+};
+use rustscale_types::{AuthKey, UserId};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+const KEY_PREFIX: &str = "rskey-auth-";
+const PREFIX_LEN: usize = 12;
+
+/// Options for a new key.
+#[derive(Debug, Clone, Default)]
+pub struct KeyOptions {
+    pub reusable: bool,
+    pub ephemeral: bool,
+    pub tags: BTreeSet<String>,
+    pub expires_at: Option<SystemTime>,
+}
+
+/// Create a key for `user`. Returns the full key text, which is shown once
+/// and never stored, and the stored record.
+pub async fn create_key(
+    store: &dyn Store,
+    user: UserId,
+    opts: KeyOptions,
+) -> PluginResult<(String, AuthKey)> {
+    let prefix = random_hex(PREFIX_LEN / 2)?;
+    let secret = random_hex(32)?;
+    let record = store
+        .create_auth_key(NewAuthKey {
+            prefix: prefix.clone(),
+            secret_hash: hash(&secret),
+            user,
+            reusable: opts.reusable,
+            ephemeral: opts.ephemeral,
+            tags: opts.tags,
+            created_at: SystemTime::now(),
+            expires_at: opts.expires_at,
+        })
+        .await?;
+    Ok((format!("{KEY_PREFIX}{prefix}-{secret}"), record))
+}
+
+/// The pre-auth key [`AuthProvider`].
+#[derive(Debug, Clone)]
+pub struct PreAuthKeys {
+    store: Arc<dyn Store>,
+}
+
+impl PreAuthKeys {
+    pub fn new(store: Arc<dyn Store>) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl AuthProvider for PreAuthKeys {
+    fn name(&self) -> &'static str {
+        "preauth"
+    }
+
+    async fn authenticate(&self, request: &RegistrationRequest) -> PluginResult<AuthDecision> {
+        let Some((prefix, secret)) = request.auth_key.as_deref().and_then(parse) else {
+            return Ok(AuthDecision::NotHandled);
+        };
+        let deny = |reason: &str| {
+            Ok(AuthDecision::Denied {
+                reason: reason.to_owned(),
+            })
+        };
+
+        let Some(key) = self.store.auth_key_by_prefix(prefix).await? else {
+            return deny("invalid auth key");
+        };
+        if !bool::from(hash(secret).ct_eq(&key.secret_hash)) {
+            return deny("invalid auth key");
+        }
+        if key.expires_at.is_some_and(|t| t <= SystemTime::now()) {
+            return deny("auth key expired");
+        }
+        if !key.reusable {
+            match self.store.mark_auth_key_used(key.id).await {
+                Ok(true) => {}
+                Ok(false) => return deny("auth key already used"),
+                Err(PluginError::NotFound(_)) => return deny("invalid auth key"),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(AuthDecision::Authorized(Grant {
+            user: key.user,
+            tags: key.tags,
+            ephemeral: key.ephemeral,
+        }))
+    }
+}
+
+fn parse(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix(KEY_PREFIX)?;
+    let (prefix, secret) = rest.split_once('-')?;
+    (prefix.len() == PREFIX_LEN && !secret.is_empty()).then_some((prefix, secret))
+}
+
+fn hash(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+fn random_hex(bytes: usize) -> PluginResult<String> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).map_err(|e| PluginError::Backend {
+        plugin: "preauth",
+        source: e.to_string().into(),
+    })?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use rustscale_store_memory::MemoryStore;
+    use rustscale_types::{MachineKey, NodeKey};
+
+    use super::*;
+
+    fn request(key: Option<&str>) -> RegistrationRequest {
+        RegistrationRequest {
+            machine_key: MachineKey::from_bytes([1; 32]),
+            node_key: NodeKey::from_bytes([2; 32]),
+            hostname: "laptop".into(),
+            auth_key: key.map(str::to_owned),
+        }
+    }
+
+    async fn setup() -> (Arc<dyn Store>, PreAuthKeys, UserId) {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let user = store.create_user("alice").await.unwrap().id;
+        (store.clone(), PreAuthKeys::new(store), user)
+    }
+
+    #[tokio::test]
+    async fn single_use_key_works_once() {
+        let (store, auth, user) = setup().await;
+        let (text, record) = create_key(&*store, user, KeyOptions::default())
+            .await
+            .unwrap();
+        assert!(text.starts_with("rskey-auth-"));
+        assert_ne!(record.secret_hash, [0; 32]);
+        assert_eq!(
+            auth.authenticate(&request(Some(&text))).await.unwrap(),
+            AuthDecision::Authorized(Grant::user(user))
+        );
+        assert_eq!(
+            auth.authenticate(&request(Some(&text))).await.unwrap(),
+            AuthDecision::Denied {
+                reason: "auth key already used".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn reusable_tagged_ephemeral_key_carries_its_grant() {
+        let (store, auth, user) = setup().await;
+        let opts = KeyOptions {
+            reusable: true,
+            ephemeral: true,
+            tags: BTreeSet::from(["tag:ci".to_string()]),
+            expires_at: None,
+        };
+        let (text, _) = create_key(&*store, user, opts).await.unwrap();
+        for _ in 0..2 {
+            let AuthDecision::Authorized(grant) =
+                auth.authenticate(&request(Some(&text))).await.unwrap()
+            else {
+                panic!("expected authorization");
+            };
+            assert!(grant.ephemeral && grant.tags.contains("tag:ci"));
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_secret_and_expired_keys_are_denied() {
+        let (store, auth, user) = setup().await;
+        let (text, _) = create_key(&*store, user, KeyOptions::default())
+            .await
+            .unwrap();
+        let mut forged = text.clone();
+        forged.pop();
+        forged.push(if text.ends_with('0') { '1' } else { '0' });
+        assert!(matches!(
+            auth.authenticate(&request(Some(&forged))).await.unwrap(),
+            AuthDecision::Denied { .. }
+        ));
+
+        let past = SystemTime::now() - Duration::from_secs(1);
+        let opts = KeyOptions {
+            expires_at: Some(past),
+            ..Default::default()
+        };
+        let (expired, _) = create_key(&*store, user, opts).await.unwrap();
+        assert_eq!(
+            auth.authenticate(&request(Some(&expired))).await.unwrap(),
+            AuthDecision::Denied {
+                reason: "auth key expired".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_or_missing_keys_are_not_handled() {
+        let (_, auth, _) = setup().await;
+        for key in [
+            None,
+            Some("hskey-auth-abc-def"),
+            Some("rskey-auth-short-x"),
+            Some("tskey-123"),
+        ] {
+            assert_eq!(
+                auth.authenticate(&request(key)).await.unwrap(),
+                AuthDecision::NotHandled,
+                "{key:?}"
+            );
+        }
+        assert_eq!(
+            auth.authenticate(&request(Some("rskey-auth-000000000000-abcd")))
+                .await
+                .unwrap(),
+            AuthDecision::Denied {
+                reason: "invalid auth key".into()
+            }
+        );
+    }
+}

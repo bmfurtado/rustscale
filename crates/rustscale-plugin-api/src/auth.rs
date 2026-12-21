@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use rustscale_types::{MachineKey, NodeKey, UserId};
 
 use crate::{PluginResult, async_trait};
@@ -12,18 +14,27 @@ pub struct RegistrationRequest {
     pub auth_key: Option<String>,
 }
 
-/// Who a successfully authenticated registration belongs to.
+/// What a successful authentication grants the registering node.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Identity {
-    /// A node owned by a user.
-    User(UserId),
-    /// A node owned by tags (e.g. created by an OAuth client for the
-    /// Kubernetes operator). `created_by` records the user or client that
-    /// minted the credential, for audit.
-    Tags {
-        tags: Vec<String>,
-        created_by: Option<UserId>,
-    },
+pub struct Grant {
+    /// The user the node belongs to. For a tagged node this is the user
+    /// (or service identity) that minted the credential, kept for audit;
+    /// policy treats the node as owned by its tags.
+    pub user: UserId,
+    /// ACL tags the node receives, e.g. from a tagged pre-auth key.
+    pub tags: BTreeSet<String>,
+    /// Remove the node once it disconnects.
+    pub ephemeral: bool,
+}
+
+impl Grant {
+    pub fn user(user: UserId) -> Self {
+        Self {
+            user,
+            tags: BTreeSet::new(),
+            ephemeral: false,
+        }
+    }
 }
 
 /// A provider's answer to a registration request.
@@ -32,7 +43,7 @@ pub enum AuthDecision {
     /// This provider does not handle this kind of request; ask the next one.
     NotHandled,
     /// Registration accepted.
-    Authorized(Identity),
+    Authorized(Grant),
     /// The user must complete an interactive login at this URL.
     Interactive { url: String },
     /// This provider handles the request and rejects it.

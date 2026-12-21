@@ -1,0 +1,373 @@
+//! The subset of Tailscale's `tailcfg` wire types the control protocol uses.
+//!
+//! Field names follow the Go structs, since clients decode them with Go's
+//! `encoding/json`. Unknown fields in requests are ignored, so newer clients
+//! can send fields we do not know yet.
+//!
+//! Struct layouts follow Tailscale's `tailcfg` package (BSD-3-Clause,
+//! Copyright (c) Tailscale Inc & AUTHORS).
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::time::SystemTime;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// `GET /key` response: the server's Noise public key.
+#[derive(Debug, Clone, Serialize)]
+pub struct OverTlsPublicKeyResponse {
+    #[serde(rename = "legacyPublicKey")]
+    pub legacy_public_key: String,
+    #[serde(rename = "publicKey")]
+    pub public_key: String,
+}
+
+/// Sent by the server right after the Noise handshake, before HTTP/2.
+#[derive(Debug, Clone, Serialize)]
+pub struct EarlyNoise {
+    #[serde(rename = "nodeKeyChallenge")]
+    pub node_key_challenge: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct RegisterRequest {
+    pub version: u32,
+    pub node_key: String,
+    pub old_node_key: String,
+    pub auth: Option<RegisterAuth>,
+    #[serde(deserialize_with = "go_time")]
+    pub expiry: Option<SystemTime>,
+    pub followup: String,
+    pub hostinfo: Option<serde_json::Value>,
+    pub ephemeral: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct RegisterAuth {
+    pub auth_key: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RegisterResponse {
+    pub user: TsUser,
+    pub login: Login,
+    pub node_key_expired: bool,
+    pub machine_authorized: bool,
+    #[serde(rename = "AuthURL")]
+    pub auth_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TsUser {
+    #[serde(rename = "ID")]
+    pub id: u64,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Login {
+    #[serde(rename = "ID")]
+    pub id: u64,
+    pub provider: String,
+    pub login_name: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MapRequest {
+    pub version: u32,
+    pub compress: String,
+    pub keep_alive: bool,
+    pub node_key: String,
+    pub disco_key: String,
+    pub stream: bool,
+    pub hostinfo: Option<serde_json::Value>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub endpoints: Vec<SocketAddr>,
+    pub omit_peers: bool,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MapResponse {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_alive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<Node>,
+    #[serde(rename = "DERPMap", skip_serializing_if = "Option::is_none")]
+    pub derp_map: Option<DerpMap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Vec<Node>>,
+    /// Ids of peers that are gone. Needed to empty the peer list, because
+    /// clients read an empty `Peers` as "unchanged".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peers_removed: Vec<u64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub domain: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packet_filter: Option<Vec<FilterRule>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub user_profiles: Vec<UserProfile>,
+    #[serde(
+        serialize_with = "go_time_out",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub control_time: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Node {
+    #[serde(rename = "ID")]
+    pub id: u64,
+    #[serde(rename = "StableID")]
+    pub stable_id: String,
+    /// Fully qualified, with a trailing dot.
+    pub name: String,
+    pub user: u64,
+    pub key: String,
+    #[serde(
+        serialize_with = "go_time_out",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key_expiry: Option<SystemTime>,
+    pub machine: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disco_key: Option<String>,
+    pub addresses: Vec<String>,
+    #[serde(rename = "AllowedIPs")]
+    pub allowed_ips: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<SocketAddr>,
+    #[serde(rename = "HomeDERP", skip_serializing_if = "is_zero")]
+    pub home_derp: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostinfo: Option<serde_json::Value>,
+    #[serde(
+        serialize_with = "go_time_out",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub created: Option<SystemTime>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub machine_authorized: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserProfile {
+    #[serde(rename = "ID")]
+    pub id: u64,
+    pub login_name: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DerpMap {
+    /// Keyed by region id; Go encodes integer map keys as strings.
+    pub regions: BTreeMap<String, DerpRegion>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DerpRegion {
+    #[serde(rename = "RegionID")]
+    pub region_id: u32,
+    pub region_code: String,
+    pub region_name: String,
+    pub nodes: Vec<DerpNode>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DerpNode {
+    pub name: String,
+    #[serde(rename = "RegionID")]
+    pub region_id: u32,
+    pub host_name: String,
+    #[serde(rename = "IPv4", skip_serializing_if = "String::is_empty")]
+    pub ipv4: String,
+    #[serde(rename = "IPv6", skip_serializing_if = "String::is_empty")]
+    pub ipv6: String,
+    #[serde(rename = "STUNPort", skip_serializing_if = "is_zero_i32")]
+    pub stun_port: i32,
+    #[serde(rename = "DERPPort", skip_serializing_if = "is_zero_i32")]
+    pub derp_port: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct FilterRule {
+    #[serde(rename = "SrcIPs")]
+    pub src_ips: Vec<String>,
+    pub dst_ports: Vec<NetPortRange>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct NetPortRange {
+    #[serde(rename = "IP")]
+    pub ip: String,
+    pub ports: PortRange,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// Go's `time.Time` in JSON: RFC 3339. The zero time (year 1) means unset.
+fn go_time<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SystemTime>, D::Error> {
+    let Some(text) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let parsed = time::OffsetDateTime::parse(&text, &time::format_description::well_known::Rfc3339)
+        .map_err(serde::de::Error::custom)?;
+    if parsed.year() <= 1 {
+        return Ok(None);
+    }
+    Ok(Some(parsed.into()))
+}
+
+fn go_time_out<S: Serializer>(t: &Option<SystemTime>, s: S) -> Result<S::Ok, S::Error> {
+    match t {
+        Some(t) => s.serialize_str(&format_time(*t)),
+        None => s.serialize_none(),
+    }
+}
+
+/// Format a time as RFC 3339 in UTC, as Go's `time.Time` marshals.
+pub fn format_time(t: SystemTime) -> String {
+    time::OffsetDateTime::from(t)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "0001-01-01T00:00:00Z".into())
+}
+
+/// Parse a Tailscale key string, treating empty and all-zero keys as absent.
+pub fn parse_key<K>(text: &str) -> Result<Option<K>, rustscale_types::KeyParseError>
+where
+    K: std::str::FromStr<Err = rustscale_types::KeyParseError> + AsRef<[u8; 32]>,
+{
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let key: K = text.parse()?;
+    Ok((key.as_ref() != &[0u8; 32]).then_some(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use rustscale_types::NodeKey;
+
+    use super::*;
+
+    #[test]
+    fn register_request_decodes_go_json() {
+        let json = r#"{
+            "Version": 130,
+            "NodeKey": "nodekey:1111111111111111111111111111111111111111111111111111111111111111",
+            "OldNodeKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+            "NLKey": "nlpub:00",
+            "Auth": {"AuthKey": "rskey-auth-abc-def"},
+            "Expiry": "0001-01-01T00:00:00Z",
+            "Followup": "",
+            "Hostinfo": {"Hostname": "laptop", "OS": "linux"},
+            "Ephemeral": false,
+            "NodeKeySignature": null
+        }"#;
+        let req: RegisterRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.auth.unwrap().auth_key, "rskey-auth-abc-def");
+        assert_eq!(req.expiry, None);
+        assert!(parse_key::<NodeKey>(&req.old_node_key).unwrap().is_none());
+        assert!(parse_key::<NodeKey>(&req.node_key).unwrap().is_some());
+        assert_eq!(req.hostinfo.unwrap()["Hostname"], "laptop");
+    }
+
+    #[test]
+    fn past_expiry_with_offset_parses() {
+        let req: RegisterRequest =
+            serde_json::from_str(r#"{"Expiry": "2001-02-03T04:05:06.789+01:00"}"#).unwrap();
+        let t = req.expiry.unwrap();
+        let secs = t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(secs, 981_169_506);
+    }
+
+    #[test]
+    fn map_request_accepts_null_endpoints() {
+        let req: MapRequest =
+            serde_json::from_str(r#"{"Stream": true, "Endpoints": null, "Compress": "zstd"}"#)
+                .unwrap();
+        assert!(req.stream && req.endpoints.is_empty());
+        let req: MapRequest =
+            serde_json::from_str(r#"{"Endpoints": ["172.17.0.2:41641", "[fd00::1]:41641"]}"#)
+                .unwrap();
+        assert_eq!(req.endpoints.len(), 2);
+    }
+
+    #[test]
+    fn map_response_uses_go_names_and_omits_unset_fields() {
+        let resp = MapResponse {
+            node: Some(Node {
+                id: 1,
+                stable_id: "1".into(),
+                name: "a.example.".into(),
+                created: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+                machine_authorized: true,
+                ..Node::default()
+            }),
+            derp_map: Some(DerpMap::default()),
+            ..MapResponse::default()
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["Node"]["ID"], 1);
+        assert_eq!(v["Node"]["StableID"], "1");
+        assert_eq!(v["Node"]["Created"], "1970-01-01T00:00:01Z");
+        assert_eq!(v["Node"]["MachineAuthorized"], true);
+        assert!(v["Node"].get("KeyExpiry").is_none());
+        assert!(v.get("KeepAlive").is_none());
+        assert!(v.get("Peers").is_none());
+        assert_eq!(v["DERPMap"]["Regions"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn register_response_omits_empty_error() {
+        let v = serde_json::to_value(RegisterResponse::default()).unwrap();
+        assert!(v.get("Error").is_none());
+        assert_eq!(v["AuthURL"], "");
+    }
+}

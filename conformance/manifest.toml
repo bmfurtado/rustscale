@@ -17,29 +17,41 @@ area = "cli"
 source = "headscale"
 description = "Validate the config file (`configtest`)"
 status = "partial"
-tests = ["rustscale-server::minimal_config_uses_defaults", "rustscale-server::unknown_keys_are_rejected"]
-
-[[feature]]
-id = "protocol.client-reaches-server"
-area = "protocol"
-source = "tailscale-client"
-description = "Official client contacts the server"
-status = "partial"
-tests = ["rustscale-server::official_client_reaches_server_and_requests_noise_key"]
+tests = [
+    "rustscale-server::minimal_config_uses_defaults",
+    "rustscale-server::unknown_keys_are_rejected",
+]
 
 [[feature]]
 id = "protocol.ts2021"
 area = "protocol"
 source = "tailscale-client"
 description = "TS2021 Noise transport (`/key`, `/ts2021`)"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
+    "rustscale-server::key_endpoint_returns_the_noise_public_key",
+    "rustscale-server::upgrade_is_refused_without_a_valid_handshake",
+    "rustscale-noise::handshake_round_trip_authenticates_machine_key",
+    "rustscale-noise::handshake_for_another_server_key_is_rejected",
+    "rustscale-noise::replayed_or_reordered_records_fail",
+]
 
 [[feature]]
 id = "protocol.register-authkey"
 area = "protocol"
 source = "tailscale-client"
 description = "Register a node with a pre-auth key"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
+    "rustscale-server::invalid_and_spent_keys_are_rejected",
+    "rustscale-server::register_over_noise_with_preauth_key",
+    "rustscale-server::register_refusals_are_reported_in_the_error_field",
+    "rustscale-auth-preauth::single_use_key_works_once",
+    "rustscale-auth-preauth::wrong_secret_and_expired_keys_are_denied",
+    "rustscale-core::known_machine_reattaches_without_credentials_but_others_cannot",
+]
 
 [[feature]]
 id = "protocol.register-interactive"
@@ -53,21 +65,36 @@ id = "protocol.map-stream"
 area = "protocol"
 source = "tailscale-client"
 description = "Streaming network map updates"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
+    "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
+    "rustscale-server::map_stream_sends_self_then_peer_updates",
+    "rustscale-server::removed_peers_and_deleted_nodes_are_signalled",
+    "rustscale-server::map_requests_are_bound_to_the_sessions_machine",
+]
 
 [[feature]]
 id = "protocol.derp-map"
 area = "protocol"
 source = "tailscale-client"
 description = "DERP map delivery"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
+    "rustscale-core::derp_sources_are_merged_in_order",
+]
 
 [[feature]]
 id = "protocol.ephemeral"
 area = "protocol"
 source = "headscale"
 description = "Ephemeral nodes removed after inactivity"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
+    "rustscale-core::ephemeral_nodes_are_removed_when_their_stream_ends",
+]
 
 [[feature]]
 id = "protocol.key-expiry"
@@ -81,7 +108,11 @@ id = "cli.users.create"
 area = "users"
 source = "headscale"
 description = "Create a user"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
+    "rustscale-server::admin_users_create_and_list",
+]
 
 [[feature]]
 id = "cli.users.destroy"
@@ -95,7 +126,11 @@ id = "cli.users.list"
 area = "users"
 source = "headscale"
 description = "List users"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::admin_users_create_and_list",
+    "rustscale-server::admin_client_talks_to_the_socket",
+]
 
 [[feature]]
 id = "cli.users.rename"
@@ -123,7 +158,11 @@ id = "cli.nodes.delete"
 area = "nodes"
 source = "headscale"
 description = "Delete a node"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::admin_nodes_list_and_delete",
+    "rustscale-server::removed_peers_and_deleted_nodes_are_signalled",
+]
 
 [[feature]]
 id = "cli.nodes.expire"
@@ -137,7 +176,11 @@ id = "cli.nodes.list"
 area = "nodes"
 source = "headscale"
 description = "List nodes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
+    "rustscale-server::admin_nodes_list_and_delete",
+]
 
 [[feature]]
 id = "cli.nodes.list-routes"
@@ -165,7 +208,12 @@ id = "cli.preauthkeys.create"
 area = "auth-keys"
 source = "headscale"
 description = "Create a pre-auth key"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
+    "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
+    "rustscale-server::admin_preauthkeys_create_and_list",
+]
 
 [[feature]]
 id = "cli.preauthkeys.delete"
@@ -186,7 +234,10 @@ id = "cli.preauthkeys.list"
 area = "auth-keys"
 source = "headscale"
 description = "List pre-auth keys"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::admin_preauthkeys_create_and_list",
+]
 
 [[feature]]
 id = "cli.apikeys.create"

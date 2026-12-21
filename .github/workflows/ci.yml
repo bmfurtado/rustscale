@@ -49,5 +49,5 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: docker pull tailscale/tailscale:${{ matrix.tailscale }}
-      - name: Harness against reference Headscale, then rustscale smoke test
+      - name: Official clients against reference Headscale and against rustscale
         run: cargo test -p rustscale-harness -p rustscale-server -- --ignored --test-threads=2

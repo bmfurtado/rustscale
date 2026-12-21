@@ -21,5 +21,9 @@ equivalent. Five layers check this.
 5. **Test quality.** `cargo-mutants` on core and policy crates, so tests
    written alongside the code are shown to check behaviour. Planned (#7).
 
+rustscale has no DERP relay of its own yet, so the harness starts one for
+the tests that run clients against rustscale (`DerpRelay`, the embedded
+relay of a Headscale container that no client registers with).
+
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

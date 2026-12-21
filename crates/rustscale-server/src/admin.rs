@@ -1,0 +1,361 @@
+//! The local admin API, served on a Unix socket, and its client.
+//!
+//! Whoever can open the socket administers the server, so access is
+//! controlled by the socket's file permissions. The `rustscale` CLI
+//! subcommands are thin clients of this API.
+
+use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use anyhow::Context;
+use axum::extract::{Path as UrlPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get};
+use axum::{Json, Router};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use rustscale_auth_preauth::KeyOptions;
+use rustscale_plugin_api::PluginError;
+use rustscale_types::NodeId;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::AppState;
+use crate::tailcfg::format_time;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateUser {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    pub id: u64,
+    pub hostname: String,
+    pub user: String,
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+    pub tags: Vec<String>,
+    pub ephemeral: bool,
+    pub online: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreatePreAuthKey {
+    pub user: String,
+    #[serde(default)]
+    pub reusable: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Seconds until the key expires; `None` means it never does.
+    pub expires_in_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreAuthKey {
+    pub id: u64,
+    /// The full key. Only present in the response to its creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub prefix: String,
+    pub user: String,
+    pub reusable: bool,
+    pub ephemeral: bool,
+    pub used: bool,
+    pub tags: Vec<String>,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ErrorBody {
+    error: String,
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(ErrorBody { error: self.1 })).into_response()
+    }
+}
+
+impl From<PluginError> for ApiError {
+    fn from(e: PluginError) -> Self {
+        let status = match e {
+            PluginError::NotFound(_) => StatusCode::NOT_FOUND,
+            PluginError::Conflict(_) => StatusCode::CONFLICT,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        ApiError(status, e.to_string())
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/users", get(list_users).post(create_user))
+        .route("/v1/preauthkeys", get(list_keys).post(create_key))
+        .route("/v1/nodes", get(list_nodes))
+        .route("/v1/nodes/{id}", delete(delete_node))
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    Json(req): Json<CreateUser>,
+) -> ApiResult<User> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "user name must not be empty".into(),
+        ));
+    }
+    let user = state.tailnet.plugins().store.create_user(name).await?;
+    Ok(Json(User {
+        id: user.id.0,
+        name: user.name,
+    }))
+}
+
+async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<User>> {
+    let users = state.tailnet.plugins().store.list_users().await?;
+    Ok(Json(
+        users
+            .into_iter()
+            .map(|u| User {
+                id: u.id.0,
+                name: u.name,
+            })
+            .collect(),
+    ))
+}
+
+async fn user_names(
+    state: &AppState,
+) -> Result<impl Fn(rustscale_types::UserId) -> String, ApiError> {
+    let users = state.tailnet.plugins().store.list_users().await?;
+    Ok(move |id| {
+        users
+            .iter()
+            .find(|u| u.id == id)
+            .map_or_else(|| format!("#{}", id.0), |u| u.name.clone())
+    })
+}
+
+fn key_view(key: rustscale_types::AuthKey, user: String, text: Option<String>) -> PreAuthKey {
+    PreAuthKey {
+        id: key.id.0,
+        key: text,
+        prefix: key.prefix,
+        user,
+        reusable: key.reusable,
+        ephemeral: key.ephemeral,
+        used: key.used,
+        tags: key.tags.into_iter().collect(),
+        created_at: format_time(key.created_at),
+        expires_at: key.expires_at.map(format_time),
+    }
+}
+
+async fn create_key(
+    State(state): State<AppState>,
+    Json(req): Json<CreatePreAuthKey>,
+) -> ApiResult<PreAuthKey> {
+    let store = &state.tailnet.plugins().store;
+    let user = store.user_by_name(&req.user).await?.ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no user named {:?}", req.user),
+        )
+    })?;
+    let mut tags = BTreeSet::new();
+    for tag in req.tags {
+        if !tag
+            .strip_prefix("tag:")
+            .is_some_and(|name| !name.is_empty())
+        {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("tag {tag:?} must look like tag:name"),
+            ));
+        }
+        tags.insert(tag);
+    }
+    let expires_at = match req.expires_in_secs {
+        Some(secs) => Some(
+            SystemTime::now()
+                .checked_add(Duration::from_secs(secs))
+                .ok_or_else(|| {
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "expiration too far in the future".into(),
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    let opts = KeyOptions {
+        reusable: req.reusable,
+        ephemeral: req.ephemeral,
+        tags,
+        expires_at,
+    };
+    let (text, key) = rustscale_auth_preauth::create_key(&**store, user.id, opts).await?;
+    Ok(Json(key_view(key, user.name, Some(text))))
+}
+
+async fn list_keys(State(state): State<AppState>) -> ApiResult<Vec<PreAuthKey>> {
+    let name_of = user_names(&state).await?;
+    let keys = state.tailnet.plugins().store.list_auth_keys().await?;
+    Ok(Json(
+        keys.into_iter()
+            .map(|k| {
+                let user = name_of(k.user);
+                key_view(k, user, None)
+            })
+            .collect(),
+    ))
+}
+
+async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
+    let name_of = user_names(&state).await?;
+    let nodes = state.tailnet.plugins().store.list_nodes().await?;
+    Ok(Json(
+        nodes
+            .into_iter()
+            .map(|n| Node {
+                id: n.id.0,
+                user: name_of(n.user),
+                ipv4: n.ipv4.map(|a| a.to_string()),
+                ipv6: n.ipv6.map(|a| a.to_string()),
+                tags: n.tags.into_iter().collect(),
+                ephemeral: n.ephemeral,
+                online: state.tailnet.is_online(n.id),
+                created_at: format_time(n.created_at),
+                hostname: n.hostname,
+            })
+            .collect(),
+    ))
+}
+
+async fn delete_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+) -> Result<StatusCode, ApiError> {
+    match state.tailnet.delete_node(NodeId(id)).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no node with id {id}"),
+        )),
+        Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+/// Bind the admin socket, replacing a stale one, readable and writable by
+/// its owner and group only.
+pub fn bind(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("removing stale socket {}", path.display()));
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("binding admin socket {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .with_context(|| format!("setting permissions on {}", path.display()))?;
+    Ok(listener)
+}
+
+/// Client for the admin API over its Unix socket.
+#[derive(Debug, Clone)]
+pub struct Client {
+    socket: std::path::PathBuf,
+}
+
+impl Client {
+    pub fn new(socket: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
+        let body = self.send("GET", path, None).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub async fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> anyhow::Result<T> {
+        let body = self
+            .send("POST", path, Some(serde_json::to_vec(body)?))
+            .await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub async fn delete(&self, path: &str) -> anyhow::Result<()> {
+        self.send("DELETE", path, None).await.map(drop)
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let stream = tokio::net::UnixStream::connect(&self.socket)
+            .await
+            .with_context(|| {
+                format!(
+                    "connecting to {} (is the server running?)",
+                    self.socket.display()
+                )
+            })?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(conn);
+        let mut req = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "rustscale");
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let res = sender
+            .send_request(req.body(Full::<bytes::Bytes>::from(body.unwrap_or_default()))?)
+            .await?;
+        let status = res.status();
+        let bytes = res.into_body().collect().await?.to_bytes();
+        if !status.is_success() {
+            let msg = serde_json::from_slice::<ErrorBody>(&bytes).map_or_else(
+                |_| String::from_utf8_lossy(&bytes).into_owned(),
+                |e| e.error,
+            );
+            anyhow::bail!("{msg}");
+        }
+        Ok(bytes.to_vec())
+    }
+}

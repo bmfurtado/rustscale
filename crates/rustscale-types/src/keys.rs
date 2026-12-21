@@ -57,6 +57,12 @@ macro_rules! public_key {
             }
         }
 
+        impl AsRef<[u8; 32]> for $name {
+            fn as_ref(&self) -> &[u8; 32] {
+                &self.0
+            }
+        }
+
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(Self::PREFIX)?;
@@ -110,6 +116,12 @@ public_key!(
     /// A node's WireGuard public key. Rotates on re-login.
     NodeKey,
     "nodekey:"
+);
+
+public_key!(
+    /// A node's disco key, used by clients for NAT traversal pings.
+    DiscoKey,
+    "discokey:"
 );
 
 #[cfg(test)]

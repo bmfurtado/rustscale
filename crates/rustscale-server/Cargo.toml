@@ -14,11 +14,24 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
+rustscale-auth-preauth.workspace = true
 rustscale-core.workspace = true
+rustscale-noise.workspace = true
 rustscale-plugin-api.workspace = true
 rustscale-store-memory.workspace = true
+rustscale-types.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -26,6 +39,9 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 rustscale-harness.workspace = true
+rustscale-noise = { workspace = true, features = ["test-client"] }
+tempfile = "3"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 tower.workspace = true
 
 [lints]
