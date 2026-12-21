@@ -144,3 +144,76 @@ fn peer_goes_offline_and_ephemeral_node_is_removed() {
     let nodes = server.nodes().unwrap();
     assert_eq!(nodes.len(), 1, "{nodes:?}");
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn nodes_survive_a_server_restart() {
+    require_docker!();
+    let (net, _relay, mut server) = setup();
+    server.create_user("alice").unwrap();
+    let key_a = server.create_auth_key("alice", &[]).unwrap();
+    let key_b = server.create_auth_key("alice", &[]).unwrap();
+    let key_c = server.create_auth_key("alice", &[]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key_a);
+    join(&server, &b, &key_b);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let before = server.nodes().unwrap();
+
+    // A client that has to redial within two minutes of its last dial
+    // assumes port 80 is being interfered with and insists on HTTPS on
+    // port 443, which this plain-HTTP test server does not offer. Let
+    // that window pass so the reconnect is an ordinary one.
+    std::thread::sleep(Duration::from_secs(125));
+    server.restart().unwrap();
+
+    // Without logging in again, both clients reconnect as the same nodes
+    // with the same addresses.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let nodes = server.nodes().unwrap();
+        assert_eq!(nodes.len(), 2, "{nodes:?}");
+        if nodes.iter().all(|n| n["online"] == true) {
+            let stable = |n: &serde_json::Value| {
+                (
+                    n["id"].clone(),
+                    n["hostname"].clone(),
+                    n["ipv4"].clone(),
+                    n["ipv6"].clone(),
+                )
+            };
+            let was: Vec<_> = before.iter().map(stable).collect();
+            let is: Vec<_> = nodes.iter().map(stable).collect();
+            assert_eq!(was, is);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "clients did not reconnect: {nodes:?}\nServer log:\n{}\nClient log:\n{}",
+            server.logs(),
+            a.container().logs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(a.ipv4().unwrap(), "100.64.0.1");
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = a.ping(&b.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
+
+    // Keys spent before the restart stay spent; unused ones still work,
+    // and the new node gets the next free address.
+    let c = TailscaleNode::start(&net, "node-c").unwrap();
+    let up = c
+        .up(&server.login_server(), &key_a, Duration::from_secs(15))
+        .unwrap();
+    assert!(
+        !up.success,
+        "a spent key was accepted after restart: {}",
+        up.output
+    );
+    let d = TailscaleNode::start(&net, "node-d").unwrap();
+    join(&server, &d, &key_c);
+    assert_eq!(d.ipv4().unwrap(), "100.64.0.3");
+}

@@ -12,6 +12,7 @@ rustscale-plugin-api.workspace = true
 rustscale-types.workspace = true
 
 [dev-dependencies]
+rustscale-plugin-api = { workspace = true, features = ["testing"] }
 tokio.workspace = true
 
 [lints]

@@ -81,12 +81,29 @@ pub struct Derp {
     pub regions: Vec<DerpRegion>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// Where users, nodes and keys are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
 pub enum StoreConfig {
-    /// State is lost on restart.
-    #[default]
-    Memory,
+    /// A SQLite database file, created on first start.
+    Sqlite {
+        #[serde(default = "default_sqlite_path")]
+        path: PathBuf,
+    },
+    /// State is lost on restart. For tests and throwaway setups.
+    Memory {},
+}
+
+impl Default for StoreConfig {
+    fn default() -> Self {
+        Self::Sqlite {
+            path: default_sqlite_path(),
+        }
+    }
+}
+
+fn default_sqlite_path() -> PathBuf {
+    PathBuf::from("/var/lib/rustscale/db.sqlite")
 }
 
 fn default_listen_addr() -> SocketAddr {
@@ -133,7 +150,8 @@ mod tests {
     fn minimal_config_uses_defaults() {
         let cfg = Config::from_toml(r#"server_url = "https://ts.example.com""#).unwrap();
         assert_eq!(cfg.listen_addr, default_listen_addr());
-        assert_eq!(cfg.store, StoreConfig::Memory);
+        let default_db = Path::new("/var/lib/rustscale/db.sqlite").to_owned();
+        assert_eq!(cfg.store, StoreConfig::Sqlite { path: default_db });
         assert_eq!(cfg.admin_socket, Path::new(DEFAULT_ADMIN_SOCKET));
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
@@ -167,6 +185,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.listen_addr.port(), 9000);
+        assert_eq!(cfg.store, StoreConfig::Memory {});
         let node = &cfg.derp.regions[0].nodes[0];
         assert_eq!(
             (node.derp_port, node.stun_port, node.ipv4),
@@ -186,6 +205,30 @@ mod tests {
         assert_eq!(cfg.derp.regions.len(), 1);
         defaults.derp = cfg.derp.clone();
         assert_eq!(cfg, defaults);
+    }
+
+    #[test]
+    fn store_backends_parse() {
+        let with_store = |store: &str| {
+            Config::from_toml(&format!("server_url = \"x\"\n[store]\n{store}")).map(|c| c.store)
+        };
+        assert_eq!(
+            with_store("backend = \"sqlite\"\npath = \"/data/rs.db\"").unwrap(),
+            StoreConfig::Sqlite {
+                path: "/data/rs.db".into()
+            }
+        );
+        assert_eq!(
+            with_store("backend = \"sqlite\"").unwrap(),
+            StoreConfig::default()
+        );
+        assert_eq!(
+            with_store("backend = \"memory\"").unwrap(),
+            StoreConfig::Memory {}
+        );
+        // A path only makes sense for a backend that has a file.
+        assert!(with_store("backend = \"memory\"\npath = \"/data/rs.db\"").is_err());
+        assert!(with_store("backend = \"postgres\"").is_err());
     }
 
     #[test]

@@ -190,118 +190,49 @@ impl Store for MemoryStore {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::time::SystemTime;
+    use std::sync::Arc;
+
+    use rustscale_plugin_api::testing::store as suite;
 
     use super::*;
 
-    fn new_node(user: UserId, byte: u8) -> NewNode {
-        NewNode {
-            user,
-            hostname: format!("host{byte}"),
-            machine_key: MachineKey::from_bytes([byte; 32]),
-            node_key: NodeKey::from_bytes([byte; 32]),
-            disco_key: None,
-            ipv4: None,
-            ipv6: None,
-            tags: BTreeSet::new(),
-            endpoints: vec![],
-            hostinfo: None,
-            ephemeral: false,
-            created_at: SystemTime::UNIX_EPOCH,
-            key_expiry: None,
-        }
-    }
-
-    fn new_key(user: UserId, prefix: &str) -> NewAuthKey {
-        NewAuthKey {
-            prefix: prefix.into(),
-            secret_hash: [0; 32],
-            user,
-            reusable: false,
-            ephemeral: false,
-            tags: BTreeSet::new(),
-            created_at: SystemTime::UNIX_EPOCH,
-            expires_at: None,
-        }
-    }
-
     #[tokio::test]
     async fn users_get_sequential_ids_and_unique_names() {
-        let store = MemoryStore::new();
-        let alice = store.create_user("alice").await.unwrap();
-        let bob = store.create_user("bob").await.unwrap();
-        assert_eq!((alice.id, bob.id), (UserId(1), UserId(2)));
-        assert!(matches!(
-            store.create_user("alice").await,
-            Err(PluginError::Conflict(_))
-        ));
-        assert_eq!(store.user_by_name("bob").await.unwrap(), Some(bob));
-        assert_eq!(store.list_users().await.unwrap().len(), 2);
+        suite::users_get_sequential_ids_and_unique_names(&MemoryStore::new()).await;
     }
 
     #[tokio::test]
     async fn node_lifecycle() {
-        let store = MemoryStore::new();
-        let alice = store.create_user("alice").await.unwrap();
-        let mut node = store.create_node(new_node(alice.id, 1)).await.unwrap();
+        suite::node_lifecycle(&MemoryStore::new()).await;
+    }
 
-        let found = store
-            .node_by_machine_key(&MachineKey::from_bytes([1; 32]))
-            .await
-            .unwrap();
-        assert_eq!(found.as_ref(), Some(&node));
-        let found = store
-            .node_by_node_key(&NodeKey::from_bytes([1; 32]))
-            .await
-            .unwrap();
-        assert_eq!(found.as_ref(), Some(&node));
-
-        node.hostname = "renamed".into();
-        store.update_node(node.clone()).await.unwrap();
-        assert_eq!(
-            store.get_node(node.id).await.unwrap().unwrap().hostname,
-            "renamed"
-        );
-
-        assert!(store.delete_node(node.id).await.unwrap());
-        assert!(!store.delete_node(node.id).await.unwrap());
-        assert!(store.list_nodes().await.unwrap().is_empty());
+    #[tokio::test]
+    async fn node_fields_round_trip() {
+        suite::node_fields_round_trip(&MemoryStore::new()).await;
     }
 
     #[tokio::test]
     async fn node_creation_validates_user_and_machine_key() {
-        let store = MemoryStore::new();
-        assert!(matches!(
-            store.create_node(new_node(UserId(42), 1)).await,
-            Err(PluginError::NotFound(_))
-        ));
-        let alice = store.create_user("alice").await.unwrap();
-        store.create_node(new_node(alice.id, 1)).await.unwrap();
-        assert!(matches!(
-            store.create_node(new_node(alice.id, 1)).await,
-            Err(PluginError::Conflict(_))
-        ));
+        suite::node_creation_validates_user_and_machine_key(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn node_ids_are_never_reused() {
+        suite::node_ids_are_never_reused(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn auth_key_lifecycle() {
+        suite::auth_key_lifecycle(&MemoryStore::new()).await;
     }
 
     #[tokio::test]
     async fn auth_key_can_be_marked_used_only_once() {
-        let store = MemoryStore::new();
-        let alice = store.create_user("alice").await.unwrap();
-        let key = store
-            .create_auth_key(new_key(alice.id, "abc"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            store.create_auth_key(new_key(alice.id, "abc")).await,
-            Err(PluginError::Conflict(_))
-        ));
-        assert_eq!(
-            store.auth_key_by_prefix("abc").await.unwrap().map(|k| k.id),
-            Some(key.id)
-        );
-        assert!(store.mark_auth_key_used(key.id).await.unwrap());
-        assert!(!store.mark_auth_key_used(key.id).await.unwrap());
-        assert!(store.auth_key_by_prefix("abc").await.unwrap().unwrap().used);
+        suite::auth_key_can_be_marked_used_only_once(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_use_of_a_key_has_one_winner() {
+        suite::concurrent_use_of_a_key_has_one_winner(Arc::new(MemoryStore::new())).await;
     }
 }

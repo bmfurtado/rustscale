@@ -1,0 +1,134 @@
+//! Schema migrations. The database records how many have been applied in
+//! SQLite's `user_version`; opening applies the rest, each in its own
+//! transaction.
+//!
+//! Migrations are append-only: never edit one that has been released, add
+//! a new one. Times are nanoseconds since the Unix epoch, keys are their
+//! 32 raw bytes, and sets and lists are JSON arrays.
+
+use rusqlite::Connection;
+use rustscale_plugin_api::{PluginError, PluginResult};
+
+use crate::backend;
+
+pub(crate) const MIGRATIONS: &[&str] = &[
+    // 1: users, nodes and pre-auth keys.
+    //
+    // AUTOINCREMENT keeps ids of deleted rows from being handed out again.
+    "CREATE TABLE users (
+        id   INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE
+    ) STRICT;
+
+    CREATE TABLE nodes (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id     INTEGER NOT NULL REFERENCES users(id),
+        hostname    TEXT NOT NULL,
+        machine_key BLOB NOT NULL UNIQUE CHECK (length(machine_key) = 32),
+        node_key    BLOB NOT NULL CHECK (length(node_key) = 32),
+        disco_key   BLOB CHECK (disco_key IS NULL OR length(disco_key) = 32),
+        ipv4        TEXT,
+        ipv6        TEXT,
+        tags        TEXT NOT NULL,
+        endpoints   TEXT NOT NULL,
+        hostinfo    TEXT,
+        ephemeral   INTEGER NOT NULL CHECK (ephemeral IN (0, 1)),
+        created_at  INTEGER NOT NULL,
+        key_expiry  INTEGER
+    ) STRICT;
+    CREATE INDEX nodes_by_node_key ON nodes(node_key);
+
+    CREATE TABLE auth_keys (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        prefix      TEXT NOT NULL UNIQUE,
+        secret_hash BLOB NOT NULL CHECK (length(secret_hash) = 32),
+        user_id     INTEGER NOT NULL REFERENCES users(id),
+        reusable    INTEGER NOT NULL CHECK (reusable IN (0, 1)),
+        ephemeral   INTEGER NOT NULL CHECK (ephemeral IN (0, 1)),
+        used        INTEGER NOT NULL CHECK (used IN (0, 1)),
+        tags        TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
+        expires_at  INTEGER
+    ) STRICT;",
+];
+
+fn version(conn: &Connection) -> PluginResult<usize> {
+    let v: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(backend)?;
+    usize::try_from(v).map_err(|_| PluginError::Invalid(format!("schema version {v}")))
+}
+
+/// Bring the schema up to date. Refuses a database written by a newer
+/// rustscale, whose schema this version does not understand.
+pub(crate) fn migrate(conn: &mut Connection, migrations: &[&str]) -> PluginResult<()> {
+    let current = version(conn)?;
+    if current > migrations.len() {
+        return Err(PluginError::Invalid(format!(
+            "database schema version {current} is newer than this rustscale supports ({}); \
+             upgrade rustscale or restore an older backup",
+            migrations.len()
+        )));
+    }
+    for (index, sql) in migrations.iter().enumerate().skip(current) {
+        let tx = conn.transaction().map_err(backend)?;
+        tx.execute_batch(sql).map_err(backend)?;
+        tx.pragma_update(None, "user_version", (index + 1) as i64)
+            .map_err(backend)?;
+        tx.commit().map_err(backend)?;
+        tracing::info!(version = index + 1, "database schema migrated");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tables(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn migrations_apply_once_and_in_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
+        assert_eq!(tables(&conn), ["auth_keys", "nodes", "users"]);
+        // Running again changes nothing (and would fail on CREATE TABLE if it did).
+        migrate(&mut conn, MIGRATIONS).unwrap();
+
+        // A later release adds a migration: only the new one runs.
+        let mut next = MIGRATIONS.to_vec();
+        next.push("CREATE TABLE extra (id INTEGER PRIMARY KEY) STRICT;");
+        migrate(&mut conn, &next).unwrap();
+        assert_eq!(version(&conn).unwrap(), next.len());
+        assert!(tables(&conn).contains(&"extra".to_owned()));
+    }
+
+    #[test]
+    fn failed_migration_leaves_the_database_untouched() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let mut broken = MIGRATIONS.to_vec();
+        broken.push("CREATE TABLE half_done (id INTEGER PRIMARY KEY) STRICT; THIS IS NOT SQL;");
+        assert!(migrate(&mut conn, &broken).is_err());
+        assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
+        assert!(!tables(&conn).contains(&"half_done".to_owned()));
+    }
+
+    #[test]
+    fn newer_database_is_refused() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", (MIGRATIONS.len() + 1) as i64)
+            .unwrap();
+        let err = migrate(&mut conn, MIGRATIONS).unwrap_err();
+        assert!(err.to_string().contains("newer"), "{err}");
+    }
+}

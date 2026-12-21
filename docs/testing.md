@@ -21,6 +21,11 @@ equivalent. Five layers check this.
 5. **Test quality.** `cargo-mutants` on core and policy crates, so tests
    written alongside the code are shown to check behaviour. Planned (#7).
 
+Plugins of the same kind are held to one behaviour by shared suites in
+`rustscale_plugin_api::testing`. Every `Store` backend calls each function
+of `testing::store` from a test of its own; add new store behaviour there,
+not to one backend's tests.
+
 rustscale has no DERP relay of its own yet, so the harness starts one for
 the tests that run clients against rustscale (`DerpRelay`, the embedded
 relay of a Headscale container that no client registers with).

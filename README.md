@@ -8,10 +8,11 @@ operator works), a web admin UI, VPN-provider exit nodes (Mullvad first) and
 device posture checks.
 
 > **Status: pre-alpha.** Official Tailscale clients can register with a
-> pre-auth key, see each other and connect. State is kept in memory only,
-> there is no access policy (every node can reach every other), and you
-> have to bring your own DERP relay. Not ready for real use; see
-> [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
+> pre-auth key, see each other and connect, and the server keeps its state
+> in SQLite across restarts. There is no access policy yet (every node can
+> reach every other), and you have to bring your own DERP relay. Not ready
+> for real use; see [`conformance/manifest.toml`](conformance/manifest.toml)
+> for what works.
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 
@@ -37,7 +38,8 @@ rustscale -c config.toml nodes list
 | `crates/rustscale-plugin-api` | Every trait the core calls through; what plugin authors depend on |
 | `crates/rustscale-core` | Tailnet state: registration, address allocation, netmap building |
 | `crates/rustscale-noise` | Server side of the TS2021 Noise transport |
-| `crates/rustscale-store-memory` | In-memory `Store` plugin |
+| `crates/rustscale-store-sqlite` | SQLite `Store` plugin, the default |
+| `crates/rustscale-store-memory` | In-memory `Store` plugin, for tests |
 | `crates/rustscale-auth-preauth` | Pre-auth key `AuthProvider` plugin |
 | `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
 | `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale and a DERP relay in Docker |

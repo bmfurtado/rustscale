@@ -15,6 +15,7 @@ use anyhow::{Context, bail};
 pub struct RustscaleProcess {
     child: Child,
     bin: PathBuf,
+    config_path: PathBuf,
     socket: PathBuf,
     port: u16,
     log: Arc<Mutex<String>>,
@@ -37,32 +38,21 @@ impl RustscaleProcess {
                  listen_addr = \"0.0.0.0:{port}\"\n\
                  noise_private_key_path = {key:?}\n\
                  admin_socket = {socket:?}\n\
-                 {extra_config}",
+                 {extra_config}\n\
+                 [store]\n\
+                 backend = \"sqlite\"\n\
+                 path = {db:?}\n",
                 key = config_dir.path().join("noise.key"),
+                db = config_dir.path().join("db.sqlite"),
             ),
         )?;
 
-        let mut child = Command::new(bin)
-            .arg("--config")
-            .arg(&config_path)
-            .arg("serve")
-            .env(
-                "RUST_LOG",
-                "info,rustscale_server=debug,rustscale_core=debug",
-            )
-            .env("NO_COLOR", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("starting {}", bin.display()))?;
-
         let log = Arc::new(Mutex::new(String::new()));
-        capture(child.stdout.take(), &log);
-        capture(child.stderr.take(), &log);
-
+        let child = spawn(bin, &config_path, &log)?;
         let process = Self {
             child,
             bin: bin.to_owned(),
+            config_path,
             socket,
             port,
             log,
@@ -70,6 +60,15 @@ impl RustscaleProcess {
         };
         process.wait_healthy()?;
         Ok(process)
+    }
+
+    /// Kill the server and start it again with the same config, key and
+    /// database, as after a crash.
+    pub fn restart(&mut self) -> anyhow::Result<()> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = spawn(&self.bin, &self.config_path, &self.log)?;
+        self.wait_healthy()
     }
 
     fn wait_healthy(&self) -> anyhow::Result<()> {
@@ -144,6 +143,25 @@ impl Drop for RustscaleProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn spawn(bin: &Path, config_path: &Path, log: &Arc<Mutex<String>>) -> anyhow::Result<Child> {
+    let mut child = Command::new(bin)
+        .arg("--config")
+        .arg(config_path)
+        .arg("serve")
+        .env(
+            "RUST_LOG",
+            "info,rustscale_server=debug,rustscale_core=debug",
+        )
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("starting {}", bin.display()))?;
+    capture(child.stdout.take(), log);
+    capture(child.stderr.take(), log);
+    Ok(child)
 }
 
 fn capture(stream: Option<impl Read + Send + 'static>, log: &Arc<Mutex<String>>) {

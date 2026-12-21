@@ -27,9 +27,11 @@ struct Server {
 }
 
 async fn server() -> Server {
-    let config = Config::from_toml(r#"server_url = "http://localhost""#).unwrap();
+    let config =
+        Config::from_toml("server_url = \"http://localhost\"\n[store]\nbackend = \"memory\"")
+            .unwrap();
     let state = AppState {
-        tailnet: build_tailnet(&config),
+        tailnet: build_tailnet(&config).unwrap(),
         control_key: Arc::new(ControlKey::generate().unwrap()),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

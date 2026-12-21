@@ -1,0 +1,649 @@
+//! A [`Store`] backed by a SQLite database file.
+//!
+//! SQLite calls block, so each operation runs on tokio's blocking pool
+//! with the single connection behind a mutex. A control server writes
+//! rarely (registrations, endpoint changes), so one connection is enough
+//! and keeps every operation trivially serialised.
+//!
+//! The database runs in WAL mode with `synchronous = FULL`: a change that
+//! was acknowledged, such as a spent single-use key, survives power loss.
+
+mod schema;
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use rustscale_plugin_api::{NewAuthKey, NewNode, PluginError, PluginResult, Store, async_trait};
+use rustscale_types::{
+    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
+};
+
+const PLUGIN: &str = "sqlite";
+
+fn backend(e: impl std::error::Error + Send + Sync + 'static) -> PluginError {
+    PluginError::Backend {
+        plugin: PLUGIN,
+        source: Box::new(e),
+    }
+}
+
+/// A stored value this version cannot interpret: the file was edited by
+/// hand or is damaged.
+fn corrupt(what: &str, e: impl std::fmt::Display) -> PluginError {
+    PluginError::Backend {
+        plugin: PLUGIN,
+        source: format!("stored {what} is invalid: {e}").into(),
+    }
+}
+
+#[derive(Debug)]
+pub struct SqliteStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl SqliteStore {
+    /// Open the database at `path`, creating it (readable by its owner
+    /// only) if needed, and apply pending schema migrations.
+    pub fn open(path: &Path) -> PluginResult<Self> {
+        create_private(path)?;
+        Self::init(Connection::open(path).map_err(backend)?)
+    }
+
+    /// A database that lives in memory, for tests.
+    pub fn in_memory() -> PluginResult<Self> {
+        Self::init(Connection::open_in_memory().map_err(backend)?)
+    }
+
+    fn init(mut conn: Connection) -> PluginResult<Self> {
+        conn.busy_timeout(Duration::from_secs(5)).map_err(backend)?;
+        // journal_mode returns the resulting mode as a row.
+        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+            .map_err(backend)?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(backend)?;
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(backend)?;
+        schema::migrate(&mut conn, schema::MIGRATIONS)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Run `op` with the connection on the blocking pool.
+    async fn with<T, F>(&self, op: F) -> PluginResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> PluginResult<T> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            // A panic mid-operation drops its transaction, which rolls
+            // back, so the connection behind a poisoned lock is consistent.
+            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            op(&mut conn)
+        })
+        .await
+        .map_err(backend)?
+    }
+}
+
+/// Create the database file with mode 0600 before SQLite opens it. SQLite
+/// gives its `-wal` and `-shm` files the same permissions as the database.
+fn create_private(path: &Path) -> PluginResult<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(backend(e)),
+    }
+}
+
+fn to_nanos(t: SystemTime) -> PluginResult<i64> {
+    let nanos = match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => i128::try_from(after.as_nanos()).ok(),
+        Err(before) => i128::try_from(before.duration().as_nanos())
+            .ok()
+            .map(|n| -n),
+    };
+    nanos
+        .and_then(|n| i64::try_from(n).ok())
+        .ok_or_else(|| PluginError::Invalid("time out of range".into()))
+}
+
+fn from_nanos(n: i64) -> SystemTime {
+    let magnitude = Duration::from_nanos(n.unsigned_abs());
+    if n >= 0 {
+        SystemTime::UNIX_EPOCH + magnitude
+    } else {
+        SystemTime::UNIX_EPOCH - magnitude
+    }
+}
+
+fn to_json<T: serde::Serialize>(what: &str, value: &T) -> PluginResult<String> {
+    serde_json::to_string(value).map_err(|e| PluginError::Invalid(format!("{what}: {e}")))
+}
+
+fn key32(what: &str, bytes: Vec<u8>) -> PluginResult<[u8; 32]> {
+    <[u8; 32]>::try_from(bytes).map_err(|b| corrupt(what, format!("{} bytes", b.len())))
+}
+
+fn is_unique_violation(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation
+    )
+}
+
+fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
+    conn.query_row("SELECT 1 FROM users WHERE id = ?1", [id.0 as i64], |_| {
+        Ok(())
+    })
+    .optional()
+    .map(|found| found.is_some())
+    .map_err(backend)
+}
+
+fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
+    Ok(User {
+        id: UserId(row.get::<_, i64>(0)? as u64),
+        name: row.get(1)?,
+    })
+}
+
+const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, \
+                            tags, endpoints, hostinfo, ephemeral, created_at, key_expiry";
+
+/// A node row as SQLite returns it, before validation.
+struct RawNode {
+    id: i64,
+    user: i64,
+    hostname: String,
+    machine_key: Vec<u8>,
+    node_key: Vec<u8>,
+    disco_key: Option<Vec<u8>>,
+    ipv4: Option<String>,
+    ipv6: Option<String>,
+    tags: String,
+    endpoints: String,
+    hostinfo: Option<String>,
+    ephemeral: bool,
+    created_at: i64,
+    key_expiry: Option<i64>,
+}
+
+fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
+    Ok(RawNode {
+        id: row.get(0)?,
+        user: row.get(1)?,
+        hostname: row.get(2)?,
+        machine_key: row.get(3)?,
+        node_key: row.get(4)?,
+        disco_key: row.get(5)?,
+        ipv4: row.get(6)?,
+        ipv6: row.get(7)?,
+        tags: row.get(8)?,
+        endpoints: row.get(9)?,
+        hostinfo: row.get(10)?,
+        ephemeral: row.get(11)?,
+        created_at: row.get(12)?,
+        key_expiry: row.get(13)?,
+    })
+}
+
+impl RawNode {
+    fn into_node(self) -> PluginResult<Node> {
+        Ok(Node {
+            id: NodeId(self.id as u64),
+            user: UserId(self.user as u64),
+            hostname: self.hostname,
+            machine_key: MachineKey::from_bytes(key32("machine key", self.machine_key)?),
+            node_key: NodeKey::from_bytes(key32("node key", self.node_key)?),
+            disco_key: self
+                .disco_key
+                .map(|k| key32("disco key", k).map(DiscoKey::from_bytes))
+                .transpose()?,
+            ipv4: self
+                .ipv4
+                .map(|a| a.parse().map_err(|e| corrupt("IPv4 address", e)))
+                .transpose()?,
+            ipv6: self
+                .ipv6
+                .map(|a| a.parse().map_err(|e| corrupt("IPv6 address", e)))
+                .transpose()?,
+            tags: serde_json::from_str(&self.tags).map_err(|e| corrupt("tags", e))?,
+            endpoints: serde_json::from_str(&self.endpoints)
+                .map_err(|e| corrupt("endpoints", e))?,
+            hostinfo: self
+                .hostinfo
+                .map(|h| serde_json::from_str(&h).map_err(|e| corrupt("hostinfo", e)))
+                .transpose()?,
+            ephemeral: self.ephemeral,
+            created_at: from_nanos(self.created_at),
+            key_expiry: self.key_expiry.map(from_nanos),
+        })
+    }
+}
+
+fn query_nodes(
+    conn: &Connection,
+    filter: &str,
+    args: impl rusqlite::Params,
+) -> PluginResult<Vec<Node>> {
+    let sql = format!("SELECT {NODE_COLUMNS} FROM nodes {filter} ORDER BY id");
+    let mut stmt = conn.prepare_cached(&sql).map_err(backend)?;
+    let rows = stmt.query_map(args, raw_node).map_err(backend)?;
+    rows.map(|row| row.map_err(backend)?.into_node()).collect()
+}
+
+/// The values of a node's mutable columns, in the order both INSERT and
+/// UPDATE bind them.
+struct NodeColumns {
+    user: i64,
+    hostname: String,
+    machine_key: [u8; 32],
+    node_key: [u8; 32],
+    disco_key: Option<[u8; 32]>,
+    ipv4: Option<String>,
+    ipv6: Option<String>,
+    tags: String,
+    endpoints: String,
+    hostinfo: Option<String>,
+    ephemeral: bool,
+    created_at: i64,
+    key_expiry: Option<i64>,
+}
+
+impl NodeColumns {
+    fn encode(node: &NewNode) -> PluginResult<Self> {
+        Ok(Self {
+            user: node.user.0 as i64,
+            hostname: node.hostname.clone(),
+            machine_key: *node.machine_key.as_bytes(),
+            node_key: *node.node_key.as_bytes(),
+            disco_key: node.disco_key.map(|k| *k.as_bytes()),
+            ipv4: node.ipv4.map(|a| a.to_string()),
+            ipv6: node.ipv6.map(|a| a.to_string()),
+            tags: to_json("tags", &node.tags)?,
+            endpoints: to_json("endpoints", &node.endpoints)?,
+            hostinfo: node
+                .hostinfo
+                .as_ref()
+                .map(|h| to_json("hostinfo", h))
+                .transpose()?,
+            ephemeral: node.ephemeral,
+            created_at: to_nanos(node.created_at)?,
+            key_expiry: node.key_expiry.map(to_nanos).transpose()?,
+        })
+    }
+}
+
+fn node_fields(node: &Node) -> NewNode {
+    NewNode {
+        user: node.user,
+        hostname: node.hostname.clone(),
+        machine_key: node.machine_key,
+        node_key: node.node_key,
+        disco_key: node.disco_key,
+        ipv4: node.ipv4,
+        ipv6: node.ipv6,
+        tags: node.tags.clone(),
+        endpoints: node.endpoints.clone(),
+        hostinfo: node.hostinfo.clone(),
+        ephemeral: node.ephemeral,
+        created_at: node.created_at,
+        key_expiry: node.key_expiry,
+    }
+}
+
+const AUTH_KEY_COLUMNS: &str =
+    "id, prefix, secret_hash, user_id, reusable, ephemeral, used, tags, created_at, expires_at";
+
+struct RawAuthKey {
+    id: i64,
+    prefix: String,
+    secret_hash: Vec<u8>,
+    user: i64,
+    reusable: bool,
+    ephemeral: bool,
+    used: bool,
+    tags: String,
+    created_at: i64,
+    expires_at: Option<i64>,
+}
+
+fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
+    Ok(RawAuthKey {
+        id: row.get(0)?,
+        prefix: row.get(1)?,
+        secret_hash: row.get(2)?,
+        user: row.get(3)?,
+        reusable: row.get(4)?,
+        ephemeral: row.get(5)?,
+        used: row.get(6)?,
+        tags: row.get(7)?,
+        created_at: row.get(8)?,
+        expires_at: row.get(9)?,
+    })
+}
+
+impl RawAuthKey {
+    fn into_key(self) -> PluginResult<AuthKey> {
+        let tags: BTreeSet<String> =
+            serde_json::from_str(&self.tags).map_err(|e| corrupt("tags", e))?;
+        Ok(AuthKey {
+            id: AuthKeyId(self.id as u64),
+            prefix: self.prefix,
+            secret_hash: key32("key hash", self.secret_hash)?,
+            user: UserId(self.user as u64),
+            reusable: self.reusable,
+            ephemeral: self.ephemeral,
+            used: self.used,
+            tags,
+            created_at: from_nanos(self.created_at),
+            expires_at: self.expires_at.map(from_nanos),
+        })
+    }
+}
+
+fn query_auth_keys(
+    conn: &Connection,
+    filter: &str,
+    args: impl rusqlite::Params,
+) -> PluginResult<Vec<AuthKey>> {
+    let sql = format!("SELECT {AUTH_KEY_COLUMNS} FROM auth_keys {filter} ORDER BY id");
+    let mut stmt = conn.prepare_cached(&sql).map_err(backend)?;
+    let rows = stmt.query_map(args, raw_auth_key).map_err(backend)?;
+    rows.map(|row| row.map_err(backend)?.into_key()).collect()
+}
+
+#[async_trait]
+impl Store for SqliteStore {
+    fn name(&self) -> &'static str {
+        PLUGIN
+    }
+
+    async fn create_user(&self, name: &str) -> PluginResult<User> {
+        let name = name.to_owned();
+        self.with(
+            move |conn| match conn.execute("INSERT INTO users (name) VALUES (?1)", [&name]) {
+                Ok(_) => Ok(User {
+                    id: UserId(conn.last_insert_rowid() as u64),
+                    name,
+                }),
+                Err(e) if is_unique_violation(&e) => {
+                    Err(PluginError::Conflict(format!("user {name:?} exists")))
+                }
+                Err(e) => Err(backend(e)),
+            },
+        )
+        .await
+    }
+
+    async fn get_user(&self, id: UserId) -> PluginResult<Option<User>> {
+        self.with(move |conn| {
+            conn.query_row(
+                "SELECT id, name FROM users WHERE id = ?1",
+                [id.0 as i64],
+                user_from,
+            )
+            .optional()
+            .map_err(backend)
+        })
+        .await
+    }
+
+    async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>> {
+        let name = name.to_owned();
+        self.with(move |conn| {
+            conn.query_row(
+                "SELECT id, name FROM users WHERE name = ?1",
+                [&name],
+                user_from,
+            )
+            .optional()
+            .map_err(backend)
+        })
+        .await
+    }
+
+    async fn list_users(&self) -> PluginResult<Vec<User>> {
+        self.with(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT id, name FROM users ORDER BY id")
+                .map_err(backend)?;
+            let rows = stmt.query_map([], user_from).map_err(backend)?;
+            rows.map(|row| row.map_err(backend)).collect()
+        })
+        .await
+    }
+
+    async fn create_node(&self, new: NewNode) -> PluginResult<Node> {
+        self.with(move |conn| {
+            let c = NodeColumns::encode(&new)?;
+            let tx = conn.transaction().map_err(backend)?;
+            if !user_exists(&tx, new.user)? {
+                return Err(PluginError::NotFound(format!("user {}", new.user.0)));
+            }
+            let inserted = tx.execute(
+                "INSERT INTO nodes (user_id, hostname, machine_key, node_key, disco_key, ipv4, \
+                 ipv6, tags, endpoints, hostinfo, ephemeral, created_at, key_expiry) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    c.user,
+                    c.hostname,
+                    c.machine_key,
+                    c.node_key,
+                    c.disco_key,
+                    c.ipv4,
+                    c.ipv6,
+                    c.tags,
+                    c.endpoints,
+                    c.hostinfo,
+                    c.ephemeral,
+                    c.created_at,
+                    c.key_expiry
+                ],
+            );
+            match inserted {
+                Ok(_) => {}
+                Err(e) if is_unique_violation(&e) => {
+                    return Err(PluginError::Conflict(format!(
+                        "{} already registered",
+                        new.machine_key
+                    )));
+                }
+                Err(e) => return Err(backend(e)),
+            }
+            let id = NodeId(tx.last_insert_rowid() as u64);
+            tx.commit().map_err(backend)?;
+            Ok(Node {
+                id,
+                user: new.user,
+                hostname: new.hostname,
+                machine_key: new.machine_key,
+                node_key: new.node_key,
+                disco_key: new.disco_key,
+                ipv4: new.ipv4,
+                ipv6: new.ipv6,
+                tags: new.tags,
+                endpoints: new.endpoints,
+                hostinfo: new.hostinfo,
+                ephemeral: new.ephemeral,
+                created_at: new.created_at,
+                key_expiry: new.key_expiry,
+            })
+        })
+        .await
+    }
+
+    async fn update_node(&self, node: Node) -> PluginResult<()> {
+        self.with(move |conn| {
+            let c = NodeColumns::encode(&node_fields(&node))?;
+            let updated = conn.execute(
+                "UPDATE nodes SET user_id = ?1, hostname = ?2, machine_key = ?3, node_key = ?4, \
+                 disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
+                 ephemeral = ?11, created_at = ?12, key_expiry = ?13 WHERE id = ?14",
+                params![
+                    c.user,
+                    c.hostname,
+                    c.machine_key,
+                    c.node_key,
+                    c.disco_key,
+                    c.ipv4,
+                    c.ipv6,
+                    c.tags,
+                    c.endpoints,
+                    c.hostinfo,
+                    c.ephemeral,
+                    c.created_at,
+                    c.key_expiry,
+                    node.id.0 as i64
+                ],
+            );
+            match updated {
+                Ok(0) => Err(PluginError::NotFound(format!("node {}", node.id.0))),
+                Ok(_) => Ok(()),
+                Err(e) if is_unique_violation(&e) => Err(PluginError::Conflict(format!(
+                    "node {} cannot take these values: {e}",
+                    node.id.0
+                ))),
+                Err(e) => Err(backend(e)),
+            }
+        })
+        .await
+    }
+
+    async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>> {
+        self.with(move |conn| Ok(query_nodes(conn, "WHERE id = ?1", [id.0 as i64])?.pop()))
+            .await
+    }
+
+    async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>> {
+        let key = *key.as_bytes();
+        self.with(move |conn| Ok(query_nodes(conn, "WHERE machine_key = ?1", [key])?.pop()))
+            .await
+    }
+
+    async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>> {
+        let key = *key.as_bytes();
+        self.with(move |conn| {
+            let mut nodes = query_nodes(conn, "WHERE node_key = ?1", [key])?;
+            nodes.truncate(1);
+            Ok(nodes.pop())
+        })
+        .await
+    }
+
+    async fn list_nodes(&self) -> PluginResult<Vec<Node>> {
+        self.with(|conn| query_nodes(conn, "", [])).await
+    }
+
+    async fn delete_node(&self, id: NodeId) -> PluginResult<bool> {
+        self.with(move |conn| {
+            conn.execute("DELETE FROM nodes WHERE id = ?1", [id.0 as i64])
+                .map(|deleted| deleted > 0)
+                .map_err(backend)
+        })
+        .await
+    }
+
+    async fn create_auth_key(&self, new: NewAuthKey) -> PluginResult<AuthKey> {
+        self.with(move |conn| {
+            let tags = to_json("tags", &new.tags)?;
+            let created_at = to_nanos(new.created_at)?;
+            let expires_at = new.expires_at.map(to_nanos).transpose()?;
+            let tx = conn.transaction().map_err(backend)?;
+            if !user_exists(&tx, new.user)? {
+                return Err(PluginError::NotFound(format!("user {}", new.user.0)));
+            }
+            let inserted = tx.execute(
+                "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used, \
+                 tags, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+                params![
+                    new.prefix,
+                    new.secret_hash,
+                    new.user.0 as i64,
+                    new.reusable,
+                    new.ephemeral,
+                    tags,
+                    created_at,
+                    expires_at
+                ],
+            );
+            match inserted {
+                Ok(_) => {}
+                Err(e) if is_unique_violation(&e) => {
+                    return Err(PluginError::Conflict("auth key prefix exists".into()));
+                }
+                Err(e) => return Err(backend(e)),
+            }
+            let id = AuthKeyId(tx.last_insert_rowid() as u64);
+            tx.commit().map_err(backend)?;
+            Ok(AuthKey {
+                id,
+                prefix: new.prefix,
+                secret_hash: new.secret_hash,
+                user: new.user,
+                reusable: new.reusable,
+                ephemeral: new.ephemeral,
+                used: false,
+                tags: new.tags,
+                created_at: new.created_at,
+                expires_at: new.expires_at,
+            })
+        })
+        .await
+    }
+
+    async fn auth_key_by_prefix(&self, prefix: &str) -> PluginResult<Option<AuthKey>> {
+        let prefix = prefix.to_owned();
+        self.with(move |conn| Ok(query_auth_keys(conn, "WHERE prefix = ?1", [&prefix])?.pop()))
+            .await
+    }
+
+    async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>> {
+        self.with(|conn| query_auth_keys(conn, "", [])).await
+    }
+
+    async fn mark_auth_key_used(&self, id: AuthKeyId) -> PluginResult<bool> {
+        self.with(move |conn| {
+            // One statement, so the check and the write cannot be split.
+            let changed = conn
+                .execute(
+                    "UPDATE auth_keys SET used = 1 WHERE id = ?1 AND used = 0",
+                    [id.0 as i64],
+                )
+                .map_err(backend)?;
+            if changed > 0 {
+                return Ok(true);
+            }
+            let exists = conn
+                .query_row(
+                    "SELECT 1 FROM auth_keys WHERE id = ?1",
+                    [id.0 as i64],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(backend)?
+                .is_some();
+            if exists {
+                Ok(false)
+            } else {
+                Err(PluginError::NotFound(format!("auth key {}", id.0)))
+            }
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -25,9 +25,12 @@ v6 = "fd7a:115c:a1e0::/48"
 # Nodes are named `<hostname>.<base_domain>`.
 base_domain = "rustscale.internal"
 
-# Node, user and key storage. `memory` loses everything on restart.
+# Where users, nodes and keys are kept: a SQLite database file, created on
+# first start and readable by its owner only. Back it up together with the
+# Noise key. `backend = "memory"` keeps nothing across restarts.
 [store]
-backend = "memory"
+backend = "sqlite"
+path = "/var/lib/rustscale/db.sqlite"
 
 # DERP relays. Clients need at least one region: they relay through it
 # until they find a direct path, and do not come up without a home relay.

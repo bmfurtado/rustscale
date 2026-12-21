@@ -1,0 +1,25 @@
+[package]
+name = "rustscale-store-sqlite"
+description = "SQLite Store for rustscale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
+rustscale-plugin-api.workspace = true
+rustscale-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+
+[dev-dependencies]
+rustscale-plugin-api = { workspace = true, features = ["testing"] }
+tempfile = "3"
+tokio.workspace = true
+
+[lints]
+workspace = true

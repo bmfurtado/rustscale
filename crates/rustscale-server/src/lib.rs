@@ -12,6 +12,7 @@ pub mod tailcfg;
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use axum::Router;
 use axum::http::{StatusCode, Uri};
 use axum::routing::get;
@@ -20,6 +21,7 @@ use rustscale_core::{CoreConfig, Plugins, Tailnet};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{StaticDerpSource, Store};
 use rustscale_store_memory::MemoryStore;
+use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::DerpMap;
 
 use crate::config::{Config, StoreConfig};
@@ -32,9 +34,16 @@ pub struct AppState {
 }
 
 /// Build the tailnet from config by instantiating the selected plugins.
-pub fn build_tailnet(config: &Config) -> Tailnet {
-    let store: Arc<dyn Store> = match config.store {
-        StoreConfig::Memory => Arc::new(MemoryStore::new()),
+pub fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
+    let store: Arc<dyn Store> = match &config.store {
+        StoreConfig::Sqlite { path } => Arc::new(
+            SqliteStore::open(path)
+                .with_context(|| format!("opening database {}", path.display()))?,
+        ),
+        StoreConfig::Memory {} => {
+            tracing::warn!("using the in-memory store: all state is lost on restart");
+            Arc::new(MemoryStore::new())
+        }
     };
     let mut plugins = Plugins::with_store(store.clone());
     plugins.auth.push(Arc::new(PreAuthKeys::new(store)));
@@ -49,7 +58,7 @@ pub fn build_tailnet(config: &Config) -> Tailnet {
         ipv6_prefix: config.prefixes.v6,
         base_domain: config.dns.base_domain.clone(),
     };
-    Tailnet::with_config(plugins, core)
+    Ok(Tailnet::with_config(plugins, core))
 }
 
 /// The public router: everything Tailscale clients reach.
@@ -82,9 +91,11 @@ mod tests {
     use super::*;
 
     fn state() -> AppState {
-        let cfg = Config::from_toml(r#"server_url = "http://localhost""#).unwrap();
+        let cfg =
+            Config::from_toml("server_url = \"http://localhost\"\n[store]\nbackend = \"memory\"")
+                .unwrap();
         AppState {
-            tailnet: build_tailnet(&cfg),
+            tailnet: build_tailnet(&cfg).unwrap(),
             control_key: Arc::new(ControlKey::generate().unwrap()),
         }
     }
