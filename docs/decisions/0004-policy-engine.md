@@ -1,0 +1,84 @@
+# 0004: Tailscale policy files, checked against Tailscale's own output
+
+Status: proposed (2026-12-21)
+
+## Decision
+
+`rustscale-policy` reads Tailscale's policy file format and decides the
+packet filter and peer list of every node. `Policy` in that crate is pure
+(no I/O, clock or async); `AclPolicyEngine` wraps it as the server's
+`PolicyEngine` plugin.
+
+- **The reference is Tailscale, not Headscale.** Headscale publishes
+  captures from Tailscale's hosted control plane: a policy, a tailnet, and
+  what each device was sent. A reduced copy lives in
+  `crates/rustscale-policy/testdata/tailscale/` and every capture is a
+  test: the filter must match rule for rule, the peer list must match, and
+  a rejected policy must be rejected with Tailscale's message. Captures
+  that do not match are listed by name with a reason in `KNOWN_GAPS`, and
+  the test fails when a listed one starts matching. The list is empty for
+  the 215 ACL captures.
+- **Reduced, compressed fixtures.** The original ACL captures are 46 MB
+  because they hold whole netmaps. `cargo xtask import-captures` keeps the
+  policy, the answer, the tailnet, each filter and each peer list, one
+  capture per line, and compresses the file with zstd: 88 KB. As text it
+  would be 0.8 MB, which is more than GitHub will show as a diff and more
+  than a reviewer, human or model, can use. The price is a binary file in
+  the repository. The import is deterministic, so the file can be
+  reproduced from a Headscale checkout and compared.
+- **The policy lives in the store**, as the text that was submitted, and
+  is changed with `rustscale policy set --file`. The API v2 and the web UI
+  will need to write it, which a file the server only reads cannot offer.
+  Reading it from a file instead, for setups that keep it in git, can be
+  added as a second source.
+- **No policy means allow all.** A server that has never been given a
+  policy lets every node reach every other, as Headscale does and as
+  Tailscale's default policy does. Once a policy is set, only what it
+  accepts is allowed; a policy without `acls` allows nothing.
+- **A policy that cannot be enforced in full is refused.** The engine
+  handles `acls`, `groups`, `hosts` and `tagOwners`. A policy with a
+  non-empty `grants`, `ssh`, `tests`, `nodeAttrs`, `postures` or similar
+  section is rejected by name, because ignoring a section would leave the
+  operator with rules that silently do nothing. `autoApprovers` is the
+  exception: it is validated and stored but approves nothing until nodes
+  can advertise routes (#19), which cannot widen access.
+- **Fail closed at startup.** If the stored policy is not one this version
+  accepts, the server does not start. It never falls back to allow-all.
+- **Users are named as in Headscale.** An alias containing `@` is a user:
+  `alice@example.com` matches a user with that name, and `alice@` matches
+  the user `alice`. A name that fits no user, or more than one, matches no
+  devices.
+- **Ported where Tailscale's behaviour had to be discovered.** The engine
+  is written against the captures, but the order rules are emitted in, how
+  sources are merged into ranges, and what subnet routers and exit nodes
+  receive follow Headscale's `hscontrol/policy/v2`, which worked them out.
+  The files that do say so in their header.
+
+## Changes to the plugin traits
+
+- `PolicyEngine` gains `check(text)` and `set_policy(Option<text>)`. The
+  core owns where the policy text is kept and when it changes; the engine
+  only interprets it. Before, an engine was expected to load its own
+  policy, which left no way to replace it at runtime.
+- `Store` gains `policy()` and `set_policy()`, a single slot of text, with
+  a case in the shared store suite.
+- `FilterRule` in `rustscale-types` now holds what goes on the wire:
+  source strings (an address, a prefix, a `first-last` range or `*`),
+  destinations with ports, and protocol numbers. Tailscale sends ranges
+  and `*`, which the previous prefix-only type could not express.
+
+## Performance
+
+`AclPolicyEngine` evaluates the policy for the whole tailnet at once and
+keeps the last result. A change to the tailnet rebuilds every node's
+netmap against the same snapshot, so the policy is evaluated once per
+change rather than once per node. One evaluation is quadratic in the
+number of nodes for peer visibility; revisit when tailnets of thousands of
+nodes are a target.
+
+## Not decided here
+
+- Tags a client asks for with `--advertise-tags` (#22). Tags come only
+  from pre-auth keys today, which an administrator creates.
+- Grants and policy self-tests (#20), SSH rules (#21), subnet routes, exit
+  nodes and auto-approval (#19).

@@ -511,18 +511,19 @@ fn derp_map(map: &rustscale_types::DerpMap) -> tailcfg::DerpMap {
 
 fn filter_rule(rule: &rustscale_types::FilterRule) -> tailcfg::FilterRule {
     tailcfg::FilterRule {
-        src_ips: rule.sources.iter().map(ToString::to_string).collect(),
+        src_ips: rule.src_ips.clone(),
         dst_ports: rule
-            .destinations
+            .dst_ports
             .iter()
-            .map(|(net, ports)| tailcfg::NetPortRange {
-                ip: net.to_string(),
+            .map(|dst| tailcfg::NetPortRange {
+                ip: dst.ip.clone(),
                 ports: tailcfg::PortRange {
-                    first: ports.first,
-                    last: ports.last,
+                    first: dst.ports.first,
+                    last: dst.ports.last,
                 },
             })
             .collect(),
+        ip_proto: rule.ip_proto.iter().map(|p| i32::from(*p)).collect(),
     }
 }
 

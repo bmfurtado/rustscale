@@ -1,0 +1,331 @@
+//! The policy engine as a rustscale plugin.
+
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, RwLock};
+
+use rustscale_plugin_api::{PluginError, PluginResult, PolicyEngine, TailnetView};
+use rustscale_types::{FilterRule, NodeId};
+
+use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Tailnet};
+
+/// The tailnet an [`Evaluation`] was computed for.
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    users: Vec<PolicyUser>,
+    nodes: Vec<PolicyNode>,
+}
+
+impl Snapshot {
+    fn of(view: TailnetView<'_>) -> Self {
+        Self {
+            users: view
+                .users
+                .iter()
+                .map(|user| PolicyUser {
+                    id: user.id.0,
+                    name: user.name.clone(),
+                    email: None,
+                })
+                .collect(),
+            nodes: view
+                .nodes
+                .iter()
+                .map(|node| PolicyNode {
+                    id: node.id.0,
+                    user: Some(node.user.0),
+                    tags: node.tags.clone(),
+                    ips: node
+                        .ipv4
+                        .map(IpAddr::V4)
+                        .into_iter()
+                        .chain(node.ipv6.map(IpAddr::V6))
+                        .collect(),
+                    // TODO(#19): approved subnet and exit routes, once
+                    // nodes can advertise them.
+                    approved_routes: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// An evaluation and what it was computed from.
+#[derive(Debug)]
+struct Cached {
+    policy: Arc<Policy>,
+    snapshot: Snapshot,
+    evaluation: Arc<Evaluation>,
+}
+
+/// Enforces a Tailscale policy file's `acls`.
+///
+/// With no policy set, every node may reach every other. Once one is set,
+/// only what it accepts is allowed.
+#[derive(Debug, Default)]
+pub struct AclPolicyEngine {
+    policy: RwLock<Option<Arc<Policy>>>,
+    /// The last evaluation. Building one
+    /// netmap asks for a filter and a peer list, and a change to the
+    /// tailnet rebuilds every node's netmap, all against the same policy
+    /// and snapshot.
+    cache: Mutex<Option<Cached>>,
+}
+
+impl AclPolicyEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The evaluation of the policy in force for `view`, or `None` when no
+    /// policy is set.
+    fn evaluation(&self, view: TailnetView<'_>) -> Option<Arc<Evaluation>> {
+        // Neither lock is held while user code runs, and each guards a
+        // plain value swap, so a poisoned lock still holds a whole value.
+        let policy = self
+            .policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let snapshot = Snapshot::of(view);
+
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = &*cache
+            && Arc::ptr_eq(&cached.policy, &policy)
+            && cached.snapshot == snapshot
+        {
+            return Some(Arc::clone(&cached.evaluation));
+        }
+        let evaluation = Arc::new(policy.evaluate(Tailnet {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        }));
+        *cache = Some(Cached {
+            policy,
+            snapshot,
+            evaluation: Arc::clone(&evaluation),
+        });
+        Some(evaluation)
+    }
+}
+
+fn parse(text: &str) -> PluginResult<Policy> {
+    Policy::parse(text).map_err(|e| PluginError::Invalid(e.to_string()))
+}
+
+impl PolicyEngine for AclPolicyEngine {
+    fn name(&self) -> &'static str {
+        "acl"
+    }
+
+    fn check(&self, text: &str) -> PluginResult<()> {
+        parse(text).map(drop)
+    }
+
+    fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
+        let policy = text.map(parse).transpose()?.map(Arc::new);
+        *self.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
+        Ok(())
+    }
+
+    fn filter_for(&self, view: TailnetView<'_>, node: NodeId) -> PluginResult<Vec<FilterRule>> {
+        Ok(match self.evaluation(view) {
+            Some(evaluation) => evaluation.filter(node.0).to_vec(),
+            None => vec![FilterRule::allow_all()],
+        })
+    }
+
+    fn visible_peers(&self, view: TailnetView<'_>, node: NodeId) -> PluginResult<Vec<NodeId>> {
+        Ok(match self.evaluation(view) {
+            Some(evaluation) => evaluation.peers(node.0).map(NodeId).collect(),
+            None => view
+                .nodes
+                .iter()
+                .map(|n| n.id)
+                .filter(|id| *id != node)
+                .collect(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use rustscale_types::{MachineKey, Node, NodeKey, User, UserId};
+
+    use super::*;
+
+    fn node(id: u8, user: u64, tags: &[&str]) -> Node {
+        Node {
+            id: NodeId(u64::from(id)),
+            user: UserId(user),
+            hostname: format!("node-{id}"),
+            machine_key: MachineKey::from_bytes([id; 32]),
+            node_key: NodeKey::from_bytes([id; 32]),
+            disco_key: None,
+            ipv4: Some([100, 64, 0, id].into()),
+            ipv6: Some([0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, u16::from(id)].into()),
+            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            endpoints: Vec::new(),
+            hostinfo: None,
+            ephemeral: false,
+            created_at: SystemTime::UNIX_EPOCH,
+            key_expiry: None,
+        }
+    }
+
+    fn users() -> Vec<User> {
+        vec![
+            User {
+                id: UserId(1),
+                name: "alice".into(),
+            },
+            User {
+                id: UserId(2),
+                name: "bob@example.com".into(),
+            },
+        ]
+    }
+
+    const POLICY: &str = r#"{
+        "tagOwners": {"tag:web": ["alice@"]},
+        "acls": [
+            {"action": "accept", "src": ["alice@"], "dst": ["tag:web:443"]},
+            {"action": "accept", "src": ["bob@example.com"], "dst": ["tag:web:80"]},
+        ],
+    }"#;
+
+    fn peers(engine: &AclPolicyEngine, view: TailnetView<'_>, node: u64) -> Vec<u64> {
+        let peers = engine.visible_peers(view, NodeId(node)).unwrap();
+        peers.into_iter().map(|id| id.0).collect()
+    }
+
+    fn sources(engine: &AclPolicyEngine, view: TailnetView<'_>, node: u64) -> Vec<Vec<String>> {
+        let rules = engine.filter_for(view, NodeId(node)).unwrap();
+        rules.into_iter().map(|rule| rule.src_ips).collect()
+    }
+
+    #[test]
+    fn without_a_policy_everyone_reaches_everyone() {
+        let (users, nodes) = (users(), [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &[])]);
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let engine = AclPolicyEngine::new();
+        assert_eq!(peers(&engine, view, 2), [1, 3]);
+        assert_eq!(
+            engine.filter_for(view, NodeId(2)).unwrap(),
+            [FilterRule::allow_all()]
+        );
+
+        // The same again after a policy was set and then removed.
+        engine.set_policy(Some(POLICY)).unwrap();
+        assert!(peers(&engine, view, 2).is_empty());
+        engine.set_policy(None).unwrap();
+        assert_eq!(peers(&engine, view, 2), [1, 3]);
+    }
+
+    #[test]
+    fn users_are_matched_by_name_and_tagged_nodes_by_tag() {
+        let (users, nodes) = (
+            users(),
+            [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])],
+        );
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let engine = AclPolicyEngine::new();
+        engine.set_policy(Some(POLICY)).unwrap();
+
+        assert_eq!(
+            sources(&engine, view, 3),
+            [
+                ["100.64.0.1", "fd7a:115c:a1e0::1"],
+                ["100.64.0.2", "fd7a:115c:a1e0::2"]
+            ]
+        );
+        assert_eq!(peers(&engine, view, 3), [1, 2]);
+        assert_eq!(peers(&engine, view, 1), [3]);
+        assert!(sources(&engine, view, 1).is_empty());
+        // A node the tailnet does not contain is told nothing.
+        assert!(sources(&engine, view, 9).is_empty());
+        assert!(peers(&engine, view, 9).is_empty());
+    }
+
+    #[test]
+    fn answers_follow_the_tailnet_and_the_policy_as_they_change() {
+        let users = users();
+        let before = [node(1, 1, &[]), node(3, 1, &["tag:web"])];
+        let engine = AclPolicyEngine::new();
+        engine.set_policy(Some(POLICY)).unwrap();
+        let view = TailnetView {
+            users: &users,
+            nodes: &before,
+        };
+        assert_eq!(peers(&engine, view, 3), [1]);
+        assert_eq!(peers(&engine, view, 3), [1]);
+
+        // A node joins.
+        let joined = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
+        let view = TailnetView {
+            users: &users,
+            nodes: &joined,
+        };
+        assert_eq!(peers(&engine, view, 3), [1, 2]);
+
+        // A node loses its tag: same ids, different meaning.
+        let untagged = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &[])];
+        let view = TailnetView {
+            users: &users,
+            nodes: &untagged,
+        };
+        assert!(peers(&engine, view, 3).is_empty());
+
+        // A user is renamed, so the policy's name no longer matches.
+        let view = TailnetView {
+            users: &users,
+            nodes: &joined,
+        };
+        assert_eq!(peers(&engine, view, 3), [1, 2]);
+        let mut renamed = users.clone();
+        renamed[0].name = "alicia".into();
+        let view = TailnetView {
+            users: &renamed,
+            nodes: &joined,
+        };
+        assert_eq!(peers(&engine, view, 3), [2]);
+
+        // The policy is replaced while the tailnet stays the same.
+        engine
+            .set_policy(Some(r#"{"tagOwners": {"tag:web": []}, "acls": []}"#))
+            .unwrap();
+        assert!(peers(&engine, view, 3).is_empty());
+    }
+
+    #[test]
+    fn a_refused_policy_leaves_the_current_one_in_force() {
+        let (users, nodes) = (users(), [node(1, 1, &[]), node(3, 1, &["tag:web"])]);
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let engine = AclPolicyEngine::new();
+        engine.set_policy(Some(POLICY)).unwrap();
+
+        for bad in [
+            "{",
+            r#"{"acls": [{"action": "deny"}]}"#,
+            r#"{"grants": [{}]}"#,
+        ] {
+            assert!(matches!(engine.check(bad), Err(PluginError::Invalid(_))));
+            assert!(matches!(
+                engine.set_policy(Some(bad)),
+                Err(PluginError::Invalid(_))
+            ));
+            assert_eq!(peers(&engine, view, 3), [1], "{bad}");
+        }
+        assert!(engine.check(POLICY).is_ok());
+    }
+}

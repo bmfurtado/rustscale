@@ -15,6 +15,7 @@ struct State {
     users: BTreeMap<UserId, User>,
     nodes: BTreeMap<NodeId, Node>,
     auth_keys: BTreeMap<AuthKeyId, AuthKey>,
+    policy: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -186,6 +187,15 @@ impl Store for MemoryStore {
             .ok_or_else(|| PluginError::NotFound(format!("auth key {}", id.0)))?;
         Ok(!std::mem::replace(&mut key.used, true))
     }
+
+    async fn policy(&self) -> PluginResult<Option<String>> {
+        Ok(self.lock().policy.clone())
+    }
+
+    async fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
+        self.lock().policy = text.map(str::to_owned);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +205,11 @@ mod tests {
     use rustscale_plugin_api::testing::store as suite;
 
     use super::*;
+
+    #[tokio::test]
+    async fn policy_text_is_kept_verbatim() {
+        suite::policy_text_is_kept_verbatim(&MemoryStore::new()).await;
+    }
 
     #[tokio::test]
     async fn users_get_sequential_ids_and_unique_names() {

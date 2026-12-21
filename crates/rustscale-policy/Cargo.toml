@@ -1,0 +1,22 @@
+[package]
+name = "rustscale-policy"
+description = "Tailscale-compatible policy file parsing and packet-filter compilation for rustscale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ipnet.workspace = true
+rustscale-plugin-api.workspace = true
+rustscale-types.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ruzstd.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

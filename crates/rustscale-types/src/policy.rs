@@ -1,6 +1,5 @@
 //! Compiled packet-filter rules, the output of a policy engine.
 
-use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 /// An inclusive port range. `PortRange::ANY` matches every port.
@@ -28,12 +27,42 @@ impl PortRange {
     }
 }
 
-/// One allow rule delivered to a node: traffic from any of `sources` to any
-/// of `destinations` is accepted. Tailscale's filter is default-deny.
+/// A destination of a rule: an address set and the ports open on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetPortRange {
+    /// `*`, a bare address, or a CIDR prefix.
+    pub ip: String,
+    pub ports: PortRange,
+}
+
+/// One allow rule delivered to a node: traffic from any of `src_ips` to any
+/// of `dst_ports` is accepted. Tailscale's filter is default-deny.
+///
+/// Addresses are kept in the textual forms clients accept, because sources
+/// may be `first-last` ranges and `*`, which no prefix type can hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterRule {
-    pub sources: Vec<IpNet>,
-    pub destinations: Vec<(IpNet, PortRange)>,
+    /// Each entry is `*`, a bare address, a CIDR prefix, or a `first-last`
+    /// address range.
+    pub src_ips: Vec<String>,
+    pub dst_ports: Vec<NetPortRange>,
+    /// IANA protocol numbers the rule covers. Empty means the client's
+    /// default set: TCP, UDP and ICMP.
+    pub ip_proto: Vec<u8>,
+}
+
+impl FilterRule {
+    /// The rule that lets every address reach every address and port.
+    pub fn allow_all() -> Self {
+        Self {
+            src_ips: vec!["*".to_owned()],
+            dst_ports: vec![NetPortRange {
+                ip: "*".to_owned(),
+                ports: PortRange::ANY,
+            }],
+            ip_proto: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -217,3 +217,93 @@ fn nodes_survive_a_server_restart() {
     join(&server, &d, &key_c);
     assert_eq!(d.ipv4().unwrap(), "100.64.0.3");
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn the_policy_decides_who_reaches_what() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let phone = TailscaleNode::start(&net, "phone").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &phone, &bob);
+    join(&server, &web, &tagged);
+    let web_ip = web.ipv4().unwrap();
+    web.serve_greeting(8080, "open").unwrap();
+    web.serve_greeting(9090, "closed").unwrap();
+    let wait = Duration::from_secs(30);
+    let reach = |from: &TailscaleNode, port: u16| {
+        from.read_greeting(&web_ip, port, Duration::from_secs(10))
+    };
+    let context = || {
+        format!(
+            "Server log:\n{}\nweb log:\n{}",
+            server.logs(),
+            web.container().logs()
+        )
+    };
+
+    // Without a policy everyone reaches everything.
+    assert_eq!(server.policy().unwrap(), None);
+    for node in [&laptop, &phone, &web] {
+        node.wait_for_peers(2, wait).unwrap();
+    }
+    assert_eq!(
+        reach(&laptop, 8080).unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        "open"
+    );
+    assert_eq!(reach(&phone, 9090).unwrap(), "closed");
+
+    // Alice's devices may use one port of the web server; nothing else is
+    // allowed.
+    let policy = r#"{
+        // Tailscale's policy file format.
+        "tagOwners": {"tag:web": ["alice@"]},
+        "acls": [
+            {"action": "accept", "src": ["alice@"], "dst": ["tag:web:8080"]},
+        ],
+    }"#;
+    server.set_policy(policy).unwrap();
+    assert_eq!(server.policy().unwrap().as_deref(), Some(policy));
+
+    // Each client is told only about the peers it has business with.
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    web.wait_for_peer_names(&["laptop"], wait).unwrap();
+    phone
+        .wait_for_peer_names(&[], wait)
+        .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+
+    assert_eq!(
+        reach(&laptop, 8080).unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        "open"
+    );
+    let other_port = reach(&laptop, 9090);
+    assert!(other_port.is_err(), "laptop reached 9090: {other_port:?}");
+    let other_user = reach(&phone, 8080);
+    assert!(other_user.is_err(), "phone reached 8080: {other_user:?}");
+
+    // A policy with a mistake is refused and the one in force stays.
+    let err = server
+        .set_policy(r#"{"acls": [{"action": "accept", "src": ["tag:nope"], "dst": ["*:*"]}]}"#)
+        .unwrap_err();
+    assert!(err.to_string().contains("tag not found"), "{err}");
+    assert_eq!(server.policy().unwrap().as_deref(), Some(policy));
+    assert_eq!(reach(&laptop, 8080).unwrap(), "open");
+
+    // Taking the rule away cuts the last connection.
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": ["alice@"]}, "acls": []}"#)
+        .unwrap();
+    laptop.wait_for_peer_names(&[], wait).unwrap();
+    web.wait_for_peer_names(&[], wait).unwrap();
+    assert!(reach(&laptop, 8080).is_err());
+}

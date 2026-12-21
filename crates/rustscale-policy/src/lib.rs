@@ -1,0 +1,18 @@
+//! Tailscale policy files for rustscale: parsing, validation, and the
+//! packet filter each node is sent.
+//!
+//! [`Policy`] is the engine itself and is pure: no I/O, no clock, no
+//! async. Its behaviour is checked against packet filters captured from
+//! Tailscale's hosted control plane (see `tests/tailscale_captures.rs`).
+//! [`AclPolicyEngine`] plugs it into rustscale.
+
+pub mod hujson;
+pub mod ipset;
+
+mod compile;
+mod engine;
+mod model;
+
+pub use compile::{Evaluation, PolicyNode, PolicyUser, Tailnet};
+pub use engine::AclPolicyEngine;
+pub use model::{Acl, Alias, AutoApprovers, AutoGroup, Destination, Owner, Policy, PolicyError};

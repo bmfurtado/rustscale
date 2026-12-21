@@ -26,6 +26,7 @@ rustscale-auth-preauth.workspace = true
 rustscale-core.workspace = true
 rustscale-noise.workspace = true
 rustscale-plugin-api.workspace = true
+rustscale-policy.workspace = true
 rustscale-store-memory.workspace = true
 rustscale-store-sqlite.workspace = true
 rustscale-types.workspace = true
@@ -40,6 +41,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 rustscale-harness.workspace = true
+rustscale-plugin-api = { workspace = true, features = ["testing"] }
 rustscale-noise = { workspace = true, features = ["test-client"] }
 tempfile = "3"
 x25519-dalek = { version = "3", features = ["static_secrets"] }

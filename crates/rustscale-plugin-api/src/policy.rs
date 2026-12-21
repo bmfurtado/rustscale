@@ -11,10 +11,21 @@ pub struct TailnetView<'a> {
 
 /// Turns the tailnet policy (ACLs, grants, tags, SSH rules) into what each
 /// node is told. Synchronous on purpose: compilation is pure and runs on
-/// every map rebuild, so it must not do I/O. Policy text is loaded by the
-/// implementation when it is constructed or reloaded.
+/// every map rebuild, so it must not do I/O. The core owns where the policy
+/// text is kept and hands it to the engine with [`PolicyEngine::set_policy`].
 pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
+
+    /// Whether `text` is a policy this engine would accept, without
+    /// applying it. A policy that is refused gives
+    /// [`PluginError::Invalid`](crate::PluginError::Invalid) with a message
+    /// for the person who wrote it.
+    fn check(&self, text: &str) -> PluginResult<()>;
+
+    /// Replaces the policy in force. `None` means no policy has been set,
+    /// in which case every node may reach every other. A policy that is
+    /// refused leaves the one in force untouched.
+    fn set_policy(&self, text: Option<&str>) -> PluginResult<()>;
 
     /// Packet-filter rules to send to `node`.
     fn filter_for(&self, view: TailnetView<'_>, node: NodeId) -> PluginResult<Vec<FilterRule>>;

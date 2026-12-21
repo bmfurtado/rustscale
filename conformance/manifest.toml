@@ -272,21 +272,31 @@ id = "cli.policy.check"
 area = "policy"
 source = "headscale"
 description = "Check a policy file"
-status = "planned"
+status = "partial"
+tests = ["rustscale-server::policy_check_accepts_and_refuses_files_without_a_server"]
 
 [[feature]]
 id = "cli.policy.get"
 area = "policy"
 source = "headscale"
 description = "Print the current policy"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::admin_policy_get_and_set",
+    "rustscale-server::the_policy_decides_who_reaches_what",
+]
 
 [[feature]]
 id = "cli.policy.set"
 area = "policy"
 source = "headscale"
 description = "Replace the policy"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::admin_policy_get_and_set",
+    "rustscale-server::the_policy_decides_who_reaches_what",
+    "rustscale-server::the_stored_policy_is_enforced_from_startup",
+]
 
 [[feature]]
 id = "auth.oidc"
@@ -300,7 +310,14 @@ id = "policy.acls"
 area = "policy"
 source = "headscale"
 description = "ACL rules compiled to packet filters"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-policy::acl_packet_filters_match_tailscale",
+    "rustscale-policy::acl_peer_visibility_matches_tailscale",
+    "rustscale-policy::acl_policies_tailscale_rejects_are_rejected_with_its_message",
+    "rustscale-server::a_policy_change_reaches_open_map_streams",
+    "rustscale-server::the_policy_decides_who_reaches_what",
+]
 
 [[feature]]
 id = "policy.grants"
@@ -314,7 +331,12 @@ id = "policy.tags"
 area = "policy"
 source = "headscale"
 description = "Tag owners and tagged nodes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-policy::dangling_owners_are_rejected",
+    "rustscale-policy::a_tagged_device_does_not_count_as_its_users",
+    "rustscale-server::the_policy_decides_who_reaches_what",
+]
 
 [[feature]]
 id = "policy.ssh"

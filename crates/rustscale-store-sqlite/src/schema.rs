@@ -50,6 +50,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         created_at  INTEGER NOT NULL,
         expires_at  INTEGER
     ) STRICT;",
+    // 2: the tailnet policy file. At most one row; no row means no policy
+    // has been set.
+    "CREATE TABLE policy (
+        id   INTEGER PRIMARY KEY CHECK (id = 1),
+        text TEXT NOT NULL
+    ) STRICT;",
 ];
 
 fn version(conn: &Connection) -> PluginResult<usize> {
@@ -100,7 +106,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
-        assert_eq!(tables(&conn), ["auth_keys", "nodes", "users"]);
+        assert_eq!(tables(&conn), ["auth_keys", "nodes", "policy", "users"]);
         // Running again changes nothing (and would fail on CREATE TABLE if it did).
         migrate(&mut conn, MIGRATIONS).unwrap();
 
@@ -110,6 +116,28 @@ mod tests {
         migrate(&mut conn, &next).unwrap();
         assert_eq!(version(&conn).unwrap(), next.len());
         assert!(tables(&conn).contains(&"extra".to_owned()));
+    }
+
+    #[test]
+    fn an_older_database_is_upgraded_and_keeps_its_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..1]).unwrap();
+        conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
+            .unwrap();
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
+        let name: String = conn
+            .query_row("SELECT name FROM users", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "alice");
+        // The policy table arrived empty and holds at most one row.
+        conn.execute("INSERT INTO policy (id, text) VALUES (1, '{}')", [])
+            .unwrap();
+        assert!(
+            conn.execute("INSERT INTO policy (id, text) VALUES (2, '{}')", [])
+                .is_err()
+        );
     }
 
     #[test]
