@@ -10,8 +10,8 @@ one source of truth.
   checked, and `docs/decisions/` before changing anything those notes cover.
 - Plugin seams are traits in `crates/rustscale-plugin-api`. The core
   (`crates/rustscale-core`) only talks to plugins through them.
-- Open work is tracked in GitHub issues and marked in code as
-  `TODO(#<issue>)`.
+- Open work is tracked in GitHub issues. Where a comment needs to mention
+  future work, it is a `TODO(#<issue>)` referencing that issue.
 
 ## Commands
 
@@ -46,8 +46,10 @@ anything a Tailscale client can observe.
   `cargo deny check`; prefer well-maintained crates and say why one is
   needed in the PR.
 - Don't refer to project plan phases or steps in code, comments, commit
-  messages or docs. Unfinished work gets a GitHub issue and a
-  `TODO(#<issue>)` comment where it belongs.
+  messages or docs. If a comment needs to mention future work, write it as
+  a `TODO(#<issue>)` referencing a GitHub issue (open one if none exists).
+  Not every piece of unfinished work needs a comment; add one only where
+  a reader of that code would otherwise be misled.
 - PRs are squash-merged with the PR title and commit messages, so write
   both as permanent history: what changed and why, no review chatter.
 
