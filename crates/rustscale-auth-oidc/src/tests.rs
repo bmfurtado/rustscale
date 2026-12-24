@@ -798,6 +798,34 @@ mod claim_rules {
 }
 
 #[tokio::test]
+async fn an_email_is_used_exactly_as_sent_or_not_at_all() {
+    let idp = Idp::start().await;
+    // Cut to the length that is stored, each of these would read as an
+    // address at the allowed domain.
+    let too_long = format!("{}@example.com.evil.example", "a".repeat(243));
+    assert!(
+        too_long
+            .chars()
+            .take(255)
+            .collect::<String>()
+            .ends_with("@example.com")
+    );
+    let unclean = "mallory@example.com\u{0}.evil.example";
+
+    let mut config = idp.config();
+    config.allowed_domains = vec!["example.com".into()];
+    let restricted = OidcLogin::discover(config).await.unwrap();
+    let open = OidcLogin::discover(idp.config()).await.unwrap();
+    for email in [too_long.as_str(), unclean] {
+        let tamper = || claims(json!({"email": email, "email_verified": true}));
+        assert_denied(login(&restricted, &idp, "alice", tamper()).await, email);
+        // Where nothing depends on the email, the user simply has none.
+        let profile = identity(login(&open, &idp, "alice", tamper()).await).profile;
+        assert_eq!(profile.email, None);
+    }
+}
+
+#[tokio::test]
 async fn claim_text_is_cleaned_before_it_is_stored() {
     let idp = Idp::start().await;
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();

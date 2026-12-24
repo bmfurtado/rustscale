@@ -9,7 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::OidcConfig;
 
 /// Longest value kept from any text claim. Claims end up in the database
-/// and in every peer's netmap.
+/// and in every peer's netmap. Display text is cut to this; the email,
+/// which the allow-lists read, is dropped instead (see [`exact`]).
 const MAX_CLAIM_CHARS: usize = 255;
 
 /// Claims rustscale reads beyond the standard ones.
@@ -59,6 +60,14 @@ fn text(value: &str) -> Option<String> {
     (!cleaned.is_empty()).then(|| cleaned.to_owned())
 }
 
+/// A claim that decisions are made on, exactly as the provider sent it.
+/// Shortening or cleaning it would leave a value the provider never
+/// vouched for (an address cut off inside its domain passes for another
+/// domain), so one that would need either is not used at all.
+fn exact(value: &str) -> Option<String> {
+    (text(value).as_deref() == Some(value)).then(|| value.to_owned())
+}
+
 impl Claims {
     pub fn from_id_token(claims: &IdTokenClaims<ExtraClaims, CoreGenderClaim>) -> Self {
         Self {
@@ -69,7 +78,7 @@ impl Claims {
                 .name()
                 .and_then(|n| n.get(None))
                 .and_then(|n| text(n)),
-            email: claims.email().and_then(|e| text(e)),
+            email: claims.email().and_then(|e| exact(e)),
             email_verified: claims.email_verified().unwrap_or(false),
             picture: claims
                 .picture()
@@ -92,7 +101,7 @@ impl Claims {
         if let Some(name) = info.name().and_then(|n| n.get(None)).and_then(|n| text(n)) {
             self.display_name = Some(name);
         }
-        if let Some(email) = info.email().and_then(|e| text(e)) {
+        if let Some(email) = info.email().and_then(|e| exact(e)) {
             // The address and its verification belong together: an
             // unverified address from userinfo must not inherit the ID
             // token's `email_verified`.
