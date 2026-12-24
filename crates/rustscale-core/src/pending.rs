@@ -18,6 +18,9 @@ use crate::{RegisterInput, RegisterOutcome};
 /// How long a login may take, as in Headscale.
 pub(crate) const LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// Registrations kept at once. Each is under a kilobyte.
+// TODO(#29): a machine key holds one, but keys are free to generate, so
+// one source can still take every slot until requests are limited per
+// source address.
 const MAX_PENDING: usize = 10_000;
 const MAX_HOSTNAME_CHARS: usize = 255;
 const MAX_OS_CHARS: usize = 64;
