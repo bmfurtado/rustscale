@@ -84,7 +84,7 @@ pub struct PreAuthKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     /// The HuJSON text as submitted. `None` when no policy is set, in
-    /// which case every node may reach every other.
+    /// which case the server's `[policy] default` applies.
     pub policy: Option<String>,
 }
 

@@ -348,7 +348,7 @@ async fn policy(
             }
             match current.policy {
                 Some(text) => print!("{text}"),
-                None => eprintln!("no policy is set: every node can reach every other"),
+                None => eprintln!("no policy is set: the server's [policy] default applies"),
             }
         }
         PolicyCommand::Set { file } => {
