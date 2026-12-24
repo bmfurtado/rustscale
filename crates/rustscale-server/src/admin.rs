@@ -165,15 +165,17 @@ async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<User>> {
     Ok(Json(users.into_iter().map(User::from).collect()))
 }
 
+/// Owners as listings show them: the same account label peers see, so a
+/// provider user who chose a local user's name is not listed under it.
 async fn user_names(
     state: &AppState,
 ) -> Result<impl Fn(rustscale_types::UserId) -> String, ApiError> {
     let users = state.tailnet.plugins().store.list_users().await?;
     Ok(move |id| {
-        users
-            .iter()
-            .find(|u| u.id == id)
-            .map_or_else(|| format!("#{}", id.0), |u| u.name.clone())
+        users.iter().find(|u| u.id == id).map_or_else(
+            || format!("#{}", id.0),
+            |u| crate::control::login_name(u).to_owned(),
+        )
     })
 }
 
@@ -310,7 +312,10 @@ async fn register_node(
         .complete_registration(&id, Approval::Admin(user.id))
         .await
     {
-        Ok((node, user)) => Ok(Json(node_view(&state, node, user.name))),
+        Ok((node, user)) => {
+            let owner = crate::control::login_name(&user).to_owned();
+            Ok(Json(node_view(&state, node, owner)))
+        }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
         Err(e @ CoreError::NodeKeyInUse) => Err(ApiError(StatusCode::CONFLICT, e.to_string())),
         Err(CoreError::Plugin(e)) => Err(e.into()),

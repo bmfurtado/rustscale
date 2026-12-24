@@ -366,6 +366,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_node_lists_do_not_show_a_provider_users_chosen_name() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            old_node_key: None,
+            hostname: "laptop".into(),
+            hostinfo: None,
+            auth_key: None,
+            expiry: None,
+            followup: None,
+        };
+        let rustscale_core::RegisterOutcome::Pending { registration } =
+            state.tailnet.register(input).await.unwrap()
+        else {
+            panic!("expected a pending registration");
+        };
+        // Someone at the provider picked the local user's name.
+        let identity = rustscale_plugin_api::Identity {
+            profile: rustscale_types::UserProfile {
+                provider_id: "https://idp.example/sub-9".into(),
+                name: "alice".into(),
+                display_name: None,
+                email: None,
+                profile_pic_url: None,
+            },
+            key_expiry: None,
+        };
+        let login = rustscale_core::Approval::Login(identity);
+        let tailnet = &state.tailnet;
+        tailnet
+            .complete_registration(&registration, login)
+            .await
+            .unwrap();
+
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0]["user"], "https://idp.example/sub-9");
+    }
+
+    #[tokio::test]
     async fn admin_users_list_shows_provider_identity() {
         let state = state().await;
         let store = &state.tailnet.plugins().store;

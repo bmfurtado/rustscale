@@ -471,7 +471,7 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
 /// user from an identity provider it is the email the provider vouched
 /// for, else the provider id. Never their name: they chose that at the
 /// provider and it may equal a local user's or another provider user's.
-fn login_name(user: &rustscale_types::User) -> &str {
+pub(crate) fn login_name(user: &rustscale_types::User) -> &str {
     user.email
         .as_deref()
         .or(user.provider_id.as_deref())
