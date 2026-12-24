@@ -1,0 +1,309 @@
+//! Official Tailscale clients logging in interactively: through Dex, a
+//! real OpenID Connect provider, and by an administrator's approval.
+//!
+//! The test plays the user's browser, so it can also do what a careless
+//! or hostile user would: stop before confirming, or sign in as someone
+//! who is not allowed.
+//!
+//! Run with: cargo test -p rustscale-server -- --ignored
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rustscale_harness::{
+    Browser, DerpRelay, Dex, Network, Page, RustscaleProcess, TailscaleNode, free_port,
+    require_docker,
+};
+
+struct Setup {
+    net: Network,
+    _relay: DerpRelay,
+    dex: Dex,
+    server: RustscaleProcess,
+}
+
+/// A relay, Dex, and a rustscale server that logs users in through it.
+/// `config` is extra server configuration; `oidc` extends `[oidc]`.
+fn setup(config: &str, oidc: &str) -> Setup {
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let port = free_port().unwrap();
+    let callback = format!("http://host.docker.internal:{port}/oidc/callback");
+    // rustscale runs on this machine, so Dex's issuer is a loopback URL.
+    let dex = Dex::start(&net, "127.0.0.1", &callback).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let extra = format!(
+        "{config}\n{}\n{}",
+        relay.rustscale_config(),
+        dex.rustscale_config(oidc)
+    );
+    let server = RustscaleProcess::start_on(bin, port, &extra).unwrap();
+    Setup {
+        net,
+        _relay: relay,
+        dex,
+        server,
+    }
+}
+
+fn browser() -> Browser {
+    Browser::new(&["host.docker.internal"]).unwrap()
+}
+
+impl Setup {
+    fn start_login(&self, node: &TailscaleNode) -> String {
+        let url = node
+            .start_login(&self.server.login_server(), Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", self.server.logs()));
+        let prefix = format!("{}/register/", self.server.login_server());
+        assert!(url.starts_with(&prefix), "{url}");
+        url
+    }
+
+    /// Sign in at Dex as `email` and stop at the confirmation page.
+    fn sign_in(&self, browser: &Browser, url: &str, email: &str) -> Page {
+        self.dex.log_in(browser, url, email).unwrap_or_else(|e| {
+            panic!(
+                "{e:#}\nServer log:\n{}\nDex log:\n{}",
+                self.server.logs(),
+                self.dex.logs()
+            )
+        })
+    }
+
+    /// The whole login a user does: sign in, then confirm the device.
+    fn log_in(&self, node: &TailscaleNode, email: &str) {
+        let url = self.start_login(node);
+        let browser = browser();
+        let page = self.sign_in(&browser, &url, email);
+        assert_eq!(page.status, 200, "{}", page.body);
+        assert!(page.body.contains(email), "{}", page.body);
+        assert!(page.body.contains(node.hostname()), "{}", page.body);
+        let done = browser.confirm_device(&page).unwrap();
+        assert_eq!(done.status, 200, "{}", done.body);
+        node.wait_running(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", self.server.logs()));
+    }
+
+    fn node<'a>(&self, nodes: &'a [serde_json::Value], hostname: &str) -> &'a serde_json::Value {
+        nodes
+            .iter()
+            .find(|n| n["hostname"] == hostname)
+            .unwrap_or_else(|| panic!("no node {hostname} in {nodes:?}"))
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn oidc_login_registers_a_node_that_reaches_its_peers() {
+    require_docker!();
+    let s = setup("", "");
+    s.server.create_user("ops").unwrap();
+    let key = s.server.create_auth_key("ops", &[]).unwrap();
+    let a = TailscaleNode::start(&s.net, "node-a").unwrap();
+    let b = TailscaleNode::start(&s.net, "node-b").unwrap();
+    let up = a
+        .up(&s.server.login_server(), &key, Duration::from_secs(60))
+        .unwrap();
+    assert!(up.success, "{}", up.output);
+
+    s.log_in(&b, "alice@example.com");
+
+    // The client shows the account the provider reported.
+    let (login_name, display_name) = b.account().unwrap();
+    assert_eq!(login_name, "alice@example.com");
+    assert_eq!(display_name, "alice");
+
+    // It is an ordinary node: it sees and reaches the key-registered one.
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = b
+        .ping(&a.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
+    assert!(out.contains("pong"), "{out}");
+    // The peer sees whose node it is.
+    let status = a.status().unwrap();
+    let logins: Vec<_> = status["User"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|u| u["LoginName"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        logins.contains(&"alice@example.com".to_owned()),
+        "{logins:?}"
+    );
+
+    // The server recorded the identity by issuer and subject, and gave
+    // the logged-in node an expiry; the key-registered one has none.
+    let users = s.server.users().unwrap();
+    let alice = users
+        .iter()
+        .find(|u| u["email"] == "alice@example.com")
+        .unwrap_or_else(|| panic!("{users:?}"));
+    let provider_id = alice["provider_id"].as_str().unwrap();
+    assert!(
+        provider_id.starts_with(&format!("{}/", s.dex.issuer())),
+        "{provider_id}"
+    );
+    let nodes = s.server.nodes().unwrap();
+    assert!(s.node(&nodes, "node-b")["key_expiry"].is_string());
+    assert!(s.node(&nodes, "node-a").get("key_expiry").is_none());
+    let self_expiry = b.status().unwrap()["Self"]["KeyExpiry"].clone();
+    assert!(self_expiry.is_string(), "{self_expiry}");
+
+    // A second device of the same person joins the same user.
+    let c = TailscaleNode::start(&s.net, "node-c").unwrap();
+    s.log_in(&c, "alice@example.com");
+    let nodes = s.server.nodes().unwrap();
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(s.server.users().unwrap().len(), 2);
+    assert_eq!(c.account().unwrap().0, "alice@example.com");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn signing_in_is_not_enough_without_being_allowed_and_confirming() {
+    require_docker!();
+    let s = setup("", "allowed_users = [\"alice@example.com\"]");
+    let a = TailscaleNode::start(&s.net, "node-a").unwrap();
+    let url = s.start_login(&a);
+
+    // Bob authenticates fine at the provider but is not on the list.
+    let page = s.sign_in(&browser(), &url, "bob@example.com");
+    assert_eq!(page.status, 403, "{}", page.body);
+    assert!(page.body.contains("not allowed"), "{}", page.body);
+
+    // Someone who only has the link, and no login, gets no further than
+    // the provider's login form, whatever they ask for.
+    let stranger = browser();
+    let confirm = stranger.get(&format!("{url}/confirm")).unwrap();
+    assert_eq!(confirm.status, 404, "{}", confirm.body);
+    let forged = stranger
+        .post_form(&format!("{url}/confirm"), &[("csrf", "0")])
+        .unwrap();
+    assert_eq!(forged.status, 404);
+
+    // Alice signs in with the same link but does not confirm.
+    let alice = browser();
+    let page = s.sign_in(&alice, &url, "alice@example.com");
+    assert_eq!(page.status, 200, "{}", page.body);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(a.backend_state().unwrap(), "NeedsLogin");
+    assert!(s.server.nodes().unwrap().is_empty());
+    assert!(s.server.users().unwrap().is_empty());
+
+    // Another browser cannot press the button for her.
+    let other = browser();
+    let csrf = page.field("csrf").unwrap();
+    let stolen = other.post_form(&page.url, &[("csrf", &csrf)]).unwrap();
+    assert_eq!(stolen.status, 404);
+    assert!(s.server.nodes().unwrap().is_empty());
+
+    // She confirms, and the waiting client comes up without being asked
+    // to do anything else.
+    let done = alice.confirm_device(&page).unwrap();
+    assert_eq!(done.status, 200, "{}", done.body);
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
+    assert_eq!(a.account().unwrap().0, "alice@example.com");
+
+    // The link is spent.
+    let again = browser().get(&url).unwrap();
+    assert_eq!(again.status, 404, "{}", again.body);
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
+    require_docker!();
+    // A client that redials within two minutes of its last dial insists
+    // on HTTPS on port 443, which this plain-HTTP test server does not
+    // offer, and logging in again is a redial. So the key outlives that
+    // window.
+    let s = setup("[node]\nexpiry = \"135s\"", "");
+    s.server.create_user("ops").unwrap();
+    let key = s.server.create_auth_key("ops", &[]).unwrap();
+    let a = TailscaleNode::start(&s.net, "node-a").unwrap();
+    let b = TailscaleNode::start(&s.net, "node-b").unwrap();
+    let up = a
+        .up(&s.server.login_server(), &key, Duration::from_secs(60))
+        .unwrap();
+    assert!(up.success, "{}", up.output);
+    s.log_in(&b, "alice@example.com");
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let address = b.ipv4().unwrap();
+    let first = s.server.nodes().unwrap();
+    let first = s.node(&first, "node-b").clone();
+
+    // The key runs out: the client notices by itself and asks to log in,
+    // and its peer stops listing it. The key-registered node stays up.
+    b.wait_for_state("NeedsLogin", Duration::from_secs(170))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = a.status().unwrap();
+        if status["Peer"].as_object().is_none_or(|p| p.is_empty()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node-a still lists the expired peer: {status:#}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(a.backend_state().unwrap(), "Running");
+
+    // Logging in again brings back the same node with the same address
+    // and a later expiry.
+    s.log_in(&b, "alice@example.com");
+    assert_eq!(b.ipv4().unwrap(), address);
+    let nodes = s.server.nodes().unwrap();
+    assert_eq!(nodes.len(), 2, "{nodes:?}");
+    let renewed = s.node(&nodes, "node-b");
+    assert_eq!(renewed["id"], first["id"]);
+    assert_ne!(renewed["key_expiry"], first["key_expiry"]);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = a.ping(&address).unwrap();
+    assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn without_a_provider_an_administrator_approves_the_login() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let url = a
+        .start_login(&server.login_server(), Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+
+    // The page tells the user what the administrator has to run.
+    let page = browser().get(&url).unwrap();
+    assert_eq!(page.status, 200, "{}", page.body);
+    let key = url.rsplit('/').next().unwrap();
+    assert!(
+        page.body.contains(&format!(
+            "rustscale nodes register --user USERNAME --key {key}"
+        )),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("node-a"), "{}", page.body);
+    assert_eq!(a.backend_state().unwrap(), "NeedsLogin");
+
+    assert!(server.register_node("nobody", &url).is_err());
+    let node = server.register_node("alice", &url).unwrap();
+    assert_eq!(node["hostname"], "node-a");
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(a.account().unwrap().0, "alice");
+    assert_eq!(a.ipv4().unwrap(), "100.64.0.1");
+    // The key worked once.
+    assert!(server.register_node("alice", &url).is_err());
+}

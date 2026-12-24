@@ -109,6 +109,82 @@ impl TailscaleNode {
         })
     }
 
+    /// `tailscale up --login-server <url>` with no key: the client asks
+    /// to log in interactively. Returns the login URL it shows the user.
+    /// `tailscale up` itself keeps waiting in the background until the
+    /// login completes; follow up with [`wait_running`](Self::wait_running).
+    pub fn start_login(&self, login_server: &str, timeout: Duration) -> anyhow::Result<String> {
+        // Any URL from an earlier login must not be mistaken for the new one.
+        let before = self.status()?["AuthURL"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        crate::docker::docker([
+            "exec",
+            "-d",
+            self.container.name(),
+            "tailscale",
+            "up",
+            "--login-server",
+            login_server,
+            "--hostname",
+            &self.hostname,
+            "--force-reauth",
+        ])?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.status()?;
+            match status["AuthURL"].as_str() {
+                Some(url) if !url.is_empty() && url != before => return Ok(url.to_owned()),
+                _ if Instant::now() >= deadline => {
+                    bail!("{} showed no login URL: {status:#}", self.hostname)
+                }
+                _ => sleep(Duration::from_millis(250)),
+            }
+        }
+    }
+
+    /// The client's `BackendState`: `NeedsLogin`, `Running`, ...
+    pub fn backend_state(&self) -> anyhow::Result<String> {
+        Ok(self.status()?["BackendState"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    /// Wait until the client reports `state`.
+    pub fn wait_for_state(&self, state: &str, timeout: Duration) -> anyhow::Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let current = self.backend_state()?;
+            if current == state {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "{} is {current}, wanted {state}:\n{}",
+                    self.hostname,
+                    self.container.logs()
+                );
+            }
+            sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Wait until the client is logged in and connected.
+    pub fn wait_running(&self, timeout: Duration) -> anyhow::Result<()> {
+        self.wait_for_state("Running", timeout)
+    }
+
+    /// The account this client is logged in as: its `LoginName` and
+    /// `DisplayName` from `tailscale status`.
+    pub fn account(&self) -> anyhow::Result<(String, String)> {
+        let status = self.status()?;
+        let user = &status["User"][status["Self"]["UserID"].to_string()];
+        let text = |field: &str| user[field].as_str().unwrap_or_default().to_owned();
+        Ok((text("LoginName"), text("DisplayName")))
+    }
+
     /// `tailscale status --json`, parsed.
     pub fn status(&self) -> anyhow::Result<serde_json::Value> {
         let text = self.container.exec_ok(&["tailscale", "status", "--json"])?;
