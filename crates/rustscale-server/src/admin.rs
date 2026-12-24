@@ -13,12 +13,13 @@ use anyhow::Context;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
-use rustscale_plugin_api::PluginError;
+use rustscale_core::{Approval, CoreError};
+use rustscale_plugin_api::{PluginError, RegistrationId};
 use rustscale_types::NodeId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,32 @@ use crate::tailcfg::format_time;
 pub struct User {
     pub id: u64,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Set for users who log in through an identity provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+}
+
+impl From<rustscale_types::User> for User {
+    fn from(u: rustscale_types::User) -> Self {
+        Self {
+            id: u.id.0,
+            name: u.name,
+            display_name: u.display_name,
+            email: u.email,
+            provider_id: u.provider_id,
+        }
+    }
+}
+
+/// Approve the pending registration `key` and give its node to `user`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterNode {
+    pub user: String,
+    pub key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +75,9 @@ pub struct Node {
     pub ephemeral: bool,
     pub online: bool,
     pub created_at: String,
+    /// When the node has to log in again; absent if never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_expiry: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -111,6 +141,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/users", get(list_users).post(create_user))
         .route("/v1/preauthkeys", get(list_keys).post(create_key))
         .route("/v1/nodes", get(list_nodes))
+        .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/{id}", delete(delete_node))
 }
 
@@ -126,23 +157,12 @@ async fn create_user(
         ));
     }
     let user = state.tailnet.plugins().store.create_user(name).await?;
-    Ok(Json(User {
-        id: user.id.0,
-        name: user.name,
-    }))
+    Ok(Json(user.into()))
 }
 
 async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<User>> {
     let users = state.tailnet.plugins().store.list_users().await?;
-    Ok(Json(
-        users
-            .into_iter()
-            .map(|u| User {
-                id: u.id.0,
-                name: u.name,
-            })
-            .collect(),
-    ))
+    Ok(Json(users.into_iter().map(User::from).collect()))
 }
 
 async fn user_names(
@@ -238,19 +258,57 @@ async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
     Ok(Json(
         nodes
             .into_iter()
-            .map(|n| Node {
-                id: n.id.0,
-                user: name_of(n.user),
-                ipv4: n.ipv4.map(|a| a.to_string()),
-                ipv6: n.ipv6.map(|a| a.to_string()),
-                tags: n.tags.into_iter().collect(),
-                ephemeral: n.ephemeral,
-                online: state.tailnet.is_online(n.id),
-                created_at: format_time(n.created_at),
-                hostname: n.hostname,
+            .map(|n| {
+                let user = name_of(n.user);
+                node_view(&state, n, user)
             })
             .collect(),
     ))
+}
+
+fn node_view(state: &AppState, n: rustscale_types::Node, user: String) -> Node {
+    Node {
+        id: n.id.0,
+        user,
+        ipv4: n.ipv4.map(|a| a.to_string()),
+        ipv6: n.ipv6.map(|a| a.to_string()),
+        tags: n.tags.into_iter().collect(),
+        ephemeral: n.ephemeral,
+        online: state.tailnet.is_online(n.id),
+        created_at: format_time(n.created_at),
+        key_expiry: n.key_expiry.map(format_time),
+        hostname: n.hostname,
+    }
+}
+
+async fn register_node(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterNode>,
+) -> ApiResult<Node> {
+    let no_such_key = || {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "no node is waiting under that key; it may have expired".into(),
+        )
+    };
+    let id = RegistrationId::parse(req.key.trim()).ok_or_else(no_such_key)?;
+    let store = &state.tailnet.plugins().store;
+    let user = store.user_by_name(&req.user).await?.ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no user named {:?}", req.user),
+        )
+    })?;
+    match state
+        .tailnet
+        .complete_registration(&id, Approval::Admin(user.id))
+        .await
+    {
+        Ok((node, user)) => Ok(Json(node_view(&state, node, user.name))),
+        Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
+        Err(CoreError::Plugin(e)) => Err(e.into()),
+        Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
 }
 
 async fn delete_node(

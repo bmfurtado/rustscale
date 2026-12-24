@@ -326,7 +326,10 @@ impl OidcLogin {
     }
 }
 
-async fn fetch_provider(config: &OidcConfig, http: &reqwest::Client) -> Result<OidcClient, OidcError> {
+async fn fetch_provider(
+    config: &OidcConfig,
+    http: &reqwest::Client,
+) -> Result<OidcClient, OidcError> {
     let issuer = IssuerUrl::new(config.issuer.clone())
         .map_err(|e| OidcError::Config(format!("issuer URL: {e}")))?;
     let metadata = CoreProviderMetadata::discover_async(issuer, http)
@@ -337,8 +340,8 @@ async fn fetch_provider(config: &OidcConfig, http: &reqwest::Client) -> Result<O
         })?;
     let redirect = RedirectUrl::new(config.redirect_url.clone())
         .map_err(|e| OidcError::Config(format!("redirect URL: {e}")))?;
-    let secret = (!config.client_secret.is_empty())
-        .then(|| ClientSecret::new(config.client_secret.clone()));
+    let secret =
+        (!config.client_secret.is_empty()).then(|| ClientSecret::new(config.client_secret.clone()));
     Ok(OidcClient::from_provider_metadata(
         metadata,
         ClientId::new(config.client_id.clone()),

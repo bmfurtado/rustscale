@@ -218,8 +218,8 @@ async fn token(
     Form(form): Form<HashMap<String, String>>,
 ) -> (StatusCode, Json<Value>) {
     let refuse = |error: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": error})));
-    let basic = base64::engine::general_purpose::STANDARD
-        .encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"));
+    let basic =
+        base64::engine::general_purpose::STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"));
     let by_header = headers
         .get("authorization")
         .is_some_and(|h| h.to_str().unwrap() == format!("Basic {basic}"));
@@ -315,7 +315,11 @@ async fn login_yields_the_users_identity() {
 
     let start = oidc.begin(&registration(5)).await.unwrap();
     let url = reqwest::Url::parse(&start.url).unwrap();
-    assert!(start.url.starts_with(&format!("{}/authorize?", idp.issuer())));
+    assert!(
+        start
+            .url
+            .starts_with(&format!("{}/authorize?", idp.issuer()))
+    );
     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
     assert_eq!(query["scope"], "openid profile email");
     assert_eq!(query["prompt"], "select_account");
@@ -393,7 +397,10 @@ async fn only_the_browser_that_started_a_login_can_finish_it() {
     let code = idp.authorize(&first, "alice", Tamper::default());
     let mut crossed = callback(&first, &code);
     crossed.browser_secret = Some(second.browser_secret.clone());
-    assert_denied(oidc.finish(crossed).await.unwrap(), "another login's secret");
+    assert_denied(
+        oidc.finish(crossed).await.unwrap(),
+        "another login's secret",
+    );
 }
 
 #[tokio::test]
@@ -402,14 +409,23 @@ async fn forged_or_misdirected_id_tokens_are_refused() {
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
     let past = now_secs() - 3600;
     let cases = [
-        ("replayed nonce", claims(json!({"nonce": "from-another-login"}))),
+        (
+            "replayed nonce",
+            claims(json!({"nonce": "from-another-login"})),
+        ),
         ("missing nonce", claims(json!({"nonce": null}))),
-        ("token for another client", claims(json!({"aud": "another-app"}))),
+        (
+            "token for another client",
+            claims(json!({"aud": "another-app"})),
+        ),
         (
             "token from another issuer",
             claims(json!({"iss": "https://evil.example"})),
         ),
-        ("expired token", claims(json!({"exp": past, "iat": past - 300}))),
+        (
+            "expired token",
+            claims(json!({"exp": past, "iat": past - 300})),
+        ),
         (
             "signed with an unpublished key",
             Tamper {
@@ -701,7 +717,11 @@ mod claim_rules {
         assert!(allow(&[], &[], &["admins", "staff"]));
         assert!(!allow(&[], &[], &["admins"]));
         assert!(allow(&["example.com"], &["alice@example.com"], &["staff"]));
-        assert!(!allow(&["example.com"], &["alice@example.com"], &["admins"]));
+        assert!(!allow(
+            &["example.com"],
+            &["alice@example.com"],
+            &["admins"]
+        ));
         assert!(!allow(&["example.com"], &["bob@example.com"], &["staff"]));
         assert!(!allow(&["example.org"], &["alice@example.com"], &["staff"]));
     }

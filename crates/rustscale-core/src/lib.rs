@@ -127,13 +127,22 @@ pub enum Approval {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RegisterOutcome {
-    Authorized { node: Box<Node>, user: User },
-    Interactive { url: String },
+    Authorized {
+        node: Box<Node>,
+        user: User,
+    },
+    Interactive {
+        url: String,
+    },
     /// Nobody vouched for the client yet: it must send the user to the
     /// front end's login page for this registration and ask again with
     /// [`RegisterInput::followup`].
-    Pending { registration: RegistrationId },
-    Denied { reason: String },
+    Pending {
+        registration: RegistrationId,
+    },
+    Denied {
+        reason: String,
+    },
     LoggedOut,
 }
 
@@ -325,12 +334,11 @@ impl Tailnet {
             self.inner
                 .pending
                 .wait(id, &input.machine_key, input.node_key)?;
-        let outcome = tokio::time::timeout_at(deadline, done.wait_for(Option::is_some))
+        tokio::time::timeout_at(deadline, done.wait_for(Option::is_some))
             .await
             .ok()?
             .ok()?
-            .clone();
-        outcome
+            .clone()
     }
 
     /// The registration waiting under `id`, for showing the user which

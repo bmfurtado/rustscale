@@ -174,6 +174,8 @@ pub struct UserProfile {
     pub id: u64,
     pub login_name: String,
     pub display_name: String,
+    #[serde(rename = "ProfilePicURL", skip_serializing_if = "String::is_empty")]
+    pub profile_pic_url: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

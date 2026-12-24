@@ -75,7 +75,11 @@ impl Claims {
                 .picture()
                 .and_then(|p| p.get(None))
                 .and_then(|p| text(p)),
-            groups: claims.additional_claims().groups.clone().unwrap_or_default(),
+            groups: claims
+                .additional_claims()
+                .groups
+                .clone()
+                .unwrap_or_default(),
         }
     }
 

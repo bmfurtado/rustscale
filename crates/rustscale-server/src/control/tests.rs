@@ -30,10 +30,11 @@ async fn server() -> Server {
     let config =
         Config::from_toml("server_url = \"http://localhost\"\n[store]\nbackend = \"memory\"")
             .unwrap();
-    let state = AppState {
-        tailnet: build_tailnet(&config).unwrap(),
-        control_key: Arc::new(ControlKey::generate().unwrap()),
-    };
+    let state = AppState::new(
+        build_tailnet(&config).await.unwrap(),
+        Arc::new(ControlKey::generate().unwrap()),
+        &config.server_url,
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state.clone());
@@ -127,12 +128,24 @@ impl NoiseClient {
     }
 
     async fn register(&mut self, node: u8, hostname: &str, auth_key: Option<&str>) -> Value {
+        self.register_with(node, hostname, auth_key, "").await
+    }
+
+    /// Register, waiting on the login URL `followup` if it is not empty.
+    async fn register_with(
+        &mut self,
+        node: u8,
+        hostname: &str,
+        auth_key: Option<&str>,
+        followup: &str,
+    ) -> Value {
         let mut body = json!({
             "Version": 130,
             "NodeKey": node_key(node),
             "OldNodeKey": node_key(0),
             "Expiry": "0001-01-01T00:00:00Z",
-            "Hostinfo": {"Hostname": hostname, "NetInfo": {"PreferredDERP": 7}},
+            "Followup": followup,
+            "Hostinfo": {"Hostname": hostname, "OS": "linux", "NetInfo": {"PreferredDERP": 7}},
         });
         if let Some(key) = auth_key {
             body["Auth"] = json!({"AuthKey": key});
@@ -314,8 +327,10 @@ async fn register_refusals_are_reported_in_the_error_field() {
     let mut a = server.connect(1).await;
     let mut b = server.connect(2).await;
 
+    // Without a key the client is sent to log in, which is not an error.
     let res = a.register(1, "a", None).await;
-    assert!(!res["Error"].as_str().unwrap().is_empty(), "{res}");
+    assert!(res.get("Error").is_none(), "{res}");
+    assert!(!res["AuthURL"].as_str().unwrap().is_empty(), "{res}");
     assert_eq!(res["MachineAuthorized"], false);
 
     // The real key with its last hex digit changed.
@@ -556,4 +571,159 @@ async fn logout_removes_the_node() {
             .unwrap()
             .is_empty()
     );
+}
+
+fn registration_of(auth_url: &Value) -> rustscale_plugin_api::RegistrationId {
+    let url = auth_url.as_str().unwrap();
+    let id = url.strip_prefix("http://localhost/register/").unwrap();
+    rustscale_plugin_api::RegistrationId::parse(id).unwrap()
+}
+
+fn alice() -> rustscale_plugin_api::Identity {
+    rustscale_plugin_api::Identity {
+        profile: rustscale_types::UserProfile {
+            provider_id: "https://idp.example/alice".into(),
+            name: "alice".into(),
+            display_name: Some("Alice Example".into()),
+            email: Some("alice@example.com".into()),
+            profile_pic_url: Some("https://idp.example/alice.png".into()),
+        },
+        key_expiry: None,
+    }
+}
+
+#[tokio::test]
+async fn interactive_registration_holds_the_followup_until_login_completes() {
+    let server = server().await;
+    let mut a = server.connect(1).await;
+
+    let res = a.register(1, "laptop", None).await;
+    assert_eq!(res["MachineAuthorized"], false);
+    let url = res["AuthURL"].as_str().unwrap().to_owned();
+    let id = registration_of(&res["AuthURL"]);
+    let shown = server.state.tailnet.pending_registration(&id).unwrap();
+    assert_eq!(
+        (shown.hostname.as_str(), shown.os.as_str()),
+        ("laptop", "linux")
+    );
+
+    // The client asks again with the URL and gets no answer yet.
+    let mut waiting = tokio::spawn(async move {
+        let res = a.register_with(1, "laptop", None, &url).await;
+        (a, res)
+    });
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
+    assert!(early.is_err(), "the follow-up returned before the login");
+
+    let login = rustscale_core::Approval::Login(alice());
+    let tailnet = &server.state.tailnet;
+    let (node, user) = tailnet.complete_registration(&id, login).await.unwrap();
+    let (mut a, res) = waiting.await.unwrap();
+    assert_eq!(res["MachineAuthorized"], true, "{res}");
+    assert_eq!(res["AuthURL"], "");
+    assert_eq!(res["User"]["ID"], user.id.0);
+    assert_eq!(res["User"]["DisplayName"], "Alice Example");
+    assert_eq!(res["Login"]["LoginName"], "alice@example.com");
+    assert_eq!(res["Login"]["Provider"], "oidc");
+
+    // The node works like any other, and its map shows the key expiry
+    // and the user's profile.
+    let mut stream = a.map_stream(1, "").await;
+    let map = stream.next().await.unwrap();
+    assert_eq!(map["Node"]["ID"], node.id.0);
+    assert!(map["Node"]["KeyExpiry"].as_str().unwrap().starts_with("20"));
+    assert!(map["Node"].get("Expired").is_none());
+    let profile = &map["UserProfiles"][0];
+    assert_eq!(profile["LoginName"], "alice@example.com");
+    assert_eq!(profile["DisplayName"], "Alice Example");
+    assert_eq!(profile["ProfilePicURL"], "https://idp.example/alice.png");
+}
+
+#[tokio::test]
+async fn followups_are_bound_to_the_machine_that_started_the_login() {
+    let server = server().await;
+    let mut a = server.connect(1).await;
+    let mut b = server.connect(2).await;
+    let res = a.register(1, "a", None).await;
+    let url = res["AuthURL"].as_str().unwrap().to_owned();
+    let id = registration_of(&res["AuthURL"]);
+
+    // Another machine that learned the URL gets a login of its own, at
+    // once, instead of waiting on the first machine's.
+    let res = b.register_with(2, "b", None, &url).await;
+    let other = registration_of(&res["AuthURL"]);
+    assert_ne!(other, id);
+    assert_eq!(res["MachineAuthorized"], false);
+
+    // So does a follow-up for a login the server does not know, as after
+    // a restart, or a URL that is not one of ours.
+    let unknown = format!("http://localhost/register/{}", "ab".repeat(32));
+    for followup in [unknown.as_str(), "https://evil.example/register/x", "junk"] {
+        let res = a.register_with(1, "a", None, followup).await;
+        assert_ne!(registration_of(&res["AuthURL"]), id, "{followup}");
+    }
+
+    // Completing the first login registers the first machine only.
+    let login = rustscale_core::Approval::Login(alice());
+    let tailnet = &server.state.tailnet;
+    let (node, _) = tailnet.complete_registration(&id, login).await.unwrap();
+    assert_eq!(
+        node.machine_key,
+        rustscale_types::MachineKey::from_bytes(
+            x25519_dalek::PublicKey::from(&StaticSecret::from([1; 32])).to_bytes()
+        )
+    );
+    assert_eq!(tailnet.plugins().store.list_nodes().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_node_whose_key_expires_is_cut_off_while_connected() {
+    let server = server().await;
+    let key = server.auth_key("bob", Default::default()).await;
+    let mut a = server.connect(1).await;
+    let mut b = server.connect(2).await;
+    assert_eq!(
+        b.register(2, "b", Some(&key)).await["MachineAuthorized"],
+        true
+    );
+
+    let res = a.register(1, "a", None).await;
+    let id = registration_of(&res["AuthURL"]);
+    let mut short = alice();
+    short.key_expiry = Some(std::time::SystemTime::now() + Duration::from_secs(2));
+    let login = rustscale_core::Approval::Login(short);
+    let tailnet = &server.state.tailnet;
+    let (node, _) = tailnet.complete_registration(&id, login).await.unwrap();
+
+    let mut own = a.map_stream(1, "").await;
+    let mut peer = b.map_stream(2, "").await;
+    let first = own.next().await.unwrap();
+    assert!(first["Node"].get("Expired").is_none(), "{first}");
+    // Each side sees the other, possibly after an update or two.
+    let mut saw_peer = false;
+    while !saw_peer {
+        let map = peer.next().await.unwrap();
+        saw_peer = map["Peers"].as_array().is_some_and(|p| p.len() == 1);
+    }
+
+    // Nothing else changes; the expiry alone must produce new maps.
+    loop {
+        let map = peer.next().await.unwrap();
+        if map["PeersRemoved"] == json!([node.id.0]) {
+            break;
+        }
+    }
+    loop {
+        let map = own.next().await.unwrap();
+        if map["Node"]["Expired"] == true {
+            assert_eq!(map["PeersRemoved"], json!([1]), "{map}");
+            break;
+        }
+    }
+
+    // Its old key no longer gets it back in: it has to log in again.
+    let mut again = server.connect(1).await;
+    let res = again.register(1, "a", None).await;
+    assert_eq!(res["MachineAuthorized"], false);
+    assert!(!res["AuthURL"].as_str().unwrap().is_empty());
 }

@@ -45,8 +45,7 @@ impl Store for MemoryStore {
 
     async fn create_user(&self, name: &str) -> PluginResult<User> {
         let mut s = self.lock();
-        if s
-            .users
+        if s.users
             .values()
             .any(|u| u.provider_id.is_none() && u.name == name)
         {

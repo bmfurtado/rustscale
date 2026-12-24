@@ -126,10 +126,7 @@ impl Pending {
     pub fn take(
         &self,
         id: &RegistrationId,
-    ) -> Option<(
-        PendingRegistration,
-        watch::Sender<Option<RegisterOutcome>>,
-    )> {
+    ) -> Option<(PendingRegistration, watch::Sender<Option<RegisterOutcome>>)> {
         self.lock().remove(id).map(|e| (e.registration, e.done))
     }
 }
