@@ -390,6 +390,9 @@ impl InteractiveAuth for OidcLogin {
         let (url, _, nonce) = request.set_pkce_challenge(challenge).url();
 
         let mut logins = self.logins();
+        // One login per registration: opening the login URL again starts
+        // over, so reloading it cannot use up the logins of others.
+        logins.retain(|_, login| login.registration != *registration);
         if logins.len() >= MAX_LOGINS {
             return Err(PluginError::Invalid(
                 "too many logins are in progress; try again later".into(),

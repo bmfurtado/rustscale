@@ -26,7 +26,9 @@ with `rustscale nodes register`.
   server owns the pages, cookies and redirects. A different login method
   (SAML, a passkey page) implements the same two calls.
 - **Waiting registrations live in memory.** At most 10,000, for 15
-  minutes each. Only the machine key that started a registration can wait
+  minutes each, one per machine key, and one login in progress per
+  registration, so repeating a request cannot use up the slots of
+  others. Only the machine key that started a registration can wait
   on it or be approved through it, so a leaked login URL does not let
   another machine join. A server restart drops them; the client asks for a
   new URL.

@@ -62,33 +62,45 @@ impl Pending {
         entries
     }
 
-    /// Remember a registration. `None` when too many are waiting.
+    /// Remember a registration. A machine that already has one waiting
+    /// gets that one back, with what it now reports: one machine key holds
+    /// one slot however often it asks, and a login URL it was given
+    /// earlier keeps working. `None` when too many machines are waiting.
     pub fn insert(&self, input: &RegisterInput) -> PluginResult<Option<RegistrationId>> {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {
-            plugin: "core",
-            source: e.to_string().into(),
-        })?;
-        let id = RegistrationId::from_bytes(bytes);
         let os = input
             .hostinfo
             .as_ref()
             .and_then(|h| h.get("OS"))
             .and_then(|os| os.as_str())
             .unwrap_or_default();
+        let registration = PendingRegistration {
+            machine_key: input.machine_key,
+            node_key: input.node_key,
+            hostname: input.hostname.chars().take(MAX_HOSTNAME_CHARS).collect(),
+            os: os.chars().take(MAX_OS_CHARS).collect(),
+        };
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {
+            plugin: "core",
+            source: e.to_string().into(),
+        })?;
+        let id = RegistrationId::from_bytes(bytes);
+
         let mut entries = self.lock();
+        if let Some((id, entry)) = entries
+            .iter_mut()
+            .find(|(_, e)| e.registration.machine_key == input.machine_key)
+        {
+            entry.registration = registration;
+            return Ok(Some(id.clone()));
+        }
         if entries.len() >= MAX_PENDING {
             return Ok(None);
         }
         entries.insert(
             id.clone(),
             Entry {
-                registration: PendingRegistration {
-                    machine_key: input.machine_key,
-                    node_key: input.node_key,
-                    hostname: input.hostname.chars().take(MAX_HOSTNAME_CHARS).collect(),
-                    os: os.chars().take(MAX_OS_CHARS).collect(),
-                },
+                registration,
                 expires: Instant::now() + LIFETIME,
                 done: watch::channel(None).0,
             },

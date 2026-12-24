@@ -655,12 +655,14 @@ async fn followups_are_bound_to_the_machine_that_started_the_login() {
     assert_ne!(other, id);
     assert_eq!(res["MachineAuthorized"], false);
 
-    // So does a follow-up for a login the server does not know, as after
-    // a restart, or a URL that is not one of ours.
+    // A follow-up for a login the server does not know, as after a
+    // restart, or a URL that is not one of ours, is answered at once
+    // with the machine's own login, never with the one it named.
     let unknown = format!("http://localhost/register/{}", "ab".repeat(32));
     for followup in [unknown.as_str(), "https://evil.example/register/x", "junk"] {
         let res = a.register_with(1, "a", None, followup).await;
-        assert_ne!(registration_of(&res["AuthURL"]), id, "{followup}");
+        assert_eq!(registration_of(&res["AuthURL"]), id, "{followup}");
+        assert_eq!(res["MachineAuthorized"], false);
     }
 
     // Completing the first login registers the first machine only.

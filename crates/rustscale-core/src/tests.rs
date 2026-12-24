@@ -466,6 +466,32 @@ async fn pending_registrations_are_bounded() {
 }
 
 #[tokio::test]
+async fn a_machine_holds_one_pending_registration_however_often_it_asks() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = pending(net.register(input(1, 1, None)).await.unwrap());
+    for _ in 0..10_001 {
+        // The login URL it was first given stays the one that works.
+        assert_eq!(
+            pending(net.register(input(1, 1, None)).await.unwrap()),
+            first
+        );
+    }
+
+    // Asking again with a new node key or hostname updates what is waiting.
+    let mut renamed = input(1, 7, None);
+    renamed.hostname = "renamed".into();
+    assert_eq!(pending(net.register(renamed).await.unwrap()), first);
+    let waiting = net.pending_registration(&first).unwrap();
+    assert_eq!(waiting.node_key, NodeKey::from_bytes([7; 32]));
+    assert_eq!(waiting.hostname, "renamed");
+
+    // The table is not full: another machine can still ask.
+    let other = pending(net.register(input(2, 2, None)).await.unwrap());
+    assert_ne!(other, first);
+    assert!(net.pending_registration(&other).is_some());
+}
+
+#[tokio::test]
 async fn logins_are_matched_to_users_by_provider_id_only() {
     let (net, alice) = tailnet_with_user(Grant::user).await;
     // The provider reports the local user's name and an email: it still

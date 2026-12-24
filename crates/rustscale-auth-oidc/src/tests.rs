@@ -263,6 +263,31 @@ async fn userinfo(State(idp): State<Idp>, headers: HeaderMap) -> (StatusCode, Js
     }
 }
 
+#[tokio::test]
+async fn a_registration_has_one_login_in_progress_however_often_it_starts() {
+    let idp = Idp::start().await;
+    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+    let first = oidc.begin(&registration(1)).await.unwrap();
+    let mut latest = oidc.begin(&registration(1)).await.unwrap();
+    for _ in 0..10_001 {
+        latest = oidc.begin(&registration(1)).await.unwrap();
+    }
+
+    // Reloading the login URL did not use up the logins of others.
+    let other = oidc.begin(&registration(2)).await.unwrap();
+    let code = idp.authorize(&other, "bob", Tamper::default());
+    identity(oidc.finish(callback(&other, &code)).await.unwrap());
+
+    // Only the newest start for a registration can be finished.
+    let code = idp.authorize(&first, "alice", Tamper::default());
+    assert_denied(
+        oidc.finish(callback(&first, &code)).await.unwrap(),
+        "superseded login",
+    );
+    let code = idp.authorize(&latest, "alice", Tamper::default());
+    identity(oidc.finish(callback(&latest, &code)).await.unwrap());
+}
+
 fn registration(n: u8) -> RegistrationId {
     RegistrationId::from_bytes([n; 32])
 }
