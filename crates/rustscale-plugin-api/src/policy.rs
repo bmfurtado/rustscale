@@ -23,8 +23,9 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
     fn check(&self, text: &str) -> PluginResult<()>;
 
     /// Replaces the policy in force. `None` means no policy has been set,
-    /// in which case every node may reach every other. A policy that is
-    /// refused leaves the one in force untouched.
+    /// in which case the engine applies its own default, which may allow
+    /// everything or nothing. A policy that is refused leaves the one in
+    /// force untouched.
     fn set_policy(&self, text: Option<&str>) -> PluginResult<()>;
 
     /// Packet-filter rules to send to `node`.
