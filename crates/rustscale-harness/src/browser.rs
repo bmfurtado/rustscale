@@ -19,12 +19,18 @@ pub struct Page {
 impl Page {
     /// The value of the form field `name` on this page.
     pub fn field(&self, name: &str) -> anyhow::Result<String> {
-        let marker = format!("name=\"{name}\" value=\"");
-        let (_, rest) = self
+        let missing = || format!("no field {name:?} on {}:\n{}", self.url, self.body);
+        let at = self
             .body
-            .split_once(&marker)
-            .with_context(|| format!("no field {name:?} on {}:\n{}", self.url, self.body))?;
-        Ok(rest.split('"').next().unwrap_or_default().to_owned())
+            .find(&format!("name=\"{name}\""))
+            .with_context(missing)?;
+        // The attributes of the tag the name is in, in any order.
+        let start = self.body[..at].rfind('<').with_context(missing)?;
+        let end = at + self.body[at..].find('>').with_context(missing)?;
+        let (_, value) = self.body[start..end]
+            .split_once("value=\"")
+            .with_context(missing)?;
+        Ok(value.split('"').next().unwrap_or_default().to_owned())
     }
 }
 

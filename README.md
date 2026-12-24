@@ -8,8 +8,9 @@ operator works), a web admin UI, VPN-provider exit nodes (Mullvad first) and
 device posture checks.
 
 > **Status: pre-alpha.** Official Tailscale clients can register with a
-> pre-auth key, see each other and connect, and the server keeps its state
-> in SQLite across restarts. There is no access policy yet (every node can
+> pre-auth key or by logging in through an OpenID Connect provider, see
+> each other and connect, and the server keeps its state in SQLite across
+> restarts. There is no access policy yet (every node can
 > reach every other), and you have to bring your own DERP relay. Not ready
 > for real use; see [`conformance/manifest.toml`](conformance/manifest.toml)
 > for what works.
@@ -30,6 +31,12 @@ tailscale up --login-server <server_url> --authkey <key>
 rustscale -c config.toml nodes list
 ```
 
+To log in through a browser instead of a key, fill in the `[oidc]` section
+of the config and run `tailscale up --login-server <server_url>`. The
+client prints a login URL; after signing in at the provider you confirm
+the device and it joins. Without `[oidc]`, the page behind that URL shows
+a `rustscale nodes register` command for an administrator to run.
+
 ## Layout
 
 | Path | What |
@@ -41,8 +48,9 @@ rustscale -c config.toml nodes list
 | `crates/rustscale-store-sqlite` | SQLite `Store` plugin, the default |
 | `crates/rustscale-store-memory` | In-memory `Store` plugin, for tests |
 | `crates/rustscale-auth-preauth` | Pre-auth key `AuthProvider` plugin |
+| `crates/rustscale-auth-oidc` | OpenID Connect `InteractiveAuth` plugin |
 | `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
-| `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale and a DERP relay in Docker |
+| `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a DERP relay and a Dex identity provider in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance`: checks the manifest |
 | `docs/decisions` | Design decisions and their reasons |

@@ -72,7 +72,8 @@ pub struct CoreConfig {
 }
 
 impl CoreConfig {
-    /// Headscale's default for `node.expiry`.
+    /// What Tailscale's own service uses. Headscale's `node.expiry`
+    /// defaults to no expiry.
     pub const DEFAULT_NODE_EXPIRY: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 }
 
@@ -256,6 +257,9 @@ impl Tailnet {
         // A known machine presenting its current (or just-rotated) node key
         // without new credentials is re-attaching, not registering. Once
         // its key has expired it has to authenticate again.
+        // TODO(#25): a rotation that names the old key is how
+        // `tailscale up --force-reauth` arrives; Headscale sends that
+        // through a new login.
         if input.auth_key.is_none()
             && let Some(mut node) = existing.clone()
             && (node.node_key == input.node_key || input.old_node_key == Some(node.node_key))
@@ -409,6 +413,8 @@ impl Tailnet {
         let hostname = sanitize_hostname(hostname);
         let node = match store.node_by_machine_key(&machine_key).await? {
             Some(mut node) => {
+                // TODO(#26): Headscale creates a second node when the
+                // login is for a different user than the node's owner.
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;

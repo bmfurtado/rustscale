@@ -7,6 +7,14 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+  # Marvin attack: timing leak of an RSA *private* key during decryption or
+  # signing. `rsa` comes in through `openidconnect`, which only uses it to
+  # verify ID token signatures with the provider's public key; rustscale
+  # holds no RSA private key. openidconnect 4.1 pins rsa 0.9, which has no
+  # fixed release. Drop this once openidconnect moves to rsa 0.10.
+  { id = "RUSTSEC-2023-0071", reason = "RSA is used for signature verification with public keys only" },
+]
 
 [licenses]
 version = 2

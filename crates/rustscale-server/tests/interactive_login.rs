@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    Browser, DerpRelay, Dex, Network, Page, RustscaleProcess, TailscaleNode, free_port,
+    Browser, DerpRelay, Dex, Headscale, Network, Page, RustscaleProcess, TailscaleNode, free_port,
     require_docker,
 };
 
@@ -306,4 +306,66 @@ fn without_a_provider_an_administrator_approves_the_login() {
     assert_eq!(a.ipv4().unwrap(), "100.64.0.1");
     // The key worked once.
     assert!(server.register_node("alice", &url).is_err());
+}
+
+/// What a client reports about itself after an OIDC login, in a form
+/// that can be compared between control servers.
+fn observed(node: &TailscaleNode) -> serde_json::Value {
+    let status = node.status().unwrap();
+    let (login_name, display_name) = node.account().unwrap();
+    serde_json::json!({
+        "state": status["BackendState"],
+        "login_name": login_name,
+        "display_name": display_name,
+        "users_known": status["User"].as_object().map(|u| u.len()),
+        "key_expires": status["Self"]["KeyExpiry"].is_string(),
+        "online": status["Self"]["Online"],
+    })
+}
+
+/// The part of a provider id after the issuer: the subject.
+fn subject<'a>(user: &'a serde_json::Value, field: &str, issuer: &str) -> &'a str {
+    let id = user[field].as_str().unwrap_or_default();
+    id.strip_prefix(issuer)
+        .unwrap_or_else(|| panic!("{id} does not start with {issuer}"))
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn oidc_login_looks_the_same_to_a_client_as_on_headscale() {
+    require_docker!();
+    // The same Dex user logs a client in on each server.
+    let s = setup("", "");
+    let ours = TailscaleNode::start(&s.net, "node-a").unwrap();
+    s.log_in(&ours, "alice@example.com");
+
+    let port = free_port().unwrap();
+    let dex = Dex::start(&s.net, Dex::ALIAS, &Headscale::oidc_callback(port)).unwrap();
+    let hs = Headscale::start_with_oidc(&s.net, port, &dex).unwrap();
+    let theirs = TailscaleNode::start(&s.net, "node-a").unwrap();
+    let url = theirs
+        .start_login(&hs.login_server(), Duration::from_secs(30))
+        .unwrap();
+    let browser = Browser::new(&[Headscale::ALIAS, Dex::ALIAS]).unwrap();
+    let page = dex.log_in(&browser, &url, "alice@example.com").unwrap();
+    let done = hs.confirm_device(&browser, &page).unwrap();
+    assert_eq!(done.status, 200, "{}", done.body);
+    theirs
+        .wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\n{}", hs.logs()));
+
+    assert_eq!(observed(&ours), observed(&theirs));
+
+    // Both servers file the user under the issuer and the same subject,
+    // so a Headscale database's users keep their identity here.
+    let our_users = s.server.users().unwrap();
+    let their_users = hs.users().unwrap();
+    assert_eq!((our_users.len(), their_users.len()), (1, 1));
+    assert_eq!(
+        subject(&our_users[0], "provider_id", s.dex.issuer()),
+        subject(&their_users[0], "provider_id", dex.issuer()),
+    );
+    assert_eq!(our_users[0]["email"], their_users[0]["email"]);
+    assert_eq!(our_users[0]["name"], their_users[0]["name"]);
+    assert_eq!(our_users[0]["display_name"], their_users[0]["display_name"]);
 }
