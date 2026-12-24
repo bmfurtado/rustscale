@@ -789,6 +789,21 @@ mod claim_rules {
         let profile = unverified.clone().into_profile(&config());
         assert_eq!((profile.email, profile.name.as_str()), (None, "sub-1"));
 
+        // A username that reads as an address is not shown as the account
+        // unless it is the user's usable email.
+        let mut posing = base();
+        posing.email_verified = false;
+        posing.username = Some("ceo@corp.example".into());
+        let profile = posing.clone().into_profile(&config());
+        assert_eq!((profile.email, profile.name.as_str()), (None, "sub-1"));
+        posing.email_verified = true;
+        assert_eq!(
+            posing.clone().into_profile(&config()).name,
+            "alice@example.com"
+        );
+        posing.username = posing.email.clone();
+        assert_eq!(posing.into_profile(&config()).name, "alice@example.com");
+
         let mut lenient = config();
         lenient.require_verified_email = false;
         let profile = unverified.into_profile(&lenient);

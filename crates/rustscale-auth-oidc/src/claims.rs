@@ -166,8 +166,12 @@ impl Claims {
         // Headscale's format, so its users keep their identity when a
         // database is migrated.
         let provider_id = format!("{}/{}", self.issuer.trim_end_matches('/'), self.subject);
+        // Peers see the name as the account when there is no email. The
+        // username is whatever the user typed at the provider, so one
+        // that reads as an address is used only if it is their email.
         let name = self
             .username
+            .filter(|name| !name.contains('@') || Some(name) == email.as_ref())
             .or_else(|| email.clone())
             .unwrap_or_else(|| self.subject.chars().take(MAX_CLAIM_CHARS).collect());
         UserProfile {
