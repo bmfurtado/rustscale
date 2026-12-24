@@ -367,7 +367,12 @@ impl Tailnet {
             .take(id)
             .ok_or(CoreError::NoSuchRegistration)?;
         let now = SystemTime::now();
-        let default_expiry = self.inner.config.node_expiry.map(|d| now + d);
+        // A lifetime too long to be a point in time is no expiry.
+        let default_expiry = self
+            .inner
+            .config
+            .node_expiry
+            .and_then(|d| now.checked_add(d));
         let (user, key_expiry) = match approval {
             Approval::Login(identity) => {
                 let user = self.store().upsert_provider_user(identity.profile).await?;

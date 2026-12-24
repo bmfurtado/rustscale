@@ -73,6 +73,10 @@ fn default_node_expiry() -> Expiry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Expiry(pub Option<Duration>);
 
+/// Longest expiry accepted. Anything longer is a typo or means "never",
+/// which is written `0`.
+const MAX_EXPIRY_SECS: u64 = 100 * 365 * 86_400;
+
 impl<'de> Deserialize<'de> for Expiry {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let text = String::deserialize(d)?;
@@ -81,6 +85,9 @@ impl<'de> Deserialize<'de> for Expiry {
         }
         match parse_duration_secs(&text) {
             Ok(0) => Ok(Self(None)),
+            Ok(secs) if secs > MAX_EXPIRY_SECS => Err(serde::de::Error::custom(format!(
+                "duration {text:?} is longer than 100 years; use 0 for no expiry"
+            ))),
             Ok(secs) => Ok(Self(Some(Duration::from_secs(secs)))),
             Err(e) => Err(serde::de::Error::custom(format!(
                 "invalid duration {text:?} ({e}): expected e.g. 12h, 180d or 0"
@@ -322,7 +329,17 @@ mod tests {
         assert_eq!(expiry("12h").unwrap(), Some(Duration::from_secs(12 * 3600)));
         assert_eq!(expiry("0").unwrap(), None);
         assert_eq!(expiry("0s").unwrap(), None);
-        for bad in ["", "30", "d", "1.5d", "-1d", "forever"] {
+        assert!(expiry("36500d").is_ok());
+        for bad in [
+            "",
+            "30",
+            "d",
+            "1.5d",
+            "-1d",
+            "forever",
+            "36501d",
+            "200000000000000d",
+        ] {
             assert!(expiry(bad).is_err(), "{bad:?} should be rejected");
         }
     }
