@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
+use std::fmt;
+use std::time::SystemTime;
 
-use rustscale_types::{MachineKey, NodeKey, UserId};
+use rustscale_types::{MachineKey, NodeKey, UserId, UserProfile};
 
 use crate::{PluginResult, async_trait};
 
@@ -60,4 +62,125 @@ pub trait AuthProvider: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
 
     async fn authenticate(&self, request: &RegistrationRequest) -> PluginResult<AuthDecision>;
+}
+
+/// Names a registration that waits for someone to log in or approve it.
+///
+/// It appears in the login URL the client shows, so the registering
+/// device knows it. Knowing it lets someone start a login for that
+/// device, never finish one: that takes the browser that logged in.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct RegistrationId(String);
+
+impl RegistrationId {
+    const HEX_LEN: usize = 64;
+
+    /// An id from 32 random bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Parse the text form: exactly 64 lowercase hex digits.
+    pub fn parse(text: &str) -> Option<Self> {
+        let valid = text.len() == Self::HEX_LEN
+            && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        valid.then(|| Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RegistrationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Shows only a prefix, so logs can tell registrations apart without
+/// holding usable login links.
+impl fmt::Debug for RegistrationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RegistrationId({}..)", &self.0[..8])
+    }
+}
+
+/// Who a completed interactive login says the user is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub profile: UserProfile,
+    /// When the node's key should expire, if the provider decides that
+    /// (e.g. the lifetime of its token). `None` uses the server default.
+    pub key_expiry: Option<SystemTime>,
+}
+
+/// Where to send the user's browser to log in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginStart {
+    /// The provider's login page, with everything the provider needs.
+    pub url: String,
+    /// The `state` value the provider will send back with its answer.
+    pub state: String,
+    /// A secret the front end must hand to this browser only (a cookie)
+    /// and give back in [`LoginCallback::browser_secret`]. It ties the
+    /// provider's answer to the browser that started the login.
+    pub browser_secret: String,
+}
+
+impl fmt::Debug for LoginStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginStart").finish_non_exhaustive()
+    }
+}
+
+/// The provider's answer, as the browser delivered it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct LoginCallback {
+    pub state: String,
+    pub code: Option<String>,
+    /// The provider's `error` parameter, if it refused.
+    pub error: Option<String>,
+    /// What the browser holds from [`LoginStart::browser_secret`].
+    pub browser_secret: Option<String>,
+}
+
+impl fmt::Debug for LoginCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginCallback")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How an interactive login ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginOutcome {
+    /// The user proved who they are and may join.
+    Authenticated {
+        registration: RegistrationId,
+        identity: Identity,
+    },
+    /// The login failed or this user is not allowed. `reason` is shown
+    /// to the user.
+    Denied { reason: String },
+}
+
+/// A login that happens in the user's browser at an external identity
+/// provider: OIDC, and whatever else redirects there and back.
+///
+/// The core owns the registrations waiting for a login and the front end
+/// owns the HTTP routes, so an implementation only talks to its provider:
+/// it never sees the client's request and cannot admit a node by itself.
+#[async_trait]
+pub trait InteractiveAuth: Send + Sync + fmt::Debug {
+    /// Short identifier used in config and logs, e.g. `"oidc"`.
+    fn name(&self) -> &'static str;
+
+    /// Start a login for `registration`.
+    async fn begin(&self, registration: &RegistrationId) -> PluginResult<LoginStart>;
+
+    /// Finish the login the callback belongs to. Each login can be
+    /// finished once; a replayed or unknown `state` is `Denied`.
+    async fn finish(&self, callback: LoginCallback) -> PluginResult<LoginOutcome>;
 }

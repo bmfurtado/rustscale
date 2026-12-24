@@ -7,21 +7,25 @@
 
 mod ipalloc;
 mod netmap;
+mod pending;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
-    AuthDecision, AuthProvider, DerpSource, ExitNodeProvider, NewNode, PluginError, PluginResult,
-    PolicyEngine, PostureProvider, RegistrationRequest, Store,
+    AuthDecision, AuthProvider, DerpSource, ExitNodeProvider, Grant, Identity, InteractiveAuth,
+    NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider, RegistrationId,
+    RegistrationRequest, Store,
 };
-use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User};
+use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId};
 use tokio::sync::watch;
 
 pub use netmap::NetMap;
+pub use pending::PendingRegistration;
+use pending::{Pending, Wait};
 
 /// The plugins a running server uses, chosen from config at startup.
 #[derive(Debug, Clone)]
@@ -29,6 +33,9 @@ pub struct Plugins {
     pub store: Arc<dyn Store>,
     /// Asked in order; the first answer other than `NotHandled` wins.
     pub auth: Vec<Arc<dyn AuthProvider>>,
+    /// Where users log in when a client registers without a credential.
+    /// Without one, such registrations wait for an administrator.
+    pub interactive: Option<Arc<dyn InteractiveAuth>>,
     pub policy: Option<Arc<dyn PolicyEngine>>,
     pub exit_nodes: Vec<Arc<dyn ExitNodeProvider>>,
     pub posture: Vec<Arc<dyn PostureProvider>>,
@@ -42,6 +49,7 @@ impl Plugins {
         Self {
             store,
             auth: Vec::new(),
+            interactive: None,
             policy: None,
             exit_nodes: Vec::new(),
             posture: Vec::new(),
@@ -57,6 +65,15 @@ pub struct CoreConfig {
     pub ipv6_prefix: Ipv6Net,
     /// Domain under which node names live, e.g. `ts.example.com`.
     pub base_domain: String,
+    /// How long the key of a node admitted by an interactive login stays
+    /// valid, unless the login itself says. `None` means it never
+    /// expires. Nodes admitted by a pre-auth key do not expire.
+    pub node_expiry: Option<Duration>,
+}
+
+impl CoreConfig {
+    /// Headscale's default for `node.expiry`.
+    pub const DEFAULT_NODE_EXPIRY: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 }
 
 impl Default for CoreConfig {
@@ -65,6 +82,7 @@ impl Default for CoreConfig {
             ipv4_prefix: "100.64.0.0/10".parse().expect("valid"),
             ipv6_prefix: "fd7a:115c:a1e0::/48".parse().expect("valid"),
             base_domain: "rustscale.internal".into(),
+            node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
         }
     }
 }
@@ -75,6 +93,8 @@ pub enum CoreError {
     Plugin(#[from] PluginError),
     #[error("address space exhausted")]
     AddressesExhausted,
+    #[error("no registration is waiting under that id; it may have expired or been completed")]
+    NoSuchRegistration,
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;
@@ -91,12 +111,28 @@ pub struct RegisterInput {
     pub auth_key: Option<String>,
     /// Requested key expiry. A time in the past is a logout.
     pub expiry: Option<SystemTime>,
+    /// The pending registration the client is waiting on, from the login
+    /// URL it was given.
+    pub followup: Option<RegistrationId>,
+}
+
+/// What lets a pending registration through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    /// The user logged in at the identity provider.
+    Login(Identity),
+    /// An administrator assigned the node to this user.
+    Admin(UserId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RegisterOutcome {
     Authorized { node: Box<Node>, user: User },
     Interactive { url: String },
+    /// Nobody vouched for the client yet: it must send the user to the
+    /// front end's login page for this registration and ask again with
+    /// [`RegisterInput::followup`].
+    Pending { registration: RegistrationId },
     Denied { reason: String },
     LoggedOut,
 }
@@ -109,6 +145,7 @@ struct Inner {
     changes: watch::Sender<u64>,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
+    pending: Pending,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +168,7 @@ impl Tailnet {
                 register_lock: tokio::sync::Mutex::new(()),
                 changes,
                 connections: Mutex::new(HashMap::new()),
+                pending: Pending::default(),
             }),
         }
     }
@@ -162,16 +200,28 @@ impl Tailnet {
     /// Returns `Denied` if no provider handles the request, so a server with
     /// no auth providers configured accepts nobody.
     pub async fn authenticate(&self, request: &RegistrationRequest) -> PluginResult<AuthDecision> {
+        Ok(self
+            .ask_providers(request)
+            .await?
+            .unwrap_or_else(|| AuthDecision::Denied {
+                reason: "no authentication method accepted this request".into(),
+            }))
+    }
+
+    /// The first answer in the chain, or `None` if no provider handles
+    /// the request.
+    async fn ask_providers(
+        &self,
+        request: &RegistrationRequest,
+    ) -> PluginResult<Option<AuthDecision>> {
         for provider in &self.plugins.auth {
             let decision = provider.authenticate(request).await?;
             if decision != AuthDecision::NotHandled {
                 tracing::debug!(provider = provider.name(), ?decision, "auth decision");
-                return Ok(decision);
+                return Ok(Some(decision));
             }
         }
-        Ok(AuthDecision::Denied {
-            reason: "no authentication method accepted this request".into(),
-        })
+        Ok(None)
     }
 
     /// Handle a registration request.
@@ -182,13 +232,25 @@ impl Tailnet {
             return self.logout(&input).await;
         }
 
+        // A client that was sent to log in asks again and is kept waiting
+        // until someone completes the registration. If it is gone
+        // (expired, or the server restarted) the request is treated as a
+        // new one, which hands the client a fresh login URL.
+        if let Some(id) = &input.followup
+            && let Some(outcome) = self.await_pending(id, &input).await
+        {
+            return Ok(outcome);
+        }
+
         let existing = store.node_by_machine_key(&input.machine_key).await?;
 
         // A known machine presenting its current (or just-rotated) node key
-        // without new credentials is re-attaching, not registering.
+        // without new credentials is re-attaching, not registering. Once
+        // its key has expired it has to authenticate again.
         if input.auth_key.is_none()
             && let Some(mut node) = existing.clone()
             && (node.node_key == input.node_key || input.old_node_key == Some(node.node_key))
+            && !key_expired(&node, SystemTime::now())
         {
             node.node_key = input.node_key;
             if input.hostinfo.is_some() {
@@ -209,23 +271,145 @@ impl Tailnet {
             hostname: input.hostname.clone(),
             auth_key: input.auth_key.clone(),
         };
-        let grant = match self.authenticate(&request).await? {
-            AuthDecision::Authorized(grant) => grant,
-            AuthDecision::Interactive { url } => return Ok(RegisterOutcome::Interactive { url }),
-            AuthDecision::Denied { reason } => return Ok(RegisterOutcome::Denied { reason }),
-            AuthDecision::NotHandled => unreachable!("authenticate never returns NotHandled"),
+        let grant = match self.ask_providers(&request).await? {
+            Some(AuthDecision::Authorized(grant)) => grant,
+            Some(AuthDecision::Interactive { url }) => {
+                return Ok(RegisterOutcome::Interactive { url });
+            }
+            Some(AuthDecision::Denied { reason }) => {
+                return Ok(RegisterOutcome::Denied { reason });
+            }
+            // A credential nobody recognises is an error the user should
+            // see, not a reason to offer a login.
+            Some(AuthDecision::NotHandled) | None if input.auth_key.is_some() => {
+                return Ok(RegisterOutcome::Denied {
+                    reason: "no authentication method accepted this request".into(),
+                });
+            }
+            Some(AuthDecision::NotHandled) | None => {
+                return Ok(match self.inner.pending.insert(&input)? {
+                    Some(registration) => RegisterOutcome::Pending { registration },
+                    None => RegisterOutcome::Denied {
+                        reason: "too many logins are in progress; try again later".into(),
+                    },
+                });
+            }
         };
 
+        // Nodes admitted by a credential do not expire: a pre-auth key is
+        // for machines nobody is there to log in again.
+        let (node, user) = self
+            .admit(
+                input.machine_key,
+                input.node_key,
+                &input.hostname,
+                input.hostinfo,
+                grant,
+                None,
+            )
+            .await?;
+        Ok(RegisterOutcome::Authorized {
+            node: Box::new(node),
+            user,
+        })
+    }
+
+    /// Wait for the pending registration `id` to be completed. `None` if
+    /// there is none for this machine, or it ended without a result.
+    async fn await_pending(
+        &self,
+        id: &RegistrationId,
+        input: &RegisterInput,
+    ) -> Option<RegisterOutcome> {
+        let Wait { mut done, deadline } =
+            self.inner
+                .pending
+                .wait(id, &input.machine_key, input.node_key)?;
+        let outcome = tokio::time::timeout_at(deadline, done.wait_for(Option::is_some))
+            .await
+            .ok()?
+            .ok()?
+            .clone();
+        outcome
+    }
+
+    /// The registration waiting under `id`, for showing the user which
+    /// device they are about to add.
+    pub fn pending_registration(&self, id: &RegistrationId) -> Option<PendingRegistration> {
+        self.inner.pending.get(id)
+    }
+
+    /// Admit the node of a pending registration and release the client
+    /// waiting on it. Each registration can be completed once.
+    pub async fn complete_registration(
+        &self,
+        id: &RegistrationId,
+        approval: Approval,
+    ) -> CoreResult<(Node, User)> {
+        // Taken out first, so two completions cannot both admit a node.
+        // If admitting fails the waiting client finds the registration
+        // gone and is handed a new login URL.
+        let (pending, done) = self
+            .inner
+            .pending
+            .take(id)
+            .ok_or(CoreError::NoSuchRegistration)?;
+        let now = SystemTime::now();
+        let default_expiry = self.inner.config.node_expiry.map(|d| now + d);
+        let (user, key_expiry) = match approval {
+            Approval::Login(identity) => {
+                let user = self.store().upsert_provider_user(identity.profile).await?;
+                (user.id, identity.key_expiry.or(default_expiry))
+            }
+            Approval::Admin(user) => {
+                if self.store().get_user(user).await?.is_none() {
+                    return Err(PluginError::NotFound(format!("user {}", user.0)).into());
+                }
+                (user, default_expiry)
+            }
+        };
+        let (node, user) = self
+            .admit(
+                pending.machine_key,
+                pending.node_key,
+                &pending.hostname,
+                None,
+                Grant::user(user),
+                key_expiry,
+            )
+            .await?;
+        let _ = done.send(Some(RegisterOutcome::Authorized {
+            node: Box::new(node.clone()),
+            user: user.clone(),
+        }));
+        Ok((node, user))
+    }
+
+    /// Create the node for a machine, or hand an existing machine's node
+    /// to the granted user, keeping its id and addresses.
+    async fn admit(
+        &self,
+        machine_key: MachineKey,
+        node_key: NodeKey,
+        hostname: &str,
+        hostinfo: Option<serde_json::Value>,
+        grant: Grant,
+        key_expiry: Option<SystemTime>,
+    ) -> CoreResult<(Node, User)> {
+        let store = self.store();
         let _guard = self.inner.register_lock.lock().await;
-        let hostname = sanitize_hostname(&input.hostname);
-        let node = match store.node_by_machine_key(&input.machine_key).await? {
+        let hostname = sanitize_hostname(hostname);
+        let node = match store.node_by_machine_key(&machine_key).await? {
             Some(mut node) => {
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
-                node.node_key = input.node_key;
+                node.node_key = node_key;
                 node.hostname = hostname;
-                node.hostinfo = input.hostinfo;
+                if hostinfo.is_some() {
+                    node.hostinfo = hostinfo;
+                }
+                node.key_expiry = key_expiry;
                 store.update_node(node.clone()).await?;
                 node
             }
@@ -239,17 +423,17 @@ impl Tailnet {
                     .create_node(NewNode {
                         user: grant.user,
                         hostname,
-                        machine_key: input.machine_key,
-                        node_key: input.node_key,
+                        machine_key,
+                        node_key,
                         disco_key: None,
                         ipv4: Some(ipv4),
                         ipv6: Some(ipv6),
                         tags: grant.tags,
                         endpoints: Vec::new(),
-                        hostinfo: input.hostinfo,
+                        hostinfo,
                         ephemeral: grant.ephemeral,
                         created_at: SystemTime::now(),
-                        key_expiry: None,
+                        key_expiry,
                     })
                     .await?
             }
@@ -258,10 +442,7 @@ impl Tailnet {
         tracing::info!(node = node.id.0, hostname = %node.hostname, "node registered");
         self.notify_changed();
         let user = self.user_of(&node).await?;
-        Ok(RegisterOutcome::Authorized {
-            node: Box::new(node),
-            user,
-        })
+        Ok((node, user))
     }
 
     async fn logout(&self, input: &RegisterInput) -> CoreResult<RegisterOutcome> {
@@ -429,6 +610,12 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.tailnet.disconnect(self.node);
     }
+}
+
+/// Whether the node's key has expired, so that it has to log in again
+/// and peers must stop talking to it.
+pub fn key_expired(node: &Node, now: SystemTime) -> bool {
+    node.key_expiry.is_some_and(|t| t <= now)
 }
 
 /// Lowercase DNS label: letters, digits and hyphens, at most 63 characters.
