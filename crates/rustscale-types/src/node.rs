@@ -24,8 +24,45 @@ pub struct AuthKeyId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: UserId,
-    /// Unique login name, e.g. `alice` or `alice@example.com`.
+    /// Login name, e.g. `alice` or `alice@example.com`. Unique among
+    /// local users; users from an identity provider may share a name and
+    /// are told apart by `provider_id`.
     pub name: String,
+    /// Identity at an external provider: the OIDC issuer, a `/`, and the
+    /// subject. `None` for a user created locally. This, never the name
+    /// or email, decides which user a login belongs to.
+    pub provider_id: Option<String>,
+    pub display_name: Option<String>,
+    /// Email as last reported by the provider, kept only if verified
+    /// (or if the provider is configured not to require that).
+    pub email: Option<String>,
+    pub profile_pic_url: Option<String>,
+}
+
+impl User {
+    /// A locally created user with only a name.
+    pub fn local(id: UserId, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            provider_id: None,
+            display_name: None,
+            email: None,
+            profile_pic_url: None,
+        }
+    }
+}
+
+/// What an identity provider says about a user at login. Stored on the
+/// user and refreshed every time they log in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserProfile {
+    /// See [`User::provider_id`].
+    pub provider_id: String,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub profile_pic_url: Option<String>,
 }
 
 /// A device registered on the tailnet.

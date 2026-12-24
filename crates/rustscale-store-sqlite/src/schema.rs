@@ -50,6 +50,25 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         created_at  INTEGER NOT NULL,
         expires_at  INTEGER
     ) STRICT;",
+    // 2: users from an identity provider. They are identified by
+    // provider_id, so names are unique among local users only. SQLite
+    // cannot drop the UNIQUE on users.name in place: the table is rebuilt,
+    // keeping every id and the AUTOINCREMENT counter.
+    "CREATE TABLE users_new (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        name            TEXT NOT NULL,
+        provider_id     TEXT UNIQUE,
+        display_name    TEXT,
+        email           TEXT,
+        profile_pic_url TEXT
+    ) STRICT;
+    INSERT INTO users_new (id, name) SELECT id, name FROM users;
+    DELETE FROM sqlite_sequence WHERE name = 'users_new';
+    INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'users_new', seq FROM sqlite_sequence WHERE name = 'users';
+    DROP TABLE users;
+    ALTER TABLE users_new RENAME TO users;
+    CREATE UNIQUE INDEX users_local_name ON users(name) WHERE provider_id IS NULL;",
 ];
 
 fn version(conn: &Connection) -> PluginResult<usize> {
@@ -70,9 +89,38 @@ pub(crate) fn migrate(conn: &mut Connection, migrations: &[&str]) -> PluginResul
             migrations.len()
         )));
     }
+    if current == migrations.len() {
+        return Ok(());
+    }
+    // Rebuilding a table that others reference only works with foreign
+    // keys off, and the setting cannot change inside a transaction. Each
+    // migration instead proves, before it commits, that it left no row
+    // pointing at nothing.
+    let enforced: bool = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .map_err(backend)?;
+    conn.pragma_update(None, "foreign_keys", false)
+        .map_err(backend)?;
+    let result = apply(conn, migrations, current);
+    conn.pragma_update(None, "foreign_keys", enforced)
+        .map_err(backend)?;
+    result
+}
+
+fn apply(conn: &mut Connection, migrations: &[&str], current: usize) -> PluginResult<()> {
     for (index, sql) in migrations.iter().enumerate().skip(current) {
         let tx = conn.transaction().map_err(backend)?;
         tx.execute_batch(sql).map_err(backend)?;
+        let dangling = tx
+            .prepare("PRAGMA foreign_key_check")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(backend)?;
+        if dangling {
+            return Err(PluginError::Invalid(format!(
+                "schema migration {} would leave rows referencing missing rows",
+                index + 1
+            )));
+        }
         tx.pragma_update(None, "user_version", (index + 1) as i64)
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
@@ -121,6 +169,95 @@ mod tests {
         assert!(migrate(&mut conn, &broken).is_err());
         assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
         assert!(!tables(&conn).contains(&"half_done".to_owned()));
+    }
+
+    #[test]
+    fn user_table_rebuild_keeps_rows_references_and_id_counter() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..1]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('alice'), ('bob'), ('carol');
+             INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used,
+                                    tags, created_at) VALUES ('p', zeroblob(32), 2, 0, 0, 0, '[]', 0);
+             INSERT INTO nodes (user_id, hostname, machine_key, node_key, tags, endpoints,
+                                ephemeral, created_at)
+                 VALUES (1, 'laptop', zeroblob(32), zeroblob(32), '[]', '[]', 0, 0);",
+        )
+        .unwrap();
+        // Simulates a user removed before the upgrade: its id stays retired.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute("DELETE FROM users WHERE name = 'carol'", [])
+            .unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+
+        let names: Vec<(i64, String)> = conn
+            .prepare("SELECT id, name FROM users ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(names, [(1, "alice".to_owned()), (2, "bob".to_owned())]);
+        assert_eq!(tables(&conn), ["auth_keys", "nodes", "users"]);
+        conn.execute("INSERT INTO users (name) VALUES ('dave')", [])
+            .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 4);
+
+        // Foreign keys are enforced again and point at the rebuilt table.
+        let enforced: bool = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert!(enforced);
+        let orphan = conn.execute(
+            "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used,
+                                    tags, created_at) VALUES ('q', zeroblob(32), 99, 0, 0, 0, '[]', 0)",
+            [],
+        );
+        assert!(orphan.is_err());
+        assert!(conn.execute("DELETE FROM users WHERE id = 1", []).is_err());
+
+        // Local names stay unique; provider users may share one.
+        assert!(
+            conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
+                .is_err()
+        );
+        conn.execute_batch(
+            "INSERT INTO users (name, provider_id) VALUES ('alice', 'idp/1');
+             INSERT INTO users (name, provider_id) VALUES ('alice', 'idp/2');",
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO users (name, provider_id) VALUES ('zed', 'idp/1')",
+                []
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn migration_leaving_dangling_references_is_rolled_back() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('alice');
+             INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used,
+                                    tags, created_at) VALUES ('p', zeroblob(32), 1, 0, 0, 0, '[]', 0);",
+        )
+        .unwrap();
+        let mut broken = MIGRATIONS.to_vec();
+        broken.push("DELETE FROM users;");
+        let err = migrate(&mut conn, &broken).unwrap_err();
+        assert!(err.to_string().contains("referencing"), "{err}");
+        let users: i64 = conn
+            .query_row("SELECT count(*) FROM users", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(users, 1);
+        assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
     }
 
     #[test]

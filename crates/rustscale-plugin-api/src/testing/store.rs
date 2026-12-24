@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use rustscale_types::{DiscoKey, MachineKey, NodeId, NodeKey, UserId};
+use rustscale_types::{DiscoKey, MachineKey, NodeId, NodeKey, User, UserId, UserProfile};
 
 use crate::{NewAuthKey, NewNode, PluginError, Store};
 
@@ -55,6 +55,123 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     assert_eq!(store.get_user(alice.id).await.unwrap(), Some(alice.clone()));
     assert_eq!(store.get_user(UserId(99)).await.unwrap(), None);
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
+}
+
+/// A provider profile for subject `sub` with login name `name`.
+pub fn profile(sub: &str, name: &str) -> UserProfile {
+    UserProfile {
+        provider_id: format!("https://idp.example/{sub}"),
+        name: name.into(),
+        display_name: Some(format!("{name} (display)")),
+        email: Some(format!("{name}@example.com")),
+        profile_pic_url: Some(format!("https://idp.example/pic/{sub}")),
+    }
+}
+
+pub async fn provider_users_are_matched_only_by_provider_id(store: &dyn Store) {
+    let local = store.create_user("alice").await.unwrap();
+    assert_eq!(local, User::local(UserId(1), "alice"));
+
+    // Same name and email as the local user: still a separate user.
+    let first = store
+        .upsert_provider_user(profile("sub-1", "alice"))
+        .await
+        .unwrap();
+    assert_ne!(first.id, local.id);
+    assert_eq!(
+        first.provider_id.as_deref(),
+        Some("https://idp.example/sub-1")
+    );
+    assert_eq!(first.email.as_deref(), Some("alice@example.com"));
+    assert_eq!(store.get_user(local.id).await.unwrap(), Some(local.clone()));
+
+    // A second identity may share the name too.
+    let second = store
+        .upsert_provider_user(profile("sub-2", "alice"))
+        .await
+        .unwrap();
+    assert_ne!(second.id, first.id);
+
+    let found = store
+        .user_by_provider_id("https://idp.example/sub-1")
+        .await
+        .unwrap();
+    assert_eq!(found, Some(first.clone()));
+    let unknown = store
+        .user_by_provider_id("https://idp.example/sub-9")
+        .await
+        .unwrap();
+    assert_eq!(unknown, None);
+    // A provider id is not a name, and a name is not a provider id.
+    assert_eq!(store.user_by_provider_id("alice").await.unwrap(), None);
+
+    // By name, the local user wins over provider users.
+    assert_eq!(store.user_by_name("alice").await.unwrap(), Some(local));
+    assert_eq!(store.list_users().await.unwrap().len(), 3);
+}
+
+pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
+    let first = store
+        .upsert_provider_user(profile("sub-1", "alice"))
+        .await
+        .unwrap();
+    let changed = UserProfile {
+        provider_id: first.provider_id.clone().unwrap(),
+        name: "alice.smith".into(),
+        display_name: None,
+        email: None,
+        profile_pic_url: None,
+    };
+    let again = store.upsert_provider_user(changed).await.unwrap();
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.name, "alice.smith");
+    // What the provider no longer reports is cleared, not kept.
+    assert_eq!(
+        (again.display_name.clone(), again.email.clone()),
+        (None, None)
+    );
+    assert_eq!(again.profile_pic_url, None);
+    assert_eq!(store.get_user(first.id).await.unwrap(), Some(again.clone()));
+    assert_eq!(store.list_users().await.unwrap(), vec![again]);
+}
+
+pub async fn names_shared_by_provider_users_are_ambiguous(store: &dyn Store) {
+    let only = store
+        .upsert_provider_user(profile("sub-1", "bob"))
+        .await
+        .unwrap();
+    assert_eq!(store.user_by_name("bob").await.unwrap(), Some(only));
+    store
+        .upsert_provider_user(profile("sub-2", "bob"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.user_by_name("bob").await,
+        Err(PluginError::Conflict(_))
+    ));
+    // A local user can still be created with that name, and then wins.
+    let local = store.create_user("bob").await.unwrap();
+    assert_eq!(store.user_by_name("bob").await.unwrap(), Some(local));
+}
+
+pub async fn concurrent_first_logins_share_one_user(store: Arc<dyn Store>) {
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .upsert_provider_user(profile("sub-1", "alice"))
+                .await
+                .unwrap()
+                .id
+        }));
+    }
+    let mut ids = BTreeSet::new();
+    for task in tasks {
+        ids.insert(task.await.unwrap());
+    }
+    assert_eq!(ids.len(), 1);
+    assert_eq!(store.list_users().await.unwrap().len(), 1);
 }
 
 pub async fn node_lifecycle(store: &dyn Store) {

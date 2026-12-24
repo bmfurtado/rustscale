@@ -14,6 +14,26 @@ async fn users_get_sequential_ids_and_unique_names() {
 }
 
 #[tokio::test]
+async fn provider_users_are_matched_only_by_provider_id() {
+    suite::provider_users_are_matched_only_by_provider_id(&store()).await;
+}
+
+#[tokio::test]
+async fn provider_user_profile_is_refreshed_on_login() {
+    suite::provider_user_profile_is_refreshed_on_login(&store()).await;
+}
+
+#[tokio::test]
+async fn names_shared_by_provider_users_are_ambiguous() {
+    suite::names_shared_by_provider_users_are_ambiguous(&store()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_first_logins_share_one_user() {
+    suite::concurrent_first_logins_share_one_user(Arc::new(store())).await;
+}
+
+#[tokio::test]
 async fn node_lifecycle() {
     suite::node_lifecycle(&store()).await;
 }

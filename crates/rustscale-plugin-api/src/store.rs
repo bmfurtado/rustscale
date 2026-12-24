@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
 use rustscale_types::{
-    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
+    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId, UserProfile,
 };
 
 use crate::{PluginResult, async_trait};
@@ -45,10 +45,20 @@ pub struct NewAuthKey {
 pub trait Store: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
 
-    /// Fails with [`crate::PluginError::Conflict`] if the name is taken.
+    /// Create a local user. Fails with [`crate::PluginError::Conflict`]
+    /// if another local user has the name.
     async fn create_user(&self, name: &str) -> PluginResult<User>;
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>>;
+    /// The local user with this name. If there is none, the user from an
+    /// identity provider with this name, or
+    /// [`crate::PluginError::Conflict`] if several of them share it.
     async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>>;
+    async fn user_by_provider_id(&self, provider_id: &str) -> PluginResult<Option<User>>;
+    /// Atomically find the user with `profile.provider_id`, creating it
+    /// if this is its first login, and store the profile on it. Two
+    /// concurrent first logins of one identity get the same user. Never
+    /// matches an existing user by name or email.
+    async fn upsert_provider_user(&self, profile: UserProfile) -> PluginResult<User>;
     async fn list_users(&self) -> PluginResult<Vec<User>>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the machine key is
