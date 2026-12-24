@@ -729,3 +729,17 @@ async fn a_node_whose_key_expires_is_cut_off_while_connected() {
     assert_eq!(res["MachineAuthorized"], false);
     assert!(!res["AuthURL"].as_str().unwrap().is_empty());
 }
+
+#[test]
+fn a_provider_users_chosen_name_is_never_their_login_name() {
+    let local = rustscale_types::User::local(rustscale_types::UserId(1), "alice");
+    assert_eq!(super::login_name(&local), "alice");
+
+    let mut posing = local.clone();
+    posing.provider_id = Some("https://idp.example/sub-9".into());
+    assert_eq!(super::login_name(&posing), "https://idp.example/sub-9");
+    assert_eq!(super::display_name(&posing), "alice");
+
+    posing.email = Some("mallory@example.com".into());
+    assert_eq!(super::login_name(&posing), "mallory@example.com");
+}

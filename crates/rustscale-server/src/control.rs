@@ -466,10 +466,16 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
     }
 }
 
-/// What clients show as the account: the email for users from an
-/// identity provider that reported one, else the user name.
+/// What clients show as the account, and what `tailscale whois` and
+/// `Tailscale-User-Login` report, so services decide access on it. For a
+/// user from an identity provider it is the email the provider vouched
+/// for, else the provider id. Never their name: they chose that at the
+/// provider and it may equal a local user's or another provider user's.
 fn login_name(user: &rustscale_types::User) -> &str {
-    user.email.as_deref().unwrap_or(&user.name)
+    user.email
+        .as_deref()
+        .or(user.provider_id.as_deref())
+        .unwrap_or(&user.name)
 }
 
 fn display_name(user: &rustscale_types::User) -> &str {

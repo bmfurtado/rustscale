@@ -37,7 +37,10 @@ with `rustscale nodes register`.
   Headscale stores), display name, e-mail and picture, refreshed at every
   login. Names are unique among local users only: two provider users may
   share one, and a provider user named like a local user does not become
-  that user. Matching on e-mail would hand an account to whoever controls
+  that user. Peers are shown a provider user's verified e-mail as the
+  login name, or the provider id when there is none, never the name the
+  user chose at the provider, because services behind `tailscale serve`
+  decide access on the login name. Matching on e-mail would hand an account to whoever controls
   that address at the provider later.
 - **Signing in does not add the device; confirming does.** After the
   provider redirects back, the user sees which device is about to join and
