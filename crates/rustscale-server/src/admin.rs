@@ -312,6 +312,7 @@ async fn register_node(
     {
         Ok((node, user)) => Ok(Json(node_view(&state, node, user.name))),
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
+        Err(e @ CoreError::NodeKeyInUse) => Err(ApiError(StatusCode::CONFLICT, e.to_string())),
         Err(CoreError::Plugin(e)) => Err(e.into()),
         Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }

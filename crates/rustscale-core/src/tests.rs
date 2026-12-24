@@ -180,12 +180,39 @@ async fn known_machine_reattaches_without_credentials_but_others_cannot() {
         (first.id, NodeKey::from_bytes([9; 32]))
     );
 
-    // A different machine claiming that node key gets nothing: it is
-    // asked to log in like any unknown machine, and the node is untouched.
-    let outcome = net.register(input(2, 9, None)).await.unwrap();
-    assert!(matches!(outcome, RegisterOutcome::Pending { .. }));
+    // A different machine claiming that node key gets nothing, with or
+    // without a credential: not even a login, and the node is untouched.
+    for key in [None, Some("good")] {
+        let outcome = net.register(input(2, 9, key)).await.unwrap();
+        assert!(matches!(outcome, RegisterOutcome::Denied { .. }), "{key:?}");
+    }
     let nodes = net.plugins().store.list_nodes().await.unwrap();
     assert_eq!(nodes, vec![rotated]);
+}
+
+#[tokio::test]
+async fn a_waiting_registration_cannot_switch_to_another_machines_node_key() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let victim = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
+    // Machine 2 asks with a key of its own, then follows up with the
+    // victim's while someone logs in for it.
+    let id = pending(net.register(input(2, 2, None)).await.unwrap());
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move { net.register(followup(2, 1, &id)).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let result = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await;
+    assert!(matches!(result, Err(CoreError::NodeKeyInUse)));
+    assert!(matches!(
+        waiter.await.unwrap(),
+        RegisterOutcome::Denied { .. }
+    ));
+    let nodes = net.plugins().store.list_nodes().await.unwrap();
+    assert_eq!(nodes, vec![victim]);
 }
 
 #[tokio::test]

@@ -96,6 +96,8 @@ pub enum CoreError {
     AddressesExhausted,
     #[error("no registration is waiting under that id; it may have expired or been completed")]
     NoSuchRegistration,
+    #[error("that node key belongs to another machine")]
+    NodeKeyInUse,
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;
@@ -252,6 +254,18 @@ impl Tailnet {
             return Ok(outcome);
         }
 
+        // A node key identifies one node to its peers. A machine asking
+        // with another machine's key is refused outright rather than
+        // offered a login.
+        if self
+            .node_key_in_use(&input.node_key, &input.machine_key)
+            .await?
+        {
+            return Ok(RegisterOutcome::Denied {
+                reason: CoreError::NodeKeyInUse.to_string(),
+            });
+        }
+
         let existing = store.node_by_machine_key(&input.machine_key).await?;
 
         // A known machine presenting its current (or just-rotated) node key
@@ -402,6 +416,17 @@ impl Tailnet {
         Ok((node, user))
     }
 
+    /// Whether `node_key` is the key of a node on a machine other than
+    /// `machine_key`.
+    async fn node_key_in_use(
+        &self,
+        node_key: &NodeKey,
+        machine_key: &MachineKey,
+    ) -> CoreResult<bool> {
+        let holder = self.store().node_by_node_key(node_key).await?;
+        Ok(holder.is_some_and(|node| &node.machine_key != machine_key))
+    }
+
     /// Create the node for a machine, or hand an existing machine's node
     /// to the granted user, keeping its id and addresses.
     async fn admit(
@@ -415,6 +440,11 @@ impl Tailnet {
     ) -> CoreResult<(Node, User)> {
         let store = self.store();
         let _guard = self.inner.register_lock.lock().await;
+        // Checked again here, under the lock: a waiting registration can
+        // change its node key until the moment it is completed.
+        if self.node_key_in_use(&node_key, &machine_key).await? {
+            return Err(CoreError::NodeKeyInUse);
+        }
         let hostname = sanitize_hostname(hostname);
         let node = match store.node_by_machine_key(&machine_key).await? {
             Some(mut node) => {
