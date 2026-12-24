@@ -192,17 +192,28 @@ fn key_view(key: rustscale_types::AuthKey, user: String, text: Option<String>) -
     }
 }
 
+/// The user an administrator names with `--user`. Only users created
+/// here count: a name that came from an identity provider was chosen by
+/// its user, and must not decide who is handed a key or a node.
+async fn local_user(state: &AppState, name: &str) -> Result<rustscale_types::User, ApiError> {
+    let store = &state.tailnet.plugins().store;
+    store
+        .user_by_name(name)
+        .await?
+        .filter(|user| user.provider_id.is_none())
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no local user named {name:?}; create one with `users create`"),
+            )
+        })
+}
+
 async fn create_key(
     State(state): State<AppState>,
     Json(req): Json<CreatePreAuthKey>,
 ) -> ApiResult<PreAuthKey> {
-    let store = &state.tailnet.plugins().store;
-    let user = store.user_by_name(&req.user).await?.ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("no user named {:?}", req.user),
-        )
-    })?;
+    let user = local_user(&state, &req.user).await?;
     let mut tags = BTreeSet::new();
     for tag in req.tags {
         if !tag
@@ -235,6 +246,7 @@ async fn create_key(
         tags,
         expires_at,
     };
+    let store = &state.tailnet.plugins().store;
     let (text, key) = rustscale_auth_preauth::create_key(&**store, user.id, opts).await?;
     Ok(Json(key_view(key, user.name, Some(text))))
 }
@@ -292,13 +304,7 @@ async fn register_node(
         )
     };
     let id = RegistrationId::parse(req.key.trim()).ok_or_else(no_such_key)?;
-    let store = &state.tailnet.plugins().store;
-    let user = store.user_by_name(&req.user).await?.ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("no user named {:?}", req.user),
-        )
-    })?;
+    let user = local_user(&state, &req.user).await?;
     match state
         .tailnet
         .complete_registration(&id, Approval::Admin(user.id))

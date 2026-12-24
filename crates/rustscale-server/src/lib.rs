@@ -313,6 +313,28 @@ mod tests {
         let unknown_user = json!({"user": "nobody", "key": key});
         let (status, _) = call(&app, "POST", "/v1/nodes/register", Some(unknown_user)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        // A name a provider user chose does not make them the one an
+        // administrator means by it.
+        let profile = rustscale_types::UserProfile {
+            provider_id: "https://idp.example/sub-1".into(),
+            name: "ops".into(),
+            display_name: None,
+            email: None,
+            profile_pic_url: None,
+        };
+        let store = &state.tailnet.plugins().store;
+        store.upsert_provider_user(profile).await.unwrap();
+        let provider_user = json!({"user": "ops", "key": key});
+        let (status, _) = call(&app, "POST", "/v1/nodes/register", Some(provider_user)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/preauthkeys",
+            Some(json!({"user": "ops"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         for bad in ["", "not-a-key", &"ab".repeat(32)] {
             let req = json!({"user": "alice", "key": bad});
             let (status, body) = call(&app, "POST", "/v1/nodes/register", Some(req)).await;
