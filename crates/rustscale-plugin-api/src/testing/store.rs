@@ -258,3 +258,23 @@ pub async fn concurrent_use_of_a_key_has_one_winner(store: Arc<dyn Store>) {
     }
     assert_eq!(winners, 1);
 }
+
+pub async fn policy_text_is_kept_verbatim_and_can_be_removed(store: &dyn Store) {
+    assert_eq!(store.policy().await.unwrap(), None);
+
+    // Comments, whitespace and non-ASCII text come back byte for byte.
+    let text = "// réseau\n{\n\t\"acls\": [],\n}\n";
+    store.set_policy(Some(text)).await.unwrap();
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some(text));
+
+    store.set_policy(Some("{}")).await.unwrap();
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some("{}"));
+
+    // An empty policy text is still a policy, distinct from none.
+    store.set_policy(Some("")).await.unwrap();
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some(""));
+
+    store.set_policy(None).await.unwrap();
+    assert_eq!(store.policy().await.unwrap(), None);
+    store.set_policy(None).await.unwrap();
+}

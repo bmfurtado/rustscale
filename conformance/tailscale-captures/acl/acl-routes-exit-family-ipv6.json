@@ -1,0 +1,65 @@
+{
+  "captured_at": "2026-11-02T17:03:06.232744213Z",
+  "description": "Exit route families offered for ::/0 destination access",
+  "error": {
+    "message": "dst=\"::/0:*\": to allow all IP addresses, use \"*\" or \"autogroup:internet\""
+  },
+  "nodes": {
+    "exit": {
+      "approved_routes": [],
+      "ipv4": "100.64.0.2",
+      "ipv6": "fd7a:115c:a1e0::2",
+      "tags": [
+        "tag:exit"
+      ]
+    },
+    "viewer": {
+      "approved_routes": [],
+      "ipv4": "100.64.0.1",
+      "ipv6": "fd7a:115c:a1e0::1",
+      "tags": [
+        "tag:client"
+      ]
+    }
+  },
+  "policy": {
+    "acls": [
+      {
+        "action": "accept",
+        "dst": [
+          "::/0:*"
+        ],
+        "src": [
+          "tag:client"
+        ]
+      }
+    ],
+    "autoApprovers": {
+      "exitNode": [
+        "tag:exit"
+      ],
+      "routes": {
+        "10.40.7.0/24": [
+          "tag:exit"
+        ]
+      }
+    },
+    "tagOwners": {
+      "tag:client": [
+        "odin@example.com"
+      ],
+      "tag:exit": [
+        "odin@example.com"
+      ]
+    }
+  },
+  "test_id": "routes-exit-family-ipv6",
+  "tool_version": "tscap/5f80ee6150559e777612549d896d444b50768737",
+  "users": [
+    {
+      "email": "odin@example.com",
+      "id": 1,
+      "name": "odin"
+    }
+  ]
+}

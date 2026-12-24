@@ -8,7 +8,7 @@
 mod ipalloc;
 mod netmap;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -16,9 +16,9 @@ use std::time::SystemTime;
 use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, DerpSource, ExitNodeProvider, NewNode, PluginError, PluginResult,
-    PolicyEngine, PostureProvider, RegistrationRequest, Store,
+    PolicyEngine, PostureProvider, RegistrationRequest, Store, TagRequest, TailnetView,
 };
-use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User};
+use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId};
 use tokio::sync::watch;
 
 pub use netmap::NetMap;
@@ -106,6 +106,8 @@ struct Inner {
     config: CoreConfig,
     /// Serialises registrations so address allocation cannot race.
     register_lock: tokio::sync::Mutex<()>,
+    /// Serialises policy changes so the store and the engine agree.
+    policy_lock: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
@@ -129,6 +131,7 @@ impl Tailnet {
             inner: Arc::new(Inner {
                 config,
                 register_lock: tokio::sync::Mutex::new(()),
+                policy_lock: tokio::sync::Mutex::new(()),
                 changes,
                 connections: Mutex::new(HashMap::new()),
             }),
@@ -155,6 +158,84 @@ impl Tailnet {
     /// Changes to the tailnet; the value is a generation counter.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
+    }
+
+    fn policy_engine(&self) -> PluginResult<&dyn PolicyEngine> {
+        self.plugins
+            .policy
+            .as_deref()
+            .ok_or_else(|| PluginError::Invalid("this server has no policy engine".into()))
+    }
+
+    /// Put the stored policy into effect. Call once before serving.
+    ///
+    /// Fails if the stored policy cannot be loaded: serving without it
+    /// would quietly replace the admin's rules with the engine's default.
+    pub async fn load_policy(&self) -> CoreResult<()> {
+        let _guard = self.inner.policy_lock.lock().await;
+        let Some(text) = self.store().policy().await? else {
+            return Ok(());
+        };
+        self.policy_engine()?.set_policy(Some(&text))?;
+        Ok(())
+    }
+
+    /// The policy text as it was set, if any.
+    pub async fn policy(&self) -> CoreResult<Option<String>> {
+        Ok(self.store().policy().await?)
+    }
+
+    /// Check policy text without changing anything.
+    pub fn check_policy(&self, text: &str) -> CoreResult<()> {
+        Ok(self.policy_engine()?.check_policy(text)?)
+    }
+
+    /// Replace the policy, or remove it with `None`. An invalid policy is
+    /// refused and the current one stays in effect.
+    pub async fn set_policy(&self, text: Option<&str>) -> CoreResult<()> {
+        let engine = self.policy_engine()?;
+        let _guard = self.inner.policy_lock.lock().await;
+        if let Some(text) = text {
+            engine.check_policy(text)?;
+        }
+        // Store first: if that fails the engine keeps enforcing what the
+        // store still holds.
+        self.store().set_policy(text).await?;
+        engine.set_policy(text)?;
+        tracing::info!(set = text.is_some(), "policy changed");
+        self.notify_changed();
+        Ok(())
+    }
+
+    /// Whether the policy lets `tags` be given to a node of `user`.
+    /// `by_admin` says a server administrator is asking. Without a policy
+    /// engine nothing restricts tags.
+    pub async fn check_tags(
+        &self,
+        user: UserId,
+        by_admin: bool,
+        tags: &BTreeSet<String>,
+    ) -> CoreResult<()> {
+        let Some(engine) = &self.plugins.policy else {
+            return Ok(());
+        };
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let users = self.store().list_users().await?;
+        let nodes = self.store().list_nodes().await?;
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        Ok(engine.check_tags(
+            view,
+            TagRequest {
+                user,
+                by_admin,
+                tags,
+            },
+        )?)
     }
 
     /// Run the authentication chain for a registration attempt.
@@ -215,6 +296,17 @@ impl Tailnet {
             AuthDecision::Denied { reason } => return Ok(RegisterOutcome::Denied { reason }),
             AuthDecision::NotHandled => unreachable!("authenticate never returns NotHandled"),
         };
+        // The policy may have changed since the credential was issued.
+        match self
+            .check_tags(grant.user, grant.tags_set_by_admin, &grant.tags)
+            .await
+        {
+            Ok(()) => {}
+            Err(CoreError::Plugin(PluginError::Invalid(reason))) => {
+                return Ok(RegisterOutcome::Denied { reason });
+            }
+            Err(e) => return Err(e),
+        }
 
         let _guard = self.inner.register_lock.lock().await;
         let hostname = sanitize_hostname(&input.hostname);

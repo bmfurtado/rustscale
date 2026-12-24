@@ -23,6 +23,10 @@ pub struct Grant {
     pub user: UserId,
     /// ACL tags the node receives, e.g. from a tagged pre-auth key.
     pub tags: BTreeSet<String>,
+    /// The credential's tags were chosen by a server administrator, not
+    /// by `user`. The policy engine counts that towards tags owned by
+    /// `autogroup:admin`.
+    pub tags_set_by_admin: bool,
     /// Remove the node once it disconnects.
     pub ephemeral: bool,
 }
@@ -32,6 +36,7 @@ impl Grant {
         Self {
             user,
             tags: BTreeSet::new(),
+            tags_set_by_admin: false,
             ephemeral: false,
         }
     }

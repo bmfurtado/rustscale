@@ -1,8 +1,7 @@
 //! What one node is told: itself, its peers, the filter and the DERP map.
 
-use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
-use rustscale_types::{DerpMap, FilterRule, Node, NodeId, PortRange, User};
+use rustscale_types::{DerpMap, FilterAddr, FilterDest, FilterRule, Node, NodeId, PortRange, User};
 
 use crate::{CoreResult, Tailnet};
 
@@ -23,13 +22,20 @@ pub struct NetMap {
 /// With no policy engine configured every node may reach every other,
 /// matching Headscale's behaviour without a policy file.
 fn allow_all() -> Vec<FilterRule> {
-    let any: [IpNet; 2] = [
-        "0.0.0.0/0".parse().expect("valid"),
-        "::/0".parse().expect("valid"),
+    let any = [
+        FilterAddr::Net("0.0.0.0/0".parse().expect("valid")),
+        FilterAddr::Net("::/0".parse().expect("valid")),
     ];
     vec![FilterRule {
         sources: any.to_vec(),
-        destinations: any.iter().map(|net| (*net, PortRange::ANY)).collect(),
+        destinations: any
+            .iter()
+            .map(|addr| FilterDest {
+                addr: *addr,
+                ports: PortRange::ANY,
+            })
+            .collect(),
+        protocols: Vec::new(),
     }]
 }
 

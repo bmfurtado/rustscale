@@ -1,0 +1,175 @@
+{
+  "captured_at": "2026-04-10T15:22:09.493428595Z",
+  "description": "acl a12",
+  "error": null,
+  "nodes": {
+    "beedrill": {
+      "approved_routes": [],
+      "ipv4": "100.98.57.123",
+      "ipv6": "fd7a:115c:a1e0::1b37:397b",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [
+        "tag:server"
+      ]
+    },
+    "bulbasaur": {
+      "approved_routes": [],
+      "ipv4": "100.66.20.55",
+      "ipv6": "fd7a:115c:a1e0::2d37:1437",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.66.20.55",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::2d37:1437",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.66.20.55",
+            "fd7a:115c:a1e0::2d37:1437"
+          ]
+        }
+      ],
+      "peers": [],
+      "tags": [],
+      "user": "odin"
+    },
+    "charmander": {
+      "approved_routes": [],
+      "ipv4": "100.91.240.114",
+      "ipv6": "fd7a:115c:a1e0::c437:f072",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [
+        "tag:exit"
+      ]
+    },
+    "ivysaur": {
+      "approved_routes": [],
+      "ipv4": "100.84.21.96",
+      "ipv6": "fd7a:115c:a1e0::8537:1561",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.84.21.96",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::8537:1561",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.84.21.96",
+            "fd7a:115c:a1e0::8537:1561"
+          ]
+        }
+      ],
+      "peers": [],
+      "tags": [],
+      "user": "thor"
+    },
+    "kakuna": {
+      "approved_routes": [],
+      "ipv4": "100.76.106.13",
+      "ipv6": "fd7a:115c:a1e0::437:6a0d",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [
+        "tag:prod"
+      ]
+    },
+    "squirtle": {
+      "approved_routes": [
+        "10.33.0.0/16"
+      ],
+      "ipv4": "100.114.158.62",
+      "ipv6": "fd7a:115c:a1e0::6837:9e3e",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [
+        "tag:router"
+      ]
+    },
+    "venusaur": {
+      "approved_routes": [],
+      "ipv4": "100.79.166.48",
+      "ipv6": "fd7a:115c:a1e0::8037:a630",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.79.166.48",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::8037:a630",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.79.166.48",
+            "fd7a:115c:a1e0::8037:a630"
+          ]
+        }
+      ],
+      "peers": [],
+      "tags": [],
+      "user": "freya"
+    },
+    "weedle": {
+      "approved_routes": [],
+      "ipv4": "100.72.181.93",
+      "ipv6": "fd7a:115c:a1e0::6437:b55d",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [
+        "tag:client"
+      ]
+    }
+  },
+  "policy": "{\"acls\":[{\"action\":\"accept\",\"dst\":[\"autogroup:self:22\"],\"src\":[\"*\"]}],\"autoApprovers\":{\"routes\":{\"0.0.0.0/0\":[\"tag:exit\"],\"10.33.0.0/16\":[\"tag:router\"],\"::/0\":[\"tag:exit\"]}},\"groups\":{\"group:admins\":[\"odin@example.com\"],\"group:developers\":[\"thor@example.org\",\"odin@example.com\"],\"group:empty\":[],\"group:monitors\":[\"freya@example.com\"]},\"hosts\":{\"internal\":\"10.0.0.0/8\",\"prodbox\":\"100.103.8.15\",\"subnet24\":\"192.168.1.0/24\",\"webserver\":\"100.108.74.26\"},\"tagOwners\":{\"tag:client\":[\"odin@example.com\"],\"tag:exit\":[\"odin@example.com\"],\"tag:pidgey\":[\"odin@example.com\"],\"tag:pidgeotto\":[\"odin@example.com\"],\"tag:group-a\":[\"odin@example.com\"],\"tag:group-b\":[\"odin@example.com\"],\"tag:ha\":[\"odin@example.com\"],\"tag:prod\":[\"odin@example.com\"],\"tag:router\":[\"odin@example.com\"],\"tag:spearow\":[\"odin@example.com\"],\"tag:fearow\":[\"odin@example.com\"],\"tag:server\":[\"odin@example.com\"]}}",
+  "test_id": "acl-a12",
+  "tool_version": "tscap/dev",
+  "users": [
+    {
+      "email": "odin@example.com",
+      "id": 1,
+      "name": "odin"
+    },
+    {
+      "email": "thor@example.org",
+      "id": 2,
+      "name": "thor"
+    },
+    {
+      "email": "freya@example.com",
+      "id": 3,
+      "name": "freya"
+    }
+  ]
+}

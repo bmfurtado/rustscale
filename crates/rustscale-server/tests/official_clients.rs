@@ -217,3 +217,139 @@ fn nodes_survive_a_server_restart() {
     join(&server, &d, &key_c);
     assert_eq!(d.ipv4().unwrap(), "100.64.0.3");
 }
+
+/// Wait for `reaches()` to become `want`: a client applies a new packet
+/// filter a moment after the server sends it.
+fn wait_for_reach(what: &str, want: bool, server: &RustscaleProcess, reaches: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while reaches() != want {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: expected reachable={want}\nServer log:\n{}",
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn policy_decides_which_peers_a_client_sees_and_what_reaches_it() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice_key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob_key = server.create_auth_key("bob", &[]).unwrap();
+
+    // Alice's devices may reach Bob's; nothing else is allowed.
+    server
+        .set_policy(
+            r#"{
+                // one direction only
+                "acls": [{"action": "accept", "src": ["alice@"], "dst": ["bob@:*"]}],
+            }"#,
+        )
+        .unwrap();
+
+    let a1 = TailscaleNode::start(&net, "alice-1").unwrap();
+    let a2 = TailscaleNode::start(&net, "alice-2").unwrap();
+    let b = TailscaleNode::start(&net, "bob-1").unwrap();
+    join(&server, &a1, &alice_key);
+    join(&server, &a2, &alice_key);
+    join(&server, &b, &bob_key);
+    let wait = Duration::from_secs(30);
+    let peers = |node: &TailscaleNode, names: &[&str]| {
+        node.wait_for_peer_names(names, wait)
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    };
+
+    // Each client is told only about the nodes it has a rule with:
+    // Alice's two devices have none with each other.
+    peers(&a1, &["bob-1"]);
+    peers(&a2, &["bob-1"]);
+    peers(&b, &["alice-1", "alice-2"]);
+
+    // Bob's client enforces the filter it was sent: Alice gets through,
+    // and Alice's client drops what Bob sends the other way.
+    let (a1_ip, b_ip) = (a1.ipv4().unwrap(), b.ipv4().unwrap());
+    wait_for_reach("alice-1 to bob-1", true, &server, || {
+        a1.icmp_reaches(&b_ip).unwrap()
+    });
+    assert!(
+        !b.icmp_reaches(&a1_ip).unwrap(),
+        "bob-1 reached alice-1 although no rule allows it"
+    );
+
+    // An empty rule list allows nothing: everyone loses their peers.
+    server.set_policy(r#"{"acls": []}"#).unwrap();
+    peers(&a1, &[]);
+    peers(&a2, &[]);
+    peers(&b, &[]);
+
+    // A policy with errors is refused and changes nothing.
+    let err = server
+        .set_policy(r#"{"acls": [{"action": "deny", "src": ["*"], "dst": ["*:*"]}]}"#)
+        .unwrap_err();
+    assert!(err.to_string().contains("not supported"), "{err}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(b.peer_names().unwrap(), Vec::<String>::new());
+
+    // Without a policy the default applies, which allows everything.
+    server.remove_policy().unwrap();
+    peers(&a1, &["alice-2", "bob-1"]);
+    peers(&b, &["alice-1", "alice-2"]);
+    wait_for_reach("bob-1 to alice-1", true, &server, || {
+        b.icmp_reaches(&a1_ip).unwrap()
+    });
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn policy_and_tags_survive_a_restart_and_tagged_nodes_follow_tag_rules() {
+    require_docker!();
+    let (net, _relay, mut server) = setup();
+    server.create_user("alice").unwrap();
+    server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:web": ["alice@"]},
+                "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:*"]}],
+            }"#,
+        )
+        .unwrap();
+
+    // Tags have to be defined by the policy and owned by the key's user.
+    let err = server
+        .create_auth_key("alice", &["--tag", "tag:db"])
+        .unwrap_err();
+    assert!(err.to_string().contains("tag:db is not defined"), "{err}");
+    let web_key = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let user_key = server.create_auth_key("alice", &[]).unwrap();
+
+    // The policy is in the database, so it is still in force after a restart.
+    server.restart().unwrap();
+
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &user_key);
+    join(&server, &web, &web_key);
+    let wait = Duration::from_secs(30);
+    laptop
+        .wait_for_peer_names(&["web"], wait)
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    web.wait_for_peer_names(&["laptop"], wait).unwrap();
+
+    // The tagged node is no longer one of alice's devices: it is reached
+    // as tag:web, and has no rule letting it reach her laptop.
+    let (laptop_ip, web_ip) = (laptop.ipv4().unwrap(), web.ipv4().unwrap());
+    wait_for_reach("laptop to web", true, &server, || {
+        laptop.icmp_reaches(&web_ip).unwrap()
+    });
+    assert!(
+        !web.icmp_reaches(&laptop_ip).unwrap(),
+        "web reached the laptop although no rule allows it"
+    );
+}

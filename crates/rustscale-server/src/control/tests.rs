@@ -31,7 +31,7 @@ async fn server() -> Server {
         Config::from_toml("server_url = \"http://localhost\"\n[store]\nbackend = \"memory\"")
             .unwrap();
     let state = AppState {
-        tailnet: build_tailnet(&config).unwrap(),
+        tailnet: build_tailnet(&config).await.unwrap(),
         control_key: Arc::new(ControlKey::generate().unwrap()),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -370,10 +370,17 @@ async fn map_stream_sends_self_then_peer_updates() {
     assert_eq!(first["Node"]["HomeDERP"], 7);
     assert_eq!(first["Domain"], "rustscale.internal");
     assert_eq!(first["UserProfiles"][0]["LoginName"], "alice");
+    // No policy is set, so the default applies: allow all, written the way
+    // Tailscale writes `*` as a source.
     assert_eq!(
         first["PacketFilter"][0]["SrcIPs"],
-        json!(["0.0.0.0/0", "::/0"])
+        json!([
+            "fd7a:115c:a1e0::/48",
+            "100.64.0.0-100.115.91.255",
+            "100.115.94.0-100.127.255.255"
+        ])
     );
+    assert_eq!(first["PacketFilter"][0]["DstPorts"][0]["IP"], "*");
     assert_eq!(
         first["PacketFilter"][0]["DstPorts"][0]["Ports"],
         json!({"First": 0, "Last": 65535})

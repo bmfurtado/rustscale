@@ -146,7 +146,55 @@ impl TailscaleNode {
         }
     }
 
+    /// The host names of the peers this node has been told about, sorted.
+    pub fn peer_names(&self) -> anyhow::Result<Vec<String>> {
+        let status = self.status()?;
+        let mut names: Vec<String> = status["Peer"]
+            .as_object()
+            .into_iter()
+            .flat_map(|peers| peers.values())
+            .filter_map(|p| p["HostName"].as_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Wait until this node's peers are exactly `names`, in any order.
+    pub fn wait_for_peer_names(&self, names: &[&str], timeout: Duration) -> anyhow::Result<()> {
+        let mut want: Vec<&str> = names.to_vec();
+        want.sort_unstable();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let have = self.peer_names()?;
+            if have == want {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("{} has peers {have:?}, wanted {want:?}", self.hostname);
+            }
+            sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Whether an ICMP echo to `target` is answered. Unlike
+    /// [`TailscaleNode::ping`], the echo is ordinary traffic, so the
+    /// target's packet filter decides whether it gets through.
+    pub fn icmp_reaches(&self, target: &str) -> anyhow::Result<bool> {
+        let out = self.container.exec(&[
+            "tailscale",
+            "ping",
+            "--icmp",
+            "-c",
+            "3",
+            "--timeout",
+            "3s",
+            target,
+        ])?;
+        Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("pong"))
+    }
+
     /// `tailscale ping` (disco-level ping); returns its output on success.
+    /// Disco pings are not subject to the packet filter.
     pub fn ping(&self, target: &str) -> anyhow::Result<String> {
         self.container
             .exec_ok(&["tailscale", "ping", "-c", "5", target])

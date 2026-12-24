@@ -1,0 +1,206 @@
+{
+  "captured_at": "2026-04-10T15:36:21.137501691Z",
+  "description": "acl at06",
+  "error": null,
+  "nodes": {
+    "beedrill": {
+      "approved_routes": [],
+      "ipv4": "100.97.85.49",
+      "ipv6": "fd7a:115c:a1e0::3837:5531",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.97.85.49",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::3837:5531",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.71.236.38",
+            "fd7a:115c:a1e0::c37:ec26"
+          ]
+        }
+      ],
+      "peers": [
+        "kakuna",
+        "weedle"
+      ],
+      "tags": [
+        "tag:server"
+      ]
+    },
+    "bulbasaur": {
+      "approved_routes": [],
+      "ipv4": "100.87.195.107",
+      "ipv6": "fd7a:115c:a1e0::5837:c36b",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [],
+      "user": "odin"
+    },
+    "charmander": {
+      "approved_routes": [],
+      "ipv4": "100.118.28.90",
+      "ipv6": "fd7a:115c:a1e0::5f37:1c5a",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [
+        "tag:exit"
+      ]
+    },
+    "ivysaur": {
+      "approved_routes": [],
+      "ipv4": "100.67.91.96",
+      "ipv6": "fd7a:115c:a1e0::d37:5b60",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [],
+      "user": "thor"
+    },
+    "kakuna": {
+      "approved_routes": [],
+      "ipv4": "100.97.30.118",
+      "ipv6": "fd7a:115c:a1e0::1137:1e77",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.97.30.118",
+              "Ports": {
+                "First": 443,
+                "Last": 443
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::1137:1e77",
+              "Ports": {
+                "First": 443,
+                "Last": 443
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.71.236.38",
+            "fd7a:115c:a1e0::c37:ec26"
+          ]
+        },
+        {
+          "DstPorts": [
+            {
+              "IP": "100.97.30.118",
+              "Ports": {
+                "First": 5432,
+                "Last": 5432
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::1137:1e77",
+              "Ports": {
+                "First": 5432,
+                "Last": 5432
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.97.85.49",
+            "fd7a:115c:a1e0::3837:5531"
+          ]
+        }
+      ],
+      "peers": [
+        "beedrill",
+        "weedle"
+      ],
+      "tags": [
+        "tag:prod"
+      ]
+    },
+    "squirtle": {
+      "approved_routes": [
+        "10.33.0.0/16"
+      ],
+      "ipv4": "100.81.66.46",
+      "ipv6": "fd7a:115c:a1e0::c837:422e",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [
+        "tag:router"
+      ]
+    },
+    "venusaur": {
+      "approved_routes": [],
+      "ipv4": "100.96.164.13",
+      "ipv6": "fd7a:115c:a1e0::c937:a40d",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [],
+      "user": "freya"
+    },
+    "weedle": {
+      "approved_routes": [],
+      "ipv4": "100.71.236.38",
+      "ipv6": "fd7a:115c:a1e0::c37:ec26",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.71.236.38",
+              "Ports": {
+                "First": 80,
+                "Last": 80
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::c37:ec26",
+              "Ports": {
+                "First": 80,
+                "Last": 80
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.97.30.118",
+            "fd7a:115c:a1e0::1137:1e77"
+          ]
+        }
+      ],
+      "peers": [
+        "beedrill",
+        "kakuna"
+      ],
+      "tags": [
+        "tag:client"
+      ]
+    }
+  },
+  "policy": "{\"acls\":[{\"action\":\"accept\",\"dst\":[\"tag:server:22\"],\"src\":[\"tag:client\"]},{\"action\":\"accept\",\"dst\":[\"tag:prod:5432\"],\"src\":[\"tag:server\"]},{\"action\":\"accept\",\"dst\":[\"tag:client:80\"],\"src\":[\"tag:prod\"]},{\"action\":\"accept\",\"dst\":[\"tag:prod:443\"],\"src\":[\"tag:client\"]}],\"autoApprovers\":{\"routes\":{\"0.0.0.0/0\":[\"tag:exit\"],\"10.33.0.0/16\":[\"tag:router\"],\"::/0\":[\"tag:exit\"]}},\"groups\":{\"group:admins\":[\"odin@example.com\"],\"group:developers\":[\"thor@example.org\",\"odin@example.com\"],\"group:empty\":[],\"group:monitors\":[\"freya@example.com\"]},\"hosts\":{\"internal\":\"10.0.0.0/8\",\"prodbox\":\"100.103.8.15\",\"subnet24\":\"192.168.1.0/24\",\"webserver\":\"100.108.74.26\"},\"tagOwners\":{\"tag:client\":[\"odin@example.com\"],\"tag:exit\":[\"odin@example.com\"],\"tag:pidgey\":[\"odin@example.com\"],\"tag:pidgeotto\":[\"odin@example.com\"],\"tag:group-a\":[\"odin@example.com\"],\"tag:group-b\":[\"odin@example.com\"],\"tag:ha\":[\"odin@example.com\"],\"tag:prod\":[\"odin@example.com\"],\"tag:router\":[\"odin@example.com\"],\"tag:spearow\":[\"odin@example.com\"],\"tag:fearow\":[\"odin@example.com\"],\"tag:server\":[\"odin@example.com\"]}}",
+  "test_id": "acl-at06",
+  "tool_version": "tscap/dev",
+  "users": [
+    {
+      "email": "odin@example.com",
+      "id": 1,
+      "name": "odin"
+    },
+    {
+      "email": "thor@example.org",
+      "id": 2,
+      "name": "thor"
+    },
+    {
+      "email": "freya@example.com",
+      "id": 3,
+      "name": "freya"
+    }
+  ]
+}

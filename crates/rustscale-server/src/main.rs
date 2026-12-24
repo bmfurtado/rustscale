@@ -51,6 +51,30 @@ enum Command {
     /// Manage nodes.
     #[command(subcommand)]
     Nodes(NodesCommand),
+    /// Manage the tailnet policy (ACLs).
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicyCommand {
+    /// Print the policy in effect, as it was set.
+    Get,
+    /// Replace the policy. A policy with errors is refused and the
+    /// current one stays in effect.
+    Set(PolicyFile),
+    /// Check a policy file without a running server and without changing
+    /// anything.
+    Check(PolicyFile),
+    /// Remove the policy, going back to the configured default.
+    Remove,
+}
+
+#[derive(Debug, Args)]
+struct PolicyFile {
+    /// The policy file (HuJSON); `-` reads standard input.
+    #[arg(short, long)]
+    file: PathBuf,
 }
 
 #[derive(Debug, Subcommand)]
@@ -103,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Users(cmd) => users(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Preauthkeys(cmd) => keys(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Nodes(cmd) => nodes(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
+        Command::Policy(cmd) => policy(&cli.config, cli.socket, cli.output, cmd).await,
     }
 }
 
@@ -118,7 +143,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
     let state = AppState {
-        tailnet: rustscale_server::build_tailnet(&config)?,
+        tailnet: rustscale_server::build_tailnet(&config).await?,
         control_key: Arc::new(control_key),
     };
 
@@ -347,6 +372,56 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 ],
                 &rows,
             );
+        }
+    }
+    Ok(())
+}
+
+fn read_policy(file: &Path) -> anyhow::Result<String> {
+    if file == Path::new("-") {
+        return std::io::read_to_string(std::io::stdin()).context("reading standard input");
+    }
+    std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))
+}
+
+async fn policy(
+    config: &Path,
+    socket: Option<PathBuf>,
+    output: Output,
+    cmd: PolicyCommand,
+) -> anyhow::Result<()> {
+    match cmd {
+        // Checked here, with the engine the server uses, so a policy can
+        // be checked before there is a server.
+        PolicyCommand::Check(file) => {
+            rustscale_policy::Policy::parse_enforceable(&read_policy(&file.file)?)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("policy ok");
+        }
+        PolicyCommand::Get => {
+            let current: admin::Policy = client(config, socket)?.get("/v1/policy").await?;
+            if output == Output::Json {
+                return print_json(&current);
+            }
+            match current.policy {
+                Some(text) => print!("{text}"),
+                None => anyhow::bail!("no policy is set; the configured default applies"),
+            }
+        }
+        PolicyCommand::Set(file) => {
+            let text = read_policy(&file.file)?;
+            client(config, socket)?
+                .put("/v1/policy", &admin::Policy { policy: Some(text) })
+                .await?;
+            if output == Output::Table {
+                println!("policy set");
+            }
+        }
+        PolicyCommand::Remove => {
+            client(config, socket)?.delete("/v1/policy").await?;
+            if output == Output::Table {
+                println!("policy removed");
+            }
         }
     }
     Ok(())

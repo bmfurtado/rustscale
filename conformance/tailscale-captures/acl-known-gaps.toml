@@ -1,0 +1,16 @@
+# Checks in the ACL captures that rustscale does not pass yet.
+# Each entry names one check as `<capture>/<node>/<kind>` and says why it
+# fails. The capture tests fail when an unlisted check fails and when a
+# listed check passes, so this list is always exact.
+
+[[gap]]
+check = "acl-self-routed-by-other-user/ivysaur/peers"
+reason = "A router of the same user serves a route covering another node's tailnet address. Tailscale then lists that node as a peer of the router's sibling device, in one direction only. rustscale lists peers by who may reach whom, which does not produce this."
+
+[[gap]]
+check = "acl-self-routed-by-third-user/venusaur/peers"
+reason = "Same as acl-self-routed-by-other-user: a sibling of a router whose route covers another node's tailnet address."
+
+[[gap]]
+check = "acl-self-routed-wide-route/ivysaur/peers"
+reason = "Same as acl-self-routed-by-other-user, with a route covering two other nodes' tailnet addresses."

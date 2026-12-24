@@ -515,14 +515,15 @@ fn filter_rule(rule: &rustscale_types::FilterRule) -> tailcfg::FilterRule {
         dst_ports: rule
             .destinations
             .iter()
-            .map(|(net, ports)| tailcfg::NetPortRange {
-                ip: net.to_string(),
+            .map(|dest| tailcfg::NetPortRange {
+                ip: dest.addr.to_string(),
                 ports: tailcfg::PortRange {
-                    first: ports.first,
-                    last: ports.last,
+                    first: dest.ports.first,
+                    last: dest.ports.last,
                 },
             })
             .collect(),
+        ip_proto: rule.protocols.iter().map(|p| i32::from(*p)).collect(),
     }
 }
 

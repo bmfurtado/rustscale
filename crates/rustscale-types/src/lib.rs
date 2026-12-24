@@ -13,4 +13,4 @@ mod policy;
 pub use derp::{DerpMap, DerpNode, DerpRegion};
 pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey};
 pub use node::{AuthKey, AuthKeyId, Node, NodeId, User, UserId};
-pub use policy::{FilterRule, PortRange};
+pub use policy::{FilterAddr, FilterDest, FilterRule, PortRange};

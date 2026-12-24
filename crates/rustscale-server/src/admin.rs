@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
+use rustscale_core::CoreError;
 use rustscale_plugin_api::PluginError;
 use rustscale_types::NodeId;
 use serde::de::DeserializeOwned;
@@ -79,6 +80,13 @@ pub struct PreAuthKey {
     pub expires_at: Option<String>,
 }
 
+/// The policy text, as the body of setting it and the answer to reading
+/// it. `None` means no policy is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub policy: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ErrorBody {
     error: String,
@@ -104,6 +112,19 @@ impl From<PluginError> for ApiError {
     }
 }
 
+impl From<CoreError> for ApiError {
+    fn from(e: CoreError) -> Self {
+        match e {
+            // What the policy engine refuses is the caller's to fix.
+            CoreError::Plugin(PluginError::Invalid(reason)) => {
+                ApiError(StatusCode::BAD_REQUEST, reason)
+            }
+            CoreError::Plugin(e) => e.into(),
+            e => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    }
+}
+
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
 pub fn routes() -> Router<AppState> {
@@ -112,6 +133,35 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/preauthkeys", get(list_keys).post(create_key))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/{id}", delete(delete_node))
+        .route(
+            "/v1/policy",
+            get(get_policy).put(set_policy).delete(remove_policy),
+        )
+}
+
+async fn get_policy(State(state): State<AppState>) -> ApiResult<Policy> {
+    Ok(Json(Policy {
+        policy: state.tailnet.policy().await?,
+    }))
+}
+
+async fn set_policy(
+    State(state): State<AppState>,
+    Json(req): Json<Policy>,
+) -> Result<StatusCode, ApiError> {
+    let Some(text) = req.policy else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "no policy text given; DELETE removes the policy".into(),
+        ));
+    };
+    state.tailnet.set_policy(Some(&text)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_policy(State(state): State<AppState>) -> Result<StatusCode, ApiError> {
+    state.tailnet.set_policy(None).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_user(
@@ -209,6 +259,8 @@ async fn create_key(
         ),
         None => None,
     };
+    // Whoever can open the admin socket is an administrator.
+    state.tailnet.check_tags(user.id, true, &tags).await?;
     let opts = KeyOptions {
         reusable: req.reusable,
         ephemeral: req.ephemeral,
@@ -314,6 +366,13 @@ impl Client {
             .send("POST", path, Some(serde_json::to_vec(body)?))
             .await?;
         Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// PUT a body to an endpoint that answers without one.
+    pub async fn put<B: Serialize>(&self, path: &str, body: &B) -> anyhow::Result<()> {
+        self.send("PUT", path, Some(serde_json::to_vec(body)?))
+            .await
+            .map(drop)
     }
 
     pub async fn delete(&self, path: &str) -> anyhow::Result<()> {

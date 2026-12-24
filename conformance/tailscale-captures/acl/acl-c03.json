@@ -1,0 +1,228 @@
+{
+  "captured_at": "2026-04-10T15:41:45.687819278Z",
+  "description": "acl c03",
+  "error": null,
+  "nodes": {
+    "beedrill": {
+      "approved_routes": [],
+      "ipv4": "100.70.148.109",
+      "ipv6": "fd7a:115c:a1e0::2837:946d",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.70.148.109",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::2837:946d",
+              "Ports": {
+                "First": 22,
+                "Last": 22
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.124.46.2",
+            "fd7a:115c:a1e0::2437:2e02"
+          ]
+        }
+      ],
+      "peers": [
+        "weedle"
+      ],
+      "tags": [
+        "tag:server"
+      ]
+    },
+    "bulbasaur": {
+      "approved_routes": [],
+      "ipv4": "100.86.9.81",
+      "ipv6": "fd7a:115c:a1e0::db37:951",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.86.9.81",
+              "Ports": {
+                "First": 0,
+                "Last": 65535
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::db37:951",
+              "Ports": {
+                "First": 0,
+                "Last": 65535
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.86.9.81",
+            "fd7a:115c:a1e0::db37:951"
+          ]
+        }
+      ],
+      "peers": [],
+      "tags": [],
+      "user": "odin"
+    },
+    "charmander": {
+      "approved_routes": [],
+      "ipv4": "100.119.181.101",
+      "ipv6": "fd7a:115c:a1e0::ba37:b565",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [
+        "tag:exit"
+      ]
+    },
+    "ivysaur": {
+      "approved_routes": [],
+      "ipv4": "100.116.179.13",
+      "ipv6": "fd7a:115c:a1e0::2337:b30d",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.116.179.13",
+              "Ports": {
+                "First": 0,
+                "Last": 65535
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::2337:b30d",
+              "Ports": {
+                "First": 0,
+                "Last": 65535
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.116.179.13",
+            "fd7a:115c:a1e0::2337:b30d"
+          ]
+        }
+      ],
+      "peers": [],
+      "tags": [],
+      "user": "thor"
+    },
+    "kakuna": {
+      "approved_routes": [],
+      "ipv4": "100.79.121.51",
+      "ipv6": "fd7a:115c:a1e0::c337:7933",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.79.121.51",
+              "Ports": {
+                "First": 5432,
+                "Last": 5432
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::c337:7933",
+              "Ports": {
+                "First": 5432,
+                "Last": 5432
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.124.46.2",
+            "fd7a:115c:a1e0::2437:2e02"
+          ]
+        }
+      ],
+      "peers": [
+        "weedle"
+      ],
+      "tags": [
+        "tag:prod"
+      ]
+    },
+    "squirtle": {
+      "approved_routes": [
+        "10.33.0.0/16"
+      ],
+      "ipv4": "100.108.214.33",
+      "ipv6": "fd7a:115c:a1e0::1737:d621",
+      "packet_filter": [],
+      "peers": [],
+      "tags": [
+        "tag:router"
+      ]
+    },
+    "venusaur": {
+      "approved_routes": [],
+      "ipv4": "100.103.188.13",
+      "ipv6": "fd7a:115c:a1e0::9b37:bc0d",
+      "packet_filter": [
+        {
+          "DstPorts": [
+            {
+              "IP": "100.103.188.13",
+              "Ports": {
+                "First": 0,
+                "Last": 65535
+              }
+            },
+            {
+              "IP": "fd7a:115c:a1e0::9b37:bc0d",
+              "Ports": {
+                "First": 0,
+                "Last": 65535
+              }
+            }
+          ],
+          "SrcIPs": [
+            "100.103.188.13",
+            "fd7a:115c:a1e0::9b37:bc0d"
+          ]
+        }
+      ],
+      "peers": [],
+      "tags": [],
+      "user": "freya"
+    },
+    "weedle": {
+      "approved_routes": [],
+      "ipv4": "100.124.46.2",
+      "ipv6": "fd7a:115c:a1e0::2437:2e02",
+      "packet_filter": [],
+      "peers": [
+        "beedrill",
+        "kakuna"
+      ],
+      "tags": [
+        "tag:client"
+      ]
+    }
+  },
+  "policy": "{\"acls\":[{\"action\":\"accept\",\"dst\":[\"tag:server:22\",\"tag:prod:5432\",\"webserver:80\"],\"src\":[\"tag:client\"]},{\"action\":\"accept\",\"dst\":[\"autogroup:self:*\"],\"src\":[\"autogroup:member\"]}],\"autoApprovers\":{\"routes\":{\"0.0.0.0/0\":[\"tag:exit\"],\"10.33.0.0/16\":[\"tag:router\"],\"::/0\":[\"tag:exit\"]}},\"groups\":{\"group:admins\":[\"odin@example.com\"],\"group:developers\":[\"thor@example.org\",\"odin@example.com\"],\"group:empty\":[],\"group:monitors\":[\"freya@example.com\"]},\"hosts\":{\"internal\":\"10.0.0.0/8\",\"prodbox\":\"100.103.8.15\",\"subnet24\":\"192.168.1.0/24\",\"webserver\":\"100.108.74.26\"},\"tagOwners\":{\"tag:client\":[\"odin@example.com\"],\"tag:exit\":[\"odin@example.com\"],\"tag:pidgey\":[\"odin@example.com\"],\"tag:pidgeotto\":[\"odin@example.com\"],\"tag:group-a\":[\"odin@example.com\"],\"tag:group-b\":[\"odin@example.com\"],\"tag:ha\":[\"odin@example.com\"],\"tag:prod\":[\"odin@example.com\"],\"tag:router\":[\"odin@example.com\"],\"tag:spearow\":[\"odin@example.com\"],\"tag:fearow\":[\"odin@example.com\"],\"tag:server\":[\"odin@example.com\"]}}",
+  "test_id": "acl-c03",
+  "tool_version": "tscap/dev",
+  "users": [
+    {
+      "email": "odin@example.com",
+      "id": 1,
+      "name": "odin"
+    },
+    {
+      "email": "thor@example.org",
+      "id": 2,
+      "name": "thor"
+    },
+    {
+      "email": "freya@example.com",
+      "id": 3,
+      "name": "freya"
+    }
+  ]
+}

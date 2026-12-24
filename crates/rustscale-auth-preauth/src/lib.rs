@@ -101,6 +101,8 @@ impl AuthProvider for PreAuthKeys {
         Ok(AuthDecision::Authorized(Grant {
             user: key.user,
             tags: key.tags,
+            // Keys are only created through the admin API.
+            tags_set_by_admin: true,
             ephemeral: key.ephemeral,
         }))
     }
@@ -159,7 +161,10 @@ mod tests {
         assert_ne!(record.secret_hash, [0; 32]);
         assert_eq!(
             auth.authenticate(&request(Some(&text))).await.unwrap(),
-            AuthDecision::Authorized(Grant::user(user))
+            AuthDecision::Authorized(Grant {
+                tags_set_by_admin: true,
+                ..Grant::user(user)
+            })
         );
         assert_eq!(
             auth.authenticate(&request(Some(&text))).await.unwrap(),
@@ -186,6 +191,7 @@ mod tests {
                 panic!("expected authorization");
             };
             assert!(grant.ephemeral && grant.tags.contains("tag:ci"));
+            assert!(grant.tags_set_by_admin);
         }
     }
 

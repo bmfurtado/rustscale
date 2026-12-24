@@ -15,6 +15,7 @@ struct State {
     users: BTreeMap<UserId, User>,
     nodes: BTreeMap<NodeId, Node>,
     auth_keys: BTreeMap<AuthKeyId, AuthKey>,
+    policy: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -186,6 +187,15 @@ impl Store for MemoryStore {
             .ok_or_else(|| PluginError::NotFound(format!("auth key {}", id.0)))?;
         Ok(!std::mem::replace(&mut key.used, true))
     }
+
+    async fn policy(&self) -> PluginResult<Option<String>> {
+        Ok(self.lock().policy.clone())
+    }
+
+    async fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
+        self.lock().policy = text.map(str::to_owned);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -234,5 +244,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_use_of_a_key_has_one_winner() {
         suite::concurrent_use_of_a_key_has_one_winner(Arc::new(MemoryStore::new())).await;
+    }
+
+    #[tokio::test]
+    async fn policy_text_is_kept_verbatim_and_can_be_removed() {
+        suite::policy_text_is_kept_verbatim_and_can_be_removed(&MemoryStore::new()).await;
     }
 }

@@ -50,6 +50,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         created_at  INTEGER NOT NULL,
         expires_at  INTEGER
     ) STRICT;",
+    // 2: the tailnet policy text. At most one row; no row means no policy
+    // has been set.
+    "CREATE TABLE policy (
+        id   INTEGER PRIMARY KEY CHECK (id = 1),
+        text TEXT NOT NULL
+    ) STRICT;",
 ];
 
 fn version(conn: &Connection) -> PluginResult<usize> {
@@ -100,7 +106,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
-        assert_eq!(tables(&conn), ["auth_keys", "nodes", "users"]);
+        assert_eq!(tables(&conn), ["auth_keys", "nodes", "policy", "users"]);
         // Running again changes nothing (and would fail on CREATE TABLE if it did).
         migrate(&mut conn, MIGRATIONS).unwrap();
 

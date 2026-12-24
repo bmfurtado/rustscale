@@ -4,6 +4,8 @@
 //! feature we claim must name tests, and every named test must exist. Prints
 //! a coverage summary and can render the public compatibility page.
 
+mod captures;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -70,7 +72,16 @@ fn main() -> anyhow::Result<()> {
             };
             conformance(&workspace_root(), markdown.as_deref())
         }
-        _ => bail!("usage: cargo xtask conformance [--markdown <path>]"),
+        Some("import-captures") => {
+            let (Some(headscale), Some(category), None) = (args.get(1), args.get(2), args.get(3))
+            else {
+                bail!("usage: cargo xtask import-captures <headscale checkout> <category>");
+            };
+            captures::import(&workspace_root(), Path::new(headscale), category)
+        }
+        _ => bail!(
+            "usage: cargo xtask conformance [--markdown <path>]\n       cargo xtask import-captures <headscale checkout> <category>"
+        ),
     }
 }
 

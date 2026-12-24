@@ -43,6 +43,11 @@ async fn auth_key_can_be_marked_used_only_once() {
     suite::auth_key_can_be_marked_used_only_once(&store()).await;
 }
 
+#[tokio::test]
+async fn policy_text_is_kept_verbatim_and_can_be_removed() {
+    suite::policy_text_is_kept_verbatim_and_can_be_removed(&store()).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_use_of_a_key_has_one_winner() {
     suite::concurrent_use_of_a_key_has_one_winner(Arc::new(store())).await;

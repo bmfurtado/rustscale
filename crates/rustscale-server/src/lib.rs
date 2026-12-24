@@ -20,11 +20,12 @@ use rustscale_auth_preauth::PreAuthKeys;
 use rustscale_core::{CoreConfig, Plugins, Tailnet};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{StaticDerpSource, Store};
+use rustscale_policy::{AclEngine, Wildcard};
 use rustscale_store_memory::MemoryStore;
 use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::DerpMap;
 
-use crate::config::{Config, StoreConfig};
+use crate::config::{Config, DefaultPolicy, StoreConfig};
 
 /// What every request handler needs.
 #[derive(Debug, Clone)]
@@ -33,8 +34,9 @@ pub struct AppState {
     pub control_key: Arc<ControlKey>,
 }
 
-/// Build the tailnet from config by instantiating the selected plugins.
-pub fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
+/// Build the tailnet from config by instantiating the selected plugins,
+/// and put the stored policy into effect.
+pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     let store: Arc<dyn Store> = match &config.store {
         StoreConfig::Sqlite { path } => Arc::new(
             SqliteStore::open(path)
@@ -47,6 +49,12 @@ pub fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     };
     let mut plugins = Plugins::with_store(store.clone());
     plugins.auth.push(Arc::new(PreAuthKeys::new(store)));
+    let default = match config.policy.default {
+        DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
+        DefaultPolicy::DenyAll => rustscale_policy::DefaultPolicy::DenyAll,
+    };
+    let wildcard = Wildcard::for_prefixes(config.prefixes.v4, config.prefixes.v6);
+    plugins.policy = Some(Arc::new(AclEngine::new(default, wildcard)));
     if !config.derp.regions.is_empty() {
         let map = DerpMap {
             regions: config.derp.regions.clone(),
@@ -58,7 +66,12 @@ pub fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         ipv6_prefix: config.prefixes.v6,
         base_domain: config.dns.base_domain.clone(),
     };
-    Ok(Tailnet::with_config(plugins, core))
+    let tailnet = Tailnet::with_config(plugins, core);
+    tailnet.load_policy().await.context(
+        "loading the stored policy (fix it in the database or restore a backup; \
+         the default policy is not used in its place)",
+    )?;
+    Ok(tailnet)
 }
 
 /// The public router: everything Tailscale clients reach.
@@ -90,12 +103,12 @@ mod tests {
 
     use super::*;
 
-    fn state() -> AppState {
+    async fn state() -> AppState {
         let cfg =
             Config::from_toml("server_url = \"http://localhost\"\n[store]\nbackend = \"memory\"")
                 .unwrap();
         AppState {
-            tailnet: build_tailnet(&cfg).unwrap(),
+            tailnet: build_tailnet(&cfg).await.unwrap(),
             control_key: Arc::new(ControlKey::generate().unwrap()),
         }
     }
@@ -127,16 +140,16 @@ mod tests {
 
     #[tokio::test]
     async fn health_returns_ok() {
-        let (status, _) = call(&router(state()), "GET", "/health", None).await;
+        let (status, _) = call(&router(state().await), "GET", "/health", None).await;
         assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
     async fn admin_api_is_not_on_the_public_router() {
-        let (status, _) = call(&router(state()), "GET", "/v1/users", None).await;
+        let (status, _) = call(&router(state().await), "GET", "/v1/users", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = call(
-            &router(state()),
+            &router(state().await),
             "POST",
             "/v1/users",
             Some(json!({"name": "eve"})),
@@ -147,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn admin_users_create_and_list() {
-        let app = admin_router(state());
+        let app = admin_router(state().await);
         let (status, user) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(user, json!({"id": 1, "name": "alice"}));
@@ -161,7 +174,7 @@ mod tests {
 
     #[tokio::test]
     async fn admin_preauthkeys_create_and_list() {
-        let app = admin_router(state());
+        let app = admin_router(state().await);
         call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
 
         let req =
@@ -196,7 +209,7 @@ mod tests {
 
     #[tokio::test]
     async fn admin_nodes_list_and_delete() {
-        let state = state();
+        let state = state().await;
         let app = admin_router(state.clone());
         let store = &state.tailnet.plugins().store;
         let user = store.create_user("alice").await.unwrap();
@@ -240,7 +253,8 @@ mod tests {
         let listener = admin::bind(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o660, "socket must not be world-accessible");
-        tokio::spawn(async move { axum::serve(listener, admin_router(state())).await.unwrap() });
+        let app = admin_router(state().await);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let client = admin::Client::new(&path);
         let user: admin::User = client
@@ -257,5 +271,126 @@ mod tests {
         assert_eq!(users, vec![user]);
         let err = client.delete("/v1/nodes/42").await.unwrap_err();
         assert_eq!(err.to_string(), "no node with id 42");
+    }
+
+    const POLICY: &str = r#"{
+        // Only CI machines talk to each other.
+        "tagOwners": {"tag:ci": ["alice@"], "tag:infra": ["autogroup:admin"]},
+        "acls": [{"action": "accept", "src": ["tag:ci"], "dst": ["tag:ci:*"]}],
+    }"#;
+
+    #[tokio::test]
+    async fn admin_policy_set_get_and_remove() {
+        let app = admin_router(state().await);
+        let (status, body) = call(&app, "GET", "/v1/policy", None).await;
+        assert_eq!((status, body), (StatusCode::OK, json!({"policy": null})));
+
+        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": POLICY}))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // The text comes back as written, comments included.
+        let (_, body) = call(&app, "GET", "/v1/policy", None).await;
+        assert_eq!(body, json!({"policy": POLICY}));
+
+        let (status, _) = call(&app, "DELETE", "/v1/policy", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, body) = call(&app, "GET", "/v1/policy", None).await;
+        assert_eq!(body, json!({"policy": null}));
+    }
+
+    #[tokio::test]
+    async fn admin_policy_set_refuses_a_bad_policy_and_says_where() {
+        let app = admin_router(state().await);
+        call(&app, "PUT", "/v1/policy", Some(json!({"policy": POLICY}))).await;
+
+        let bad = "{\n  \"acls\": [{\"action\": \"deny\", \"src\": [\"*\"], \"dst\": [\"*:*\"]}],\n  \"ssh\": []\n}";
+        let (status, body) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": bad}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.contains("line 2") && error.contains(r#"action="deny" is not supported"#),
+            "{error}"
+        );
+
+        // A section the engine cannot enforce is refused, not ignored.
+        let unsupported = r#"{"acls": [], "ssh": []}"#;
+        let (status, body) = call(
+            &app,
+            "PUT",
+            "/v1/policy",
+            Some(json!({"policy": unsupported})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].as_str().unwrap().contains("ssh"), "{body}");
+
+        let (_, body) = call(&app, "GET", "/v1/policy", None).await;
+        assert_eq!(body, json!({"policy": POLICY}));
+    }
+
+    #[tokio::test]
+    async fn admin_preauthkey_tags_must_be_owned_under_the_policy() {
+        let app = admin_router(state().await);
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(&app, "POST", "/v1/users", Some(json!({"name": "bob"}))).await;
+        call(&app, "PUT", "/v1/policy", Some(json!({"policy": POLICY}))).await;
+        let key = |user: &str, tag: &str| {
+            call(
+                &app,
+                "POST",
+                "/v1/preauthkeys",
+                Some(json!({"user": user, "tags": [tag]})),
+            )
+        };
+
+        assert_eq!(key("alice", "tag:ci").await.0, StatusCode::OK);
+        // The admin socket acts as an admin, which autogroup:admin asks for.
+        assert_eq!(key("bob", "tag:infra").await.0, StatusCode::OK);
+
+        let (status, body) = key("bob", "tag:ci").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            "bob is not an owner of tag:ci in the policy's tagOwners"
+        );
+        let (status, body) = key("alice", "tag:ghost").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            "tag:ghost is not defined in the policy's tagOwners"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broken_stored_policy_stops_startup_whatever_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db.sqlite");
+        let config = |default: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"http://localhost\"\n[store]\nbackend = \"sqlite\"\npath = {:?}\n\
+                 [policy]\ndefault = \"{default}\"",
+                db.to_str().unwrap()
+            ))
+            .unwrap()
+        };
+
+        // A policy set before a restart is in effect after it.
+        let tailnet = build_tailnet(&config("allow-all")).await.unwrap();
+        tailnet.set_policy(Some(POLICY)).await.unwrap();
+        drop(tailnet);
+        let tailnet = build_tailnet(&config("allow-all")).await.unwrap();
+        assert_eq!(tailnet.policy().await.unwrap().as_deref(), Some(POLICY));
+
+        // Damage it behind the server's back.
+        tailnet
+            .plugins()
+            .store
+            .set_policy(Some(r#"{"acls": [{"action": "accept""#))
+            .await
+            .unwrap();
+        drop(tailnet);
+        for default in ["allow-all", "deny-all"] {
+            let err = build_tailnet(&config(default)).await.unwrap_err();
+            assert!(format!("{err:#}").contains("stored policy"), "{err:#}");
+        }
     }
 }

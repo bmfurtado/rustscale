@@ -133,6 +133,20 @@ impl RustscaleProcess {
         }
     }
 
+    /// Replace the policy with `text` through `rustscale policy set`.
+    /// Fails, with the CLI's message, if the server refuses it.
+    pub fn set_policy(&self, text: &str) -> anyhow::Result<()> {
+        let file = self._config_dir.path().join("policy.hujson");
+        std::fs::write(&file, text)?;
+        let file = file.to_str().context("policy path is not UTF-8")?;
+        self.admin(&["policy", "set", "--file", file]).map(drop)
+    }
+
+    /// Remove the policy, so the configured default applies again.
+    pub fn remove_policy(&self) -> anyhow::Result<()> {
+        self.admin(&["policy", "remove"]).map(drop)
+    }
+
     pub fn logs(&self) -> String {
         self.log.lock().map(|l| l.clone()).unwrap_or_default()
     }

@@ -216,6 +216,9 @@ pub struct FilterRule {
     #[serde(rename = "SrcIPs")]
     pub src_ips: Vec<String>,
     pub dst_ports: Vec<NetPortRange>,
+    /// Empty means the client's default: TCP, UDP, ICMP and ICMPv6.
+    #[serde(rename = "IPProto", skip_serializing_if = "Vec::is_empty")]
+    pub ip_proto: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
