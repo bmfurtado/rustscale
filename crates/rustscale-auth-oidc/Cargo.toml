@@ -1,0 +1,32 @@
+[package]
+name = "rustscale-auth-oidc"
+description = "OpenID Connect login for rustscale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+getrandom = "0.3"
+openidconnect = { version = "4.1", default-features = false, features = ["reqwest"] }
+# The system's CA store rather than a bundled one, so an identity provider
+# behind a private CA works once that CA is installed on the host.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+rustscale-plugin-api.workspace = true
+rustscale-types.workspace = true
+serde.workspace = true
+sha2 = "0.10"
+subtle = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+base64.workspace = true
+ed25519-dalek = "2"
+serde_json.workspace = true
+
+[lints]
+workspace = true
