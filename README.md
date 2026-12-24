@@ -31,6 +31,7 @@ tailscale up --login-server <server_url> --authkey <key>
 rustscale -c config.toml nodes list
 
 # restrict who may reach what; until then every node reaches every other
+# (or none does, with `default = "deny-all"` under `[policy]` in the config)
 rustscale policy check --file policy.hujson
 rustscale -c config.toml policy set --file policy.hujson
 ```

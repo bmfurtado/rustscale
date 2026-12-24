@@ -14,5 +14,5 @@ mod engine;
 mod model;
 
 pub use compile::{Evaluation, PolicyNode, PolicyUser, Tailnet};
-pub use engine::AclPolicyEngine;
+pub use engine::{AclPolicyEngine, DefaultPolicy};
 pub use model::{Acl, Alias, AutoApprovers, AutoGroup, Destination, Owner, Policy, PolicyError};

@@ -307,3 +307,51 @@ fn the_policy_decides_who_reaches_what() {
     web.wait_for_peer_names(&[], wait).unwrap();
     assert!(reach(&laptop, 8080).is_err());
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_deny_all_default_isolates_nodes_until_a_policy_is_set() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "{}\n[policy]\ndefault = \"deny-all\"\n",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    let b_ip = b.ipv4().unwrap();
+    b.serve_greeting(8080, "hello").unwrap();
+
+    // Both are registered, but neither is told about the other, and
+    // nothing gets through.
+    assert_eq!(server.policy().unwrap(), None);
+    assert_eq!(server.nodes().unwrap().len(), 2);
+    std::thread::sleep(Duration::from_secs(5));
+    let wait = Duration::from_secs(30);
+    a.wait_for_peer_names(&[], wait).unwrap();
+    b.wait_for_peer_names(&[], wait).unwrap();
+    let blocked = a.read_greeting(&b_ip, 8080, Duration::from_secs(5));
+    assert!(blocked.is_err(), "node-a reached node-b: {blocked:?}");
+
+    // A policy opens what it accepts.
+    server
+        .set_policy(
+            r#"{"acls": [{"action": "accept", "src": ["alice@"], "dst": ["alice@:8080"]}]}"#,
+        )
+        .unwrap();
+    a.wait_for_peer_names(&["node-b"], wait)
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(
+        a.read_greeting(&b_ip, 8080, Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs())),
+        "hello"
+    );
+}

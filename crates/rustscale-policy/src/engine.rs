@@ -57,12 +57,23 @@ struct Cached {
     evaluation: Arc<Evaluation>,
 }
 
+/// What nodes may do while no policy has been set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DefaultPolicy {
+    /// Every node may reach every other.
+    #[default]
+    AllowAll,
+    /// Nodes reach nothing and see no peers.
+    DenyAll,
+}
+
 /// Enforces a Tailscale policy file's `acls`.
 ///
-/// With no policy set, every node may reach every other. Once one is set,
-/// only what it accepts is allowed.
+/// With no policy set, the [`DefaultPolicy`] applies. Once one is set,
+/// only what it accepts is allowed, whatever the default.
 #[derive(Debug, Default)]
 pub struct AclPolicyEngine {
+    default: DefaultPolicy,
     policy: RwLock<Option<Arc<Policy>>>,
     /// The last evaluation. Building one
     /// netmap asks for a filter and a peer list, and a change to the
@@ -72,8 +83,17 @@ pub struct AclPolicyEngine {
 }
 
 impl AclPolicyEngine {
+    /// An engine with no policy, allowing everything until one is set.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An engine with no policy, where `default` applies until one is set.
+    pub fn with_default(default: DefaultPolicy) -> Self {
+        Self {
+            default,
+            ..Self::default()
+        }
     }
 
     /// The evaluation of the policy in force for `view`, or `None` when no
@@ -130,19 +150,25 @@ impl PolicyEngine for AclPolicyEngine {
     fn filter_for(&self, view: TailnetView<'_>, node: NodeId) -> PluginResult<Vec<FilterRule>> {
         Ok(match self.evaluation(view) {
             Some(evaluation) => evaluation.filter(node.0).to_vec(),
-            None => vec![FilterRule::allow_all()],
+            None => match self.default {
+                DefaultPolicy::AllowAll => vec![FilterRule::allow_all()],
+                DefaultPolicy::DenyAll => Vec::new(),
+            },
         })
     }
 
     fn visible_peers(&self, view: TailnetView<'_>, node: NodeId) -> PluginResult<Vec<NodeId>> {
         Ok(match self.evaluation(view) {
             Some(evaluation) => evaluation.peers(node.0).map(NodeId).collect(),
-            None => view
-                .nodes
-                .iter()
-                .map(|n| n.id)
-                .filter(|id| *id != node)
-                .collect(),
+            None => match self.default {
+                DefaultPolicy::AllowAll => view
+                    .nodes
+                    .iter()
+                    .map(|n| n.id)
+                    .filter(|id| *id != node)
+                    .collect(),
+                DefaultPolicy::DenyAll => Vec::new(),
+            },
         })
     }
 }
@@ -224,6 +250,33 @@ mod tests {
         assert!(peers(&engine, view, 2).is_empty());
         engine.set_policy(None).unwrap();
         assert_eq!(peers(&engine, view, 2), [1, 3]);
+    }
+
+    #[test]
+    fn a_deny_all_default_applies_only_while_no_policy_is_set() {
+        let (users, nodes) = (users(), [node(1, 1, &[]), node(3, 1, &["tag:web"])]);
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let engine = AclPolicyEngine::with_default(DefaultPolicy::DenyAll);
+        assert!(peers(&engine, view, 3).is_empty());
+        assert!(engine.filter_for(view, NodeId(3)).unwrap().is_empty());
+
+        // A policy is enforced as written, not narrowed by the default.
+        engine.set_policy(Some(POLICY)).unwrap();
+        assert_eq!(peers(&engine, view, 3), [1]);
+        assert_eq!(
+            sources(&engine, view, 3),
+            [["100.64.0.1", "fd7a:115c:a1e0::1"]]
+        );
+
+        // A refused policy does not bring the default back either.
+        assert!(engine.set_policy(Some("{")).is_err());
+        assert_eq!(peers(&engine, view, 3), [1]);
+
+        engine.set_policy(None).unwrap();
+        assert!(peers(&engine, view, 3).is_empty());
     }
 
     #[test]

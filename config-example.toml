@@ -33,6 +33,15 @@ base_domain = "rustscale.internal"
 backend = "sqlite"
 path = "/var/lib/rustscale/db.sqlite"
 
+# The policy (ACLs) is kept in the database: load it with
+# `rustscale policy set --file policy.hujson`. `default` is what applies
+# while none has been set: "allow-all" lets every node reach every other,
+# "deny-all" lets nodes reach nothing. Once a policy is set only the policy
+# counts, and a stored policy the server cannot load stops it from
+# starting, whatever the default.
+[policy]
+default = "allow-all"
+
 # DERP relays. Clients need at least one region: they relay through it
 # until they find a direct path, and do not come up without a home relay.
 [[derp.regions]]

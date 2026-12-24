@@ -10,7 +10,8 @@ The captures were made by the [Headscale](https://github.com/juanfont/headscale)
 project and are published in its repository under
 `hscontrol/policy/v2/testdata/`, BSD-3-Clause; its license is in
 [`LICENSE.headscale`](LICENSE.headscale). These files come from Headscale
-v0.29.8.
+v0.29.8. Headscale's main branch has since added captures that the engine
+does not match yet (#24).
 
 They are a reduced form of the originals, which hold each device's whole
 netmap (46 MB for the ACL set). Each `.jsonl.zst` file is zstd-compressed

@@ -1,6 +1,8 @@
 # 0004: Tailscale policy files, checked against Tailscale's own output
 
-Status: proposed (2026-12-21)
+Status: proposed (2026-12-21). The maintainer agreed on 2026-12-24 to the
+vendored captures, the policy in the store, the configurable default and
+refusing policies that cannot be enforced in full.
 
 ## Decision
 
@@ -29,12 +31,17 @@ packet filter and peer list of every node. `Policy` in that crate is pure
 - **The policy lives in the store**, as the text that was submitted, and
   is changed with `rustscale policy set --file`. The API v2 and the web UI
   will need to write it, which a file the server only reads cannot offer.
-  Reading it from a file instead, for setups that keep it in git, can be
-  added as a second source.
-- **No policy means allow all.** A server that has never been given a
-  policy lets every node reach every other, as Headscale does and as
-  Tailscale's default policy does. Once a policy is set, only what it
-  accepts is allowed; a policy without `acls` allows nothing.
+  There is no mode that reads it from a file: setups that keep the policy
+  in git push it through the API v2 (#8), for example with an OpenTofu
+  module.
+- **No policy means the configured default, which is allow all.**
+  `[policy] default` in the config is `allow-all` or `deny-all`. Left
+  alone, a server that has never been given a policy lets every node
+  reach every other, as Headscale does and as Tailscale's default policy
+  does; with `deny-all` nodes reach nothing and see no peers until a
+  policy is set. The option only fills the gap before the first policy.
+  Once a policy is set, only what it accepts is allowed, whatever the
+  option says; a policy without `acls` allows nothing.
 - **A policy that cannot be enforced in full is refused.** The engine
   handles `acls`, `groups`, `hosts` and `tagOwners`. A policy with a
   non-empty `grants`, `ssh`, `tests`, `nodeAttrs`, `postures` or similar
@@ -43,7 +50,9 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   exception: it is validated and stored but approves nothing until nodes
   can advertise routes (#19), which cannot widen access.
 - **Fail closed at startup.** If the stored policy is not one this version
-  accepts, the server does not start. It never falls back to allow-all.
+  accepts, the server does not start. It never falls back to the default,
+  not even a `deny-all` one: the operator set rules, and starting with
+  different ones would hide that they are gone.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no

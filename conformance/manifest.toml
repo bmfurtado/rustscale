@@ -317,6 +317,8 @@ tests = [
     "rustscale-policy::acl_policies_tailscale_rejects_are_rejected_with_its_message",
     "rustscale-server::a_policy_change_reaches_open_map_streams",
     "rustscale-server::the_policy_decides_who_reaches_what",
+    "rustscale-server::the_default_policy_applies_until_a_policy_is_set_and_never_instead_of_one",
+    "rustscale-server::a_deny_all_default_isolates_nodes_until_a_policy_is_set",
 ]
 
 [[feature]]

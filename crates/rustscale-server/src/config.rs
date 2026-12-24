@@ -34,6 +34,27 @@ pub struct Config {
     pub derp: Derp,
     #[serde(default)]
     pub store: StoreConfig,
+    #[serde(default)]
+    pub policy: PolicyConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// What nodes may do while no policy has been set. Once one is set
+    /// (`rustscale policy set`), only that policy counts.
+    #[serde(default)]
+    pub default: DefaultPolicy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DefaultPolicy {
+    /// Every node can reach every other node.
+    #[default]
+    AllowAll,
+    /// Nodes can reach nothing and see no peers.
+    DenyAll,
 }
 
 /// Address ranges nodes are allocated from. They have to lie inside the
@@ -181,6 +202,25 @@ mod tests {
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
         assert!(cfg.derp.regions.is_empty());
+        assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
+    }
+
+    #[test]
+    fn default_policy_is_allow_all_or_deny_all() {
+        let with = |value: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://ts.example.com\"\n[policy]\ndefault = \"{value}\""
+            ))
+        };
+        assert_eq!(
+            with("deny-all").unwrap().policy.default,
+            DefaultPolicy::DenyAll
+        );
+        assert_eq!(
+            with("allow-all").unwrap().policy.default,
+            DefaultPolicy::AllowAll
+        );
+        assert!(with("allow").is_err());
     }
 
     #[test]
