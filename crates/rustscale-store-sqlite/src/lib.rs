@@ -1,9 +1,20 @@
 //! A [`Store`] backed by a SQLite database file.
 //!
-//! SQLite calls block, so each operation runs on tokio's blocking pool
-//! with the single connection behind a mutex. A control server writes
-//! rarely (registrations, endpoint changes), so one connection is enough
-//! and keeps every operation trivially serialised.
+//! SQLite calls block, so the single connection lives on a thread of its
+//! own, which runs the operations sent to it one at a time, in the order
+//! they were sent. A control server writes rarely (registrations,
+//! endpoint changes), so one connection is enough and keeps every
+//! operation trivially serialised.
+//!
+//! A transaction holds the connection until it ends: one gate serialises
+//! transactions with each other and with every other call, so nothing
+//! else runs between its `BEGIN` and its `COMMIT`.
+//!
+//! A caller may give up on a call at any await, for example when its
+//! client disconnects. The operation it sent still runs, and whatever is
+//! sent afterwards runs after it: the rollback of an abandoned
+//! transaction always follows the last statement of that transaction,
+//! and the gate it held opens only once the rollback has run.
 //!
 //! The database runs in WAL mode with `synchronous = FULL`: a change that
 //! was acknowledged, such as a spent single-use key, survives power loss.
@@ -12,11 +23,13 @@ mod schema;
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use rustscale_plugin_api::{NewAuthKey, NewNode, PluginError, PluginResult, Store, async_trait};
+use rustscale_plugin_api::{
+    NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
+};
 use rustscale_types::{
     AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
 };
@@ -39,9 +52,30 @@ fn corrupt(what: &str, e: impl std::fmt::Display) -> PluginError {
     }
 }
 
+type Gate = tokio::sync::Mutex<()>;
+
+/// Work for the connection's thread.
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// Run the jobs sent for `conn` in order until every sender is gone.
+fn serve(mut conn: Connection, jobs: mpsc::Receiver<Job>) {
+    for job in jobs {
+        // A panic mid-operation drops its savepoint, which rolls back, so
+        // the connection is consistent and the thread carries on. The
+        // caller sees its reply channel close.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut conn)));
+    }
+}
+
 #[derive(Debug)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    /// Feeds the thread that owns the connection.
+    jobs: mpsc::Sender<Job>,
+    /// Held by the open transaction for its lifetime, and by every other
+    /// call for its duration.
+    gate: Arc<Gate>,
+    /// Set when this value is an open transaction.
+    tx: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl SqliteStore {
@@ -67,26 +101,65 @@ impl SqliteStore {
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(backend)?;
         schema::migrate(&mut conn, schema::MIGRATIONS)?;
+        let (jobs, queue) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("rustscale-sqlite".into())
+            .spawn(move || serve(conn, queue))
+            .map_err(backend)?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            jobs,
+            gate: Arc::new(Gate::default()),
+            tx: None,
         })
     }
 
-    /// Run `op` with the connection on the blocking pool.
+    /// Run `op` on the connection's thread, after everything sent before.
     async fn with<T, F>(&self, op: F) -> PluginResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> PluginResult<T> + Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            // A panic mid-operation drops its transaction, which rolls
-            // back, so the connection behind a poisoned lock is consistent.
-            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            op(&mut conn)
+        // The open transaction already holds the gate; anything else
+        // waits for it to end.
+        let _gate = match self.tx {
+            Some(_) => None,
+            None => Some(self.gate.lock().await),
+        };
+        // SQLite ends a transaction by itself after some errors (disk
+        // full, I/O error, out of memory). A statement sent after that
+        // would take effect on its own, so it is refused instead.
+        let in_transaction = self.tx.is_some();
+        self.run(move |conn| {
+            if in_transaction && conn.is_autocommit() {
+                return Err(PluginError::Backend {
+                    plugin: PLUGIN,
+                    source: "the database ended the transaction after an error".into(),
+                });
+            }
+            op(conn)
         })
         .await
-        .map_err(backend)?
+    }
+
+    /// Send `op` to the connection's thread and wait for its result.
+    async fn run<T, F>(&self, op: F) -> PluginResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> PluginResult<T> + Send + 'static,
+    {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.send(Box::new(move |conn| {
+            // The caller may have stopped waiting.
+            let _ = reply.send(op(conn));
+        }))?;
+        result.await.map_err(backend)?
+    }
+
+    fn send(&self, job: Job) -> PluginResult<()> {
+        self.jobs.send(job).map_err(|_| PluginError::Backend {
+            plugin: PLUGIN,
+            source: "the database thread has stopped".into(),
+        })
     }
 }
 
@@ -392,6 +465,25 @@ impl Store for SqliteStore {
         PLUGIN
     }
 
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
+        if self.tx.is_some() {
+            return Err(PluginError::Invalid("transactions do not nest".into()));
+        }
+        let gate = Arc::clone(&self.gate).lock_owned().await;
+        let tx = SqliteStore {
+            jobs: self.jobs.clone(),
+            gate: Arc::clone(&self.gate),
+            tx: Some(gate),
+        };
+        // IMMEDIATE takes the write lock now, so a later statement cannot
+        // fail on it halfway through the transaction. If this fails or
+        // is abandoned, dropping `tx` rolls back whatever was begun and
+        // releases the gate.
+        tx.run(|conn| conn.execute_batch("BEGIN IMMEDIATE").map_err(backend))
+            .await?;
+        Ok(Box::new(tx))
+    }
+
     async fn create_user(&self, name: &str) -> PluginResult<User> {
         let name = name.to_owned();
         self.with(
@@ -450,7 +542,8 @@ impl Store for SqliteStore {
     async fn create_node(&self, new: NewNode) -> PluginResult<Node> {
         self.with(move |conn| {
             let c = NodeColumns::encode(&new)?;
-            let tx = conn.transaction().map_err(backend)?;
+            // A savepoint, not a transaction: this may run inside one.
+            let tx = conn.savepoint().map_err(backend)?;
             if !user_exists(&tx, new.user)? {
                 return Err(PluginError::NotFound(format!("user {}", new.user.0)));
             }
@@ -590,7 +683,8 @@ impl Store for SqliteStore {
             let tags = to_json("tags", &new.tags)?;
             let created_at = to_nanos(new.created_at)?;
             let expires_at = new.expires_at.map(to_nanos).transpose()?;
-            let tx = conn.transaction().map_err(backend)?;
+            // A savepoint, not a transaction: this may run inside one.
+            let tx = conn.savepoint().map_err(backend)?;
             if !user_exists(&tx, new.user)? {
                 return Err(PluginError::NotFound(format!("user {}", new.user.0)));
             }
@@ -697,6 +791,43 @@ impl Store for SqliteStore {
             Ok(())
         })
         .await
+    }
+}
+
+#[async_trait]
+impl Transaction for SqliteStore {
+    async fn commit(mut self: Box<Self>) -> PluginResult<()> {
+        if self.tx.is_none() {
+            return Err(PluginError::Invalid("not a transaction".into()));
+        }
+        // On failure the transaction is still open and Drop rolls it back.
+        self.with(|conn| conn.execute_batch("COMMIT").map_err(backend))
+            .await?;
+        self.tx = None;
+        Ok(())
+    }
+}
+
+impl Drop for SqliteStore {
+    /// An open transaction that was not committed is rolled back, after
+    /// any statement of it that is still on its way. The gate is released
+    /// only afterwards, so no other call can run inside the abandoned
+    /// transaction.
+    fn drop(&mut self) {
+        let Some(gate) = self.tx.take() else {
+            return;
+        };
+        // If the thread is gone so is the connection, and the transaction
+        // with it.
+        let _ = self.send(Box::new(move |conn| {
+            // After a failed BEGIN there is nothing to roll back.
+            if !conn.is_autocommit()
+                && let Err(e) = conn.execute_batch("ROLLBACK")
+            {
+                tracing::error!(error = %e, "rolling back an abandoned transaction");
+            }
+            drop(gate);
+        }));
     }
 }
 
