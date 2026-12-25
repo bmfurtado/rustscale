@@ -396,7 +396,9 @@ fn clients_resolve_each_other_by_magic_dns_name() {
     );
 
     // Its own resolver answers for each node by name, the second `web`
-    // under the name the server gave it, and bare names work too.
+    // under the name the server gave it. The resolver is asked for full
+    // names: applying the search domain to a bare one is the job of
+    // whatever asks it, and clients differ on whether it also does so.
     let resolve = |name: &str| {
         laptop
             .resolve(name)
@@ -404,7 +406,6 @@ fn clients_resolve_each_other_by_magic_dns_name() {
     };
     assert_eq!(resolve("web.rustscale.internal"), [web_ip.as_str()]);
     assert_eq!(resolve("web-1.rustscale.internal"), [twin_ip.as_str()]);
-    assert_eq!(resolve("web-1"), [twin_ip.as_str()]);
     assert_eq!(
         resolve("laptop.rustscale.internal"),
         [laptop.ipv4().unwrap().as_str()]
@@ -412,12 +413,15 @@ fn clients_resolve_each_other_by_magic_dns_name() {
     // A name nobody has does not exist, rather than being asked elsewhere.
     assert_eq!(resolve("nobody.rustscale.internal"), [] as [&str; 0]);
 
-    // The name is usable as an address: a connection to it arrives.
+    // The name is usable as an address, in full or bare: a connection
+    // to it arrives.
     twin.serve_greeting(8080, "twin").unwrap();
-    let greeting = laptop
-        .read_greeting("web-1.rustscale.internal", 8080, Duration::from_secs(10))
-        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
-    assert_eq!(greeting, "twin");
+    for name in ["web-1.rustscale.internal", "web-1"] {
+        let greeting = laptop
+            .read_greeting(name, 8080, Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+        assert_eq!(greeting, "twin", "{name}");
+    }
 
     // Renaming the device on the device moves its DNS name. The old name
     // is gone, and a freed `web` is not handed to the remaining twin.

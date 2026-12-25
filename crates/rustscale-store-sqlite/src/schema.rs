@@ -65,11 +65,16 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 /// The schema version whose migration is finished by `name_existing_nodes`.
 const GIVEN_NAMES_VERSION: usize = 3;
 
-/// Give every node from before given names one, by the rule new nodes are
-/// named by: the oldest node of a hostname keeps it, and the others get
-/// the lowest free `-1`, `-2`, ... appended, shortened to fit a DNS label.
-/// Whatever the hostnames are, the names come out distinct, so the unique
-/// index that follows cannot fail.
+/// Give every node from before given names one: the oldest node of a
+/// hostname keeps it, and the others get the lowest free `-1`, `-2`, ...
+/// appended, shortened to fit a DNS label. Hostnames are all kept before
+/// any suffix is chosen, so unlike nodes registering one after another,
+/// a later device really called `laptop-1` keeps that name. Whatever the
+/// hostnames are, the names come out distinct, so the unique index that
+/// follows cannot fail.
+///
+/// Hostnames stored by earlier versions may end in a hyphen, having been
+/// cut to length after trimming; a name does not.
 fn name_existing_nodes(conn: &Connection) -> PluginResult<()> {
     let nodes: Vec<(i64, String)> = {
         let mut stmt = conn
@@ -85,10 +90,14 @@ fn name_existing_nodes(conn: &Connection) -> PluginResult<()> {
     let mut taken = std::collections::HashSet::new();
     let mut unnamed = Vec::new();
     for (id, hostname) in &nodes {
-        if taken.insert(hostname.clone()) {
-            set_given_name(conn, *id, hostname)?;
+        let label = match hostname.trim_end_matches('-') {
+            "" => "node",
+            label => label,
+        };
+        if taken.insert(label.to_owned()) {
+            set_given_name(conn, *id, label)?;
         } else {
-            unnamed.push((*id, hostname));
+            unnamed.push((*id, label));
         }
     }
     for (id, hostname) in unnamed {
@@ -210,8 +219,10 @@ mod tests {
         let long = "x".repeat(63);
         // Two of the devices really are called what a second `laptop`
         // would be named.
+        // An earlier version could store a hostname ending in a hyphen.
+        let hyphen = format!("{}-", "y".repeat(62));
         let hostnames = [
-            "laptop", "laptop-3", "laptop", "laptop-1", "laptop", &long, &long,
+            "laptop", "laptop-3", "laptop", "laptop-1", "laptop", &long, &long, &hyphen, &hyphen,
         ];
         for (key, hostname) in (1u8..).zip(hostnames) {
             conn.execute(
@@ -237,9 +248,18 @@ mod tests {
         assert_eq!(
             names,
             [
-                "laptop", "laptop-3", "laptop-2", "laptop-1", "laptop-4", &long, &shortened
+                "laptop",
+                "laptop-3",
+                "laptop-2",
+                "laptop-1",
+                "laptop-4",
+                &long,
+                &shortened,
+                &"y".repeat(62),
+                &format!("{}-1", "y".repeat(61)),
             ]
         );
+        assert!(names.iter().all(|n| !n.ends_with('-')));
         assert!(names.iter().all(|n| n.len() <= 63));
         // From here on the database refuses a second node of the same name.
         assert!(

@@ -224,8 +224,8 @@ impl TailscaleNode {
         self.container.exec_ok(&["sh", "-c", &script]).map(drop)
     }
 
-    /// Open a TCP connection to `port` on the Tailscale address `ip`
-    /// through this node's tailscaled and return what the other side
+    /// Open a TCP connection to `port` on the Tailscale address or node
+    /// name `ip` through this node's tailscaled and return what the other side
     /// sends first. Fails if nothing arrives within `timeout`.
     pub fn read_greeting(&self, ip: &str, port: u16, timeout: Duration) -> anyhow::Result<String> {
         let secs = timeout.as_secs().max(1);
