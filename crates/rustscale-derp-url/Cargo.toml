@@ -1,0 +1,27 @@
+[package]
+name = "rustscale-derp-url"
+description = "DERP maps fetched from URLs, such as Tailscale's public relay list, for rustscale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The system's CA store rather than a bundled one, so a map served behind a
+# private CA works once that CA is installed on the host.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+rustscale-plugin-api.workspace = true
+rustscale-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

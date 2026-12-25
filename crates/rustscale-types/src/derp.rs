@@ -15,6 +15,13 @@ pub struct DerpRegion {
     pub id: u32,
     pub code: String,
     pub name: String,
+    /// Clients pick another region as their home relay when they can.
+    #[serde(default)]
+    pub avoid: bool,
+    /// Clients neither measure latency to this region nor make it their
+    /// home relay; they still reach peers whose home it is.
+    #[serde(default)]
+    pub no_measure_no_home: bool,
     pub nodes: Vec<DerpNode>,
 }
 
@@ -22,10 +29,26 @@ pub struct DerpRegion {
 pub struct DerpNode {
     pub name: String,
     pub host_name: String,
+    /// Name the relay's TLS certificate is checked against, when it is
+    /// not `host_name`.
+    #[serde(default)]
+    pub cert_name: Option<String>,
+    /// Fixed addresses, so clients need no DNS lookup.
+    #[serde(default)]
     pub ipv4: Option<Ipv4Addr>,
+    #[serde(default)]
     pub ipv6: Option<Ipv6Addr>,
     pub derp_port: u16,
+    /// UDP port of the node's STUN server; `None` if it has none.
+    #[serde(default)]
     pub stun_port: Option<u16>,
+    /// The node answers STUN only and relays nothing.
+    #[serde(default)]
+    pub stun_only: bool,
+    /// The node also answers plain HTTP on port 80, which clients use to
+    /// detect captive portals.
+    #[serde(default)]
+    pub can_port_80: bool,
 }
 
 impl DerpMap {
@@ -55,6 +78,8 @@ mod tests {
             id,
             code: code.into(),
             name: code.into(),
+            avoid: false,
+            no_measure_no_home: false,
             nodes: vec![],
         }
     }

@@ -206,6 +206,10 @@ pub struct DerpRegion {
     pub region_id: u32,
     pub region_code: String,
     pub region_name: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub avoid: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_measure_no_home: bool,
     pub nodes: Vec<DerpNode>,
 }
 
@@ -216,14 +220,22 @@ pub struct DerpNode {
     #[serde(rename = "RegionID")]
     pub region_id: u32,
     pub host_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cert_name: String,
     #[serde(rename = "IPv4", skip_serializing_if = "String::is_empty")]
     pub ipv4: String,
     #[serde(rename = "IPv6", skip_serializing_if = "String::is_empty")]
     pub ipv6: String,
+    /// 0 means 3478 to clients, and -1 that the node has no STUN server.
     #[serde(rename = "STUNPort", skip_serializing_if = "is_zero_i32")]
     pub stun_port: i32,
+    #[serde(rename = "STUNOnly", skip_serializing_if = "std::ops::Not::not")]
+    pub stun_only: bool,
+    /// 0 means 443 to clients.
     #[serde(rename = "DERPPort", skip_serializing_if = "is_zero_i32")]
     pub derp_port: i32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_port80: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

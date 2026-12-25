@@ -1,5 +1,5 @@
 # Example rustscale configuration. Every key is shown with its default,
-# except `server_url` and the DERP region, which have none.
+# except `server_url`, which has none.
 
 # URL clients use to reach this server: `tailscale up --login-server <url>`.
 server_url = "https://rustscale.example.com"
@@ -50,18 +50,33 @@ path = "/var/lib/rustscale/db.sqlite"
 [policy]
 default = "allow-all"
 
-# DERP relays. Clients need at least one region: they relay through it
-# until they find a direct path, and do not come up without a home relay.
-[[derp.regions]]
-id = 900
-code = "home"
-name = "Home relay"
+# DERP relays. Clients need at least one: they relay through it until
+# they find a direct path, and do not come up without a home relay.
+[derp]
+# Relay lists to fetch. The default is the list of public relays Tailscale
+# runs, which is what Headscale uses too: nodes then relay through
+# Tailscale's servers (which see encrypted packets only) and rustscale
+# contacts controlplane.tailscale.com to read the list. `urls = []` fetches
+# nothing, for a tailnet that uses only relays of its own. If a list
+# cannot be read the server starts without it and keeps trying.
+urls = ["https://controlplane.tailscale.com/derpmap/default"]
+# How often the lists are fetched again: a whole number and s, m, h, d
+# or w, at least 1m. Connected nodes are told about changes at once.
+refresh_interval = "3h"
 
-[[derp.regions.nodes]]
-name = "900a"
-host_name = "derp.example.com"
-derp_port = 443
-stun_port = 3478
-# Optional fixed addresses, so clients need no DNS lookup:
+# A relay of your own, in addition to the fetched ones. A region with the
+# id of a fetched one replaces it; Tailscale leaves 900 to 999 for these.
+# [[derp.regions]]
+# id = 900
+# code = "home"
+# name = "Home relay"
+#
+# [[derp.regions.nodes]]
+# name = "900a"
+# host_name = "derp.example.com"
+# derp_port = 443
+# # Leave out if the relay has no STUN server.
+# stun_port = 3478
+# # Fixed addresses, so clients need no DNS lookup:
 # ipv4 = "203.0.113.10"
 # ipv6 = "2001:db8::10"

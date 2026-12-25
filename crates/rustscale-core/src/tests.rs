@@ -448,6 +448,8 @@ async fn derp_sources_are_merged_in_order() {
         id,
         code: code.into(),
         name: code.into(),
+        avoid: false,
+        no_measure_no_home: false,
         nodes: vec![],
     };
     let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));

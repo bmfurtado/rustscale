@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -167,11 +168,88 @@ impl Dns {
 /// DERP relays clients are told to use. Clients need at least one region:
 /// they relay through it until a direct path is found, and do not report
 /// themselves as running before they have a home relay.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Derp {
+    /// URLs of DERP maps to fetch, by default the public relays Tailscale
+    /// runs. Empty to use only `regions`, which is also the default of a
+    /// build without the `derp-url` feature.
+    #[serde(default = "default_derp_urls")]
+    pub urls: Vec<String>,
+    /// How often the URLs are fetched again.
+    #[serde(
+        default = "default_derp_refresh_interval",
+        deserialize_with = "duration"
+    )]
+    pub refresh_interval: Duration,
+    /// Relays of your own. A region here replaces a fetched one with the
+    /// same id.
     #[serde(default)]
     pub regions: Vec<DerpRegion>,
+}
+
+impl Default for Derp {
+    fn default() -> Self {
+        Self {
+            urls: default_derp_urls(),
+            refresh_interval: default_derp_refresh_interval(),
+            regions: Vec::new(),
+        }
+    }
+}
+
+impl Derp {
+    /// The shortest `refresh_interval`: the maps are other people's
+    /// servers, and relay lists change a few times a year.
+    const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+    fn validate(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "derp-url")]
+        for url in &self.urls {
+            rustscale_derp_url::check_url(url).context("derp.urls")?;
+        }
+        #[cfg(not(feature = "derp-url"))]
+        anyhow::ensure!(
+            self.urls.is_empty(),
+            "derp.urls is set, but this rustscale was built without the `derp-url` feature \
+             and cannot fetch DERP maps"
+        );
+        anyhow::ensure!(
+            self.refresh_interval >= Self::MIN_REFRESH_INTERVAL,
+            "derp.refresh_interval must be at least 1m"
+        );
+        Ok(())
+    }
+}
+
+/// Seconds in a duration written as a whole number and a unit: `s`, `m`,
+/// `h`, `d` or `w`.
+pub fn parse_duration_secs(text: &str) -> anyhow::Result<u64> {
+    let unit_at = text
+        .find(|c: char| !c.is_ascii_digit())
+        .context("missing unit")?;
+    let (count, unit) = text.split_at(unit_at);
+    let count: u64 = count.parse().context("missing number")?;
+    let unit_secs = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => anyhow::bail!("unknown unit {unit:?}"),
+    };
+    count.checked_mul(unit_secs).context("duration too long")
+}
+
+fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    parse_duration_secs(&text)
+        .map(Duration::from_secs)
+        .map_err(|e| {
+            serde::de::Error::custom(format!(
+                "invalid duration {text:?} ({e}): expected e.g. 90s, 30m, 3h or 7d"
+            ))
+        })
 }
 
 /// Where users, nodes and keys are kept.
@@ -219,6 +297,17 @@ fn default_v6() -> Ipv6Net {
     "fd7a:115c:a1e0::/48".parse().expect("valid")
 }
 
+fn default_derp_urls() -> Vec<String> {
+    #[cfg(feature = "derp-url")]
+    return vec![rustscale_derp_url::TAILSCALE_DERP_MAP_URL.into()];
+    #[cfg(not(feature = "derp-url"))]
+    Vec::new()
+}
+
+fn default_derp_refresh_interval() -> Duration {
+    Duration::from_secs(3 * 3600)
+}
+
 fn default_magic_dns() -> bool {
     true
 }
@@ -232,6 +321,7 @@ impl Config {
         let config: Self = toml::from_str(text)?;
         config.prefixes.validate()?;
         config.dns.validate(&config.server_url)?;
+        config.derp.validate()?;
         Ok(config)
     }
 
@@ -256,6 +346,12 @@ mod tests {
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
         assert!(cfg.dns.magic_dns);
+        #[cfg(feature = "derp-url")]
+        assert_eq!(
+            cfg.derp.urls,
+            ["https://controlplane.tailscale.com/derpmap/default"]
+        );
+        assert_eq!(cfg.derp.refresh_interval, Duration::from_secs(3 * 3600));
         assert!(cfg.derp.regions.is_empty());
         assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
     }
@@ -292,6 +388,9 @@ mod tests {
             base_domain = "ts.example.com"
             [store]
             backend = "memory"
+            [derp]
+            urls = []
+            refresh_interval = "30m"
             [[derp.regions]]
             id = 900
             code = "home"
@@ -306,6 +405,8 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.listen_addr.port(), 9000);
         assert_eq!(cfg.store, StoreConfig::Memory {});
+        assert!(cfg.derp.urls.is_empty());
+        assert_eq!(cfg.derp.refresh_interval, Duration::from_secs(1800));
         let node = &cfg.derp.regions[0].nodes[0];
         assert_eq!(
             (node.derp_port, node.stun_port, node.ipv4),
@@ -386,14 +487,64 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "derp-url")]
     fn example_config_parses_and_documents_the_defaults() {
         let example = include_str!("../../../config-example.toml");
         let cfg = Config::from_toml(example).unwrap();
-        let mut defaults =
+        let defaults =
             Config::from_toml(r#"server_url = "https://rustscale.example.com""#).unwrap();
-        assert_eq!(cfg.derp.regions.len(), 1);
-        defaults.derp = cfg.derp.clone();
         assert_eq!(cfg, defaults);
+
+        // The relay of your own that the example shows commented out.
+        let uncommented: String = example
+            .split_inclusive('\n')
+            .skip_while(|line| !line.starts_with("# [[derp.regions]]"))
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .collect();
+        let with_relay = Config::from_toml(&format!("{example}\n{uncommented}")).unwrap();
+        assert_eq!(with_relay.derp.regions.len(), 1);
+        let node = &with_relay.derp.regions[0].nodes[0];
+        assert_eq!(node.host_name, "derp.example.com");
+        assert_eq!(node.ipv4, Some("203.0.113.10".parse().unwrap()));
+    }
+
+    #[test]
+    #[cfg(feature = "derp-url")]
+    fn fetching_derp_maps_can_be_turned_off_or_pointed_elsewhere() {
+        let with = |derp: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://ts.example.com\"\n[derp]\n{derp}"
+            ))
+        };
+        assert!(with("urls = []").unwrap().derp.urls.is_empty());
+        let two = r#"urls = ["https://derp.example.com/map.json", "http://10.0.0.1:8080/map"]"#;
+        assert_eq!(with(two).unwrap().derp.urls.len(), 2);
+        let err = with(r#"urls = ["derp.example.com/map"]"#).unwrap_err();
+        assert!(format!("{err:#}").contains("derp.urls"), "{err:#}");
+        assert!(with(r#"urls = ["https://user:pw@example.com/map"]"#).is_err());
+
+        let interval = |text: &str| with(&format!("refresh_interval = \"{text}\""));
+        assert_eq!(
+            interval("1d").unwrap().derp.refresh_interval,
+            Duration::from_secs(86_400)
+        );
+        assert!(interval("1m").is_ok());
+        let err = interval("59s").unwrap_err().to_string();
+        assert!(err.contains("at least 1m"), "{err}");
+        let err = interval("3 hours").unwrap_err().to_string();
+        assert!(err.contains("invalid duration"), "{err}");
+    }
+
+    #[test]
+    #[cfg(not(feature = "derp-url"))]
+    fn a_build_that_cannot_fetch_derp_maps_refuses_urls() {
+        let cfg = Config::from_toml(r#"server_url = "https://ts.example.com""#).unwrap();
+        assert!(cfg.derp.urls.is_empty());
+        let err = Config::from_toml(
+            "server_url = \"https://ts.example.com\"\n[derp]\nurls = [\"https://example.com/map\"]",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("derp-url"), "{err}");
     }
 
     #[test]

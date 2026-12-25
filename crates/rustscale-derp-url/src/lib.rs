@@ -1,0 +1,245 @@
+//! DERP maps fetched from URLs and kept up to date, such as the list of
+//! public relays Tailscale serves at
+//! `https://controlplane.tailscale.com/derpmap/default`.
+
+mod wire;
+
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use reqwest::{StatusCode, Url};
+use rustscale_plugin_api::{DerpSource, PluginResult, async_trait};
+use rustscale_types::DerpMap;
+
+pub use wire::{ParseError, parse};
+
+/// The list of the DERP relays Tailscale runs for its own users.
+pub const TAILSCALE_DERP_MAP_URL: &str = "https://controlplane.tailscale.com/derpmap/default";
+
+/// How long one fetch may take, from connecting to the last byte.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest map accepted. Tailscale's is about 15 kB.
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// How soon a URL that has not answered since startup is asked again.
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Why a source could not be set up.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("{0:?} is not a URL: {1}")]
+    Url(String, String),
+    #[error("{0:?} is not an http or https URL")]
+    Scheme(String),
+    #[error("the URL for {0} carries a user name or password, which is not supported")]
+    Credentials(String),
+    #[error("setting up the HTTP client: {0}")]
+    Client(String),
+}
+
+/// Why one fetch failed.
+#[derive(Debug, thiserror::Error)]
+enum FetchError {
+    #[error("{0}")]
+    Http(String),
+    #[error("the server answered {0}")]
+    Status(StatusCode),
+    #[error("the answer is larger than {MAX_BODY_BYTES} bytes")]
+    TooLarge,
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+}
+
+/// What one round of fetching did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refresh {
+    /// Whether the merged map differs from the one before.
+    pub changed: bool,
+    /// How many URLs could not be read this time.
+    pub failed: usize,
+}
+
+/// Check that `url` is one a [`UrlDerpSource`] can fetch.
+pub fn check_url(url: &str) -> Result<(), ConfigError> {
+    parse_url(url).map(drop)
+}
+
+fn parse_url(text: &str) -> Result<Url, ConfigError> {
+    let url = Url::parse(text).map_err(|e| ConfigError::Url(text.into(), e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(ConfigError::Scheme(text.into()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ConfigError::Credentials(
+            url.host_str().unwrap_or_default().into(),
+        ));
+    }
+    Ok(url)
+}
+
+/// How a URL is named in logs: without its query, which may hold a token.
+fn label(url: &Url) -> String {
+    let mut shown = url.clone();
+    shown.set_query(None);
+    shown.set_fragment(None);
+    shown.to_string()
+}
+
+/// DERP regions read from URLs.
+///
+/// The source serves what it last read and never fails a caller: a URL
+/// that cannot be read keeps the map it served before, or adds nothing if
+/// it has not been read yet. Later URLs override regions of earlier ones
+/// that have the same id.
+#[derive(Debug)]
+pub struct UrlDerpSource {
+    http: reqwest::Client,
+    urls: Vec<Url>,
+    /// The last map read from each URL.
+    maps: RwLock<Vec<Option<DerpMap>>>,
+}
+
+impl UrlDerpSource {
+    /// A source for `urls` that has read nothing yet: call
+    /// [`refresh`](Self::refresh) before serving.
+    pub fn new<S: AsRef<str>>(urls: &[S]) -> Result<Self, ConfigError> {
+        let urls = urls
+            .iter()
+            .map(|u| parse_url(u.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("rustscale/", env!("CARGO_PKG_VERSION")))
+            .timeout(FETCH_TIMEOUT)
+            // The map decides which relays every client trusts with its
+            // traffic. It comes from the configured place or not at all.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| ConfigError::Client(e.to_string()))?;
+        Ok(Self {
+            http,
+            maps: RwLock::new(vec![None; urls.len()]),
+            urls,
+        })
+    }
+
+    /// Fetch every URL once. Failures are logged and leave that URL's
+    /// last map in place.
+    pub async fn refresh(&self) -> Refresh {
+        let mut fetched = Vec::with_capacity(self.urls.len());
+        for url in &self.urls {
+            let result = self.fetch(url).await;
+            match &result {
+                Ok(map) => {
+                    tracing::debug!(url = %label(url), regions = map.regions.len(), "read DERP map");
+                }
+                Err(error) => {
+                    tracing::warn!(url = %label(url), %error, "could not read DERP map");
+                }
+            }
+            fetched.push(result.ok());
+        }
+        let failed = fetched.iter().filter(|m| m.is_none()).count();
+
+        let mut maps = self.maps.write().unwrap_or_else(|e| e.into_inner());
+        let before = merged(&maps);
+        for (slot, new) in maps.iter_mut().zip(fetched) {
+            if new.is_some() {
+                *slot = new;
+            }
+        }
+        Refresh {
+            changed: merged(&maps) != before,
+            failed,
+        }
+    }
+
+    async fn fetch(&self, url: &Url) -> Result<DerpMap, FetchError> {
+        let http_error = |e: reqwest::Error| {
+            // The error's own text repeats the full URL, query included.
+            FetchError::Http(error_chain(&e.without_url()))
+        };
+        let mut response = self
+            .http
+            .get(url.clone())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(http_error)?;
+        // An error page can be JSON too.
+        if response.status() != StatusCode::OK {
+            return Err(FetchError::Status(response.status()));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+            if body.len() + chunk.len() > MAX_BODY_BYTES {
+                return Err(FetchError::TooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(parse(&body)?)
+    }
+
+    /// Whether some URL has not been read since this source was made.
+    fn is_incomplete(&self) -> bool {
+        let maps = self.maps.read().unwrap_or_else(|e| e.into_inner());
+        maps.iter().any(Option::is_none)
+    }
+
+    /// Fetch again every `interval` for as long as the process runs, and
+    /// call `on_change` whenever the map this source serves has changed.
+    /// While a URL has never been read it is retried sooner.
+    pub fn spawn_refresh(
+        self: &Arc<Self>,
+        interval: Duration,
+        on_change: impl Fn() + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let source = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let wait = if source.is_incomplete() {
+                    interval.min(RETRY_INTERVAL)
+                } else {
+                    interval
+                };
+                tokio::time::sleep(wait).await;
+                if source.refresh().await.changed {
+                    tracing::info!("the fetched DERP map changed");
+                    on_change();
+                }
+            }
+        })
+    }
+}
+
+fn merged(maps: &[Option<DerpMap>]) -> DerpMap {
+    DerpMap::merge(maps.iter().flatten().cloned())
+}
+
+/// An error with its causes, which carry the useful part for HTTP errors
+/// ("error sending request" is caused by "connection refused").
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+#[async_trait]
+impl DerpSource for UrlDerpSource {
+    fn name(&self) -> &'static str {
+        "url"
+    }
+
+    async fn derp_map(&self) -> PluginResult<DerpMap> {
+        let maps = self.maps.read().unwrap_or_else(|e| e.into_inner());
+        Ok(merged(&maps))
+    }
+}
+
+#[cfg(test)]
+mod tests;

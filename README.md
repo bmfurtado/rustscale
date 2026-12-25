@@ -11,9 +11,9 @@ device posture checks.
 > pre-auth key, see each other and connect, the server keeps its state in
 > SQLite across restarts, a Tailscale policy file (`acls`, `groups`,
 > `hosts`, `tagOwners`) decides who may reach what, and nodes resolve each
-> other by name (MagicDNS). Grants, SSH rules and
-> subnet routes are not there yet, and you have to bring your own DERP
-> relay. Not ready for real use; see
+> other by name (MagicDNS). Nodes relay through Tailscale's public DERP
+> relays unless you configure your own. Grants, SSH rules and
+> subnet routes are not there yet. Not ready for real use; see
 > [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.
@@ -22,7 +22,7 @@ rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 
 ```sh
 cargo build --release
-cp config-example.toml config.toml     # set server_url and a DERP region
+cp config-example.toml config.toml     # set server_url
 ./target/release/rustscale -c config.toml serve
 
 # in another shell
@@ -53,6 +53,7 @@ user `alice`.
 | `crates/rustscale-store-sqlite` | SQLite `Store` plugin, the default |
 | `crates/rustscale-store-memory` | In-memory `Store` plugin, for tests |
 | `crates/rustscale-auth-preauth` | Pre-auth key `AuthProvider` plugin |
+| `crates/rustscale-derp-url` | `DerpSource` plugin: DERP maps fetched from URLs, by default Tailscale's public relays |
 | `crates/rustscale-policy` | Policy file parser and packet-filter compiler, and the `PolicyEngine` plugin built on them |
 | `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
 | `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale and a DERP relay in Docker |

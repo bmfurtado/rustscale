@@ -19,7 +19,7 @@ mod headscale;
 mod rustscale;
 mod tailscale;
 
-pub use derp::DerpRelay;
+pub use derp::{DerpMapServer, DerpRelay};
 pub use docker::{Container, Network, docker_available, unique_name};
 pub use headscale::Headscale;
 pub use rustscale::RustscaleProcess;

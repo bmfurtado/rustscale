@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::PolicyEngine;
 use rustscale_policy::AclPolicyEngine;
-use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET};
+use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, parse_duration_secs};
 use rustscale_server::{AppState, admin};
 use tracing_subscriber::EnvFilter;
 
@@ -146,8 +146,18 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         control_key: Arc::new(control_key),
     };
 
-    if config.derp.regions.is_empty() {
-        tracing::warn!("no DERP regions configured: clients need one to finish connecting");
+    if state.tailnet.derp_map().await?.regions.is_empty() {
+        if config.derp.urls.is_empty() {
+            tracing::warn!(
+                "no DERP relays configured: clients need one to finish connecting. \
+                 Set derp.regions, or derp.urls if this build can fetch DERP maps"
+            );
+        } else {
+            tracing::warn!(
+                "no DERP relays yet: clients need one to finish connecting. \
+                 Fetching derp.urls is retried every 30 seconds"
+            );
+        }
     }
 
     let admin_listener = admin::bind(&config.admin_socket)?;
@@ -191,25 +201,6 @@ fn client(config: &Path, socket: Option<PathBuf>) -> anyhow::Result<admin::Clien
         None => PathBuf::from(DEFAULT_ADMIN_SOCKET),
     };
     Ok(admin::Client::new(socket))
-}
-
-/// Seconds in a duration written as a whole number and a unit: `s`, `m`,
-/// `h`, `d` or `w`.
-fn parse_duration_secs(text: &str) -> anyhow::Result<u64> {
-    let unit_at = text
-        .find(|c: char| !c.is_ascii_digit())
-        .context("missing unit")?;
-    let (count, unit) = text.split_at(unit_at);
-    let count: u64 = count.parse().context("missing number")?;
-    let unit_secs = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 604_800,
-        _ => anyhow::bail!("unknown unit {unit:?}"),
-    };
-    count.checked_mul(unit_secs).context("duration too long")
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {

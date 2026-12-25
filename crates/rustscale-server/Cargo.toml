@@ -11,6 +11,11 @@ repository.workspace = true
 name = "rustscale"
 path = "src/main.rs"
 
+[features]
+default = ["derp-url"]
+# DERP maps fetched from URLs, such as Tailscale's public relay list.
+derp-url = ["dep:rustscale-derp-url"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -24,6 +29,7 @@ hyper-util.workspace = true
 ipnet.workspace = true
 rustscale-auth-preauth.workspace = true
 rustscale-core.workspace = true
+rustscale-derp-url = { workspace = true, optional = true }
 rustscale-noise.workspace = true
 rustscale-plugin-api.workspace = true
 rustscale-policy.workspace = true
