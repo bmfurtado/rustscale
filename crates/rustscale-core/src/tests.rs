@@ -21,7 +21,11 @@ impl AuthProvider for KeyAuth {
         "test-key"
     }
 
-    async fn authenticate(&self, r: &RegistrationRequest) -> PluginResult<AuthDecision> {
+    async fn authenticate(
+        &self,
+        _: &StateCtx<'_>,
+        r: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
         Ok(match r.auth_key.as_deref() {
             Some(k) if k == self.key => AuthDecision::Authorized(self.grant.clone()),
             _ => AuthDecision::NotHandled,
@@ -38,7 +42,11 @@ impl AuthProvider for Interactive {
         "test-interactive"
     }
 
-    async fn authenticate(&self, _: &RegistrationRequest) -> PluginResult<AuthDecision> {
+    async fn authenticate(
+        &self,
+        _: &StateCtx<'_>,
+        _: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
         Ok(AuthDecision::Interactive {
             url: "https://login.example/abc".into(),
         })
@@ -855,22 +863,22 @@ impl PolicyEngine for WordPolicy {
         "test-word"
     }
 
-    fn check(&self, text: &str) -> PluginResult<()> {
+    fn check(&self, _: &Ctx, text: &str) -> PluginResult<()> {
         match text {
             "open" | "closed" => Ok(()),
             other => Err(PluginError::Invalid(format!("unknown word {other:?}"))),
         }
     }
 
-    fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
+    fn set_policy(&self, ctx: &Ctx, text: Option<&str>) -> PluginResult<()> {
         if let Some(text) = text {
-            self.check(text)?;
+            self.check(ctx, text)?;
         }
         *self.closed.lock().unwrap() = text == Some("closed");
         Ok(())
     }
 
-    fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(&self, _: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()> {
         match tags.first() {
             Some(tag) if *self.closed.lock().unwrap() => {
                 Err(PluginError::Invalid(format!("{tag} is not defined")))
@@ -881,6 +889,7 @@ impl PolicyEngine for WordPolicy {
 
     fn filter_for(
         &self,
+        _: &Ctx,
         _: rustscale_plugin_api::TailnetView<'_>,
         _: NodeId,
     ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
@@ -889,6 +898,7 @@ impl PolicyEngine for WordPolicy {
 
     fn visible_peers(
         &self,
+        _: &Ctx,
         view: rustscale_plugin_api::TailnetView<'_>,
         node: NodeId,
     ) -> PluginResult<Vec<NodeId>> {

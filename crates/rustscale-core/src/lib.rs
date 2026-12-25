@@ -12,14 +12,15 @@ mod pending;
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
-    AuthDecision, AuthProvider, DerpSource, ExitNodeProvider, Grant, Identity, InteractiveAuth,
-    NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider, RegistrationId,
-    RegistrationRequest, Store,
+    AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
+    InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
+    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store,
 };
 use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId};
 use tokio::sync::watch;
@@ -164,6 +165,8 @@ struct Inner {
     /// which one came last.
     policy_lock: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
+    /// How many operations have started; numbers their contexts.
+    requests: AtomicU64,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
     pending: Pending,
@@ -189,6 +192,7 @@ impl Tailnet {
                 register_lock: tokio::sync::Mutex::new(()),
                 policy_lock: tokio::sync::Mutex::new(()),
                 changes,
+                requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
                 pending: Pending::default(),
             }),
@@ -197,6 +201,14 @@ impl Tailnet {
 
     pub fn plugins(&self) -> &Plugins {
         &self.plugins
+    }
+
+    /// The context of a new operation, starting now. Every plugin call
+    /// made for that operation is given this same context.
+    pub fn ctx(&self) -> Ctx {
+        Ctx::start(RequestId(
+            self.inner.requests.fetch_add(1, Ordering::Relaxed) + 1,
+        ))
     }
 
     pub fn config(&self) -> &CoreConfig {
@@ -223,7 +235,7 @@ impl Tailnet {
     /// no auth providers configured accepts nobody.
     pub async fn authenticate(&self, request: &RegistrationRequest) -> PluginResult<AuthDecision> {
         Ok(self
-            .ask_providers(request)
+            .ask_providers(&self.ctx(), request)
             .await?
             .unwrap_or_else(|| AuthDecision::Denied {
                 reason: "no authentication method accepted this request".into(),
@@ -234,10 +246,12 @@ impl Tailnet {
     /// the request.
     async fn ask_providers(
         &self,
+        ctx: &Ctx,
         request: &RegistrationRequest,
     ) -> PluginResult<Option<AuthDecision>> {
+        let state = StateCtx::new(ctx, self.store(), self.plugins.policy.as_deref());
         for provider in &self.plugins.auth {
-            let decision = provider.authenticate(request).await?;
+            let decision = provider.authenticate(&state, request).await?;
             if decision != AuthDecision::NotHandled {
                 tracing::debug!(provider = provider.name(), ?decision, "auth decision");
                 return Ok(Some(decision));
@@ -248,9 +262,10 @@ impl Tailnet {
 
     /// Handle a registration request.
     pub async fn register(&self, input: RegisterInput) -> CoreResult<RegisterOutcome> {
+        let ctx = self.ctx();
         let store = self.store();
 
-        if input.expiry.is_some_and(|t| t <= SystemTime::now()) {
+        if input.expiry.is_some_and(|t| t <= ctx.now()) {
             return self.logout(&input).await;
         }
 
@@ -289,7 +304,7 @@ impl Tailnet {
         if input.auth_key.is_none()
             && let Some(mut node) = store.node_by_machine_key(&input.machine_key).await?
             && (node.node_key == input.node_key || input.old_node_key == Some(node.node_key))
-            && !key_expired(&node, SystemTime::now())
+            && !key_expired(&node, ctx.now())
         {
             node.node_key = input.node_key;
             if input.hostinfo.is_some() {
@@ -314,7 +329,7 @@ impl Tailnet {
             hostname: input.hostname.clone(),
             auth_key: input.auth_key.clone(),
         };
-        let grant = match self.ask_providers(&request).await? {
+        let grant = match self.ask_providers(&ctx, &request).await? {
             Some(AuthDecision::Authorized(grant)) => grant,
             Some(AuthDecision::Interactive { url }) => {
                 return Ok(RegisterOutcome::Interactive { url });
@@ -339,7 +354,7 @@ impl Tailnet {
             }
         };
         // The policy may have changed since the credential was issued.
-        match self.check_tags(&grant.tags) {
+        match self.check_tags_in(&ctx, &grant.tags) {
             Ok(()) => {}
             Err(CoreError::Plugin(PluginError::Invalid(reason))) => {
                 return Ok(RegisterOutcome::Denied { reason });
@@ -718,9 +733,10 @@ impl Tailnet {
 
     /// The DERP map sent to clients, merged from all configured sources.
     pub async fn derp_map(&self) -> PluginResult<DerpMap> {
+        let ctx = self.ctx();
         let mut maps = Vec::with_capacity(self.plugins.derp.len());
         for source in &self.plugins.derp {
-            maps.push(source.derp_map().await?);
+            maps.push(source.derp_map(&ctx).await?);
         }
         Ok(DerpMap::merge(maps))
     }
@@ -739,7 +755,7 @@ impl Tailnet {
         let _guard = self.inner.policy_lock.lock().await;
         let stored = self.store().policy().await?;
         match (&self.plugins.policy, stored) {
-            (Some(engine), stored) => Ok(engine.set_policy(stored.as_deref())?),
+            (Some(engine), stored) => Ok(engine.set_policy(&self.ctx(), stored.as_deref())?),
             (None, None) => Ok(()),
             (None, Some(_)) => Err(PluginError::Invalid(
                 "a policy is stored but this server has no policy engine to enforce it".into(),
@@ -755,14 +771,18 @@ impl Tailnet {
 
     /// Whether `text` would be accepted by [`Tailnet::set_policy`].
     pub fn check_policy(&self, text: &str) -> CoreResult<()> {
-        Ok(self.policy_engine()?.check(text)?)
+        Ok(self.policy_engine()?.check(&self.ctx(), text)?)
     }
 
     /// Whether the policy in force lets a node carry `tags`. Without a
     /// policy engine nothing restricts tags.
     pub fn check_tags(&self, tags: &BTreeSet<String>) -> CoreResult<()> {
+        self.check_tags_in(&self.ctx(), tags)
+    }
+
+    fn check_tags_in(&self, ctx: &Ctx, tags: &BTreeSet<String>) -> CoreResult<()> {
         match &self.plugins.policy {
-            Some(engine) => Ok(engine.check_tags(tags)?),
+            Some(engine) => Ok(engine.check_tags(ctx, tags)?),
             None => Ok(()),
         }
     }
@@ -771,12 +791,13 @@ impl Tailnet {
     /// may reach. A policy the engine refuses changes nothing.
     pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
         let engine = self.policy_engine()?;
+        let ctx = self.ctx();
         let _guard = self.inner.policy_lock.lock().await;
-        engine.check(text)?;
+        engine.check(&ctx, text)?;
         // Stored first: if that fails the engine keeps enforcing what the
         // store still holds.
         self.store().set_policy(Some(text)).await?;
-        engine.set_policy(Some(text))?;
+        engine.set_policy(&ctx, Some(text))?;
         self.notify_changed();
         tracing::info!(bytes = text.len(), "policy replaced");
         Ok(())

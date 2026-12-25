@@ -75,9 +75,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     let policy = Arc::new(AclPolicyEngine::with_default(default));
     // The key provider asks the policy about a key's tags before spending
     // the key; the core refuses the registration either way.
-    plugins.auth.push(Arc::new(
-        PreAuthKeys::new(store).with_policy(policy.clone()),
-    ));
+    plugins.auth.push(Arc::new(PreAuthKeys::new()));
     plugins.policy = Some(policy);
     if !config.derp.regions.is_empty() {
         let map = DerpMap {

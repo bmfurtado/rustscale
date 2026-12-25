@@ -270,7 +270,7 @@ async fn start(State(state): State<AppState>, Path(id): Path<String>) -> Respons
         );
         return page(StatusCode::OK, "Device registration", &body);
     };
-    match provider.begin(&id).await {
+    match provider.begin(&state.tailnet.ctx(), &id).await {
         Ok(login) if is_token(&login.state) => with_cookie(
             redirect(StatusCode::FOUND, &login.url),
             &set_cookie(
@@ -328,7 +328,7 @@ async fn callback(
         code: query.code,
         error: query.error,
     };
-    let (id, identity) = match provider.finish(answer).await {
+    let (id, identity) = match provider.finish(&state.tailnet.ctx(), answer).await {
         Ok(LoginOutcome::Authenticated {
             registration,
             identity,

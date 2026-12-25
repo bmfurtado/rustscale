@@ -23,12 +23,22 @@ which hold only while there is one process.
   begin, run the steps, commit, then do the work that lives in memory
   only (waking map streams, swapping the engine's compiled policy). That
   work never runs for an operation that did not commit.
-- **Every plugin call takes a context first.** All traits get a base
-  context (time, request id, deadline). Traits that may touch tailnet
-  state get one that adds the open transaction and a snapshot of the
-  policy, and stop holding a store of their own. `PolicyEngine` and
+- **Every plugin call takes a context first** (built; the store it
+  carries is not yet a transaction). All traits get a base context: the
+  operation's request id, the time it runs at, and its deadline. A
+  plugin takes the time from there, so every step of one operation
+  agrees on what "now" is. A call that may touch tailnet state gets one
+  that adds the store to use, which is the operation's transaction once
+  the core runs operations in one, and a way to ask the policy the
+  operation is judged by. Such a plugin keeps no store of its own: the
+  pre-auth key provider is now stateless. `PolicyEngine` and
   `DerpSource` get the base only: the policy engine stays pure because
-  its context has nothing to do I/O with.
+  its context has nothing to do I/O with. So does `InteractiveAuth`,
+  which talks to an identity provider and so must never be inside a
+  transaction. `Store` itself takes no context: it is what the context
+  carries, and a transaction already says which operation its calls
+  belong to. Giving its thirty methods a context would add a parameter
+  that no backend has a use for.
 - **Versions are counters the store keeps**, the same on every backend,
   not a feature of one database. The policy carries a version that goes
   up with every change, so an operation can say which policy it was

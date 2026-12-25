@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use rustscale_types::NodeKey;
 use serde::{Deserialize, Serialize};
 
-use crate::{PluginResult, async_trait};
+use crate::{Ctx, PluginResult, async_trait};
 
 /// An exit node that is not a tailnet device, such as a Mullvad WireGuard
 /// server. It is injected into netmaps as a peer clients can select.
@@ -24,5 +24,5 @@ pub struct ExternalExitNode {
 pub trait ExitNodeProvider: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
 
-    async fn exit_nodes(&self) -> PluginResult<Vec<ExternalExitNode>>;
+    async fn exit_nodes(&self, ctx: &Ctx) -> PluginResult<Vec<ExternalExitNode>>;
 }

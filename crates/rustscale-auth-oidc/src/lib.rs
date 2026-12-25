@@ -30,8 +30,8 @@ use openidconnect::{
     StandardErrorResponse, StandardTokenResponse, UserInfoClaims,
 };
 use rustscale_plugin_api::{
-    Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginStart, PluginError, PluginResult,
-    RegistrationId, async_trait,
+    Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginStart, PluginError,
+    PluginResult, RegistrationId, async_trait,
 };
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -368,7 +368,7 @@ impl InteractiveAuth for OidcLogin {
         PLUGIN
     }
 
-    async fn begin(&self, registration: &RegistrationId) -> PluginResult<LoginStart> {
+    async fn begin(&self, _ctx: &Ctx, registration: &RegistrationId) -> PluginResult<LoginStart> {
         let provider = self.provider.read().await.clone();
         let (challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
         let state = random_token()?;
@@ -415,7 +415,7 @@ impl InteractiveAuth for OidcLogin {
         })
     }
 
-    async fn finish(&self, callback: LoginCallback) -> PluginResult<LoginOutcome> {
+    async fn finish(&self, _ctx: &Ctx, callback: LoginCallback) -> PluginResult<LoginOutcome> {
         // Removed before anything is checked: whatever happens next, this
         // state cannot be used again.
         let Some(login) = self.logins().remove(&callback.state) else {
