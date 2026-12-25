@@ -429,7 +429,6 @@ fn encode_frame(compress: &str, msg: &tailcfg::MapResponse) -> Bytes {
 /// The full map for a node. `previous` is what the same stream sent last,
 /// if anything.
 fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapResponse {
-    let domain = &netmap.base_domain;
     // A non-empty `Peers` replaces the client's peer list, but an empty one
     // means "no change", so the last peers have to be removed by id.
     let peers_removed = match previous {
@@ -441,15 +440,15 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
     let mut peers: Vec<tailcfg::Node> = netmap
         .peers
         .iter()
-        .map(|(n, online)| ts_node(n, domain, Some(*online)))
+        .map(|(n, online)| ts_node(n, netmap.fqdn(n), Some(*online)))
         .collect();
     peers.sort_by_key(|p| p.id);
     tailcfg::MapResponse {
-        node: Some(ts_node(&netmap.node, domain, None)),
+        node: Some(ts_node(&netmap.node, netmap.fqdn(&netmap.node), None)),
         derp_map: Some(derp_map(&netmap.derp)),
         peers: Some(peers),
         peers_removed,
-        domain: domain.clone(),
+        domain: netmap.base_domain.clone(),
         packet_filter: Some(netmap.filter.iter().map(filter_rule).collect()),
         user_profiles: netmap
             .users
@@ -461,6 +460,10 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
                 profile_pic_url: u.profile_pic_url.clone().unwrap_or_default(),
             })
             .collect(),
+        dns_config: Some(tailcfg::DnsConfig {
+            domains: netmap.dns.search_domains.clone(),
+            proxied: netmap.dns.magic_dns,
+        }),
         control_time: Some(SystemTime::now()),
         ..Default::default()
     }
@@ -484,7 +487,8 @@ fn next_key_expiry(netmap: &NetMap) -> Option<SystemTime> {
         .min()
 }
 
-fn ts_node(node: &rustscale_types::Node, domain: &str, online: Option<bool>) -> tailcfg::Node {
+/// `fqdn` is the node's full name without a trailing dot.
+fn ts_node(node: &rustscale_types::Node, fqdn: String, online: Option<bool>) -> tailcfg::Node {
     let mut addresses = Vec::new();
     if let Some(v4) = node.ipv4 {
         addresses.push(format!("{v4}/32"));
@@ -502,7 +506,7 @@ fn ts_node(node: &rustscale_types::Node, domain: &str, online: Option<bool>) -> 
     tailcfg::Node {
         id: node.id.0,
         stable_id: node.id.0.to_string(),
-        name: format!("{}.{domain}.", node.hostname),
+        name: format!("{fqdn}."),
         user: node.user.0,
         key: node.node_key.to_string(),
         key_expiry: node.key_expiry,

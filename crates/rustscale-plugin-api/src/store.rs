@@ -14,6 +14,7 @@ use crate::{PluginResult, async_trait};
 pub struct NewNode {
     pub user: UserId,
     pub hostname: String,
+    pub given_name: String,
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
     pub disco_key: Option<DiscoKey>,
@@ -42,9 +43,27 @@ pub struct NewAuthKey {
 
 /// Persistent tailnet state. Implementations: in-memory (tests), SQLite,
 /// Postgres. The core is the only caller; front ends go through the core.
+///
+/// Each method takes effect on its own. To make several take effect
+/// together or not at all, run them on a [`Transaction`] from
+/// [`Store::begin`].
 #[async_trait]
 pub trait Store: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
+
+    /// Start a transaction: a view of the store whose changes take effect
+    /// together when it is committed, and not at all when it is dropped.
+    ///
+    /// Until then the changes are visible only through the transaction.
+    /// Transactions run one at a time: `begin` waits for an open one to
+    /// end, and so may any other call on the store, so whoever holds a
+    /// transaction makes every call of that operation through it. Keep
+    /// one open only for store calls, never across a call to another
+    /// service.
+    ///
+    /// Fails with [`crate::PluginError::Invalid`] when called on a
+    /// transaction: they do not nest.
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>>;
 
     /// Create a local user. Fails with [`crate::PluginError::Conflict`]
     /// if another local user has the name.
@@ -67,8 +86,10 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn list_users(&self) -> PluginResult<Vec<User>>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the machine key is
-    /// already registered.
+    /// already registered or another node has the given name.
     async fn create_node(&self, node: NewNode) -> PluginResult<Node>;
+    /// Fails with [`crate::PluginError::Conflict`] if another node has the
+    /// given name.
     async fn update_node(&self, node: Node) -> PluginResult<()>;
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>>;
     async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>>;
@@ -91,4 +112,14 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn policy(&self) -> PluginResult<Option<String>>;
     /// Replaces the policy file; `None` goes back to having no policy.
     async fn set_policy(&self, text: Option<&str>) -> PluginResult<()>;
+}
+
+/// An open transaction: everything a [`Store`] does, applied together by
+/// [`Transaction::commit`]. Dropping it without committing undoes all of
+/// it. A call that fails leaves the transaction usable.
+#[async_trait]
+pub trait Transaction: Store {
+    /// Make the transaction's changes take effect. If this fails, none of
+    /// them did.
+    async fn commit(self: Box<Self>) -> PluginResult<()>;
 }

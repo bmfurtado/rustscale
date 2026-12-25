@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use rustscale_plugin_api::{
-    AuthDecision, AuthProvider, Grant, NewAuthKey, PluginError, PluginResult, RegistrationRequest,
-    Store, async_trait,
+    AuthDecision, AuthProvider, Grant, NewAuthKey, PluginError, PluginResult, PolicyEngine,
+    RegistrationRequest, Store, async_trait,
 };
 use rustscale_types::{AuthKey, UserId};
 use sha2::{Digest, Sha256};
@@ -57,11 +57,26 @@ pub async fn create_key(
 #[derive(Debug, Clone)]
 pub struct PreAuthKeys {
     store: Arc<dyn Store>,
+    policy: Option<Arc<dyn PolicyEngine>>,
 }
 
 impl PreAuthKeys {
     pub fn new(store: Arc<dyn Store>) -> Self {
-        Self { store }
+        Self {
+            store,
+            policy: None,
+        }
+    }
+
+    /// Ask `policy` about a key's tags before the key is spent, so a
+    /// single-use key whose tags the policy refuses stays usable once the
+    /// policy accepts them again. The core refuses such a registration
+    /// either way; without this the attempt would also use up the key.
+    /// A policy replaced between this check and the core's can still
+    /// cost the key: the two do not share a snapshot of the policy.
+    pub fn with_policy(mut self, policy: Arc<dyn PolicyEngine>) -> Self {
+        self.policy = Some(policy);
+        self
     }
 }
 
@@ -89,6 +104,13 @@ impl AuthProvider for PreAuthKeys {
         }
         if key.expires_at.is_some_and(|t| t <= SystemTime::now()) {
             return deny("auth key expired");
+        }
+        if let Some(policy) = &self.policy {
+            match policy.check_tags(&key.tags) {
+                Ok(()) => {}
+                Err(PluginError::Invalid(reason)) => return deny(&reason),
+                Err(e) => return Err(e),
+            }
         }
         if !key.reusable {
             match self.store.mark_auth_key_used(key.id).await {
@@ -187,6 +209,101 @@ mod tests {
             };
             assert!(grant.ephemeral && grant.tags.contains("tag:ci"));
         }
+    }
+
+    /// Refuses every tag while `closed` is set.
+    #[derive(Debug, Default)]
+    struct TagGate {
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl PolicyEngine for TagGate {
+        fn name(&self) -> &'static str {
+            "test-gate"
+        }
+        fn check(&self, _: &str) -> PluginResult<()> {
+            Ok(())
+        }
+        fn set_policy(&self, _: Option<&str>) -> PluginResult<()> {
+            Ok(())
+        }
+        fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+            match tags.first() {
+                Some(tag) if self.closed.load(std::sync::atomic::Ordering::SeqCst) => {
+                    Err(PluginError::Invalid(format!("{tag} is not defined")))
+                }
+                _ => Ok(()),
+            }
+        }
+        fn filter_for(
+            &self,
+            _: rustscale_plugin_api::TailnetView<'_>,
+            _: rustscale_types::NodeId,
+        ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+            Ok(Vec::new())
+        }
+        fn visible_peers(
+            &self,
+            _: rustscale_plugin_api::TailnetView<'_>,
+            _: rustscale_types::NodeId,
+        ) -> PluginResult<Vec<rustscale_types::NodeId>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_whose_tags_the_policy_refuses_is_denied_without_being_spent() {
+        use std::sync::atomic::Ordering;
+
+        let (store, _, user) = setup().await;
+        let gate = Arc::new(TagGate::default());
+        let auth = PreAuthKeys::new(store.clone()).with_policy(gate.clone());
+        let opts = KeyOptions {
+            tags: BTreeSet::from(["tag:ci".to_string()]),
+            ..KeyOptions::default()
+        };
+        let (tagged, record) = create_key(&*store, user, opts).await.unwrap();
+        let (plain, _) = create_key(&*store, user, KeyOptions::default())
+            .await
+            .unwrap();
+
+        gate.closed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            auth.authenticate(&request(Some(&tagged))).await.unwrap(),
+            AuthDecision::Denied {
+                reason: "tag:ci is not defined".into()
+            }
+        );
+        let stored = store.auth_key_by_prefix(&record.prefix).await.unwrap();
+        assert!(!stored.unwrap().used, "the refused attempt spent the key");
+        // A wrong secret learns nothing about the key's tags.
+        let mut forged = tagged.clone();
+        forged.pop();
+        forged.push(if tagged.ends_with('0') { '1' } else { '0' });
+        assert_eq!(
+            auth.authenticate(&request(Some(&forged))).await.unwrap(),
+            AuthDecision::Denied {
+                reason: "invalid auth key".into()
+            }
+        );
+        // Keys without tags are not affected.
+        assert!(matches!(
+            auth.authenticate(&request(Some(&plain))).await.unwrap(),
+            AuthDecision::Authorized(_)
+        ));
+
+        // Once the policy accepts the tag again the key works, once.
+        gate.closed.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            auth.authenticate(&request(Some(&tagged))).await.unwrap(),
+            AuthDecision::Authorized(_)
+        ));
+        assert_eq!(
+            auth.authenticate(&request(Some(&tagged))).await.unwrap(),
+            AuthDecision::Denied {
+                reason: "auth key already used".into()
+            }
+        );
     }
 
     #[tokio::test]

@@ -56,7 +56,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         id   INTEGER PRIMARY KEY CHECK (id = 1),
         text TEXT NOT NULL
     ) STRICT;",
-    // 3: users from an identity provider. They are identified by the
+    // 3: the DNS label each node is known by, unique among nodes. Nodes
+    // from before are named by `name_existing_nodes`, which then adds the
+    // unique index.
+    "ALTER TABLE nodes ADD COLUMN given_name TEXT NOT NULL DEFAULT '';",
+    // 4: users from an identity provider. They are identified by the
     // provider's issuer and its subject for them, as two columns that are
     // unique as a pair, so names are unique among local users only. SQLite
     // cannot drop the UNIQUE on users.name in place: the table is rebuilt,
@@ -80,6 +84,69 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE users_new RENAME TO users;
     CREATE UNIQUE INDEX users_local_name ON users(name) WHERE issuer IS NULL;",
 ];
+
+/// The schema version whose migration is finished by `name_existing_nodes`.
+const GIVEN_NAMES_VERSION: usize = 3;
+
+/// Give every node from before given names one: the oldest node of a
+/// hostname keeps it, and the others get the lowest free `-1`, `-2`, ...
+/// appended, shortened to fit a DNS label. Hostnames are all kept before
+/// any suffix is chosen, so unlike nodes registering one after another,
+/// a later device really called `laptop-1` keeps that name. Whatever the
+/// hostnames are, the names come out distinct, so the unique index that
+/// follows cannot fail.
+///
+/// Hostnames stored by earlier versions may end in a hyphen, having been
+/// cut to length after trimming; a name does not.
+fn name_existing_nodes(conn: &Connection) -> PluginResult<()> {
+    let nodes: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, hostname FROM nodes ORDER BY id")
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)?
+    };
+    // Hostnames first, so a device really called `laptop-1` keeps that
+    // name rather than losing it to the second `laptop`.
+    let mut taken = std::collections::HashSet::new();
+    let mut unnamed = Vec::new();
+    for (id, hostname) in &nodes {
+        let label = match hostname.trim_end_matches('-') {
+            "" => "node",
+            label => label,
+        };
+        if taken.insert(label.to_owned()) {
+            set_given_name(conn, *id, label)?;
+        } else {
+            unnamed.push((*id, label));
+        }
+    }
+    for (id, hostname) in unnamed {
+        let name = (1u64..)
+            .map(|n| {
+                let suffix = format!("-{n}");
+                let stem: String = hostname.chars().take(63 - suffix.len()).collect();
+                format!("{}{suffix}", stem.trim_end_matches('-'))
+            })
+            .find(|name| !taken.contains(name))
+            .expect("fewer nodes than integers");
+        set_given_name(conn, id, &name)?;
+        taken.insert(name);
+    }
+    conn.execute_batch("CREATE UNIQUE INDEX nodes_by_given_name ON nodes(given_name);")
+        .map_err(backend)
+}
+
+fn set_given_name(conn: &Connection, id: i64, name: &str) -> PluginResult<()> {
+    conn.execute(
+        "UPDATE nodes SET given_name = ?1 WHERE id = ?2",
+        rusqlite::params![name, id],
+    )
+    .map(drop)
+    .map_err(backend)
+}
 
 fn version(conn: &Connection) -> PluginResult<usize> {
     let v: i64 = conn
@@ -121,6 +188,9 @@ fn apply(conn: &mut Connection, migrations: &[&str], current: usize) -> PluginRe
     for (index, sql) in migrations.iter().enumerate().skip(current) {
         let tx = conn.transaction().map_err(backend)?;
         tx.execute_batch(sql).map_err(backend)?;
+        if index + 1 == GIVEN_NAMES_VERSION {
+            name_existing_nodes(&tx)?;
+        }
         let dangling = tx
             .prepare("PRAGMA foreign_key_check")
             .and_then(|mut stmt| stmt.exists([]))
@@ -188,6 +258,64 @@ mod tests {
             .unwrap();
         assert!(
             conn.execute("INSERT INTO policy (id, text) VALUES (2, '{}')", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn nodes_from_before_given_names_get_unique_ones() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..2]).unwrap();
+        conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
+            .unwrap();
+        let long = "x".repeat(63);
+        // Two of the devices really are called what a second `laptop`
+        // would be named.
+        // An earlier version could store a hostname ending in a hyphen.
+        let hyphen = format!("{}-", "y".repeat(62));
+        let hostnames = [
+            "laptop", "laptop-3", "laptop", "laptop-1", "laptop", &long, &long, &hyphen, &hyphen,
+        ];
+        for (key, hostname) in (1u8..).zip(hostnames) {
+            conn.execute(
+                "INSERT INTO nodes (user_id, hostname, machine_key, node_key, tags, endpoints, \
+                 ephemeral, created_at) VALUES (1, ?1, ?2, ?2, '[]', '[]', 0, 0)",
+                rusqlite::params![hostname, [key; 32]],
+            )
+            .unwrap();
+        }
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT given_name FROM nodes ORDER BY id")
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        // Every hostname stays with its oldest node; later nodes get the
+        // lowest suffix nobody has, and the result still fits a DNS label.
+        let shortened = format!("{}-1", "x".repeat(61));
+        assert_eq!(
+            names,
+            [
+                "laptop",
+                "laptop-3",
+                "laptop-2",
+                "laptop-1",
+                "laptop-4",
+                &long,
+                &shortened,
+                &"y".repeat(62),
+                &format!("{}-1", "y".repeat(61)),
+            ]
+        );
+        assert!(names.iter().all(|n| !n.ends_with('-')));
+        assert!(names.iter().all(|n| n.len() <= 63));
+        // From here on the database refuses a second node of the same name.
+        assert!(
+            conn.execute("UPDATE nodes SET given_name = 'laptop-3' WHERE id = 1", [])
                 .is_err()
         );
     }

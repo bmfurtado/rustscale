@@ -37,4 +37,4 @@ pub use error::{PluginError, PluginResult};
 pub use exit_node::{ExitNodeProvider, ExternalExitNode};
 pub use policy::{PolicyEngine, TailnetView};
 pub use posture::{PostureProvider, PostureValue};
-pub use store::{NewAuthKey, NewNode, Store};
+pub use store::{NewAuthKey, NewNode, Store, Transaction};

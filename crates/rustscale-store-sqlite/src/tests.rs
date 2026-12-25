@@ -49,6 +49,11 @@ async fn node_creation_validates_user_and_machine_key() {
 }
 
 #[tokio::test]
+async fn given_names_are_unique() {
+    suite::given_names_are_unique(&store()).await;
+}
+
+#[tokio::test]
 async fn node_ids_are_never_reused() {
     suite::node_ids_are_never_reused(&store()).await;
 }
@@ -170,4 +175,98 @@ fn times_round_trip_through_nanoseconds() {
     }
     let far = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX) * 1000);
     assert!(matches!(to_nanos(far), Err(PluginError::Invalid(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transaction_commits_everything_together() {
+    suite::transaction_commits_everything_together(Arc::new(store())).await;
+}
+
+#[tokio::test]
+async fn dropped_transaction_changes_nothing() {
+    suite::dropped_transaction_changes_nothing(&store()).await;
+}
+
+#[tokio::test]
+async fn failed_call_leaves_the_transaction_usable() {
+    suite::failed_call_leaves_the_transaction_usable(&store()).await;
+}
+
+#[tokio::test]
+async fn transactions_do_not_nest() {
+    suite::transactions_do_not_nest(&store()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_calls_leave_no_trace() {
+    suite::abandoned_calls_leave_no_trace(&store()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_transactions_run_one_at_a_time() {
+    suite::concurrent_transactions_run_one_at_a_time(Arc::new(store())).await;
+}
+
+#[tokio::test]
+async fn only_committed_transactions_survive_reopening_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+
+    let store = SqliteStore::open(&path).unwrap();
+    let tx = store.begin().await.unwrap();
+    tx.create_user("alice").await.unwrap();
+    tx.commit().await.unwrap();
+    // The process dies with a transaction open: nothing of it was written.
+    let tx = store.begin().await.unwrap();
+    tx.create_user("bob").await.unwrap();
+    std::mem::forget(tx);
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let names: Vec<_> = store
+        .list_users()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    assert_eq!(names, ["alice"]);
+}
+
+#[test]
+fn a_transaction_dropped_outside_the_runtime_is_rolled_back() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let store = store();
+    let tx = runtime.block_on(async {
+        let tx = store.begin().await.unwrap();
+        tx.create_user("alice").await.unwrap();
+        tx
+    });
+    // No runtime is entered here; the rollback does not need one.
+    drop(tx);
+    runtime.block_on(async {
+        assert!(store.list_users().await.unwrap().is_empty());
+        store.begin().await.unwrap().commit().await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn a_transaction_the_database_ended_refuses_further_calls() {
+    let store = store();
+    let tx = store.begin().await.unwrap();
+    tx.create_user("alice").await.unwrap();
+    // What SQLite does by itself on a full disk or an I/O error.
+    store
+        .run(|conn| conn.execute_batch("ROLLBACK").map_err(backend))
+        .await
+        .unwrap();
+
+    // Without the refusal these would be written one by one.
+    assert!(tx.create_user("bob").await.is_err());
+    assert!(tx.list_users().await.is_err());
+    assert!(tx.commit().await.is_err());
+    assert!(store.list_users().await.unwrap().is_empty());
+    store.begin().await.unwrap().commit().await.unwrap();
 }

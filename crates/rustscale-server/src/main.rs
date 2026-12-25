@@ -406,6 +406,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 .map(|n| {
                     vec![
                         n.id.to_string(),
+                        n.name,
                         n.hostname,
                         n.user,
                         n.ipv4.unwrap_or_default(),
@@ -420,6 +421,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             print_table(
                 &[
                     "ID",
+                    "NAME",
                     "HOSTNAME",
                     "USER",
                     "IPV4",

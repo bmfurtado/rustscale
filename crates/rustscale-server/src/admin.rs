@@ -69,6 +69,8 @@ pub struct CreateUser {
 pub struct Node {
     pub id: u64,
     pub hostname: String,
+    /// The node's name in MagicDNS, under the base domain.
+    pub name: String,
     pub user: String,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
@@ -281,6 +283,16 @@ async fn create_key(
         ),
         None => None,
     };
+    // A key for a tag the policy does not define could never register a
+    // node, so it is refused here rather than at `tailscale up`.
+    if let Err(e) = state.tailnet.check_tags(&tags) {
+        return Err(match e {
+            CoreError::Plugin(PluginError::Invalid(reason)) => {
+                ApiError(StatusCode::BAD_REQUEST, reason)
+            }
+            e => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        });
+    }
     let opts = KeyOptions {
         reusable: req.reusable,
         ephemeral: req.ephemeral,
@@ -330,6 +342,7 @@ fn node_view(state: &AppState, n: rustscale_types::Node, user: String) -> Node {
         online: state.tailnet.is_online(n.id),
         created_at: format_time(n.created_at),
         key_expiry: n.key_expiry.map(format_time),
+        name: n.given_name,
         hostname: n.hostname,
     }
 }
