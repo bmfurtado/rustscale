@@ -250,6 +250,16 @@ async fn create_key(
         ),
         None => None,
     };
+    // A key for a tag the policy does not define could never register a
+    // node, so it is refused here rather than at `tailscale up`.
+    if let Err(e) = state.tailnet.check_tags(&tags) {
+        return Err(match e {
+            CoreError::Plugin(PluginError::Invalid(reason)) => {
+                ApiError(StatusCode::BAD_REQUEST, reason)
+            }
+            e => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        });
+    }
     let opts = KeyOptions {
         reusable: req.reusable,
         ephemeral: req.ephemeral,

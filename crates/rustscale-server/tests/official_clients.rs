@@ -538,3 +538,61 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn keys_for_tags_the_policy_does_not_define_register_nothing() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": [], "tag:old": []}, "acls": []}"#)
+        .unwrap();
+
+    // A tag the policy does not define is refused when the key is made.
+    let err = server
+        .create_auth_key("alice", &["--tag", "tag:db"])
+        .unwrap_err();
+    assert!(err.to_string().contains("tag:db is not defined"), "{err}");
+    let web_key = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let old_key = server
+        .create_auth_key("alice", &["--tag", "tag:old"])
+        .unwrap();
+
+    // The policy drops a tag after a key for it was handed out.
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": []}, "acls": []}"#)
+        .unwrap();
+
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    let old = TailscaleNode::start(&net, "old").unwrap();
+    join(&server, &web, &web_key);
+    let up = old
+        .up(&server.login_server(), &old_key, Duration::from_secs(15))
+        .unwrap();
+    assert!(
+        !up.success,
+        "a key for a tag the policy no longer defines was accepted: {}",
+        up.output
+    );
+
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
+    assert_eq!(nodes[0]["hostname"], "web");
+    assert_eq!(nodes[0]["tags"], serde_json::json!(["tag:web"]));
+
+    // The refusal did not use up the single-use key: once the policy
+    // defines the tag again, a client registers with it. The refused
+    // client is stopped first, because it keeps retrying with the key.
+    drop(old);
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": [], "tag:old": []}, "acls": []}"#)
+        .unwrap();
+    let old_again = TailscaleNode::start(&net, "old-again").unwrap();
+    join(&server, &old_again, &old_key);
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 2, "{nodes:?}");
+    assert_eq!(nodes[1]["tags"], serde_json::json!(["tag:old"]));
+}

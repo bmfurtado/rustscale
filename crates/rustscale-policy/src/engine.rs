@@ -1,5 +1,6 @@
 //! The policy engine as a rustscale plugin.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -147,6 +148,27 @@ impl PolicyEngine for AclPolicyEngine {
         Ok(())
     }
 
+    fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+        // Without a policy nothing defines tags, so nothing refuses one.
+        let Some(policy) = self
+            .policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Ok(());
+        };
+        match tags
+            .iter()
+            .find(|tag| !policy.tag_owners.contains_key(*tag))
+        {
+            Some(tag) => Err(PluginError::Invalid(format!(
+                "{tag} is not defined in the policy's tagOwners"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn filter_for(&self, view: TailnetView<'_>, node: NodeId) -> PluginResult<Vec<FilterRule>> {
         Ok(match self.evaluation(view) {
             Some(evaluation) => evaluation.filter(node.0).to_vec(),
@@ -278,6 +300,34 @@ mod tests {
 
         engine.set_policy(None).unwrap();
         assert!(peers(&engine, view, 3).is_empty());
+    }
+
+    #[test]
+    fn tags_must_be_defined_by_the_policy_in_force() {
+        let tags = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|t| (*t).to_owned()).collect()
+        };
+        let engine = AclPolicyEngine::with_default(DefaultPolicy::DenyAll);
+        // No policy defines tags, so none is refused, whatever the default.
+        engine.check_tags(&tags(&["tag:anything"])).unwrap();
+
+        engine.set_policy(Some(POLICY)).unwrap();
+        engine.check_tags(&tags(&[])).unwrap();
+        engine.check_tags(&tags(&["tag:web"])).unwrap();
+        let err = engine
+            .check_tags(&tags(&["tag:web", "tag:db"]))
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Invalid(m) if m == "tag:db is not defined in the policy's tagOwners"),
+            "{err}"
+        );
+
+        // The answer follows the policy as it is replaced.
+        engine
+            .set_policy(Some(r#"{"tagOwners": {"tag:db": []}, "acls": []}"#))
+            .unwrap();
+        engine.check_tags(&tags(&["tag:db"])).unwrap();
+        assert!(engine.check_tags(&tags(&["tag:web"])).is_err());
     }
 
     #[test]
