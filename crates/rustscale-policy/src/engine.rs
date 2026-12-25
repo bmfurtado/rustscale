@@ -22,11 +22,15 @@ impl Snapshot {
             users: view
                 .users
                 .iter()
-                // A policy names a user by their account, never by a
-                // name they picked at an identity provider.
+                // A policy names a local user by name and a user from an
+                // identity provider by email, or by issuer and subject
+                // written out; never by a name they picked there.
                 .map(|user| PolicyUser {
                     id: user.id.0,
-                    name: user.login_name().into_owned(),
+                    name: match &user.provider {
+                        Some(identity) => identity.to_string(),
+                        None => user.name.clone(),
+                    },
                     email: user.email.clone(),
                 })
                 .collect(),
@@ -379,6 +383,32 @@ mod tests {
         engine.set_policy(Some(POLICY)).unwrap();
         assert_eq!(peers(&engine, view, 3), [2]);
         assert!(peers(&engine, view, 1).is_empty());
+    }
+
+    #[test]
+    fn logging_in_with_an_address_that_is_a_local_name_takes_nothing_from_that_user() {
+        // The policy names a local user who is called like an address.
+        let policy = r#"{"acls": [{"action": "accept",
+            "src": ["alice@example.com"], "dst": ["tag:web:*"]}],
+            "tagOwners": {"tag:web": []}}"#;
+        let local = User::local(UserId(1), "alice@example.com");
+        let mut provider = User::local(UserId(2), "alice");
+        provider.provider = Some(rustscale_types::ProviderIdentity::new(
+            "https://idp.example",
+            "sub-1",
+        ));
+        provider.email = Some("alice@example.com".into());
+        let users = [local, provider];
+        let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let engine = AclPolicyEngine::new();
+        engine.set_policy(Some(policy)).unwrap();
+        // The local user keeps the rule; the login gains nothing from it.
+        assert_eq!(peers(&engine, view, 3), [1]);
+        assert!(peers(&engine, view, 2).is_empty());
     }
 
     #[test]
