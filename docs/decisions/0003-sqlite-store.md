@@ -36,6 +36,9 @@ default backend. `memory` remains for tests.
   its own SQL, not a second dialect behind a shared query layer. The two
   share only the trait and its conformance suite.
 
+Transactions on that one connection are described in
+`0007-transactions.md`.
+
 ## Every store passes the same suite
 
 `rustscale_plugin_api::testing::store` (feature `testing`) holds what any
