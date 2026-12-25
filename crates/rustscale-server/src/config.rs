@@ -766,6 +766,9 @@ mod tests {
             .collect();
         let with_relay = Config::from_toml(&format!("{example}\n{uncommented}")).unwrap();
         assert_eq!(with_relay.derp.regions.len(), 1);
+        // With a relay of its own the server no longer fetches Tailscale's.
+        assert_eq!(cfg.derp.urls, default_derp_urls());
+        assert!(with_relay.derp.urls.is_empty());
         let node = &with_relay.derp.regions[0].nodes[0];
         assert_eq!(node.host_name, "derp.example.com");
         assert_eq!(node.ipv4, Some("203.0.113.10".parse().unwrap()));
