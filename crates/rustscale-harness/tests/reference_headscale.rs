@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use rustscale_harness::{Headscale, Network, TailscaleNode, require_docker};
+use rustscale_harness::{
+    Browser, Dex, Headscale, Network, TailscaleNode, free_port, require_docker,
+};
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
@@ -20,7 +22,7 @@ fn headscale_two_nodes_register_and_ping() {
     let b = TailscaleNode::start(&net, "node-b").unwrap();
     for node in [&a, &b] {
         let up = node
-            .up(hs.login_server(), &key, Duration::from_secs(60))
+            .up(&hs.login_server(), &key, Duration::from_secs(60))
             .unwrap();
         assert!(
             up.success,
@@ -34,4 +36,31 @@ fn headscale_two_nodes_register_and_ping() {
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let out = a.ping(&b.ipv4().unwrap()).unwrap();
     assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn headscale_oidc_login_through_dex() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let port = free_port().unwrap();
+    let dex = Dex::start(&net, Dex::ALIAS, &Headscale::oidc_callback(port)).unwrap();
+    let hs = Headscale::start_with_oidc(&net, port, &dex).unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let url = a
+        .start_login(&hs.login_server(), Duration::from_secs(30))
+        .unwrap();
+    let browser = Browser::new(&[Headscale::ALIAS, Dex::ALIAS]).unwrap();
+    let page = dex.log_in(&browser, &url, "alice@example.com").unwrap();
+    assert_eq!(page.status, 200, "{}", page.body);
+    // Signing in is not enough: Headscale asks to confirm the device.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(a.backend_state().unwrap(), "NeedsLogin");
+    let done = hs.confirm_device(&browser, &page).unwrap();
+    assert_eq!(done.status, 200, "{}", done.body);
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\n{}", hs.logs()));
+    assert_eq!(a.account().unwrap().0, "alice@example.com");
+    let users = hs.users().unwrap();
+    assert_eq!(users.len(), 1, "{users:?}");
 }

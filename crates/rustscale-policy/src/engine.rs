@@ -22,10 +22,16 @@ impl Snapshot {
             users: view
                 .users
                 .iter()
+                // A policy names a local user by name and a user from an
+                // identity provider by email, or by issuer and subject
+                // written out; never by a name they picked there.
                 .map(|user| PolicyUser {
                     id: user.id.0,
-                    name: user.name.clone(),
-                    email: None,
+                    name: match &user.provider {
+                        Some(identity) => identity.to_string(),
+                        None => user.name.clone(),
+                    },
+                    email: user.email.clone(),
                 })
                 .collect(),
             nodes: view
@@ -225,14 +231,8 @@ mod tests {
 
     fn users() -> Vec<User> {
         vec![
-            User {
-                id: UserId(1),
-                name: "alice".into(),
-            },
-            User {
-                id: UserId(2),
-                name: "bob@example.com".into(),
-            },
+            User::local(UserId(1), "alice"),
+            User::local(UserId(2), "bob@example.com"),
         ]
     }
 
@@ -356,6 +356,59 @@ mod tests {
         // A node the tailnet does not contain is told nothing.
         assert!(sources(&engine, view, 9).is_empty());
         assert!(peers(&engine, view, 9).is_empty());
+    }
+
+    #[test]
+    fn a_provider_user_is_named_by_email_never_by_a_chosen_name() {
+        // Both come from an identity provider. One picked the name the
+        // policy gives rights to; the other has the email it names.
+        let mut posing = User::local(UserId(1), "alice");
+        posing.provider = Some(rustscale_types::ProviderIdentity::new(
+            "https://idp.example",
+            "sub-1",
+        ));
+        let mut bob = User::local(UserId(2), "bob");
+        bob.provider = Some(rustscale_types::ProviderIdentity::new(
+            "https://idp.example",
+            "sub-2",
+        ));
+        bob.email = Some("bob@example.com".into());
+        let users = [posing, bob];
+        let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let engine = AclPolicyEngine::new();
+        engine.set_policy(Some(POLICY)).unwrap();
+        assert_eq!(peers(&engine, view, 3), [2]);
+        assert!(peers(&engine, view, 1).is_empty());
+    }
+
+    #[test]
+    fn logging_in_with_an_address_that_is_a_local_name_takes_nothing_from_that_user() {
+        // The policy names a local user who is called like an address.
+        let policy = r#"{"acls": [{"action": "accept",
+            "src": ["alice@example.com"], "dst": ["tag:web:*"]}],
+            "tagOwners": {"tag:web": []}}"#;
+        let local = User::local(UserId(1), "alice@example.com");
+        let mut provider = User::local(UserId(2), "alice");
+        provider.provider = Some(rustscale_types::ProviderIdentity::new(
+            "https://idp.example",
+            "sub-1",
+        ));
+        provider.email = Some("alice@example.com".into());
+        let users = [local, provider];
+        let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let engine = AclPolicyEngine::new();
+        engine.set_policy(Some(policy)).unwrap();
+        // The local user keeps the rule; the login gains nothing from it.
+        assert_eq!(peers(&engine, view, 3), [1]);
+        assert!(peers(&engine, view, 2).is_empty());
     }
 
     #[test]

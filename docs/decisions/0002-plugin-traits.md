@@ -5,21 +5,22 @@ Status: proposed (2026-12-21)
 ## Decision
 
 Everything that varies between deployments is a trait in
-`rustscale-plugin-api`: `AuthProvider`, `Store`, `PolicyEngine`,
-`ExitNodeProvider`, `PostureProvider`, `DerpSource`. The core holds plugins
+`rustscale-plugin-api`: `AuthProvider`, `InteractiveAuth`, `Store`,
+`PolicyEngine`, `ExitNodeProvider`, `PostureProvider`, `DerpSource`. The core holds plugins
 as `Arc<dyn Trait>` in a `Plugins` set built from config at startup.
 
 - All traits share **one crate**, so a plugin author depends on one small,
   versioned surface rather than tracking several.
-- Implementations are **separate crates** (`rustscale-store-memory`, later
-  `rustscale-auth-oidc`, `rustscale-exit-mullvad`, ...), gated by Cargo
-  features on the server binary.
+- Implementations are **separate crates** (`rustscale-store-memory`,
+  `rustscale-auth-oidc`, later `rustscale-exit-mullvad`, ...), gated by
+  Cargo features on the server binary.
 - Traits use `async_trait` because native `async fn` in traits is not
   dyn-compatible on stable Rust. `PolicyEngine` is synchronous on purpose:
   compiling filters must be pure and fast.
 - **Auth is a chain.** Providers are asked in order; the first answer other
-  than `NotHandled` wins; no answer means `Denied`. So OIDC is one provider
-  among several, and an empty chain admits nobody.
+  than `NotHandled` wins. A request that carries credentials nobody handles
+  is `Denied`; one that carries none waits for a browser login
+  ([0005](0005-oidc-login.md)). An empty chain admits nobody.
 
 ## Open: third-party plugins
 

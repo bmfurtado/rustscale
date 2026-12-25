@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rustscale_plugin_api::{
     NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
 };
-use rustscale_types::{AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, User, UserId};
+use rustscale_types::{
+    AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User, UserId,
+    UserProfile,
+};
 
 #[derive(Debug, Default, Clone)]
 struct State {
@@ -112,14 +115,14 @@ impl Store for MemoryStore {
 
     async fn create_user(&self, name: &str) -> PluginResult<User> {
         let mut s = self.lock().await;
-        if s.users.values().any(|u| u.name == name) {
+        if s.users
+            .values()
+            .any(|u| u.provider.is_none() && u.name == name)
+        {
             return Err(PluginError::Conflict(format!("user {name:?} exists")));
         }
         s.next_user += 1;
-        let user = User {
-            id: UserId(s.next_user),
-            name: name.to_owned(),
-        };
+        let user = User::local(UserId(s.next_user), name);
         s.users.insert(user.id, user.clone());
         Ok(user)
     }
@@ -129,13 +132,52 @@ impl Store for MemoryStore {
     }
 
     async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>> {
-        Ok(self
-            .lock()
-            .await
+        let s = self.lock().await;
+        let mut named = s.users.values().filter(|u| u.name == name);
+        if let Some(local) = named.clone().find(|u| u.provider.is_none()) {
+            return Ok(Some(local.clone()));
+        }
+        match (named.next(), named.next()) {
+            (first, None) => Ok(first.cloned()),
+            _ => Err(PluginError::Conflict(format!(
+                "several users are named {name:?}"
+            ))),
+        }
+    }
+
+    async fn user_by_provider_identity(
+        &self,
+        identity: &ProviderIdentity,
+    ) -> PluginResult<Option<User>> {
+        let s = self.lock().await;
+        let found = s
             .users
             .values()
-            .find(|u| u.name == name)
-            .cloned())
+            .find(|u| u.provider.as_ref() == Some(identity));
+        Ok(found.cloned())
+    }
+
+    async fn upsert_provider_user(&self, profile: UserProfile) -> PluginResult<User> {
+        let mut s = self.lock().await;
+        let existing = s
+            .users
+            .values()
+            .find(|u| u.provider.as_ref() == Some(&profile.identity))
+            .map(|u| u.id);
+        let id = existing.unwrap_or_else(|| {
+            s.next_user += 1;
+            UserId(s.next_user)
+        });
+        let user = User {
+            id,
+            name: profile.name,
+            provider: Some(profile.identity),
+            display_name: profile.display_name,
+            email: profile.email,
+            profile_pic_url: profile.profile_pic_url,
+        };
+        s.users.insert(id, user.clone());
+        Ok(user)
     }
 
     async fn list_users(&self) -> PluginResult<Vec<User>> {
@@ -315,6 +357,26 @@ mod tests {
     #[tokio::test]
     async fn users_get_sequential_ids_and_unique_names() {
         suite::users_get_sequential_ids_and_unique_names(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn provider_users_are_matched_only_by_issuer_and_subject() {
+        suite::provider_users_are_matched_only_by_issuer_and_subject(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn provider_user_profile_is_refreshed_on_login() {
+        suite::provider_user_profile_is_refreshed_on_login(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn names_shared_by_provider_users_are_ambiguous() {
+        suite::names_shared_by_provider_users_are_ambiguous(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_first_logins_share_one_user() {
+        suite::concurrent_first_logins_share_one_user(Arc::new(MemoryStore::new())).await;
     }
 
     #[tokio::test]
