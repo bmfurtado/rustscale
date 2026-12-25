@@ -8,7 +8,7 @@
 mod ipalloc;
 mod netmap;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -219,6 +219,14 @@ impl Tailnet {
             AuthDecision::Denied { reason } => return Ok(RegisterOutcome::Denied { reason }),
             AuthDecision::NotHandled => unreachable!("authenticate never returns NotHandled"),
         };
+        // The policy may have changed since the credential was issued.
+        match self.check_tags(&grant.tags) {
+            Ok(()) => {}
+            Err(CoreError::Plugin(PluginError::Invalid(reason))) => {
+                return Ok(RegisterOutcome::Denied { reason });
+            }
+            Err(e) => return Err(e),
+        }
 
         let _guard = self.inner.register_lock.lock().await;
         let hostname = sanitize_hostname(&input.hostname);
@@ -446,6 +454,15 @@ impl Tailnet {
     /// Whether `text` would be accepted by [`Tailnet::set_policy`].
     pub fn check_policy(&self, text: &str) -> CoreResult<()> {
         Ok(self.policy_engine()?.check(text)?)
+    }
+
+    /// Whether the policy in force lets a node carry `tags`. Without a
+    /// policy engine nothing restricts tags.
+    pub fn check_tags(&self, tags: &BTreeSet<String>) -> CoreResult<()> {
+        match &self.plugins.policy {
+            Some(engine) => Ok(engine.check_tags(tags)?),
+            None => Ok(()),
+        }
     }
 
     /// Replaces the policy and has every connected node told what it now

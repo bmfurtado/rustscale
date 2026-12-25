@@ -368,6 +368,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_preauthkey_tags_must_be_defined_by_the_policy() {
+        let app = admin_router(state().await);
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let key = |tag: &str| {
+            call(
+                &app,
+                "POST",
+                "/v1/preauthkeys",
+                Some(json!({"user": "alice", "tags": [tag]})),
+            )
+        };
+
+        // No policy defines tags yet, so any tag is taken.
+        assert_eq!(key("tag:db").await.0, StatusCode::OK);
+
+        let policy = r#"{"tagOwners": {"tag:web": []}, "acls": []}"#;
+        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": policy}))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(key("tag:web").await.0, StatusCode::OK);
+        let (status, body) = key("tag:db").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            "tag:db is not defined in the policy's tagOwners"
+        );
+        // The refused key was not created.
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(keys.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn admin_nodes_list_and_delete() {
         let state = state().await;
         let app = admin_router(state.clone());

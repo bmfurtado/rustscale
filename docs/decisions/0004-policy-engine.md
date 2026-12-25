@@ -53,6 +53,13 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   accepts, the server does not start. It never falls back to the default,
   not even a `deny-all` one: the operator set rules, and starting with
   different ones would hide that they are gone.
+- **A tag has to be defined to be handed out.** With a policy in force,
+  a pre-auth key can only carry tags that `tagOwners` defines. This is
+  checked when the key is created and again when it registers a node, so
+  a key outlived by its tag registers nothing. Tailscale also asks that
+  whoever creates the key owns the tag; rustscale has no such person yet,
+  since every key is made by the administrator, who may apply any tag
+  (#30). Without a policy nothing defines tags and none is refused.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no

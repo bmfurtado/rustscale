@@ -355,3 +355,48 @@ fn a_deny_all_default_isolates_nodes_until_a_policy_is_set() {
         "hello"
     );
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn keys_for_tags_the_policy_does_not_define_register_nothing() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": [], "tag:old": []}, "acls": []}"#)
+        .unwrap();
+
+    // A tag the policy does not define is refused when the key is made.
+    let err = server
+        .create_auth_key("alice", &["--tag", "tag:db"])
+        .unwrap_err();
+    assert!(err.to_string().contains("tag:db is not defined"), "{err}");
+    let web_key = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let old_key = server
+        .create_auth_key("alice", &["--tag", "tag:old"])
+        .unwrap();
+
+    // The policy drops a tag after a key for it was handed out.
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": []}, "acls": []}"#)
+        .unwrap();
+
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    let old = TailscaleNode::start(&net, "old").unwrap();
+    join(&server, &web, &web_key);
+    let up = old
+        .up(&server.login_server(), &old_key, Duration::from_secs(15))
+        .unwrap();
+    assert!(
+        !up.success,
+        "a key for a tag the policy no longer defines was accepted: {}",
+        up.output
+    );
+
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
+    assert_eq!(nodes[0]["hostname"], "web");
+    assert_eq!(nodes[0]["tags"], serde_json::json!(["tag:web"]));
+}
