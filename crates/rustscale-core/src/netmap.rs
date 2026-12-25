@@ -100,7 +100,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         users,
         login_names,
         filter,
-        derp: tailnet.derp_map().await?,
+        derp: tailnet.derp_map_in(&ctx).await?,
         dns: DnsConfig::for_node(config.magic_dns, &config.base_domain),
         base_domain: config.base_domain.clone(),
     }))

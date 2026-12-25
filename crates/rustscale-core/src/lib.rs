@@ -737,10 +737,13 @@ impl Tailnet {
 
     /// The DERP map sent to clients, merged from all configured sources.
     pub async fn derp_map(&self) -> PluginResult<DerpMap> {
-        let ctx = self.ctx();
+        self.derp_map_in(&self.ctx()).await
+    }
+
+    pub(crate) async fn derp_map_in(&self, ctx: &Ctx) -> PluginResult<DerpMap> {
         let mut maps = Vec::with_capacity(self.plugins.derp.len());
         for source in &self.plugins.derp {
-            maps.push(source.derp_map(&ctx).await?);
+            maps.push(source.derp_map(ctx).await?);
         }
         Ok(DerpMap::merge(maps))
     }
