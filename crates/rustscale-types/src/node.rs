@@ -33,7 +33,13 @@ pub struct User {
 pub struct Node {
     pub id: NodeId,
     pub user: UserId,
+    /// The name the device reports for itself, reduced to a DNS label.
+    /// Several nodes may share one.
     pub hostname: String,
+    /// The DNS label this node is known by: its name in MagicDNS is
+    /// `<given_name>.<base domain>`. Unique among all nodes. Follows
+    /// `hostname`, with a numeric suffix when another node has the name.
+    pub given_name: String,
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
     pub disco_key: Option<DiscoKey>,

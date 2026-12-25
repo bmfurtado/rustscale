@@ -186,6 +186,7 @@ mod tests {
             id: NodeId(u64::from(id)),
             user: UserId(user),
             hostname: format!("node-{id}"),
+            given_name: format!("node-{id}"),
             machine_key: MachineKey::from_bytes([id; 32]),
             node_key: NodeKey::from_bytes([id; 32]),
             disco_key: None,

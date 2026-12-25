@@ -9,8 +9,9 @@ device posture checks.
 
 > **Status: pre-alpha.** Official Tailscale clients can register with a
 > pre-auth key, see each other and connect, the server keeps its state in
-> SQLite across restarts, and a Tailscale policy file (`acls`, `groups`,
-> `hosts`, `tagOwners`) decides who may reach what. Grants, SSH rules and
+> SQLite across restarts, a Tailscale policy file (`acls`, `groups`,
+> `hosts`, `tagOwners`) decides who may reach what, and nodes resolve each
+> other by name (MagicDNS). Grants, SSH rules and
 > subnet routes are not there yet, and you have to bring your own DERP
 > relay. Not ready for real use; see
 > [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
@@ -29,6 +30,7 @@ rustscale -c config.toml users create alice
 rustscale -c config.toml preauthkeys create --user alice --reusable
 tailscale up --login-server <server_url> --authkey <key>
 rustscale -c config.toml nodes list
+tailscale ping <name>                  # nodes reach each other by name
 
 # restrict who may reach what; until then every node reaches every other
 # (or none does, with `default = "deny-all"` under `[policy]` in the config)

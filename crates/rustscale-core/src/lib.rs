@@ -5,6 +5,7 @@
 //! nodes are connected, and builds each node's [`NetMap`]. Every change bumps
 //! a generation counter that map streams subscribe to.
 
+pub mod dns;
 mod ipalloc;
 mod netmap;
 
@@ -21,6 +22,7 @@ use rustscale_plugin_api::{
 use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User};
 use tokio::sync::watch;
 
+pub use dns::DnsConfig;
 pub use netmap::NetMap;
 
 /// The plugins a running server uses, chosen from config at startup.
@@ -57,6 +59,8 @@ pub struct CoreConfig {
     pub ipv6_prefix: Ipv6Net,
     /// Domain under which node names live, e.g. `ts.example.com`.
     pub base_domain: String,
+    /// Whether clients are told to resolve node names themselves (MagicDNS).
+    pub magic_dns: bool,
 }
 
 impl Default for CoreConfig {
@@ -65,6 +69,7 @@ impl Default for CoreConfig {
             ipv4_prefix: "100.64.0.0/10".parse().expect("valid"),
             ipv6_prefix: "fd7a:115c:a1e0::/48".parse().expect("valid"),
             base_domain: "rustscale.internal".into(),
+            magic_dns: true,
         }
     }
 }
@@ -221,9 +226,11 @@ impl Tailnet {
         };
 
         let _guard = self.inner.register_lock.lock().await;
-        let hostname = sanitize_hostname(&input.hostname);
+        let hostname = dns::sanitize_hostname(&input.hostname);
+        let taken = store.list_nodes().await?;
         let node = match store.node_by_machine_key(&input.machine_key).await? {
             Some(mut node) => {
+                node.given_name = dns::given_name_for(&hostname, Some(&node), &taken);
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
@@ -234,7 +241,6 @@ impl Tailnet {
                 node
             }
             None => {
-                let taken = store.list_nodes().await?;
                 let ipv4 = ipalloc::next_v4(self.inner.config.ipv4_prefix, &taken)
                     .ok_or(CoreError::AddressesExhausted)?;
                 let ipv6 = ipalloc::next_v6(self.inner.config.ipv6_prefix, &taken)
@@ -242,6 +248,7 @@ impl Tailnet {
                 store
                     .create_node(NewNode {
                         user: grant.user,
+                        given_name: dns::given_name_for(&hostname, None, &taken),
                         hostname,
                         machine_key: input.machine_key,
                         node_key: input.node_key,
@@ -259,7 +266,7 @@ impl Tailnet {
             }
         };
         drop(_guard);
-        tracing::info!(node = node.id.0, hostname = %node.hostname, "node registered");
+        tracing::info!(node = node.id.0, name = %node.given_name, "node registered");
         self.notify_changed();
         let user = self.user_of(&node).await?;
         Ok(RegisterOutcome::Authorized {
@@ -301,7 +308,8 @@ impl Tailnet {
     }
 
     /// Record what a client reported in a map request. Notifies peers only
-    /// if something they would see changed.
+    /// if something they would see changed. A node whose device was given
+    /// a new hostname is renamed to match.
     pub async fn update_endpoints(
         &self,
         node: NodeId,
@@ -320,6 +328,26 @@ impl Tailnet {
         if hostinfo.is_some() {
             current.hostinfo = hostinfo;
         }
+        let reported = current
+            .hostinfo
+            .as_ref()
+            .and_then(|h| h.get("Hostname"))
+            .and_then(|h| h.as_str())
+            .filter(|h| !h.is_empty())
+            .map(dns::sanitize_hostname);
+        // Names are chosen under the lock registration holds, so two
+        // nodes cannot pick the same one at once.
+        let _naming = match reported {
+            Some(hostname) if hostname != current.hostname => {
+                let guard = self.inner.register_lock.lock().await;
+                let taken = self.store().list_nodes().await?;
+                current.given_name = dns::given_name_for(&hostname, Some(&current), &taken);
+                current.hostname = hostname;
+                tracing::info!(node = node.0, name = %current.given_name, "node renamed");
+                Some(guard)
+            }
+            _ => None,
+        };
         if current != before {
             self.store().update_node(current).await?;
             self.notify_changed();
@@ -480,22 +508,6 @@ pub struct Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.tailnet.disconnect(self.node);
-    }
-}
-
-/// Lowercase DNS label: letters, digits and hyphens, at most 63 characters.
-fn sanitize_hostname(raw: &str) -> String {
-    let label: String = raw
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let label = label.trim_matches('-');
-    let label: String = label.chars().take(63).collect();
-    if label.is_empty() {
-        "node".into()
-    } else {
-        label
     }
 }
 

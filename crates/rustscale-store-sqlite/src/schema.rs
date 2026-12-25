@@ -56,6 +56,18 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         id   INTEGER PRIMARY KEY CHECK (id = 1),
         text TEXT NOT NULL
     ) STRICT;",
+    // 3: the DNS label each node is known by, unique among nodes. Nodes
+    // from before keep their hostname; where several share one, the
+    // oldest keeps it and the others get their id appended, which no
+    // other row can have produced unless a node's hostname already was
+    // another's hostname followed by that node's id. The index then
+    // refuses the migration instead of leaving two nodes with one name.
+    "ALTER TABLE nodes ADD COLUMN given_name TEXT NOT NULL DEFAULT '';
+    UPDATE nodes SET given_name = hostname
+        WHERE id IN (SELECT min(id) FROM nodes GROUP BY hostname);
+    UPDATE nodes SET given_name = substr(hostname, 1, 43) || '-' || id
+        WHERE given_name = '';
+    CREATE UNIQUE INDEX nodes_by_given_name ON nodes(given_name);",
 ];
 
 fn version(conn: &Connection) -> PluginResult<usize> {
@@ -136,6 +148,49 @@ mod tests {
             .unwrap();
         assert!(
             conn.execute("INSERT INTO policy (id, text) VALUES (2, '{}')", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn nodes_from_before_given_names_get_unique_ones() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..2]).unwrap();
+        conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
+            .unwrap();
+        let long = "x".repeat(63);
+        for (key, hostname) in [
+            (1u8, "laptop"),
+            (2, "phone"),
+            (3, "laptop"),
+            (4, &long),
+            (5, &long),
+        ] {
+            conn.execute(
+                "INSERT INTO nodes (user_id, hostname, machine_key, node_key, tags, endpoints, \
+                 ephemeral, created_at) VALUES (1, ?1, ?2, ?2, '[]', '[]', 0, 0)",
+                rusqlite::params![hostname, [key; 32]],
+            )
+            .unwrap();
+        }
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT given_name FROM nodes ORDER BY id")
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        // The oldest node of a hostname keeps it; later ones get their id,
+        // and the result still fits a DNS label.
+        let shortened = format!("{}-5", "x".repeat(43));
+        assert_eq!(names, ["laptop", "phone", "laptop-3", &long, &shortened]);
+        assert!(names.iter().all(|n| n.len() <= 63));
+        // From here on the database refuses a second node of the same name.
+        assert!(
+            conn.execute("UPDATE nodes SET given_name = 'phone' WHERE id = 1", [])
                 .is_err()
         );
     }

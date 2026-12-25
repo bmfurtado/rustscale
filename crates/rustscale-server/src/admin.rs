@@ -42,6 +42,8 @@ pub struct CreateUser {
 pub struct Node {
     pub id: u64,
     pub hostname: String,
+    /// The node's name in MagicDNS, under the base domain.
+    pub name: String,
     pub user: String,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
@@ -286,6 +288,7 @@ async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
                 ephemeral: n.ephemeral,
                 online: state.tailnet.is_online(n.id),
                 created_at: format_time(n.created_at),
+                name: n.given_name,
                 hostname: n.hostname,
             })
             .collect(),

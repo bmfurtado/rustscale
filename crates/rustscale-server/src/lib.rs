@@ -64,6 +64,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         ipv4_prefix: config.prefixes.v4,
         ipv6_prefix: config.prefixes.v6,
         base_domain: config.dns.base_domain.clone(),
+        magic_dns: config.dns.magic_dns,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -389,6 +390,7 @@ mod tests {
 
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes[0]["hostname"], "laptop");
+        assert_eq!(nodes[0]["name"], "laptop");
         assert_eq!(nodes[0]["user"], "alice");
         assert_eq!(nodes[0]["ipv4"], "100.64.0.1");
         assert_eq!(nodes[0]["online"], false);

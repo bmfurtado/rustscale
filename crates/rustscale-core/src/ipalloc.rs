@@ -50,6 +50,7 @@ mod tests {
             id: NodeId(1),
             user: UserId(1),
             hostname: "n".into(),
+            given_name: "n".into(),
             machine_key: MachineKey::from_bytes([0; 32]),
             node_key: NodeKey::from_bytes([0; 32]),
             disco_key: None,

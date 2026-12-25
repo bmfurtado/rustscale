@@ -3,7 +3,7 @@
 use rustscale_plugin_api::TailnetView;
 use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User};
 
-use crate::{CoreResult, Tailnet};
+use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
 /// A node's view of the tailnet at one moment.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +17,15 @@ pub struct NetMap {
     pub filter: Vec<FilterRule>,
     pub derp: DerpMap,
     pub base_domain: String,
+    pub dns: DnsConfig,
+}
+
+impl NetMap {
+    /// The fully qualified name of `node`, which is this map's node or
+    /// one of its peers, without a trailing dot.
+    pub fn fqdn(&self, node: &Node) -> String {
+        dns::fqdn(node, &self.base_domain)
+    }
 }
 
 pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<NetMap>> {
@@ -68,6 +77,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         return Ok(None);
     };
 
+    let config = tailnet.config();
     Ok(Some(NetMap {
         node,
         user,
@@ -75,6 +85,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         users,
         filter,
         derp: tailnet.derp_map().await?,
-        base_domain: tailnet.config().base_domain.clone(),
+        dns: DnsConfig::for_node(config.magic_dns, &config.base_domain),
+        base_domain: config.base_domain.clone(),
     }))
 }

@@ -115,6 +115,49 @@ impl TailscaleNode {
         serde_json::from_str(&text).context("parsing tailscale status --json")
     }
 
+    /// `tailscale dns status --json`: the DNS settings the client took
+    /// from the control server.
+    pub fn dns_status(&self) -> anyhow::Result<serde_json::Value> {
+        let text = self
+            .container
+            .exec_ok(&["tailscale", "dns", "status", "--json"])?;
+        serde_json::from_str(&text).context("parsing tailscale dns status --json")
+    }
+
+    /// Ask this node's own resolver (the one behind 100.100.100.100) for
+    /// the IPv4 addresses of `name`. A name that does not exist gives an
+    /// empty list; any other failure to answer is an error.
+    pub fn resolve(&self, name: &str) -> anyhow::Result<Vec<String>> {
+        let out = self
+            .container
+            .exec_ok(&["tailscale", "dns", "query", name, "a"])?;
+        // The command prints a response code and a table of answers,
+        // whose last column is the address.
+        let code = out
+            .lines()
+            .find_map(|l| l.strip_prefix("Response code:"))
+            .map(str::trim)
+            .with_context(|| format!("no response code in dns query output:\n{out}"))?;
+        match code {
+            "RCodeSuccess" => Ok(out
+                .lines()
+                .filter(|l| l.split_whitespace().any(|w| w == "TypeA"))
+                .filter_map(|l| l.split_whitespace().last())
+                .map(str::to_owned)
+                .collect()),
+            "RCodeNameError" => Ok(Vec::new()),
+            other => bail!("{} could not resolve {name}: {other}", self.hostname),
+        }
+    }
+
+    /// Give the device another hostname, as `tailscale set --hostname`.
+    pub fn set_hostname(&self, hostname: &str) -> anyhow::Result<()> {
+        let flag = format!("--hostname={hostname}");
+        self.container
+            .exec_ok(&["tailscale", "set", &flag])
+            .map(drop)
+    }
+
     /// This node's first Tailscale IPv4 address.
     pub fn ipv4(&self) -> anyhow::Result<String> {
         Ok(self
