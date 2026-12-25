@@ -9,11 +9,12 @@ device posture checks.
 
 > **Status: pre-alpha.** Official Tailscale clients can register with a
 > pre-auth key or by logging in through an OpenID Connect provider, see
-> each other and connect, and the server keeps its state in SQLite across
-> restarts. There is no access policy yet (every node can
-> reach every other), and you have to bring your own DERP relay. Not ready
-> for real use; see [`conformance/manifest.toml`](conformance/manifest.toml)
-> for what works.
+> each other and connect, the server keeps its state in SQLite across
+> restarts, and a Tailscale policy file (`acls`, `groups`, `hosts`,
+> `tagOwners`) decides who may reach what. Grants, SSH rules and subnet
+> routes are not there yet, and you have to bring your own DERP relay. Not
+> ready for real use; see
+> [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 
@@ -29,7 +30,16 @@ rustscale -c config.toml users create alice
 rustscale -c config.toml preauthkeys create --user alice --reusable
 tailscale up --login-server <server_url> --authkey <key>
 rustscale -c config.toml nodes list
+
+# restrict who may reach what; until then every node reaches every other
+# (or none does, with `default = "deny-all"` under `[policy]` in the config)
+rustscale policy check --file policy.hujson
+rustscale -c config.toml policy set --file policy.hujson
 ```
+
+The policy file is in [Tailscale's format](https://tailscale.com/kb/1337/policy-syntax).
+A user is written with an `@`: `alice@example.com`, or `alice@` for the
+user `alice`.
 
 To log in through a browser instead of a key, fill in the `[oidc]` section
 of the config and run `tailscale up --login-server <server_url>`. The
@@ -49,10 +59,11 @@ a `rustscale nodes register` command for an administrator to run.
 | `crates/rustscale-store-memory` | In-memory `Store` plugin, for tests |
 | `crates/rustscale-auth-preauth` | Pre-auth key `AuthProvider` plugin |
 | `crates/rustscale-auth-oidc` | OpenID Connect `InteractiveAuth` plugin |
+| `crates/rustscale-policy` | Policy file parser and packet-filter compiler, and the `PolicyEngine` plugin built on them |
 | `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
 | `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a DERP relay and a Dex identity provider in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
-| `xtask` | `cargo xtask conformance`: checks the manifest |
+| `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
 | `docs/decisions` | Design decisions and their reasons |
 | `AGENTS.md` | Rules for coding agents writing or reviewing changes |
 

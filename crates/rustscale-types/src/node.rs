@@ -51,6 +51,19 @@ impl User {
             profile_pic_url: None,
         }
     }
+
+    /// The account this user is known by: to peers (`tailscale whois`,
+    /// `Tailscale-User-Login`), in listings and in the access policy, all
+    /// of which decide things on it. For a user from an identity provider
+    /// it is the email the provider vouched for, else the provider id;
+    /// never [`name`](Self::name), which they chose at the provider and
+    /// which may equal a local user's or another provider user's.
+    pub fn login_name(&self) -> &str {
+        self.email
+            .as_deref()
+            .or(self.provider_id.as_deref())
+            .unwrap_or(&self.name)
+    }
 }
 
 /// What an identity provider says about a user at login. Stored on the

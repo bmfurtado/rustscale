@@ -1,6 +1,6 @@
 # 0003: SQLite storage through rusqlite, one crate per database
 
-Status: proposed (2026-12-21)
+Status: accepted (2026-12-21)
 
 ## Decision
 

@@ -212,7 +212,7 @@ async fn register(
                 } else {
                     String::new()
                 },
-                login_name: login_name(&user).to_owned(),
+                login_name: user.login_name().to_owned(),
                 display_name: display_name(&user).to_owned(),
             },
             machine_authorized: true,
@@ -456,7 +456,7 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
             .iter()
             .map(|u| tailcfg::UserProfile {
                 id: u.id.0,
-                login_name: login_name(u).to_owned(),
+                login_name: u.login_name().to_owned(),
                 display_name: display_name(u).to_owned(),
                 profile_pic_url: u.profile_pic_url.clone().unwrap_or_default(),
             })
@@ -464,18 +464,6 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         control_time: Some(SystemTime::now()),
         ..Default::default()
     }
-}
-
-/// What clients show as the account, and what `tailscale whois` and
-/// `Tailscale-User-Login` report, so services decide access on it. For a
-/// user from an identity provider it is the email the provider vouched
-/// for, else the provider id. Never their name: they chose that at the
-/// provider and it may equal a local user's or another provider user's.
-pub(crate) fn login_name(user: &rustscale_types::User) -> &str {
-    user.email
-        .as_deref()
-        .or(user.provider_id.as_deref())
-        .unwrap_or(&user.name)
 }
 
 fn display_name(user: &rustscale_types::User) -> &str {
@@ -565,18 +553,19 @@ fn derp_map(map: &rustscale_types::DerpMap) -> tailcfg::DerpMap {
 
 fn filter_rule(rule: &rustscale_types::FilterRule) -> tailcfg::FilterRule {
     tailcfg::FilterRule {
-        src_ips: rule.sources.iter().map(ToString::to_string).collect(),
+        src_ips: rule.src_ips.clone(),
         dst_ports: rule
-            .destinations
+            .dst_ports
             .iter()
-            .map(|(net, ports)| tailcfg::NetPortRange {
-                ip: net.to_string(),
+            .map(|dst| tailcfg::NetPortRange {
+                ip: dst.ip.clone(),
                 ports: tailcfg::PortRange {
-                    first: ports.first,
-                    last: ports.last,
+                    first: dst.ports.first,
+                    last: dst.ports.last,
                 },
             })
             .collect(),
+        ip_proto: rule.ip_proto.iter().map(|p| i32::from(*p)).collect(),
     }
 }
 

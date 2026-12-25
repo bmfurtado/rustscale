@@ -40,7 +40,9 @@ with `rustscale nodes register`.
   that user. Peers are shown a provider user's verified e-mail as the
   login name, or the provider id when there is none, never the name the
   user chose at the provider, because services behind `tailscale serve`
-  decide access on the login name. Matching on e-mail would hand an account to whoever controls
+  decide access on the login name. The access policy names a provider
+  user the same way, so `alice@` in a policy is the local user `alice`
+  and never a provider user who chose that name. Matching on e-mail would hand an account to whoever controls
   that address at the provider later.
 - **Signing in does not add the device; confirming does.** After the
   provider redirects back, the user sees which device is about to join and

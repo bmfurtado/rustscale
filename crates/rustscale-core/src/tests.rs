@@ -271,8 +271,7 @@ async fn netmap_lists_peers_with_online_state_and_allows_all_without_policy() {
     let map = net.netmap(a.id).await.unwrap().unwrap();
     assert_eq!(map.peers.len(), 1);
     assert_eq!((map.peers[0].0.id, map.peers[0].1), (b.id, false));
-    assert_eq!(map.filter.len(), 1);
-    assert_eq!(map.filter[0].sources.len(), 2);
+    assert_eq!(map.filter, [rustscale_types::FilterRule::allow_all()]);
 
     let conn = net.connect(b.id);
     assert!(net.netmap(a.id).await.unwrap().unwrap().peers[0].1);
@@ -641,4 +640,152 @@ async fn an_expired_node_must_log_in_again_and_is_cut_off_meanwhile() {
     assert_eq!(renewed.node_key, NodeKey::from_bytes([8; 32]));
     assert!(renewed.key_expiry.unwrap() > SystemTime::now());
     assert_eq!(net.netmap(peer.id).await.unwrap().unwrap().peers.len(), 1);
+}
+
+/// A policy engine with a two-word language: `open` lets everyone see
+/// everyone, `closed` isolates every node, anything else is refused.
+#[derive(Debug, Default)]
+struct WordPolicy {
+    closed: Mutex<bool>,
+}
+
+impl PolicyEngine for WordPolicy {
+    fn name(&self) -> &'static str {
+        "test-word"
+    }
+
+    fn check(&self, text: &str) -> PluginResult<()> {
+        match text {
+            "open" | "closed" => Ok(()),
+            other => Err(PluginError::Invalid(format!("unknown word {other:?}"))),
+        }
+    }
+
+    fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
+        if let Some(text) = text {
+            self.check(text)?;
+        }
+        *self.closed.lock().unwrap() = text == Some("closed");
+        Ok(())
+    }
+
+    fn filter_for(
+        &self,
+        _: rustscale_plugin_api::TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+        Ok(Vec::new())
+    }
+
+    fn visible_peers(
+        &self,
+        view: rustscale_plugin_api::TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<NodeId>> {
+        if *self.closed.lock().unwrap() {
+            return Ok(Vec::new());
+        }
+        Ok(view
+            .nodes
+            .iter()
+            .map(|n| n.id)
+            .filter(|id| *id != node)
+            .collect())
+    }
+}
+
+async fn tailnet_with_policy_engine(store: Arc<MemoryStore>) -> Tailnet {
+    let user = store.create_user("alice").await.unwrap();
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user.id),
+    }));
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    Tailnet::new(plugins)
+}
+
+#[tokio::test]
+async fn setting_a_policy_stores_it_applies_it_and_wakes_streams() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    assert_eq!(net.policy().await.unwrap(), None);
+    assert_eq!(net.netmap(a.id).await.unwrap().unwrap().peers.len(), 1);
+
+    let mut changes = net.subscribe();
+    changes.borrow_and_update();
+    net.set_policy("closed").await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    assert_eq!(net.policy().await.unwrap().as_deref(), Some("closed"));
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some("closed"));
+    assert!(net.netmap(a.id).await.unwrap().unwrap().peers.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_policy_changes_nothing() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    net.set_policy("closed").await.unwrap();
+
+    let mut changes = net.subscribe();
+    changes.borrow_and_update();
+    assert!(net.check_policy("open").is_ok());
+    assert!(net.check_policy("ajar").is_err());
+    let err = net.set_policy("ajar").await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Plugin(PluginError::Invalid(m)) if m.contains("ajar")),
+        "{err}"
+    );
+    assert!(!changes.has_changed().unwrap());
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some("closed"));
+    assert!(net.netmap(a.id).await.unwrap().unwrap().peers.is_empty());
+}
+
+#[tokio::test]
+async fn the_stored_policy_is_enforced_after_a_restart() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    net.set_policy("closed").await.unwrap();
+
+    // A new process: same store, fresh engine.
+    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let restarted = Tailnet::new(plugins);
+    restarted.load_policy().await.unwrap();
+    assert!(
+        restarted
+            .netmap(a.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .peers
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn startup_fails_on_a_stored_policy_that_cannot_be_enforced() {
+    let store = Arc::new(MemoryStore::new());
+    store.set_policy(Some("ajar")).await.unwrap();
+
+    // The engine no longer accepts what is stored.
+    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    assert!(Tailnet::new(plugins).load_policy().await.is_err());
+
+    // There is no engine at all.
+    let without_engine = Tailnet::new(Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>));
+    assert!(without_engine.load_policy().await.is_err());
+    assert!(without_engine.set_policy("open").await.is_err());
+    assert!(without_engine.check_policy("open").is_err());
+
+    // Nothing stored and no engine is the plain allow-all server.
+    let empty = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    empty.load_policy().await.unwrap();
 }

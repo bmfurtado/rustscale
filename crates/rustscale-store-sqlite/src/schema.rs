@@ -50,7 +50,13 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         created_at  INTEGER NOT NULL,
         expires_at  INTEGER
     ) STRICT;",
-    // 2: users from an identity provider. They are identified by
+    // 2: the tailnet policy file. At most one row; no row means no policy
+    // has been set.
+    "CREATE TABLE policy (
+        id   INTEGER PRIMARY KEY CHECK (id = 1),
+        text TEXT NOT NULL
+    ) STRICT;",
+    // 3: users from an identity provider. They are identified by
     // provider_id, so names are unique among local users only. SQLite
     // cannot drop the UNIQUE on users.name in place: the table is rebuilt,
     // keeping every id and the AUTOINCREMENT counter.
@@ -148,7 +154,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
-        assert_eq!(tables(&conn), ["auth_keys", "nodes", "users"]);
+        assert_eq!(tables(&conn), ["auth_keys", "nodes", "policy", "users"]);
         // Running again changes nothing (and would fail on CREATE TABLE if it did).
         migrate(&mut conn, MIGRATIONS).unwrap();
 
@@ -158,6 +164,28 @@ mod tests {
         migrate(&mut conn, &next).unwrap();
         assert_eq!(version(&conn).unwrap(), next.len());
         assert!(tables(&conn).contains(&"extra".to_owned()));
+    }
+
+    #[test]
+    fn an_older_database_is_upgraded_and_keeps_its_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..1]).unwrap();
+        conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
+            .unwrap();
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
+        let name: String = conn
+            .query_row("SELECT name FROM users", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "alice");
+        // The policy table arrived empty and holds at most one row.
+        conn.execute("INSERT INTO policy (id, text) VALUES (1, '{}')", [])
+            .unwrap();
+        assert!(
+            conn.execute("INSERT INTO policy (id, text) VALUES (2, '{}')", [])
+                .is_err()
+        );
     }
 
     #[test]
@@ -175,9 +203,10 @@ mod tests {
     fn user_table_rebuild_keeps_rows_references_and_id_counter() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        migrate(&mut conn, &MIGRATIONS[..1]).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..2]).unwrap();
         conn.execute_batch(
-            "INSERT INTO users (name) VALUES ('alice'), ('bob'), ('carol');
+            "INSERT INTO policy (id, text) VALUES (1, 'the policy');
+             INSERT INTO users (name) VALUES ('alice'), ('bob'), ('carol');
              INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used,
                                     tags, created_at) VALUES ('p', zeroblob(32), 2, 0, 0, 0, '[]', 0);
              INSERT INTO nodes (user_id, hostname, machine_key, node_key, tags, endpoints,
@@ -201,7 +230,11 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(names, [(1, "alice".to_owned()), (2, "bob".to_owned())]);
-        assert_eq!(tables(&conn), ["auth_keys", "nodes", "users"]);
+        let policy: String = conn
+            .query_row("SELECT text FROM policy", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(policy, "the policy");
+        assert_eq!(tables(&conn), ["auth_keys", "nodes", "policy", "users"]);
         conn.execute("INSERT INTO users (name) VALUES ('dave')", [])
             .unwrap();
         assert_eq!(conn.last_insert_rowid(), 4);

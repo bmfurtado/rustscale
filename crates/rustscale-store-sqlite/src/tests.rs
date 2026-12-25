@@ -69,6 +69,11 @@ async fn concurrent_use_of_a_key_has_one_winner() {
 }
 
 #[tokio::test]
+async fn policy_text_is_kept_verbatim() {
+    suite::policy_text_is_kept_verbatim(&store()).await;
+}
+
+#[tokio::test]
 async fn state_survives_reopening_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db.sqlite");
@@ -89,11 +94,16 @@ async fn state_survives_reopening_the_file() {
         .await
         .unwrap();
     assert!(store.mark_auth_key_used(key.id).await.unwrap());
+    store.set_policy(Some("{ \"acls\": [] }")).await.unwrap();
     drop(store);
 
     let store = SqliteStore::open(&path).unwrap();
     assert_eq!(store.list_users().await.unwrap(), vec![alice.clone()]);
     assert_eq!(store.list_nodes().await.unwrap(), vec![node]);
+    assert_eq!(
+        store.policy().await.unwrap().as_deref(),
+        Some("{ \"acls\": [] }")
+    );
     // A spent key stays spent, and ids keep counting from where they were.
     assert!(!store.mark_auth_key_used(key.id).await.unwrap());
     let next = store

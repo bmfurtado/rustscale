@@ -44,6 +44,8 @@ pub struct Config {
     /// to run `rustscale nodes register`.
     #[serde(default)]
     pub oidc: Option<OidcConfig>,
+    #[serde(default)]
+    pub policy: PolicyConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -192,7 +194,29 @@ fn yes() -> bool {
     true
 }
 
-/// Address ranges nodes are allocated from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// What nodes may do while no policy has been set. Once one is set
+    /// (`rustscale policy set`), only that policy counts.
+    #[serde(default)]
+    pub default: DefaultPolicy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DefaultPolicy {
+    /// Every node can reach every other node.
+    #[default]
+    AllowAll,
+    /// Nodes can reach nothing and see no peers.
+    DenyAll,
+}
+
+/// Address ranges nodes are allocated from. They have to lie inside the
+/// ranges Tailscale itself uses (100.64.0.0/10 and fd7a:115c:a1e0::/48):
+/// clients treat only those as tailnet addresses, and `*` in a policy
+/// means exactly those ranges.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prefixes {
@@ -208,6 +232,26 @@ impl Default for Prefixes {
             v4: default_v4(),
             v6: default_v6(),
         }
+    }
+}
+
+impl Prefixes {
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            default_v4().contains(&self.v4),
+            "prefixes.v4 = {} is outside {}, the only IPv4 range Tailscale clients \
+             accept as tailnet addresses",
+            self.v4,
+            default_v4()
+        );
+        anyhow::ensure!(
+            default_v6().contains(&self.v6),
+            "prefixes.v6 = {} is outside {}, the only IPv6 range Tailscale clients \
+             accept as tailnet addresses",
+            self.v6,
+            default_v6()
+        );
+        Ok(())
     }
 }
 
@@ -288,7 +332,9 @@ fn default_base_domain() -> String {
 
 impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
-        Ok(toml::from_str(text)?)
+        let config: Self = toml::from_str(text)?;
+        config.prefixes.validate()?;
+        Ok(config)
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -312,6 +358,7 @@ mod tests {
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
         assert!(cfg.derp.regions.is_empty());
+        assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
         assert_eq!(cfg.node.expiry.0, Some(Duration::from_secs(180 * 86_400)));
         assert_eq!(cfg.oidc, None);
     }
@@ -418,6 +465,24 @@ mod tests {
     }
 
     #[test]
+    fn default_policy_is_allow_all_or_deny_all() {
+        let with = |value: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://ts.example.com\"\n[policy]\ndefault = \"{value}\""
+            ))
+        };
+        assert_eq!(
+            with("deny-all").unwrap().policy.default,
+            DefaultPolicy::DenyAll
+        );
+        assert_eq!(
+            with("allow-all").unwrap().policy.default,
+            DefaultPolicy::AllowAll
+        );
+        assert!(with("allow").is_err());
+    }
+
+    #[test]
     fn full_config_parses() {
         let cfg = Config::from_toml(
             r#"
@@ -453,6 +518,22 @@ mod tests {
         assert_eq!(cfg.prefixes.v4.to_string(), "100.80.0.0/16");
         assert_eq!(cfg.prefixes.v6, default_v6());
         assert_eq!(cfg.dns.base_domain, "ts.example.com");
+    }
+
+    #[test]
+    fn prefixes_outside_the_tailscale_ranges_are_refused() {
+        let with = |prefixes: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://ts.example.com\"\n[prefixes]\n{prefixes}"
+            ))
+        };
+        let v4 = with(r#"v4 = "10.0.0.0/8""#).unwrap_err().to_string();
+        assert!(v4.contains("prefixes.v4 = 10.0.0.0/8"), "{v4}");
+        // Wider than the range is outside it too.
+        assert!(with(r#"v4 = "100.0.0.0/8""#).is_err());
+        let v6 = with(r#"v6 = "fd00::/8""#).unwrap_err().to_string();
+        assert!(v6.contains("prefixes.v6 = fd00::/8"), "{v6}");
+        assert!(with("v4 = \"100.100.0.0/16\"\nv6 = \"fd7a:115c:a1e0:ab12::/64\"").is_ok());
     }
 
     #[test]

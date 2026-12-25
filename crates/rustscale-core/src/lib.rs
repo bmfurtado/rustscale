@@ -154,6 +154,9 @@ struct Inner {
     config: CoreConfig,
     /// Serialises registrations so address allocation cannot race.
     register_lock: tokio::sync::Mutex<()>,
+    /// Serialises policy changes so the store and the engine agree on
+    /// which one came last.
+    policy_lock: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
@@ -178,6 +181,7 @@ impl Tailnet {
             inner: Arc::new(Inner {
                 config,
                 register_lock: tokio::sync::Mutex::new(()),
+                policy_lock: tokio::sync::Mutex::new(()),
                 changes,
                 connections: Mutex::new(HashMap::new()),
                 pending: Pending::default(),
@@ -639,6 +643,54 @@ impl Tailnet {
             maps.push(source.derp_map().await?);
         }
         Ok(DerpMap::merge(maps))
+    }
+
+    fn policy_engine(&self) -> PluginResult<&dyn PolicyEngine> {
+        self.plugins
+            .policy
+            .as_deref()
+            .ok_or_else(|| PluginError::Invalid("this server has no policy engine".into()))
+    }
+
+    /// Hands the stored policy to the policy engine. Call once at startup,
+    /// before serving. Fails if the stored policy is not one the engine
+    /// accepts, so a server never runs more open than its policy says.
+    pub async fn load_policy(&self) -> CoreResult<()> {
+        let _guard = self.inner.policy_lock.lock().await;
+        let stored = self.store().policy().await?;
+        match (&self.plugins.policy, stored) {
+            (Some(engine), stored) => Ok(engine.set_policy(stored.as_deref())?),
+            (None, None) => Ok(()),
+            (None, Some(_)) => Err(PluginError::Invalid(
+                "a policy is stored but this server has no policy engine to enforce it".into(),
+            )
+            .into()),
+        }
+    }
+
+    /// The policy file in force, as it was submitted.
+    pub async fn policy(&self) -> CoreResult<Option<String>> {
+        Ok(self.store().policy().await?)
+    }
+
+    /// Whether `text` would be accepted by [`Tailnet::set_policy`].
+    pub fn check_policy(&self, text: &str) -> CoreResult<()> {
+        Ok(self.policy_engine()?.check(text)?)
+    }
+
+    /// Replaces the policy and has every connected node told what it now
+    /// may reach. A policy the engine refuses changes nothing.
+    pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
+        let engine = self.policy_engine()?;
+        let _guard = self.inner.policy_lock.lock().await;
+        engine.check(text)?;
+        // Stored first: if that fails the engine keeps enforcing what the
+        // store still holds.
+        self.store().set_policy(Some(text)).await?;
+        engine.set_policy(Some(text))?;
+        self.notify_changed();
+        tracing::info!(bytes = text.len(), "policy replaced");
+        Ok(())
     }
 
     /// Everything node `id` should currently be told, or `None` if the

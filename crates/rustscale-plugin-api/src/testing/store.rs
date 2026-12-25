@@ -375,3 +375,24 @@ pub async fn concurrent_use_of_a_key_has_one_winner(store: Arc<dyn Store>) {
     }
     assert_eq!(winners, 1);
 }
+
+pub async fn policy_text_is_kept_verbatim(store: &dyn Store) {
+    assert_eq!(store.policy().await.unwrap(), None);
+
+    let first = "{\n  // who may reach what\n  \"acls\": [],\n}\n";
+    store.set_policy(Some(first)).await.unwrap();
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some(first));
+
+    // Setting again replaces; non-ASCII and empty text are kept as given.
+    let second = "{ /* caf\u{e9} \u{2615} */ }";
+    store.set_policy(Some(second)).await.unwrap();
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some(second));
+    store.set_policy(Some("")).await.unwrap();
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some(""));
+
+    store.set_policy(None).await.unwrap();
+    assert_eq!(store.policy().await.unwrap(), None);
+    // Clearing twice is not an error.
+    store.set_policy(None).await.unwrap();
+    assert_eq!(store.policy().await.unwrap(), None);
+}

@@ -23,6 +23,16 @@ equivalent. Five layers check this.
 5. **Test quality.** `cargo-mutants` on core and policy crates, so tests
    written alongside the code are shown to check behaviour. Planned (#7).
 
+The policy engine has a stronger reference than Headscale: captures from
+Tailscale's hosted control plane, in
+`crates/rustscale-policy/testdata/tailscale/` (see the README there).
+`tests/tailscale_captures.rs` runs every one and requires the same packet
+filter, the same peer list, and for a rejected policy the same error
+message. A capture that does not match has to be listed in `KNOWN_GAPS`
+with the reason, and the test fails once a listed capture matches, so the
+list only ever shrinks. Behaviour the captures do not reach is unit-tested
+next to the code and says so.
+
 Plugins of the same kind are held to one behaviour by shared suites in
 `rustscale_plugin_api::testing`. Every `Store` backend calls each function
 of `testing::store` from a test of its own; add new store behaviour there,

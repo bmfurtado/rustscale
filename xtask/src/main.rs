@@ -57,6 +57,8 @@ const SOURCES: &[&str] = &[
     "rustscale",
 ];
 
+mod captures;
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -70,7 +72,16 @@ fn main() -> anyhow::Result<()> {
             };
             conformance(&workspace_root(), markdown.as_deref())
         }
-        _ => bail!("usage: cargo xtask conformance [--markdown <path>]"),
+        Some("import-captures") => {
+            let dir = args
+                .get(1)
+                .context("import-captures needs the path of Headscale's policy testdata")?;
+            captures::import(&workspace_root(), Path::new(dir))
+        }
+        _ => bail!(
+            "usage: cargo xtask conformance [--markdown <path>]\n       \
+             cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata"
+        ),
     }
 }
 

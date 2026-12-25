@@ -2254,6 +2254,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustscale-policy"
+version = "0.0.1"
+dependencies = [
+ "ipnet",
+ "rustscale-plugin-api",
+ "rustscale-types",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rustscale-server"
 version = "0.0.1"
 dependencies = [
@@ -2274,6 +2287,7 @@ dependencies = [
  "rustscale-harness",
  "rustscale-noise",
  "rustscale-plugin-api",
+ "rustscale-policy",
  "rustscale-store-memory",
  "rustscale-store-sqlite",
  "rustscale-types",
@@ -2319,7 +2333,6 @@ dependencies = [
 name = "rustscale-types"
 version = "0.0.1"
 dependencies = [
- "ipnet",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3436,7 +3449,10 @@ name = "xtask"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "rustscale-policy",
+ "ruzstd",
  "serde",
+ "serde_json",
  "toml",
 ]
 

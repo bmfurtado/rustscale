@@ -21,6 +21,7 @@ use rustscale_auth_preauth::PreAuthKeys;
 use rustscale_core::{CoreConfig, Plugins, Tailnet};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{StaticDerpSource, Store};
+use rustscale_policy::AclPolicyEngine;
 use rustscale_store_memory::MemoryStore;
 use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::DerpMap;
@@ -49,9 +50,9 @@ impl AppState {
     }
 }
 
-/// Build the tailnet from config by instantiating the selected plugins.
-/// With OIDC configured this contacts the provider, and fails if it
-/// cannot be reached.
+/// Build the tailnet from config by instantiating the selected plugins,
+/// and put the stored policy in force. With OIDC configured this contacts
+/// the provider, and fails if it cannot be reached.
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     let store: Arc<dyn Store> = match &config.store {
         StoreConfig::Sqlite { path } => Arc::new(
@@ -68,6 +69,11 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     if let Some(oidc) = &config.oidc {
         plugins.interactive = Some(oidc_login(config, oidc).await?);
     }
+    let default = match config.policy.default {
+        config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
+        config::DefaultPolicy::DenyAll => rustscale_policy::DefaultPolicy::DenyAll,
+    };
+    plugins.policy = Some(Arc::new(AclPolicyEngine::with_default(default)));
     if !config.derp.regions.is_empty() {
         let map = DerpMap {
             regions: config.derp.regions.clone(),
@@ -80,7 +86,14 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         base_domain: config.dns.base_domain.clone(),
         node_expiry: config.node.expiry.0,
     };
-    Ok(Tailnet::with_config(plugins, core))
+    let tailnet = Tailnet::with_config(plugins, core);
+    // A stored policy that cannot be enforced stops the server from
+    // starting; running without it would open the tailnet to everyone.
+    tailnet.load_policy().await.context(
+        "loading the stored policy (replace it with `rustscale policy set` \
+         using a version of rustscale that accepts it)",
+    )?;
+    Ok(tailnet)
 }
 
 #[cfg(feature = "oidc")]
@@ -251,6 +264,165 @@ mod tests {
         let bad_tag = json!({"user": "alice", "tags": ["server"]});
         let (status, _) = call(&app, "POST", "/v1/preauthkeys", Some(bad_tag)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn admin_policy_get_and_set() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let (status, body) = call(&app, "GET", "/v1/policy", None).await;
+        assert_eq!((status, body), (StatusCode::OK, json!({"policy": null})));
+
+        let text = "{\n  // nobody may reach anybody\n  \"acls\": [],\n}\n";
+        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": text}))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // The file comes back as submitted, comments included.
+        let (_, body) = call(&app, "GET", "/v1/policy", None).await;
+        assert_eq!(body, json!({"policy": text}));
+
+        // A file with an error is refused with the reason and changes
+        // nothing.
+        let broken = r#"{"acls": [{"action": "accept", "src": ["tag:nope"], "dst": ["*:*"]}]}"#;
+        let (status, body) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": broken}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"error": "src=tag not found: \"tag:nope\""}));
+        let unsupported = r#"{"ssh": [{"action": "accept"}]}"#;
+        let (status, body) = call(
+            &app,
+            "PUT",
+            "/v1/policy",
+            Some(json!({"policy": unsupported})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("\"ssh\" is not supported")
+        );
+        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": null}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(state.tailnet.policy().await.unwrap().as_deref(), Some(text));
+
+        // Like the rest of the admin API, it is not reachable by clients.
+        let (status, _) = call(&router(state.clone()), "GET", "/v1/policy", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &router(state),
+            "PUT",
+            "/v1/policy",
+            Some(json!({"policy": "{}"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_stored_policy_is_enforced_from_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[store]\nbackend = \"sqlite\"\npath = {:?}",
+            dir.path().join("db.sqlite")
+        ))
+        .unwrap();
+
+        let first = build_tailnet(&config).await.unwrap();
+        let store = &first.plugins().store;
+        let alice = store.create_user("alice").await.unwrap();
+        for byte in [1, 2] {
+            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
+            node.ipv4 = Some([100, 64, 0, byte].into());
+            store.create_node(node).await.unwrap();
+        }
+        let id = rustscale_types::NodeId(1);
+        assert_eq!(first.netmap(id).await.unwrap().unwrap().peers.len(), 1);
+        first.set_policy(r#"{"acls": []}"#).await.unwrap();
+        drop(first);
+
+        // After a restart the policy applies before anything is served.
+        let second = build_tailnet(&config).await.unwrap();
+        let map = second.netmap(id).await.unwrap().unwrap();
+        assert!(map.peers.is_empty());
+        assert!(map.filter.is_empty());
+
+        // A stored policy this version cannot enforce stops the start; it
+        // does not fall back to allowing everything.
+        second
+            .plugins()
+            .store
+            .set_policy(Some(r#"{"ssh": [{"action": "accept"}]}"#))
+            .await
+            .unwrap();
+        drop(second);
+        let err = build_tailnet(&config).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"ssh\" is not supported"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_default_policy_applies_until_a_policy_is_set_and_never_instead_of_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |default: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"http://localhost\"\n[store]\nbackend = \"sqlite\"\npath = {:?}\n\
+                 [policy]\ndefault = \"{default}\"",
+                dir.path().join("db.sqlite")
+            ))
+            .unwrap()
+        };
+        let id = rustscale_types::NodeId(1);
+        let peers = async |tailnet: &Tailnet| {
+            let map = tailnet.netmap(id).await.unwrap().unwrap();
+            (map.peers.len(), map.filter.len())
+        };
+
+        let tailnet = build_tailnet(&config("deny-all")).await.unwrap();
+        let store = &tailnet.plugins().store;
+        let alice = store.create_user("alice").await.unwrap();
+        for byte in [1, 2] {
+            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
+            node.ipv4 = Some([100, 64, 0, byte].into());
+            store.create_node(node).await.unwrap();
+        }
+        // No policy yet: the default decides.
+        assert_eq!(peers(&tailnet).await, (0, 0));
+        drop(tailnet);
+        assert_eq!(
+            peers(&build_tailnet(&config("allow-all")).await.unwrap()).await,
+            (1, 1)
+        );
+
+        // With a policy set, the default no longer matters.
+        let tailnet = build_tailnet(&config("deny-all")).await.unwrap();
+        tailnet
+            .set_policy(r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
+            .await
+            .unwrap();
+        assert_eq!(peers(&tailnet).await, (1, 1));
+        tailnet.set_policy(r#"{"acls": []}"#).await.unwrap();
+        drop(tailnet);
+        assert_eq!(
+            peers(&build_tailnet(&config("allow-all")).await.unwrap()).await,
+            (0, 0)
+        );
+
+        // Neither default stands in for a stored policy that cannot be
+        // loaded: the server does not start.
+        let tailnet = build_tailnet(&config("allow-all")).await.unwrap();
+        tailnet
+            .plugins()
+            .store
+            .set_policy(Some(r#"{"acls": ["#))
+            .await
+            .unwrap();
+        drop(tailnet);
+        for default in ["allow-all", "deny-all"] {
+            let err = build_tailnet(&config(default)).await.unwrap_err();
+            assert!(format!("{err:#}").contains("stored policy"), "{err:#}");
+        }
     }
 
     #[tokio::test]

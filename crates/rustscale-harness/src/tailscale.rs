@@ -222,6 +222,60 @@ impl TailscaleNode {
         }
     }
 
+    /// Wait until `tailscale status` lists exactly the peers named
+    /// `hostnames`, online or not.
+    pub fn wait_for_peer_names(&self, hostnames: &[&str], timeout: Duration) -> anyhow::Result<()> {
+        let mut want: Vec<&str> = hostnames.to_vec();
+        want.sort_unstable();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.status()?;
+            let mut seen: Vec<String> = status["Peer"]
+                .as_object()
+                .into_iter()
+                .flat_map(|peers| peers.values())
+                .filter_map(|peer| peer["HostName"].as_str().map(str::to_owned))
+                .collect();
+            seen.sort_unstable();
+            if seen == want {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("{} sees peers {seen:?}, wanted {want:?}", self.hostname);
+            }
+            sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Answer every TCP connection to `port` on this node's Tailscale
+    /// addresses with `greeting`, until the container stops.
+    pub fn serve_greeting(&self, port: u16, greeting: &str) -> anyhow::Result<()> {
+        // In userspace mode tailscaled hands inbound connections to the
+        // same port on localhost. `nc` serves one connection, so loop.
+        let script =
+            format!("(while true; do echo {greeting} | nc -l -p {port}; done) >/dev/null 2>&1 &");
+        self.container.exec_ok(&["sh", "-c", &script]).map(drop)
+    }
+
+    /// Open a TCP connection to `port` on the Tailscale address `ip`
+    /// through this node's tailscaled and return what the other side
+    /// sends first. Fails if nothing arrives within `timeout`.
+    pub fn read_greeting(&self, ip: &str, port: u16, timeout: Duration) -> anyhow::Result<String> {
+        let secs = timeout.as_secs().max(1);
+        // `sleep` keeps stdin open so `tailscale nc` waits for the reply.
+        let script = format!("sleep {secs} | timeout {secs} tailscale nc {ip} {port}");
+        let out = self.container.exec(&["sh", "-c", &script])?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if text.is_empty() {
+            bail!(
+                "{} got nothing from {ip}:{port}: {}",
+                self.hostname,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(text)
+    }
+
     /// `tailscale ping` (disco-level ping); returns its output on success.
     pub fn ping(&self, target: &str) -> anyhow::Result<String> {
         self.container

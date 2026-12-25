@@ -109,6 +109,14 @@ pub struct PreAuthKey {
     pub expires_at: Option<String>,
 }
 
+/// The policy file, in requests and responses of `/v1/policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    /// The HuJSON text as submitted. `None` when no policy is set, in
+    /// which case the server's `[policy] default` applies.
+    pub policy: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ErrorBody {
     error: String,
@@ -143,6 +151,36 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/{id}", delete(delete_node))
+        .route("/v1/policy", get(get_policy).put(set_policy))
+}
+
+fn core_error(e: CoreError) -> ApiError {
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+async fn get_policy(State(state): State<AppState>) -> ApiResult<Policy> {
+    let policy = state.tailnet.policy().await.map_err(core_error)?;
+    Ok(Json(Policy { policy }))
+}
+
+async fn set_policy(
+    State(state): State<AppState>,
+    Json(req): Json<Policy>,
+) -> Result<StatusCode, ApiError> {
+    let Some(text) = req.policy else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "\"policy\" must be the policy file's text".into(),
+        ));
+    };
+    match state.tailnet.set_policy(&text).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        // The engine's explanation of what is wrong with the file.
+        Err(CoreError::Plugin(PluginError::Invalid(why))) => {
+            Err(ApiError(StatusCode::BAD_REQUEST, why))
+        }
+        Err(e) => Err(core_error(e)),
+    }
 }
 
 async fn create_user(
@@ -172,10 +210,10 @@ async fn user_names(
 ) -> Result<impl Fn(rustscale_types::UserId) -> String, ApiError> {
     let users = state.tailnet.plugins().store.list_users().await?;
     Ok(move |id| {
-        users.iter().find(|u| u.id == id).map_or_else(
-            || format!("#{}", id.0),
-            |u| crate::control::login_name(u).to_owned(),
-        )
+        users
+            .iter()
+            .find(|u| u.id == id)
+            .map_or_else(|| format!("#{}", id.0), |u| u.login_name().to_owned())
     })
 }
 
@@ -313,7 +351,7 @@ async fn register_node(
         .await
     {
         Ok((node, user)) => {
-            let owner = crate::control::login_name(&user).to_owned();
+            let owner = user.login_name().to_owned();
             Ok(Json(node_view(&state, node, owner)))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
@@ -384,6 +422,12 @@ impl Client {
             .send("POST", path, Some(serde_json::to_vec(body)?))
             .await?;
         Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub async fn put<B: Serialize>(&self, path: &str, body: &B) -> anyhow::Result<()> {
+        self.send("PUT", path, Some(serde_json::to_vec(body)?))
+            .await
+            .map(drop)
     }
 
     pub async fn delete(&self, path: &str) -> anyhow::Result<()> {
