@@ -54,18 +54,32 @@ impl User {
         }
     }
 
-    /// The account this user is known by: to peers (`tailscale whois`,
-    /// `Tailscale-User-Login`), in listings and in the access policy, all
-    /// of which decide things on it. For a user from an identity provider
-    /// it is the email the provider vouched for, else their identity at
-    /// the provider written out; never [`name`](Self::name), which they
-    /// chose at the provider and which may equal a local user's or
-    /// another provider user's.
-    pub fn login_name(&self) -> Cow<'_, str> {
-        match (&self.email, &self.provider) {
-            (Some(email), _) => Cow::Borrowed(email),
-            (None, Some(provider)) => Cow::Owned(provider.to_string()),
-            (None, None) => Cow::Borrowed(&self.name),
+    /// The account this user is known by among `everyone`, the users of
+    /// the tailnet: to peers (`tailscale whois`, `Tailscale-User-Login`)
+    /// and in listings, which decide things on it, so no two users share
+    /// one.
+    ///
+    /// A local user is known by their name. A user from an identity
+    /// provider is known by the email the provider gave, unless that is a
+    /// local user's name or another user's email too; then, and without
+    /// an email, by their identity at the provider written out. Never by
+    /// [`name`](Self::name), which they chose at the provider.
+    pub fn login_name(&self, everyone: &[User]) -> Cow<'_, str> {
+        let Some(identity) = &self.provider else {
+            return Cow::Borrowed(&self.name);
+        };
+        let taken = |email: &str| {
+            everyone.iter().any(|other| {
+                other.id != self.id
+                    && match &other.provider {
+                        None => other.name == email,
+                        Some(_) => other.email.as_deref() == Some(email),
+                    }
+            })
+        };
+        match &self.email {
+            Some(email) if !taken(email) => Cow::Borrowed(email),
+            _ => Cow::Owned(identity.to_string()),
         }
     }
 }
@@ -190,10 +204,41 @@ mod identity_tests {
     #[test]
     fn the_login_name_is_the_email_else_the_identity_else_the_local_name() {
         let mut user = User::local(UserId(1), "alice");
-        assert_eq!(user.login_name(), "alice");
+        assert_eq!(user.login_name(&[]), "alice");
         user.provider = Some(ProviderIdentity::new("https://idp.example", "sub-1"));
-        assert_eq!(user.login_name(), "https://idp.example#sub-1");
+        assert_eq!(user.login_name(&[]), "https://idp.example#sub-1");
         user.email = Some("alice@example.com".into());
-        assert_eq!(user.login_name(), "alice@example.com");
+        assert_eq!(user.login_name(&[]), "alice@example.com");
+        assert_eq!(user.login_name(&[user.clone()]), "alice@example.com");
+    }
+
+    #[test]
+    fn no_two_users_share_a_login_name() {
+        let provider = |id, sub: &str, email: &str| User {
+            provider: Some(ProviderIdentity::new("https://idp.example", sub)),
+            email: Some(email.into()),
+            ..User::local(UserId(id), "chosen")
+        };
+        let everyone = [
+            // A local user named like an address.
+            User::local(UserId(1), "alice@example.com"),
+            provider(2, "sub-2", "alice@example.com"),
+            // Two logins with one address, as a provider that does not
+            // verify addresses allows.
+            provider(3, "sub-3", "bob@example.com"),
+            provider(4, "sub-4", "bob@example.com"),
+            provider(5, "sub-5", "carol@example.com"),
+        ];
+        let names: Vec<_> = everyone.iter().map(|u| u.login_name(&everyone)).collect();
+        assert_eq!(
+            names,
+            [
+                "alice@example.com",
+                "https://idp.example#sub-2",
+                "https://idp.example#sub-3",
+                "https://idp.example#sub-4",
+                "carol@example.com",
+            ]
+        );
     }
 }

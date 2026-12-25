@@ -530,6 +530,13 @@ impl Tailnet {
         Ok(RegisterOutcome::LoggedOut)
     }
 
+    /// What `user` is known by to peers and in listings; see
+    /// [`User::login_name`].
+    pub async fn login_name(&self, user: &User) -> CoreResult<String> {
+        let everyone = self.store().list_users().await?;
+        Ok(user.login_name(&everyone).into_owned())
+    }
+
     async fn user_of(&self, node: &Node) -> CoreResult<User> {
         self.store()
             .get_user(node.user)

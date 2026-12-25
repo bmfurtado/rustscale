@@ -200,24 +200,33 @@ async fn register(
         }
     };
     let resp = match outcome {
-        RegisterOutcome::Authorized { user, .. } => tailcfg::RegisterResponse {
-            user: tailcfg::TsUser {
-                id: user.id.0,
-                display_name: display_name(&user).to_owned(),
-            },
-            login: tailcfg::Login {
-                id: user.id.0,
-                provider: if user.provider.is_some() {
-                    "oidc".into()
-                } else {
-                    String::new()
+        RegisterOutcome::Authorized { user, .. } => {
+            let login_name = match state.tailnet.login_name(&user).await {
+                Ok(name) => name,
+                Err(e) => {
+                    tracing::error!(error = %e, "registration failed");
+                    return Json(register_error("internal error")).into_response();
+                }
+            };
+            tailcfg::RegisterResponse {
+                user: tailcfg::TsUser {
+                    id: user.id.0,
+                    display_name: display_name(&user).to_owned(),
                 },
-                login_name: user.login_name().into_owned(),
-                display_name: display_name(&user).to_owned(),
-            },
-            machine_authorized: true,
-            ..Default::default()
-        },
+                login: tailcfg::Login {
+                    id: user.id.0,
+                    provider: if user.provider.is_some() {
+                        "oidc".into()
+                    } else {
+                        String::new()
+                    },
+                    login_name,
+                    display_name: display_name(&user).to_owned(),
+                },
+                machine_authorized: true,
+                ..Default::default()
+            }
+        }
         RegisterOutcome::Pending { registration } => tailcfg::RegisterResponse {
             auth_url: crate::login::register_url(&state.server_url, &registration),
             ..Default::default()
@@ -455,7 +464,7 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
             .iter()
             .map(|u| tailcfg::UserProfile {
                 id: u.id.0,
-                login_name: u.login_name().into_owned(),
+                login_name: netmap.login_names.get(&u.id).cloned().unwrap_or_default(),
                 display_name: display_name(u).to_owned(),
                 profile_pic_url: u.profile_pic_url.clone().unwrap_or_default(),
             })

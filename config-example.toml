@@ -64,7 +64,8 @@ expiry = "180d"
 # allowed_domains = ["example.com"]
 # allowed_users = ["alice@example.com"]
 # allowed_groups = ["vpn-users"]        # needs a scope that returns groups
-# # Accept emails the provider does not mark as verified.
+# # Set to false to accept emails the provider does not mark as verified.
+# # The policy and peers then know users by addresses nobody checked.
 # require_verified_email = true
 # # Expire a node when the ID token of its login does, not after node.expiry.
 # use_expiry_from_token = false

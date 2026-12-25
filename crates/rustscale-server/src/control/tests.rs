@@ -713,6 +713,42 @@ async fn interactive_registration_holds_the_followup_until_login_completes() {
 }
 
 #[tokio::test]
+async fn a_login_whose_address_is_a_local_users_name_is_not_shown_under_it() {
+    let server = server().await;
+    // A local user named like an address joins with a key.
+    let key = server
+        .auth_key("alice@example.com", Default::default())
+        .await;
+    let mut a = server.connect(1).await;
+    let res = a.register(1, "a", Some(&key)).await;
+    assert_eq!(res["Login"]["LoginName"], "alice@example.com");
+
+    // Someone logs in whose provider gives them that address.
+    let mut b = server.connect(2).await;
+    let res = b.register(2, "b", None).await;
+    let url = res["AuthURL"].as_str().unwrap().to_owned();
+    let id = registration_of(&res["AuthURL"]);
+    let login = rustscale_core::Approval::Login(alice());
+    let tailnet = &server.state.tailnet;
+    tailnet.complete_registration(&id, login).await.unwrap();
+    let res = b.register_with(2, "b", None, &url).await;
+    assert_eq!(res["MachineAuthorized"], true, "{res}");
+    assert_eq!(res["Login"]["LoginName"], "https://idp.example#alice");
+
+    // Peers are told the two apart as well.
+    let mut stream = a.map_stream(1, "").await;
+    let map = stream.next().await.unwrap();
+    let mut names: Vec<_> = map["UserProfiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["LoginName"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["alice@example.com", "https://idp.example#alice"]);
+}
+
+#[tokio::test]
 async fn followups_are_bound_to_the_machine_that_started_the_login() {
     let server = server().await;
     let mut a = server.connect(1).await;
@@ -806,18 +842,18 @@ async fn a_node_whose_key_expires_is_cut_off_while_connected() {
 #[test]
 fn a_provider_users_chosen_name_is_never_their_login_name() {
     let local = rustscale_types::User::local(rustscale_types::UserId(1), "alice");
-    assert_eq!(local.login_name(), "alice");
+    assert_eq!(local.login_name(&[]), "alice");
 
     let mut posing = local.clone();
     posing.provider = Some(rustscale_types::ProviderIdentity::new(
         "https://idp.example",
         "sub-9",
     ));
-    assert_eq!(posing.login_name(), "https://idp.example#sub-9");
+    assert_eq!(posing.login_name(&[]), "https://idp.example#sub-9");
     assert_eq!(super::display_name(&posing), "alice");
 
     posing.email = Some("mallory@example.com".into());
-    assert_eq!(posing.login_name(), "mallory@example.com");
+    assert_eq!(posing.login_name(&[]), "mallory@example.com");
 }
 
 #[tokio::test]

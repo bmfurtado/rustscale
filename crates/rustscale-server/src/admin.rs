@@ -213,10 +213,10 @@ async fn user_names(
 ) -> Result<impl Fn(rustscale_types::UserId) -> String, ApiError> {
     let users = state.tailnet.plugins().store.list_users().await?;
     Ok(move |id| {
-        users
-            .iter()
-            .find(|u| u.id == id)
-            .map_or_else(|| format!("#{}", id.0), |u| u.login_name().into_owned())
+        users.iter().find(|u| u.id == id).map_or_else(
+            || format!("#{}", id.0),
+            |u| u.login_name(&users).into_owned(),
+        )
     })
 }
 
@@ -365,7 +365,7 @@ async fn register_node(
         .await
     {
         Ok((node, user)) => {
-            let owner = user.login_name().into_owned();
+            let owner = state.tailnet.login_name(&user).await.map_err(core_error)?;
             Ok(Json(node_view(&state, node, owner)))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),

@@ -44,7 +44,12 @@ with `rustscale nodes register`.
   that user. Peers are shown a provider user's verified e-mail as the
   login name, or issuer and subject written out when there is none, never the name the
   user chose at the provider, because services behind `tailscale serve`
-  decide access on the login name. The access policy names a provider
+  decide access on the login name. No two users are shown under one
+  login name: when the e-mail is also a local user's name or another
+  provider user's e-mail, the issuer and subject are shown instead. With
+  `require_verified_email = false` the provider's users choose their
+  address, so whoever logs in first with an address is shown under it
+  until a second user claims it. The access policy names a provider
   user by that e-mail too, or by issuer and subject written out, so
   `alice@` in a policy is the local user `alice` and never a provider
   user who chose that name. A local user's name wins over a provider

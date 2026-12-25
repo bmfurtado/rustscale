@@ -1,7 +1,9 @@
 //! What one node is told: itself, its peers, the filter and the DERP map.
 
+use std::collections::BTreeMap;
+
 use rustscale_plugin_api::TailnetView;
-use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User};
+use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User, UserId};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
@@ -14,6 +16,9 @@ pub struct NetMap {
     pub peers: Vec<(Node, bool)>,
     /// Every user owning this node or one of its peers.
     pub users: Vec<User>,
+    /// What each of `users` is known by to peers; see
+    /// [`User::login_name`].
+    pub login_names: BTreeMap<UserId, String>,
     pub filter: Vec<FilterRule>,
     pub derp: DerpMap,
     pub base_domain: String,
@@ -81,6 +86,10 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     let Some(user) = users.iter().find(|u| u.id == node.user).cloned() else {
         return Ok(None);
     };
+    let login_names = users
+        .iter()
+        .map(|u| (u.id, u.login_name(&all_users).into_owned()))
+        .collect();
 
     let config = tailnet.config();
     Ok(Some(NetMap {
@@ -88,6 +97,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         user,
         peers,
         users,
+        login_names,
         filter,
         derp: tailnet.derp_map().await?,
         dns: DnsConfig::for_node(config.magic_dns, &config.base_domain),

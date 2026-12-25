@@ -325,6 +325,8 @@ tests = [
     "rustscale-server::oidc_login_looks_the_same_to_a_client_as_on_headscale",
     "rustscale-server::only_the_browser_that_logged_in_can_confirm",
     "rustscale-core::logins_are_matched_to_users_by_issuer_and_subject_only",
+    "rustscale-server::a_login_whose_address_is_a_local_users_name_is_not_shown_under_it",
+    "rustscale-policy::logging_in_with_an_address_that_is_a_local_name_takes_nothing_from_that_user",
 ]
 
 [[feature]]
