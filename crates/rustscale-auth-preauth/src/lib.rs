@@ -72,6 +72,8 @@ impl PreAuthKeys {
     /// single-use key whose tags the policy refuses stays usable once the
     /// policy accepts them again. The core refuses such a registration
     /// either way; without this the attempt would also use up the key.
+    /// A policy replaced between this check and the core's can still
+    /// cost the key: the two do not share a snapshot of the policy.
     pub fn with_policy(mut self, policy: Arc<dyn PolicyEngine>) -> Self {
         self.policy = Some(policy);
         self
