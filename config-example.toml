@@ -41,6 +41,38 @@ base_domain = "rustscale.internal"
 backend = "sqlite"
 path = "/var/lib/rustscale/db.sqlite"
 
+[node]
+# How long a node stays logged in after an interactive login (OIDC, or an
+# administrator's `rustscale nodes register`). When it runs out the node is
+# cut off until its user logs in again. "0" disables expiry. Nodes
+# registered with a pre-auth key never expire.
+expiry = "180d"
+
+# Log in through an OpenID Connect provider. `tailscale up` without an auth
+# key then prints a URL where the user signs in. Register
+# <server_url>/oidc/callback as the redirect URI at the provider. Without
+# this section, such a node waits for `rustscale nodes register`.
+#
+# [oidc]
+# issuer = "https://sso.example.com"
+# client_id = "rustscale"
+# client_secret_path = "/etc/rustscale/oidc_client_secret"
+# # ...or inline: client_secret = "..."
+# scope = ["openid", "profile", "email"]
+# # Who may join. Every list that is set must match; the email lists need
+# # an email the provider reports as verified.
+# allowed_domains = ["example.com"]
+# allowed_users = ["alice@example.com"]
+# allowed_groups = ["vpn-users"]        # needs a scope that returns groups
+# # Set to false to accept emails the provider does not mark as verified.
+# # The policy and peers then know users by addresses nobody checked.
+# require_verified_email = true
+# # Expire a node when the ID token of its login does, not after node.expiry.
+# use_expiry_from_token = false
+# # Extra query parameters for the provider's login page.
+# [oidc.extra_params]
+# domain_hint = "example.com"
+
 # The policy (ACLs) is kept in the database: load it with
 # `rustscale policy set --file policy.hujson`. `default` is what applies
 # while none has been set: "allow-all" lets every node reach every other,

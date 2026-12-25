@@ -1,6 +1,8 @@
 //! Users, nodes and pre-auth keys: the records of a tailnet.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
@@ -24,8 +26,104 @@ pub struct AuthKeyId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: UserId,
-    /// Unique login name, e.g. `alice` or `alice@example.com`.
+    /// Login name, e.g. `alice` or `alice@example.com`. Unique among
+    /// local users; users from an identity provider may share a name and
+    /// are told apart by `provider`.
     pub name: String,
+    /// Identity at an external provider. `None` for a user created
+    /// locally. This, never the name or email, decides which user a login
+    /// belongs to.
+    pub provider: Option<ProviderIdentity>,
+    pub display_name: Option<String>,
+    /// Email as last reported by the provider, kept only if verified
+    /// (or if the provider is configured not to require that).
+    pub email: Option<String>,
+    pub profile_pic_url: Option<String>,
+}
+
+impl User {
+    /// A locally created user with only a name.
+    pub fn local(id: UserId, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            provider: None,
+            display_name: None,
+            email: None,
+            profile_pic_url: None,
+        }
+    }
+
+    /// The account this user is known by among `everyone`, the users of
+    /// the tailnet: to peers (`tailscale whois`, `Tailscale-User-Login`)
+    /// and in listings, which decide things on it, so no two users share
+    /// one.
+    ///
+    /// A local user is known by their name. A user from an identity
+    /// provider is known by the email the provider gave, unless that is a
+    /// local user's name or another user's email too; then, and without
+    /// an email, by their identity at the provider written out. Never by
+    /// [`name`](Self::name), which they chose at the provider.
+    pub fn login_name(&self, everyone: &[User]) -> Cow<'_, str> {
+        let Some(identity) = &self.provider else {
+            return Cow::Borrowed(&self.name);
+        };
+        let taken = |email: &str| {
+            everyone.iter().any(|other| {
+                other.id != self.id
+                    && match &other.provider {
+                        None => other.name == email,
+                        Some(_) => other.email.as_deref() == Some(email),
+                    }
+            })
+        };
+        match &self.email {
+            Some(email) if !taken(email) => Cow::Borrowed(email),
+            _ => Cow::Owned(identity.to_string()),
+        }
+    }
+}
+
+/// Who a user is at an identity provider: the provider (for OIDC, the
+/// issuer URL) and the provider's own id for the user (the `sub` claim).
+/// The two are kept apart and compared as a pair, exactly as the provider
+/// sent them: joined into one string, two different pairs could read the
+/// same.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProviderIdentity {
+    pub issuer: String,
+    pub subject: String,
+}
+
+impl ProviderIdentity {
+    pub fn new(issuer: impl Into<String>, subject: impl Into<String>) -> Self {
+        Self {
+            issuer: issuer.into(),
+            subject: subject.into(),
+        }
+    }
+}
+
+/// One line for people to read, `<issuer>#<subject>`, and still distinct
+/// for distinct identities: a `#` in the subject is written `%23` (and
+/// `%` as `%25`), so the last `#` always separates the two.
+impl fmt::Display for ProviderIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let subject = self.subject.replace('%', "%25").replace('#', "%23");
+        write!(f, "{}#{subject}", self.issuer)
+    }
+}
+
+/// What an identity provider says about a user at login. Stored on the
+/// user and refreshed every time they log in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserProfile {
+    /// See [`User::provider`].
+    pub identity: ProviderIdentity,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub profile_pic_url: Option<String>,
 }
 
 /// A device registered on the tailnet.
@@ -74,4 +172,73 @@ pub struct AuthKey {
     pub tags: BTreeSet<String>,
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn written_out_identities_stay_distinct() {
+        let label =
+            |issuer: &str, subject: &str| ProviderIdentity::new(issuer, subject).to_string();
+        assert_eq!(
+            label("https://idp.example", "sub-1"),
+            "https://idp.example#sub-1"
+        );
+        // Pairs that would collide if simply joined.
+        assert_ne!(
+            label("https://idp.example", "a#b"),
+            label("https://idp.example#a", "b")
+        );
+        assert_ne!(
+            label("https://idp.example", "a%23b"),
+            label("https://idp.example", "a#b")
+        );
+        assert_ne!(
+            label("https://idp.example/a", "b/c"),
+            label("https://idp.example/a/b", "c")
+        );
+    }
+
+    #[test]
+    fn the_login_name_is_the_email_else_the_identity_else_the_local_name() {
+        let mut user = User::local(UserId(1), "alice");
+        assert_eq!(user.login_name(&[]), "alice");
+        user.provider = Some(ProviderIdentity::new("https://idp.example", "sub-1"));
+        assert_eq!(user.login_name(&[]), "https://idp.example#sub-1");
+        user.email = Some("alice@example.com".into());
+        assert_eq!(user.login_name(&[]), "alice@example.com");
+        assert_eq!(user.login_name(&[user.clone()]), "alice@example.com");
+    }
+
+    #[test]
+    fn no_two_users_share_a_login_name() {
+        let provider = |id, sub: &str, email: &str| User {
+            provider: Some(ProviderIdentity::new("https://idp.example", sub)),
+            email: Some(email.into()),
+            ..User::local(UserId(id), "chosen")
+        };
+        let everyone = [
+            // A local user named like an address.
+            User::local(UserId(1), "alice@example.com"),
+            provider(2, "sub-2", "alice@example.com"),
+            // Two logins with one address, as a provider that does not
+            // verify addresses allows.
+            provider(3, "sub-3", "bob@example.com"),
+            provider(4, "sub-4", "bob@example.com"),
+            provider(5, "sub-5", "carol@example.com"),
+        ];
+        let names: Vec<_> = everyone.iter().map(|u| u.login_name(&everyone)).collect();
+        assert_eq!(
+            names,
+            [
+                "alice@example.com",
+                "https://idp.example#sub-2",
+                "https://idp.example#sub-3",
+                "https://idp.example#sub-4",
+                "carol@example.com",
+            ]
+        );
+    }
 }

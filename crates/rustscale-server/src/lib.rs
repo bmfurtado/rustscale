@@ -8,6 +8,7 @@
 pub mod admin;
 pub mod config;
 mod control;
+mod login;
 pub mod tailcfg;
 
 use std::sync::Arc;
@@ -32,10 +33,26 @@ use crate::config::{Config, StoreConfig};
 pub struct AppState {
     pub tailnet: Tailnet,
     pub control_key: Arc<ControlKey>,
+    /// The URL clients and browsers reach this server at, without a
+    /// trailing slash. Login URLs handed to clients are built on it.
+    pub server_url: Arc<str>,
+    logins: Arc<login::Confirmations>,
+}
+
+impl AppState {
+    pub fn new(tailnet: Tailnet, control_key: Arc<ControlKey>, server_url: &str) -> Self {
+        Self {
+            tailnet,
+            control_key,
+            server_url: server_url.trim_end_matches('/').into(),
+            logins: Arc::default(),
+        }
+    }
 }
 
 /// Build the tailnet from config by instantiating the selected plugins,
-/// and put the stored policy in force.
+/// and put the stored policy in force. With OIDC configured this contacts
+/// the provider, and fails if it cannot be reached.
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     let store: Arc<dyn Store> = match &config.store {
         StoreConfig::Sqlite { path } => Arc::new(
@@ -48,6 +65,9 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         }
     };
     let mut plugins = Plugins::with_store(store.clone());
+    if let Some(oidc) = &config.oidc {
+        plugins.interactive = Some(oidc_login(config, oidc).await?);
+    }
     let default = match config.policy.default {
         config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
         config::DefaultPolicy::DenyAll => rustscale_policy::DefaultPolicy::DenyAll,
@@ -87,6 +107,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         ipv4_prefix: config.prefixes.v4,
         ipv6_prefix: config.prefixes.v6,
         base_domain: config.dns.base_domain.clone(),
+        node_expiry: config.node.expiry.0,
         magic_dns: config.dns.magic_dns,
     };
     let tailnet = Tailnet::with_config(plugins, core);
@@ -107,11 +128,47 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     Ok(tailnet)
 }
 
+#[cfg(feature = "oidc")]
+async fn oidc_login(
+    config: &Config,
+    oidc: &config::OidcConfig,
+) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+    let settings = rustscale_auth_oidc::OidcConfig {
+        issuer: oidc.issuer.clone(),
+        client_id: oidc.client_id.clone(),
+        client_secret: oidc.read_client_secret()?,
+        redirect_url: format!(
+            "{}{}",
+            config.server_url.trim_end_matches('/'),
+            login::CALLBACK_PATH
+        ),
+        scopes: oidc.scope.clone(),
+        extra_params: oidc.extra_params.clone(),
+        allowed_domains: oidc.allowed_domains.clone(),
+        allowed_users: oidc.allowed_users.clone(),
+        allowed_groups: oidc.allowed_groups.clone(),
+        require_verified_email: oidc.require_verified_email,
+        use_expiry_from_token: oidc.use_expiry_from_token,
+    };
+    let login = rustscale_auth_oidc::OidcLogin::discover(settings).await?;
+    tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
+    Ok(Arc::new(login))
+}
+
+#[cfg(not(feature = "oidc"))]
+async fn oidc_login(
+    _: &Config,
+    _: &config::OidcConfig,
+) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+    anyhow::bail!("the config has an [oidc] section, but this rustscale was built without OIDC")
+}
+
 /// The public router: everything Tailscale clients reach.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .merge(control::routes())
+        .merge(login::routes())
         .fallback(unknown_endpoint)
         .with_state(state)
 }
@@ -142,10 +199,11 @@ mod tests {
     async fn state() -> AppState {
         let cfg =
             Config::from_toml(&format!("{NO_FETCHING}[store]\nbackend = \"memory\"")).unwrap();
-        AppState {
-            tailnet: build_tailnet(&cfg).await.unwrap(),
-            control_key: Arc::new(ControlKey::generate().unwrap()),
-        }
+        AppState::new(
+            build_tailnet(&cfg).await.unwrap(),
+            Arc::new(ControlKey::generate().unwrap()),
+            &cfg.server_url,
+        )
     }
 
     async fn call(
@@ -455,6 +513,7 @@ mod tests {
             hostinfo: None,
             auth_key: Some(key.clone()),
             expiry: None,
+            followup: None,
         };
 
         // The policy drops the tag: the key registers nothing...
@@ -498,6 +557,7 @@ mod tests {
             hostinfo: None,
             auth_key: Some(key),
             expiry: None,
+            followup: None,
         };
         state.tailnet.register(input).await.unwrap();
 
@@ -514,6 +574,150 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes, json!([]));
+    }
+
+    #[tokio::test]
+    async fn admin_nodes_register_approves_a_waiting_node() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            old_node_key: None,
+            hostname: "laptop".into(),
+            hostinfo: None,
+            auth_key: None,
+            expiry: None,
+            followup: None,
+        };
+        let rustscale_core::RegisterOutcome::Pending { registration } =
+            state.tailnet.register(input).await.unwrap()
+        else {
+            panic!("expected a pending registration");
+        };
+        let key = registration.to_string();
+
+        let unknown_user = json!({"user": "nobody", "key": key});
+        let (status, _) = call(&app, "POST", "/v1/nodes/register", Some(unknown_user)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A name a provider user chose does not make them the one an
+        // administrator means by it.
+        let profile = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1"),
+            name: "ops".into(),
+            display_name: None,
+            email: None,
+            profile_pic_url: None,
+        };
+        let store = &state.tailnet.plugins().store;
+        store.upsert_provider_user(profile).await.unwrap();
+        let provider_user = json!({"user": "ops", "key": key});
+        let (status, _) = call(&app, "POST", "/v1/nodes/register", Some(provider_user)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/preauthkeys",
+            Some(json!({"user": "ops"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        for bad in ["", "not-a-key", &"ab".repeat(32)] {
+            let req = json!({"user": "alice", "key": bad});
+            let (status, body) = call(&app, "POST", "/v1/nodes/register", Some(req)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{bad:?}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no node is waiting")
+            );
+        }
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes, json!([]));
+
+        let req = json!({"user": "alice", "key": format!(" {key}\n")});
+        let (status, node) = call(&app, "POST", "/v1/nodes/register", Some(req.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{node}");
+        assert_eq!(node["hostname"], "laptop");
+        assert_eq!(node["user"], "alice");
+        // Approved nodes expire like logged-in ones.
+        assert!(node["key_expiry"].is_string());
+        let (status, _) = call(&app, "POST", "/v1/nodes/register", Some(req)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a key works once");
+
+        // Not reachable from the network.
+        let req = json!({"user": "alice", "key": key});
+        let (status, _) = call(&router(state), "POST", "/v1/nodes/register", Some(req)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admin_node_lists_do_not_show_a_provider_users_chosen_name() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            old_node_key: None,
+            hostname: "laptop".into(),
+            hostinfo: None,
+            auth_key: None,
+            expiry: None,
+            followup: None,
+        };
+        let rustscale_core::RegisterOutcome::Pending { registration } =
+            state.tailnet.register(input).await.unwrap()
+        else {
+            panic!("expected a pending registration");
+        };
+        // Someone at the provider picked the local user's name.
+        let identity = rustscale_plugin_api::Identity {
+            profile: rustscale_types::UserProfile {
+                identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-9"),
+                name: "alice".into(),
+                display_name: None,
+                email: None,
+                profile_pic_url: None,
+            },
+            key_expiry: None,
+        };
+        let login = rustscale_core::Approval::Login(identity);
+        let tailnet = &state.tailnet;
+        tailnet
+            .complete_registration(&registration, login)
+            .await
+            .unwrap();
+
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0]["user"], "https://idp.example#sub-9");
+    }
+
+    #[tokio::test]
+    async fn admin_users_list_shows_provider_identity() {
+        let state = state().await;
+        let store = &state.tailnet.plugins().store;
+        store.create_user("local").await.unwrap();
+        let profile = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "alice"),
+            name: "alice".into(),
+            display_name: Some("Alice".into()),
+            email: Some("alice@example.com".into()),
+            profile_pic_url: None,
+        };
+        store.upsert_provider_user(profile).await.unwrap();
+        let (_, users) = call(&admin_router(state), "GET", "/v1/users", None).await;
+        assert_eq!(
+            users,
+            json!([
+                {"id": 1, "name": "local"},
+                {"id": 2, "name": "alice", "display_name": "Alice",
+                 "email": "alice@example.com",
+                 "provider": {"issuer": "https://idp.example", "subject": "alice"}},
+            ])
+        );
     }
 
     #[tokio::test]

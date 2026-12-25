@@ -21,9 +21,12 @@ use crate::model::{Acl, Alias, AutoGroup, Policy};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyUser {
     pub id: u64,
-    /// Login name. A policy refers to it as `name@`, or as `name` itself
+    /// The name the user has on this server, never one they chose
+    /// elsewhere. A policy refers to it as `name@`, or as `name` itself
     /// when it already contains an `@`.
     pub name: String,
+    /// A policy may also name the user by this address, unless it is
+    /// another user's `name`.
     pub email: Option<String>,
 }
 
@@ -120,13 +123,24 @@ fn internet() -> IpSet {
 
 impl Policy {
     fn user_id(&self, tailnet: Tailnet<'_>, name: &str) -> Option<u64> {
-        let mut matches = tailnet
-            .users
-            .iter()
-            .filter(|user| user.name == name || user.email.as_deref() == Some(name));
-        let found = matches.next()?;
         // A name that fits two users identifies neither.
-        matches.next().is_none().then_some(found.id)
+        fn only<'a>(mut matches: impl Iterator<Item = &'a PolicyUser>) -> Option<Option<u64>> {
+            let found = matches.next()?;
+            Some(matches.next().is_none().then_some(found.id))
+        }
+        // Names are given out by the administrator and come first: someone
+        // whose address at an identity provider equals another user's name
+        // must not make that name ambiguous by logging in.
+        only(tailnet.users.iter().filter(|user| user.name == name))
+            .or_else(|| {
+                only(
+                    tailnet
+                        .users
+                        .iter()
+                        .filter(|user| user.email.as_deref() == Some(name)),
+                )
+            })
+            .flatten()
     }
 
     fn user_devices(&self, tailnet: Tailnet<'_>, name: &str, into: &mut IpSet) {
@@ -676,6 +690,28 @@ mod tests {
 
     #[test]
     fn a_name_matching_two_users_matches_neither() {
+        let web = r#"{"action": "accept", "src": ["sam@"], "dst": ["tag:web:*"]}"#;
+        let nodes = [
+            node(1, 1, &[], &[]),
+            node(2, 2, &[], &[]),
+            node(3, 1, &["tag:web"], &[]),
+        ];
+        let with_email = |id, name: &str| PolicyUser {
+            id,
+            name: name.to_owned(),
+            email: Some("sam".to_owned()),
+        };
+        // Two users called the same, or two with the same address.
+        for users in [
+            [user(1, "sam"), user(2, "sam")],
+            [with_email(1, "one"), with_email(2, "other")],
+        ] {
+            assert!(evaluate(web, &users, &nodes).filter(3).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_name_is_not_made_ambiguous_by_someone_elses_address() {
         let users = [
             user(1, "sam"),
             PolicyUser {
@@ -694,7 +730,10 @@ mod tests {
             &users,
             &nodes,
         );
-        assert!(evaluation.filter(3).is_empty());
+        assert_eq!(
+            sources(&evaluation, 3),
+            [["100.64.0.1", "fd7a:115c:a1e0::1"]]
+        );
     }
 
     #[test]

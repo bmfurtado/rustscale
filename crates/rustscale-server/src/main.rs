@@ -92,7 +92,18 @@ struct CreateKey {
 #[derive(Debug, Subcommand)]
 enum NodesCommand {
     List,
-    Delete { id: u64 },
+    Delete {
+        id: u64,
+    },
+    /// Approve a node waiting at its login URL and assign it to a user.
+    Register {
+        /// User the node will belong to.
+        #[arg(short, long)]
+        user: String,
+        /// The id at the end of the login URL the node printed.
+        #[arg(short, long)]
+        key: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -141,10 +152,11 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let key_path = &config.noise_private_key_path;
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
-    let state = AppState {
-        tailnet: rustscale_server::build_tailnet(&config).await?,
-        control_key: Arc::new(control_key),
-    };
+    let state = AppState::new(
+        rustscale_server::build_tailnet(&config).await?,
+        Arc::new(control_key),
+        &config.server_url,
+    );
 
     if state.tailnet.derp_map().await?.regions.is_empty() {
         if config.derp.urls.is_empty() {
@@ -252,9 +264,20 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
     }
     let rows: Vec<_> = users
         .into_iter()
-        .map(|u| vec![u.id.to_string(), u.name])
+        .map(|u| {
+            vec![
+                u.id.to_string(),
+                u.name,
+                u.email.unwrap_or_default(),
+                u.provider
+                    .as_ref()
+                    .map(|p| p.issuer.clone())
+                    .unwrap_or_default(),
+                u.provider.map(|p| p.subject).unwrap_or_default(),
+            ]
+        })
         .collect();
-    print_table(&["ID", "NAME"], &rows);
+    print_table(&["ID", "NAME", "EMAIL", "ISSUER", "SUBJECT"], &rows);
     Ok(())
 }
 
@@ -374,6 +397,15 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 println!("node {id} deleted");
             }
         }
+        NodesCommand::Register { user, key } => {
+            let node: admin::Node = client
+                .post("/v1/nodes/register", &admin::RegisterNode { user, key })
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("node {} ({}) registered", node.id, node.hostname);
+        }
         NodesCommand::List => {
             let nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
             if output == Output::Json {
@@ -391,6 +423,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         n.ipv6.unwrap_or_default(),
                         yes_no(n.online),
                         yes_no(n.ephemeral),
+                        n.key_expiry.unwrap_or_else(|| "never".into()),
                         n.tags.join(","),
                     ]
                 })
@@ -405,6 +438,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                     "IPV6",
                     "ONLINE",
                     "EPHEMERAL",
+                    "EXPIRES",
                     "TAGS",
                 ],
                 &rows,

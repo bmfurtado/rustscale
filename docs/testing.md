@@ -10,7 +10,9 @@ equivalent. Five layers check this.
    `integration/` suite.
 2. **Differential testing against Headscale.** The harness runs a pinned
    Headscale (`headscale_two_nodes_register_and_ping` proves the harness
-   against it). Planned: diff normalised netmaps from both servers (#5),
+   against it). `oidc_login_looks_the_same_to_a_client_as_on_headscale`
+   logs the same Dex user in on both servers and compares what each client
+   reports. Planned: diff normalised netmaps from both servers (#5),
    and fuzz the policy engine against Headscale's with `proptest` (#6).
 3. **API v2 contracts.** Tailscale's OpenAPI schema, the Kubernetes operator
    in kind, and the Terraform provider's acceptance tests. Planned (#8).
@@ -42,6 +44,13 @@ relay of a Headscale container that no client registers with). Tests
 never use Tailscale's public relays or fetch their list: test configs
 set `[derp] urls = []`, and fetching is tested against a map the test
 serves itself (`DerpRelay::serve_map`).
+
+Browser logins are tested against a real identity provider:
+[Dex](https://dexidp.io) in a container (`Dex`, image from
+`RUSTSCALE_DEX_IMAGE`) with fixed test users, driven by `Browser`, a
+scripted HTTP client that keeps cookies, follows redirects and submits
+forms as a person would. Clients are logged in with `tailscale up`
+without a key; the test reads the login URL from the client's status.
 
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

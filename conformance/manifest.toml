@@ -58,7 +58,17 @@ id = "protocol.register-interactive"
 area = "protocol"
 source = "tailscale-client"
 description = "Interactive registration via login URL"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::oidc_login_registers_a_node_that_reaches_its_peers",
+    "rustscale-server::without_a_provider_an_administrator_approves_the_login",
+    "rustscale-server::oidc_login_looks_the_same_to_a_client_as_on_headscale",
+    "rustscale-server::interactive_registration_holds_the_followup_until_login_completes",
+    "rustscale-server::followups_are_bound_to_the_machine_that_started_the_login",
+    "rustscale-core::only_the_machine_that_asked_can_wait_on_a_registration",
+    "rustscale-core::pending_registrations_expire",
+    "rustscale-core::a_login_url_stops_working_once_the_machine_joined_another_way",
+]
 
 [[feature]]
 id = "protocol.map-stream"
@@ -102,7 +112,13 @@ id = "protocol.key-expiry"
 area = "protocol"
 source = "headscale"
 description = "Node key expiry and re-authentication"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::an_expired_node_is_cut_off_until_its_user_logs_in_again",
+    "rustscale-server::a_node_whose_key_expires_is_cut_off_while_connected",
+    "rustscale-core::an_expired_node_must_log_in_again_and_is_cut_off_meanwhile",
+    "rustscale-core::interactive_logins_expire_and_pre_auth_keys_do_not",
+]
 
 [[feature]]
 id = "cli.users.create"
@@ -304,7 +320,27 @@ id = "auth.oidc"
 area = "auth"
 source = "headscale"
 description = "OIDC login"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::oidc_login_registers_a_node_that_reaches_its_peers",
+    "rustscale-server::signing_in_is_not_enough_without_being_allowed_and_confirming",
+    "rustscale-server::oidc_login_looks_the_same_to_a_client_as_on_headscale",
+    "rustscale-server::only_the_browser_that_logged_in_can_confirm",
+    "rustscale-core::logins_are_matched_to_users_by_issuer_and_subject_only",
+    "rustscale-server::a_login_whose_address_is_a_local_users_name_is_not_shown_under_it",
+    "rustscale-policy::logging_in_with_an_address_that_is_a_local_name_takes_nothing_from_that_user",
+]
+
+[[feature]]
+id = "cli.nodes.register"
+area = "nodes"
+source = "headscale"
+description = "Approve a node waiting on the login page"
+status = "partial"
+tests = [
+    "rustscale-server::without_a_provider_an_administrator_approves_the_login",
+    "rustscale-server::admin_nodes_register_approves_a_waiting_node",
+]
 
 [[feature]]
 id = "policy.acls"

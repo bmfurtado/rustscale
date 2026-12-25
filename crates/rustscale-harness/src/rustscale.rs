@@ -11,6 +11,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
+/// A TCP port nothing is listening on right now.
+pub fn free_port() -> anyhow::Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// The URL containers reach a rustscale on `port` of the host at.
+pub fn server_url(port: u16) -> String {
+    format!("http://host.docker.internal:{port}")
+}
+
 #[derive(Debug)]
 pub struct RustscaleProcess {
     child: Child,
@@ -27,14 +37,20 @@ impl RustscaleProcess {
     /// is appended to the generated config file, e.g.
     /// [`DerpRelay::rustscale_config`](crate::DerpRelay::rustscale_config).
     pub fn start(bin: &Path, extra_config: &str) -> anyhow::Result<Self> {
-        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        Self::start_on(bin, free_port()?, extra_config)
+    }
+
+    /// Like [`start`](Self::start), on a port chosen beforehand with
+    /// [`free_port`], for when something else has to know the server's
+    /// URL before it starts (an identity provider's redirect URI).
+    pub fn start_on(bin: &Path, port: u16, extra_config: &str) -> anyhow::Result<Self> {
         let config_dir = tempfile::tempdir()?;
         let config_path = config_dir.path().join("config.toml");
         let socket = config_dir.path().join("admin.sock");
         std::fs::write(
             &config_path,
             format!(
-                "server_url = \"http://host.docker.internal:{port}\"\n\
+                "server_url = \"{url}\"\n\
                  listen_addr = \"0.0.0.0:{port}\"\n\
                  noise_private_key_path = {key:?}\n\
                  admin_socket = {socket:?}\n\
@@ -42,6 +58,7 @@ impl RustscaleProcess {
                  [store]\n\
                  backend = \"sqlite\"\n\
                  path = {db:?}\n",
+                url = server_url(port),
                 key = config_dir.path().join("noise.key"),
                 db = config_dir.path().join("db.sqlite"),
             ),
@@ -84,7 +101,21 @@ impl RustscaleProcess {
 
     /// URL for clients inside containers.
     pub fn login_server(&self) -> String {
-        format!("http://host.docker.internal:{}", self.port)
+        server_url(self.port)
+    }
+
+    /// Approve the node waiting at `login_url` and give it to `user`.
+    pub fn register_node(&self, user: &str, login_url: &str) -> anyhow::Result<serde_json::Value> {
+        let key = login_url.rsplit('/').next().unwrap_or_default();
+        self.admin(&["nodes", "register", "--user", user, "--key", key])
+    }
+
+    /// The users the server knows, as the admin API reports them.
+    pub fn users(&self) -> anyhow::Result<Vec<serde_json::Value>> {
+        match self.admin(&["users", "list"])? {
+            serde_json::Value::Array(users) => Ok(users),
+            other => bail!("unexpected users list output: {other}"),
+        }
     }
 
     /// Run an admin CLI command against this server and return its JSON output.

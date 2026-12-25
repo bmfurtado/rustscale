@@ -1,0 +1,859 @@
+//! The plugin against a fake provider that signs its own tokens, so
+//! every way a login can be forged or refused can be produced on demand.
+//! A real provider is exercised by the server's Docker tests.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Form, Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use ed25519_dalek::{Signer, SigningKey};
+use rustscale_types::{ProviderIdentity, UserProfile};
+use serde_json::{Value, json};
+
+use super::*;
+
+const CLIENT_ID: &str = "rustscale";
+const CLIENT_SECRET: &str = "s3cret-value";
+const REDIRECT: &str = "https://ts.example.com/oidc/callback";
+
+struct Issued {
+    id_token: String,
+    access_token: String,
+    code_challenge: String,
+}
+
+struct IdpState {
+    issuer: String,
+    key: SigningKey,
+    kid: String,
+    codes: HashMap<String, Issued>,
+    userinfo: HashMap<String, Value>,
+    next: u32,
+    discoveries: u32,
+}
+
+#[derive(Clone)]
+struct Idp(Arc<Mutex<IdpState>>);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn sign(key: &SigningKey, kid: &str, payload: &Value) -> String {
+    let header = json!({"alg": "EdDSA", "typ": "JWT", "kid": kid});
+    let signed = format!(
+        "{}.{}",
+        B64.encode(header.to_string()),
+        B64.encode(payload.to_string())
+    );
+    let signature = key.sign(signed.as_bytes());
+    format!("{signed}.{}", B64.encode(signature.to_bytes()))
+}
+
+/// What the provider does differently from an honest one for one login.
+#[derive(Default)]
+struct Tamper {
+    /// Claims that replace or extend the honest ones (`null` removes).
+    claims: Value,
+    /// Sign with a key the provider never published.
+    foreign_key: bool,
+    /// Drop the signature and claim `alg: none`.
+    unsigned: bool,
+    userinfo: Option<Value>,
+}
+
+impl Idp {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let idp = Idp(Arc::new(Mutex::new(IdpState {
+            issuer,
+            key: SigningKey::from_bytes(&[7; 32]),
+            kid: "key-1".into(),
+            codes: HashMap::new(),
+            userinfo: HashMap::new(),
+            next: 0,
+            discoveries: 0,
+        })));
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/jwks", get(jwks))
+            .route("/token", post(token))
+            .route("/userinfo", get(userinfo))
+            .with_state(idp.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        idp
+    }
+
+    fn issuer(&self) -> String {
+        self.0.lock().unwrap().issuer.clone()
+    }
+
+    fn config(&self) -> OidcConfig {
+        OidcConfig {
+            issuer: self.issuer(),
+            client_id: CLIENT_ID.into(),
+            client_secret: CLIENT_SECRET.into(),
+            redirect_url: REDIRECT.into(),
+            scopes: vec!["openid".into(), "profile".into(), "email".into()],
+            extra_params: BTreeMap::new(),
+            allowed_domains: vec![],
+            allowed_users: vec![],
+            allowed_groups: vec![],
+            require_verified_email: true,
+            use_expiry_from_token: false,
+        }
+    }
+
+    fn rotate_key(&self) {
+        let mut idp = self.0.lock().unwrap();
+        idp.key = SigningKey::from_bytes(&[8; 32]);
+        idp.kid = "key-2".into();
+    }
+
+    /// Play the provider's login page: the user signs in as `sub`, and
+    /// the provider hands back an authorization code.
+    fn authorize(&self, start: &LoginStart, sub: &str, tamper: Tamper) -> String {
+        let url = reqwest::Url::parse(&start.url).unwrap();
+        let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(query["state"], start.state);
+        assert_eq!(query["client_id"], CLIENT_ID);
+        assert_eq!(query["redirect_uri"], REDIRECT);
+        assert_eq!(query["response_type"], "code");
+        assert_eq!(query["code_challenge_method"], "S256");
+
+        let mut idp = self.0.lock().unwrap();
+        let mut claims = json!({
+            "iss": idp.issuer,
+            "sub": sub,
+            "aud": CLIENT_ID,
+            "iat": now_secs(),
+            "exp": now_secs() + 300,
+            "nonce": query["nonce"],
+            "preferred_username": sub,
+            "name": format!("{sub} Example"),
+            "email": format!("{sub}@example.com"),
+            "email_verified": true,
+        });
+        if let Some(overrides) = tamper.claims.as_object() {
+            for (name, value) in overrides {
+                if value.is_null() {
+                    claims.as_object_mut().unwrap().remove(name);
+                } else {
+                    claims[name] = value.clone();
+                }
+            }
+        }
+        let id_token = if tamper.unsigned {
+            format!(
+                "{}.{}.",
+                B64.encode(json!({"alg": "none"}).to_string()),
+                B64.encode(claims.to_string())
+            )
+        } else if tamper.foreign_key {
+            sign(&SigningKey::from_bytes(&[66; 32]), &idp.kid, &claims)
+        } else {
+            sign(&idp.key, &idp.kid, &claims)
+        };
+        idp.next += 1;
+        let code = format!("code-{}", idp.next);
+        let access_token = format!("access-{}", idp.next);
+        if let Some(info) = tamper.userinfo {
+            idp.userinfo.insert(access_token.clone(), info);
+        }
+        idp.codes.insert(
+            code.clone(),
+            Issued {
+                id_token,
+                access_token,
+                code_challenge: query["code_challenge"].clone(),
+            },
+        );
+        code
+    }
+}
+
+async fn discovery(State(idp): State<Idp>) -> Json<Value> {
+    let mut idp = idp.0.lock().unwrap();
+    idp.discoveries += 1;
+    let issuer = &idp.issuer;
+    Json(json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/authorize"),
+        "token_endpoint": format!("{issuer}/token"),
+        "userinfo_endpoint": format!("{issuer}/userinfo"),
+        "jwks_uri": format!("{issuer}/jwks"),
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["EdDSA"],
+    }))
+}
+
+async fn jwks(State(idp): State<Idp>) -> Json<Value> {
+    let idp = idp.0.lock().unwrap();
+    Json(json!({"keys": [{
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "use": "sig",
+        "alg": "EdDSA",
+        "kid": idp.kid,
+        "x": B64.encode(idp.key.verifying_key().to_bytes()),
+    }]}))
+}
+
+/// The token endpoint, as strict as a real one: the code works once, the
+/// client must authenticate, and the PKCE verifier must match.
+async fn token(
+    State(idp): State<Idp>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    let refuse = |error: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": error})));
+    let basic =
+        base64::engine::general_purpose::STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"));
+    let by_header = headers
+        .get("authorization")
+        .is_some_and(|h| h.to_str().unwrap() == format!("Basic {basic}"));
+    let by_body = form.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET);
+    if !by_header && !by_body {
+        return refuse("invalid_client");
+    }
+    if form.get("redirect_uri").map(String::as_str) != Some(REDIRECT) {
+        return refuse("invalid_grant");
+    }
+    let Some(issued) = form
+        .get("code")
+        .and_then(|code| idp.0.lock().unwrap().codes.remove(code))
+    else {
+        return refuse("invalid_grant");
+    };
+    let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+    if B64.encode(Sha256::digest(verifier.as_bytes())) != issued.code_challenge {
+        return refuse("invalid_grant");
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": issued.access_token,
+            "token_type": "Bearer",
+            "expires_in": 300,
+            "id_token": issued.id_token,
+        })),
+    )
+}
+
+async fn userinfo(State(idp): State<Idp>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
+    let token = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    match idp.0.lock().unwrap().userinfo.get(token) {
+        Some(info) => (StatusCode::OK, Json(info.clone())),
+        None => (StatusCode::NOT_FOUND, Json(json!({}))),
+    }
+}
+
+#[tokio::test]
+async fn a_registration_has_one_login_in_progress_however_often_it_starts() {
+    let idp = Idp::start().await;
+    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+    let first = oidc.begin(&registration(1)).await.unwrap();
+    let mut latest = oidc.begin(&registration(1)).await.unwrap();
+    for _ in 0..10_001 {
+        latest = oidc.begin(&registration(1)).await.unwrap();
+    }
+
+    // Reloading the login URL did not use up the logins of others.
+    let other = oidc.begin(&registration(2)).await.unwrap();
+    let code = idp.authorize(&other, "bob", Tamper::default());
+    identity(oidc.finish(callback(&other, &code)).await.unwrap());
+
+    // Only the newest start for a registration can be finished.
+    let code = idp.authorize(&first, "alice", Tamper::default());
+    assert_denied(
+        oidc.finish(callback(&first, &code)).await.unwrap(),
+        "superseded login",
+    );
+    let code = idp.authorize(&latest, "alice", Tamper::default());
+    identity(oidc.finish(callback(&latest, &code)).await.unwrap());
+}
+
+fn registration(n: u8) -> RegistrationId {
+    RegistrationId::from_bytes([n; 32])
+}
+
+fn callback(start: &LoginStart, code: &str) -> LoginCallback {
+    LoginCallback {
+        state: start.state.clone(),
+        code: Some(code.to_owned()),
+        error: None,
+        browser_secret: Some(start.browser_secret.clone()),
+    }
+}
+
+/// A whole login as `sub`, with the provider misbehaving as `tamper` says.
+async fn login(oidc: &OidcLogin, idp: &Idp, sub: &str, tamper: Tamper) -> LoginOutcome {
+    let start = oidc.begin(&registration(1)).await.unwrap();
+    let code = idp.authorize(&start, sub, tamper);
+    oidc.finish(callback(&start, &code)).await.unwrap()
+}
+
+fn identity(outcome: LoginOutcome) -> Identity {
+    match outcome {
+        LoginOutcome::Authenticated { identity, .. } => identity,
+        LoginOutcome::Denied { reason } => panic!("login denied: {reason}"),
+    }
+}
+
+fn assert_denied(outcome: LoginOutcome, what: &str) {
+    assert!(
+        matches!(outcome, LoginOutcome::Denied { .. }),
+        "{what}: expected a refusal, got {outcome:?}"
+    );
+}
+
+fn claims(claims: Value) -> Tamper {
+    Tamper {
+        claims,
+        ..Tamper::default()
+    }
+}
+
+#[tokio::test]
+async fn login_yields_the_users_identity() {
+    let idp = Idp::start().await;
+    let mut config = idp.config();
+    config
+        .extra_params
+        .insert("prompt".into(), "select_account".into());
+    let oidc = OidcLogin::discover(config).await.unwrap();
+
+    let start = oidc.begin(&registration(5)).await.unwrap();
+    let url = reqwest::Url::parse(&start.url).unwrap();
+    assert!(
+        start
+            .url
+            .starts_with(&format!("{}/authorize?", idp.issuer()))
+    );
+    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(query["scope"], "openid profile email");
+    assert_eq!(query["prompt"], "select_account");
+    assert!(query["nonce"].len() >= 16 && query["code_challenge"].len() >= 43);
+    assert_eq!(start.state.len(), 64);
+    assert_ne!(start.state, start.browser_secret);
+    // The secret stays between the server and the browser.
+    assert!(!start.url.contains(&start.browser_secret));
+    assert!(!format!("{start:?}").contains(&start.browser_secret));
+
+    let code = idp.authorize(&start, "alice", Tamper::default());
+    let outcome = oidc.finish(callback(&start, &code)).await.unwrap();
+    let LoginOutcome::Authenticated {
+        registration: for_registration,
+        identity,
+    } = outcome
+    else {
+        panic!("login denied: {outcome:?}");
+    };
+    assert_eq!(for_registration, registration(5));
+    assert_eq!(identity.key_expiry, None);
+    assert_eq!(
+        identity.profile,
+        UserProfile {
+            identity: ProviderIdentity::new(idp.issuer(), "alice"),
+            name: "alice".into(),
+            display_name: Some("alice Example".into()),
+            email: Some("alice@example.com".into()),
+            profile_pic_url: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn each_login_can_be_finished_once_and_only_if_it_was_started() {
+    let idp = Idp::start().await;
+    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+    let start = oidc.begin(&registration(1)).await.unwrap();
+    let code = idp.authorize(&start, "alice", Tamper::default());
+    identity(oidc.finish(callback(&start, &code)).await.unwrap());
+
+    // Replaying the callback, even with a fresh code, does nothing.
+    let again = idp.authorize(&start, "alice", Tamper::default());
+    assert_denied(
+        oidc.finish(callback(&start, &again)).await.unwrap(),
+        "replayed state",
+    );
+
+    let mut forged = callback(&start, &again);
+    forged.state = "0".repeat(64);
+    assert_denied(oidc.finish(forged).await.unwrap(), "unknown state");
+}
+
+#[tokio::test]
+async fn only_the_browser_that_started_a_login_can_finish_it() {
+    let idp = Idp::start().await;
+    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+
+    // An attacker completes a login as themselves and sends the victim
+    // the callback link: the victim's browser has no secret for it.
+    let start = oidc.begin(&registration(1)).await.unwrap();
+    let code = idp.authorize(&start, "mallory", Tamper::default());
+    let mut link = callback(&start, &code);
+    link.browser_secret = None;
+    assert_denied(oidc.finish(link).await.unwrap(), "no browser secret");
+    // The attempt spent the login: the right browser cannot finish it either.
+    assert_denied(
+        oidc.finish(callback(&start, &code)).await.unwrap(),
+        "spent state",
+    );
+
+    // A secret from another login of the same browser does not fit.
+    let first = oidc.begin(&registration(1)).await.unwrap();
+    let second = oidc.begin(&registration(2)).await.unwrap();
+    let code = idp.authorize(&first, "alice", Tamper::default());
+    let mut crossed = callback(&first, &code);
+    crossed.browser_secret = Some(second.browser_secret.clone());
+    assert_denied(
+        oidc.finish(crossed).await.unwrap(),
+        "another login's secret",
+    );
+}
+
+#[tokio::test]
+async fn forged_or_misdirected_id_tokens_are_refused() {
+    let idp = Idp::start().await;
+    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+    let past = now_secs() - 3600;
+    let cases = [
+        (
+            "replayed nonce",
+            claims(json!({"nonce": "from-another-login"})),
+        ),
+        ("missing nonce", claims(json!({"nonce": null}))),
+        (
+            "token for another client",
+            claims(json!({"aud": "another-app"})),
+        ),
+        (
+            "token from another issuer",
+            claims(json!({"iss": "https://evil.example"})),
+        ),
+        (
+            "expired token",
+            claims(json!({"exp": past, "iat": past - 300})),
+        ),
+        (
+            "signed with an unpublished key",
+            Tamper {
+                foreign_key: true,
+                ..Tamper::default()
+            },
+        ),
+        (
+            "unsigned token",
+            Tamper {
+                unsigned: true,
+                ..Tamper::default()
+            },
+        ),
+    ];
+    for (what, tamper) in cases {
+        assert_denied(login(&oidc, &idp, "alice", tamper).await, what);
+    }
+    // The same provider, behaving, is accepted.
+    identity(login(&oidc, &idp, "alice", Tamper::default()).await);
+}
+
+#[tokio::test]
+async fn provider_errors_and_missing_codes_are_refused() {
+    let idp = Idp::start().await;
+    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+
+    let start = oidc.begin(&registration(1)).await.unwrap();
+    let mut refused = callback(&start, "unused");
+    refused.code = None;
+    refused.error = Some("access_denied".into());
+    assert_denied(oidc.finish(refused).await.unwrap(), "provider error");
+
+    let start = oidc.begin(&registration(1)).await.unwrap();
+    let mut empty = callback(&start, "unused");
+    empty.code = None;
+    assert_denied(oidc.finish(empty).await.unwrap(), "no code");
+
+    let start = oidc.begin(&registration(1)).await.unwrap();
+    assert_denied(
+        oidc.finish(callback(&start, "code-never-issued"))
+            .await
+            .unwrap(),
+        "unknown code",
+    );
+}
+
+#[tokio::test]
+async fn userinfo_extends_the_token_only_for_the_same_subject() {
+    let idp = Idp::start().await;
+    let mut config = idp.config();
+    config.allowed_groups = vec!["admins".into()];
+    let oidc = OidcLogin::discover(config).await.unwrap();
+
+    // Groups come from userinfo when the token has none.
+    let tamper = Tamper {
+        userinfo: Some(json!({
+            "sub": "alice",
+            "groups": ["staff", "admins"],
+            "name": "Alice From Userinfo",
+            "picture": "https://idp.example/alice.png",
+        })),
+        ..Tamper::default()
+    };
+    let profile = identity(login(&oidc, &idp, "alice", tamper).await).profile;
+    assert_eq!(profile.display_name.as_deref(), Some("Alice From Userinfo"));
+    assert_eq!(
+        profile.profile_pic_url.as_deref(),
+        Some("https://idp.example/alice.png")
+    );
+
+    // Userinfo about somebody else is ignored, so its groups do not count.
+    let tamper = Tamper {
+        userinfo: Some(json!({"sub": "root", "groups": ["admins"]})),
+        ..Tamper::default()
+    };
+    assert_denied(
+        login(&oidc, &idp, "alice", tamper).await,
+        "userinfo for another subject",
+    );
+
+    // Groups in the token itself work, as a list or a single name.
+    for groups in [json!(["admins"]), json!("admins")] {
+        identity(login(&oidc, &idp, "alice", claims(json!({"groups": groups}))).await);
+    }
+    assert_denied(
+        login(&oidc, &idp, "alice", claims(json!({"groups": ["staff"]}))).await,
+        "wrong group",
+    );
+    assert_denied(
+        login(&oidc, &idp, "alice", Tamper::default()).await,
+        "no groups at all",
+    );
+}
+
+#[tokio::test]
+async fn an_unverified_email_from_userinfo_does_not_count_as_verified() {
+    let idp = Idp::start().await;
+    let mut config = idp.config();
+    config.allowed_domains = vec!["corp.example".into()];
+    let oidc = OidcLogin::discover(config).await.unwrap();
+    // The token has a verified address elsewhere; userinfo claims an
+    // address in the allowed domain without verification.
+    let tamper = Tamper {
+        userinfo: Some(json!({"sub": "alice", "email": "alice@corp.example"})),
+        ..Tamper::default()
+    };
+    assert_denied(
+        login(&oidc, &idp, "alice", tamper).await,
+        "unverified userinfo email",
+    );
+    let tamper = Tamper {
+        userinfo: Some(
+            json!({"sub": "alice", "email": "alice@corp.example", "email_verified": true}),
+        ),
+        ..Tamper::default()
+    };
+    let profile = identity(login(&oidc, &idp, "alice", tamper).await).profile;
+    assert_eq!(profile.email.as_deref(), Some("alice@corp.example"));
+}
+
+#[tokio::test]
+async fn allow_lists_are_enforced_end_to_end() {
+    let idp = Idp::start().await;
+    let mut config = idp.config();
+    config.allowed_domains = vec!["Example.com".into()];
+    config.allowed_users = vec!["alice@example.com".into()];
+    let oidc = OidcLogin::discover(config).await.unwrap();
+    identity(login(&oidc, &idp, "alice", Tamper::default()).await);
+    assert_denied(
+        login(&oidc, &idp, "bob", Tamper::default()).await,
+        "right domain, not in allowed_users",
+    );
+    assert_denied(
+        login(
+            &oidc,
+            &idp,
+            "alice",
+            claims(json!({"email_verified": false})),
+        )
+        .await,
+        "unverified email",
+    );
+}
+
+#[tokio::test]
+async fn node_expiry_can_follow_the_token() {
+    let idp = Idp::start().await;
+    let mut config = idp.config();
+    config.use_expiry_from_token = true;
+    let oidc = OidcLogin::discover(config).await.unwrap();
+    let exp = now_secs() + 1234;
+    let identity = identity(login(&oidc, &idp, "alice", claims(json!({"exp": exp}))).await);
+    assert_eq!(
+        identity.key_expiry,
+        Some(UNIX_EPOCH + Duration::from_secs(exp))
+    );
+}
+
+#[tokio::test]
+async fn rotated_signing_keys_are_picked_up() {
+    let idp = Idp::start().await;
+    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+    idp.rotate_key();
+
+    // Right after discovery the keys are not fetched again, so a flood
+    // of bad tokens cannot make the server hammer the provider.
+    assert_denied(
+        login(&oidc, &idp, "alice", Tamper::default()).await,
+        "new key, discovery too recent",
+    );
+    assert_eq!(idp.0.lock().unwrap().discoveries, 1);
+
+    // Later, a token signed with the new key triggers one re-discovery.
+    {
+        let mut provider = oidc.provider.write().await;
+        let earlier = Instant::now() - MIN_REDISCOVERY_INTERVAL - Duration::from_secs(1);
+        *provider = Arc::new(Provider {
+            client: provider.client.clone(),
+            discovered: earlier,
+        });
+    }
+    identity(login(&oidc, &idp, "alice", Tamper::default()).await);
+    assert_eq!(idp.0.lock().unwrap().discoveries, 2);
+}
+
+#[tokio::test]
+async fn bad_configuration_is_refused_at_startup() {
+    let idp = Idp::start().await;
+
+    let mut config = idp.config();
+    config
+        .extra_params
+        .insert("redirect_uri".into(), "https://evil.example".into());
+    let err = OidcLogin::discover(config).await.unwrap_err();
+    assert!(matches!(err, OidcError::Config(_)), "{err}");
+
+    let mut config = idp.config();
+    config.redirect_url = "not a url".into();
+    assert!(matches!(
+        OidcLogin::discover(config).await.unwrap_err(),
+        OidcError::Config(_)
+    ));
+
+    // A provider whose discovery document names another issuer.
+    let mut config = idp.config();
+    config.issuer = format!("{}/", idp.issuer().replace("127.0.0.1", "localhost"));
+    assert!(matches!(
+        OidcLogin::discover(config).await.unwrap_err(),
+        OidcError::Discovery { .. }
+    ));
+
+    // Nothing listening.
+    let mut config = idp.config();
+    config.issuer = "http://127.0.0.1:9".into();
+    assert!(matches!(
+        OidcLogin::discover(config).await.unwrap_err(),
+        OidcError::Discovery { .. }
+    ));
+}
+
+#[tokio::test]
+async fn the_client_secret_is_not_in_debug_output() {
+    let idp = Idp::start().await;
+    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+    let shown = format!("{oidc:?} {:?}", idp.config());
+    assert!(!shown.contains(CLIENT_SECRET), "{shown}");
+    assert!(shown.contains(CLIENT_ID));
+}
+
+mod claim_rules {
+    use super::super::claims::Claims;
+    use super::*;
+
+    fn base() -> Claims {
+        Claims {
+            issuer: "https://idp.example/".into(),
+            subject: "sub-1".into(),
+            username: Some("alice".into()),
+            display_name: None,
+            email: Some("alice@example.com".into()),
+            email_verified: true,
+            picture: None,
+            groups: vec!["staff".into()],
+        }
+    }
+
+    fn config() -> OidcConfig {
+        OidcConfig {
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            redirect_url: String::new(),
+            scopes: vec![],
+            extra_params: BTreeMap::new(),
+            allowed_domains: vec![],
+            allowed_users: vec![],
+            allowed_groups: vec![],
+            require_verified_email: true,
+            use_expiry_from_token: false,
+        }
+    }
+
+    #[test]
+    fn no_lists_allow_everyone_the_provider_authenticated() {
+        let mut claims = base();
+        claims.email = None;
+        claims.groups.clear();
+        assert!(claims.check_allowed(&config()).is_ok());
+    }
+
+    #[test]
+    fn every_configured_list_must_pass() {
+        let allow = |domains: &[&str], users: &[&str], groups: &[&str]| {
+            let mut config = config();
+            config.allowed_domains = domains.iter().map(|s| s.to_string()).collect();
+            config.allowed_users = users.iter().map(|s| s.to_string()).collect();
+            config.allowed_groups = groups.iter().map(|s| s.to_string()).collect();
+            base().check_allowed(&config).is_ok()
+        };
+        assert!(allow(&["example.com"], &[], &[]));
+        assert!(allow(&["other.org", "EXAMPLE.COM"], &[], &[]));
+        assert!(!allow(&["example.org"], &[], &[]));
+        // A domain is matched whole, not as a suffix.
+        assert!(!allow(&["ample.com"], &[], &[]));
+        assert!(!allow(&["com"], &[], &[]));
+        assert!(allow(&[], &["alice@example.com"], &[]));
+        assert!(!allow(&[], &["bob@example.com"], &[]));
+        assert!(allow(&[], &[], &["admins", "staff"]));
+        assert!(!allow(&[], &[], &["admins"]));
+        assert!(allow(&["example.com"], &["alice@example.com"], &["staff"]));
+        assert!(!allow(
+            &["example.com"],
+            &["alice@example.com"],
+            &["admins"]
+        ));
+        assert!(!allow(&["example.com"], &["bob@example.com"], &["staff"]));
+        assert!(!allow(&["example.org"], &["alice@example.com"], &["staff"]));
+    }
+
+    #[test]
+    fn email_lists_need_a_verified_email_unless_configured_otherwise() {
+        let mut config = config();
+        config.allowed_domains = vec!["example.com".into()];
+        let mut claims = base();
+        claims.email_verified = false;
+        assert!(claims.check_allowed(&config).is_err());
+        let mut missing = base();
+        missing.email = None;
+        assert!(missing.check_allowed(&config).is_err());
+
+        config.require_verified_email = false;
+        assert!(claims.check_allowed(&config).is_ok());
+        assert!(missing.check_allowed(&config).is_err());
+    }
+
+    #[test]
+    fn the_last_at_sign_separates_the_domain() {
+        let mut config = config();
+        config.allowed_domains = vec!["example.com".into()];
+        let mut claims = base();
+        claims.email = Some("\"mallory@example.com\"@evil.example".into());
+        assert!(claims.check_allowed(&config).is_err());
+    }
+
+    #[test]
+    fn profile_keeps_only_a_usable_email_and_falls_back_for_the_name() {
+        let profile = base().into_profile(&config());
+        // The issuer keeps its trailing slash: it is not rewritten.
+        assert_eq!(
+            profile.identity,
+            ProviderIdentity::new("https://idp.example/", "sub-1")
+        );
+        assert_eq!(profile.name, "alice");
+        assert_eq!(profile.email.as_deref(), Some("alice@example.com"));
+
+        let mut unverified = base();
+        unverified.email_verified = false;
+        unverified.username = None;
+        let profile = unverified.clone().into_profile(&config());
+        assert_eq!((profile.email, profile.name.as_str()), (None, "sub-1"));
+
+        // A username that reads as an address is not shown as the account
+        // unless it is the user's usable email.
+        let mut posing = base();
+        posing.email_verified = false;
+        posing.username = Some("ceo@corp.example".into());
+        let profile = posing.clone().into_profile(&config());
+        assert_eq!((profile.email, profile.name.as_str()), (None, "sub-1"));
+        posing.email_verified = true;
+        assert_eq!(
+            posing.clone().into_profile(&config()).name,
+            "alice@example.com"
+        );
+        posing.username = posing.email.clone();
+        assert_eq!(posing.into_profile(&config()).name, "alice@example.com");
+
+        let mut lenient = config();
+        lenient.require_verified_email = false;
+        let profile = unverified.into_profile(&lenient);
+        assert_eq!(profile.name, "alice@example.com");
+        assert_eq!(profile.email.as_deref(), Some("alice@example.com"));
+    }
+}
+
+#[tokio::test]
+async fn an_email_is_used_exactly_as_sent_or_not_at_all() {
+    let idp = Idp::start().await;
+    // Cut to the length that is stored, each of these would read as an
+    // address at the allowed domain.
+    let too_long = format!("{}@example.com.evil.example", "a".repeat(243));
+    assert!(
+        too_long
+            .chars()
+            .take(255)
+            .collect::<String>()
+            .ends_with("@example.com")
+    );
+    let unclean = "mallory@example.com\u{0}.evil.example";
+
+    let mut config = idp.config();
+    config.allowed_domains = vec!["example.com".into()];
+    let restricted = OidcLogin::discover(config).await.unwrap();
+    let open = OidcLogin::discover(idp.config()).await.unwrap();
+    for email in [too_long.as_str(), unclean] {
+        let tamper = || claims(json!({"email": email, "email_verified": true}));
+        assert_denied(login(&restricted, &idp, "alice", tamper()).await, email);
+        // Where nothing depends on the email, the user simply has none.
+        let profile = identity(login(&open, &idp, "alice", tamper()).await).profile;
+        assert_eq!(profile.email, None);
+    }
+}
+
+#[tokio::test]
+async fn claim_text_is_cleaned_before_it_is_stored() {
+    let idp = Idp::start().await;
+    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+    let tamper = claims(json!({
+        "preferred_username": format!("  al\u{0}ice\n{}", "x".repeat(400)),
+        "name": "\u{1b}[31m",
+    }));
+    let profile = identity(login(&oidc, &idp, "alice", tamper).await).profile;
+    assert!(profile.name.starts_with("alicexxx"));
+    assert_eq!(profile.name.chars().count(), 253);
+    assert_eq!(profile.display_name.as_deref(), Some("[31m"));
+}

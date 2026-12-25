@@ -1,5 +1,7 @@
 //! Server configuration, read from a TOML file.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -36,7 +38,160 @@ pub struct Config {
     #[serde(default)]
     pub store: StoreConfig,
     #[serde(default)]
+    pub node: NodeConfig,
+    /// Log in through an OpenID Connect provider. Without it, a client
+    /// that registers without a pre-auth key waits for an administrator
+    /// to run `rustscale nodes register`.
+    #[serde(default)]
+    pub oidc: Option<OidcConfig>,
+    #[serde(default)]
     pub policy: PolicyConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeConfig {
+    /// How long a node stays logged in after an interactive login, e.g.
+    /// `180d`; `0` means until it logs out. Nodes registered with a
+    /// pre-auth key never expire.
+    #[serde(default = "default_node_expiry")]
+    pub expiry: Expiry,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            expiry: default_node_expiry(),
+        }
+    }
+}
+
+fn default_node_expiry() -> Expiry {
+    Expiry(Some(rustscale_core::CoreConfig::DEFAULT_NODE_EXPIRY))
+}
+
+/// A lifetime written as a number and a unit (`90s`, `30m`, `12h`, `180d`,
+/// `26w`), or `0` for none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expiry(pub Option<Duration>);
+
+/// Longest expiry accepted. Anything longer is a typo or means "never",
+/// which is written `0`.
+const MAX_EXPIRY_SECS: u64 = 100 * 365 * 86_400;
+
+impl<'de> Deserialize<'de> for Expiry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        if text == "0" {
+            return Ok(Self(None));
+        }
+        match parse_duration_secs(&text) {
+            Ok(0) => Ok(Self(None)),
+            Ok(secs) if secs > MAX_EXPIRY_SECS => Err(serde::de::Error::custom(format!(
+                "duration {text:?} is longer than 100 years; use 0 for no expiry"
+            ))),
+            Ok(secs) => Ok(Self(Some(Duration::from_secs(secs)))),
+            Err(e) => Err(serde::de::Error::custom(format!(
+                "invalid duration {text:?} ({e}): expected e.g. 12h, 180d or 0"
+            ))),
+        }
+    }
+}
+
+/// Seconds in a duration written as a whole number and a unit: `s`, `m`,
+/// `h`, `d` or `w`.
+pub fn parse_duration_secs(text: &str) -> anyhow::Result<u64> {
+    let unit_at = text
+        .find(|c: char| !c.is_ascii_digit())
+        .context("missing unit")?;
+    let (count, unit) = text.split_at(unit_at);
+    let count: u64 = count.parse().context("missing number")?;
+    let unit_secs = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => anyhow::bail!("unknown unit {unit:?}"),
+    };
+    count.checked_mul(unit_secs).context("duration too long")
+}
+
+/// A value that must not reach logs: `Debug` shows a placeholder.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// The `[oidc]` section. Keys follow Headscale's.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcConfig {
+    /// The provider's issuer URL; `/.well-known/openid-configuration`
+    /// under it must be reachable when the server starts.
+    pub issuer: String,
+    pub client_id: String,
+    /// The client secret. Prefer `client_secret_path`, which keeps it
+    /// out of the config file.
+    pub client_secret: Option<Secret>,
+    /// A file holding the client secret.
+    pub client_secret_path: Option<PathBuf>,
+    #[serde(default = "default_oidc_scope")]
+    pub scope: Vec<String>,
+    /// Extra query parameters for the provider's login page.
+    #[serde(default)]
+    pub extra_params: BTreeMap<String, String>,
+    /// Only admit users with an email in these domains.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Only admit users with these email addresses.
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    /// Only admit members of at least one of these groups.
+    #[serde(default)]
+    pub allowed_groups: Vec<String>,
+    /// Use an email only if the provider reports it as verified.
+    #[serde(default = "yes")]
+    pub require_verified_email: bool,
+    /// Expire a node when the ID token of its login expires, instead of
+    /// after `node.expiry`.
+    #[serde(default)]
+    pub use_expiry_from_token: bool,
+}
+
+impl OidcConfig {
+    /// The client secret, from the config or from its file.
+    pub fn read_client_secret(&self) -> anyhow::Result<String> {
+        match (&self.client_secret, &self.client_secret_path) {
+            (Some(secret), None) => Ok(secret.0.clone()),
+            (None, Some(path)) => {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading OIDC client secret {}", path.display()))?;
+                let secret = text.trim();
+                anyhow::ensure!(!secret.is_empty(), "{} is empty", path.display());
+                Ok(secret.to_owned())
+            }
+            (Some(_), Some(_)) => {
+                anyhow::bail!("set only one of oidc.client_secret and oidc.client_secret_path")
+            }
+            (None, None) => {
+                anyhow::bail!("set oidc.client_secret_path or oidc.client_secret")
+            }
+        }
+    }
+}
+
+fn default_oidc_scope() -> Vec<String> {
+    ["openid", "profile", "email"].map(String::from).to_vec()
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -222,25 +377,6 @@ impl Derp {
     }
 }
 
-/// Seconds in a duration written as a whole number and a unit: `s`, `m`,
-/// `h`, `d` or `w`.
-pub fn parse_duration_secs(text: &str) -> anyhow::Result<u64> {
-    let unit_at = text
-        .find(|c: char| !c.is_ascii_digit())
-        .context("missing unit")?;
-    let (count, unit) = text.split_at(unit_at);
-    let count: u64 = count.parse().context("missing number")?;
-    let unit_secs = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 604_800,
-        _ => anyhow::bail!("unknown unit {unit:?}"),
-    };
-    count.checked_mul(unit_secs).context("duration too long")
-}
-
 fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     let text = String::deserialize(deserializer)?;
     parse_duration_secs(&text)
@@ -354,6 +490,109 @@ mod tests {
         assert_eq!(cfg.derp.refresh_interval, Duration::from_secs(3 * 3600));
         assert!(cfg.derp.regions.is_empty());
         assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
+        assert_eq!(cfg.node.expiry.0, Some(Duration::from_secs(180 * 86_400)));
+        assert_eq!(cfg.oidc, None);
+    }
+
+    #[test]
+    fn node_expiry_parses_durations_and_zero() {
+        let expiry = |text: &str| {
+            Config::from_toml(&format!("server_url = \"x\"\n[node]\nexpiry = \"{text}\""))
+                .map(|c| c.node.expiry.0)
+        };
+        assert_eq!(
+            expiry("30d").unwrap(),
+            Some(Duration::from_secs(30 * 86_400))
+        );
+        assert_eq!(expiry("12h").unwrap(), Some(Duration::from_secs(12 * 3600)));
+        assert_eq!(expiry("0").unwrap(), None);
+        assert_eq!(expiry("0s").unwrap(), None);
+        assert!(expiry("36500d").is_ok());
+        for bad in [
+            "",
+            "30",
+            "d",
+            "1.5d",
+            "-1d",
+            "forever",
+            "36501d",
+            "200000000000000d",
+        ] {
+            assert!(expiry(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn oidc_section_parses_with_defaults_and_hides_its_secret() {
+        let cfg = Config::from_toml(
+            r#"
+            server_url = "https://ts.example.com"
+            [oidc]
+            issuer = "https://sso.example.com"
+            client_id = "rustscale"
+            client_secret = "hunter2-secret"
+            "#,
+        )
+        .unwrap();
+        let oidc = cfg.oidc.clone().unwrap();
+        assert_eq!(oidc.scope, ["openid", "profile", "email"]);
+        assert!(oidc.require_verified_email && !oidc.use_expiry_from_token);
+        assert!(oidc.allowed_domains.is_empty() && oidc.allowed_groups.is_empty());
+        assert_eq!(oidc.read_client_secret().unwrap(), "hunter2-secret");
+        assert!(!format!("{cfg:?}").contains("hunter2"));
+
+        let full = Config::from_toml(
+            r#"
+            server_url = "https://ts.example.com"
+            [oidc]
+            issuer = "https://sso.example.com"
+            client_id = "rustscale"
+            client_secret_path = "/nonexistent/secret"
+            scope = ["openid", "email", "groups"]
+            allowed_domains = ["example.com"]
+            allowed_users = ["alice@example.com"]
+            allowed_groups = ["vpn"]
+            require_verified_email = false
+            use_expiry_from_token = true
+            [oidc.extra_params]
+            domain_hint = "example.com"
+            "#,
+        )
+        .unwrap()
+        .oidc
+        .unwrap();
+        assert_eq!(full.allowed_groups, ["vpn"]);
+        assert_eq!(full.extra_params["domain_hint"], "example.com");
+        assert!(!full.require_verified_email && full.use_expiry_from_token);
+        assert!(full.read_client_secret().is_err());
+
+        let typo =
+            "server_url = \"x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\nalowed_users = []";
+        assert!(Config::from_toml(typo).is_err());
+    }
+
+    #[test]
+    fn oidc_client_secret_comes_from_exactly_one_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        std::fs::write(&path, "from-file\n").unwrap();
+        let oidc = |extra: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\n{extra}"
+            ))
+            .unwrap()
+            .oidc
+            .unwrap()
+        };
+        let from_file = oidc(&format!("client_secret_path = {path:?}"));
+        assert_eq!(from_file.read_client_secret().unwrap(), "from-file");
+        let both = oidc(&format!(
+            "client_secret = \"a\"\nclient_secret_path = {path:?}"
+        ));
+        assert!(both.read_client_secret().is_err());
+        assert!(oidc("").read_client_secret().is_err());
+        std::fs::write(&path, "\n").unwrap();
+        assert!(from_file.read_client_secret().is_err());
     }
 
     #[test]

@@ -174,9 +174,6 @@ async fn register(
     let Ok(old_node_key) = parse_key::<NodeKey>(&req.old_node_key) else {
         return bad_request("invalid OldNodeKey");
     };
-    if !req.followup.is_empty() {
-        return Json(register_error("interactive login is not supported")).into_response();
-    }
     let hostname = req
         .hostinfo
         .as_ref()
@@ -192,6 +189,7 @@ async fn register(
         hostinfo: req.hostinfo,
         auth_key: req.auth.map(|a| a.auth_key).filter(|k| !k.is_empty()),
         expiry: req.expiry,
+        followup: crate::login::registration_in_url(&req.followup),
     };
 
     let outcome = match state.tailnet.register(input).await {
@@ -202,18 +200,35 @@ async fn register(
         }
     };
     let resp = match outcome {
-        RegisterOutcome::Authorized { user, .. } => tailcfg::RegisterResponse {
-            user: tailcfg::TsUser {
-                id: user.id.0,
-                display_name: user.name.clone(),
-            },
-            login: tailcfg::Login {
-                id: user.id.0,
-                provider: String::new(),
-                login_name: user.name.clone(),
-                display_name: user.name,
-            },
-            machine_authorized: true,
+        RegisterOutcome::Authorized { user, .. } => {
+            let login_name = match state.tailnet.login_name(&user).await {
+                Ok(name) => name,
+                Err(e) => {
+                    tracing::error!(error = %e, "registration failed");
+                    return Json(register_error("internal error")).into_response();
+                }
+            };
+            tailcfg::RegisterResponse {
+                user: tailcfg::TsUser {
+                    id: user.id.0,
+                    display_name: display_name(&user).to_owned(),
+                },
+                login: tailcfg::Login {
+                    id: user.id.0,
+                    provider: if user.provider.is_some() {
+                        "oidc".into()
+                    } else {
+                        String::new()
+                    },
+                    login_name,
+                    display_name: display_name(&user).to_owned(),
+                },
+                machine_authorized: true,
+                ..Default::default()
+            }
+        }
+        RegisterOutcome::Pending { registration } => tailcfg::RegisterResponse {
+            auth_url: crate::login::register_url(&state.server_url, &registration),
             ..Default::default()
         },
         RegisterOutcome::LoggedOut => tailcfg::RegisterResponse {
@@ -326,10 +341,27 @@ async fn map(
         let mut last_sent: Option<NetMap> = None;
         // TODO(#13): every change resends the full map; send deltas instead.
         loop {
+            let until_expiry = last_sent
+                .as_ref()
+                .and_then(next_key_expiry)
+                .and_then(|at| at.duration_since(SystemTime::now()).ok());
+            let key_expired = async {
+                match until_expiry {
+                    // A moment late rather than early, so the rebuilt map
+                    // sees the key as expired.
+                    Some(wait) => tokio::time::sleep(wait + Duration::from_millis(50)).await,
+                    None => std::future::pending().await,
+                }
+            };
             let frame = tokio::select! {
                 () = tx.closed() => break,
-                changed = changes.changed() => {
-                    if changed.is_err() {
+                changed = async {
+                    tokio::select! {
+                        changed = changes.changed() => changed.is_ok(),
+                        () = key_expired => true,
+                    }
+                } => {
+                    if !changed {
                         break;
                     }
                     match tailnet.netmap(node.id).await {
@@ -432,8 +464,9 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
             .iter()
             .map(|u| tailcfg::UserProfile {
                 id: u.id.0,
-                login_name: u.name.clone(),
-                display_name: u.name.clone(),
+                login_name: netmap.login_names.get(&u.id).cloned().unwrap_or_default(),
+                display_name: display_name(u).to_owned(),
+                profile_pic_url: u.profile_pic_url.clone().unwrap_or_default(),
             })
             .collect(),
         dns_config: Some(tailcfg::DnsConfig {
@@ -443,6 +476,24 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         control_time: Some(SystemTime::now()),
         ..Default::default()
     }
+}
+
+fn display_name(user: &rustscale_types::User) -> &str {
+    user.display_name.as_deref().unwrap_or(&user.name)
+}
+
+/// When the next key in this map expires: the map has to be rebuilt
+/// then, even if nothing else changes, to cut the expired node off.
+fn next_key_expiry(netmap: &NetMap) -> Option<SystemTime> {
+    let now = SystemTime::now();
+    netmap
+        .peers
+        .iter()
+        .map(|(peer, _)| peer)
+        .chain([&netmap.node])
+        .filter_map(|node| node.key_expiry)
+        .filter(|expiry| *expiry > now)
+        .min()
 }
 
 /// `fqdn` is the node's full name without a trailing dot.
