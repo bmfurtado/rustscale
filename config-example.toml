@@ -89,15 +89,17 @@ default = "allow-all"
 # runs, which is what Headscale uses too: nodes then relay through
 # Tailscale's servers (which see encrypted packets only) and rustscale
 # contacts controlplane.tailscale.com to read the list. `urls = []` fetches
-# nothing, for a tailnet that uses only relays of its own. If a list
-# cannot be read the server starts without it and keeps trying.
+# nothing. A config that has `[[derp.regions]]` and no `urls` fetches
+# nothing either: add the line below to it to use both. URLs must be
+# https, or http on this machine. If a list cannot be read the server
+# starts without it and keeps trying.
 urls = ["https://controlplane.tailscale.com/derpmap/default"]
 # How often the lists are fetched again: a whole number and s, m, h, d
 # or w, at least 1m. Connected nodes are told about changes at once.
 refresh_interval = "3h"
 
-# A relay of your own, in addition to the fetched ones. A region with the
-# id of a fetched one replaces it; Tailscale leaves 900 to 999 for these.
+# A relay of your own. With `urls` set as well, a region with the id of a
+# fetched one replaces it; Tailscale leaves 900 to 999 for your own.
 # [[derp.regions]]
 # id = 900
 # code = "home"

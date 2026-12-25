@@ -232,11 +232,14 @@ async fn the_refresh_task_reports_changes_and_retries_unread_urls_sooner() {
 }
 
 #[test]
-fn only_plain_http_and_https_urls_are_accepted() {
+fn only_https_urls_and_http_on_this_machine_are_accepted() {
     for ok in [
         TAILSCALE_DERP_MAP_URL,
         "http://127.0.0.1:8080/derp.json",
+        "http://localhost/derp.json",
+        "http://[::1]:8080/derp.json",
         "https://example.com/map?token=abc",
+        "https://10.0.0.1/map",
     ] {
         check_url(ok).unwrap();
     }
@@ -247,6 +250,16 @@ fn only_plain_http_and_https_urls_are_accepted() {
         "ftp://example.com/map",
     ] {
         assert!(check_url(bad).is_err(), "{bad:?}");
+    }
+    // Plain http to another machine can be rewritten on the way.
+    for remote in [
+        "http://example.com/map",
+        "http://10.0.0.1:8080/map",
+        "http://localhost.example.com/map",
+        "http://[2001:db8::1]/map",
+    ] {
+        let err = check_url(remote).unwrap_err().to_string();
+        assert!(err.contains("plain http"), "{remote}: {err}");
     }
     let err = check_url("https://user:secret@example.com/map")
         .unwrap_err()

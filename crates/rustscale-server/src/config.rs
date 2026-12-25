@@ -324,23 +324,47 @@ impl Dns {
 /// they relay through it until a direct path is found, and do not report
 /// themselves as running before they have a home relay.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "DerpFile")]
 pub struct Derp {
-    /// URLs of DERP maps to fetch, by default the public relays Tailscale
-    /// runs. Empty to use only `regions`, which is also the default of a
-    /// build without the `derp-url` feature.
-    #[serde(default = "default_derp_urls")]
+    /// URLs of DERP maps to fetch. Empty to use only `regions`.
     pub urls: Vec<String>,
     /// How often the URLs are fetched again.
+    pub refresh_interval: Duration,
+    /// Relays of your own. A region here replaces a fetched one with the
+    /// same id.
+    pub regions: Vec<DerpRegion>,
+}
+
+/// `[derp]` as it is written in the config file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DerpFile {
+    urls: Option<Vec<String>>,
     #[serde(
         default = "default_derp_refresh_interval",
         deserialize_with = "duration"
     )]
-    pub refresh_interval: Duration,
-    /// Relays of your own. A region here replaces a fetched one with the
-    /// same id.
+    refresh_interval: Duration,
     #[serde(default)]
-    pub regions: Vec<DerpRegion>,
+    regions: Vec<DerpRegion>,
+}
+
+impl From<DerpFile> for Derp {
+    fn from(file: DerpFile) -> Self {
+        // Tailscale's public relays are for a server that has no relays
+        // of its own. One that names its own keeps to them unless it asks
+        // for more: nodes pick their home relay by latency, and would
+        // otherwise start relaying through servers nobody chose.
+        let urls = file.urls.unwrap_or_else(|| match file.regions.is_empty() {
+            true => default_derp_urls(),
+            false => Vec::new(),
+        });
+        Self {
+            urls,
+            refresh_interval: file.refresh_interval,
+            regions: file.regions,
+        }
+    }
 }
 
 impl Default for Derp {
@@ -749,6 +773,31 @@ mod tests {
 
     #[test]
     #[cfg(feature = "derp-url")]
+    fn tailscales_relays_are_the_default_only_without_relays_of_your_own() {
+        const REGION: &str = "[[derp.regions]]\nid = 900\ncode = \"home\"\nname = \"Home\"\n\
+            [[derp.regions.nodes]]\nname = \"900a\"\nhost_name = \"derp.example.com\"\n\
+            derp_port = 443\n";
+        let with = |derp: &str| {
+            let text = format!("server_url = \"https://ts.example.com\"\n{derp}");
+            Config::from_toml(&text).unwrap().derp
+        };
+        let tailscale = default_derp_urls();
+        assert_eq!(with("").urls, tailscale);
+        assert_eq!(with("[derp]\nrefresh_interval = \"1h\"").urls, tailscale);
+
+        // A server with its own relays announces only those...
+        let own = with(REGION);
+        assert_eq!(own.regions.len(), 1);
+        assert!(own.urls.is_empty());
+        // ...unless it asks for fetched ones as well.
+        let both = with(&format!(
+            "[derp]\nurls = [\"https://controlplane.tailscale.com/derpmap/default\"]\n{REGION}"
+        ));
+        assert_eq!((both.urls, both.regions.len()), (tailscale, 1));
+    }
+
+    #[test]
+    #[cfg(feature = "derp-url")]
     fn fetching_derp_maps_can_be_turned_off_or_pointed_elsewhere() {
         let with = |derp: &str| {
             Config::from_toml(&format!(
@@ -756,11 +805,13 @@ mod tests {
             ))
         };
         assert!(with("urls = []").unwrap().derp.urls.is_empty());
-        let two = r#"urls = ["https://derp.example.com/map.json", "http://10.0.0.1:8080/map"]"#;
+        let two = r#"urls = ["https://derp.example.com/map.json", "http://127.0.0.1:8080/map"]"#;
         assert_eq!(with(two).unwrap().derp.urls.len(), 2);
         let err = with(r#"urls = ["derp.example.com/map"]"#).unwrap_err();
         assert!(format!("{err:#}").contains("derp.urls"), "{err:#}");
         assert!(with(r#"urls = ["https://user:pw@example.com/map"]"#).is_err());
+        let err = with(r#"urls = ["http://derp.example.com/map"]"#).unwrap_err();
+        assert!(format!("{err:#}").contains("plain http"), "{err:#}");
 
         let interval = |text: &str| with(&format!("refresh_interval = \"{text}\""));
         assert_eq!(

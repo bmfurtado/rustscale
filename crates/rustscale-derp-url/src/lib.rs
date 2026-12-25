@@ -32,6 +32,11 @@ pub enum ConfigError {
     Url(String, String),
     #[error("{0:?} is not an http or https URL")]
     Scheme(String),
+    #[error(
+        "the URL for {0} is plain http, which anyone on the way to that host can rewrite; \
+         use https (http is accepted for this machine only)"
+    )]
+    PlainHttp(String),
     #[error("the URL for {0} carries a user name or password, which is not supported")]
     Credentials(String),
     #[error("setting up the HTTP client: {0}")]
@@ -69,6 +74,19 @@ fn parse_url(text: &str) -> Result<Url, ConfigError> {
     let url = Url::parse(text).map_err(|e| ConfigError::Url(text.into(), e.to_string()))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(ConfigError::Scheme(text.into()));
+    }
+    // The map decides which relays every node hands its traffic to, so it
+    // may not cross a network unauthenticated.
+    let host = url.host_str().unwrap_or_default();
+    let loopback = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if url.scheme() == "http" && !loopback {
+        return Err(ConfigError::PlainHttp(
+            url.host_str().unwrap_or_default().into(),
+        ));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(ConfigError::Credentials(
