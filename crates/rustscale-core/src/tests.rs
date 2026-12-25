@@ -312,6 +312,51 @@ async fn a_node_is_renamed_when_its_device_is() {
     assert_eq!(kept.given_name, "phone-1");
 }
 
+/// Clients send map requests that overlap. One that says nothing about
+/// the hostname must not write back the name the node had when it started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_map_requests_do_not_undo_a_rename() {
+    // A store that really suspends between reading and writing a node.
+    let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
+    let net = Tailnet::new(plugins);
+    let node = authorized(net.register(named(1, "web-0")).await.unwrap());
+
+    for round in 1..=200u16 {
+        let hostname = format!("web-{round}");
+        let rename = {
+            let (net, hostinfo) = (net.clone(), serde_json::json!({"Hostname": hostname}));
+            tokio::spawn(async move {
+                net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo))
+                    .await
+            })
+        };
+        let endpoints = {
+            let net = net.clone();
+            let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], round));
+            tokio::spawn(async move {
+                net.update_endpoints(node.id, None, vec![endpoint], None)
+                    .await
+            })
+        };
+        rename.await.unwrap().unwrap();
+        endpoints.await.unwrap().unwrap();
+        let stored = net
+            .plugins()
+            .store
+            .get_node(node.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.given_name, hostname, "round {round}");
+    }
+}
+
 #[tokio::test]
 async fn netmap_carries_dns_settings_only_with_magic_dns() {
     let config = |magic_dns| CoreConfig {

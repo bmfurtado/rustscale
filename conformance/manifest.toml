@@ -371,6 +371,7 @@ tests = [
     "rustscale-server::base_domain_must_be_a_domain_the_server_is_not_in",
     "rustscale-core::nodes_sharing_a_hostname_get_distinct_names",
     "rustscale-core::a_node_is_renamed_when_its_device_is",
+    "rustscale-core::overlapping_map_requests_do_not_undo_a_rename",
     "rustscale-store-sqlite::given_names_are_unique",
     "rustscale-store-sqlite::nodes_from_before_given_names_get_unique_ones",
 ]

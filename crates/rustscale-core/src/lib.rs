@@ -109,7 +109,8 @@ pub enum RegisterOutcome {
 #[derive(Debug)]
 struct Inner {
     config: CoreConfig,
-    /// Serialises registrations so address allocation cannot race.
+    /// Serialises every read-modify-write of a node, so that address and
+    /// name allocation cannot race and no writer puts back stale fields.
     register_lock: tokio::sync::Mutex<()>,
     /// Serialises policy changes so the store and the engine agree on
     /// which one came last.
@@ -191,12 +192,14 @@ impl Tailnet {
             return self.logout(&input).await;
         }
 
-        let existing = store.node_by_machine_key(&input.machine_key).await?;
-
         // A known machine presenting its current (or just-rotated) node key
-        // without new credentials is re-attaching, not registering.
+        // without new credentials is re-attaching, not registering. The
+        // node is read and written under the lock every writer of nodes
+        // holds, so that this cannot put back a name or key another
+        // request has just replaced.
+        let reattaching = self.inner.register_lock.lock().await;
         if input.auth_key.is_none()
-            && let Some(mut node) = existing.clone()
+            && let Some(mut node) = store.node_by_machine_key(&input.machine_key).await?
             && (node.node_key == input.node_key || input.old_node_key == Some(node.node_key))
         {
             node.node_key = input.node_key;
@@ -204,6 +207,7 @@ impl Tailnet {
                 node.hostinfo = input.hostinfo;
             }
             store.update_node(node.clone()).await?;
+            drop(reattaching);
             self.notify_changed();
             let user = self.user_of(&node).await?;
             return Ok(RegisterOutcome::Authorized {
@@ -211,6 +215,8 @@ impl Tailnet {
                 user,
             });
         }
+        // Authentication may take long; it must not hold up other nodes.
+        drop(reattaching);
 
         let request = RegistrationRequest {
             machine_key: input.machine_key,
@@ -317,6 +323,11 @@ impl Tailnet {
         endpoints: Vec<SocketAddr>,
         hostinfo: Option<serde_json::Value>,
     ) -> CoreResult<()> {
+        // Held from reading the node to writing it back: clients send map
+        // requests that overlap, and one working from an older copy would
+        // otherwise undo a rename made by the other. It is also the lock
+        // names are chosen under, so two nodes cannot pick one at once.
+        let _writing = self.inner.register_lock.lock().await;
         let Some(mut current) = self.store().get_node(node).await? else {
             return Ok(());
         };
@@ -335,19 +346,14 @@ impl Tailnet {
             .and_then(|h| h.as_str())
             .filter(|h| !h.is_empty())
             .map(dns::sanitize_hostname);
-        // Names are chosen under the lock registration holds, so two
-        // nodes cannot pick the same one at once.
-        let _naming = match reported {
-            Some(hostname) if hostname != current.hostname => {
-                let guard = self.inner.register_lock.lock().await;
-                let taken = self.store().list_nodes().await?;
-                current.given_name = dns::given_name_for(&hostname, Some(&current), &taken);
-                current.hostname = hostname;
-                tracing::info!(node = node.0, name = %current.given_name, "node renamed");
-                Some(guard)
-            }
-            _ => None,
-        };
+        if let Some(hostname) = reported
+            && hostname != current.hostname
+        {
+            let taken = self.store().list_nodes().await?;
+            current.given_name = dns::given_name_for(&hostname, Some(&current), &taken);
+            current.hostname = hostname;
+            tracing::info!(node = node.0, name = %current.given_name, "node renamed");
+        }
         if current != before {
             self.store().update_node(current).await?;
             self.notify_changed();
