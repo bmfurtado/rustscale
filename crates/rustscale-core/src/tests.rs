@@ -1064,3 +1064,73 @@ async fn registration_is_denied_when_the_policy_refuses_the_credentials_tags() {
             .unwrap(),
     );
 }
+
+/// Authorizes everyone and remembers the time its operation ran at.
+#[derive(Debug)]
+struct Clock {
+    user: UserId,
+    asked_at: Mutex<Option<SystemTime>>,
+}
+
+#[async_trait]
+impl AuthProvider for Clock {
+    fn name(&self) -> &'static str {
+        "test-clock"
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &StateCtx<'_>,
+        _: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
+        *self.asked_at.lock().unwrap() = Some(ctx.base().now());
+        Ok(AuthDecision::Authorized(Grant::user(self.user)))
+    }
+}
+
+#[tokio::test]
+async fn credentials_are_judged_after_the_wait_for_a_login_not_before() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let clock = Arc::new(Clock {
+        user,
+        asked_at: Mutex::new(None),
+    });
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![clock.clone()];
+    let net = Tailnet::new(plugins);
+
+    // A request with no credential waits for a login; none comes while
+    // the client asks again, this time with a key.
+    let id = net
+        .inner
+        .pending
+        .insert(&input(1, 1, None))
+        .unwrap()
+        .unwrap();
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move {
+            let held = RegisterInput {
+                auth_key: Some("a key that expires during the wait".into()),
+                ..followup(1, 1, &id)
+            };
+            net.register(held).await.unwrap()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished());
+    assert_eq!(*clock.asked_at.lock().unwrap(), None);
+
+    // The wait ends without a login.
+    let wait_ended = SystemTime::now();
+    net.inner
+        .pending
+        .remove_machine(&MachineKey::from_bytes([1; 32]));
+    authorized(waiter.await.unwrap());
+    let asked_at = clock.asked_at.lock().unwrap().unwrap();
+    assert!(
+        asked_at >= wait_ended,
+        "the key was judged at a time from before the wait"
+    );
+}

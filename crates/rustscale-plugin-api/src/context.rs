@@ -20,7 +20,10 @@ impl fmt::Display for RequestId {
 /// to, what time that operation runs at, and when it has to be done.
 ///
 /// A plugin takes the time from here and not from the system clock, so
-/// that every step of one operation agrees on what "now" is.
+/// that every step of one operation agrees on what "now" is. That only
+/// holds while operations are short: whoever makes a context makes it
+/// after any long wait, never before, or expiry would be judged by a
+/// time that has passed.
 #[derive(Debug, Clone)]
 pub struct Ctx {
     request: RequestId,

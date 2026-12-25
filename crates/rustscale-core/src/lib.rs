@@ -262,10 +262,9 @@ impl Tailnet {
 
     /// Handle a registration request.
     pub async fn register(&self, input: RegisterInput) -> CoreResult<RegisterOutcome> {
-        let ctx = self.ctx();
         let store = self.store();
 
-        if input.expiry.is_some_and(|t| t <= ctx.now()) {
+        if input.expiry.is_some_and(|t| t <= SystemTime::now()) {
             return self.logout(&input).await;
         }
 
@@ -278,6 +277,11 @@ impl Tailnet {
         {
             return Ok(outcome);
         }
+
+        // The operation starts here, after the wait above, which can last
+        // minutes: a key or credential that expired while the client
+        // waited must be judged by the time now, not the time it asked.
+        let ctx = self.ctx();
 
         // A node key identifies one node to its peers. A machine asking
         // with another machine's key is refused outright rather than
