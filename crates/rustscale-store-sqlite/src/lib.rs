@@ -125,6 +125,28 @@ impl SqliteStore {
             Some(_) => None,
             None => Some(self.gate.lock().await),
         };
+        // SQLite ends a transaction by itself after some errors (disk
+        // full, I/O error, out of memory). A statement sent after that
+        // would take effect on its own, so it is refused instead.
+        let in_transaction = self.tx.is_some();
+        self.run(move |conn| {
+            if in_transaction && conn.is_autocommit() {
+                return Err(PluginError::Backend {
+                    plugin: PLUGIN,
+                    source: "the database ended the transaction after an error".into(),
+                });
+            }
+            op(conn)
+        })
+        .await
+    }
+
+    /// Send `op` to the connection's thread and wait for its result.
+    async fn run<T, F>(&self, op: F) -> PluginResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> PluginResult<T> + Send + 'static,
+    {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.send(Box::new(move |conn| {
             // The caller may have stopped waiting.
@@ -436,7 +458,7 @@ impl Store for SqliteStore {
         // fail on it halfway through the transaction. If this fails or
         // is abandoned, dropping `tx` rolls back whatever was begun and
         // releases the gate.
-        tx.with(|conn| conn.execute_batch("BEGIN IMMEDIATE").map_err(backend))
+        tx.run(|conn| conn.execute_batch("BEGIN IMMEDIATE").map_err(backend))
             .await?;
         Ok(Box::new(tx))
     }

@@ -226,3 +226,22 @@ fn a_transaction_dropped_outside_the_runtime_is_rolled_back() {
         store.begin().await.unwrap().commit().await.unwrap();
     });
 }
+
+#[tokio::test]
+async fn a_transaction_the_database_ended_refuses_further_calls() {
+    let store = store();
+    let tx = store.begin().await.unwrap();
+    tx.create_user("alice").await.unwrap();
+    // What SQLite does by itself on a full disk or an I/O error.
+    store
+        .run(|conn| conn.execute_batch("ROLLBACK").map_err(backend))
+        .await
+        .unwrap();
+
+    // Without the refusal these would be written one by one.
+    assert!(tx.create_user("bob").await.is_err());
+    assert!(tx.list_users().await.is_err());
+    assert!(tx.commit().await.is_err());
+    assert!(store.list_users().await.unwrap().is_empty());
+    store.begin().await.unwrap().commit().await.unwrap();
+}

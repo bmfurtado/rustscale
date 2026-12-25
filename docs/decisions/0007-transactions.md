@@ -68,6 +68,9 @@ see its changes early.
   The connection's thread runs operations in the order sent, so when a
   caller gives up on a call halfway (its client disconnected), the
   rollback still comes after that call's statement, never before it.
+  SQLite ends a transaction by itself after some errors (disk full, I/O
+  error); every later call on that transaction, and its commit, is then
+  refused, so nothing of it is written on its own.
 - **In-memory** copies the state at begin and swaps the copy in at
   commit.
 - **Postgres**, when it comes, uses a pooled connection per transaction
