@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use rustscale_plugin_api::{Grant, StaticDerpSource, async_trait};
 use rustscale_store_memory::MemoryStore;
-use rustscale_types::{DerpRegion, MachineKey, NodeKey, UserId, UserProfile};
+use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId, UserProfile};
 
 use super::*;
 
@@ -84,7 +84,7 @@ fn followup(machine: u8, node: u8, id: &RegistrationId) -> RegisterInput {
 fn identity(sub: &str, name: &str) -> Identity {
     Identity {
         profile: UserProfile {
-            provider_id: format!("https://idp.example/{sub}"),
+            identity: ProviderIdentity::new("https://idp.example", sub),
             name: name.into(),
             display_name: None,
             email: Some(format!("{name}@example.com")),
@@ -388,8 +388,8 @@ async fn registration_without_credentials_waits_for_a_login() {
         .unwrap();
     assert_eq!(user.name, "bob");
     assert_eq!(
-        user.provider_id.as_deref(),
-        Some("https://idp.example/sub-1")
+        user.provider,
+        Some(ProviderIdentity::new("https://idp.example", "sub-1"))
     );
     assert_eq!(node.hostname, "host-1");
     assert_eq!(authorized(waiter.await.unwrap()), node);
@@ -518,7 +518,7 @@ async fn a_machine_holds_one_pending_registration_however_often_it_asks() {
 }
 
 #[tokio::test]
-async fn logins_are_matched_to_users_by_provider_id_only() {
+async fn logins_are_matched_to_users_by_issuer_and_subject_only() {
     let (net, alice) = tailnet_with_user(Grant::user).await;
     // The provider reports the local user's name and an email: it still
     // gets a user of its own.

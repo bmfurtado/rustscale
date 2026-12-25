@@ -33,12 +33,16 @@ with `rustscale nodes register`.
   another machine join. A server restart drops them; the client asks for a
   new URL.
 - **A provider user is identified by issuer and subject, never by e-mail
-  or name.** `User` gains `provider_id` (`<issuer>/<sub>`, the format
-  Headscale stores), display name, e-mail and picture, refreshed at every
-  login. Names are unique among local users only: two provider users may
+  or name.** `User` gains the issuer and subject, display name, e-mail
+  and picture, the last three refreshed at every login. Issuer and
+  subject are stored as two values, unique as a pair, each exactly as the
+  provider sent it. Headscale joins them into one `<issuer>/<sub>`
+  string; both parts may contain a slash, so with several providers two
+  different users could get the same joined id. An import of a Headscale
+  database has to split its string at the known issuer. Names are unique among local users only: two provider users may
   share one, and a provider user named like a local user does not become
   that user. Peers are shown a provider user's verified e-mail as the
-  login name, or the provider id when there is none, never the name the
+  login name, or issuer and subject written out when there is none, never the name the
   user chose at the provider, because services behind `tailscale serve`
   decide access on the login name. The access policy names a provider
   user the same way, so `alice@` in a policy is the local user `alice`

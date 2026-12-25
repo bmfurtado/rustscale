@@ -14,8 +14,8 @@ async fn users_get_sequential_ids_and_unique_names() {
 }
 
 #[tokio::test]
-async fn provider_users_are_matched_only_by_provider_id() {
-    suite::provider_users_are_matched_only_by_provider_id(&store()).await;
+async fn provider_users_are_matched_only_by_issuer_and_subject() {
+    suite::provider_users_are_matched_only_by_issuer_and_subject(&store()).await;
 }
 
 #[tokio::test]

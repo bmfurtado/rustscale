@@ -582,7 +582,7 @@ fn registration_of(auth_url: &Value) -> rustscale_plugin_api::RegistrationId {
 fn alice() -> rustscale_plugin_api::Identity {
     rustscale_plugin_api::Identity {
         profile: rustscale_types::UserProfile {
-            provider_id: "https://idp.example/alice".into(),
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "alice"),
             name: "alice".into(),
             display_name: Some("Alice Example".into()),
             email: Some("alice@example.com".into()),
@@ -736,8 +736,11 @@ fn a_provider_users_chosen_name_is_never_their_login_name() {
     assert_eq!(local.login_name(), "alice");
 
     let mut posing = local.clone();
-    posing.provider_id = Some("https://idp.example/sub-9".into());
-    assert_eq!(posing.login_name(), "https://idp.example/sub-9");
+    posing.provider = Some(rustscale_types::ProviderIdentity::new(
+        "https://idp.example",
+        "sub-9",
+    ));
+    assert_eq!(posing.login_name(), "https://idp.example#sub-9");
     assert_eq!(super::display_name(&posing), "alice");
 
     posing.email = Some("mallory@example.com".into());

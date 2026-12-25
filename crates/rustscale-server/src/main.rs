@@ -259,11 +259,15 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
                 u.id.to_string(),
                 u.name,
                 u.email.unwrap_or_default(),
-                u.provider_id.unwrap_or_default(),
+                u.provider
+                    .as_ref()
+                    .map(|p| p.issuer.clone())
+                    .unwrap_or_default(),
+                u.provider.map(|p| p.subject).unwrap_or_default(),
             ]
         })
         .collect();
-    print_table(&["ID", "NAME", "EMAIL", "PROVIDER ID"], &rows);
+    print_table(&["ID", "NAME", "EMAIL", "ISSUER", "SUBJECT"], &rows);
     Ok(())
 }
 

@@ -56,17 +56,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         id   INTEGER PRIMARY KEY CHECK (id = 1),
         text TEXT NOT NULL
     ) STRICT;",
-    // 3: users from an identity provider. They are identified by
-    // provider_id, so names are unique among local users only. SQLite
+    // 3: users from an identity provider. They are identified by the
+    // provider's issuer and its subject for them, as two columns that are
+    // unique as a pair, so names are unique among local users only. SQLite
     // cannot drop the UNIQUE on users.name in place: the table is rebuilt,
     // keeping every id and the AUTOINCREMENT counter.
     "CREATE TABLE users_new (
         id              INTEGER PRIMARY KEY AUTOINCREMENT,
         name            TEXT NOT NULL,
-        provider_id     TEXT UNIQUE,
+        issuer          TEXT,
+        subject         TEXT,
         display_name    TEXT,
         email           TEXT,
-        profile_pic_url TEXT
+        profile_pic_url TEXT,
+        UNIQUE (issuer, subject),
+        CHECK ((issuer IS NULL) = (subject IS NULL))
     ) STRICT;
     INSERT INTO users_new (id, name) SELECT id, name FROM users;
     DELETE FROM sqlite_sequence WHERE name = 'users_new';
@@ -74,7 +78,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         SELECT 'users_new', seq FROM sqlite_sequence WHERE name = 'users';
     DROP TABLE users;
     ALTER TABLE users_new RENAME TO users;
-    CREATE UNIQUE INDEX users_local_name ON users(name) WHERE provider_id IS NULL;",
+    CREATE UNIQUE INDEX users_local_name ON users(name) WHERE issuer IS NULL;",
 ];
 
 fn version(conn: &Connection) -> PluginResult<usize> {
@@ -258,13 +262,14 @@ mod tests {
                 .is_err()
         );
         conn.execute_batch(
-            "INSERT INTO users (name, provider_id) VALUES ('alice', 'idp/1');
-             INSERT INTO users (name, provider_id) VALUES ('alice', 'idp/2');",
+            "INSERT INTO users (name, issuer, subject) VALUES ('alice', 'idp', '1');
+             INSERT INTO users (name, issuer, subject) VALUES ('alice', 'idp', '2');
+             INSERT INTO users (name, issuer, subject) VALUES ('alice', 'idp2', '1');",
         )
         .unwrap();
         assert!(
             conn.execute(
-                "INSERT INTO users (name, provider_id) VALUES ('zed', 'idp/1')",
+                "INSERT INTO users (name, issuer, subject) VALUES ('zed', 'idp', '1')",
                 []
             )
             .is_err()

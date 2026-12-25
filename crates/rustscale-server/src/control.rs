@@ -207,12 +207,12 @@ async fn register(
             },
             login: tailcfg::Login {
                 id: user.id.0,
-                provider: if user.provider_id.is_some() {
+                provider: if user.provider.is_some() {
                     "oidc".into()
                 } else {
                     String::new()
                 },
-                login_name: user.login_name().to_owned(),
+                login_name: user.login_name().into_owned(),
                 display_name: display_name(&user).to_owned(),
             },
             machine_authorized: true,
@@ -456,7 +456,7 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
             .iter()
             .map(|u| tailcfg::UserProfile {
                 id: u.id.0,
-                login_name: u.login_name().to_owned(),
+                login_name: u.login_name().into_owned(),
                 display_name: display_name(u).to_owned(),
                 profile_pic_url: u.profile_pic_url.clone().unwrap_or_default(),
             })

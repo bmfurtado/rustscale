@@ -13,7 +13,7 @@ use axum::{Form, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ed25519_dalek::{Signer, SigningKey};
-use rustscale_types::UserProfile;
+use rustscale_types::{ProviderIdentity, UserProfile};
 use serde_json::{Value, json};
 
 use super::*;
@@ -369,7 +369,7 @@ async fn login_yields_the_users_identity() {
     assert_eq!(
         identity.profile,
         UserProfile {
-            provider_id: format!("{}/alice", idp.issuer()),
+            identity: ProviderIdentity::new(idp.issuer(), "alice"),
             name: "alice".into(),
             display_name: Some("alice Example".into()),
             email: Some("alice@example.com".into()),
@@ -779,7 +779,11 @@ mod claim_rules {
     #[test]
     fn profile_keeps_only_a_usable_email_and_falls_back_for_the_name() {
         let profile = base().into_profile(&config());
-        assert_eq!(profile.provider_id, "https://idp.example/sub-1");
+        // The issuer keeps its trailing slash: it is not rewritten.
+        assert_eq!(
+            profile.identity,
+            ProviderIdentity::new("https://idp.example/", "sub-1")
+        );
         assert_eq!(profile.name, "alice");
         assert_eq!(profile.email.as_deref(), Some("alice@example.com"));
 

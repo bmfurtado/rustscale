@@ -6,7 +6,8 @@ use std::sync::Mutex;
 
 use rustscale_plugin_api::{NewAuthKey, NewNode, PluginError, PluginResult, Store, async_trait};
 use rustscale_types::{
-    AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, User, UserId, UserProfile,
+    AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User, UserId,
+    UserProfile,
 };
 
 #[derive(Debug, Default)]
@@ -48,7 +49,7 @@ impl Store for MemoryStore {
         let mut s = self.lock();
         if s.users
             .values()
-            .any(|u| u.provider_id.is_none() && u.name == name)
+            .any(|u| u.provider.is_none() && u.name == name)
         {
             return Err(PluginError::Conflict(format!("user {name:?} exists")));
         }
@@ -65,7 +66,7 @@ impl Store for MemoryStore {
     async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>> {
         let s = self.lock();
         let mut named = s.users.values().filter(|u| u.name == name);
-        if let Some(local) = named.clone().find(|u| u.provider_id.is_none()) {
+        if let Some(local) = named.clone().find(|u| u.provider.is_none()) {
             return Ok(Some(local.clone()));
         }
         match (named.next(), named.next()) {
@@ -76,12 +77,15 @@ impl Store for MemoryStore {
         }
     }
 
-    async fn user_by_provider_id(&self, provider_id: &str) -> PluginResult<Option<User>> {
+    async fn user_by_provider_identity(
+        &self,
+        identity: &ProviderIdentity,
+    ) -> PluginResult<Option<User>> {
         let s = self.lock();
         let found = s
             .users
             .values()
-            .find(|u| u.provider_id.as_deref() == Some(provider_id));
+            .find(|u| u.provider.as_ref() == Some(identity));
         Ok(found.cloned())
     }
 
@@ -90,7 +94,7 @@ impl Store for MemoryStore {
         let existing = s
             .users
             .values()
-            .find(|u| u.provider_id.as_deref() == Some(&profile.provider_id))
+            .find(|u| u.provider.as_ref() == Some(&profile.identity))
             .map(|u| u.id);
         let id = existing.unwrap_or_else(|| {
             s.next_user += 1;
@@ -99,7 +103,7 @@ impl Store for MemoryStore {
         let user = User {
             id,
             name: profile.name,
-            provider_id: Some(profile.provider_id),
+            provider: Some(profile.identity),
             display_name: profile.display_name,
             email: profile.email,
             profile_pic_url: profile.profile_pic_url,
@@ -261,8 +265,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_users_are_matched_only_by_provider_id() {
-        suite::provider_users_are_matched_only_by_provider_id(&MemoryStore::new()).await;
+    async fn provider_users_are_matched_only_by_issuer_and_subject() {
+        suite::provider_users_are_matched_only_by_issuer_and_subject(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

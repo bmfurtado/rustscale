@@ -25,7 +25,7 @@ impl Snapshot {
                 // name they picked at an identity provider.
                 .map(|user| PolicyUser {
                     id: user.id.0,
-                    name: user.login_name().to_owned(),
+                    name: user.login_name().into_owned(),
                     email: user.email.clone(),
                 })
                 .collect(),
@@ -308,9 +308,15 @@ mod tests {
         // Both come from an identity provider. One picked the name the
         // policy gives rights to; the other has the email it names.
         let mut posing = User::local(UserId(1), "alice");
-        posing.provider_id = Some("https://idp.example/sub-1".into());
+        posing.provider = Some(rustscale_types::ProviderIdentity::new(
+            "https://idp.example",
+            "sub-1",
+        ));
         let mut bob = User::local(UserId(2), "bob");
-        bob.provider_id = Some("https://idp.example/sub-2".into());
+        bob.provider = Some(rustscale_types::ProviderIdentity::new(
+            "https://idp.example",
+            "sub-2",
+        ));
         bob.email = Some("bob@example.com".into());
         let users = [posing, bob];
         let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];

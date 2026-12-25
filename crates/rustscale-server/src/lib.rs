@@ -488,7 +488,7 @@ mod tests {
         // A name a provider user chose does not make them the one an
         // administrator means by it.
         let profile = rustscale_types::UserProfile {
-            provider_id: "https://idp.example/sub-1".into(),
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1"),
             name: "ops".into(),
             display_name: None,
             email: None,
@@ -560,7 +560,7 @@ mod tests {
         // Someone at the provider picked the local user's name.
         let identity = rustscale_plugin_api::Identity {
             profile: rustscale_types::UserProfile {
-                provider_id: "https://idp.example/sub-9".into(),
+                identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-9"),
                 name: "alice".into(),
                 display_name: None,
                 email: None,
@@ -576,7 +576,7 @@ mod tests {
             .unwrap();
 
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
-        assert_eq!(nodes[0]["user"], "https://idp.example/sub-9");
+        assert_eq!(nodes[0]["user"], "https://idp.example#sub-9");
     }
 
     #[tokio::test]
@@ -585,7 +585,7 @@ mod tests {
         let store = &state.tailnet.plugins().store;
         store.create_user("local").await.unwrap();
         let profile = rustscale_types::UserProfile {
-            provider_id: "https://idp.example/alice".into(),
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "alice"),
             name: "alice".into(),
             display_name: Some("Alice".into()),
             email: Some("alice@example.com".into()),
@@ -598,7 +598,8 @@ mod tests {
             json!([
                 {"id": 1, "name": "local"},
                 {"id": 2, "name": "alice", "display_name": "Alice",
-                 "email": "alice@example.com", "provider_id": "https://idp.example/alice"},
+                 "email": "alice@example.com",
+                 "provider": {"issuer": "https://idp.example", "subject": "alice"}},
             ])
         );
     }

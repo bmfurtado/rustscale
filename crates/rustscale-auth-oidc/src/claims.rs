@@ -3,7 +3,7 @@
 
 use openidconnect::core::CoreGenderClaim;
 use openidconnect::{AdditionalClaims, IdTokenClaims, UserInfoClaims};
-use rustscale_types::UserProfile;
+use rustscale_types::{ProviderIdentity, UserProfile};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::OidcConfig;
@@ -163,19 +163,16 @@ impl Claims {
 
     pub fn into_profile(self, config: &OidcConfig) -> UserProfile {
         let email = self.usable_email(config).map(str::to_owned);
-        // Headscale's format, so its users keep their identity when a
-        // database is migrated.
-        let provider_id = format!("{}/{}", self.issuer.trim_end_matches('/'), self.subject);
-        // Peers see the name as the account when there is no email. The
-        // username is whatever the user typed at the provider, so one
-        // that reads as an address is used only if it is their email.
+        // The username is whatever the user typed at the provider, so one
+        // that reads as an address is kept only if it is their email.
         let name = self
             .username
             .filter(|name| !name.contains('@') || Some(name) == email.as_ref())
             .or_else(|| email.clone())
             .unwrap_or_else(|| self.subject.chars().take(MAX_CLAIM_CHARS).collect());
         UserProfile {
-            provider_id,
+            // Both exactly as the provider sent them.
+            identity: ProviderIdentity::new(self.issuer, self.subject),
             name,
             display_name: self.display_name,
             email,

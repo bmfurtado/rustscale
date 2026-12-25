@@ -18,7 +18,8 @@ use std::time::{Duration, SystemTime};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rustscale_plugin_api::{NewAuthKey, NewNode, PluginError, PluginResult, Store, async_trait};
 use rustscale_types::{
-    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId, UserProfile,
+    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User,
+    UserId, UserProfile,
 };
 
 const PLUGIN: &str = "sqlite";
@@ -152,16 +153,20 @@ fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
     .map_err(backend)
 }
 
-const USER_COLUMNS: &str = "id, name, provider_id, display_name, email, profile_pic_url";
+const USER_COLUMNS: &str = "id, name, issuer, subject, display_name, email, profile_pic_url";
 
 fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
         id: UserId(row.get::<_, i64>(0)? as u64),
         name: row.get(1)?,
-        provider_id: row.get(2)?,
-        display_name: row.get(3)?,
-        email: row.get(4)?,
-        profile_pic_url: row.get(5)?,
+        // The schema keeps the two together: both set or both null.
+        provider: match (row.get(2)?, row.get(3)?) {
+            (Some(issuer), Some(subject)) => Some(ProviderIdentity { issuer, subject }),
+            _ => None,
+        },
+        display_name: row.get(4)?,
+        email: row.get(5)?,
+        profile_pic_url: row.get(6)?,
     })
 }
 
@@ -411,7 +416,7 @@ impl Store for SqliteStore {
             let mut stmt = conn
                 .prepare_cached(&format!(
                     "SELECT {USER_COLUMNS} FROM users WHERE name = ?1 \
-                     ORDER BY provider_id IS NOT NULL, id LIMIT 2"
+                     ORDER BY issuer IS NOT NULL, id LIMIT 2"
                 ))
                 .map_err(backend)?;
             let mut found = stmt
@@ -420,7 +425,7 @@ impl Store for SqliteStore {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(backend)?;
             match found.as_slice() {
-                [first, _] if first.provider_id.is_some() => Err(PluginError::Conflict(format!(
+                [first, _] if first.provider.is_some() => Err(PluginError::Conflict(format!(
                     "several users are named {name:?}"
                 ))),
                 _ => Ok((!found.is_empty()).then(|| found.swap_remove(0))),
@@ -429,12 +434,15 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn user_by_provider_id(&self, provider_id: &str) -> PluginResult<Option<User>> {
-        let provider_id = provider_id.to_owned();
+    async fn user_by_provider_identity(
+        &self,
+        identity: &ProviderIdentity,
+    ) -> PluginResult<Option<User>> {
+        let identity = identity.clone();
         self.with(move |conn| {
             conn.query_row(
-                &format!("SELECT {USER_COLUMNS} FROM users WHERE provider_id = ?1"),
-                [&provider_id],
+                &format!("SELECT {USER_COLUMNS} FROM users WHERE issuer = ?1 AND subject = ?2"),
+                [&identity.issuer, &identity.subject],
                 user_from,
             )
             .optional()
@@ -447,16 +455,17 @@ impl Store for SqliteStore {
         self.with(move |conn| {
             conn.query_row(
                 &format!(
-                    "INSERT INTO users (name, provider_id, display_name, email, profile_pic_url) \
-                     VALUES (?1, ?2, ?3, ?4, ?5) \
-                     ON CONFLICT (provider_id) DO UPDATE SET name = excluded.name, \
+                    "INSERT INTO users (name, issuer, subject, display_name, email, \
+                     profile_pic_url) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                     ON CONFLICT (issuer, subject) DO UPDATE SET name = excluded.name, \
                      display_name = excluded.display_name, email = excluded.email, \
                      profile_pic_url = excluded.profile_pic_url \
                      RETURNING {USER_COLUMNS}"
                 ),
                 params![
                     profile.name,
-                    profile.provider_id,
+                    profile.identity.issuer,
+                    profile.identity.subject,
                     profile.display_name,
                     profile.email,
                     profile.profile_pic_url

@@ -141,11 +141,8 @@ fn oidc_login_registers_a_node_that_reaches_its_peers() {
         .iter()
         .find(|u| u["email"] == "alice@example.com")
         .unwrap_or_else(|| panic!("{users:?}"));
-    let provider_id = alice["provider_id"].as_str().unwrap();
-    assert!(
-        provider_id.starts_with(&format!("{}/", s.dex.issuer())),
-        "{provider_id}"
-    );
+    assert_eq!(alice["provider"]["issuer"], s.dex.issuer(), "{alice}");
+    assert!(alice["provider"]["subject"].is_string(), "{alice}");
     let nodes = s.server.nodes().unwrap();
     assert!(s.node(&nodes, "node-b")["key_expiry"].is_string());
     assert!(s.node(&nodes, "node-a").get("key_expiry").is_none());
@@ -323,11 +320,13 @@ fn observed(node: &TailscaleNode) -> serde_json::Value {
     })
 }
 
-/// The part of a provider id after the issuer: the subject.
-fn subject<'a>(user: &'a serde_json::Value, field: &str, issuer: &str) -> &'a str {
-    let id = user[field].as_str().unwrap_or_default();
+/// The subject in Headscale's provider id, which is the issuer, a slash
+/// and the subject in one string.
+fn headscale_subject<'a>(user: &'a serde_json::Value, issuer: &str) -> &'a str {
+    let id = user["provider_id"].as_str().unwrap_or_default();
     id.strip_prefix(issuer)
-        .unwrap_or_else(|| panic!("{id} does not start with {issuer}"))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or_else(|| panic!("{id} does not start with {issuer}/"))
 }
 
 #[test]
@@ -357,13 +356,14 @@ fn oidc_login_looks_the_same_to_a_client_as_on_headscale() {
     assert_eq!(observed(&ours), observed(&theirs));
 
     // Both servers file the user under the issuer and the same subject,
-    // so a Headscale database's users keep their identity here.
+    // so the users of a Headscale database can be told who they are here.
     let our_users = s.server.users().unwrap();
     let their_users = hs.users().unwrap();
     assert_eq!((our_users.len(), their_users.len()), (1, 1));
+    assert_eq!(our_users[0]["provider"]["issuer"], s.dex.issuer());
     assert_eq!(
-        subject(&our_users[0], "provider_id", s.dex.issuer()),
-        subject(&their_users[0], "provider_id", dex.issuer()),
+        our_users[0]["provider"]["subject"],
+        headscale_subject(&their_users[0], dex.issuer()),
     );
     assert_eq!(our_users[0]["email"], their_users[0]["email"]);
     assert_eq!(our_users[0]["name"], their_users[0]["name"]);

@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use rustscale_types::{DiscoKey, MachineKey, NodeId, NodeKey, User, UserId, UserProfile};
+use rustscale_types::{
+    DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, User, UserId, UserProfile,
+};
 
 use crate::{NewAuthKey, NewNode, PluginError, Store};
 
@@ -57,10 +59,15 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
 }
 
+/// Subject `sub` at the test provider.
+pub fn identity(sub: &str) -> ProviderIdentity {
+    ProviderIdentity::new("https://idp.example", sub)
+}
+
 /// A provider profile for subject `sub` with login name `name`.
 pub fn profile(sub: &str, name: &str) -> UserProfile {
     UserProfile {
-        provider_id: format!("https://idp.example/{sub}"),
+        identity: identity(sub),
         name: name.into(),
         display_name: Some(format!("{name} (display)")),
         email: Some(format!("{name}@example.com")),
@@ -68,7 +75,7 @@ pub fn profile(sub: &str, name: &str) -> UserProfile {
     }
 }
 
-pub async fn provider_users_are_matched_only_by_provider_id(store: &dyn Store) {
+pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn Store) {
     let local = store.create_user("alice").await.unwrap();
     assert_eq!(local, User::local(UserId(1), "alice"));
 
@@ -78,10 +85,7 @@ pub async fn provider_users_are_matched_only_by_provider_id(store: &dyn Store) {
         .await
         .unwrap();
     assert_ne!(first.id, local.id);
-    assert_eq!(
-        first.provider_id.as_deref(),
-        Some("https://idp.example/sub-1")
-    );
+    assert_eq!(first.provider, Some(identity("sub-1")));
     assert_eq!(first.email.as_deref(), Some("alice@example.com"));
     assert_eq!(store.get_user(local.id).await.unwrap(), Some(local.clone()));
 
@@ -92,22 +96,35 @@ pub async fn provider_users_are_matched_only_by_provider_id(store: &dyn Store) {
         .unwrap();
     assert_ne!(second.id, first.id);
 
-    let found = store
-        .user_by_provider_id("https://idp.example/sub-1")
-        .await
-        .unwrap();
-    assert_eq!(found, Some(first.clone()));
-    let unknown = store
-        .user_by_provider_id("https://idp.example/sub-9")
-        .await
-        .unwrap();
-    assert_eq!(unknown, None);
-    // A provider id is not a name, and a name is not a provider id.
-    assert_eq!(store.user_by_provider_id("alice").await.unwrap(), None);
+    let by = |identity: ProviderIdentity| async move {
+        store.user_by_provider_identity(&identity).await.unwrap()
+    };
+    assert_eq!(by(identity("sub-1")).await, Some(first.clone()));
+    assert_eq!(by(identity("sub-9")).await, None);
+    // The same subject at another provider is someone else.
+    let elsewhere = ProviderIdentity::new("https://other.example", "sub-1");
+    assert_eq!(by(elsewhere.clone()).await, None);
+    let mut other = profile("sub-1", "alice");
+    other.identity = elsewhere.clone();
+    let other = store.upsert_provider_user(other).await.unwrap();
+    assert!(![local.id, first.id, second.id].contains(&other.id));
+    assert_eq!(by(elsewhere).await, Some(other));
+
+    // Issuer and subject are compared as a pair, not as joined text:
+    // these two would read the same with a slash between them.
+    let mut left = profile("x", "left");
+    left.identity = ProviderIdentity::new("https://idp.example/a", "b/c");
+    let mut right = profile("x", "right");
+    right.identity = ProviderIdentity::new("https://idp.example/a/b", "c");
+    let left = store.upsert_provider_user(left).await.unwrap();
+    let right = store.upsert_provider_user(right).await.unwrap();
+    assert_ne!(left.id, right.id);
+    assert_eq!(by(left.provider.clone().unwrap()).await, Some(left));
+    assert_eq!(by(right.provider.clone().unwrap()).await, Some(right));
 
     // By name, the local user wins over provider users.
     assert_eq!(store.user_by_name("alice").await.unwrap(), Some(local));
-    assert_eq!(store.list_users().await.unwrap().len(), 3);
+    assert_eq!(store.list_users().await.unwrap().len(), 6);
 }
 
 pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
@@ -116,7 +133,7 @@ pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
         .await
         .unwrap();
     let changed = UserProfile {
-        provider_id: first.provider_id.clone().unwrap(),
+        identity: first.provider.clone().unwrap(),
         name: "alice.smith".into(),
         display_name: None,
         email: None,

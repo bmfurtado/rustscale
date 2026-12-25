@@ -3,7 +3,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
 use rustscale_types::{
-    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId, UserProfile,
+    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User,
+    UserId, UserProfile,
 };
 
 use crate::{PluginResult, async_trait};
@@ -53,8 +54,12 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// identity provider with this name, or
     /// [`crate::PluginError::Conflict`] if several of them share it.
     async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>>;
-    async fn user_by_provider_id(&self, provider_id: &str) -> PluginResult<Option<User>>;
-    /// Atomically find the user with `profile.provider_id`, creating it
+    /// The user with exactly this issuer and this subject.
+    async fn user_by_provider_identity(
+        &self,
+        identity: &ProviderIdentity,
+    ) -> PluginResult<Option<User>>;
+    /// Atomically find the user with `profile.identity`, creating it
     /// if this is its first login, and store the profile on it. Two
     /// concurrent first logins of one identity get the same user. Never
     /// matches an existing user by name or email.

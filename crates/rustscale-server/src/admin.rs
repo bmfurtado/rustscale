@@ -35,9 +35,10 @@ pub struct User {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    /// Set for users who log in through an identity provider.
+    /// Set for users who log in through an identity provider: the
+    /// provider's issuer and its subject for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
+    pub provider: Option<rustscale_types::ProviderIdentity>,
 }
 
 impl From<rustscale_types::User> for User {
@@ -47,7 +48,7 @@ impl From<rustscale_types::User> for User {
             name: u.name,
             display_name: u.display_name,
             email: u.email,
-            provider_id: u.provider_id,
+            provider: u.provider,
         }
     }
 }
@@ -213,7 +214,7 @@ async fn user_names(
         users
             .iter()
             .find(|u| u.id == id)
-            .map_or_else(|| format!("#{}", id.0), |u| u.login_name().to_owned())
+            .map_or_else(|| format!("#{}", id.0), |u| u.login_name().into_owned())
     })
 }
 
@@ -240,7 +241,7 @@ async fn local_user(state: &AppState, name: &str) -> Result<rustscale_types::Use
     store
         .user_by_name(name)
         .await?
-        .filter(|user| user.provider_id.is_none())
+        .filter(|user| user.provider.is_none())
         .ok_or_else(|| {
             ApiError(
                 StatusCode::NOT_FOUND,
@@ -351,7 +352,7 @@ async fn register_node(
         .await
     {
         Ok((node, user)) => {
-            let owner = user.login_name().to_owned();
+            let owner = user.login_name().into_owned();
             Ok(Json(node_view(&state, node, owner)))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),

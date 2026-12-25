@@ -72,7 +72,10 @@ impl InteractiveAuth for StubProvider {
             registration,
             identity: Identity {
                 profile: UserProfile {
-                    provider_id: "https://idp.example/alice".into(),
+                    identity: rustscale_types::ProviderIdentity::new(
+                        "https://idp.example",
+                        "alice",
+                    ),
                     name: "alice".into(),
                     display_name: None,
                     email: Some("alice@example.com".into()),
@@ -290,8 +293,11 @@ async fn login_confirm_and_join() {
     assert_eq!(nodes[0].machine_key, MachineKey::from_bytes([1; 32]));
     let user = store.get_user(nodes[0].user).await.unwrap().unwrap();
     assert_eq!(
-        user.provider_id.as_deref(),
-        Some("https://idp.example/alice")
+        user.provider,
+        Some(rustscale_types::ProviderIdentity::new(
+            "https://idp.example",
+            "alice"
+        ))
     );
     assert!(nodes[0].key_expiry.is_some());
 
