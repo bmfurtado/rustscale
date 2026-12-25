@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use rustscale_types::{DiscoKey, MachineKey, NodeId, NodeKey, UserId};
+use rustscale_types::{
+    DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, User, UserId, UserProfile,
+};
 
 use crate::{NewAuthKey, NewNode, PluginError, Store};
 
@@ -56,6 +58,138 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     assert_eq!(store.get_user(alice.id).await.unwrap(), Some(alice.clone()));
     assert_eq!(store.get_user(UserId(99)).await.unwrap(), None);
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
+}
+
+/// Subject `sub` at the test provider.
+pub fn identity(sub: &str) -> ProviderIdentity {
+    ProviderIdentity::new("https://idp.example", sub)
+}
+
+/// A provider profile for subject `sub` with login name `name`.
+pub fn profile(sub: &str, name: &str) -> UserProfile {
+    UserProfile {
+        identity: identity(sub),
+        name: name.into(),
+        display_name: Some(format!("{name} (display)")),
+        email: Some(format!("{name}@example.com")),
+        profile_pic_url: Some(format!("https://idp.example/pic/{sub}")),
+    }
+}
+
+pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn Store) {
+    let local = store.create_user("alice").await.unwrap();
+    assert_eq!(local, User::local(UserId(1), "alice"));
+
+    // Same name and email as the local user: still a separate user.
+    let first = store
+        .upsert_provider_user(profile("sub-1", "alice"))
+        .await
+        .unwrap();
+    assert_ne!(first.id, local.id);
+    assert_eq!(first.provider, Some(identity("sub-1")));
+    assert_eq!(first.email.as_deref(), Some("alice@example.com"));
+    assert_eq!(store.get_user(local.id).await.unwrap(), Some(local.clone()));
+
+    // A second identity may share the name too.
+    let second = store
+        .upsert_provider_user(profile("sub-2", "alice"))
+        .await
+        .unwrap();
+    assert_ne!(second.id, first.id);
+
+    let by = |identity: ProviderIdentity| async move {
+        store.user_by_provider_identity(&identity).await.unwrap()
+    };
+    assert_eq!(by(identity("sub-1")).await, Some(first.clone()));
+    assert_eq!(by(identity("sub-9")).await, None);
+    // The same subject at another provider is someone else.
+    let elsewhere = ProviderIdentity::new("https://other.example", "sub-1");
+    assert_eq!(by(elsewhere.clone()).await, None);
+    let mut other = profile("sub-1", "alice");
+    other.identity = elsewhere.clone();
+    let other = store.upsert_provider_user(other).await.unwrap();
+    assert!(![local.id, first.id, second.id].contains(&other.id));
+    assert_eq!(by(elsewhere).await, Some(other));
+
+    // Issuer and subject are compared as a pair, not as joined text:
+    // these two would read the same with a slash between them.
+    let mut left = profile("x", "left");
+    left.identity = ProviderIdentity::new("https://idp.example/a", "b/c");
+    let mut right = profile("x", "right");
+    right.identity = ProviderIdentity::new("https://idp.example/a/b", "c");
+    let left = store.upsert_provider_user(left).await.unwrap();
+    let right = store.upsert_provider_user(right).await.unwrap();
+    assert_ne!(left.id, right.id);
+    assert_eq!(by(left.provider.clone().unwrap()).await, Some(left));
+    assert_eq!(by(right.provider.clone().unwrap()).await, Some(right));
+
+    // By name, the local user wins over provider users.
+    assert_eq!(store.user_by_name("alice").await.unwrap(), Some(local));
+    assert_eq!(store.list_users().await.unwrap().len(), 6);
+}
+
+pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
+    let first = store
+        .upsert_provider_user(profile("sub-1", "alice"))
+        .await
+        .unwrap();
+    let changed = UserProfile {
+        identity: first.provider.clone().unwrap(),
+        name: "alice.smith".into(),
+        display_name: None,
+        email: None,
+        profile_pic_url: None,
+    };
+    let again = store.upsert_provider_user(changed).await.unwrap();
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.name, "alice.smith");
+    // What the provider no longer reports is cleared, not kept.
+    assert_eq!(
+        (again.display_name.clone(), again.email.clone()),
+        (None, None)
+    );
+    assert_eq!(again.profile_pic_url, None);
+    assert_eq!(store.get_user(first.id).await.unwrap(), Some(again.clone()));
+    assert_eq!(store.list_users().await.unwrap(), vec![again]);
+}
+
+pub async fn names_shared_by_provider_users_are_ambiguous(store: &dyn Store) {
+    let only = store
+        .upsert_provider_user(profile("sub-1", "bob"))
+        .await
+        .unwrap();
+    assert_eq!(store.user_by_name("bob").await.unwrap(), Some(only));
+    store
+        .upsert_provider_user(profile("sub-2", "bob"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.user_by_name("bob").await,
+        Err(PluginError::Conflict(_))
+    ));
+    // A local user can still be created with that name, and then wins.
+    let local = store.create_user("bob").await.unwrap();
+    assert_eq!(store.user_by_name("bob").await.unwrap(), Some(local));
+}
+
+pub async fn concurrent_first_logins_share_one_user(store: Arc<dyn Store>) {
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .upsert_provider_user(profile("sub-1", "alice"))
+                .await
+                .unwrap()
+                .id
+        }));
+    }
+    let mut ids = BTreeSet::new();
+    for task in tasks {
+        ids.insert(task.await.unwrap());
+    }
+    assert_eq!(ids.len(), 1);
+    assert_eq!(store.list_users().await.unwrap().len(), 1);
 }
 
 pub async fn node_lifecycle(store: &dyn Store) {
@@ -344,11 +478,28 @@ pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
     let bobs_key = tx.create_auth_key(new_key(bob.id, "k2")).await.unwrap();
     assert!(tx.mark_auth_key_used(key.id).await.unwrap());
     tx.set_policy(Some("{}")).await.unwrap();
+    tx.upsert_provider_user(profile("sub-carol", "carol"))
+        .await
+        .unwrap();
+    let carol = tx
+        .upsert_provider_user(UserProfile {
+            display_name: Some("Carol".into()),
+            ..profile("sub-carol", "carol")
+        })
+        .await
+        .unwrap();
+    assert_eq!(carol.display_name.as_deref(), Some("Carol"));
 
     // The transaction reads its own writes.
     assert_eq!(
         tx.list_users().await.unwrap(),
-        vec![alice.clone(), bob.clone()]
+        vec![alice.clone(), bob.clone(), carol.clone()]
+    );
+    assert_eq!(
+        tx.user_by_provider_identity(&identity("sub-carol"))
+            .await
+            .unwrap(),
+        Some(carol.clone())
     );
     assert_eq!(tx.list_nodes().await.unwrap(), vec![renamed.clone()]);
     assert!(tx.auth_key_by_prefix("k1").await.unwrap().unwrap().used);
@@ -369,12 +520,19 @@ pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
         assert_eq!(seen, vec![alice.clone()], "uncommitted changes leaked");
     } else {
         assert!(
-            seen == vec![alice.clone()] || seen == vec![alice.clone(), bob.clone()],
+            seen == vec![alice.clone()] || seen == vec![alice.clone(), bob.clone(), carol.clone()],
             "{seen:?}"
         );
     }
 
-    assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
+    assert_eq!(
+        store
+            .user_by_provider_identity(&identity("sub-carol"))
+            .await
+            .unwrap(),
+        Some(carol.clone())
+    );
+    assert_eq!(store.list_users().await.unwrap(), vec![alice, bob, carol]);
     assert_eq!(store.list_nodes().await.unwrap(), vec![renamed]);
     assert!(store.auth_key_by_prefix("k1").await.unwrap().unwrap().used);
     assert_eq!(

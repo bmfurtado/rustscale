@@ -67,7 +67,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no
-  devices.
+  devices. An e-mail address is looked at only when no user has the alias
+  as their name.
 - **Ported where Tailscale's behaviour had to be discovered.** The engine
   is written against the captures, but the order rules are emitted in, how
   sources are merged into ranges, and what subnet routers and exit nodes
