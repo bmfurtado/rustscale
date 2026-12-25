@@ -37,7 +37,7 @@ which hold only while there is one process.
   which talks to an identity provider and so must never be inside a
   transaction. `Store` itself takes no context: it is what the context
   carries, and a transaction already says which operation its calls
-  belong to. Giving its thirty methods a context would add a parameter
+  belong to. Giving each of its methods a context would add a parameter
   that no backend has a use for.
 - **Versions are counters the store keeps**, the same on every backend,
   not a feature of one database. The policy carries a version that goes
