@@ -169,7 +169,18 @@ fn nodes_survive_a_server_restart() {
     // port 443, which this plain-HTTP test server does not offer. Let
     // that window pass so the reconnect is an ordinary one.
     std::thread::sleep(Duration::from_secs(125));
+    // The same rule would catch a client that redials in the instant the
+    // server is down: the refused attempt is itself a recent dial, and
+    // so is every retry after it, so that client never comes back over
+    // plain HTTP. The clients are frozen across the restart, and find
+    // their connection broken only once the server is listening again.
+    for node in [&a, &b] {
+        node.container().pause().unwrap();
+    }
     server.restart().unwrap();
+    for node in [&a, &b] {
+        node.container().unpause().unwrap();
+    }
 
     // Without logging in again, both clients reconnect as the same nodes
     // with the same addresses.
