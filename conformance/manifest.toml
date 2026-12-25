@@ -67,6 +67,7 @@ tests = [
     "rustscale-server::followups_are_bound_to_the_machine_that_started_the_login",
     "rustscale-core::only_the_machine_that_asked_can_wait_on_a_registration",
     "rustscale-core::pending_registrations_expire",
+    "rustscale-core::a_login_url_stops_working_once_the_machine_joined_another_way",
 ]
 
 [[feature]]

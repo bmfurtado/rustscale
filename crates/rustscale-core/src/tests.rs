@@ -192,6 +192,44 @@ async fn known_machine_reattaches_without_credentials_but_others_cannot() {
 }
 
 #[tokio::test]
+async fn a_login_url_stops_working_once_the_machine_joined_another_way() {
+    let (net, alice) = tailnet_with_user(|user| Grant {
+        tags: ["tag:server".to_owned()].into(),
+        ..Grant::user(user)
+    })
+    .await;
+    // The machine asks for a login, then joins with a key instead.
+    let stale = pending(net.register(input(1, 1, None)).await.unwrap());
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert!(net.pending_registration(&stale).is_none());
+
+    // Whoever kept the URL can no longer take the node over.
+    for approval in [
+        Approval::Login(identity("sub-1", "mallory")),
+        Approval::Admin(alice),
+    ] {
+        let refused = net.complete_registration(&stale, approval).await;
+        assert!(matches!(refused, Err(CoreError::NoSuchRegistration)));
+    }
+    let nodes = net.plugins().store.list_nodes().await.unwrap();
+    assert_eq!(nodes, vec![node.clone()]);
+    assert_eq!(
+        (node.user, node.tags.iter().next().map(String::as_str)),
+        (alice, Some("tag:server"))
+    );
+
+    // The same after the machine came back with the key it has: a
+    // different key makes it ask for a login, the old one re-attaches.
+    let stale = pending(net.register(input(1, 5, None)).await.unwrap());
+    authorized(net.register(input(1, 1, None)).await.unwrap());
+    let refused = net
+        .complete_registration(&stale, Approval::Admin(alice))
+        .await;
+    assert!(matches!(refused, Err(CoreError::NoSuchRegistration)));
+    assert_eq!(net.plugins().store.list_nodes().await.unwrap(), vec![node]);
+}
+
+#[tokio::test]
 async fn a_waiting_registration_cannot_switch_to_another_machines_node_key() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let victim = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());

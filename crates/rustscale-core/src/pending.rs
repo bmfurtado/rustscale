@@ -137,6 +137,13 @@ impl Pending {
         })
     }
 
+    /// Forget what a machine is waiting for, because it has been admitted
+    /// some other way. Whoever still waits is treated as asking anew.
+    pub fn remove_machine(&self, machine_key: &MachineKey) {
+        self.lock()
+            .retain(|_, e| &e.registration.machine_key != machine_key);
+    }
+
     /// Remove a registration so it can be completed exactly once.
     pub fn take(
         &self,

@@ -296,6 +296,7 @@ impl Tailnet {
                 node.hostinfo = input.hostinfo;
             }
             store.update_node(node.clone()).await?;
+            self.inner.pending.remove_machine(&input.machine_key);
             drop(reattaching);
             self.notify_changed();
             let user = self.user_of(&node).await?;
@@ -395,6 +396,10 @@ impl Tailnet {
         id: &RegistrationId,
         approval: Approval,
     ) -> CoreResult<(Node, User)> {
+        // Under the lock every admission holds: a machine admitted some
+        // other way since it asked has had its registration removed, and
+        // none can be admitted between here and the admission below.
+        let admitting = self.inner.register_lock.lock().await;
         // Taken out first, so two completions cannot both admit a node.
         // If admitting fails the waiting client finds the registration
         // gone and is handed a new login URL.
@@ -422,8 +427,8 @@ impl Tailnet {
                 (user, default_expiry)
             }
         };
-        let (node, user) = self
-            .admit(
+        let node = self
+            .admit_locked(
                 pending.machine_key,
                 pending.node_key,
                 &pending.hostname,
@@ -432,6 +437,8 @@ impl Tailnet {
                 key_expiry,
             )
             .await?;
+        drop(admitting);
+        let user = self.announce(&node).await?;
         let _ = done.send(Some(RegisterOutcome::Authorized {
             node: Box::new(node.clone()),
             user: user.clone(),
@@ -461,8 +468,33 @@ impl Tailnet {
         grant: Grant,
         key_expiry: Option<SystemTime>,
     ) -> CoreResult<(Node, User)> {
+        let admitting = self.inner.register_lock.lock().await;
+        let node = self
+            .admit_locked(machine_key, node_key, hostname, hostinfo, grant, key_expiry)
+            .await?;
+        drop(admitting);
+        let user = self.announce(&node).await?;
+        Ok((node, user))
+    }
+
+    /// Tell everyone about a node just admitted, and say whose it is.
+    async fn announce(&self, node: &Node) -> CoreResult<User> {
+        tracing::info!(node = node.id.0, name = %node.given_name, "node registered");
+        self.notify_changed();
+        self.user_of(node).await
+    }
+
+    /// [`admit`](Self::admit) for a caller holding the register lock.
+    async fn admit_locked(
+        &self,
+        machine_key: MachineKey,
+        node_key: NodeKey,
+        hostname: &str,
+        hostinfo: Option<serde_json::Value>,
+        grant: Grant,
+        key_expiry: Option<SystemTime>,
+    ) -> CoreResult<Node> {
         let store = self.store();
-        let _guard = self.inner.register_lock.lock().await;
         // Checked again here, under the lock: a waiting registration can
         // change its node key until the moment it is completed.
         if self.node_key_in_use(&node_key, &machine_key).await? {
@@ -512,11 +544,10 @@ impl Tailnet {
                     .await?
             }
         };
-        drop(_guard);
-        tracing::info!(node = node.id.0, name = %node.given_name, "node registered");
-        self.notify_changed();
-        let user = self.user_of(&node).await?;
-        Ok((node, user))
+        // Whatever this machine asked for before is settled: a login URL
+        // it was given earlier must not move the node afterwards.
+        self.inner.pending.remove_machine(&machine_key);
+        Ok(node)
     }
 
     async fn logout(&self, input: &RegisterInput) -> CoreResult<RegisterOutcome> {
