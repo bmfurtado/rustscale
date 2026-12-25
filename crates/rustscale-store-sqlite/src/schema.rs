@@ -60,6 +60,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // from before are named by `name_existing_nodes`, which then adds the
     // unique index.
     "ALTER TABLE nodes ADD COLUMN given_name TEXT NOT NULL DEFAULT '';",
+    // 4: counters the store keeps: the policy's version and the tailnet
+    // generation. A counter without a row is 0. A policy set before
+    // versions existed counts as the first.
+    "CREATE TABLE counters (
+        name  TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO counters (name, value)
+        SELECT 'policy_version', 1 WHERE EXISTS (SELECT 1 FROM policy);",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -176,7 +185,10 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
-        assert_eq!(tables(&conn), ["auth_keys", "nodes", "policy", "users"]);
+        assert_eq!(
+            tables(&conn),
+            ["auth_keys", "counters", "nodes", "policy", "users"]
+        );
         // Running again changes nothing (and would fail on CREATE TABLE if it did).
         migrate(&mut conn, MIGRATIONS).unwrap();
 
@@ -208,6 +220,31 @@ mod tests {
             conn.execute("INSERT INTO policy (id, text) VALUES (2, '{}')", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_policy_from_before_versions_counts_as_the_first() {
+        let version = |conn: &Connection| {
+            conn.query_row(
+                "SELECT value FROM counters WHERE name = 'policy_version'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+        };
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..3]).unwrap();
+        conn.execute("INSERT INTO policy (id, text) VALUES (1, '{}')", [])
+            .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        assert_eq!(version(&conn), Some(1));
+
+        // Without a policy there is nothing to count.
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..3]).unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        assert_eq!(version(&conn), None);
     }
 
     #[test]

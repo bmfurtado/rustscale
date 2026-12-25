@@ -29,13 +29,18 @@ which hold only while there is one process.
   policy, and stop holding a store of their own. `PolicyEngine` and
   `DerpSource` get the base only: the policy engine stays pure because
   its context has nothing to do I/O with.
-- **Versions are counters the store keeps**, the same on every backend,
-  not a feature of one database. The policy carries a version that goes
-  up with every change, so an operation can say which policy it was
+- **Versions are counters the store keeps** (the counters are built; the
+  core does not use them yet), the same on every backend, not a feature
+  of one database. The policy carries a version that goes up each time
+  it is set or removed, so an operation can say which policy it was
   judged by, and the API v2 has its ETag. One tailnet generation goes up
   with every committed change a client can see; it replaces the in-memory
   change counter, and netmaps for a generation are built from one
-  snapshot read in one transaction.
+  snapshot read in one transaction. The store counts policy changes by
+  itself, because it sees every one. It moves the generation only when
+  the core asks, inside the operation's transaction: only the core knows
+  which changes a client can see, and a store that bumped on every node
+  write would rebuild every netmap for changes nobody can observe.
 - **Effects outside the store go through one interface.** A plugin that
   calls another service implements a step with `apply` and `undo`, both
   keyed and safe to repeat; `undo` must also succeed when `apply` never

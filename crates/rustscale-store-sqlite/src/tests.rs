@@ -59,6 +59,38 @@ async fn policy_text_is_kept_verbatim() {
 }
 
 #[tokio::test]
+async fn policy_version_counts_every_change() {
+    suite::policy_version_counts_every_change(&store()).await;
+}
+
+#[tokio::test]
+async fn generation_only_goes_up() {
+    suite::generation_only_goes_up(&store()).await;
+}
+
+#[tokio::test]
+async fn versions_follow_their_transaction() {
+    suite::versions_follow_their_transaction(&store()).await;
+}
+
+#[tokio::test]
+async fn versions_survive_reopening_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+
+    let store = SqliteStore::open(&path).unwrap();
+    store.set_policy(Some("{}")).await.unwrap();
+    store.set_policy(None).await.unwrap();
+    store.bump_generation().await.unwrap();
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(store.policy_version().await.unwrap(), 2);
+    assert_eq!(store.generation().await.unwrap(), 1);
+    assert_eq!(store.bump_generation().await.unwrap(), 2);
+}
+
+#[tokio::test]
 async fn state_survives_reopening_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db.sqlite");
