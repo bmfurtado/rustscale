@@ -48,12 +48,17 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         }
     };
     let mut plugins = Plugins::with_store(store.clone());
-    plugins.auth.push(Arc::new(PreAuthKeys::new(store)));
     let default = match config.policy.default {
         config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
         config::DefaultPolicy::DenyAll => rustscale_policy::DefaultPolicy::DenyAll,
     };
-    plugins.policy = Some(Arc::new(AclPolicyEngine::with_default(default)));
+    let policy = Arc::new(AclPolicyEngine::with_default(default));
+    // The key provider asks the policy about a key's tags before spending
+    // the key; the core refuses the registration either way.
+    plugins.auth.push(Arc::new(
+        PreAuthKeys::new(store).with_policy(policy.clone()),
+    ));
+    plugins.policy = Some(policy);
     if !config.derp.regions.is_empty() {
         let map = DerpMap {
             regions: config.derp.regions.clone(),
@@ -365,6 +370,86 @@ mod tests {
             let err = build_tailnet(&config(default)).await.unwrap_err();
             assert!(format!("{err:#}").contains("stored policy"), "{err:#}");
         }
+    }
+
+    #[tokio::test]
+    async fn admin_preauthkey_tags_must_be_defined_by_the_policy() {
+        let app = admin_router(state().await);
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let key = |tag: &str| {
+            call(
+                &app,
+                "POST",
+                "/v1/preauthkeys",
+                Some(json!({"user": "alice", "tags": [tag]})),
+            )
+        };
+
+        // No policy defines tags yet, so any tag is taken.
+        assert_eq!(key("tag:db").await.0, StatusCode::OK);
+
+        let policy = r#"{"tagOwners": {"tag:web": []}, "acls": []}"#;
+        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": policy}))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(key("tag:web").await.0, StatusCode::OK);
+        let (status, body) = key("tag:db").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            "tag:db is not defined in the policy's tagOwners"
+        );
+        // The refused key was not created.
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(keys.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_single_use_key_survives_a_refusal_over_its_tag() {
+        let state = state().await;
+        let tailnet = &state.tailnet;
+        let store = &tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let with_tag = r#"{"tagOwners": {"tag:old": []}, "acls": []}"#;
+        tailnet.set_policy(with_tag).await.unwrap();
+        let opts = rustscale_auth_preauth::KeyOptions {
+            tags: ["tag:old".to_owned()].into(),
+            ..Default::default()
+        };
+        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, opts)
+            .await
+            .unwrap();
+        let attempt = |machine: u8| rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+            old_node_key: None,
+            hostname: "old".into(),
+            hostinfo: None,
+            auth_key: Some(key.clone()),
+            expiry: None,
+        };
+
+        // The policy drops the tag: the key registers nothing...
+        tailnet.set_policy(r#"{"acls": []}"#).await.unwrap();
+        assert_eq!(
+            tailnet.register(attempt(1)).await.unwrap(),
+            rustscale_core::RegisterOutcome::Denied {
+                reason: "tag:old is not defined in the policy's tagOwners".into()
+            }
+        );
+        assert!(store.list_nodes().await.unwrap().is_empty());
+
+        // ...but is not used up, so it works once the tag is back, once.
+        tailnet.set_policy(with_tag).await.unwrap();
+        assert!(matches!(
+            tailnet.register(attempt(1)).await.unwrap(),
+            rustscale_core::RegisterOutcome::Authorized { .. }
+        ));
+        assert_eq!(
+            tailnet.register(attempt(2)).await.unwrap(),
+            rustscale_core::RegisterOutcome::Denied {
+                reason: "auth key already used".into()
+            }
+        );
     }
 
     #[tokio::test]

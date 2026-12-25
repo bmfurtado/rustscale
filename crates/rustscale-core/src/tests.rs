@@ -303,7 +303,8 @@ async fn derp_sources_are_merged_in_order() {
 }
 
 /// A policy engine with a two-word language: `open` lets everyone see
-/// everyone, `closed` isolates every node, anything else is refused.
+/// everyone, `closed` isolates every node and knows no tags, anything
+/// else is refused.
 #[derive(Debug, Default)]
 struct WordPolicy {
     closed: Mutex<bool>,
@@ -327,6 +328,15 @@ impl PolicyEngine for WordPolicy {
         }
         *self.closed.lock().unwrap() = text == Some("closed");
         Ok(())
+    }
+
+    fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+        match tags.first() {
+            Some(tag) if *self.closed.lock().unwrap() => {
+                Err(PluginError::Invalid(format!("{tag} is not defined")))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn filter_for(
@@ -448,4 +458,59 @@ async fn startup_fails_on_a_stored_policy_that_cannot_be_enforced() {
     // Nothing stored and no engine is the plain allow-all server.
     let empty = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
     empty.load_policy().await.unwrap();
+}
+
+#[tokio::test]
+async fn registration_is_denied_when_the_policy_refuses_the_credentials_tags() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap();
+    let mut plugins = Plugins::with_store(store.clone());
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "tagged",
+        grant: Grant {
+            tags: BTreeSet::from(["tag:ci".to_owned()]),
+            ..Grant::user(user.id)
+        },
+    }));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "plain",
+        grant: Grant::user(user.id),
+    }));
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+
+    // Accepted while the policy knows the tag.
+    let node = authorized(net.register(input(1, 1, Some("tagged"))).await.unwrap());
+    assert!(node.tags.contains("tag:ci"));
+
+    // The policy changes after the credential was issued: the same
+    // credential no longer registers a node, and nothing is stored.
+    net.set_policy("closed").await.unwrap();
+    assert_eq!(
+        net.register(input(2, 2, Some("tagged"))).await.unwrap(),
+        RegisterOutcome::Denied {
+            reason: "tag:ci is not defined".into()
+        }
+    );
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+
+    // Credentials without tags are unaffected.
+    authorized(net.register(input(3, 3, Some("plain"))).await.unwrap());
+
+    // Without a policy engine nothing restricts tags.
+    let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));
+    plugins.store.create_user("alice").await.unwrap();
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "tagged",
+        grant: Grant {
+            tags: BTreeSet::from(["tag:ci".to_owned()]),
+            ..Grant::user(UserId(1))
+        },
+    }));
+    authorized(
+        Tailnet::new(plugins)
+            .register(input(1, 1, Some("tagged")))
+            .await
+            .unwrap(),
+    );
 }

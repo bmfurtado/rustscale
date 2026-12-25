@@ -337,6 +337,10 @@ status = "partial"
 tests = [
     "rustscale-policy::dangling_owners_are_rejected",
     "rustscale-policy::a_tagged_device_does_not_count_as_its_users",
+    "rustscale-policy::tags_must_be_defined_by_the_policy_in_force",
+    "rustscale-server::admin_preauthkey_tags_must_be_defined_by_the_policy",
+    "rustscale-server::a_single_use_key_survives_a_refusal_over_its_tag",
+    "rustscale-server::keys_for_tags_the_policy_does_not_define_register_nothing",
     "rustscale-server::the_policy_decides_who_reaches_what",
 ]
 
