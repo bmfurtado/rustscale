@@ -63,7 +63,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
 
     // A node whose key expired is cut off until it logs in again: it is
     // told about nobody, and nobody is told about it.
-    let now = std::time::SystemTime::now();
+    let now = ctx.now();
     let self_expired = crate::key_expired(&node, now);
     let peers: Vec<(Node, bool)> = nodes
         .iter()
