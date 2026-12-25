@@ -447,3 +447,47 @@ pub async fn concurrent_transactions_run_one_at_a_time(store: Arc<dyn Store>) {
     assert_eq!(winners, 1);
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
 }
+
+/// Start `call`, then abandon it, as a request handler does when its
+/// client goes away.
+fn abandon<T>(call: impl Future<Output = T>) {
+    let mut call = std::pin::pin!(call);
+    let _ = call
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+}
+
+/// A call given up on partway does not leave a transaction open behind
+/// it, and does not take effect after its transaction was undone.
+pub async fn abandoned_calls_leave_no_trace(store: &dyn Store) {
+    for round in 0..50 {
+        // A begin nobody waited for.
+        abandon(store.begin());
+        let name = format!("kept-{round}");
+        let tx = store.begin().await.unwrap();
+        tx.create_user(&name).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // A write nobody waited for, in a transaction that is dropped.
+        let tx = store.begin().await.unwrap();
+        abandon(tx.create_user(&format!("ghost-{round}")));
+        drop(tx);
+
+        // A commit nobody waited for either happened or did not.
+        let tx = store.begin().await.unwrap();
+        tx.create_user(&format!("maybe-{round}")).await.unwrap();
+        abandon(tx.commit());
+    }
+    let mut names: Vec<_> = store
+        .list_users()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| u.name)
+        .filter(|name| !name.starts_with("maybe-"))
+        .collect();
+    names.sort();
+    let mut kept: Vec<_> = (0..50).map(|round| format!("kept-{round}")).collect();
+    kept.sort();
+    assert_eq!(names, kept);
+}

@@ -173,6 +173,11 @@ async fn transactions_do_not_nest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn abandoned_calls_leave_no_trace() {
+    suite::abandoned_calls_leave_no_trace(&store()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_transactions_run_one_at_a_time() {
     suite::concurrent_transactions_run_one_at_a_time(Arc::new(store())).await;
 }
@@ -214,7 +219,7 @@ fn a_transaction_dropped_outside_the_runtime_is_rolled_back() {
         tx.create_user("alice").await.unwrap();
         tx
     });
-    // No runtime is entered here, so the rollback runs in place.
+    // No runtime is entered here; the rollback does not need one.
     drop(tx);
     runtime.block_on(async {
         assert!(store.list_users().await.unwrap().is_empty());

@@ -361,6 +361,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn abandoned_calls_leave_no_trace() {
+        suite::abandoned_calls_leave_no_trace(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_transactions_run_one_at_a_time() {
         suite::concurrent_transactions_run_one_at_a_time(Arc::new(MemoryStore::new())).await;
     }

@@ -12,11 +12,13 @@ default backend. `memory` remains for tests.
   SQLite itself is C: it is the one place the server's state depends on
   memory-unsafe code, accepted because no Rust-native embedded database is
   as proven. All use goes through rusqlite's safe API.
-- **One connection behind a mutex, run on tokio's blocking pool.** A
-  control server writes rarely (registrations, endpoint changes) and reads
-  small tables, so serialising every operation costs little and removes a
-  class of locking bugs. If reads ever contend, add read-only connections;
-  WAL mode already allows it.
+- **One connection on a thread of its own**, which runs operations in
+  the order they were sent. A control server writes rarely
+  (registrations, endpoint changes) and reads small tables, so
+  serialising every operation costs little and removes a class of
+  locking bugs. The order matters once a caller can give up on a call
+  halfway (`0007-transactions.md`). If reads ever contend, add read-only
+  connections; WAL mode already allows it.
 - **WAL with `synchronous = FULL`.** An acknowledged change, such as a
   spent single-use key, survives power loss. Headscale's default is the
   faster `NORMAL`, which can lose the last transactions; revisit if write

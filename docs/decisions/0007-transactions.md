@@ -65,6 +65,9 @@ see its changes early.
   `COMMIT` on it, holding the gate in between. Operations that need
   several statements use savepoints, which work inside a transaction and
   outside. A dropped transaction is rolled back before the gate opens.
+  The connection's thread runs operations in the order sent, so when a
+  caller gives up on a call halfway (its client disconnected), the
+  rollback still comes after that call's statement, never before it.
 - **In-memory** copies the state at begin and swaps the copy in at
   commit.
 - **Postgres**, when it comes, uses a pooled connection per transaction
@@ -74,7 +77,8 @@ see its changes early.
 The shared store suite has the cases every backend must pass: everything
 commits together, a dropped transaction leaves no trace (a key spent in
 it is still unspent), a failed call does not spoil the rest, no nesting,
-and concurrent transactions run one at a time.
+concurrent transactions run one at a time, and calls abandoned halfway
+leave neither an open transaction nor a stray write.
 
 ## Rules
 
