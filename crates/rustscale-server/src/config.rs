@@ -102,7 +102,10 @@ impl Prefixes {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dns {
-    /// Domain node names live under: `<hostname>.<base_domain>`.
+    /// Whether clients are told to resolve node names themselves (MagicDNS).
+    #[serde(default = "default_magic_dns")]
+    pub magic_dns: bool,
+    /// Domain node names live under: `<name>.<base_domain>`.
     #[serde(default = "default_base_domain")]
     pub base_domain: String,
 }
@@ -110,8 +113,54 @@ pub struct Dns {
 impl Default for Dns {
     fn default() -> Self {
         Self {
+            magic_dns: default_magic_dns(),
             base_domain: default_base_domain(),
         }
+    }
+}
+
+impl Dns {
+    fn validate(&self, server_url: &str) -> anyhow::Result<()> {
+        let domain = &self.base_domain;
+        let label_ok = |label: &str| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        // A node name is a label of up to 63 bytes and a dot in front of
+        // the domain, and a full name may not exceed 253.
+        anyhow::ensure!(
+            domain.len() <= 253 - 64 && domain.split('.').all(label_ok),
+            "dns.base_domain = {domain:?} is not a domain name: use lowercase letters, digits \
+             and hyphens in labels separated by dots, without a trailing dot, at most 189 \
+             characters"
+        );
+        if !self.magic_dns {
+            return Ok(());
+        }
+        // Clients answer every name under the base domain themselves, so
+        // a server named under it could no longer be found by its nodes.
+        let host = server_url
+            .parse::<axum::http::Uri>()
+            .ok()
+            .and_then(|uri| uri.host().map(str::to_ascii_lowercase));
+        if let Some(host) = host {
+            let host = host.trim_end_matches('.');
+            let inside = host
+                .strip_suffix(domain.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+            anyhow::ensure!(
+                !inside,
+                "server_url is {host}, which lies in dns.base_domain = {domain:?}: clients \
+                 resolve every name under the base domain themselves and could not look \
+                 up the server. Use a base domain the server is not part of"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -170,6 +219,10 @@ fn default_v6() -> Ipv6Net {
     "fd7a:115c:a1e0::/48".parse().expect("valid")
 }
 
+fn default_magic_dns() -> bool {
+    true
+}
+
 fn default_base_domain() -> String {
     "rustscale.internal".into()
 }
@@ -178,6 +231,7 @@ impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let config: Self = toml::from_str(text)?;
         config.prefixes.validate()?;
+        config.dns.validate(&config.server_url)?;
         Ok(config)
     }
 
@@ -201,6 +255,7 @@ mod tests {
         assert_eq!(cfg.admin_socket, Path::new(DEFAULT_ADMIN_SOCKET));
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
+        assert!(cfg.dns.magic_dns);
         assert!(cfg.derp.regions.is_empty());
         assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
     }
@@ -275,6 +330,59 @@ mod tests {
         let v6 = with(r#"v6 = "fd00::/8""#).unwrap_err().to_string();
         assert!(v6.contains("prefixes.v6 = fd00::/8"), "{v6}");
         assert!(with("v4 = \"100.100.0.0/16\"\nv6 = \"fd7a:115c:a1e0:ab12::/64\"").is_ok());
+    }
+
+    #[test]
+    fn magic_dns_can_be_turned_off() {
+        let cfg =
+            Config::from_toml("server_url = \"https://ts.example.com\"\n[dns]\nmagic_dns = false")
+                .unwrap();
+        assert!(!cfg.dns.magic_dns);
+        assert_eq!(cfg.dns.base_domain, "rustscale.internal");
+    }
+
+    #[test]
+    fn base_domain_must_be_a_domain_the_server_is_not_in() {
+        let with = |server_url: &str, dns: &str| {
+            Config::from_toml(&format!("server_url = \"{server_url}\"\n[dns]\n{dns}"))
+        };
+        let url = "https://ts.example.com";
+        for bad in [
+            "",
+            "Example.com",
+            "example.com.",
+            ".example.com",
+            "a..b",
+            "-a.com",
+            "a_b.com",
+        ] {
+            let err = with(url, &format!("base_domain = \"{bad}\"")).unwrap_err();
+            assert!(
+                err.to_string().contains("is not a domain name"),
+                "{bad}: {err}"
+            );
+        }
+        let too_long = format!("{}.com", "a".repeat(64));
+        assert!(with(url, &format!("base_domain = \"{too_long}\"")).is_err());
+        assert!(with(url, "base_domain = \"tail-1.example.net\"").is_ok());
+
+        // The server itself, or a parent domain of it, would be shadowed.
+        for shadowing in ["ts.example.com", "example.com", "com"] {
+            let err = with(url, &format!("base_domain = \"{shadowing}\"")).unwrap_err();
+            assert!(err.to_string().contains("lies in dns.base_domain"), "{err}");
+        }
+        assert!(
+            with(
+                "http://TS.Example.com:8080/",
+                "base_domain = \"example.com\""
+            )
+            .is_err()
+        );
+        // A sibling, or a name that merely ends the same way, is fine.
+        assert!(with(url, "base_domain = \"net.example.com\"").is_ok());
+        assert!(with("https://ts.notexample.com", "base_domain = \"example.com\"").is_ok());
+        // Without MagicDNS clients do not answer for the base domain.
+        assert!(with(url, "magic_dns = false\nbase_domain = \"example.com\"").is_ok());
     }
 
     #[test]

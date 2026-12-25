@@ -363,7 +363,22 @@ id = "dns.magicdns"
 area = "dns"
 source = "headscale"
 description = "MagicDNS names"
-status = "planned"
+# Unique names for nodes that share a hostname, and names that follow the
+# device's hostname. Renaming from the CLI is `cli.nodes.rename` (#14).
+status = "partial"
+tests = [
+    "rustscale-server::clients_resolve_each_other_by_magic_dns_name",
+    "rustscale-server::clients_report_the_same_dns_settings_as_under_headscale",
+    "rustscale-server::without_magic_dns_clients_are_told_it_is_off",
+    "rustscale-server::nodes_with_one_hostname_get_distinct_dns_names_and_follow_renames",
+    "rustscale-server::without_magic_dns_clients_are_sent_empty_dns_settings",
+    "rustscale-server::base_domain_must_be_a_domain_the_server_is_not_in",
+    "rustscale-core::nodes_sharing_a_hostname_get_distinct_names",
+    "rustscale-core::a_node_is_renamed_when_its_device_is",
+    "rustscale-core::overlapping_map_requests_do_not_undo_a_rename",
+    "rustscale-store-sqlite::given_names_are_unique",
+    "rustscale-store-sqlite::nodes_from_before_given_names_get_unique_ones",
+]
 
 [[feature]]
 id = "dns.nameservers"

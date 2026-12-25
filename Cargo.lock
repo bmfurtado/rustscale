@@ -919,6 +919,7 @@ dependencies = [
  "ipnet",
  "rustscale-plugin-api",
  "rustscale-store-memory",
+ "rustscale-store-sqlite",
  "rustscale-types",
  "serde_json",
  "thiserror",

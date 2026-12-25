@@ -14,6 +14,7 @@ pub fn new_node(user: UserId, byte: u8) -> NewNode {
     NewNode {
         user,
         hostname: format!("host{byte}"),
+        given_name: format!("host{byte}"),
         machine_key: MachineKey::from_bytes([byte; 32]),
         node_key: NodeKey::from_bytes([byte; 32]),
         disco_key: None,
@@ -76,6 +77,7 @@ pub async fn node_lifecycle(store: &dyn Store) {
     assert_eq!(store.node_by_node_key(&unknown).await.unwrap(), None);
 
     node.hostname = "renamed".into();
+    node.given_name = "renamed-2".into();
     node.node_key = NodeKey::from_bytes([7; 32]);
     store.update_node(node.clone()).await.unwrap();
     assert_eq!(store.get_node(node.id).await.unwrap(), Some(node.clone()));
@@ -104,6 +106,7 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     let full = NewNode {
         user: alice.id,
         hostname: "laptop".into(),
+        given_name: "laptop-1".into(),
         machine_key: MachineKey::from_bytes([1; 32]),
         node_key: NodeKey::from_bytes([2; 32]),
         disco_key: Some(DiscoKey::from_bytes([3; 32])),
@@ -159,6 +162,46 @@ pub async fn node_creation_validates_user_and_machine_key(store: &dyn Store) {
         Err(PluginError::Conflict(_))
     ));
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+/// A given name is a node's DNS name, so no two nodes may hold one at the
+/// same time, however they came by it.
+pub async fn given_names_are_unique(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let mut first = store.create_node(new_node(alice.id, 1)).await.unwrap();
+    let mut second = store.create_node(new_node(alice.id, 2)).await.unwrap();
+
+    // A new node cannot take a name in use, even with the same hostname
+    // spelled out: hostnames may repeat, given names may not.
+    let mut clash = new_node(alice.id, 3);
+    clash.given_name = first.given_name.clone();
+    assert!(matches!(
+        store.create_node(clash.clone()).await,
+        Err(PluginError::Conflict(_))
+    ));
+    clash.hostname = first.hostname.clone();
+    clash.given_name = "host1-1".into();
+    let third = store.create_node(clash).await.unwrap();
+    assert_eq!(third.hostname, first.hostname);
+
+    // Nor can an existing node be renamed onto another.
+    second.given_name = first.given_name.clone();
+    assert!(matches!(
+        store.update_node(second.clone()).await,
+        Err(PluginError::Conflict(_))
+    ));
+    let stored = store.get_node(second.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.given_name, "host2",
+        "a refused update changes nothing"
+    );
+
+    // Keeping its own name is not a clash, and a deleted node's name is free.
+    first.endpoints = vec!["192.0.2.1:1".parse().unwrap()];
+    store.update_node(first.clone()).await.unwrap();
+    assert!(store.delete_node(first.id).await.unwrap());
+    store.update_node(second.clone()).await.unwrap();
+    assert_eq!(store.get_node(second.id).await.unwrap(), Some(second));
 }
 
 /// Ids identify a node in logs, policy and clients' peer lists, so the id

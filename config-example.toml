@@ -23,7 +23,15 @@ v4 = "100.64.0.0/10"
 v6 = "fd7a:115c:a1e0::/48"
 
 [dns]
-# Nodes are named `<hostname>.<base_domain>`.
+# MagicDNS: clients resolve each other by name. A node is named after its
+# hostname, and a second node with the same hostname gets `-1` appended;
+# `rustscale nodes list` shows the names. Turned off, nodes keep their
+# names but clients no longer send lookups for them to their own resolver.
+magic_dns = true
+# Nodes are named `<name>.<base_domain>`, and clients also try bare names
+# under it. With MagicDNS on, clients answer every query under this domain
+# themselves, so it must not contain the name in `server_url` or anything
+# else nodes have to look up elsewhere.
 base_domain = "rustscale.internal"
 
 # Where users, nodes, keys and the policy are kept: a SQLite database file,

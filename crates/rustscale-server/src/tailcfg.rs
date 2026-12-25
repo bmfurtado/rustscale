@@ -117,6 +117,10 @@ pub struct MapResponse {
     pub packet_filter: Option<Vec<FilterRule>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub user_profiles: Vec<UserProfile>,
+    /// `None` leaves the client's DNS settings as they are; an empty
+    /// config clears them.
+    #[serde(rename = "DNSConfig", skip_serializing_if = "Option::is_none")]
+    pub dns_config: Option<DnsConfig>,
     #[serde(
         serialize_with = "go_time_out",
         skip_serializing_if = "Option::is_none"
@@ -165,6 +169,18 @@ pub struct Node {
     pub machine_authorized: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+}
+
+/// The fields of `tailcfg.DNSConfig` this server sets.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DnsConfig {
+    /// Search domains, without trailing dots.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    /// Turns MagicDNS on, despite the name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub proxied: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
