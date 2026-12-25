@@ -1,0 +1,3 @@
+# Imported test fixtures (see the README next to them): written by
+# `cargo xtask import-captures`, never edited by hand.
+crates/rustscale-policy/testdata/tailscale/*.zst binary linguist-generated=true

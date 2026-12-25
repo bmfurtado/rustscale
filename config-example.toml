@@ -16,7 +16,8 @@ noise_private_key_path = "/var/lib/rustscale/noise_private.key"
 # open it administers the server; it is created with mode 0660.
 admin_socket = "/var/run/rustscale/rustscale.sock"
 
-# Address ranges nodes are allocated from.
+# Address ranges nodes are allocated from. They must lie inside the ranges
+# shown here: Tailscale clients accept no other tailnet addresses.
 [prefixes]
 v4 = "100.64.0.0/10"
 v6 = "fd7a:115c:a1e0::/48"
@@ -25,12 +26,21 @@ v6 = "fd7a:115c:a1e0::/48"
 # Nodes are named `<hostname>.<base_domain>`.
 base_domain = "rustscale.internal"
 
-# Where users, nodes and keys are kept: a SQLite database file, created on
-# first start and readable by its owner only. Back it up together with the
+# Where users, nodes, keys and the policy are kept: a SQLite database file,
+# created on first start and readable by its owner only. Back it up together with the
 # Noise key. `backend = "memory"` keeps nothing across restarts.
 [store]
 backend = "sqlite"
 path = "/var/lib/rustscale/db.sqlite"
+
+# The policy (ACLs) is kept in the database: load it with
+# `rustscale policy set --file policy.hujson`. `default` is what applies
+# while none has been set: "allow-all" lets every node reach every other,
+# "deny-all" lets nodes reach nothing. Once a policy is set only the policy
+# counts, and a stored policy the server cannot load stops it from
+# starting, whatever the default.
+[policy]
+default = "allow-all"
 
 # DERP relays. Clients need at least one region: they relay through it
 # until they find a direct path, and do not come up without a home relay.

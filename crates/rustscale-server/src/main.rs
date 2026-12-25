@@ -4,6 +4,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustscale_noise::ControlKey;
+use rustscale_plugin_api::PolicyEngine;
+use rustscale_policy::AclPolicyEngine;
 use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET};
 use rustscale_server::{AppState, admin};
 use tracing_subscriber::EnvFilter;
@@ -51,6 +53,9 @@ enum Command {
     /// Manage nodes.
     #[command(subcommand)]
     Nodes(NodesCommand),
+    /// Manage the policy file: who may reach what.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -90,6 +95,24 @@ enum NodesCommand {
     Delete { id: u64 },
 }
 
+#[derive(Debug, Subcommand)]
+enum PolicyCommand {
+    /// Print the policy in force.
+    Get,
+    /// Replace the policy. Connected nodes are updated at once; a file
+    /// with errors is refused and changes nothing.
+    Set {
+        /// Policy file in Tailscale's HuJSON format.
+        #[arg(short, long)]
+        file: PathBuf,
+    },
+    /// Check a policy file without a running server.
+    Check {
+        #[arg(short, long)]
+        file: PathBuf,
+    },
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -103,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Users(cmd) => users(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Preauthkeys(cmd) => keys(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Nodes(cmd) => nodes(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
+        Command::Policy(cmd) => policy(&cli.config, cli.socket, cli.output, cmd).await,
     }
 }
 
@@ -118,7 +142,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
     let state = AppState {
-        tailnet: rustscale_server::build_tailnet(&config)?,
+        tailnet: rustscale_server::build_tailnet(&config).await?,
         control_key: Arc::new(control_key),
     };
 
@@ -301,6 +325,51 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                 ],
                 &rows,
             );
+        }
+    }
+    Ok(())
+}
+
+fn read_policy_file(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+async fn policy(
+    config: &Path,
+    socket: Option<PathBuf>,
+    output: Output,
+    cmd: PolicyCommand,
+) -> anyhow::Result<()> {
+    match cmd {
+        PolicyCommand::Get => {
+            let current: admin::Policy = client(config, socket)?.get("/v1/policy").await?;
+            if output == Output::Json {
+                return print_json(&current);
+            }
+            match current.policy {
+                Some(text) => print!("{text}"),
+                None => eprintln!("no policy is set: the server's [policy] default applies"),
+            }
+        }
+        PolicyCommand::Set { file } => {
+            let text = read_policy_file(&file)?;
+            client(config, socket)?
+                .put("/v1/policy", &admin::Policy { policy: Some(text) })
+                .await
+                .context("the policy was not changed")?;
+            if output != Output::Json {
+                println!("policy updated");
+            }
+        }
+        // Needs no server: the file is checked by the same engine the
+        // server runs.
+        PolicyCommand::Check { file } => {
+            AclPolicyEngine::new()
+                .check(&read_policy_file(&file)?)
+                .with_context(|| format!("{} is not a valid policy", file.display()))?;
+            if output != Output::Json {
+                println!("policy ok");
+            }
         }
     }
     Ok(())

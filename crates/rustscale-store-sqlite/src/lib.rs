@@ -643,6 +643,32 @@ impl Store for SqliteStore {
         })
         .await
     }
+
+    async fn policy(&self) -> PluginResult<Option<String>> {
+        self.with(|conn| {
+            conn.query_row("SELECT text FROM policy WHERE id = 1", [], |row| row.get(0))
+                .optional()
+                .map_err(backend)
+        })
+        .await
+    }
+
+    async fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
+        let text = text.map(str::to_owned);
+        self.with(move |conn| {
+            match text {
+                Some(text) => conn.execute(
+                    "INSERT INTO policy (id, text) VALUES (1, ?1)
+                     ON CONFLICT (id) DO UPDATE SET text = excluded.text",
+                    [text],
+                ),
+                None => conn.execute("DELETE FROM policy", []),
+            }
+            .map_err(backend)?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,67 @@
+//! `rustscale policy check`, run as a user would.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn check(dir: &Path, name: &str, text: &str) -> Output {
+    let file = dir.join(name);
+    std::fs::write(&file, text).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_rustscale"))
+        // Neither exists: the check must not need a server or a config.
+        .arg("--config")
+        .arg(dir.join("no-config.toml"))
+        .arg("--socket")
+        .arg(dir.join("no.sock"))
+        .args(["policy", "check", "--file"])
+        .arg(&file)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn policy_check_accepts_and_refuses_files_without_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let good = check(
+        dir.path(),
+        "good.hujson",
+        r#"{
+            // comments and trailing commas are fine
+            "tagOwners": {"tag:web": ["alice@"]},
+            "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:443"]}],
+        }"#,
+    );
+    assert!(good.status.success(), "{good:?}");
+    assert_eq!(String::from_utf8_lossy(&good.stdout), "policy ok\n");
+
+    let cases = [
+        (
+            r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["tag:web:443"]}]}"#,
+            "tag not found: \"tag:web\"",
+        ),
+        (
+            r#"{"ssh": [{"action": "accept"}]}"#,
+            "\"ssh\" is not supported yet",
+        ),
+        (r#"{"acls": ["#, "policy syntax"),
+    ];
+    for (text, reason) in cases {
+        let bad = check(dir.path(), "bad.hujson", text);
+        assert!(!bad.status.success(), "{text}");
+        assert!(bad.stdout.is_empty(), "{text}");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains("bad.hujson is not a valid policy"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_rustscale"))
+        .args(["policy", "check", "--file"])
+        .arg(dir.path().join("absent.hujson"))
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("absent.hujson"));
+}
