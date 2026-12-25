@@ -23,8 +23,10 @@ which hold only while there is one process.
   begin, run the steps, commit, then do the work that lives in memory
   only (waking map streams, swapping the engine's compiled policy). That
   work never runs for an operation that did not commit.
-- **Every plugin call takes a context first** (built, with the
-  differences listed under "Awaiting agreement"). All traits get a base
+- **Every plugin call takes a context first** (built, except that the
+  store in the context is not yet a transaction, which comes with the
+  core running operations in one, and with the differences listed
+  under "Awaiting agreement"). All traits get a base
   context: the operation's request id, the time it runs at, and its
   deadline. A plugin takes the time from there, so every step of one
   operation agrees on what "now" is; the core makes the context after
