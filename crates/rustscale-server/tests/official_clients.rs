@@ -399,4 +399,17 @@ fn keys_for_tags_the_policy_does_not_define_register_nothing() {
     assert_eq!(nodes.len(), 1, "{nodes:?}");
     assert_eq!(nodes[0]["hostname"], "web");
     assert_eq!(nodes[0]["tags"], serde_json::json!(["tag:web"]));
+
+    // The refusal did not use up the single-use key: once the policy
+    // defines the tag again, a client registers with it. The refused
+    // client is stopped first, because it keeps retrying with the key.
+    drop(old);
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": [], "tag:old": []}, "acls": []}"#)
+        .unwrap();
+    let old_again = TailscaleNode::start(&net, "old-again").unwrap();
+    join(&server, &old_again, &old_key);
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 2, "{nodes:?}");
+    assert_eq!(nodes[1]["tags"], serde_json::json!(["tag:old"]));
 }

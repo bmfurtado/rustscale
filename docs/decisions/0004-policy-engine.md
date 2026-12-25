@@ -56,7 +56,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
 - **A tag has to be defined to be handed out.** With a policy in force,
   a pre-auth key can only carry tags that `tagOwners` defines. This is
   checked when the key is created and again when it registers a node, so
-  a key outlived by its tag registers nothing. Tailscale also asks that
+  a key outlived by its tag registers nothing. The refused attempt does
+  not use up a single-use key: it works again if the tag comes back. Tailscale also asks that
   whoever creates the key owns the tag; rustscale has no such person yet,
   since every key is made by the administrator, who may apply any tag
   (#30). Without a policy nothing defines tags and none is refused.
