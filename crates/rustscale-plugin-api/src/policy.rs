@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use rustscale_types::{FilterRule, Node, NodeId, User};
 
 use crate::PluginResult;
@@ -27,6 +29,11 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
     /// everything or nothing. A policy that is refused leaves the one in
     /// force untouched.
     fn set_policy(&self, text: Option<&str>) -> PluginResult<()>;
+
+    /// Whether a node may be given `tags` under the policy in force. A
+    /// tag the policy does not know gives
+    /// [`PluginError::Invalid`](crate::PluginError::Invalid) naming it.
+    fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()>;
 
     /// Packet-filter rules to send to `node`.
     fn filter_for(&self, view: TailnetView<'_>, node: NodeId) -> PluginResult<Vec<FilterRule>>;

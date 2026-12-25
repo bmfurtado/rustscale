@@ -216,6 +216,20 @@ fn is_unique_violation(e: &rusqlite::Error) -> bool {
     )
 }
 
+/// Whether `e` is the unique index on `nodes.given_name` refusing a row.
+fn is_given_name_violation(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, Some(message))
+            if f.code == rusqlite::ErrorCode::ConstraintViolation
+                && message.contains("nodes.given_name")
+    )
+}
+
+fn name_taken(name: &str) -> PluginError {
+    PluginError::Conflict(format!("another node is named {name:?}"))
+}
+
 fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
     conn.query_row("SELECT 1 FROM users WHERE id = ?1", [id.0 as i64], |_| {
         Ok(())
@@ -233,13 +247,15 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
 }
 
 const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, \
-                            tags, endpoints, hostinfo, ephemeral, created_at, key_expiry";
+                            tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, \
+                            given_name";
 
 /// A node row as SQLite returns it, before validation.
 struct RawNode {
     id: i64,
     user: i64,
     hostname: String,
+    given_name: String,
     machine_key: Vec<u8>,
     node_key: Vec<u8>,
     disco_key: Option<Vec<u8>>,
@@ -269,6 +285,7 @@ fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
         ephemeral: row.get(11)?,
         created_at: row.get(12)?,
         key_expiry: row.get(13)?,
+        given_name: row.get(14)?,
     })
 }
 
@@ -278,6 +295,7 @@ impl RawNode {
             id: NodeId(self.id as u64),
             user: UserId(self.user as u64),
             hostname: self.hostname,
+            given_name: self.given_name,
             machine_key: MachineKey::from_bytes(key32("machine key", self.machine_key)?),
             node_key: NodeKey::from_bytes(key32("node key", self.node_key)?),
             disco_key: self
@@ -322,6 +340,7 @@ fn query_nodes(
 struct NodeColumns {
     user: i64,
     hostname: String,
+    given_name: String,
     machine_key: [u8; 32],
     node_key: [u8; 32],
     disco_key: Option<[u8; 32]>,
@@ -340,6 +359,7 @@ impl NodeColumns {
         Ok(Self {
             user: node.user.0 as i64,
             hostname: node.hostname.clone(),
+            given_name: node.given_name.clone(),
             machine_key: *node.machine_key.as_bytes(),
             node_key: *node.node_key.as_bytes(),
             disco_key: node.disco_key.map(|k| *k.as_bytes()),
@@ -363,6 +383,7 @@ fn node_fields(node: &Node) -> NewNode {
     NewNode {
         user: node.user,
         hostname: node.hostname.clone(),
+        given_name: node.given_name.clone(),
         machine_key: node.machine_key,
         node_key: node.node_key,
         disco_key: node.disco_key,
@@ -528,8 +549,8 @@ impl Store for SqliteStore {
             }
             let inserted = tx.execute(
                 "INSERT INTO nodes (user_id, hostname, machine_key, node_key, disco_key, ipv4, \
-                 ipv6, tags, endpoints, hostinfo, ephemeral, created_at, key_expiry) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 ipv6, tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     c.user,
                     c.hostname,
@@ -543,11 +564,15 @@ impl Store for SqliteStore {
                     c.hostinfo,
                     c.ephemeral,
                     c.created_at,
-                    c.key_expiry
+                    c.key_expiry,
+                    c.given_name
                 ],
             );
             match inserted {
                 Ok(_) => {}
+                Err(e) if is_given_name_violation(&e) => {
+                    return Err(name_taken(&new.given_name));
+                }
                 Err(e) if is_unique_violation(&e) => {
                     return Err(PluginError::Conflict(format!(
                         "{} already registered",
@@ -562,6 +587,7 @@ impl Store for SqliteStore {
                 id,
                 user: new.user,
                 hostname: new.hostname,
+                given_name: new.given_name,
                 machine_key: new.machine_key,
                 node_key: new.node_key,
                 disco_key: new.disco_key,
@@ -584,7 +610,8 @@ impl Store for SqliteStore {
             let updated = conn.execute(
                 "UPDATE nodes SET user_id = ?1, hostname = ?2, machine_key = ?3, node_key = ?4, \
                  disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
-                 ephemeral = ?11, created_at = ?12, key_expiry = ?13 WHERE id = ?14",
+                 ephemeral = ?11, created_at = ?12, key_expiry = ?13, given_name = ?14 \
+                 WHERE id = ?15",
                 params![
                     c.user,
                     c.hostname,
@@ -599,12 +626,14 @@ impl Store for SqliteStore {
                     c.ephemeral,
                     c.created_at,
                     c.key_expiry,
+                    c.given_name,
                     node.id.0 as i64
                 ],
             );
             match updated {
                 Ok(0) => Err(PluginError::NotFound(format!("node {}", node.id.0))),
                 Ok(_) => Ok(()),
+                Err(e) if is_given_name_violation(&e) => Err(name_taken(&node.given_name)),
                 Err(e) if is_unique_violation(&e) => Err(PluginError::Conflict(format!(
                     "node {} cannot take these values: {e}",
                     node.id.0

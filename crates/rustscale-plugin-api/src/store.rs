@@ -13,6 +13,7 @@ use crate::{PluginResult, async_trait};
 pub struct NewNode {
     pub user: UserId,
     pub hostname: String,
+    pub given_name: String,
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
     pub disco_key: Option<DiscoKey>,
@@ -70,8 +71,10 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn list_users(&self) -> PluginResult<Vec<User>>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the machine key is
-    /// already registered.
+    /// already registered or another node has the given name.
     async fn create_node(&self, node: NewNode) -> PluginResult<Node>;
+    /// Fails with [`crate::PluginError::Conflict`] if another node has the
+    /// given name.
     async fn update_node(&self, node: Node) -> PluginResult<()>;
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>>;
     async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>>;

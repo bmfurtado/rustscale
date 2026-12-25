@@ -5,7 +5,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rustscale_harness::{DerpRelay, Network, RustscaleProcess, TailscaleNode, require_docker};
+use rustscale_harness::{
+    DerpRelay, Headscale, Network, RustscaleProcess, TailscaleNode, require_docker,
+};
 
 /// A network with a relay on it, and a rustscale server announcing that relay.
 fn setup() -> (Network, DerpRelay, RustscaleProcess) {
@@ -354,4 +356,243 @@ fn a_deny_all_default_isolates_nodes_until_a_policy_is_set() {
             .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs())),
         "hello"
     );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_resolve_each_other_by_magic_dns_name() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    // Two of the three devices call themselves `web`.
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    let twin = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &key);
+    join(&server, &web, &key);
+    join(&server, &twin, &key);
+    let wait = Duration::from_secs(30);
+    laptop
+        .wait_for_peers(2, wait)
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let (web_ip, twin_ip) = (web.ipv4().unwrap(), twin.ipv4().unwrap());
+
+    // The client reports MagicDNS as on, under the server's base domain.
+    let dns = laptop.dns_status().unwrap();
+    assert_eq!(dns["CurrentTailnet"]["MagicDNSEnabled"], true, "{dns:#}");
+    assert_eq!(
+        dns["CurrentTailnet"]["MagicDNSSuffix"],
+        "rustscale.internal"
+    );
+    assert_eq!(
+        dns["SearchDomains"],
+        serde_json::json!(["rustscale.internal"])
+    );
+    assert_eq!(
+        twin.status().unwrap()["Self"]["DNSName"],
+        "web-1.rustscale.internal."
+    );
+
+    // Its own resolver answers for each node by name, the second `web`
+    // under the name the server gave it. The resolver is asked for full
+    // names: applying the search domain to a bare one is the job of
+    // whatever asks it, and clients differ on whether it also does so.
+    let resolve = |name: &str| {
+        laptop
+            .resolve(name)
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()))
+    };
+    assert_eq!(resolve("web.rustscale.internal"), [web_ip.as_str()]);
+    assert_eq!(resolve("web-1.rustscale.internal"), [twin_ip.as_str()]);
+    assert_eq!(
+        resolve("laptop.rustscale.internal"),
+        [laptop.ipv4().unwrap().as_str()]
+    );
+    // A name nobody has does not exist, rather than being asked elsewhere.
+    assert_eq!(resolve("nobody.rustscale.internal"), [] as [&str; 0]);
+
+    // The name is usable as an address, in full or bare: a connection
+    // to it arrives.
+    twin.serve_greeting(8080, "twin").unwrap();
+    for name in ["web-1.rustscale.internal", "web-1"] {
+        let greeting = laptop
+            .read_greeting(name, 8080, Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+        assert_eq!(greeting, "twin", "{name}");
+    }
+
+    // Renaming the device on the device moves its DNS name. The old name
+    // is gone, and a freed `web` is not handed to the remaining twin.
+    web.set_hostname("Build Box").unwrap();
+    let deadline = Instant::now() + wait;
+    while laptop.resolve("build-box.rustscale.internal").unwrap() != [web_ip.as_str()] {
+        assert!(
+            Instant::now() < deadline,
+            "laptop never learned the new name\nServer log:\n{}",
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(resolve("web.rustscale.internal"), [] as [&str; 0]);
+    assert_eq!(resolve("web-1.rustscale.internal"), [twin_ip.as_str()]);
+    let names: Vec<_> = server
+        .nodes()
+        .unwrap()
+        .iter()
+        .map(|n| n["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["laptop", "build-box", "web-1"]);
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn without_magic_dns_clients_are_told_it_is_off() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!("[dns]\nmagic_dns = false\n{}", relay.rustscale_config());
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    let dns = a.dns_status().unwrap();
+    assert_eq!(dns["CurrentTailnet"]["MagicDNSEnabled"], false, "{dns:#}");
+    assert_eq!(dns.get("SearchDomains"), None, "{dns:#}");
+    // Nodes still have names, and still reach each other by address.
+    assert_eq!(
+        a.status().unwrap()["Self"]["DNSName"],
+        "node-a.rustscale.internal."
+    );
+    let out = a.ping(&b.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_report_the_same_dns_settings_as_under_headscale() {
+    require_docker!();
+    let (net, relay, _) = setup();
+    // Headscale in the harness uses this base domain.
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "[dns]\nbase_domain = \"ts.test\"\n{}",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let headscale = Headscale::start(&net).unwrap();
+    let hs_user = headscale.create_user("alice").unwrap();
+    let hs_key = headscale.create_auth_key(hs_user).unwrap();
+
+    // The same two devices, with one hostname between them, on each server.
+    let ours = [
+        TailscaleNode::start(&net, "box").unwrap(),
+        TailscaleNode::start(&net, "box").unwrap(),
+    ];
+    let theirs = [
+        TailscaleNode::start(&net, "box").unwrap(),
+        TailscaleNode::start(&net, "box").unwrap(),
+    ];
+    for node in &ours {
+        join(&server, node, &key);
+    }
+    for node in &theirs {
+        let up = node
+            .up(headscale.login_server(), &hs_key, Duration::from_secs(60))
+            .unwrap();
+        assert!(up.success, "{}\n{}", up.output, headscale.logs());
+    }
+    let wait = Duration::from_secs(30);
+    ours[0].wait_for_peers(1, wait).unwrap();
+    theirs[0].wait_for_peers(1, wait).unwrap();
+
+    // What the first device is told about DNS is identical.
+    assert_eq!(
+        ours[0].dns_status().unwrap(),
+        theirs[0].dns_status().unwrap()
+    );
+    // Both servers keep the first device's name and give the second
+    // another, and each resolves the other's.
+    for (first, second) in [(&ours[0], &ours[1]), (&theirs[0], &theirs[1])] {
+        let name = |node: &TailscaleNode| {
+            let status = node.status().unwrap();
+            status["Self"]["DNSName"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(name(first), "box.ts.test.");
+        let second_name = name(second);
+        assert_ne!(second_name, "box.ts.test.");
+        assert!(second_name.ends_with(".ts.test."), "{second_name}");
+        assert_eq!(
+            first.resolve(&second_name).unwrap(),
+            [second.ipv4().unwrap().as_str()]
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn keys_for_tags_the_policy_does_not_define_register_nothing() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": [], "tag:old": []}, "acls": []}"#)
+        .unwrap();
+
+    // A tag the policy does not define is refused when the key is made.
+    let err = server
+        .create_auth_key("alice", &["--tag", "tag:db"])
+        .unwrap_err();
+    assert!(err.to_string().contains("tag:db is not defined"), "{err}");
+    let web_key = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let old_key = server
+        .create_auth_key("alice", &["--tag", "tag:old"])
+        .unwrap();
+
+    // The policy drops a tag after a key for it was handed out.
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": []}, "acls": []}"#)
+        .unwrap();
+
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    let old = TailscaleNode::start(&net, "old").unwrap();
+    join(&server, &web, &web_key);
+    let up = old
+        .up(&server.login_server(), &old_key, Duration::from_secs(15))
+        .unwrap();
+    assert!(
+        !up.success,
+        "a key for a tag the policy no longer defines was accepted: {}",
+        up.output
+    );
+
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
+    assert_eq!(nodes[0]["hostname"], "web");
+    assert_eq!(nodes[0]["tags"], serde_json::json!(["tag:web"]));
+
+    // The refusal did not use up the single-use key: once the policy
+    // defines the tag again, a client registers with it. The refused
+    // client is stopped first, because it keeps retrying with the key.
+    drop(old);
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": [], "tag:old": []}, "acls": []}"#)
+        .unwrap();
+    let old_again = TailscaleNode::start(&net, "old-again").unwrap();
+    join(&server, &old_again, &old_key);
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 2, "{nodes:?}");
+    assert_eq!(nodes[1]["tags"], serde_json::json!(["tag:old"]));
 }

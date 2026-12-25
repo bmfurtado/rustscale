@@ -121,6 +121,7 @@ async fn registration_allocates_addresses_and_sanitizes_hostname() {
     let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
     assert_eq!(a.user, user);
     assert_eq!(a.hostname, "host-1");
+    assert_eq!(a.given_name, "host-1");
     assert_eq!(a.ipv4, Some("100.64.0.1".parse().unwrap()));
     assert_eq!(b.ipv4, Some("100.64.0.2".parse().unwrap()));
     assert_eq!(b.ipv6, Some("fd7a:115c:a1e0::2".parse().unwrap()));
@@ -221,6 +222,167 @@ async fn netmap_lists_peers_with_online_state_and_allows_all_without_policy() {
     assert!(!net.is_online(b.id));
 }
 
+/// A registration from `machine` whose device calls itself `hostname`.
+fn named(machine: u8, hostname: &str) -> RegisterInput {
+    RegisterInput {
+        hostname: hostname.into(),
+        ..input(machine, machine, Some("good"))
+    }
+}
+
+#[tokio::test]
+async fn nodes_sharing_a_hostname_get_distinct_names() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let register = async |machine: u8, hostname: &str| {
+        authorized(net.register(named(machine, hostname)).await.unwrap())
+    };
+    let first = register(1, "laptop").await;
+    let second = register(2, "Laptop").await;
+    let third = register(3, "laptop").await;
+    let names = [&first, &second, &third].map(|n| n.given_name.as_str());
+    assert_eq!(names, ["laptop", "laptop-1", "laptop-2"]);
+    assert!(
+        [&first, &second, &third]
+            .iter()
+            .all(|n| n.hostname == "laptop")
+    );
+
+    // A device really called `laptop-2` cannot take the third node's name.
+    assert_eq!(register(4, "laptop-2").await.given_name, "laptop-2-1");
+
+    // Logging in again does not move a node to another name, even though
+    // `laptop` is taken by someone else.
+    assert_eq!(register(2, "laptop").await.given_name, "laptop-1");
+
+    // A deleted node's name goes to the next node that asks for it.
+    assert!(net.delete_node(second.id).await.unwrap());
+    assert_eq!(register(5, "laptop").await.given_name, "laptop-1");
+    assert!(net.delete_node(first.id).await.unwrap());
+    assert_eq!(register(6, "laptop").await.given_name, "laptop");
+
+    // Logging in under another hostname renames the node.
+    assert_eq!(register(3, "desktop").await.given_name, "desktop");
+    assert_eq!(register(7, "laptop").await.given_name, "laptop-2");
+}
+
+#[tokio::test]
+async fn a_node_is_renamed_when_its_device_is() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let a = authorized(net.register(named(1, "laptop")).await.unwrap());
+    let b = authorized(net.register(named(2, "phone")).await.unwrap());
+    let mut rx = net.subscribe();
+    rx.mark_unchanged();
+    let report = async |node: NodeId, hostname: &str| {
+        let hostinfo = serde_json::json!({"Hostname": hostname, "OS": "linux"});
+        net.update_endpoints(node, None, Vec::new(), Some(hostinfo))
+            .await
+            .unwrap();
+        net.plugins().store.get_node(node).await.unwrap().unwrap()
+    };
+
+    // The hostname from registration, however it is spelled, renames nothing.
+    assert_eq!(report(a.id, "laptop").await.given_name, "laptop");
+    assert_eq!(report(a.id, "LAPTOP").await.given_name, "laptop");
+    rx.mark_unchanged();
+
+    // A new hostname renames the node, and peers are told.
+    let renamed = report(a.id, "Work Laptop").await;
+    assert_eq!(
+        (renamed.hostname.as_str(), renamed.given_name.as_str()),
+        ("work-laptop", "work-laptop")
+    );
+    assert!(rx.has_changed().unwrap());
+    let map = net.netmap(b.id).await.unwrap().unwrap();
+    assert_eq!(map.fqdn(&map.peers[0].0), "work-laptop.rustscale.internal");
+
+    // Renaming onto a name in use gets a suffix instead of the name.
+    assert_eq!(report(a.id, "phone").await.given_name, "phone-1");
+    assert_eq!(report(b.id, "phone").await.given_name, "phone");
+    // A report without a usable hostname keeps the name.
+    assert_eq!(report(a.id, "").await.given_name, "phone-1");
+    net.update_endpoints(
+        a.id,
+        None,
+        Vec::new(),
+        Some(serde_json::json!({"OS": "linux"})),
+    )
+    .await
+    .unwrap();
+    let kept = net.plugins().store.get_node(a.id).await.unwrap().unwrap();
+    assert_eq!(kept.given_name, "phone-1");
+}
+
+/// Clients send map requests that overlap. One that says nothing about
+/// the hostname must not write back the name the node had when it started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_map_requests_do_not_undo_a_rename() {
+    // A store that really suspends between reading and writing a node.
+    let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
+    let net = Tailnet::new(plugins);
+    let node = authorized(net.register(named(1, "web-0")).await.unwrap());
+
+    for round in 1..=200u16 {
+        let hostname = format!("web-{round}");
+        let rename = {
+            let (net, hostinfo) = (net.clone(), serde_json::json!({"Hostname": hostname}));
+            tokio::spawn(async move {
+                net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo))
+                    .await
+            })
+        };
+        let endpoints = {
+            let net = net.clone();
+            let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], round));
+            tokio::spawn(async move {
+                net.update_endpoints(node.id, None, vec![endpoint], None)
+                    .await
+            })
+        };
+        rename.await.unwrap().unwrap();
+        endpoints.await.unwrap().unwrap();
+        let stored = net
+            .plugins()
+            .store
+            .get_node(node.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.given_name, hostname, "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn netmap_carries_dns_settings_only_with_magic_dns() {
+    let config = |magic_dns| CoreConfig {
+        base_domain: "ts.example.com".into(),
+        magic_dns,
+        ..CoreConfig::default()
+    };
+    for magic_dns in [true, false] {
+        let store = Arc::new(MemoryStore::new());
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(store);
+        plugins.auth = vec![Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        })];
+        let net = Tailnet::with_config(plugins, config(magic_dns));
+        let node = authorized(net.register(named(1, "laptop")).await.unwrap());
+        let map = net.netmap(node.id).await.unwrap().unwrap();
+        // The name is the same either way; only whether clients resolve it differs.
+        assert_eq!(map.fqdn(&map.node), "laptop.ts.example.com");
+        let search: &[&str] = if magic_dns { &["ts.example.com"] } else { &[] };
+        assert_eq!(map.dns.magic_dns, magic_dns);
+        assert_eq!(map.dns.search_domains, search);
+    }
+}
+
 #[tokio::test]
 async fn changes_wake_subscribers() {
     let (net, _) = tailnet_with_user(Grant::user).await;
@@ -303,7 +465,8 @@ async fn derp_sources_are_merged_in_order() {
 }
 
 /// A policy engine with a two-word language: `open` lets everyone see
-/// everyone, `closed` isolates every node, anything else is refused.
+/// everyone, `closed` isolates every node and knows no tags, anything
+/// else is refused.
 #[derive(Debug, Default)]
 struct WordPolicy {
     closed: Mutex<bool>,
@@ -327,6 +490,15 @@ impl PolicyEngine for WordPolicy {
         }
         *self.closed.lock().unwrap() = text == Some("closed");
         Ok(())
+    }
+
+    fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+        match tags.first() {
+            Some(tag) if *self.closed.lock().unwrap() => {
+                Err(PluginError::Invalid(format!("{tag} is not defined")))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn filter_for(
@@ -448,4 +620,59 @@ async fn startup_fails_on_a_stored_policy_that_cannot_be_enforced() {
     // Nothing stored and no engine is the plain allow-all server.
     let empty = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
     empty.load_policy().await.unwrap();
+}
+
+#[tokio::test]
+async fn registration_is_denied_when_the_policy_refuses_the_credentials_tags() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap();
+    let mut plugins = Plugins::with_store(store.clone());
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "tagged",
+        grant: Grant {
+            tags: BTreeSet::from(["tag:ci".to_owned()]),
+            ..Grant::user(user.id)
+        },
+    }));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "plain",
+        grant: Grant::user(user.id),
+    }));
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+
+    // Accepted while the policy knows the tag.
+    let node = authorized(net.register(input(1, 1, Some("tagged"))).await.unwrap());
+    assert!(node.tags.contains("tag:ci"));
+
+    // The policy changes after the credential was issued: the same
+    // credential no longer registers a node, and nothing is stored.
+    net.set_policy("closed").await.unwrap();
+    assert_eq!(
+        net.register(input(2, 2, Some("tagged"))).await.unwrap(),
+        RegisterOutcome::Denied {
+            reason: "tag:ci is not defined".into()
+        }
+    );
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+
+    // Credentials without tags are unaffected.
+    authorized(net.register(input(3, 3, Some("plain"))).await.unwrap());
+
+    // Without a policy engine nothing restricts tags.
+    let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));
+    plugins.store.create_user("alice").await.unwrap();
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "tagged",
+        grant: Grant {
+            tags: BTreeSet::from(["tag:ci".to_owned()]),
+            ..Grant::user(UserId(1))
+        },
+    }));
+    authorized(
+        Tailnet::new(plugins)
+            .register(input(1, 1, Some("tagged")))
+            .await
+            .unwrap(),
+    );
 }

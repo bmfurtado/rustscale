@@ -153,11 +153,15 @@ impl Store for MemoryStore {
                 new.machine_key
             )));
         }
+        if s.nodes.values().any(|n| n.given_name == new.given_name) {
+            return Err(name_taken(&new.given_name));
+        }
         s.next_node += 1;
         let node = Node {
             id: NodeId(s.next_node),
             user: new.user,
             hostname: new.hostname,
+            given_name: new.given_name,
             machine_key: new.machine_key,
             node_key: new.node_key,
             disco_key: new.disco_key,
@@ -176,6 +180,10 @@ impl Store for MemoryStore {
 
     async fn update_node(&self, node: Node) -> PluginResult<()> {
         let mut s = self.lock().await;
+        let taken = |n: &Node| n.id != node.id && n.given_name == node.given_name;
+        if s.nodes.contains_key(&node.id) && s.nodes.values().any(taken) {
+            return Err(name_taken(&node.given_name));
+        }
         match s.nodes.get_mut(&node.id) {
             Some(slot) => {
                 *slot = node;
@@ -287,6 +295,10 @@ impl Transaction for MemoryStore {
     }
 }
 
+fn name_taken(name: &str) -> PluginError {
+    PluginError::Conflict(format!("another node is named {name:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -318,6 +330,11 @@ mod tests {
     #[tokio::test]
     async fn node_creation_validates_user_and_machine_key() {
         suite::node_creation_validates_user_and_machine_key(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn given_names_are_unique() {
+        suite::given_names_are_unique(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

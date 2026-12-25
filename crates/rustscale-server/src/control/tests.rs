@@ -27,9 +27,15 @@ struct Server {
 }
 
 async fn server() -> Server {
-    let config =
-        Config::from_toml("server_url = \"http://localhost\"\n[store]\nbackend = \"memory\"")
-            .unwrap();
+    server_with("").await
+}
+
+/// A server whose config file starts with `config`.
+async fn server_with(config: &str) -> Server {
+    let config = Config::from_toml(&format!(
+        "server_url = \"http://localhost\"\n{config}\n[store]\nbackend = \"memory\""
+    ))
+    .unwrap();
     let state = AppState {
         tailnet: build_tailnet(&config).await.unwrap(),
         control_key: Arc::new(ControlKey::generate().unwrap()),
@@ -369,6 +375,11 @@ async fn map_stream_sends_self_then_peer_updates() {
     assert_eq!(first["Node"]["MachineAuthorized"], true);
     assert_eq!(first["Node"]["HomeDERP"], 7);
     assert_eq!(first["Domain"], "rustscale.internal");
+    // MagicDNS is on, and bare names are tried under the base domain.
+    assert_eq!(
+        first["DNSConfig"],
+        json!({"Proxied": true, "Domains": ["rustscale.internal"]})
+    );
     assert_eq!(first["UserProfiles"][0]["LoginName"], "alice");
     // Without a policy every address may reach every address and port.
     assert_eq!(
@@ -422,6 +433,68 @@ async fn map_stream_sends_self_then_peer_updates() {
     stream_a
         .until("peer b offline", |m| m["Peers"][0]["Online"] == false)
         .await;
+}
+
+#[tokio::test]
+async fn nodes_with_one_hostname_get_distinct_dns_names_and_follow_renames() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "").await;
+    let mut b = server.connect(2).await;
+    b.register(2, "Laptop", Some(&key)).await;
+    let mut stream_b = b.map_stream(2, "").await;
+
+    let first = stream_a.next().await.unwrap();
+    assert_eq!(first["Node"]["Name"], "laptop.rustscale.internal.");
+    let seen_by_b = stream_b
+        .until("peer a", |m| m["Peers"][0]["Key"] == node_key(1))
+        .await;
+    assert_eq!(seen_by_b["Node"]["Name"], "laptop-1.rustscale.internal.");
+    assert_eq!(seen_by_b["Peers"][0]["Name"], "laptop.rustscale.internal.");
+
+    // The device is given another hostname: its next map request says so,
+    // and the peer's stream gets the new name.
+    let res = b
+        .post(
+            "/machine/map",
+            json!({
+                "NodeKey": node_key(2),
+                "OmitPeers": true,
+                "Hostinfo": {"Hostname": "Build Box", "NetInfo": {"PreferredDERP": 7}},
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    stream_a
+        .until("renamed peer", |m| {
+            m["Peers"][0]["Name"] == "build-box.rustscale.internal."
+        })
+        .await;
+    stream_b
+        .until("own new name", |m| {
+            m["Node"]["Name"] == "build-box.rustscale.internal."
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn without_magic_dns_clients_are_sent_empty_dns_settings() {
+    let server = server_with("[dns]\nmagic_dns = false\nbase_domain = \"ts.example.com\"").await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let first = a.map_stream(1, "").await.next().await.unwrap();
+    // Present but empty: it clears settings an earlier map may have set.
+    assert_eq!(first["DNSConfig"], json!({}));
+    // Nodes keep their names; clients just do not resolve them.
+    assert_eq!(first["Node"]["Name"], "laptop.ts.example.com.");
 }
 
 #[tokio::test]

@@ -5,10 +5,11 @@
 //! nodes are connected, and builds each node's [`NetMap`]. Every change bumps
 //! a generation counter that map streams subscribe to.
 
+pub mod dns;
 mod ipalloc;
 mod netmap;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -21,6 +22,7 @@ use rustscale_plugin_api::{
 use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User};
 use tokio::sync::watch;
 
+pub use dns::DnsConfig;
 pub use netmap::NetMap;
 
 /// The plugins a running server uses, chosen from config at startup.
@@ -57,6 +59,8 @@ pub struct CoreConfig {
     pub ipv6_prefix: Ipv6Net,
     /// Domain under which node names live, e.g. `ts.example.com`.
     pub base_domain: String,
+    /// Whether clients are told to resolve node names themselves (MagicDNS).
+    pub magic_dns: bool,
 }
 
 impl Default for CoreConfig {
@@ -65,6 +69,7 @@ impl Default for CoreConfig {
             ipv4_prefix: "100.64.0.0/10".parse().expect("valid"),
             ipv6_prefix: "fd7a:115c:a1e0::/48".parse().expect("valid"),
             base_domain: "rustscale.internal".into(),
+            magic_dns: true,
         }
     }
 }
@@ -104,7 +109,8 @@ pub enum RegisterOutcome {
 #[derive(Debug)]
 struct Inner {
     config: CoreConfig,
-    /// Serialises registrations so address allocation cannot race.
+    /// Serialises every read-modify-write of a node, so that address and
+    /// name allocation cannot race and no writer puts back stale fields.
     register_lock: tokio::sync::Mutex<()>,
     /// Serialises policy changes so the store and the engine agree on
     /// which one came last.
@@ -186,12 +192,14 @@ impl Tailnet {
             return self.logout(&input).await;
         }
 
-        let existing = store.node_by_machine_key(&input.machine_key).await?;
-
         // A known machine presenting its current (or just-rotated) node key
-        // without new credentials is re-attaching, not registering.
+        // without new credentials is re-attaching, not registering. The
+        // node is read and written under the lock every writer of nodes
+        // holds, so that this cannot put back a name or key another
+        // request has just replaced.
+        let reattaching = self.inner.register_lock.lock().await;
         if input.auth_key.is_none()
-            && let Some(mut node) = existing.clone()
+            && let Some(mut node) = store.node_by_machine_key(&input.machine_key).await?
             && (node.node_key == input.node_key || input.old_node_key == Some(node.node_key))
         {
             node.node_key = input.node_key;
@@ -199,6 +207,7 @@ impl Tailnet {
                 node.hostinfo = input.hostinfo;
             }
             store.update_node(node.clone()).await?;
+            drop(reattaching);
             self.notify_changed();
             let user = self.user_of(&node).await?;
             return Ok(RegisterOutcome::Authorized {
@@ -206,6 +215,8 @@ impl Tailnet {
                 user,
             });
         }
+        // Authentication may take long; it must not hold up other nodes.
+        drop(reattaching);
 
         let request = RegistrationRequest {
             machine_key: input.machine_key,
@@ -219,11 +230,21 @@ impl Tailnet {
             AuthDecision::Denied { reason } => return Ok(RegisterOutcome::Denied { reason }),
             AuthDecision::NotHandled => unreachable!("authenticate never returns NotHandled"),
         };
+        // The policy may have changed since the credential was issued.
+        match self.check_tags(&grant.tags) {
+            Ok(()) => {}
+            Err(CoreError::Plugin(PluginError::Invalid(reason))) => {
+                return Ok(RegisterOutcome::Denied { reason });
+            }
+            Err(e) => return Err(e),
+        }
 
         let _guard = self.inner.register_lock.lock().await;
-        let hostname = sanitize_hostname(&input.hostname);
+        let hostname = dns::sanitize_hostname(&input.hostname);
+        let taken = store.list_nodes().await?;
         let node = match store.node_by_machine_key(&input.machine_key).await? {
             Some(mut node) => {
+                node.given_name = dns::given_name_for(&hostname, Some(&node), &taken);
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
@@ -234,7 +255,6 @@ impl Tailnet {
                 node
             }
             None => {
-                let taken = store.list_nodes().await?;
                 let ipv4 = ipalloc::next_v4(self.inner.config.ipv4_prefix, &taken)
                     .ok_or(CoreError::AddressesExhausted)?;
                 let ipv6 = ipalloc::next_v6(self.inner.config.ipv6_prefix, &taken)
@@ -242,6 +262,7 @@ impl Tailnet {
                 store
                     .create_node(NewNode {
                         user: grant.user,
+                        given_name: dns::given_name_for(&hostname, None, &taken),
                         hostname,
                         machine_key: input.machine_key,
                         node_key: input.node_key,
@@ -259,7 +280,7 @@ impl Tailnet {
             }
         };
         drop(_guard);
-        tracing::info!(node = node.id.0, hostname = %node.hostname, "node registered");
+        tracing::info!(node = node.id.0, name = %node.given_name, "node registered");
         self.notify_changed();
         let user = self.user_of(&node).await?;
         Ok(RegisterOutcome::Authorized {
@@ -301,7 +322,8 @@ impl Tailnet {
     }
 
     /// Record what a client reported in a map request. Notifies peers only
-    /// if something they would see changed.
+    /// if something they would see changed. A node whose device was given
+    /// a new hostname is renamed to match.
     pub async fn update_endpoints(
         &self,
         node: NodeId,
@@ -309,6 +331,11 @@ impl Tailnet {
         endpoints: Vec<SocketAddr>,
         hostinfo: Option<serde_json::Value>,
     ) -> CoreResult<()> {
+        // Held from reading the node to writing it back: clients send map
+        // requests that overlap, and one working from an older copy would
+        // otherwise undo a rename made by the other. It is also the lock
+        // names are chosen under, so two nodes cannot pick one at once.
+        let _writing = self.inner.register_lock.lock().await;
         let Some(mut current) = self.store().get_node(node).await? else {
             return Ok(());
         };
@@ -319,6 +346,21 @@ impl Tailnet {
         current.endpoints = endpoints;
         if hostinfo.is_some() {
             current.hostinfo = hostinfo;
+        }
+        let reported = current
+            .hostinfo
+            .as_ref()
+            .and_then(|h| h.get("Hostname"))
+            .and_then(|h| h.as_str())
+            .filter(|h| !h.is_empty())
+            .map(dns::sanitize_hostname);
+        if let Some(hostname) = reported
+            && hostname != current.hostname
+        {
+            let taken = self.store().list_nodes().await?;
+            current.given_name = dns::given_name_for(&hostname, Some(&current), &taken);
+            current.hostname = hostname;
+            tracing::info!(node = node.0, name = %current.given_name, "node renamed");
         }
         if current != before {
             self.store().update_node(current).await?;
@@ -448,6 +490,15 @@ impl Tailnet {
         Ok(self.policy_engine()?.check(text)?)
     }
 
+    /// Whether the policy in force lets a node carry `tags`. Without a
+    /// policy engine nothing restricts tags.
+    pub fn check_tags(&self, tags: &BTreeSet<String>) -> CoreResult<()> {
+        match &self.plugins.policy {
+            Some(engine) => Ok(engine.check_tags(tags)?),
+            None => Ok(()),
+        }
+    }
+
     /// Replaces the policy and has every connected node told what it now
     /// may reach. A policy the engine refuses changes nothing.
     pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
@@ -480,22 +531,6 @@ pub struct Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.tailnet.disconnect(self.node);
-    }
-}
-
-/// Lowercase DNS label: letters, digits and hyphens, at most 63 characters.
-fn sanitize_hostname(raw: &str) -> String {
-    let label: String = raw
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let label = label.trim_matches('-');
-    let label: String = label.chars().take(63).collect();
-    if label.is_empty() {
-        "node".into()
-    } else {
-        label
     }
 }
 
