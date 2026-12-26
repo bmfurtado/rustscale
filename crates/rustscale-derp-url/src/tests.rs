@@ -6,7 +6,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use rustscale_plugin_api::DerpSource;
+use rustscale_plugin_api::{DerpSource, RequestId};
 
 use super::*;
 
@@ -63,7 +63,9 @@ async fn serve(body: String) -> (String, Served) {
 }
 
 async fn codes(source: &UrlDerpSource) -> Vec<(u32, String)> {
-    let map = source.derp_map().await.unwrap();
+    // Through the trait, as the core asks.
+    let ctx = Ctx::start(RequestId(0));
+    let map = source.derp_map(&ctx).await.unwrap();
     map.regions.into_iter().map(|r| (r.id, r.code)).collect()
 }
 
@@ -86,7 +88,7 @@ async fn a_fetched_map_is_served_and_follows_its_url() {
         }
     );
     assert_eq!(codes(&source).await, [region(1, "nyc")]);
-    let node = &source.derp_map().await.unwrap().regions[0].nodes[0];
+    let node = &source.current().regions[0].nodes[0];
     assert_eq!(
         (node.host_name.as_str(), node.derp_port, node.stun_port),
         ("nyc.example.com", 443, Some(3478))

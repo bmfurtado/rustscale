@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
-use rustscale_plugin_api::{DerpSource, PluginResult, async_trait};
+use rustscale_plugin_api::{Ctx, DerpSource, PluginResult, async_trait};
 use rustscale_types::DerpMap;
 
 pub use wire::{ParseError, parse};
@@ -198,6 +198,12 @@ impl UrlDerpSource {
         Ok(parse(&body)?)
     }
 
+    /// The regions read so far, merged.
+    pub fn current(&self) -> DerpMap {
+        let maps = self.maps.read().unwrap_or_else(|e| e.into_inner());
+        merged(&maps)
+    }
+
     /// Whether some URL has not been read since this source was made.
     fn is_incomplete(&self) -> bool {
         let maps = self.maps.read().unwrap_or_else(|e| e.into_inner());
@@ -253,9 +259,8 @@ impl DerpSource for UrlDerpSource {
         "url"
     }
 
-    async fn derp_map(&self) -> PluginResult<DerpMap> {
-        let maps = self.maps.read().unwrap_or_else(|e| e.into_inner());
-        Ok(merged(&maps))
+    async fn derp_map(&self, _ctx: &Ctx) -> PluginResult<DerpMap> {
+        Ok(self.current())
     }
 }
 

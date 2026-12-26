@@ -83,13 +83,12 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     let fetched = match config.derp.urls.is_empty() {
         true => None,
         false => {
-            use rustscale_plugin_api::DerpSource;
             let source = Arc::new(rustscale_derp_url::UrlDerpSource::new(&config.derp.urls)?);
             // The server starts whether or not the maps can be read: they
             // are someone else's service, and nodes that are already
             // connected should not wait for it.
             let read = source.refresh().await;
-            let regions = source.derp_map().await?.regions.len();
+            let regions = source.current().regions.len();
             tracing::info!(regions, failed_urls = read.failed, "fetched DERP maps");
             plugins.derp.push(source.clone());
             Some(source)
