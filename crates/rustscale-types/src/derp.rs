@@ -47,9 +47,9 @@ pub struct DerpNode {
     pub no_ipv6: bool,
     pub derp_port: u16,
     /// UDP port of the node's STUN server; `None` if it has none. Written
-    /// form: left out means 3478, as in Tailscale's own DERP maps, and 0
-    /// means the node has no STUN server.
-    #[serde(default = "default_stun_port", deserialize_with = "stun_port")]
+    /// as in Tailscale's DERP maps: left out or 0 means 3478, and -1 that
+    /// the node has no STUN server.
+    #[serde(default = "default_stun_port", with = "stun_port")]
     pub stun_port: Option<u16>,
     /// The node answers STUN only and relays nothing.
     #[serde(default)]
@@ -64,8 +64,24 @@ fn default_stun_port() -> Option<u16> {
     Some(3478)
 }
 
-fn stun_port<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u16>, D::Error> {
-    Ok(Some(u16::deserialize(deserializer)?).filter(|port| *port != 0))
+mod stun_port {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(port: &Option<u16>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i32(port.map_or(-1, i32::from))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u16>, D::Error> {
+        match i32::deserialize(deserializer)? {
+            0 => Ok(super::default_stun_port()),
+            port if port < 0 => Ok(None),
+            port => u16::try_from(port)
+                .map(Some)
+                .map_err(|_| D::Error::custom(format!("{port} is not a port"))),
+        }
+    }
 }
 
 impl DerpMap {
@@ -98,6 +114,30 @@ mod tests {
             avoid: false,
             no_measure_no_home: false,
             nodes: vec![],
+        }
+    }
+
+    #[test]
+    fn stun_port_is_written_as_tailscale_writes_it() {
+        let node = |stun: &str| {
+            serde_json::from_str::<DerpNode>(&format!(
+                r#"{{"name": "a", "host_name": "h", "derp_port": 443{stun}}}"#
+            ))
+        };
+        assert_eq!(node("").unwrap().stun_port, Some(3478));
+        assert_eq!(node(r#", "stun_port": 0"#).unwrap().stun_port, Some(3478));
+        assert_eq!(
+            node(r#", "stun_port": 3479"#).unwrap().stun_port,
+            Some(3479)
+        );
+        assert_eq!(node(r#", "stun_port": -1"#).unwrap().stun_port, None);
+        assert!(node(r#", "stun_port": 65536"#).is_err());
+
+        // What is written reads back the same.
+        for stun in ["", r#", "stun_port": -1"#, r#", "stun_port": 3479"#] {
+            let node = node(stun).unwrap();
+            let written = serde_json::to_string(&node).unwrap();
+            assert_eq!(serde_json::from_str::<DerpNode>(&written).unwrap(), node);
         }
     }
 

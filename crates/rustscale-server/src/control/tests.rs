@@ -980,7 +980,7 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
         name = "900b"
         host_name = "relay-only.internal.example"
         derp_port = 443
-        stun_port = 0
+        stun_port = -1
         "#
     ))
     .unwrap();

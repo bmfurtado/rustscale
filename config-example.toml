@@ -112,7 +112,8 @@ refresh_interval = "3h"
 # name = "900a"
 # host_name = "derp.example.com"
 # derp_port = 443
-# # The relay's STUN port. 3478 if left out; 0 if it has no STUN server.
+# # The relay's STUN port. 3478 if left out or 0; -1 if it has no STUN
+# # server.
 # stun_port = 3478
 # # Fixed addresses, so clients need no DNS lookup:
 # ipv4 = "203.0.113.10"
