@@ -11,6 +11,11 @@ repository.workspace = true
 name = "rustscale"
 path = "src/main.rs"
 
+[features]
+default = ["oidc"]
+# Login through an OpenID Connect provider.
+oidc = ["dep:rustscale-auth-oidc"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -22,6 +27,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 ipnet.workspace = true
+rustscale-auth-oidc = { workspace = true, optional = true }
 rustscale-auth-preauth.workspace = true
 rustscale-core.workspace = true
 rustscale-noise.workspace = true
@@ -31,6 +37,9 @@ rustscale-store-memory.workspace = true
 rustscale-store-sqlite.workspace = true
 rustscale-types.workspace = true
 ruzstd.workspace = true
+sha2 = "0.10"
+subtle = "2"
+getrandom = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true

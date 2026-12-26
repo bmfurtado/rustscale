@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::PolicyEngine;
 use rustscale_policy::AclPolicyEngine;
-use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET};
+use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, parse_duration_secs};
 use rustscale_server::{AppState, admin};
 use tracing_subscriber::EnvFilter;
 
@@ -92,7 +92,18 @@ struct CreateKey {
 #[derive(Debug, Subcommand)]
 enum NodesCommand {
     List,
-    Delete { id: u64 },
+    Delete {
+        id: u64,
+    },
+    /// Approve a node waiting at its login URL and assign it to a user.
+    Register {
+        /// User the node will belong to.
+        #[arg(short, long)]
+        user: String,
+        /// The id at the end of the login URL the node printed.
+        #[arg(short, long)]
+        key: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -141,10 +152,11 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let key_path = &config.noise_private_key_path;
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
-    let state = AppState {
-        tailnet: rustscale_server::build_tailnet(&config).await?,
-        control_key: Arc::new(control_key),
-    };
+    let state = AppState::new(
+        rustscale_server::build_tailnet(&config).await?,
+        Arc::new(control_key),
+        &config.server_url,
+    );
 
     if config.derp.regions.is_empty() {
         tracing::warn!("no DERP regions configured: clients need one to finish connecting");
@@ -191,25 +203,6 @@ fn client(config: &Path, socket: Option<PathBuf>) -> anyhow::Result<admin::Clien
         None => PathBuf::from(DEFAULT_ADMIN_SOCKET),
     };
     Ok(admin::Client::new(socket))
-}
-
-/// Seconds in a duration written as a whole number and a unit: `s`, `m`,
-/// `h`, `d` or `w`.
-fn parse_duration_secs(text: &str) -> anyhow::Result<u64> {
-    let unit_at = text
-        .find(|c: char| !c.is_ascii_digit())
-        .context("missing unit")?;
-    let (count, unit) = text.split_at(unit_at);
-    let count: u64 = count.parse().context("missing number")?;
-    let unit_secs = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 604_800,
-        _ => anyhow::bail!("unknown unit {unit:?}"),
-    };
-    count.checked_mul(unit_secs).context("duration too long")
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
@@ -261,9 +254,20 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
     }
     let rows: Vec<_> = users
         .into_iter()
-        .map(|u| vec![u.id.to_string(), u.name])
+        .map(|u| {
+            vec![
+                u.id.to_string(),
+                u.name,
+                u.email.unwrap_or_default(),
+                u.provider
+                    .as_ref()
+                    .map(|p| p.issuer.clone())
+                    .unwrap_or_default(),
+                u.provider.map(|p| p.subject).unwrap_or_default(),
+            ]
+        })
         .collect();
-    print_table(&["ID", "NAME"], &rows);
+    print_table(&["ID", "NAME", "EMAIL", "ISSUER", "SUBJECT"], &rows);
     Ok(())
 }
 
@@ -383,6 +387,15 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 println!("node {id} deleted");
             }
         }
+        NodesCommand::Register { user, key } => {
+            let node: admin::Node = client
+                .post("/v1/nodes/register", &admin::RegisterNode { user, key })
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("node {} ({}) registered", node.id, node.hostname);
+        }
         NodesCommand::List => {
             let nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
             if output == Output::Json {
@@ -400,6 +413,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         n.ipv6.unwrap_or_default(),
                         yes_no(n.online),
                         yes_no(n.ephemeral),
+                        n.key_expiry.unwrap_or_else(|| "never".into()),
                         n.tags.join(","),
                     ]
                 })
@@ -414,6 +428,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                     "IPV6",
                     "ONLINE",
                     "EPHEMERAL",
+                    "EXPIRES",
                     "TAGS",
                 ],
                 &rows,

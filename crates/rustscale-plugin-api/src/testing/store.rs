@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use rustscale_types::{DiscoKey, MachineKey, NodeId, NodeKey, UserId};
+use rustscale_types::{
+    DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, User, UserId, UserProfile,
+};
 
 use crate::{NewAuthKey, NewNode, PluginError, Store};
 
@@ -56,6 +58,138 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     assert_eq!(store.get_user(alice.id).await.unwrap(), Some(alice.clone()));
     assert_eq!(store.get_user(UserId(99)).await.unwrap(), None);
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
+}
+
+/// Subject `sub` at the test provider.
+pub fn identity(sub: &str) -> ProviderIdentity {
+    ProviderIdentity::new("https://idp.example", sub)
+}
+
+/// A provider profile for subject `sub` with login name `name`.
+pub fn profile(sub: &str, name: &str) -> UserProfile {
+    UserProfile {
+        identity: identity(sub),
+        name: name.into(),
+        display_name: Some(format!("{name} (display)")),
+        email: Some(format!("{name}@example.com")),
+        profile_pic_url: Some(format!("https://idp.example/pic/{sub}")),
+    }
+}
+
+pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn Store) {
+    let local = store.create_user("alice").await.unwrap();
+    assert_eq!(local, User::local(UserId(1), "alice"));
+
+    // Same name and email as the local user: still a separate user.
+    let first = store
+        .upsert_provider_user(profile("sub-1", "alice"))
+        .await
+        .unwrap();
+    assert_ne!(first.id, local.id);
+    assert_eq!(first.provider, Some(identity("sub-1")));
+    assert_eq!(first.email.as_deref(), Some("alice@example.com"));
+    assert_eq!(store.get_user(local.id).await.unwrap(), Some(local.clone()));
+
+    // A second identity may share the name too.
+    let second = store
+        .upsert_provider_user(profile("sub-2", "alice"))
+        .await
+        .unwrap();
+    assert_ne!(second.id, first.id);
+
+    let by = |identity: ProviderIdentity| async move {
+        store.user_by_provider_identity(&identity).await.unwrap()
+    };
+    assert_eq!(by(identity("sub-1")).await, Some(first.clone()));
+    assert_eq!(by(identity("sub-9")).await, None);
+    // The same subject at another provider is someone else.
+    let elsewhere = ProviderIdentity::new("https://other.example", "sub-1");
+    assert_eq!(by(elsewhere.clone()).await, None);
+    let mut other = profile("sub-1", "alice");
+    other.identity = elsewhere.clone();
+    let other = store.upsert_provider_user(other).await.unwrap();
+    assert!(![local.id, first.id, second.id].contains(&other.id));
+    assert_eq!(by(elsewhere).await, Some(other));
+
+    // Issuer and subject are compared as a pair, not as joined text:
+    // these two would read the same with a slash between them.
+    let mut left = profile("x", "left");
+    left.identity = ProviderIdentity::new("https://idp.example/a", "b/c");
+    let mut right = profile("x", "right");
+    right.identity = ProviderIdentity::new("https://idp.example/a/b", "c");
+    let left = store.upsert_provider_user(left).await.unwrap();
+    let right = store.upsert_provider_user(right).await.unwrap();
+    assert_ne!(left.id, right.id);
+    assert_eq!(by(left.provider.clone().unwrap()).await, Some(left));
+    assert_eq!(by(right.provider.clone().unwrap()).await, Some(right));
+
+    // By name, the local user wins over provider users.
+    assert_eq!(store.user_by_name("alice").await.unwrap(), Some(local));
+    assert_eq!(store.list_users().await.unwrap().len(), 6);
+}
+
+pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
+    let first = store
+        .upsert_provider_user(profile("sub-1", "alice"))
+        .await
+        .unwrap();
+    let changed = UserProfile {
+        identity: first.provider.clone().unwrap(),
+        name: "alice.smith".into(),
+        display_name: None,
+        email: None,
+        profile_pic_url: None,
+    };
+    let again = store.upsert_provider_user(changed).await.unwrap();
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.name, "alice.smith");
+    // What the provider no longer reports is cleared, not kept.
+    assert_eq!(
+        (again.display_name.clone(), again.email.clone()),
+        (None, None)
+    );
+    assert_eq!(again.profile_pic_url, None);
+    assert_eq!(store.get_user(first.id).await.unwrap(), Some(again.clone()));
+    assert_eq!(store.list_users().await.unwrap(), vec![again]);
+}
+
+pub async fn names_shared_by_provider_users_are_ambiguous(store: &dyn Store) {
+    let only = store
+        .upsert_provider_user(profile("sub-1", "bob"))
+        .await
+        .unwrap();
+    assert_eq!(store.user_by_name("bob").await.unwrap(), Some(only));
+    store
+        .upsert_provider_user(profile("sub-2", "bob"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.user_by_name("bob").await,
+        Err(PluginError::Conflict(_))
+    ));
+    // A local user can still be created with that name, and then wins.
+    let local = store.create_user("bob").await.unwrap();
+    assert_eq!(store.user_by_name("bob").await.unwrap(), Some(local));
+}
+
+pub async fn concurrent_first_logins_share_one_user(store: Arc<dyn Store>) {
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .upsert_provider_user(profile("sub-1", "alice"))
+                .await
+                .unwrap()
+                .id
+        }));
+    }
+    let mut ids = BTreeSet::new();
+    for task in tasks {
+        ids.insert(task.await.unwrap());
+    }
+    assert_eq!(ids.len(), 1);
+    assert_eq!(store.list_users().await.unwrap().len(), 1);
 }
 
 pub async fn node_lifecycle(store: &dyn Store) {
@@ -321,4 +455,240 @@ pub async fn policy_text_is_kept_verbatim(store: &dyn Store) {
     // Clearing twice is not an error.
     store.set_policy(None).await.unwrap();
     assert_eq!(store.policy().await.unwrap(), None);
+}
+
+/// A transaction's changes show inside it at once and outside it only
+/// after commit, all together.
+pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
+    let alice = store.create_user("alice").await.unwrap();
+    let key = store
+        .create_auth_key(new_key(alice.id, "k1"))
+        .await
+        .unwrap();
+
+    let tx = store.begin().await.unwrap();
+    // Every kind of write works inside a transaction.
+    let bob = tx.create_user("bob").await.unwrap();
+    let node = tx.create_node(new_node(bob.id, 1)).await.unwrap();
+    let mut renamed = node.clone();
+    renamed.hostname = "renamed".into();
+    tx.update_node(renamed.clone()).await.unwrap();
+    let spare = tx.create_node(new_node(bob.id, 2)).await.unwrap();
+    assert!(tx.delete_node(spare.id).await.unwrap());
+    let bobs_key = tx.create_auth_key(new_key(bob.id, "k2")).await.unwrap();
+    assert!(tx.mark_auth_key_used(key.id).await.unwrap());
+    tx.set_policy(Some("{}")).await.unwrap();
+    tx.upsert_provider_user(profile("sub-carol", "carol"))
+        .await
+        .unwrap();
+    let carol = tx
+        .upsert_provider_user(UserProfile {
+            display_name: Some("Carol".into()),
+            ..profile("sub-carol", "carol")
+        })
+        .await
+        .unwrap();
+    assert_eq!(carol.display_name.as_deref(), Some("Carol"));
+
+    // The transaction reads its own writes.
+    assert_eq!(
+        tx.list_users().await.unwrap(),
+        vec![alice.clone(), bob.clone(), carol.clone()]
+    );
+    assert_eq!(
+        tx.user_by_provider_identity(&identity("sub-carol"))
+            .await
+            .unwrap(),
+        Some(carol.clone())
+    );
+    assert_eq!(tx.list_nodes().await.unwrap(), vec![renamed.clone()]);
+    assert!(tx.auth_key_by_prefix("k1").await.unwrap().unwrap().used);
+    assert_eq!(tx.policy().await.unwrap().as_deref(), Some("{}"));
+
+    // Someone reading the store meanwhile sees none of it: they get the
+    // state from before, or wait until the transaction ends.
+    let reader = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.list_users().await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let early = reader.is_finished();
+
+    tx.commit().await.unwrap();
+    let seen = reader.await.unwrap();
+    if early {
+        assert_eq!(seen, vec![alice.clone()], "uncommitted changes leaked");
+    } else {
+        assert!(
+            seen == vec![alice.clone()] || seen == vec![alice.clone(), bob.clone(), carol.clone()],
+            "{seen:?}"
+        );
+    }
+
+    assert_eq!(
+        store
+            .user_by_provider_identity(&identity("sub-carol"))
+            .await
+            .unwrap(),
+        Some(carol.clone())
+    );
+    assert_eq!(store.list_users().await.unwrap(), vec![alice, bob, carol]);
+    assert_eq!(store.list_nodes().await.unwrap(), vec![renamed]);
+    assert!(store.auth_key_by_prefix("k1").await.unwrap().unwrap().used);
+    assert_eq!(
+        store.auth_key_by_prefix("k2").await.unwrap(),
+        Some(bobs_key)
+    );
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some("{}"));
+}
+
+/// A transaction that is dropped without commit leaves no trace, and the
+/// store works normally afterwards.
+pub async fn dropped_transaction_changes_nothing(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let key = store
+        .create_auth_key(new_key(alice.id, "k1"))
+        .await
+        .unwrap();
+    let node = store.create_node(new_node(alice.id, 1)).await.unwrap();
+    store.set_policy(Some("before")).await.unwrap();
+
+    let tx = store.begin().await.unwrap();
+    tx.create_user("bob").await.unwrap();
+    tx.create_node(new_node(alice.id, 2)).await.unwrap();
+    assert!(tx.delete_node(node.id).await.unwrap());
+    // A single-use key spent by an operation that is then abandoned...
+    assert!(tx.mark_auth_key_used(key.id).await.unwrap());
+    tx.set_policy(None).await.unwrap();
+    drop(tx);
+
+    assert_eq!(store.list_users().await.unwrap(), vec![alice.clone()]);
+    assert_eq!(store.list_nodes().await.unwrap(), vec![node]);
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some("before"));
+    // ...is still there to be spent.
+    assert!(!store.auth_key_by_prefix("k1").await.unwrap().unwrap().used);
+    assert!(store.mark_auth_key_used(key.id).await.unwrap());
+
+    // The next transaction starts from the committed state.
+    let tx = store.begin().await.unwrap();
+    assert_eq!(tx.list_users().await.unwrap(), vec![alice]);
+    tx.create_user("carol").await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(store.user_by_name("carol").await.unwrap().is_some());
+    assert!(store.user_by_name("bob").await.unwrap().is_none());
+}
+
+/// A call that fails inside a transaction does not spoil it: what came
+/// before and after still commits.
+pub async fn failed_call_leaves_the_transaction_usable(store: &dyn Store) {
+    let tx = store.begin().await.unwrap();
+    let alice = tx.create_user("alice").await.unwrap();
+    assert!(matches!(
+        tx.create_user("alice").await,
+        Err(PluginError::Conflict(_))
+    ));
+    tx.create_node(new_node(alice.id, 1)).await.unwrap();
+    assert!(matches!(
+        tx.create_node(new_node(alice.id, 1)).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(matches!(
+        tx.create_node(new_node(UserId(99), 3)).await,
+        Err(PluginError::NotFound(_))
+    ));
+    let bob = tx.create_user("bob").await.unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+/// Transactions do not nest.
+pub async fn transactions_do_not_nest(store: &dyn Store) {
+    let tx = store.begin().await.unwrap();
+    assert!(matches!(tx.begin().await, Err(PluginError::Invalid(_))));
+    // The refusal did not end the outer one.
+    tx.create_user("alice").await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(store.user_by_name("alice").await.unwrap().is_some());
+}
+
+/// Two transactions that each read a single-use key and spend it cannot
+/// both succeed, and neither sees the other half done.
+pub async fn concurrent_transactions_run_one_at_a_time(store: Arc<dyn Store>) {
+    let alice = store.create_user("alice").await.unwrap();
+    let key = store
+        .create_auth_key(new_key(alice.id, "k1"))
+        .await
+        .unwrap();
+
+    let attempts = (0..8u8).map(|n| {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            let tx = store.begin().await.unwrap();
+            // Read, pause, then write: a second transaction running in
+            // between would also read "unused".
+            let unused = !tx.auth_key_by_prefix("k1").await.unwrap().unwrap().used;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if !unused {
+                return false;
+            }
+            assert!(tx.mark_auth_key_used(key.id).await.unwrap());
+            tx.create_node(new_node(alice.id, n + 1)).await.unwrap();
+            tx.commit().await.unwrap();
+            true
+        })
+    });
+    let mut winners = 0;
+    for attempt in attempts.collect::<Vec<_>>() {
+        if attempt.await.unwrap() {
+            winners += 1;
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+/// Start `call`, then abandon it, as a request handler does when its
+/// client goes away.
+fn abandon<T>(call: impl Future<Output = T>) {
+    let mut call = std::pin::pin!(call);
+    let _ = call
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+}
+
+/// A call given up on partway does not leave a transaction open behind
+/// it, and does not take effect after its transaction was undone.
+pub async fn abandoned_calls_leave_no_trace(store: &dyn Store) {
+    for round in 0..50 {
+        // A begin nobody waited for.
+        abandon(store.begin());
+        let name = format!("kept-{round}");
+        let tx = store.begin().await.unwrap();
+        tx.create_user(&name).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // A write nobody waited for, in a transaction that is dropped.
+        let tx = store.begin().await.unwrap();
+        abandon(tx.create_user(&format!("ghost-{round}")));
+        drop(tx);
+
+        // A commit nobody waited for either happened or did not.
+        let tx = store.begin().await.unwrap();
+        tx.create_user(&format!("maybe-{round}")).await.unwrap();
+        abandon(tx.commit());
+    }
+    let mut names: Vec<_> = store
+        .list_users()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| u.name)
+        .filter(|name| !name.starts_with("maybe-"))
+        .collect();
+    names.sort();
+    let mut kept: Vec<_> = (0..50).map(|round| format!("kept-{round}")).collect();
+    kept.sort();
+    assert_eq!(names, kept);
 }

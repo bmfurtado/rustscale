@@ -1,13 +1,22 @@
 //! An in-memory [`Store`]. State is lost on restart; meant for tests and
 //! for the conformance harness.
+//!
+//! A transaction works on a copy of the state and swaps it in on commit.
+//! One gate serialises transactions with each other and with every other
+//! call, so the copy cannot go stale.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use rustscale_plugin_api::{NewAuthKey, NewNode, PluginError, PluginResult, Store, async_trait};
-use rustscale_types::{AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, User, UserId};
+use rustscale_plugin_api::{
+    NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
+};
+use rustscale_types::{
+    AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User, UserId,
+    UserProfile,
+};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct State {
     next_user: u64,
     next_node: u64,
@@ -18,10 +27,51 @@ struct State {
     policy: Option<String>,
 }
 
+type Gate = tokio::sync::Mutex<()>;
+
 #[derive(Debug, Default)]
 pub struct MemoryStore {
-    // A std Mutex is fine: no lock is held across an await point.
-    state: Mutex<State>,
+    /// The committed state, or for a transaction its working copy.
+    // A std Mutex is fine: it is never held across an await point.
+    state: Arc<Mutex<State>>,
+    /// Held by the open transaction for its lifetime, and by every other
+    /// call for its duration.
+    gate: Arc<Gate>,
+    /// Set when this value is a transaction.
+    tx: Option<OpenTransaction>,
+}
+
+#[derive(Debug)]
+struct OpenTransaction {
+    /// Where the working copy goes on commit.
+    committed: Arc<Mutex<State>>,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// The state, locked, with the gate held if the caller is not the open
+/// transaction.
+struct Locked<'a> {
+    state: MutexGuard<'a, State>,
+    _gate: Option<tokio::sync::MutexGuard<'a, ()>>,
+}
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+fn lock_state(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    // Every mutation is a single insert or field write, so a panic while
+    // locked cannot leave State half-updated: recover from poison.
+    state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl MemoryStore {
@@ -29,10 +79,15 @@ impl MemoryStore {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        // Every mutation below is a single insert or field write, so a panic
-        // while locked cannot leave State half-updated: recover from poison.
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    async fn lock(&self) -> Locked<'_> {
+        let gate = match self.tx {
+            Some(_) => None,
+            None => Some(self.gate.lock().await),
+        };
+        Locked {
+            state: lock_state(&self.state),
+            _gate: gate,
+        }
     }
 }
 
@@ -42,34 +97,95 @@ impl Store for MemoryStore {
         "memory"
     }
 
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
+        if self.tx.is_some() {
+            return Err(PluginError::Invalid("transactions do not nest".into()));
+        }
+        let gate = Arc::clone(&self.gate).lock_owned().await;
+        let copy = lock_state(&self.state).clone();
+        Ok(Box::new(MemoryStore {
+            state: Arc::new(Mutex::new(copy)),
+            gate: Arc::clone(&self.gate),
+            tx: Some(OpenTransaction {
+                committed: Arc::clone(&self.state),
+                _gate: gate,
+            }),
+        }))
+    }
+
     async fn create_user(&self, name: &str) -> PluginResult<User> {
-        let mut s = self.lock();
-        if s.users.values().any(|u| u.name == name) {
+        let mut s = self.lock().await;
+        if s.users
+            .values()
+            .any(|u| u.provider.is_none() && u.name == name)
+        {
             return Err(PluginError::Conflict(format!("user {name:?} exists")));
         }
         s.next_user += 1;
-        let user = User {
-            id: UserId(s.next_user),
-            name: name.to_owned(),
-        };
+        let user = User::local(UserId(s.next_user), name);
         s.users.insert(user.id, user.clone());
         Ok(user)
     }
 
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>> {
-        Ok(self.lock().users.get(&id).cloned())
+        Ok(self.lock().await.users.get(&id).cloned())
     }
 
     async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>> {
-        Ok(self.lock().users.values().find(|u| u.name == name).cloned())
+        let s = self.lock().await;
+        let mut named = s.users.values().filter(|u| u.name == name);
+        if let Some(local) = named.clone().find(|u| u.provider.is_none()) {
+            return Ok(Some(local.clone()));
+        }
+        match (named.next(), named.next()) {
+            (first, None) => Ok(first.cloned()),
+            _ => Err(PluginError::Conflict(format!(
+                "several users are named {name:?}"
+            ))),
+        }
+    }
+
+    async fn user_by_provider_identity(
+        &self,
+        identity: &ProviderIdentity,
+    ) -> PluginResult<Option<User>> {
+        let s = self.lock().await;
+        let found = s
+            .users
+            .values()
+            .find(|u| u.provider.as_ref() == Some(identity));
+        Ok(found.cloned())
+    }
+
+    async fn upsert_provider_user(&self, profile: UserProfile) -> PluginResult<User> {
+        let mut s = self.lock().await;
+        let existing = s
+            .users
+            .values()
+            .find(|u| u.provider.as_ref() == Some(&profile.identity))
+            .map(|u| u.id);
+        let id = existing.unwrap_or_else(|| {
+            s.next_user += 1;
+            UserId(s.next_user)
+        });
+        let user = User {
+            id,
+            name: profile.name,
+            provider: Some(profile.identity),
+            display_name: profile.display_name,
+            email: profile.email,
+            profile_pic_url: profile.profile_pic_url,
+        };
+        s.users.insert(id, user.clone());
+        Ok(user)
     }
 
     async fn list_users(&self) -> PluginResult<Vec<User>> {
-        Ok(self.lock().users.values().cloned().collect())
+        Ok(self.lock().await.users.values().cloned().collect())
     }
 
     async fn create_node(&self, new: NewNode) -> PluginResult<Node> {
-        let mut s = self.lock();
+        let mut s = self.lock().await;
         if !s.users.contains_key(&new.user) {
             return Err(PluginError::NotFound(format!("user {}", new.user.0)));
         }
@@ -105,7 +221,7 @@ impl Store for MemoryStore {
     }
 
     async fn update_node(&self, node: Node) -> PluginResult<()> {
-        let mut s = self.lock();
+        let mut s = self.lock().await;
         let taken = |n: &Node| n.id != node.id && n.given_name == node.given_name;
         if s.nodes.contains_key(&node.id) && s.nodes.values().any(taken) {
             return Err(name_taken(&node.given_name));
@@ -120,12 +236,13 @@ impl Store for MemoryStore {
     }
 
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>> {
-        Ok(self.lock().nodes.get(&id).cloned())
+        Ok(self.lock().await.nodes.get(&id).cloned())
     }
 
     async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>> {
         Ok(self
             .lock()
+            .await
             .nodes
             .values()
             .find(|n| &n.machine_key == key)
@@ -135,6 +252,7 @@ impl Store for MemoryStore {
     async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>> {
         Ok(self
             .lock()
+            .await
             .nodes
             .values()
             .find(|n| &n.node_key == key)
@@ -142,15 +260,15 @@ impl Store for MemoryStore {
     }
 
     async fn list_nodes(&self) -> PluginResult<Vec<Node>> {
-        Ok(self.lock().nodes.values().cloned().collect())
+        Ok(self.lock().await.nodes.values().cloned().collect())
     }
 
     async fn delete_node(&self, id: NodeId) -> PluginResult<bool> {
-        Ok(self.lock().nodes.remove(&id).is_some())
+        Ok(self.lock().await.nodes.remove(&id).is_some())
     }
 
     async fn create_auth_key(&self, new: NewAuthKey) -> PluginResult<AuthKey> {
-        let mut s = self.lock();
+        let mut s = self.lock().await;
         if !s.users.contains_key(&new.user) {
             return Err(PluginError::NotFound(format!("user {}", new.user.0)));
         }
@@ -177,6 +295,7 @@ impl Store for MemoryStore {
     async fn auth_key_by_prefix(&self, prefix: &str) -> PluginResult<Option<AuthKey>> {
         Ok(self
             .lock()
+            .await
             .auth_keys
             .values()
             .find(|k| k.prefix == prefix)
@@ -184,11 +303,11 @@ impl Store for MemoryStore {
     }
 
     async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>> {
-        Ok(self.lock().auth_keys.values().cloned().collect())
+        Ok(self.lock().await.auth_keys.values().cloned().collect())
     }
 
     async fn mark_auth_key_used(&self, id: AuthKeyId) -> PluginResult<bool> {
-        let mut s = self.lock();
+        let mut s = self.lock().await;
         let key = s
             .auth_keys
             .get_mut(&id)
@@ -197,11 +316,23 @@ impl Store for MemoryStore {
     }
 
     async fn policy(&self) -> PluginResult<Option<String>> {
-        Ok(self.lock().policy.clone())
+        Ok(self.lock().await.policy.clone())
     }
 
     async fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
-        self.lock().policy = text.map(str::to_owned);
+        self.lock().await.policy = text.map(str::to_owned);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Transaction for MemoryStore {
+    async fn commit(mut self: Box<Self>) -> PluginResult<()> {
+        let Some(tx) = self.tx.take() else {
+            return Err(PluginError::Invalid("not a transaction".into()));
+        };
+        let changed = std::mem::take(&mut *lock_state(&self.state));
+        *lock_state(&tx.committed) = changed;
         Ok(())
     }
 }
@@ -226,6 +357,26 @@ mod tests {
     #[tokio::test]
     async fn users_get_sequential_ids_and_unique_names() {
         suite::users_get_sequential_ids_and_unique_names(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn provider_users_are_matched_only_by_issuer_and_subject() {
+        suite::provider_users_are_matched_only_by_issuer_and_subject(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn provider_user_profile_is_refreshed_on_login() {
+        suite::provider_user_profile_is_refreshed_on_login(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn names_shared_by_provider_users_are_ambiguous() {
+        suite::names_shared_by_provider_users_are_ambiguous(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_first_logins_share_one_user() {
+        suite::concurrent_first_logins_share_one_user(Arc::new(MemoryStore::new())).await;
     }
 
     #[tokio::test]
@@ -266,5 +417,35 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_use_of_a_key_has_one_winner() {
         suite::concurrent_use_of_a_key_has_one_winner(Arc::new(MemoryStore::new())).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transaction_commits_everything_together() {
+        suite::transaction_commits_everything_together(Arc::new(MemoryStore::new())).await;
+    }
+
+    #[tokio::test]
+    async fn dropped_transaction_changes_nothing() {
+        suite::dropped_transaction_changes_nothing(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn failed_call_leaves_the_transaction_usable() {
+        suite::failed_call_leaves_the_transaction_usable(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn transactions_do_not_nest() {
+        suite::transactions_do_not_nest(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn abandoned_calls_leave_no_trace() {
+        suite::abandoned_calls_leave_no_trace(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_transactions_run_one_at_a_time() {
+        suite::concurrent_transactions_run_one_at_a_time(Arc::new(MemoryStore::new())).await;
     }
 }

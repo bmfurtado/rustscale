@@ -1,0 +1,505 @@
+//! The pages a user's browser visits to log a device in.
+//!
+//! `tailscale up` prints `<server_url>/register/<id>`. With an identity
+//! provider configured, that page sends the browser to the provider; the
+//! provider sends it back to `/oidc/callback`; and a confirmation page
+//! asks the now signed-in user whether to add the device. Without a
+//! provider, the page shows the command an administrator runs instead.
+//!
+//! The registration id in the URL is known to the device being added, so
+//! it authorises nothing by itself. What ties the steps together is the
+//! browser: cookies set here are required at the callback and to confirm.
+//! The confirmation step exists because the person who logs in may not
+//! be the person who ran `tailscale up`: an attacker can send someone a
+//! login link for the attacker's own device.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::StatusCode;
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Form, Router};
+use rustscale_core::{Approval, CoreError, PendingRegistration};
+use rustscale_plugin_api::{Identity, LoginCallback, LoginOutcome, RegistrationId};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::time::Instant;
+
+use crate::AppState;
+
+/// Where the identity provider sends the browser back to.
+pub(crate) const CALLBACK_PATH: &str = "/oidc/callback";
+/// Cookies live as long as a pending registration can.
+const COOKIE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// A signed-in user has this long to confirm the device.
+const CONFIRM_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const MAX_CONFIRMATIONS: usize = 10_000;
+/// The confirmation form posts one token.
+const MAX_FORM_BYTES: usize = 4096;
+/// Characters of a state or registration id used to name its cookie, so
+/// several logins in one browser do not overwrite each other.
+const COOKIE_SUFFIX_LEN: usize = 16;
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/register/{id}", get(start))
+        .route(CALLBACK_PATH, get(callback))
+        .route(
+            "/register/{id}/confirm",
+            get(confirm_page)
+                .post(confirm)
+                .layer(DefaultBodyLimit::max(MAX_FORM_BYTES)),
+        )
+}
+
+/// The login URL handed to a client for a pending registration.
+pub(crate) fn register_url(server_url: &str, id: &RegistrationId) -> String {
+    format!("{server_url}/register/{id}")
+}
+
+/// The registration a client's `Followup` URL refers to, if it is one of
+/// ours. Anything else is treated as no follow-up.
+pub(crate) fn registration_in_url(url: &str) -> Option<RegistrationId> {
+    let (_, id) = url.rsplit_once("/register/")?;
+    RegistrationId::parse(id)
+}
+
+/// A user who has logged in and is looking at the confirmation page.
+struct Confirmation {
+    /// SHA-256 of the cookie only that user's browser holds.
+    cookie_hash: [u8; 32],
+    csrf: String,
+    identity: Identity,
+    expires: Instant,
+}
+
+/// Logins waiting for the user's confirmation, by registration.
+#[derive(Default)]
+pub(crate) struct Confirmations(Mutex<HashMap<RegistrationId, Confirmation>>);
+
+impl std::fmt::Debug for Confirmations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Confirmations").finish_non_exhaustive()
+    }
+}
+
+impl Confirmations {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RegistrationId, Confirmation>> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, c| c.expires > now);
+        map
+    }
+}
+
+fn random_token() -> Option<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn hash(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+fn same(a: &str, b: &str) -> bool {
+    bool::from(hash(a).ct_eq(&hash(b)))
+}
+
+fn is_token(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn login_cookie_name(state: &str) -> String {
+    format!("rs_login_{}", &state[..COOKIE_SUFFIX_LEN])
+}
+
+fn confirm_cookie_name(id: &RegistrationId) -> String {
+    format!("rs_confirm_{}", &id.as_str()[..COOKIE_SUFFIX_LEN])
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value)
+}
+
+/// A `Set-Cookie` value. The cookie is unreadable to scripts, sent only
+/// under `path`, and not sent on cross-site subrequests or form posts.
+/// `Lax` rather than `Strict` because the provider's redirect back to us
+/// is a cross-site navigation that must carry it.
+fn set_cookie(state: &AppState, name: &str, value: &str, path: &str, max_age: Duration) -> String {
+    let secure = if state.server_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!(
+        "{name}={value}; Path={path}; Max-Age={}; HttpOnly; SameSite=Lax{secure}",
+        max_age.as_secs()
+    )
+}
+
+fn clear_cookie(state: &AppState, name: &str, path: &str) -> String {
+    set_cookie(state, name, "", path, Duration::ZERO)
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// An HTML page. `body` must already be escaped. No page may be framed,
+/// cached, or load anything: the confirmation page carries a token.
+fn page(status: StatusCode, title: &str, body: &str) -> Response {
+    let html = format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{title} - rustscale</title><style>\
+         body{{font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1rem;\
+         line-height:1.5;color:#1c1c1c}}h1{{font-size:1.4rem}}\
+         dl{{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1rem}}\
+         dt{{color:#555}}dd{{margin:0;overflow-wrap:anywhere}}\
+         code{{background:#f1f1f1;padding:.15rem .3rem;border-radius:.2rem;overflow-wrap:anywhere}}\
+         button{{font:inherit;padding:.5rem 1.2rem;cursor:pointer}}\
+         </style></head><body><h1>{title}</h1>{body}</body></html>\n",
+        title = escape(title),
+    );
+    let headers = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-store"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+             frame-ancestors 'none'; base-uri 'none'",
+        ),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ];
+    (status, headers, html).into_response()
+}
+
+fn message(status: StatusCode, title: &str, text: &str) -> Response {
+    page(status, title, &format!("<p>{}</p>", escape(text)))
+}
+
+fn expired() -> Response {
+    message(
+        StatusCode::NOT_FOUND,
+        "Login link expired",
+        "This login link is no longer valid. Run \"tailscale up\" on your device again to get a new one.",
+    )
+}
+
+fn failed() -> Response {
+    message(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Something went wrong",
+        "The login could not be completed. Try again from your device.",
+    )
+}
+
+fn with_cookie(mut response: Response, cookie: &str) -> Response {
+    if let Ok(value) = HeaderValue::from_str(cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
+fn redirect(status: StatusCode, to: &str) -> Response {
+    let no_store = (
+        HeaderName::from_static("cache-control"),
+        HeaderValue::from_static("no-store"),
+    );
+    match HeaderValue::from_str(to) {
+        Ok(location) => (status, [(header::LOCATION, location), no_store]).into_response(),
+        Err(_) => failed(),
+    }
+}
+
+fn device_details(device: &PendingRegistration) -> String {
+    let os = if device.os.is_empty() {
+        "unknown"
+    } else {
+        &device.os
+    };
+    format!(
+        "<dl><dt>Device</dt><dd>{}</dd><dt>Operating system</dt><dd>{}</dd>\
+         <dt>Machine key</dt><dd><code>{}</code></dd></dl>",
+        escape(&device.hostname),
+        escape(os),
+        escape(&device.machine_key.to_string()),
+    )
+}
+
+/// `GET /register/{id}`: where `tailscale up` sends the user.
+async fn start(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(id) = RegistrationId::parse(&id) else {
+        return expired();
+    };
+    let Some(device) = state.tailnet.pending_registration(&id) else {
+        return expired();
+    };
+    let Some(provider) = &state.tailnet.plugins().interactive else {
+        let body = format!(
+            "<p>This device is waiting for an administrator to approve it:</p>{}\
+             <p>An administrator can add it by running, on the server:</p>\
+             <p><code>rustscale nodes register --user USERNAME --key {id}</code></p>",
+            device_details(&device),
+        );
+        return page(StatusCode::OK, "Device registration", &body);
+    };
+    match provider.begin(&id).await {
+        Ok(login) if is_token(&login.state) => with_cookie(
+            redirect(StatusCode::FOUND, &login.url),
+            &set_cookie(
+                &state,
+                &login_cookie_name(&login.state),
+                &login.browser_secret,
+                CALLBACK_PATH,
+                COOKIE_LIFETIME,
+            ),
+        ),
+        Ok(_) => {
+            tracing::error!(
+                provider = provider.name(),
+                "login provider returned a malformed state"
+            );
+            failed()
+        }
+        Err(e) => {
+            tracing::error!(provider = provider.name(), error = %e, "starting a login failed");
+            failed()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CallbackQuery {
+    #[serde(default)]
+    state: String,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+/// `GET /oidc/callback`: the identity provider's answer.
+async fn callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    let Some(provider) = &state.tailnet.plugins().interactive else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Also what makes slicing the state for the cookie name safe.
+    if !is_token(&query.state) {
+        return message(
+            StatusCode::BAD_REQUEST,
+            "Login failed",
+            "This is not a valid login response. Start again from your device.",
+        );
+    }
+    let cookie_name = login_cookie_name(&query.state);
+    let spent_cookie = clear_cookie(&state, &cookie_name, CALLBACK_PATH);
+    let answer = LoginCallback {
+        browser_secret: cookie(&headers, &cookie_name).map(str::to_owned),
+        state: query.state,
+        code: query.code,
+        error: query.error,
+    };
+    let (id, identity) = match provider.finish(answer).await {
+        Ok(LoginOutcome::Authenticated {
+            registration,
+            identity,
+        }) => (registration, identity),
+        Ok(LoginOutcome::Denied { reason }) => {
+            return with_cookie(
+                message(StatusCode::FORBIDDEN, "Login failed", &reason),
+                &spent_cookie,
+            );
+        }
+        Err(e) => {
+            tracing::error!(provider = provider.name(), error = %e, "finishing a login failed");
+            return with_cookie(failed(), &spent_cookie);
+        }
+    };
+    if state.tailnet.pending_registration(&id).is_none() {
+        return with_cookie(expired(), &spent_cookie);
+    }
+    let (Some(cookie_value), Some(csrf)) = (random_token(), random_token()) else {
+        return with_cookie(failed(), &spent_cookie);
+    };
+    {
+        let mut confirmations = state.logins.lock();
+        // Replacing an entry for the same registration is fine: only the
+        // latest login can confirm.
+        if confirmations.len() >= MAX_CONFIRMATIONS && !confirmations.contains_key(&id) {
+            return with_cookie(
+                message(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Try again later",
+                    "Too many logins are in progress. Try again in a few minutes.",
+                ),
+                &spent_cookie,
+            );
+        }
+        confirmations.insert(
+            id.clone(),
+            Confirmation {
+                cookie_hash: hash(&cookie_value),
+                csrf,
+                identity,
+                expires: Instant::now() + CONFIRM_LIFETIME,
+            },
+        );
+    }
+    // 303 so the browser fetches the confirmation page with a fresh GET
+    // and the URL carrying the authorization code is not kept around.
+    let confirm_path = format!("/register/{id}/confirm");
+    let response = redirect(StatusCode::SEE_OTHER, &confirm_path);
+    let response = with_cookie(response, &spent_cookie);
+    with_cookie(
+        response,
+        &set_cookie(
+            &state,
+            &confirm_cookie_name(&id),
+            &cookie_value,
+            &confirm_path,
+            CONFIRM_LIFETIME,
+        ),
+    )
+}
+
+/// Whether this browser is the one that logged in for `id`.
+fn holds_confirmation(
+    confirmation: &Confirmation,
+    headers: &HeaderMap,
+    id: &RegistrationId,
+) -> bool {
+    cookie(headers, &confirm_cookie_name(id))
+        .is_some_and(|value| bool::from(hash(value).ct_eq(&confirmation.cookie_hash)))
+}
+
+/// `GET /register/{id}/confirm`: show the signed-in user the device.
+async fn confirm_page(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(id) = RegistrationId::parse(&id) else {
+        return expired();
+    };
+    let Some(device) = state.tailnet.pending_registration(&id) else {
+        return expired();
+    };
+    // The device details and the token go only to the browser that
+    // logged in, not to whoever knows the registration id.
+    let (csrf, account) = {
+        let confirmations = state.logins.lock();
+        match confirmations.get(&id) {
+            Some(c) if holds_confirmation(c, &headers, &id) => {
+                let profile = &c.identity.profile;
+                let account = profile
+                    .email
+                    .clone()
+                    .unwrap_or_else(|| profile.name.clone());
+                (c.csrf.clone(), account)
+            }
+            _ => return expired(),
+        }
+    };
+    let body = format!(
+        "<p>You are signed in as <strong>{}</strong>. Add this device to your account?</p>{}\
+         <p>Only continue if you started this login yourself, on a device you trust. \
+         If someone sent you this link, close this page.</p>\
+         <form method=\"post\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <button type=\"submit\">Add device</button></form>",
+        escape(&account),
+        device_details(&device),
+        escape(&csrf),
+    );
+    page(StatusCode::OK, "Add this device?", &body)
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfirmForm {
+    #[serde(default)]
+    csrf: String,
+}
+
+/// `POST /register/{id}/confirm`: the user said yes.
+async fn confirm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<ConfirmForm>,
+) -> Response {
+    let Some(id) = RegistrationId::parse(&id) else {
+        return expired();
+    };
+    let confirm_path = format!("/register/{id}/confirm");
+    let spent_cookie = clear_cookie(&state, &confirm_cookie_name(&id), &confirm_path);
+    let identity = {
+        let mut confirmations = state.logins.lock();
+        let authorised = confirmations
+            .get(&id)
+            .is_some_and(|c| holds_confirmation(c, &headers, &id) && same(&c.csrf, &form.csrf));
+        if !authorised {
+            return expired();
+        }
+        // Taken out, so the form cannot be submitted twice.
+        match confirmations.remove(&id) {
+            Some(confirmation) => confirmation.identity,
+            None => return expired(),
+        }
+    };
+    let response = match state
+        .tailnet
+        .complete_registration(&id, Approval::Login(identity))
+        .await
+    {
+        Ok((node, user)) => {
+            tracing::info!(
+                node = node.id.0,
+                user = user.id.0,
+                "node registered by login"
+            );
+            let body = format!(
+                "<p><strong>{}</strong> is now connected as {}. You can close this page.</p>",
+                escape(&node.hostname),
+                escape(user.email.as_deref().unwrap_or(&user.name)),
+            );
+            page(StatusCode::OK, "Device added", &body)
+        }
+        Err(CoreError::NoSuchRegistration) => expired(),
+        Err(e) => {
+            tracing::error!(error = %e, "completing a registration failed");
+            failed()
+        }
+    };
+    with_cookie(response, &spent_cookie)
+}
+
+#[cfg(test)]
+mod tests;

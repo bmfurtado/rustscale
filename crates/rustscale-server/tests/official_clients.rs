@@ -519,7 +519,7 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
     }
     for node in &theirs {
         let up = node
-            .up(headscale.login_server(), &hs_key, Duration::from_secs(60))
+            .up(&headscale.login_server(), &hs_key, Duration::from_secs(60))
             .unwrap();
         assert!(up.success, "{}\n{}", up.output, headscale.logs());
     }

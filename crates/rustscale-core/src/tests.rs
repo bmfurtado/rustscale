@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use rustscale_plugin_api::{Grant, StaticDerpSource, async_trait};
 use rustscale_store_memory::MemoryStore;
-use rustscale_types::{DerpRegion, MachineKey, NodeKey, UserId};
+use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId, UserProfile};
 
 use super::*;
 
@@ -63,6 +63,34 @@ fn input(machine: u8, node: u8, auth_key: Option<&str>) -> RegisterInput {
         hostinfo: None,
         auth_key: auth_key.map(str::to_owned),
         expiry: None,
+        followup: None,
+    }
+}
+
+fn pending(outcome: RegisterOutcome) -> RegistrationId {
+    match outcome {
+        RegisterOutcome::Pending { registration } => registration,
+        other => panic!("expected a pending registration, got {other:?}"),
+    }
+}
+
+fn followup(machine: u8, node: u8, id: &RegistrationId) -> RegisterInput {
+    RegisterInput {
+        followup: Some(id.clone()),
+        ..input(machine, node, None)
+    }
+}
+
+fn identity(sub: &str, name: &str) -> Identity {
+    Identity {
+        profile: UserProfile {
+            identity: ProviderIdentity::new("https://idp.example", sub),
+            name: name.into(),
+            display_name: None,
+            email: Some(format!("{name}@example.com")),
+            profile_pic_url: None,
+        },
+        key_expiry: None,
     }
 }
 
@@ -153,9 +181,77 @@ async fn known_machine_reattaches_without_credentials_but_others_cannot() {
         (first.id, NodeKey::from_bytes([9; 32]))
     );
 
-    // A different machine claiming that node key gets nothing.
-    let outcome = net.register(input(2, 9, None)).await.unwrap();
-    assert!(matches!(outcome, RegisterOutcome::Denied { .. }));
+    // A different machine claiming that node key gets nothing, with or
+    // without a credential: not even a login, and the node is untouched.
+    for key in [None, Some("good")] {
+        let outcome = net.register(input(2, 9, key)).await.unwrap();
+        assert!(matches!(outcome, RegisterOutcome::Denied { .. }), "{key:?}");
+    }
+    let nodes = net.plugins().store.list_nodes().await.unwrap();
+    assert_eq!(nodes, vec![rotated]);
+}
+
+#[tokio::test]
+async fn a_login_url_stops_working_once_the_machine_joined_another_way() {
+    let (net, alice) = tailnet_with_user(|user| Grant {
+        tags: ["tag:server".to_owned()].into(),
+        ..Grant::user(user)
+    })
+    .await;
+    // The machine asks for a login, then joins with a key instead.
+    let stale = pending(net.register(input(1, 1, None)).await.unwrap());
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert!(net.pending_registration(&stale).is_none());
+
+    // Whoever kept the URL can no longer take the node over.
+    for approval in [
+        Approval::Login(identity("sub-1", "mallory")),
+        Approval::Admin(alice),
+    ] {
+        let refused = net.complete_registration(&stale, approval).await;
+        assert!(matches!(refused, Err(CoreError::NoSuchRegistration)));
+    }
+    let nodes = net.plugins().store.list_nodes().await.unwrap();
+    assert_eq!(nodes, vec![node.clone()]);
+    assert_eq!(
+        (node.user, node.tags.iter().next().map(String::as_str)),
+        (alice, Some("tag:server"))
+    );
+
+    // The same after the machine came back with the key it has: a
+    // different key makes it ask for a login, the old one re-attaches.
+    let stale = pending(net.register(input(1, 5, None)).await.unwrap());
+    authorized(net.register(input(1, 1, None)).await.unwrap());
+    let refused = net
+        .complete_registration(&stale, Approval::Admin(alice))
+        .await;
+    assert!(matches!(refused, Err(CoreError::NoSuchRegistration)));
+    assert_eq!(net.plugins().store.list_nodes().await.unwrap(), vec![node]);
+}
+
+#[tokio::test]
+async fn a_waiting_registration_cannot_switch_to_another_machines_node_key() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let victim = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
+    // Machine 2 asks with a key of its own, then follows up with the
+    // victim's while someone logs in for it.
+    let id = pending(net.register(input(2, 2, None)).await.unwrap());
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move { net.register(followup(2, 1, &id)).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let result = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await;
+    assert!(matches!(result, Err(CoreError::NodeKeyInUse)));
+    assert!(matches!(
+        waiter.await.unwrap(),
+        RegisterOutcome::Denied { .. }
+    ));
+    let nodes = net.plugins().store.list_nodes().await.unwrap();
+    assert_eq!(nodes, vec![victim]);
 }
 
 #[tokio::test]
@@ -462,6 +558,288 @@ async fn derp_sources_are_merged_in_order() {
     let map = Tailnet::new(plugins).derp_map().await.unwrap();
     assert_eq!(map.regions.len(), 1);
     assert_eq!(map.regions[0].code, "override");
+}
+
+#[tokio::test]
+async fn registration_without_credentials_waits_for_a_login() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let mut first = input(1, 1, None);
+    first.hostinfo = Some(serde_json::json!({"OS": "linux", "Hostname": "ignored"}));
+    let id = pending(net.register(first).await.unwrap());
+    assert!(net.plugins().store.list_nodes().await.unwrap().is_empty());
+    let shown = net.pending_registration(&id).unwrap();
+    assert_eq!(
+        (shown.hostname.as_str(), shown.os.as_str()),
+        ("Host 1!", "linux")
+    );
+    assert_eq!(shown.machine_key, MachineKey::from_bytes([1; 32]));
+
+    // The client asks again and is held until the login completes.
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move { net.register(followup(1, 1, &id)).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiter.is_finished());
+
+    let (node, user) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    assert_eq!(user.name, "bob");
+    assert_eq!(
+        user.provider,
+        Some(ProviderIdentity::new("https://idp.example", "sub-1"))
+    );
+    assert_eq!(node.hostname, "host-1");
+    assert_eq!(authorized(waiter.await.unwrap()), node);
+
+    // Completed once: the id is spent, and the node now re-attaches.
+    assert!(matches!(
+        net.complete_registration(&id, Approval::Login(identity("sub-2", "eve")))
+            .await,
+        Err(CoreError::NoSuchRegistration)
+    ));
+    assert!(net.pending_registration(&id).is_none());
+    let again = authorized(net.register(followup(1, 1, &id)).await.unwrap());
+    assert_eq!((again.id, again.user), (node.id, user.id));
+}
+
+#[tokio::test]
+async fn unknown_credentials_do_not_start_a_login() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let outcome = net.register(input(1, 1, Some("bad"))).await.unwrap();
+    assert!(matches!(outcome, RegisterOutcome::Denied { .. }));
+}
+
+#[tokio::test]
+async fn only_the_machine_that_asked_can_wait_on_a_registration() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let id = pending(net.register(input(1, 1, None)).await.unwrap());
+
+    // Another machine presenting the id gets a registration of its own
+    // and learns nothing about the first.
+    let other = pending(net.register(followup(2, 2, &id)).await.unwrap());
+    assert_ne!(other, id);
+
+    let (node, _) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    assert_eq!(node.machine_key, MachineKey::from_bytes([1; 32]));
+    let nodes = net.plugins().store.list_nodes().await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        net.pending_registration(&other).unwrap().machine_key,
+        MachineKey::from_bytes([2; 32])
+    );
+}
+
+#[tokio::test]
+async fn the_node_key_of_the_latest_followup_is_registered() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let id = pending(net.register(input(1, 1, None)).await.unwrap());
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move { net.register(followup(1, 7, &id)).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (node, _) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    assert_eq!(node.node_key, NodeKey::from_bytes([7; 32]));
+    assert_eq!(authorized(waiter.await.unwrap()).id, node.id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_registrations_expire() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let id = pending(net.register(input(1, 1, None)).await.unwrap());
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move { net.register(followup(1, 1, &id)).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_secs(14 * 60)).await;
+    assert!(!waiter.is_finished());
+    assert!(net.pending_registration(&id).is_some());
+
+    tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+    // The held request ends with a new login URL, and the old one is dead.
+    let fresh = pending(waiter.await.unwrap());
+    assert_ne!(fresh, id);
+    assert!(net.pending_registration(&id).is_none());
+    assert!(matches!(
+        net.complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+            .await,
+        Err(CoreError::NoSuchRegistration)
+    ));
+    assert!(net.plugins().store.list_nodes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pending_registrations_are_bounded() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let mut last = None;
+    for n in 0..10_001u32 {
+        let mut request = input(1, 1, None);
+        let mut key = [0u8; 32];
+        key[..4].copy_from_slice(&n.to_be_bytes());
+        request.machine_key = MachineKey::from_bytes(key);
+        last = Some(net.register(request).await.unwrap());
+    }
+    assert!(matches!(last, Some(RegisterOutcome::Denied { .. })));
+}
+
+#[tokio::test]
+async fn a_machine_holds_one_pending_registration_however_often_it_asks() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = pending(net.register(input(1, 1, None)).await.unwrap());
+    for _ in 0..10_001 {
+        // The login URL it was first given stays the one that works.
+        assert_eq!(
+            pending(net.register(input(1, 1, None)).await.unwrap()),
+            first
+        );
+    }
+
+    // Asking again with a new node key or hostname updates what is waiting.
+    let mut renamed = input(1, 7, None);
+    renamed.hostname = "renamed".into();
+    assert_eq!(pending(net.register(renamed).await.unwrap()), first);
+    let waiting = net.pending_registration(&first).unwrap();
+    assert_eq!(waiting.node_key, NodeKey::from_bytes([7; 32]));
+    assert_eq!(waiting.hostname, "renamed");
+
+    // The table is not full: another machine can still ask.
+    let other = pending(net.register(input(2, 2, None)).await.unwrap());
+    assert_ne!(other, first);
+    assert!(net.pending_registration(&other).is_some());
+}
+
+#[tokio::test]
+async fn logins_are_matched_to_users_by_issuer_and_subject_only() {
+    let (net, alice) = tailnet_with_user(Grant::user).await;
+    // The provider reports the local user's name and an email: it still
+    // gets a user of its own.
+    let id = pending(net.register(input(1, 1, None)).await.unwrap());
+    let (first, user) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "alice")))
+        .await
+        .unwrap();
+    assert_ne!(user.id, alice);
+
+    // The same identity on a second device, renamed at the provider.
+    let id = pending(net.register(input(2, 2, None)).await.unwrap());
+    let (second, same) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "alice.smith")))
+        .await
+        .unwrap();
+    assert_eq!(same.id, user.id);
+    assert_eq!(same.name, "alice.smith");
+    assert_eq!((first.user, second.user), (user.id, user.id));
+    assert_eq!(net.plugins().store.list_users().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_administrator_can_approve_a_pending_registration() {
+    let (net, alice) = tailnet_with_user(Grant::user).await;
+    let id = pending(net.register(input(1, 1, None)).await.unwrap());
+    assert!(
+        net.complete_registration(&id, Approval::Admin(UserId(99)))
+            .await
+            .is_err()
+    );
+    // A failed approval spends the id too; the client gets a new one.
+    let id = pending(net.register(followup(1, 1, &id)).await.unwrap());
+    let (node, user) = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    assert_eq!((node.user, user.id), (alice, alice));
+}
+
+#[tokio::test]
+async fn interactive_logins_expire_and_pre_auth_keys_do_not() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let by_key = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert_eq!(by_key.key_expiry, None);
+
+    let before = SystemTime::now();
+    let id = pending(net.register(input(2, 2, None)).await.unwrap());
+    let (by_login, _) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    let expiry = by_login.key_expiry.unwrap();
+    let default = CoreConfig::DEFAULT_NODE_EXPIRY;
+    assert!(expiry >= before + default && expiry <= SystemTime::now() + default);
+
+    // The provider can set the expiry itself.
+    let at = SystemTime::now() + Duration::from_secs(600);
+    let id = pending(net.register(input(3, 3, None)).await.unwrap());
+    let mut short = identity("sub-2", "carol");
+    short.key_expiry = Some(at);
+    let (node, _) = net
+        .complete_registration(&id, Approval::Login(short))
+        .await
+        .unwrap();
+    assert_eq!(node.key_expiry, Some(at));
+
+    // With expiry disabled, logins do not expire either.
+    let store = Arc::new(MemoryStore::new());
+    let config = CoreConfig {
+        node_expiry: None,
+        ..CoreConfig::default()
+    };
+    let net = Tailnet::with_config(Plugins::with_store(store), config);
+    let id = pending(net.register(input(1, 1, None)).await.unwrap());
+    let (node, _) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    assert_eq!(node.key_expiry, None);
+}
+
+#[tokio::test]
+async fn an_expired_node_must_log_in_again_and_is_cut_off_meanwhile() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let peer = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let id = pending(net.register(input(2, 2, None)).await.unwrap());
+    let (mut node, user) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    assert_eq!(net.netmap(peer.id).await.unwrap().unwrap().peers.len(), 1);
+
+    node.key_expiry = Some(SystemTime::now() - Duration::from_secs(1));
+    net.plugins().store.update_node(node.clone()).await.unwrap();
+
+    // Neither side sees the other.
+    assert!(net.netmap(peer.id).await.unwrap().unwrap().peers.is_empty());
+    let own = net.netmap(node.id).await.unwrap().unwrap();
+    assert!(own.peers.is_empty());
+    assert_eq!(own.node.key_expiry, node.key_expiry);
+
+    // Presenting the old key, or rotating it, no longer re-attaches.
+    assert!(matches!(
+        net.register(input(2, 2, None)).await.unwrap(),
+        RegisterOutcome::Pending { .. }
+    ));
+    let mut rotate = input(2, 8, None);
+    rotate.old_node_key = Some(NodeKey::from_bytes([2; 32]));
+    let id = pending(net.register(rotate).await.unwrap());
+
+    // Logging in again keeps the node and its addresses and renews the key.
+    let (renewed, same) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    assert_eq!((renewed.id, renewed.ipv4), (node.id, node.ipv4));
+    assert_eq!(same.id, user.id);
+    assert_eq!(renewed.node_key, NodeKey::from_bytes([8; 32]));
+    assert!(renewed.key_expiry.unwrap() > SystemTime::now());
+    assert_eq!(net.netmap(peer.id).await.unwrap().unwrap().peers.len(), 1);
 }
 
 /// A policy engine with a two-word language: `open` lets everyone see

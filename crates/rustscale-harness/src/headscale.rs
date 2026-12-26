@@ -11,8 +11,8 @@ use crate::docker::{Container, Network, unique_name};
 pub(crate) const DEFAULT_IMAGE: &str = "headscale/headscale:0.29.8";
 
 const CONFIG: &str = r#"
-server_url: http://@HOST@:8080
-listen_addr: 0.0.0.0:8080
+server_url: http://@HOST@:@PORT@
+listen_addr: 0.0.0.0:@PORT@
 metrics_listen_addr: 127.0.0.1:9090
 grpc_listen_addr: 127.0.0.1:50443
 noise:
@@ -53,8 +53,13 @@ policy:
 /// Headscale config with `host` as its network alias. `verify_clients`
 /// limits the embedded relay to nodes registered with this Headscale.
 pub(crate) fn config(host: &str, verify_clients: bool) -> String {
+    config_on(host, 8080, verify_clients)
+}
+
+fn config_on(host: &str, port: u16, verify_clients: bool) -> String {
     CONFIG
         .replace("@HOST@", host)
+        .replace("@PORT@", &port.to_string())
         .replace("@VERIFY@", &verify_clients.to_string())
 }
 
@@ -76,44 +81,103 @@ pub(crate) fn wait_ready(container: &Container) -> anyhow::Result<()> {
 #[derive(Debug)]
 pub struct Headscale {
     container: Container,
+    port: u16,
     _config_dir: tempfile::TempDir,
 }
 
 impl Headscale {
+    /// Name other containers on the network reach Headscale by.
+    pub const ALIAS: &'static str = "headscale";
+
     /// Start Headscale on `net`, reachable by other containers as
     /// `http://headscale:8080`.
     pub fn start(net: &Network) -> anyhow::Result<Self> {
+        Self::run(net, 8080, "", &[])
+    }
+
+    /// Start a Headscale that logs users in through `dex`, which must
+    /// have been started with [`Dex::ALIAS`](crate::Dex::ALIAS) as its
+    /// issuer host and [`oidc_callback`](Self::oidc_callback) of `port`
+    /// as its redirect URI. The port is also published on this machine,
+    /// so a [`Browser`](crate::Browser) can open its login pages.
+    pub fn start_with_oidc(net: &Network, port: u16, dex: &crate::Dex) -> anyhow::Result<Self> {
+        // Headscale's nodes do not expire by default; rustscale's logins
+        // do, after Tailscale's 180 days. Set here so both are alike.
+        let oidc = format!(
+            "node:\n  expiry: 180d\noidc:\n  only_start_if_oidc_is_available: true\n  issuer: {}\n  client_id: {}\n  \
+             client_secret: {}\n  scope: [openid, profile, email]\n",
+            dex.issuer(),
+            crate::Dex::CLIENT_ID,
+            crate::Dex::CLIENT_SECRET,
+        );
+        let publish = format!("127.0.0.1:{port}:{port}");
+        Self::run(net, port, &oidc, &["-p", &publish])
+    }
+
+    /// The redirect URI of a Headscale started on `port`.
+    pub fn oidc_callback(port: u16) -> String {
+        format!("http://{}:{port}/oidc/callback", Self::ALIAS)
+    }
+
+    fn run(
+        net: &Network,
+        port: u16,
+        extra_config: &str,
+        docker_args: &[&str],
+    ) -> anyhow::Result<Self> {
         let image =
             std::env::var("RUSTSCALE_HEADSCALE_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
         let config_dir = tempfile::tempdir()?;
         std::fs::write(
             config_dir.path().join("config.yaml"),
-            config("headscale", true),
+            format!("{}{extra_config}", config_on(Self::ALIAS, port, true)),
         )?;
         let mount = format!("{}:/etc/headscale:ro", config_dir.path().display());
-        let container = Container::run(
-            unique_name("headscale"),
-            &[
-                "--network",
-                net.name(),
-                "--network-alias",
-                "headscale",
-                "-v",
-                &mount,
-                &image,
-                "serve",
-            ],
-        )?;
+        let mut args = vec!["--network", net.name(), "--network-alias", Self::ALIAS];
+        args.extend_from_slice(docker_args);
+        args.extend_from_slice(&["-v", &mount, &image, "serve"]);
+        let container = Container::run(unique_name("headscale"), &args)?;
         let hs = Self {
             container,
+            port,
             _config_dir: config_dir,
         };
         wait_ready(&hs.container)?;
         Ok(hs)
     }
 
-    pub fn login_server(&self) -> &'static str {
-        "http://headscale:8080"
+    pub fn login_server(&self) -> String {
+        format!("http://{}:{}", Self::ALIAS, self.port)
+    }
+
+    /// Press the button on Headscale's "Confirm node registration" page.
+    pub fn confirm_device(
+        &self,
+        browser: &crate::Browser,
+        page: &crate::Page,
+    ) -> anyhow::Result<crate::Page> {
+        if !page.url.contains("/register/confirm/") {
+            bail!(
+                "not Headscale's confirmation page: {} ({})\n{}",
+                page.url,
+                page.status,
+                page.body
+            );
+        }
+        let token = page.field("headscale_register_confirm")?;
+        browser.post_form(&page.url, &[("headscale_register_confirm", &token)])
+    }
+
+    /// The users Headscale knows, as its CLI reports them.
+    pub fn users(&self) -> anyhow::Result<Vec<serde_json::Value>> {
+        let out = self
+            .container
+            .exec_ok(&["headscale", "users", "list", "-o", "json"])?;
+        match serde_json::from_str(&out)? {
+            serde_json::Value::Array(users) => Ok(users),
+            serde_json::Value::Null => Ok(Vec::new()),
+            other => bail!("unexpected users list output: {other}"),
+        }
     }
 
     /// Create a user and return its numeric id.

@@ -28,10 +28,13 @@ pub mod testing;
 
 pub use async_trait::async_trait;
 
-pub use auth::{AuthDecision, AuthProvider, Grant, RegistrationRequest};
+pub use auth::{
+    AuthDecision, AuthProvider, Grant, Identity, InteractiveAuth, LoginCallback, LoginOutcome,
+    LoginStart, RegistrationId, RegistrationRequest,
+};
 pub use derp::{DerpSource, StaticDerpSource};
 pub use error::{PluginError, PluginResult};
 pub use exit_node::{ExitNodeProvider, ExternalExitNode};
 pub use policy::{PolicyEngine, TailnetView};
 pub use posture::{PostureProvider, PostureValue};
-pub use store::{NewAuthKey, NewNode, Store};
+pub use store::{NewAuthKey, NewNode, Store, Transaction};

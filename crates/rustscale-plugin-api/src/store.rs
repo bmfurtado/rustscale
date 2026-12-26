@@ -3,7 +3,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
 use rustscale_types::{
-    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
+    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User,
+    UserId, UserProfile,
 };
 
 use crate::{PluginResult, async_trait};
@@ -42,14 +43,46 @@ pub struct NewAuthKey {
 
 /// Persistent tailnet state. Implementations: in-memory (tests), SQLite,
 /// Postgres. The core is the only caller; front ends go through the core.
+///
+/// Each method takes effect on its own. To make several take effect
+/// together or not at all, run them on a [`Transaction`] from
+/// [`Store::begin`].
 #[async_trait]
 pub trait Store: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
 
-    /// Fails with [`crate::PluginError::Conflict`] if the name is taken.
+    /// Start a transaction: a view of the store whose changes take effect
+    /// together when it is committed, and not at all when it is dropped.
+    ///
+    /// Until then the changes are visible only through the transaction.
+    /// Transactions run one at a time: `begin` waits for an open one to
+    /// end, and so may any other call on the store, so whoever holds a
+    /// transaction makes every call of that operation through it. Keep
+    /// one open only for store calls, never across a call to another
+    /// service.
+    ///
+    /// Fails with [`crate::PluginError::Invalid`] when called on a
+    /// transaction: they do not nest.
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>>;
+
+    /// Create a local user. Fails with [`crate::PluginError::Conflict`]
+    /// if another local user has the name.
     async fn create_user(&self, name: &str) -> PluginResult<User>;
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>>;
+    /// The local user with this name. If there is none, the user from an
+    /// identity provider with this name, or
+    /// [`crate::PluginError::Conflict`] if several of them share it.
     async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>>;
+    /// The user with exactly this issuer and this subject.
+    async fn user_by_provider_identity(
+        &self,
+        identity: &ProviderIdentity,
+    ) -> PluginResult<Option<User>>;
+    /// Atomically find the user with `profile.identity`, creating it
+    /// if this is its first login, and store the profile on it. Two
+    /// concurrent first logins of one identity get the same user. Never
+    /// matches an existing user by name or email.
+    async fn upsert_provider_user(&self, profile: UserProfile) -> PluginResult<User>;
     async fn list_users(&self) -> PluginResult<Vec<User>>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the machine key is
@@ -79,4 +112,14 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn policy(&self) -> PluginResult<Option<String>>;
     /// Replaces the policy file; `None` goes back to having no policy.
     async fn set_policy(&self, text: Option<&str>) -> PluginResult<()>;
+}
+
+/// An open transaction: everything a [`Store`] does, applied together by
+/// [`Transaction::commit`]. Dropping it without committing undoes all of
+/// it. A call that fails leaves the transaction usable.
+#[async_trait]
+pub trait Transaction: Store {
+    /// Make the transaction's changes take effect. If this fails, none of
+    /// them did.
+    async fn commit(self: Box<Self>) -> PluginResult<()>;
 }
