@@ -158,7 +158,11 @@ pub fn routes() -> Router<AppState> {
 }
 
 fn core_error(e: CoreError) -> ApiError {
-    ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    match e {
+        CoreError::Plugin(e) => e.into(),
+        CoreError::TimedOut => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        e => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 async fn get_policy(State(state): State<AppState>) -> ApiResult<Policy> {
@@ -197,7 +201,7 @@ async fn create_user(
             "user name must not be empty".into(),
         ));
     }
-    let user = state.tailnet.create_user(name).await?;
+    let user = state.tailnet.create_user(name).await.map_err(core_error)?;
     Ok(Json(user.into()))
 }
 

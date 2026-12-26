@@ -106,6 +106,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         base_domain: config.dns.base_domain.clone(),
         node_expiry: config.node.expiry.0,
         magic_dns: config.dns.magic_dns,
+        operation_timeout: config.operation_timeout,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from

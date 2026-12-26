@@ -1551,7 +1551,132 @@ async fn a_user_created_through_the_core_is_seen_at_once() {
     // A name that is taken changes nothing.
     assert!(matches!(
         net.create_user("bob").await,
-        Err(PluginError::Conflict(_))
+        Err(CoreError::Plugin(PluginError::Conflict(_)))
     ));
     assert!(Arc::ptr_eq(&after, &net.snapshot().await.unwrap()));
+}
+
+/// Spends the single-use key `one` and then never answers.
+#[derive(Debug)]
+struct Stuck;
+
+#[async_trait]
+impl AuthProvider for Stuck {
+    fn name(&self) -> &'static str {
+        "test-stuck"
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &StateCtx<'_>,
+        r: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
+        if r.auth_key.as_deref() != Some("stuck") {
+            return Ok(AuthDecision::NotHandled);
+        }
+        let key = ctx.store().auth_key_by_prefix("one").await?.unwrap();
+        assert!(ctx.store().mark_auth_key_used(key.id).await?);
+        std::future::pending().await
+    }
+}
+
+/// A tailnet whose key `stuck` never gets an answer and whose key
+/// `good` registers a node, with operations abandoned after `timeout`.
+async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration) -> Tailnet {
+    let alice = store.create_user("alice").await.unwrap().id;
+    store
+        .create_auth_key(rustscale_plugin_api::NewAuthKey {
+            prefix: "one".into(),
+            secret_hash: [0; 32],
+            user: alice,
+            reusable: false,
+            ephemeral: false,
+            tags: BTreeSet::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth.push(Arc::new(Stuck));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(alice),
+    }));
+    let config = CoreConfig {
+        operation_timeout: timeout,
+        ..CoreConfig::default()
+    };
+    Tailnet::with_config(plugins, config)
+}
+
+/// An operation that does not get to its commit in time is abandoned
+/// and undone, and the store is free for the next one.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_operation_is_abandoned_and_undone() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let net = tailnet_with_a_stuck_provider(Arc::clone(&store), Duration::from_secs(10)).await;
+    let generation = store.generation().await.unwrap();
+
+    let started = tokio::time::Instant::now();
+    let err = net.register(input(1, 1, Some("stuck"))).await.unwrap_err();
+    assert!(matches!(err, CoreError::TimedOut), "{err}");
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(10)..Duration::from_secs(11)).contains(&waited),
+        "{waited:?}"
+    );
+
+    // What it wrote is gone, and nothing waits for it any more.
+    assert!(!key_is_used(&net).await);
+    assert!(store.list_nodes().await.unwrap().is_empty());
+    assert_eq!(store.generation().await.unwrap(), generation);
+    authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+}
+
+/// Operations queued behind a stuck one are held up for no longer than
+/// the limit, each counted from its own start.
+#[tokio::test(start_paused = true)]
+async fn operations_behind_a_stuck_one_wait_no_longer_than_the_limit() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let net = tailnet_with_a_stuck_provider(Arc::clone(&store), Duration::from_secs(10)).await;
+    let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+
+    let stuck = tokio::spawn({
+        let net = net.clone();
+        async move { net.register(input(1, 1, Some("stuck"))).await }
+    });
+    // Seven seconds in, another node registers and one sends an update.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let started = tokio::time::Instant::now();
+    let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], 1));
+    let (registered, updated) = tokio::join!(
+        net.register(input(3, 3, Some("good"))),
+        net.update_endpoints(node.id, None, vec![endpoint], None),
+    );
+    // Both went through once the stuck one was given up, three seconds
+    // later, well inside their own limit.
+    assert!(matches!(stuck.await.unwrap(), Err(CoreError::TimedOut)));
+    authorized(registered.unwrap());
+    updated.unwrap();
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(3)..Duration::from_secs(4)).contains(&waited),
+        "{waited:?}"
+    );
+    assert_eq!(store.list_nodes().await.unwrap().len(), 2);
+    assert!(!key_is_used(&net).await);
+}
+
+/// The same on a store that really suspends, in real time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stuck_operation_frees_the_database() {
+    let store: Arc<dyn Store> = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let net = tailnet_with_a_stuck_provider(Arc::clone(&store), Duration::from_millis(300)).await;
+
+    let err = net.register(input(1, 1, Some("stuck"))).await.unwrap_err();
+    assert!(matches!(err, CoreError::TimedOut), "{err}");
+    assert!(!key_is_used(&net).await);
+    let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    assert_eq!(net.netmap(node.id).await.unwrap().unwrap().node, node);
 }

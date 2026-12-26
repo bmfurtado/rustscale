@@ -101,6 +101,33 @@ maintainer agreed to them on 2026-12-26.
   differ. The engine is never handed an older version than it has, so
   two changes at once leave it with the one the store kept.
 
+## A stuck operation
+
+Proposed; awaiting the maintainer's choice between this and a limit
+kept by each store.
+
+While an operation holds its transaction every other one waits, so one
+that never finishes would stall the server. The core therefore gives
+every operation a deadline, `operation_timeout` after it starts (10
+seconds unless configured), carried in its context. If the operation
+has not got to its commit by then, the core abandons it: its
+transaction is dropped, which undoes what it wrote, and the caller is
+told it timed out. Time spent waiting for another operation's
+transaction counts, so no operation waits longer than the limit either.
+
+- The commit is not under the deadline. Cut off halfway, nobody would
+  know whether it took effect; a commit that hangs is the database
+  hanging, which a timer in the server cannot cure.
+- The limit is the core's, not the store's, so it holds for every
+  backend without each building a watchdog, and it is the deadline
+  plugins already see. Against: a transaction that some bug kept alive
+  outside an operation would not be caught. Only the core begins
+  transactions, and each is held by the operation's future, so there is
+  no such place today.
+- A step that blocks a thread without yielding cannot be interrupted
+  this way. The stores run their own work off the async threads, and
+  plugins must not block.
+
 ## How the stores implement transactions
 
 A transaction is the same operations on a different target, so
@@ -156,8 +183,6 @@ leave neither an open transaction nor a stray write.
 
 ## Left open
 
-- How long a transaction may stay open before the store gives up on it
-  (#37). Until then a transaction that is never dropped stalls the store.
 - Whether endpoint updates, the most frequent change, are coalesced
   before they bump the generation. They are rare for a settled node and
   bursty when many reconnect; measure first.
