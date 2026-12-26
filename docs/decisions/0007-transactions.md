@@ -103,8 +103,8 @@ maintainer agreed to them on 2026-12-26.
 
 ## A stuck operation
 
-Proposed; awaiting the maintainer's choice between this and a limit
-kept by each store.
+The maintainer chose this on 2026-12-26 over a limit kept by each
+store.
 
 While an operation holds its transaction every other one waits, so one
 that never finishes would stall the server. The core therefore gives
