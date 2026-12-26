@@ -63,6 +63,13 @@ pub trait AuthProvider: Send + Sync + std::fmt::Debug {
 
     /// Decide on `request`, reading and writing tailnet state only
     /// through `ctx`.
+    ///
+    /// The core calls this inside the registration's transaction: what
+    /// is written here, such as marking a key used, is kept only if the
+    /// node ends up registered. Every other operation on the store waits
+    /// meanwhile, so this must not wait on another service; a method
+    /// that needs one answers [`AuthDecision::Interactive`] or is an
+    /// [`InteractiveAuth`].
     async fn authenticate(
         &self,
         ctx: &StateCtx<'_>,

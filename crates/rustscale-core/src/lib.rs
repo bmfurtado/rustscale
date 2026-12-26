@@ -20,7 +20,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
-    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store,
+    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, Transaction,
 };
 use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId};
 use tokio::sync::watch;
@@ -108,6 +108,32 @@ pub enum CoreError {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+/// Whether `node_key` is the key of a node on a machine other than
+/// `machine_key`.
+async fn node_key_in_use(
+    store: &dyn Store,
+    node_key: &NodeKey,
+    machine_key: &MachineKey,
+) -> CoreResult<bool> {
+    let holder = store.node_by_node_key(node_key).await?;
+    Ok(holder.is_some_and(|node| &node.machine_key != machine_key))
+}
+
+async fn user_of(store: &dyn Store, node: &Node) -> CoreResult<User> {
+    store
+        .get_user(node.user)
+        .await?
+        .ok_or_else(|| PluginError::NotFound(format!("user {}", node.user.0)).into())
+}
+
+/// Commit a transaction that changed something clients can see, having
+/// moved the tailnet to its next generation in it.
+async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
+    tx.bump_generation().await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// A client's registration attempt, as decoded by the front end. The
 /// machine key must come from the authenticated Noise session.
 #[derive(Debug, Clone)]
@@ -158,12 +184,10 @@ pub enum RegisterOutcome {
 #[derive(Debug)]
 struct Inner {
     config: CoreConfig,
-    /// Serialises every read-modify-write of a node, so that address and
-    /// name allocation cannot race and no writer puts back stale fields.
-    register_lock: tokio::sync::Mutex<()>,
-    /// Serialises policy changes so the store and the engine agree on
-    /// which one came last.
-    policy_lock: tokio::sync::Mutex<()>,
+    /// The version of the stored policy the engine was last given, or
+    /// `None` before the first. Guards the hand-over, so the engine never
+    /// goes back to an older policy than it has.
+    engine_policy: std::sync::Mutex<Option<u64>>,
     changes: watch::Sender<u64>,
     /// How many operations have started; numbers their contexts.
     requests: AtomicU64,
@@ -189,8 +213,7 @@ impl Tailnet {
             plugins,
             inner: Arc::new(Inner {
                 config,
-                register_lock: tokio::sync::Mutex::new(()),
-                policy_lock: tokio::sync::Mutex::new(()),
+                engine_policy: std::sync::Mutex::new(None),
                 changes,
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
@@ -233,13 +256,23 @@ impl Tailnet {
     ///
     /// Returns `Denied` if no provider handles the request, so a server with
     /// no auth providers configured accepts nobody.
+    ///
+    /// Whatever a provider writes, such as spending a single-use key,
+    /// takes effect only if the chain authorizes the request.
     pub async fn authenticate(&self, request: &RegistrationRequest) -> PluginResult<AuthDecision> {
-        Ok(self
-            .ask_providers(&self.ctx(), request)
+        let ctx = self.ctx();
+        let tx = self.store().begin().await?;
+        self.follow_stored_policy(&ctx, &*tx).await?;
+        let decision = self
+            .ask_providers(&ctx, &*tx, request)
             .await?
             .unwrap_or_else(|| AuthDecision::Denied {
                 reason: "no authentication method accepted this request".into(),
-            }))
+            });
+        if matches!(decision, AuthDecision::Authorized(_)) {
+            tx.commit().await?;
+        }
+        Ok(decision)
     }
 
     /// The first answer in the chain, or `None` if no provider handles
@@ -247,9 +280,10 @@ impl Tailnet {
     async fn ask_providers(
         &self,
         ctx: &Ctx,
+        store: &dyn Store,
         request: &RegistrationRequest,
     ) -> PluginResult<Option<AuthDecision>> {
-        let state = StateCtx::new(ctx, self.store(), self.plugins.policy.as_deref());
+        let state = StateCtx::new(ctx, store, self.plugins.policy.as_deref());
         for provider in &self.plugins.auth {
             let decision = provider.authenticate(&state, request).await?;
             if decision != AuthDecision::NotHandled {
@@ -283,13 +317,20 @@ impl Tailnet {
         // waited must be judged by the time now, not the time it asked.
         let ctx = self.ctx();
 
+        // The rest is one transaction: what a provider writes while it
+        // authenticates, such as spending a single-use key, takes effect
+        // with the node being stored or not at all. Every path that
+        // returns without committing leaves the store as it was. While
+        // it is open no other writer runs, so nothing read here is stale
+        // by the time it is written back.
+        let tx = store.begin().await?;
+        let state: &dyn Store = &*tx;
+        self.follow_stored_policy(&ctx, state).await?;
+
         // A node key identifies one node to its peers. A machine asking
         // with another machine's key is refused outright rather than
         // offered a login.
-        if self
-            .node_key_in_use(&input.node_key, &input.machine_key)
-            .await?
-        {
+        if node_key_in_use(state, &input.node_key, &input.machine_key).await? {
             return Ok(RegisterOutcome::Denied {
                 reason: CoreError::NodeKeyInUse.to_string(),
             });
@@ -297,16 +338,12 @@ impl Tailnet {
 
         // A known machine presenting its current (or just-rotated) node key
         // without new credentials is re-attaching, not registering. Once
-        // its key has expired it has to authenticate again. The node is
-        // read and written under the lock every writer of nodes holds, so
-        // that this cannot put back a name or key another request has
-        // just replaced.
+        // its key has expired it has to authenticate again.
         // TODO(#25): a rotation that names the old key is how
         // `tailscale up --force-reauth` arrives; Headscale sends that
         // through a new login.
-        let reattaching = self.inner.register_lock.lock().await;
         if input.auth_key.is_none()
-            && let Some(mut node) = store.node_by_machine_key(&input.machine_key).await?
+            && let Some(mut node) = state.node_by_machine_key(&input.machine_key).await?
             && (node.node_key == input.node_key || input.old_node_key == Some(node.node_key))
             && !key_expired(&node, ctx.now())
         {
@@ -314,18 +351,16 @@ impl Tailnet {
             if input.hostinfo.is_some() {
                 node.hostinfo = input.hostinfo;
             }
-            store.update_node(node.clone()).await?;
+            state.update_node(node.clone()).await?;
+            let user = user_of(state, &node).await?;
             self.inner.pending.remove_machine(&input.machine_key);
-            drop(reattaching);
+            commit_change(tx).await?;
             self.notify_changed();
-            let user = self.user_of(&node).await?;
             return Ok(RegisterOutcome::Authorized {
                 node: Box::new(node),
                 user,
             });
         }
-        // Authentication may take long; it must not hold up other nodes.
-        drop(reattaching);
 
         let request = RegistrationRequest {
             machine_key: input.machine_key,
@@ -333,7 +368,7 @@ impl Tailnet {
             hostname: input.hostname.clone(),
             auth_key: input.auth_key.clone(),
         };
-        let grant = match self.ask_providers(&ctx, &request).await? {
+        let grant = match self.ask_providers(&ctx, state, &request).await? {
             Some(AuthDecision::Authorized(grant)) => grant,
             Some(AuthDecision::Interactive { url }) => {
                 return Ok(RegisterOutcome::Interactive { url });
@@ -349,6 +384,7 @@ impl Tailnet {
                 });
             }
             Some(AuthDecision::NotHandled) | None => {
+                drop(tx);
                 return Ok(match self.inner.pending.insert(&input)? {
                     Some(registration) => RegisterOutcome::Pending { registration },
                     None => RegisterOutcome::Denied {
@@ -358,6 +394,8 @@ impl Tailnet {
             }
         };
         // The policy may have changed since the credential was issued.
+        // Refusing here undoes what the provider wrote: a single-use key
+        // is not used up.
         match self.check_tags_in(&ctx, &grant.tags) {
             Ok(()) => {}
             Err(CoreError::Plugin(PluginError::Invalid(reason))) => {
@@ -368,8 +406,10 @@ impl Tailnet {
 
         // Nodes admitted by a credential do not expire: a pre-auth key is
         // for machines nobody is there to log in again.
-        let (node, user) = self
+        let node = self
             .admit(
+                &ctx,
+                state,
                 input.machine_key,
                 input.node_key,
                 &input.hostname,
@@ -378,6 +418,9 @@ impl Tailnet {
                 None,
             )
             .await?;
+        let user = user_of(state, &node).await?;
+        commit_change(tx).await?;
+        self.announce(&node);
         Ok(RegisterOutcome::Authorized {
             node: Box::new(node),
             user,
@@ -415,10 +458,12 @@ impl Tailnet {
         id: &RegistrationId,
         approval: Approval,
     ) -> CoreResult<(Node, User)> {
-        // Under the lock every admission holds: a machine admitted some
-        // other way since it asked has had its registration removed, and
-        // none can be admitted between here and the admission below.
-        let admitting = self.inner.register_lock.lock().await;
+        let ctx = self.ctx();
+        // In the transaction every admission runs in: a machine admitted
+        // some other way since it asked has had its registration removed,
+        // and none can be admitted between here and the commit below.
+        let tx = self.store().begin().await?;
+        let state: &dyn Store = &*tx;
         // Taken out first, so two completions cannot both admit a node.
         // If admitting fails the waiting client finds the registration
         // gone and is handed a new login URL.
@@ -427,7 +472,7 @@ impl Tailnet {
             .pending
             .take(id)
             .ok_or(CoreError::NoSuchRegistration)?;
-        let now = SystemTime::now();
+        let now = ctx.now();
         // A lifetime too long to be a point in time is no expiry.
         let default_expiry = self
             .inner
@@ -436,18 +481,20 @@ impl Tailnet {
             .and_then(|d| now.checked_add(d));
         let (user, key_expiry) = match approval {
             Approval::Login(identity) => {
-                let user = self.store().upsert_provider_user(identity.profile).await?;
+                let user = state.upsert_provider_user(identity.profile).await?;
                 (user.id, identity.key_expiry.or(default_expiry))
             }
             Approval::Admin(user) => {
-                if self.store().get_user(user).await?.is_none() {
+                if state.get_user(user).await?.is_none() {
                     return Err(PluginError::NotFound(format!("user {}", user.0)).into());
                 }
                 (user, default_expiry)
             }
         };
         let node = self
-            .admit_locked(
+            .admit(
+                &ctx,
+                state,
                 pending.machine_key,
                 pending.node_key,
                 &pending.hostname,
@@ -456,8 +503,9 @@ impl Tailnet {
                 key_expiry,
             )
             .await?;
-        drop(admitting);
-        let user = self.announce(&node).await?;
+        let user = user_of(state, &node).await?;
+        commit_change(tx).await?;
+        self.announce(&node);
         let _ = done.send(Some(RegisterOutcome::Authorized {
             node: Box::new(node.clone()),
             user: user.clone(),
@@ -465,47 +513,20 @@ impl Tailnet {
         Ok((node, user))
     }
 
-    /// Whether `node_key` is the key of a node on a machine other than
-    /// `machine_key`.
-    async fn node_key_in_use(
-        &self,
-        node_key: &NodeKey,
-        machine_key: &MachineKey,
-    ) -> CoreResult<bool> {
-        let holder = self.store().node_by_node_key(node_key).await?;
-        Ok(holder.is_some_and(|node| &node.machine_key != machine_key))
+    /// Tell everyone about a node just admitted.
+    fn announce(&self, node: &Node) {
+        tracing::info!(node = node.id.0, name = %node.given_name, "node registered");
+        self.notify_changed();
     }
 
     /// Create the node for a machine, or hand an existing machine's node
-    /// to the granted user, keeping its id and addresses.
+    /// to the granted user, keeping its id and addresses. `store` is the
+    /// caller's transaction.
+    #[allow(clippy::too_many_arguments)]
     async fn admit(
         &self,
-        machine_key: MachineKey,
-        node_key: NodeKey,
-        hostname: &str,
-        hostinfo: Option<serde_json::Value>,
-        grant: Grant,
-        key_expiry: Option<SystemTime>,
-    ) -> CoreResult<(Node, User)> {
-        let admitting = self.inner.register_lock.lock().await;
-        let node = self
-            .admit_locked(machine_key, node_key, hostname, hostinfo, grant, key_expiry)
-            .await?;
-        drop(admitting);
-        let user = self.announce(&node).await?;
-        Ok((node, user))
-    }
-
-    /// Tell everyone about a node just admitted, and say whose it is.
-    async fn announce(&self, node: &Node) -> CoreResult<User> {
-        tracing::info!(node = node.id.0, name = %node.given_name, "node registered");
-        self.notify_changed();
-        self.user_of(node).await
-    }
-
-    /// [`admit`](Self::admit) for a caller holding the register lock.
-    async fn admit_locked(
-        &self,
+        ctx: &Ctx,
+        store: &dyn Store,
         machine_key: MachineKey,
         node_key: NodeKey,
         hostname: &str,
@@ -513,10 +534,9 @@ impl Tailnet {
         grant: Grant,
         key_expiry: Option<SystemTime>,
     ) -> CoreResult<Node> {
-        let store = self.store();
-        // Checked again here, under the lock: a waiting registration can
-        // change its node key until the moment it is completed.
-        if self.node_key_in_use(&node_key, &machine_key).await? {
+        // Checked again here, in the transaction: a waiting registration
+        // can change its node key until the moment it is completed.
+        if node_key_in_use(store, &node_key, &machine_key).await? {
             return Err(CoreError::NodeKeyInUse);
         }
         let hostname = dns::sanitize_hostname(hostname);
@@ -557,23 +577,28 @@ impl Tailnet {
                         endpoints: Vec::new(),
                         hostinfo,
                         ephemeral: grant.ephemeral,
-                        created_at: SystemTime::now(),
+                        created_at: ctx.now(),
                         key_expiry,
                     })
                     .await?
             }
         };
         // Whatever this machine asked for before is settled: a login URL
-        // it was given earlier must not move the node afterwards.
+        // it was given earlier must not move the node afterwards. Done
+        // while the transaction is still open, so no completion can slip
+        // in between; if the commit then fails, the client asks again and
+        // is handed a new login URL.
         self.inner.pending.remove_machine(&machine_key);
         Ok(node)
     }
 
     async fn logout(&self, input: &RegisterInput) -> CoreResult<RegisterOutcome> {
-        if let Some(node) = self.store().node_by_node_key(&input.node_key).await?
+        let tx = self.store().begin().await?;
+        if let Some(node) = tx.node_by_node_key(&input.node_key).await?
             && node.machine_key == input.machine_key
         {
-            self.store().delete_node(node.id).await?;
+            tx.delete_node(node.id).await?;
+            commit_change(tx).await?;
             tracing::info!(node = node.id.0, "node logged out");
             self.notify_changed();
         }
@@ -585,13 +610,6 @@ impl Tailnet {
     pub async fn login_name(&self, user: &User) -> CoreResult<String> {
         let everyone = self.store().list_users().await?;
         Ok(user.login_name(&everyone).into_owned())
-    }
-
-    async fn user_of(&self, node: &Node) -> CoreResult<User> {
-        self.store()
-            .get_user(node.user)
-            .await?
-            .ok_or_else(|| PluginError::NotFound(format!("user {}", node.user.0)).into())
     }
 
     /// The node a map request is for, if `node_key` belongs to the machine
@@ -618,12 +636,13 @@ impl Tailnet {
         endpoints: Vec<SocketAddr>,
         hostinfo: Option<serde_json::Value>,
     ) -> CoreResult<()> {
-        // Held from reading the node to writing it back: clients send map
-        // requests that overlap, and one working from an older copy would
-        // otherwise undo a rename made by the other. It is also the lock
-        // names are chosen under, so two nodes cannot pick one at once.
-        let _writing = self.inner.register_lock.lock().await;
-        let Some(mut current) = self.store().get_node(node).await? else {
+        // One transaction from reading the node to writing it back:
+        // clients send map requests that overlap, and one working from an
+        // older copy would otherwise undo a rename made by the other.
+        // Names are chosen in it too, so two nodes cannot pick one at
+        // once.
+        let tx = self.store().begin().await?;
+        let Some(mut current) = tx.get_node(node).await? else {
             return Ok(());
         };
         let before = current.clone();
@@ -644,13 +663,14 @@ impl Tailnet {
         if let Some(hostname) = reported
             && hostname != current.hostname
         {
-            let taken = self.store().list_nodes().await?;
+            let taken = tx.list_nodes().await?;
             current.given_name = dns::given_name_for(&hostname, Some(&current), &taken);
             current.hostname = hostname;
             tracing::info!(node = node.0, name = %current.given_name, "node renamed");
         }
         if current != before {
-            self.store().update_node(current).await?;
+            tx.update_node(current).await?;
+            commit_change(tx).await?;
             self.notify_changed();
         }
         Ok(())
@@ -659,8 +679,10 @@ impl Tailnet {
     /// Remove a node. Its open map stream, if any, is told the node is
     /// gone. Returns whether the node existed.
     pub async fn delete_node(&self, node: NodeId) -> CoreResult<bool> {
-        let deleted = self.store().delete_node(node).await?;
+        let tx = self.store().begin().await?;
+        let deleted = tx.delete_node(node).await?;
         if deleted {
+            commit_change(tx).await?;
             tracing::info!(node = node.0, "node deleted");
             self.notify_changed();
         }
@@ -726,10 +748,12 @@ impl Tailnet {
         if self.is_online(node) {
             return Ok(());
         }
-        if let Some(n) = self.store().get_node(node).await?
+        let tx = self.store().begin().await?;
+        if let Some(n) = tx.get_node(node).await?
             && n.ephemeral
         {
-            self.store().delete_node(node).await?;
+            tx.delete_node(node).await?;
+            commit_change(tx).await?;
             tracing::info!(node = node.0, "ephemeral node removed");
         }
         Ok(())
@@ -759,16 +783,58 @@ impl Tailnet {
     /// before serving. Fails if the stored policy is not one the engine
     /// accepts, so a server never runs more open than its policy says.
     pub async fn load_policy(&self) -> CoreResult<()> {
-        let _guard = self.inner.policy_lock.lock().await;
-        let stored = self.store().policy().await?;
-        match (&self.plugins.policy, stored) {
-            (Some(engine), stored) => Ok(engine.set_policy(&self.ctx(), stored.as_deref())?),
-            (None, None) => Ok(()),
-            (None, Some(_)) => Err(PluginError::Invalid(
+        let tx = self.store().begin().await?;
+        if self.plugins.policy.is_none() && tx.policy().await?.is_some() {
+            return Err(PluginError::Invalid(
                 "a policy is stored but this server has no policy engine to enforce it".into(),
             )
-            .into()),
+            .into());
         }
+        Ok(self.follow_stored_policy(&self.ctx(), &*tx).await?)
+    }
+
+    /// Give the engine the stored policy unless it already has that
+    /// version. `store` is the caller's transaction.
+    ///
+    /// A policy change commits and then hands the engine the new policy,
+    /// and another operation can begin in between. Each operation that
+    /// judges by the policy calls this first, and no policy change can
+    /// commit while its transaction is open, so the whole operation is
+    /// judged by the one policy the store holds.
+    async fn follow_stored_policy(&self, ctx: &Ctx, store: &dyn Store) -> PluginResult<()> {
+        let Some(engine) = &self.plugins.policy else {
+            return Ok(());
+        };
+        let version = store.policy_version().await?;
+        if *self.engine_policy() == Some(version) {
+            return Ok(());
+        }
+        let stored = store.policy().await?;
+        self.give_engine(ctx, &**engine, version, stored.as_deref())
+    }
+
+    /// Hand the engine version `version` of the stored policy, unless it
+    /// has that one or a newer one.
+    fn give_engine(
+        &self,
+        ctx: &Ctx,
+        engine: &dyn PolicyEngine,
+        version: u64,
+        policy: Option<&str>,
+    ) -> PluginResult<()> {
+        let mut given = self.engine_policy();
+        if given.is_none_or(|have| have < version) {
+            engine.set_policy(ctx, policy)?;
+            *given = Some(version);
+        }
+        Ok(())
+    }
+
+    fn engine_policy(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+        self.inner
+            .engine_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// The policy file in force, as it was submitted.
@@ -799,14 +865,17 @@ impl Tailnet {
     pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
         let engine = self.policy_engine()?;
         let ctx = self.ctx();
-        let _guard = self.inner.policy_lock.lock().await;
         engine.check(&ctx, text)?;
         // Stored first: if that fails the engine keeps enforcing what the
-        // store still holds.
-        self.store().set_policy(Some(text)).await?;
-        engine.set_policy(&ctx, Some(text))?;
+        // store still holds. Of two changes at once, the engine ends up
+        // with the one the store kept, whichever reaches it last.
+        let tx = self.store().begin().await?;
+        tx.set_policy(Some(text)).await?;
+        let version = tx.policy_version().await?;
+        commit_change(tx).await?;
+        self.give_engine(&ctx, engine, version, Some(text))?;
         self.notify_changed();
-        tracing::info!(bytes = text.len(), "policy replaced");
+        tracing::info!(bytes = text.len(), version, "policy replaced");
         Ok(())
     }
 

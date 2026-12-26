@@ -49,6 +49,11 @@ async fn node_creation_validates_user_and_machine_key() {
 }
 
 #[tokio::test]
+async fn addresses_are_unique() {
+    suite::addresses_are_unique(&store()).await;
+}
+
+#[tokio::test]
 async fn given_names_are_unique() {
     suite::given_names_are_unique(&store()).await;
 }
