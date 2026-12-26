@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode, header};
 use rustscale_core::{Plugins, RegisterInput, RegisterOutcome, Tailnet};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{
-    Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginStart, PluginResult,
+    Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginStart, PluginResult,
     RegistrationId, async_trait,
 };
 use rustscale_store_memory::MemoryStore;
@@ -36,7 +36,7 @@ impl InteractiveAuth for StubProvider {
         "stub"
     }
 
-    async fn begin(&self, registration: &RegistrationId) -> PluginResult<LoginStart> {
+    async fn begin(&self, _: &Ctx, registration: &RegistrationId) -> PluginResult<LoginStart> {
         let mut logins = self.logins.lock().unwrap();
         let n = logins.len() as u8 + 1;
         let state = format!("{n:02x}").repeat(32);
@@ -52,7 +52,7 @@ impl InteractiveAuth for StubProvider {
         })
     }
 
-    async fn finish(&self, callback: LoginCallback) -> PluginResult<LoginOutcome> {
+    async fn finish(&self, _: &Ctx, callback: LoginCallback) -> PluginResult<LoginOutcome> {
         let denied = |reason: &str| {
             Ok(LoginOutcome::Denied {
                 reason: reason.to_owned(),

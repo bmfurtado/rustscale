@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustscale_noise::ControlKey;
-use rustscale_plugin_api::PolicyEngine;
+use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
 use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, parse_duration_secs};
 use rustscale_server::{AppState, admin};
@@ -369,7 +369,7 @@ async fn policy(
         // server runs.
         PolicyCommand::Check { file } => {
             AclPolicyEngine::new()
-                .check(&read_policy_file(&file)?)
+                .check(&Ctx::start(RequestId(0)), &read_policy_file(&file)?)
                 .with_context(|| format!("{} is not a valid policy", file.display()))?;
             if output != Output::Json {
                 println!("policy ok");

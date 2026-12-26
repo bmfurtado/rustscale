@@ -23,12 +23,19 @@ which hold only while there is one process.
   begin, run the steps, commit, then do the work that lives in memory
   only (waking map streams, swapping the engine's compiled policy). That
   work never runs for an operation that did not commit.
-- **Every plugin call takes a context first.** All traits get a base
-  context (time, request id, deadline). Traits that may touch tailnet
-  state get one that adds the open transaction and a snapshot of the
-  policy, and stop holding a store of their own. `PolicyEngine` and
-  `DerpSource` get the base only: the policy engine stays pure because
-  its context has nothing to do I/O with.
+- **Every plugin call takes a context first** (built, except that the
+  store in the context is not yet a transaction, which comes with the
+  core running operations in one, and with the differences listed
+  under "Where the context differs"). All traits get a base
+  context: the operation's request id, the time it runs at, and its
+  deadline. A plugin takes the time from there, so every step of one
+  operation agrees on what "now" is; the core makes the context after
+  any long wait, never before. Traits that may touch tailnet state get
+  one that adds the open transaction and a snapshot of the policy, and
+  stop holding a store of their own: the pre-auth key provider is now
+  stateless. `PolicyEngine` and `DerpSource` get the base only: the
+  policy engine stays pure because its context has nothing to do I/O
+  with.
 - **Versions are counters the store keeps** (the counters are built; the
   core does not use them yet), the same on every backend, not a feature
   of one database. The policy carries a version that goes up each time
@@ -55,6 +62,25 @@ which hold only while there is one process.
 - **Out-of-process plugins never hold a transaction** (#9). They receive
   data and return a decision plus the writes to make, and their adapter
   applies them, so a transaction never waits on another process.
+
+## Where the context differs
+
+The context as built differs from the design above in three ways. The
+maintainer agreed to them on 2026-12-26.
+
+- **`Store` takes no context.** The design says every plugin call. The
+  store is what the state context carries, a transaction already says
+  which operation its calls belong to, and no backend has a use for the
+  parameter. Against: one signature rule with no exception.
+- **`InteractiveAuth` gets the base context only**, although a login
+  ends in a user being created. It talks to an identity provider, and
+  nothing may wait on another service while a transaction is open; the
+  core writes the user after the provider has answered.
+- **The state context asks the policy in force; it holds no snapshot.**
+  `check_tags` goes to the live engine, so a policy replaced mid-way
+  can have the provider and the core judge one registration by
+  different policies. The snapshot comes with operations running in one
+  transaction, which is when there is a policy version to pin (#37).
 
 ## How the stores implement transactions
 
