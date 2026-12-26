@@ -90,9 +90,9 @@ struct Node {
 /// region up by its key and count a node's latency towards the node's
 /// `RegionID`, so a map where those disagree misleads them.
 ///
-/// An address that is present but not an IP address (by convention
-/// `"none"`, which tells clients not to use that address family for the
-/// node) is read as absent, so clients look the name up instead.
+/// An address that is present but not an IP address tells clients not
+/// to use that address family for the node; by convention it is `"none"`,
+/// but clients read any such text that way, and so does this.
 /// `InsecureForTests` is never passed on: a fetched map cannot turn off
 /// certificate checks.
 pub fn parse(json: &[u8]) -> Result<DerpMap, ParseError> {
@@ -172,9 +172,13 @@ fn read_node(region: u32, node: Node) -> Result<DerpNode, ParseError> {
         value if value < 0 => None,
         value => Some(port("STUNPort", value)?),
     };
+    let ipv4 = node.ipv4.parse::<Ipv4Addr>().ok();
+    let ipv6 = node.ipv6.parse::<Ipv6Addr>().ok();
     Ok(DerpNode {
-        ipv4: node.ipv4.parse::<Ipv4Addr>().ok(),
-        ipv6: node.ipv6.parse::<Ipv6Addr>().ok(),
+        no_ipv4: ipv4.is_none() && !node.ipv4.is_empty(),
+        no_ipv6: ipv6.is_none() && !node.ipv6.is_empty(),
+        ipv4,
+        ipv6,
         cert_name: Some(node.cert_name).filter(|c| !c.is_empty()),
         name: node.name,
         host_name: node.host_name,
@@ -201,7 +205,7 @@ mod tests {
                     {"Name": "10b", "RegionID": 10, "HostName": "derp10b.tailscale.com",
                      "IPv4": "192.73.240.161", "IPv6": "2607:f740:14::61c", "CanPort80": true},
                     {"Name": "10c", "RegionID": 10, "HostName": "derp10c.tailscale.com",
-                     "IPv4": "none", "STUNPort": -1, "DERPPort": 8443,
+                     "IPv4": "none", "IPv6": "not an address", "STUNPort": -1, "DERPPort": 8443,
                      "CertName": "relay.example.com", "InsecureForTests": true}
                 ]
             },
@@ -241,12 +245,18 @@ mod tests {
         assert_eq!(b.ipv6, Some("2607:f740:14::61c".parse().unwrap()));
         assert_eq!((b.derp_port, b.stun_port), (443, Some(3478)));
         assert!(b.can_port_80 && !b.stun_only);
+        assert!(!b.no_ipv4 && !b.no_ipv6);
         assert_eq!(b.cert_name, None);
 
         let c = &sea.nodes[1];
         assert_eq!((c.derp_port, c.stun_port), (8443, None));
         assert_eq!(c.cert_name.as_deref(), Some("relay.example.com"));
+        // "none", or anything else that is not an address, turns the
+        // address family off for the node.
         assert_eq!((c.ipv4, c.ipv6), (None, None));
+        assert!(c.no_ipv4 && c.no_ipv6);
+        // A node that names no address is looked up by name.
+        assert!(!stun.no_ipv4 && !stun.no_ipv6);
     }
 
     #[test]

@@ -945,7 +945,7 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
         json!({"Regions": {
             "1": {"RegionID": 1, "RegionCode": code, "RegionName": "New York City",
                   "Nodes": [{"Name": "1f", "RegionID": 1, "HostName": "derp1f.example.com",
-                             "IPv4": "199.38.181.104", "CanPort80": true}]},
+                             "IPv4": "199.38.181.104", "IPv6": "none", "CanPort80": true}]},
             "900": {"RegionID": 900, "RegionCode": "theirs", "RegionName": "Replaced",
                     "Nodes": [{"Name": "900x", "RegionID": 900, "HostName": "x.example.com"}]},
         }})
@@ -995,7 +995,7 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
                 "RegionID": 1, "RegionCode": "nyc", "RegionName": "New York City",
                 "Nodes": [{
                     "Name": "1f", "RegionID": 1, "HostName": "derp1f.example.com",
-                    "IPv4": "199.38.181.104", "STUNPort": 3478, "DERPPort": 443,
+                    "IPv4": "199.38.181.104", "IPv6": "none", "STUNPort": 3478, "DERPPort": 443,
                     "CanPort80": true,
                 }],
             },

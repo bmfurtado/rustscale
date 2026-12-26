@@ -38,6 +38,13 @@ pub struct DerpNode {
     pub ipv4: Option<Ipv4Addr>,
     #[serde(default)]
     pub ipv6: Option<Ipv6Addr>,
+    /// Clients do not reach the node over IPv4 at all, not even by
+    /// looking its name up. Has no meaning next to a fixed `ipv4`.
+    #[serde(default)]
+    pub no_ipv4: bool,
+    /// The same for IPv6.
+    #[serde(default)]
+    pub no_ipv6: bool,
     pub derp_port: u16,
     /// UDP port of the node's STUN server; `None` if it has none.
     #[serde(default)]

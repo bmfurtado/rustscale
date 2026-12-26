@@ -554,8 +554,8 @@ fn derp_map(map: &rustscale_types::DerpMap) -> tailcfg::DerpMap {
                             region_id: r.id,
                             host_name: n.host_name.clone(),
                             cert_name: n.cert_name.clone().unwrap_or_default(),
-                            ipv4: n.ipv4.map(|a| a.to_string()).unwrap_or_default(),
-                            ipv6: n.ipv6.map(|a| a.to_string()).unwrap_or_default(),
+                            ipv4: derp_address(n.ipv4, n.no_ipv4),
+                            ipv6: derp_address(n.ipv6, n.no_ipv6),
                             // Clients read a missing port as the default
                             // one, so "no STUN" has to be said outright.
                             stun_port: n.stun_port.map_or(-1, i32::from),
@@ -568,6 +568,17 @@ fn derp_map(map: &rustscale_types::DerpMap) -> tailcfg::DerpMap {
                 (r.id.to_string(), region)
             })
             .collect(),
+    }
+}
+
+/// An address of a DERP node as clients read it: an address to use, empty
+/// to look the node's name up, or `none` to leave that address family
+/// alone.
+fn derp_address(fixed: Option<impl ToString>, unused: bool) -> String {
+    match fixed {
+        Some(address) => address.to_string(),
+        None if unused => "none".into(),
+        None => String::new(),
     }
 }
 
