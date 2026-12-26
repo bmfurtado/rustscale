@@ -16,6 +16,7 @@ rustscale-store-memory = { path = "crates/rustscale-store-memory", version = "0.
 rustscale-store-sqlite = { path = "crates/rustscale-store-sqlite", version = "0.0.1" }
 rustscale-noise = { path = "crates/rustscale-noise", version = "0.0.1" }
 rustscale-auth-oidc = { path = "crates/rustscale-auth-oidc", version = "0.0.1" }
+rustscale-derp-url = { path = "crates/rustscale-derp-url", version = "0.0.1" }
 rustscale-auth-preauth = { path = "crates/rustscale-auth-preauth", version = "0.0.1" }
 rustscale-policy = { path = "crates/rustscale-policy", version = "0.0.1" }
 rustscale-core = { path = "crates/rustscale-core", version = "0.0.1" }

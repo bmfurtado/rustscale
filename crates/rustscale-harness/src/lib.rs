@@ -23,7 +23,7 @@ mod rustscale;
 mod tailscale;
 
 pub use browser::{Browser, Page};
-pub use derp::DerpRelay;
+pub use derp::{DerpMapServer, DerpRelay};
 pub use dex::Dex;
 pub use docker::{Container, Network, docker_available, unique_name};
 pub use headscale::Headscale;

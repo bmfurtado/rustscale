@@ -158,8 +158,18 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         &config.server_url,
     );
 
-    if config.derp.regions.is_empty() {
-        tracing::warn!("no DERP regions configured: clients need one to finish connecting");
+    if state.tailnet.derp_map().await?.regions.is_empty() {
+        if config.derp.urls.is_empty() {
+            tracing::warn!(
+                "no DERP relays configured: clients need one to finish connecting. \
+                 Set derp.regions, or derp.urls if this build can fetch DERP maps"
+            );
+        } else {
+            tracing::warn!(
+                "no DERP relays yet: clients need one to finish connecting. \
+                 Fetching derp.urls is retried every 30 seconds"
+            );
+        }
     }
 
     let admin_listener = admin::bind(&config.admin_socket)?;

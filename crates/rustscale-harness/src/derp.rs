@@ -6,6 +6,10 @@
 //!
 //! TODO(#12): use rustscale's embedded relay instead.
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
 use anyhow::bail;
 
 use crate::docker::{Container, Network, unique_name};
@@ -52,10 +56,13 @@ impl DerpRelay {
         })
     }
 
-    /// The `[[derp.regions]]` config that points rustscale at this relay.
+    /// The `[derp]` config that makes this relay the only one rustscale
+    /// announces.
     pub fn rustscale_config(&self) -> String {
         format!(
-            "[[derp.regions]]\n\
+            "[derp]\n\
+             urls = []\n\
+             [[derp.regions]]\n\
              id = {REGION_ID}\n\
              code = \"test\"\n\
              name = \"Test relay\"\n\
@@ -67,7 +74,83 @@ impl DerpRelay {
         )
     }
 
+    /// Serve a DERP map that holds only this relay, in the JSON form
+    /// Tailscale's control plane serves its own, on a local port.
+    /// `region_code` is the name clients show for the relay.
+    pub fn serve_map(&self, region_code: &str) -> anyhow::Result<DerpMapServer> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/derpmap/default", listener.local_addr()?);
+        let body = Arc::new(Mutex::new(map_json(region_code)));
+        let served = Arc::clone(&body);
+        // The thread ends with the test process.
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let body = served.lock().map(|b| b.clone()).unwrap_or_default();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                // Read the request up to the blank line that ends it.
+                while matches!(reader.read_line(&mut line), Ok(n) if n > 2) {
+                    line.clear();
+                }
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Ok(DerpMapServer { url, body })
+    }
+
     pub fn logs(&self) -> String {
         self.container.logs()
+    }
+}
+
+/// The relay as a `tailcfg.DERPMap` document.
+fn map_json(region_code: &str) -> String {
+    serde_json::json!({
+        "Regions": {
+            REGION_ID.to_string(): {
+                "RegionID": REGION_ID,
+                "RegionCode": region_code,
+                "RegionName": "Test relay",
+                "Nodes": [{
+                    "Name": format!("{REGION_ID}a"),
+                    "RegionID": REGION_ID,
+                    "HostName": "derp",
+                    "DERPPort": 8080,
+                    "STUNPort": 3478,
+                }],
+            },
+        },
+    })
+    .to_string()
+}
+
+/// A DERP map served over HTTP by the test process; see
+/// [`DerpRelay::serve_map`].
+#[derive(Debug)]
+pub struct DerpMapServer {
+    url: String,
+    body: Arc<Mutex<String>>,
+}
+
+impl DerpMapServer {
+    /// The `[derp]` config that makes rustscale fetch this map, and fetch
+    /// it again every `refresh_interval`, with no relays of its own.
+    pub fn rustscale_config(&self, refresh_interval: &str) -> String {
+        format!(
+            "[derp]\nurls = [{:?}]\nrefresh_interval = {refresh_interval:?}\n",
+            self.url
+        )
+    }
+
+    /// Serve the same relay under another region code from now on.
+    pub fn set_region_code(&self, region_code: &str) {
+        if let Ok(mut body) = self.body.lock() {
+            *body = map_json(region_code);
+        }
     }
 }

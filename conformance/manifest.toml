@@ -93,6 +93,7 @@ status = "partial"
 tests = [
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-core::derp_sources_are_merged_in_order",
+    "rustscale-server::fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams",
 ]
 
 [[feature]]
@@ -462,8 +463,17 @@ status = "planned"
 id = "derp.urls"
 area = "derp"
 source = "headscale"
-description = "DERP maps fetched from URLs"
-status = "planned"
+description = "DERP maps fetched from URLs and refreshed, Tailscale's public relays by default"
+status = "partial"
+tests = [
+    "rustscale-server::clients_use_relays_from_a_fetched_derp_map_and_follow_its_changes",
+    "rustscale-server::fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams",
+    "rustscale-server::the_server_starts_when_a_derp_map_cannot_be_fetched",
+    "rustscale-derp-url::tailscale_format_is_read_with_its_defaults",
+    "rustscale-derp-url::inconsistent_or_empty_maps_are_refused",
+    "rustscale-derp-url::a_failed_fetch_keeps_the_last_map",
+    "rustscale-derp-url::the_refresh_task_reports_changes_and_retries_unread_urls_sooner",
+]
 
 [[feature]]
 id = "storage.sqlite"

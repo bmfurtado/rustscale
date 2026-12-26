@@ -40,7 +40,10 @@ not to one backend's tests.
 
 rustscale has no DERP relay of its own yet, so the harness starts one for
 the tests that run clients against rustscale (`DerpRelay`, the embedded
-relay of a Headscale container that no client registers with).
+relay of a Headscale container that no client registers with). Tests
+never use Tailscale's public relays or fetch their list: test configs
+set `[derp] urls = []`, and fetching is tested against a map the test
+serves itself (`DerpRelay::serve_map`).
 
 Browser logins are tested against a real identity provider:
 [Dex](https://dexidp.io) in a container (`Dex`, image from

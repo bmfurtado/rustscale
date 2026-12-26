@@ -30,12 +30,21 @@ async fn server() -> Server {
     server_with("").await
 }
 
-/// A server whose config file starts with `config`.
+/// A server whose config file starts with `config`. It fetches no DERP
+/// maps unless `config` has a `[derp]` table that says so.
 async fn server_with(config: &str) -> Server {
+    let derp = match config.contains("[derp]") {
+        true => "",
+        false => "[derp]\nurls = []\n",
+    };
     let config = Config::from_toml(&format!(
-        "server_url = \"http://localhost\"\n{config}\n[store]\nbackend = \"memory\""
+        "server_url = \"http://localhost\"\n{config}\n{derp}[store]\nbackend = \"memory\""
     ))
     .unwrap();
+    server_from(config).await
+}
+
+async fn server_from(config: Config) -> Server {
     let state = AppState::new(
         build_tailnet(&config).await.unwrap(),
         Arc::new(ControlKey::generate().unwrap()),
@@ -926,4 +935,114 @@ async fn a_policy_change_reaches_open_map_streams() {
             .await;
         assert_eq!(update["PacketFilter"], json!([]));
     }
+}
+
+#[tokio::test]
+#[cfg(feature = "derp-url")]
+async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
+    // A map in the form Tailscale serves, with ports left to their defaults.
+    let upstream = |code: &str| {
+        json!({"Regions": {
+            "1": {"RegionID": 1, "RegionCode": code, "RegionName": "New York City",
+                  "Nodes": [{"Name": "1f", "RegionID": 1, "HostName": "derp1f.example.com",
+                             "IPv4": "199.38.181.104", "IPv6": "none", "CanPort80": true}]},
+            "900": {"RegionID": 900, "RegionCode": "theirs", "RegionName": "Replaced",
+                    "Nodes": [{"Name": "900x", "RegionID": 900, "HostName": "x.example.com"}]},
+        }})
+        .to_string()
+    };
+    let served = Arc::new(std::sync::Mutex::new(upstream("nyc")));
+    let body = Arc::clone(&served);
+    let app = axum::Router::new().route(
+        "/derpmap/default",
+        axum::routing::get(move || async move { body.lock().unwrap().clone() }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/derpmap/default", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut config = Config::from_toml(&format!(
+        r#"
+        server_url = "http://localhost"
+        [store]
+        backend = "memory"
+        [derp]
+        urls = ["{url}"]
+        [[derp.regions]]
+        id = 900
+        code = "own"
+        name = "Own relay"
+        [[derp.regions.nodes]]
+        name = "900a"
+        host_name = "derp.internal.example"
+        derp_port = 8443
+        [[derp.regions.nodes]]
+        name = "900b"
+        host_name = "relay-only.internal.example"
+        derp_port = 443
+        stun_port = -1
+        "#
+    ))
+    .unwrap();
+    // Shorter than a config file may say, to keep the test quick.
+    config.derp.refresh_interval = Duration::from_millis(50);
+    let server = server_from(config).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut client = server.connect(1).await;
+    client.register(1, "node-a", Some(&key)).await;
+    let mut stream = client.map_stream(1, "").await;
+
+    let first = stream.next().await.unwrap();
+    assert_eq!(
+        first["DERPMap"]["Regions"],
+        json!({
+            "1": {
+                "RegionID": 1, "RegionCode": "nyc", "RegionName": "New York City",
+                "Nodes": [{
+                    "Name": "1f", "RegionID": 1, "HostName": "derp1f.example.com",
+                    "IPv4": "199.38.181.104", "IPv6": "none", "STUNPort": 3478, "DERPPort": 443,
+                    "CanPort80": true,
+                }],
+            },
+            // The region written in the config replaces the fetched one.
+            // Its first node leaves the STUN port out, which means 3478;
+            // the second says it has no STUN server.
+            "900": {
+                "RegionID": 900, "RegionCode": "own", "RegionName": "Own relay",
+                "Nodes": [
+                    {
+                        "Name": "900a", "RegionID": 900, "HostName": "derp.internal.example",
+                        "STUNPort": 3478, "DERPPort": 8443,
+                    },
+                    {
+                        "Name": "900b", "RegionID": 900, "HostName": "relay-only.internal.example",
+                        "STUNPort": -1, "DERPPort": 443,
+                    },
+                ],
+            },
+        })
+    );
+
+    *served.lock().unwrap() = upstream("nyc-renamed");
+    let update = stream
+        .until("the refreshed map", |m| {
+            m["DERPMap"]["Regions"]["1"]["RegionCode"] == "nyc-renamed"
+        })
+        .await;
+    assert_eq!(update["DERPMap"]["Regions"]["900"]["RegionCode"], "own");
+}
+
+#[tokio::test]
+#[cfg(feature = "derp-url")]
+async fn the_server_starts_when_a_derp_map_cannot_be_fetched() {
+    // A port nothing listens on.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/derpmap/default", closed.local_addr().unwrap());
+    drop(closed);
+    let server = server_with(&format!("[derp]\nurls = [\"{url}\"]")).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut client = server.connect(1).await;
+    client.register(1, "node-a", Some(&key)).await;
+    let first = client.map_stream(1, "").await.next().await.unwrap();
+    assert_eq!(first["DERPMap"]["Regions"], json!({}));
 }

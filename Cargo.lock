@@ -2218,6 +2218,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustscale-derp-url"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "reqwest",
+ "rustscale-plugin-api",
+ "rustscale-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rustscale-harness"
 version = "0.0.1"
 dependencies = [
@@ -2285,6 +2300,7 @@ dependencies = [
  "rustscale-auth-oidc",
  "rustscale-auth-preauth",
  "rustscale-core",
+ "rustscale-derp-url",
  "rustscale-harness",
  "rustscale-noise",
  "rustscale-plugin-api",

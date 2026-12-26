@@ -78,6 +78,53 @@ fn two_nodes_register_with_preauth_key_and_ping() {
 }
 
 #[test]
+#[cfg(feature = "derp-url")]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_use_relays_from_a_fetched_derp_map_and_follow_its_changes() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    // The server is told no relay itself, only where to read the list.
+    let map = relay.serve_map("fetched").unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &map.rustscale_config("1m")).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    // Clients do not finish `tailscale up` without a home relay, so
+    // joining shows the fetched map reached them in a form they accept.
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    let home_relay = |node: &TailscaleNode| node.status().unwrap()["Self"]["Relay"].clone();
+    assert_eq!(home_relay(&a), "fetched");
+    a.wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let out = a
+        .ping(&b.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+
+    // The list changes: connected clients learn it at the next refresh,
+    // without reconnecting.
+    map.set_region_code("renamed");
+    let deadline = Instant::now() + Duration::from_secs(100);
+    while home_relay(&a) != "renamed" || home_relay(&b) != "renamed" {
+        assert!(
+            Instant::now() < deadline,
+            "clients kept the old relay list: {} and {}\nServer log:\n{}",
+            home_relay(&a),
+            home_relay(&b),
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let out = b.ping(&a.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn invalid_and_spent_keys_are_rejected() {
     require_docker!();

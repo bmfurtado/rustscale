@@ -77,6 +77,23 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     // the key; the core refuses the registration either way.
     plugins.auth.push(Arc::new(PreAuthKeys::new()));
     plugins.policy = Some(policy);
+    // Fetched maps first, so a region written in the config replaces a
+    // fetched one with the same id.
+    #[cfg(feature = "derp-url")]
+    let fetched = match config.derp.urls.is_empty() {
+        true => None,
+        false => {
+            let source = Arc::new(rustscale_derp_url::UrlDerpSource::new(&config.derp.urls)?);
+            // The server starts whether or not the maps can be read: they
+            // are someone else's service, and nodes that are already
+            // connected should not wait for it.
+            let read = source.refresh().await;
+            let regions = source.current().regions.len();
+            tracing::info!(regions, failed_urls = read.failed, "fetched DERP maps");
+            plugins.derp.push(source.clone());
+            Some(source)
+        }
+    };
     if !config.derp.regions.is_empty() {
         let map = DerpMap {
             regions: config.derp.regions.clone(),
@@ -97,6 +114,14 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         "loading the stored policy (replace it with `rustscale policy set` \
          using a version of rustscale that accepts it)",
     )?;
+    #[cfg(feature = "derp-url")]
+    if let Some(source) = fetched {
+        let tailnet = tailnet.clone();
+        // Open map streams send the new relays to their clients.
+        source.spawn_refresh(config.derp.refresh_interval, move || {
+            tailnet.notify_changed();
+        });
+    }
     Ok(tailnet)
 }
 
@@ -165,10 +190,12 @@ mod tests {
 
     use super::*;
 
+    /// Start of a test config: tests fetch no DERP maps from the internet.
+    const NO_FETCHING: &str = "server_url = \"http://localhost\"\n[derp]\nurls = []\n";
+
     async fn state() -> AppState {
         let cfg =
-            Config::from_toml("server_url = \"http://localhost\"\n[store]\nbackend = \"memory\"")
-                .unwrap();
+            Config::from_toml(&format!("{NO_FETCHING}[store]\nbackend = \"memory\"")).unwrap();
         AppState::new(
             build_tailnet(&cfg).await.unwrap(),
             Arc::new(ControlKey::generate().unwrap()),
@@ -326,7 +353,7 @@ mod tests {
     async fn the_stored_policy_is_enforced_from_startup() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::from_toml(&format!(
-            "server_url = \"http://localhost\"\n[store]\nbackend = \"sqlite\"\npath = {:?}",
+            "{NO_FETCHING}[store]\nbackend = \"sqlite\"\npath = {:?}",
             dir.path().join("db.sqlite")
         ))
         .unwrap();
@@ -371,7 +398,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = |default: &str| {
             Config::from_toml(&format!(
-                "server_url = \"http://localhost\"\n[store]\nbackend = \"sqlite\"\npath = {:?}\n\
+                "{NO_FETCHING}[store]\nbackend = \"sqlite\"\npath = {:?}\n\
                  [policy]\ndefault = \"{default}\"",
                 dir.path().join("db.sqlite")
             ))

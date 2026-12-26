@@ -1,5 +1,5 @@
 # Example rustscale configuration. Every key is shown with its default,
-# except `server_url` and the DERP region, which have none.
+# except `server_url`, which has none.
 
 # URL clients use to reach this server: `tailscale up --login-server <url>`.
 server_url = "https://rustscale.example.com"
@@ -82,18 +82,39 @@ expiry = "180d"
 [policy]
 default = "allow-all"
 
-# DERP relays. Clients need at least one region: they relay through it
-# until they find a direct path, and do not come up without a home relay.
-[[derp.regions]]
-id = 900
-code = "home"
-name = "Home relay"
+# DERP relays. Clients need at least one: they relay through it until
+# they find a direct path, and do not come up without a home relay.
+[derp]
+# Relay lists to fetch. Left out, as here, a server without relays of its
+# own fetches the list of public relays Tailscale runs, which is what
+# Headscale uses too: nodes then relay through Tailscale's servers (which
+# see encrypted packets only) and rustscale contacts
+# controlplane.tailscale.com to read the list. A server with
+# `[[derp.regions]]` fetches nothing unless `urls` is set, and then
+# announces both. `urls = []` never fetches. URLs must be https, or http
+# on this machine. https fetches use the proxy named by HTTPS_PROXY, if
+# any; http ones never use a proxy. If a list cannot be read the server
+# starts without it and keeps trying.
+# urls = ["https://controlplane.tailscale.com/derpmap/default"]
+# How often the lists are fetched again: a whole number and s, m, h, d
+# or w, at least 1m. Connected nodes are told about changes at once.
+refresh_interval = "3h"
 
-[[derp.regions.nodes]]
-name = "900a"
-host_name = "derp.example.com"
-derp_port = 443
-stun_port = 3478
-# Optional fixed addresses, so clients need no DNS lookup:
+# A relay of your own. Uncommented, it is the only relay nodes are told
+# about unless `urls` above is set too; a region with the id of a fetched
+# one then replaces it. Tailscale leaves ids 900 to 999 for your own.
+# [[derp.regions]]
+# id = 900
+# code = "home"
+# name = "Home relay"
+#
+# [[derp.regions.nodes]]
+# name = "900a"
+# host_name = "derp.example.com"
+# derp_port = 443
+# # The relay's STUN port. 3478 if left out or 0; -1 if it has no STUN
+# # server.
+# stun_port = 3478
+# # Fixed addresses, so clients need no DNS lookup:
 # ipv4 = "203.0.113.10"
 # ipv6 = "2001:db8::10"
