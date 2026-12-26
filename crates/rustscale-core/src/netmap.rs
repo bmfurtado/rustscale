@@ -35,9 +35,8 @@ impl NetMap {
 
 pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<NetMap>> {
     let ctx = tailnet.ctx();
-    let store = tailnet.store();
-    let nodes = store.list_nodes().await?;
-    let all_users = store.list_users().await?;
+    let snapshot = tailnet.snapshot().await?;
+    let (nodes, all_users) = (&snapshot.nodes, &snapshot.users);
     let Some(node) = nodes.iter().find(|n| n.id == id).cloned() else {
         return Ok(None);
     };
@@ -45,8 +44,8 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     let (visible, filter) = match &tailnet.plugins.policy {
         Some(policy) => {
             let view = TailnetView {
-                users: &all_users,
-                nodes: &nodes,
+                users: all_users,
+                nodes,
             };
             (
                 policy.visible_peers(&ctx, view, id)?,
@@ -89,7 +88,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     };
     let login_names = users
         .iter()
-        .map(|u| (u.id, u.login_name(&all_users).into_owned()))
+        .map(|u| (u.id, u.login_name(all_users).into_owned()))
         .collect();
 
     let config = tailnet.config();

@@ -820,8 +820,11 @@ async fn an_expired_node_must_log_in_again_and_is_cut_off_meanwhile() {
         .unwrap();
     assert_eq!(net.netmap(peer.id).await.unwrap().unwrap().peers.len(), 1);
 
+    // Written behind the core's back, so the generation is moved by
+    // hand: netmaps are built from what the store held at a generation.
     node.key_expiry = Some(SystemTime::now() - Duration::from_secs(1));
     net.plugins().store.update_node(node.clone()).await.unwrap();
+    net.plugins().store.bump_generation().await.unwrap();
 
     // Neither side sees the other.
     assert!(net.netmap(peer.id).await.unwrap().unwrap().peers.is_empty());
@@ -1448,4 +1451,105 @@ async fn registrations_at_once_get_distinct_addresses() {
         distinct(nodes.iter().map(|n| n.given_name.clone()).collect()),
         40
     );
+}
+
+/// Netmaps of one generation are built from one reading of the store,
+/// and a new one is read once the generation has moved.
+#[tokio::test]
+async fn netmaps_of_a_generation_share_one_snapshot() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        }));
+        let net = Tailnet::new(plugins);
+        let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
+        let first = net.snapshot().await.unwrap();
+        assert_eq!(first.generation, store.generation().await.unwrap());
+        assert_eq!(first.nodes, vec![a.clone()]);
+        net.netmap(a.id).await.unwrap().unwrap();
+        // Coming online wakes streams but changes nothing stored.
+        let online = net.connect(a.id);
+        net.netmap(a.id).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &net.snapshot().await.unwrap()));
+
+        // A write that leaves the generation alone is not looked for.
+        store.create_user("bob").await.unwrap();
+        assert!(Arc::ptr_eq(&first, &net.snapshot().await.unwrap()));
+
+        let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+        let second = net.snapshot().await.unwrap();
+        assert_eq!(second.generation, store.generation().await.unwrap());
+        assert_eq!(second.nodes.len(), 2);
+        assert_eq!(second.users.len(), 2);
+        assert!(Arc::ptr_eq(&second, &net.snapshot().await.unwrap()));
+        // The earlier one is unchanged for whoever still holds it.
+        assert_eq!(first.nodes.len(), 1);
+        assert_eq!(
+            net.netmap(b.id).await.unwrap().unwrap().peers,
+            vec![(a, true)]
+        );
+        drop(online);
+    }
+}
+
+/// A snapshot is of one moment: read while nodes register, it never
+/// holds the nodes of one generation under the number of another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_is_of_one_generation() {
+    let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    }));
+    let net = Tailnet::new(plugins);
+    let base = store.generation().await.unwrap();
+
+    let registering = {
+        let net = net.clone();
+        tokio::spawn(async move {
+            for machine in 1..=60u8 {
+                authorized(net.register(named(machine, "web")).await.unwrap());
+            }
+        })
+    };
+    // Each registration adds one node and moves the generation by one.
+    let mut seen = BTreeSet::new();
+    while !registering.is_finished() {
+        let snapshot = net.snapshot().await.unwrap();
+        assert_eq!(
+            snapshot.nodes.len() as u64,
+            snapshot.generation - base,
+            "generation {}",
+            snapshot.generation
+        );
+        seen.insert(snapshot.generation);
+    }
+    registering.await.unwrap();
+    assert_eq!(net.snapshot().await.unwrap().nodes.len(), 60);
+    assert!(
+        seen.len() > 1,
+        "the snapshots were read while nodes registered"
+    );
+}
+
+#[tokio::test]
+async fn a_user_created_through_the_core_is_seen_at_once() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let before = net.snapshot().await.unwrap();
+    let bob = net.create_user("bob").await.unwrap();
+    let after = net.snapshot().await.unwrap();
+    assert!(after.generation > before.generation);
+    assert!(after.users.contains(&bob));
+    // A name that is taken changes nothing.
+    assert!(matches!(
+        net.create_user("bob").await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(Arc::ptr_eq(&after, &net.snapshot().await.unwrap()));
 }

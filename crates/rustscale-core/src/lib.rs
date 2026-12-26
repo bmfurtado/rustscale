@@ -188,6 +188,9 @@ struct Inner {
     /// `None` before the first. Guards the hand-over, so the engine never
     /// goes back to an older policy than it has.
     engine_policy: std::sync::Mutex<Option<u64>>,
+    /// The users and nodes as of the latest generation read. Held while
+    /// it is being replaced, so streams woken together read it once.
+    snapshot: tokio::sync::Mutex<Option<Arc<Snapshot>>>,
     changes: watch::Sender<u64>,
     /// How many operations have started; numbers their contexts.
     requests: AtomicU64,
@@ -214,6 +217,7 @@ impl Tailnet {
             inner: Arc::new(Inner {
                 config,
                 engine_policy: std::sync::Mutex::new(None),
+                snapshot: tokio::sync::Mutex::new(None),
                 changes,
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
@@ -247,7 +251,9 @@ impl Tailnet {
         self.inner.changes.send_modify(|g| *g += 1);
     }
 
-    /// Changes to the tailnet; the value is a generation counter.
+    /// Wakes for map streams. The value counts wakes; it is not the
+    /// generation the store keeps, because a node going online or
+    /// offline wakes streams too and is not stored.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
     }
@@ -605,6 +611,17 @@ impl Tailnet {
         Ok(RegisterOutcome::LoggedOut)
     }
 
+    /// Create a local user. A new user can change what others are
+    /// known by (see [`User::login_name`]), so nodes are told.
+    pub async fn create_user(&self, name: &str) -> PluginResult<User> {
+        let tx = self.store().begin().await?;
+        let user = tx.create_user(name).await?;
+        tx.bump_generation().await?;
+        tx.commit().await?;
+        self.notify_changed();
+        Ok(user)
+    }
+
     /// What `user` is known by to peers and in listings; see
     /// [`User::login_name`].
     pub async fn login_name(&self, user: &User) -> CoreResult<String> {
@@ -879,11 +896,46 @@ impl Tailnet {
         Ok(())
     }
 
+    /// The users and nodes of the tailnet's current generation.
+    ///
+    /// Read once per generation, in one transaction, and shared by every
+    /// netmap built until the generation moves: all nodes are told about
+    /// the same tailnet. A write that does not move the generation is
+    /// not seen here, so every change a client can see has to move it.
+    pub(crate) async fn snapshot(&self) -> CoreResult<Arc<Snapshot>> {
+        let mut latest = self.inner.snapshot.lock().await;
+        let store = self.store();
+        if let Some(snapshot) = &*latest
+            && snapshot.generation == store.generation().await?
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        // Not committed: the transaction is only there so that the
+        // generation, the nodes and the users are of one moment.
+        let tx = store.begin().await?;
+        let snapshot = Arc::new(Snapshot {
+            generation: tx.generation().await?,
+            nodes: tx.list_nodes().await?,
+            users: tx.list_users().await?,
+        });
+        drop(tx);
+        *latest = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+
     /// Everything node `id` should currently be told, or `None` if the
     /// node no longer exists.
     pub async fn netmap(&self, id: NodeId) -> CoreResult<Option<NetMap>> {
         netmap::build(self, id).await
     }
+}
+
+/// The users and nodes of the tailnet as of one generation.
+#[derive(Debug)]
+pub(crate) struct Snapshot {
+    pub(crate) generation: u64,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) users: Vec<User>,
 }
 
 /// Keeps a node marked online; dropping it marks the stream closed.

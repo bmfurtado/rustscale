@@ -197,7 +197,7 @@ async fn create_user(
             "user name must not be empty".into(),
         ));
     }
-    let user = state.tailnet.plugins().store.create_user(name).await?;
+    let user = state.tailnet.create_user(name).await?;
     Ok(Json(user.into()))
 }
 
