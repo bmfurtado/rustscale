@@ -71,12 +71,12 @@ pub fn check_url(url: &str) -> Result<(), ConfigError> {
 }
 
 fn parse_url(text: &str) -> Result<Url, ConfigError> {
-    let url = Url::parse(text).map_err(|e| ConfigError::Url(text.into(), e.to_string()))?;
+    // Errors name the URL without its query, which may hold a token.
+    let shown = || text.split(['?', '#']).next().unwrap_or_default().to_owned();
+    let url = Url::parse(text).map_err(|e| ConfigError::Url(shown(), e.to_string()))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(ConfigError::Scheme(text.into()));
+        return Err(ConfigError::Scheme(shown()));
     }
-    // The map decides which relays every node hands its traffic to, so it
-    // may not cross a network unauthenticated.
     let host = url.host_str().unwrap_or_default();
     let loopback = host == "localhost"
         || host

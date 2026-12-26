@@ -302,6 +302,18 @@ fn only_https_urls_and_http_on_this_machine_are_accepted() {
         let err = check_url(remote).unwrap_err().to_string();
         assert!(err.contains("plain http"), "{remote}: {err}");
     }
+    // No error repeats a query, which may hold a token.
+    for bad in [
+        "htps//maps.example.com/derp?token=secret",
+        "ftp://example.com/map?token=secret",
+        "http://example.com/map?token=secret#secret",
+    ] {
+        let err = check_url(bad).unwrap_err().to_string();
+        assert!(
+            err.contains("example.com") && !err.contains("secret"),
+            "{err}"
+        );
+    }
     let err = check_url("https://user:secret@example.com/map")
         .unwrap_err()
         .to_string();
