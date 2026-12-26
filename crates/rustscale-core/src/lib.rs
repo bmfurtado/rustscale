@@ -847,8 +847,17 @@ impl Tailnet {
         if now_offline {
             let tailnet = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = tailnet.remove_if_ephemeral(node).await {
-                    tracing::warn!(node = node.0, error = %e, "removing ephemeral node");
+                // Nothing else would remove the node later, so an attempt
+                // abandoned for taking too long is made again.
+                loop {
+                    match tailnet.remove_if_ephemeral(node).await {
+                        Err(CoreError::TimedOut) => {}
+                        Err(e) => {
+                            tracing::warn!(node = node.0, error = %e, "removing ephemeral node");
+                            break;
+                        }
+                        Ok(()) => break,
+                    }
                 }
                 tailnet.notify_changed();
             });

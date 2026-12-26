@@ -1603,6 +1603,13 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
         key: "good",
         grant: Grant::user(alice),
     }));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "ephemeral",
+        grant: Grant {
+            ephemeral: true,
+            ..Grant::user(alice)
+        },
+    }));
     let config = CoreConfig {
         operation_timeout: timeout,
         ..CoreConfig::default()
@@ -1679,4 +1686,28 @@ async fn a_stuck_operation_frees_the_database() {
     assert!(!key_is_used(&net).await);
     let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
     assert_eq!(net.netmap(node.id).await.unwrap().unwrap().node, node);
+}
+
+/// An ephemeral node whose stream ends while the store is held for
+/// longer than the limit is still removed, once the store is free.
+#[tokio::test(start_paused = true)]
+async fn an_ephemeral_node_is_removed_even_if_the_first_attempt_times_out() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let net = tailnet_with_a_stuck_provider(Arc::clone(&store), Duration::from_secs(10)).await;
+    let node = authorized(net.register(input(2, 2, Some("ephemeral"))).await.unwrap());
+    let online = net.connect(node.id);
+
+    // Something holds the store for longer than two limits.
+    let held = store.begin().await.unwrap();
+    drop(online);
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    // Two attempts were abandoned meanwhile; the next one gets through.
+    let mut changes = net.subscribe();
+    changes.borrow_and_update();
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(10), changes.changed())
+        .await
+        .expect("streams are woken once the node is removed")
+        .unwrap();
+    assert!(store.get_node(node.id).await.unwrap().is_none());
 }
