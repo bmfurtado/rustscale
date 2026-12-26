@@ -106,6 +106,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         base_domain: config.dns.base_domain.clone(),
         node_expiry: config.node.expiry.0,
         magic_dns: config.dns.magic_dns,
+        operation_timeout: config.operation_timeout,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -201,6 +202,39 @@ mod tests {
             Arc::new(ControlKey::generate().unwrap()),
             &cfg.server_url,
         )
+    }
+
+    /// An operation abandoned at its limit is the server being busy, not
+    /// broken: the caller is told to come back.
+    #[tokio::test]
+    async fn admin_calls_that_time_out_answer_503() {
+        let cfg = Config::from_toml(&format!(
+            "operation_timeout = \"1s\"\n{NO_FETCHING}[store]\nbackend = \"memory\""
+        ))
+        .unwrap();
+        let state = AppState::new(
+            build_tailnet(&cfg).await.unwrap(),
+            Arc::new(ControlKey::generate().unwrap()),
+            &cfg.server_url,
+        );
+        let app = admin::routes().with_state(state.clone());
+        // Something else holds the store for longer than the limit.
+        let held = state.tailnet.plugins().store.begin().await.unwrap();
+
+        for (method, path, body) in [
+            ("DELETE", "/v1/nodes/1", None),
+            ("POST", "/v1/users", Some(json!({"name": "alice"}))),
+        ] {
+            let (status, body) = call(&app, method, path, body).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{method} {path}: {body}"
+            );
+        }
+        drop(held);
+        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     async fn call(

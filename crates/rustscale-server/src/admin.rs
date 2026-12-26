@@ -158,7 +158,11 @@ pub fn routes() -> Router<AppState> {
 }
 
 fn core_error(e: CoreError) -> ApiError {
-    ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    match e {
+        CoreError::Plugin(e) => e.into(),
+        CoreError::TimedOut => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        e => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 async fn get_policy(State(state): State<AppState>) -> ApiResult<Policy> {
@@ -197,7 +201,7 @@ async fn create_user(
             "user name must not be empty".into(),
         ));
     }
-    let user = state.tailnet.create_user(name).await?;
+    let user = state.tailnet.create_user(name).await.map_err(core_error)?;
     Ok(Json(user.into()))
 }
 
@@ -290,7 +294,7 @@ async fn create_key(
             CoreError::Plugin(PluginError::Invalid(reason)) => {
                 ApiError(StatusCode::BAD_REQUEST, reason)
             }
-            e => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            e => core_error(e),
         });
     }
     let opts = KeyOptions {
@@ -370,8 +374,7 @@ async fn register_node(
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
         Err(e @ CoreError::NodeKeyInUse) => Err(ApiError(StatusCode::CONFLICT, e.to_string())),
-        Err(CoreError::Plugin(e)) => Err(e.into()),
-        Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Err(e) => Err(core_error(e)),
     }
 }
 
@@ -385,7 +388,7 @@ async fn delete_node(
             StatusCode::NOT_FOUND,
             format!("no node with id {id}"),
         )),
-        Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Err(e) => Err(core_error(e)),
     }
 }
 
