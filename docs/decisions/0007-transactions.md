@@ -26,7 +26,7 @@ which hold only while there is one process.
 - **Every plugin call takes a context first** (built, except that the
   store in the context is not yet a transaction, which comes with the
   core running operations in one, and with the differences listed
-  under "Awaiting agreement"). All traits get a base
+  under "Where the context differs"). All traits get a base
   context: the operation's request id, the time it runs at, and its
   deadline. A plugin takes the time from there, so every step of one
   operation agrees on what "now" is; the core makes the context after
@@ -36,13 +36,18 @@ which hold only while there is one process.
   stateless. `PolicyEngine` and `DerpSource` get the base only: the
   policy engine stays pure because its context has nothing to do I/O
   with.
-- **Versions are counters the store keeps**, the same on every backend,
-  not a feature of one database. The policy carries a version that goes
-  up with every change, so an operation can say which policy it was
+- **Versions are counters the store keeps** (the counters are built; the
+  core does not use them yet), the same on every backend, not a feature
+  of one database. The policy carries a version that goes up each time
+  it is set or removed, so an operation can say which policy it was
   judged by, and the API v2 has its ETag. One tailnet generation goes up
   with every committed change a client can see; it replaces the in-memory
   change counter, and netmaps for a generation are built from one
-  snapshot read in one transaction.
+  snapshot read in one transaction. The store counts policy changes by
+  itself, because it sees every one. It moves the generation only when
+  the core asks, inside the operation's transaction: only the core knows
+  which changes a client can see, and a store that bumped on every node
+  write would rebuild every netmap for changes nobody can observe.
 - **Effects outside the store go through one interface.** A plugin that
   calls another service implements a step with `apply` and `undo`, both
   keyed and safe to repeat; `undo` must also succeed when `apply` never
@@ -58,11 +63,10 @@ which hold only while there is one process.
   data and return a decision plus the writes to make, and their adapter
   applies them, so a transaction never waits on another process.
 
-## Awaiting agreement
+## Where the context differs
 
 The context as built differs from the design above in three ways. The
-maintainer has not agreed to them yet; until then they are how the code
-is, not decisions.
+maintainer agreed to them on 2026-12-26.
 
 - **`Store` takes no context.** The design says every plugin call. The
   store is what the state context carries, a transaction already says

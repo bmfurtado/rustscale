@@ -231,6 +231,37 @@ fn name_taken(name: &str) -> PluginError {
     PluginError::Conflict(format!("another node is named {name:?}"))
 }
 
+/// Rows of the `counters` table.
+const POLICY_VERSION: &str = "policy_version";
+const GENERATION: &str = "generation";
+
+/// A counter's value; one that was never counted up is 0.
+fn counter(conn: &Connection, name: &str) -> PluginResult<u64> {
+    let value: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM counters WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(backend)?;
+    Ok(value.unwrap_or(0) as u64)
+}
+
+/// Add one to a counter and return the new value.
+fn count_up(conn: &Connection, name: &str) -> PluginResult<u64> {
+    let value: i64 = conn
+        .query_row(
+            "INSERT INTO counters (name, value) VALUES (?1, 1)
+             ON CONFLICT (name) DO UPDATE SET value = value + 1
+             RETURNING value",
+            [name],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    Ok(value as u64)
+}
+
 fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
     conn.query_row("SELECT 1 FROM users WHERE id = ?1", [id.0 as i64], |_| {
         Ok(())
@@ -841,18 +872,32 @@ impl Store for SqliteStore {
     async fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
         let text = text.map(str::to_owned);
         self.with(move |conn| {
+            let tx = conn.savepoint().map_err(backend)?;
             match text {
-                Some(text) => conn.execute(
+                Some(text) => tx.execute(
                     "INSERT INTO policy (id, text) VALUES (1, ?1)
                      ON CONFLICT (id) DO UPDATE SET text = excluded.text",
                     [text],
                 ),
-                None => conn.execute("DELETE FROM policy", []),
+                None => tx.execute("DELETE FROM policy", []),
             }
             .map_err(backend)?;
-            Ok(())
+            count_up(&tx, POLICY_VERSION)?;
+            tx.commit().map_err(backend)
         })
         .await
+    }
+
+    async fn policy_version(&self) -> PluginResult<u64> {
+        self.with(|conn| counter(conn, POLICY_VERSION)).await
+    }
+
+    async fn generation(&self) -> PluginResult<u64> {
+        self.with(|conn| counter(conn, GENERATION)).await
+    }
+
+    async fn bump_generation(&self) -> PluginResult<u64> {
+        self.with(|conn| count_up(conn, GENERATION)).await
     }
 }
 
