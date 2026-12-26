@@ -40,9 +40,7 @@ which hold only while there is one process.
   stateless. `PolicyEngine` and `DerpSource` get the base only: the
   policy engine stays pure because its context has nothing to do I/O
   with.
-- **Versions are counters the store keeps** (built; every operation
-  moves the generation, but map streams still wake on the in-memory
-  counter until netmaps are built per generation), the same on every
+- **Versions are counters the store keeps** (built), the same on every
   backend, not a feature
   of one database. The policy carries a version that goes up each time
   it is set or removed, so an operation can say which policy it was
@@ -54,6 +52,15 @@ which hold only while there is one process.
   the core asks, inside the operation's transaction: only the core knows
   which changes a client can see, and a store that bumped on every node
   write would rebuild every netmap for changes nobody can observe.
+  The core reads the users and nodes once per generation, in one
+  transaction, and builds every netmap of that generation from that
+  snapshot, so all nodes are told about the same tailnet. Before a
+  netmap it asks the store only for the generation. A write that does
+  not move the generation is therefore not seen by netmaps: every
+  change a client can see goes through the core, which moves it.
+  Whether a node is online is kept in memory and is not part of a
+  generation, so the signal that wakes map streams stays a counter in
+  memory, raised after each commit and each connect or disconnect.
 - **Effects outside the store go through one interface.** A plugin that
   calls another service implements a step with `apply` and `undo`, both
   keyed and safe to repeat; `undo` must also succeed when `apply` never
