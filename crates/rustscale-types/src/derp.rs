@@ -46,8 +46,10 @@ pub struct DerpNode {
     #[serde(default)]
     pub no_ipv6: bool,
     pub derp_port: u16,
-    /// UDP port of the node's STUN server; `None` if it has none.
-    #[serde(default)]
+    /// UDP port of the node's STUN server; `None` if it has none. Written
+    /// form: left out means 3478, as in Tailscale's own DERP maps, and 0
+    /// means the node has no STUN server.
+    #[serde(default = "default_stun_port", deserialize_with = "stun_port")]
     pub stun_port: Option<u16>,
     /// The node answers STUN only and relays nothing.
     #[serde(default)]
@@ -56,6 +58,14 @@ pub struct DerpNode {
     /// detect captive portals.
     #[serde(default)]
     pub can_port_80: bool,
+}
+
+fn default_stun_port() -> Option<u16> {
+    Some(3478)
+}
+
+fn stun_port<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u16>, D::Error> {
+    Ok(Some(u16::deserialize(deserializer)?).filter(|port| *port != 0))
 }
 
 impl DerpMap {

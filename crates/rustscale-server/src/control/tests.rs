@@ -976,6 +976,11 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
         name = "900a"
         host_name = "derp.internal.example"
         derp_port = 8443
+        [[derp.regions.nodes]]
+        name = "900b"
+        host_name = "relay-only.internal.example"
+        derp_port = 443
+        stun_port = 0
         "#
     ))
     .unwrap();
@@ -999,14 +1004,21 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
                     "CanPort80": true,
                 }],
             },
-            // The region written in the config replaces the fetched one,
-            // and a relay without a STUN port is announced as having none.
+            // The region written in the config replaces the fetched one.
+            // Its first node leaves the STUN port out, which means 3478;
+            // the second says it has no STUN server.
             "900": {
                 "RegionID": 900, "RegionCode": "own", "RegionName": "Own relay",
-                "Nodes": [{
-                    "Name": "900a", "RegionID": 900, "HostName": "derp.internal.example",
-                    "STUNPort": -1, "DERPPort": 8443,
-                }],
+                "Nodes": [
+                    {
+                        "Name": "900a", "RegionID": 900, "HostName": "derp.internal.example",
+                        "STUNPort": 3478, "DERPPort": 8443,
+                    },
+                    {
+                        "Name": "900b", "RegionID": 900, "HostName": "relay-only.internal.example",
+                        "STUNPort": -1, "DERPPort": 443,
+                    },
+                ],
             },
         })
     );
