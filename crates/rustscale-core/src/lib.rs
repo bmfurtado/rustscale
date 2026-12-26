@@ -1025,27 +1025,28 @@ impl Tailnet {
     /// the same tailnet. A write that does not move the generation is
     /// not seen here, so every change a client can see has to move it.
     pub(crate) async fn snapshot(&self) -> CoreResult<Arc<Snapshot>> {
-        within(&self.ctx(), async {
-            let mut latest = self.inner.snapshot.lock().await;
-            let store = self.store();
-            if let Some(snapshot) = &*latest
-                && snapshot.generation == store.generation().await?
-            {
-                return Ok(Arc::clone(snapshot));
-            }
-            // Not committed: the transaction is only there so that the
-            // generation, the nodes and the users are of one moment.
-            let tx = store.begin().await?;
-            let snapshot = Arc::new(Snapshot {
-                generation: tx.generation().await?,
-                nodes: tx.list_nodes().await?,
-                users: tx.list_users().await?,
-            });
-            drop(tx);
-            *latest = Some(Arc::clone(&snapshot));
-            Ok(snapshot)
-        })
-        .await
+        // Not under the operation deadline: this only reads, so it can
+        // hold nobody up for long, and a map stream that waits out a busy
+        // store is better than one that is closed, which would mark its
+        // node offline.
+        let mut latest = self.inner.snapshot.lock().await;
+        let store = self.store();
+        if let Some(snapshot) = &*latest
+            && snapshot.generation == store.generation().await?
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        // Not committed: the transaction is only there so that the
+        // generation, the nodes and the users are of one moment.
+        let tx = store.begin().await?;
+        let snapshot = Arc::new(Snapshot {
+            generation: tx.generation().await?,
+            nodes: tx.list_nodes().await?,
+            users: tx.list_users().await?,
+        });
+        drop(tx);
+        *latest = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
     }
 
     /// Everything node `id` should currently be told, or `None` if the

@@ -1711,3 +1711,23 @@ async fn an_ephemeral_node_is_removed_even_if_the_first_attempt_times_out() {
         .unwrap();
     assert!(store.get_node(node.id).await.unwrap().is_none());
 }
+
+/// Building a netmap only reads. While the store is busy for longer
+/// than the limit it waits, rather than fail and have the node's map
+/// stream closed.
+#[tokio::test(start_paused = true)]
+async fn a_netmap_waits_out_a_busy_store() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let net = tailnet_with_a_stuck_provider(Arc::clone(&store), Duration::from_secs(10)).await;
+    let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+
+    let held = store.begin().await.unwrap();
+    let building = tokio::spawn({
+        let net = net.clone();
+        async move { net.netmap(node.id).await }
+    });
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert!(!building.is_finished());
+    drop(held);
+    assert_eq!(building.await.unwrap().unwrap().unwrap().node, node);
+}
