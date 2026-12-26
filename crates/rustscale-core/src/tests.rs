@@ -1134,3 +1134,318 @@ async fn credentials_are_judged_after_the_wait_for_a_login_not_before() {
         "the key was judged at a time from before the wait"
     );
 }
+
+/// Spends the single-use key `one` in the store, as a pre-auth key
+/// provider does, and grants `user` the tag `tag:ci`.
+#[derive(Debug)]
+struct Spender {
+    user: UserId,
+}
+
+#[async_trait]
+impl AuthProvider for Spender {
+    fn name(&self) -> &'static str {
+        "test-spender"
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &StateCtx<'_>,
+        _: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
+        let key = ctx.store().auth_key_by_prefix("one").await?.unwrap();
+        if !ctx.store().mark_auth_key_used(key.id).await? {
+            return Ok(AuthDecision::Denied {
+                reason: "already used".into(),
+            });
+        }
+        Ok(AuthDecision::Authorized(Grant {
+            tags: BTreeSet::from(["tag:ci".to_owned()]),
+            ..Grant::user(self.user)
+        }))
+    }
+}
+
+/// A tailnet over `store` whose only credential is the single-use key
+/// of [`Spender`], granted to `user` (who may not exist).
+async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>) -> Tailnet {
+    let alice = store.create_user("alice").await.unwrap().id;
+    store
+        .create_auth_key(rustscale_plugin_api::NewAuthKey {
+            prefix: "one".into(),
+            secret_hash: [0; 32],
+            user: alice,
+            reusable: false,
+            ephemeral: false,
+            tags: BTreeSet::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth.push(Arc::new(Spender {
+        user: user.unwrap_or(alice),
+    }));
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    Tailnet::new(plugins)
+}
+
+async fn key_is_used(net: &Tailnet) -> bool {
+    let store = &net.plugins().store;
+    store.auth_key_by_prefix("one").await.unwrap().unwrap().used
+}
+
+fn both_stores() -> [Arc<dyn Store>; 2] {
+    [
+        Arc::new(MemoryStore::new()),
+        Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap()),
+    ]
+}
+
+/// A registration is one transaction: when the policy refuses the tags
+/// after the provider has spent the key, the key is not used up.
+#[tokio::test]
+async fn a_refused_registration_does_not_use_up_its_credential() {
+    for store in both_stores() {
+        let net = tailnet_with_single_use_key(store, None).await;
+        let store = &net.plugins().store;
+        net.set_policy("closed").await.unwrap();
+        let generation = store.generation().await.unwrap();
+
+        assert_eq!(
+            net.register(input(1, 1, Some("k"))).await.unwrap(),
+            RegisterOutcome::Denied {
+                reason: "tag:ci is not defined".into()
+            }
+        );
+        assert!(!key_is_used(&net).await);
+        assert!(store.list_nodes().await.unwrap().is_empty());
+        assert_eq!(store.generation().await.unwrap(), generation);
+
+        // Once the policy accepts the tag the key works, once.
+        net.set_policy("open").await.unwrap();
+        authorized(net.register(input(1, 1, Some("k"))).await.unwrap());
+        assert!(key_is_used(&net).await);
+        assert_eq!(
+            net.register(input(2, 2, Some("k"))).await.unwrap(),
+            RegisterOutcome::Denied {
+                reason: "already used".into()
+            }
+        );
+        assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+    }
+}
+
+/// The same when storing the node fails after the key was spent.
+#[tokio::test]
+async fn a_failed_registration_does_not_use_up_its_credential() {
+    for store in both_stores() {
+        // The credential grants a user that does not exist.
+        let net = tailnet_with_single_use_key(store, Some(UserId(99))).await;
+        let store = &net.plugins().store;
+        let generation = store.generation().await.unwrap();
+
+        net.register(input(1, 1, Some("k"))).await.unwrap_err();
+        assert!(!key_is_used(&net).await);
+        assert!(store.list_nodes().await.unwrap().is_empty());
+        assert_eq!(store.generation().await.unwrap(), generation);
+    }
+}
+
+/// Asking only whether a request would be authorized spends a key when
+/// the answer is yes and changes nothing otherwise.
+#[tokio::test]
+async fn authenticating_alone_keeps_only_what_an_authorized_request_wrote() {
+    let [store, _] = both_stores();
+    let net = tailnet_with_single_use_key(store, None).await;
+    assert!(matches!(
+        net.authenticate(&request(Some("k"))).await.unwrap(),
+        AuthDecision::Authorized(_)
+    ));
+    assert!(key_is_used(&net).await);
+    assert!(matches!(
+        net.authenticate(&request(Some("k"))).await.unwrap(),
+        AuthDecision::Denied { .. }
+    ));
+}
+
+/// Every committed change a client can see moves the generation the
+/// store keeps; operations that change nothing leave it alone.
+#[tokio::test]
+async fn visible_changes_move_the_stored_generation() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        }));
+        plugins.policy = Some(Arc::new(WordPolicy::default()));
+        let net = Tailnet::new(plugins);
+        let mut last = store.generation().await.unwrap();
+        let mut moved = async |what: &str, expected: bool| {
+            let now = store.generation().await.unwrap();
+            assert_eq!(now > last, expected, "{what}: {last} then {now}");
+            last = now;
+        };
+
+        let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        moved("a registration", true).await;
+        let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+        moved("a second registration", true).await;
+        net.register(input(3, 3, Some("bad"))).await.unwrap();
+        moved("a denied registration", false).await;
+        net.register(input(3, 3, None)).await.unwrap();
+        moved("a registration left waiting for a login", false).await;
+        let rotation = RegisterInput {
+            old_node_key: Some(a.node_key),
+            ..input(1, 9, None)
+        };
+        authorized(net.register(rotation).await.unwrap());
+        moved("a node key rotation", true).await;
+
+        let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], 1));
+        net.update_endpoints(a.id, None, vec![endpoint], None)
+            .await
+            .unwrap();
+        moved("new endpoints", true).await;
+        net.update_endpoints(a.id, None, vec![endpoint], None)
+            .await
+            .unwrap();
+        moved("the same endpoints again", false).await;
+
+        net.set_policy("closed").await.unwrap();
+        moved("a policy change", true).await;
+        net.set_policy("ajar").await.unwrap_err();
+        moved("a refused policy", false).await;
+
+        assert!(net.delete_node(a.id).await.unwrap());
+        moved("a deleted node", true).await;
+        assert!(!net.delete_node(a.id).await.unwrap());
+        moved("deleting a node that is gone", false).await;
+        let logout = RegisterInput {
+            expiry: Some(SystemTime::UNIX_EPOCH),
+            ..input(2, 2, None)
+        };
+        assert_eq!(
+            net.register(logout.clone()).await.unwrap(),
+            RegisterOutcome::LoggedOut
+        );
+        moved("a logout", true).await;
+        net.register(logout).await.unwrap();
+        moved("a logout of a node that is gone", false).await;
+        assert!(store.get_node(b.id).await.unwrap().is_none());
+    }
+}
+
+/// The store's policy is the one in force: an operation is judged by it
+/// even if the engine was never handed it, as when the change that
+/// stored it has not got that far yet.
+#[tokio::test]
+async fn an_operation_is_judged_by_the_stored_policy() {
+    for store in both_stores() {
+        let net = tailnet_with_single_use_key(Arc::clone(&store), None).await;
+        net.load_policy().await.unwrap();
+        store.set_policy(Some("closed")).await.unwrap();
+        assert_eq!(
+            net.register(input(1, 1, Some("k"))).await.unwrap(),
+            RegisterOutcome::Denied {
+                reason: "tag:ci is not defined".into()
+            }
+        );
+        store.set_policy(Some("open")).await.unwrap();
+        authorized(net.register(input(1, 1, Some("k"))).await.unwrap());
+    }
+}
+
+/// A change that reaches the engine late does not put an older policy
+/// back over a newer one.
+#[tokio::test]
+async fn the_engine_never_goes_back_to_an_older_policy() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    net.set_policy("open").await.unwrap();
+    net.set_policy("closed").await.unwrap();
+    let engine = net.policy_engine().unwrap();
+    let tags = BTreeSet::from(["tag:ci".to_owned()]);
+    assert!(net.check_tags(&tags).is_err());
+
+    // The first change, arriving after the second.
+    net.give_engine(&net.ctx(), engine, 1, Some("open"))
+        .unwrap();
+    assert!(net.check_tags(&tags).is_err());
+    // A newer one is taken.
+    net.give_engine(&net.ctx(), engine, 3, Some("open"))
+        .unwrap();
+    assert!(net.check_tags(&tags).is_ok());
+}
+
+/// Policy changes made at once leave the engine enforcing the one the
+/// store kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_changes_at_once_leave_the_engine_and_the_store_agreeing() {
+    let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    store.create_user("alice").await.unwrap();
+    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+    let tags = BTreeSet::from(["tag:ci".to_owned()]);
+
+    for round in 0..50 {
+        let changes: Vec<_> = ["open", "closed", "open", "closed"]
+            .into_iter()
+            .map(|word| {
+                let net = net.clone();
+                tokio::spawn(async move { net.set_policy(word).await })
+            })
+            .collect();
+        for change in changes {
+            change.await.unwrap().unwrap();
+        }
+        let stored = store.policy().await.unwrap();
+        assert_eq!(
+            net.check_tags(&tags).is_err(),
+            stored.as_deref() == Some("closed"),
+            "round {round}: the store holds {stored:?}"
+        );
+    }
+}
+
+/// Registrations arriving together each get their own addresses and
+/// name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registrations_at_once_get_distinct_addresses() {
+    let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    }));
+    let net = Tailnet::new(plugins);
+
+    let registering: Vec<_> = (1..=40u8)
+        .map(|machine| {
+            let net = net.clone();
+            tokio::spawn(async move { net.register(named(machine, "web")).await })
+        })
+        .collect();
+    let mut nodes = Vec::new();
+    for registration in registering {
+        nodes.push(authorized(registration.await.unwrap().unwrap()));
+    }
+    let distinct = |values: Vec<String>| values.into_iter().collect::<BTreeSet<_>>().len();
+    assert_eq!(
+        distinct(nodes.iter().map(|n| format!("{:?}", n.ipv4)).collect()),
+        40
+    );
+    assert_eq!(
+        distinct(nodes.iter().map(|n| format!("{:?}", n.ipv6)).collect()),
+        40
+    );
+    assert_eq!(
+        distinct(nodes.iter().map(|n| n.given_name.clone()).collect()),
+        40
+    );
+}

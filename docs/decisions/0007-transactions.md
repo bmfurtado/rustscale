@@ -19,16 +19,20 @@ which hold only while there is one process.
   `Transaction`, which offers every store operation; `commit` makes them
   take effect together, and dropping it undoes them. A call that fails
   inside one leaves it usable. Transactions do not nest.
-- **Only the core begins and commits.** An operation is one transaction:
-  begin, run the steps, commit, then do the work that lives in memory
-  only (waking map streams, swapping the engine's compiled policy). That
-  work never runs for an operation that did not commit.
-- **Every plugin call takes a context first** (built, except that the
-  store in the context is not yet a transaction, which comes with the
-  core running operations in one, and with the differences listed
-  under "Where the context differs"). All traits get a base
-  context: the operation's request id, the time it runs at, and its
-  deadline. A plugin takes the time from there, so every step of one
+- **Only the core begins and commits** (built). An operation is one
+  transaction: begin, run the steps, commit, then do the work that lives
+  in memory only (waking map streams, swapping the engine's compiled
+  policy). That work never runs for an operation that did not commit.
+  Registering a node, completing a login, a node's own updates, removing
+  a node and setting the policy each run this way, so a registration
+  refused or failed at any step leaves nothing behind, a spent
+  single-use key included. The locks the core held around these are
+  gone: the transaction is what keeps two operations apart, and the
+  store refuses a second node on an address, as it does for a name.
+- **Every plugin call takes a context first** (built, with the
+  differences listed under "Where the context differs"). All traits get
+  a base context: the operation's request id, the time it runs at, and
+  its deadline. A plugin takes the time from there, so every step of one
   operation agrees on what "now" is; the core makes the context after
   any long wait, never before. Traits that may touch tailnet state get
   one that adds the open transaction and a snapshot of the policy, and
@@ -36,8 +40,10 @@ which hold only while there is one process.
   stateless. `PolicyEngine` and `DerpSource` get the base only: the
   policy engine stays pure because its context has nothing to do I/O
   with.
-- **Versions are counters the store keeps** (the counters are built; the
-  core does not use them yet), the same on every backend, not a feature
+- **Versions are counters the store keeps** (built; every operation
+  moves the generation, but map streams still wake on the in-memory
+  counter until netmaps are built per generation), the same on every
+  backend, not a feature
   of one database. The policy carries a version that goes up each time
   it is set or removed, so an operation can say which policy it was
   judged by, and the API v2 has its ETag. One tailnet generation goes up
@@ -77,10 +83,16 @@ maintainer agreed to them on 2026-12-26.
   nothing may wait on another service while a transaction is open; the
   core writes the user after the provider has answered.
 - **The state context asks the policy in force; it holds no snapshot.**
-  `check_tags` goes to the live engine, so a policy replaced mid-way
-  can have the provider and the core judge one registration by
-  different policies. The snapshot comes with operations running in one
-  transaction, which is when there is a policy version to pin (#37).
+  `check_tags` goes to the live engine. One operation is still judged
+  by one policy, because the engine cannot change under it: a policy
+  change stores the new text in its own transaction and hands it to the
+  engine after the commit, and it cannot commit while another operation
+  is open. An operation that begins between that commit and the
+  hand-over would see the older policy, so each operation that judges
+  by the policy first compares the stored policy version with the one
+  the engine was given, and hands the engine the stored policy if they
+  differ. The engine is never handed an older version than it has, so
+  two changes at once leave it with the one the store kept.
 
 ## How the stores implement transactions
 

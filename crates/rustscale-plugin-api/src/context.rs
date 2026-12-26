@@ -104,9 +104,9 @@ impl<'a> StateCtx<'a> {
     /// the moment of the call; see [`PolicyEngine::check_tags`]. Without
     /// a policy engine every tag is allowed.
     ///
-    /// The policy can be replaced before the operation finishes, so the
-    /// core may judge the same operation by a newer one.
-    // TODO(#37): judge the whole operation by one version of the policy.
+    /// When the store of this context is the operation's transaction,
+    /// the policy cannot change before the operation finishes: the core
+    /// judges the whole operation by this one.
     pub fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
         match self.policy {
             Some(policy) => policy.check_tags(self.base, tags),

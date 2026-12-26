@@ -86,10 +86,11 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn list_users(&self) -> PluginResult<Vec<User>>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the machine key is
-    /// already registered or another node has the given name.
+    /// already registered, or another node has the given name or one of
+    /// the addresses.
     async fn create_node(&self, node: NewNode) -> PluginResult<Node>;
     /// Fails with [`crate::PluginError::Conflict`] if another node has the
-    /// given name.
+    /// given name or one of the addresses.
     async fn update_node(&self, node: Node) -> PluginResult<()>;
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>>;
     async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>>;

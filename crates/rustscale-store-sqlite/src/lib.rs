@@ -231,6 +231,19 @@ fn name_taken(name: &str) -> PluginError {
     PluginError::Conflict(format!("another node is named {name:?}"))
 }
 
+fn is_address_violation(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, Some(message))
+            if f.code == rusqlite::ErrorCode::ConstraintViolation
+                && (message.contains("nodes.ipv4") || message.contains("nodes.ipv6"))
+    )
+}
+
+fn address_taken() -> PluginError {
+    PluginError::Conflict("another node has one of these addresses".into())
+}
+
 /// Rows of the `counters` table.
 const POLICY_VERSION: &str = "policy_version";
 const GENERATION: &str = "generation";
@@ -666,6 +679,7 @@ impl Store for SqliteStore {
                 Err(e) if is_given_name_violation(&e) => {
                     return Err(name_taken(&new.given_name));
                 }
+                Err(e) if is_address_violation(&e) => return Err(address_taken()),
                 Err(e) if is_unique_violation(&e) => {
                     return Err(PluginError::Conflict(format!(
                         "{} already registered",
@@ -727,6 +741,7 @@ impl Store for SqliteStore {
                 Ok(0) => Err(PluginError::NotFound(format!("node {}", node.id.0))),
                 Ok(_) => Ok(()),
                 Err(e) if is_given_name_violation(&e) => Err(name_taken(&node.given_name)),
+                Err(e) if is_address_violation(&e) => Err(address_taken()),
                 Err(e) if is_unique_violation(&e) => Err(PluginError::Conflict(format!(
                     "node {} cannot take these values: {e}",
                     node.id.0

@@ -298,6 +298,59 @@ pub async fn node_creation_validates_user_and_machine_key(store: &dyn Store) {
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
 }
 
+/// An address reaches one node, so no two nodes may hold one at the same
+/// time. Nodes without addresses do not clash with each other.
+pub async fn addresses_are_unique(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let v4 = |n: u8| Some(std::net::Ipv4Addr::new(100, 64, 0, n));
+    let v6 = |n: u16| {
+        Some(std::net::Ipv6Addr::new(
+            0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, n,
+        ))
+    };
+    let mut new = new_node(alice.id, 1);
+    (new.ipv4, new.ipv6) = (v4(1), v6(1));
+    let first = store.create_node(new).await.unwrap();
+
+    // Either address alone is a clash.
+    for (ipv4, ipv6) in [(v4(1), v6(2)), (v4(2), v6(1)), (v4(1), None), (None, v6(1))] {
+        let mut clash = new_node(alice.id, 2);
+        (clash.ipv4, clash.ipv6) = (ipv4, ipv6);
+        assert!(
+            matches!(
+                store.create_node(clash).await,
+                Err(PluginError::Conflict(_))
+            ),
+            "{ipv4:?} {ipv6:?}"
+        );
+    }
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+
+    let mut new = new_node(alice.id, 2);
+    (new.ipv4, new.ipv6) = (v4(2), v6(2));
+    let mut second = store.create_node(new).await.unwrap();
+    store.create_node(new_node(alice.id, 3)).await.unwrap();
+    store.create_node(new_node(alice.id, 4)).await.unwrap();
+
+    // Nor can an existing node move onto another's address.
+    second.ipv4 = first.ipv4;
+    assert!(matches!(
+        store.update_node(second.clone()).await,
+        Err(PluginError::Conflict(_))
+    ));
+    let stored = store.get_node(second.id).await.unwrap().unwrap();
+    assert_eq!(stored.ipv4, v4(2), "a refused update changes nothing");
+
+    // Keeping its own addresses is not a clash, and a deleted node's are
+    // free.
+    second.ipv4 = v4(2);
+    second.endpoints = vec!["192.0.2.1:1".parse().unwrap()];
+    store.update_node(second.clone()).await.unwrap();
+    store.delete_node(first.id).await.unwrap();
+    second.ipv4 = v4(1);
+    store.update_node(second).await.unwrap();
+}
+
 /// A given name is a node's DNS name, so no two nodes may hold one at the
 /// same time, however they came by it.
 pub async fn given_names_are_unique(store: &dyn Store) {

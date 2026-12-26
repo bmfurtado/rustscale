@@ -92,6 +92,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ) STRICT, WITHOUT ROWID;
     INSERT INTO counters (name, value)
         SELECT 'policy_version', 1 WHERE EXISTS (SELECT 1 FROM policy);",
+    // 6: no two nodes share an address. Until now only the server's own
+    // locking kept them apart.
+    "CREATE UNIQUE INDEX nodes_by_ipv4 ON nodes(ipv4) WHERE ipv4 IS NOT NULL;
+    CREATE UNIQUE INDEX nodes_by_ipv6 ON nodes(ipv6) WHERE ipv6 IS NOT NULL;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -297,6 +301,32 @@ mod tests {
         migrate(&mut conn, &MIGRATIONS[..4]).unwrap();
         migrate(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(version(&conn), None);
+    }
+
+    #[test]
+    fn nodes_from_before_unique_addresses_keep_theirs() {
+        let insert = |conn: &Connection, key: u8, ipv4: Option<&str>| {
+            conn.execute(
+                "INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, ipv4, \
+                 tags, endpoints, ephemeral, created_at) \
+                 VALUES (1, 'h', ?1, ?2, ?2, ?3, '[]', '[]', 0, 0)",
+                rusqlite::params![format!("h{key}"), [key; 32], ipv4],
+            )
+        };
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..5]).unwrap();
+        conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
+            .unwrap();
+        insert(&conn, 1, Some("100.64.0.1")).unwrap();
+        insert(&conn, 2, Some("100.64.0.2")).unwrap();
+        // Nodes without an address do not count as sharing one.
+        insert(&conn, 3, None).unwrap();
+        insert(&conn, 4, None).unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+
+        insert(&conn, 5, Some("100.64.0.1")).unwrap_err();
+        insert(&conn, 5, Some("100.64.0.3")).unwrap();
+        insert(&conn, 6, None).unwrap();
     }
 
     #[test]

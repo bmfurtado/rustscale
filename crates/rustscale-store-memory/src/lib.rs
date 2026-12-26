@@ -6,6 +6,7 @@
 //! call, so the copy cannot go stale.
 
 use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rustscale_plugin_api::{
@@ -200,6 +201,12 @@ impl Store for MemoryStore {
         if s.nodes.values().any(|n| n.given_name == new.given_name) {
             return Err(name_taken(&new.given_name));
         }
+        if s.nodes
+            .values()
+            .any(|n| shares_address(n, new.ipv4, new.ipv6))
+        {
+            return Err(address_taken());
+        }
         s.next_node += 1;
         let node = Node {
             id: NodeId(s.next_node),
@@ -227,6 +234,10 @@ impl Store for MemoryStore {
         let taken = |n: &Node| n.id != node.id && n.given_name == node.given_name;
         if s.nodes.contains_key(&node.id) && s.nodes.values().any(taken) {
             return Err(name_taken(&node.given_name));
+        }
+        let clash = |n: &Node| n.id != node.id && shares_address(n, node.ipv4, node.ipv6);
+        if s.nodes.contains_key(&node.id) && s.nodes.values().any(clash) {
+            return Err(address_taken());
         }
         match s.nodes.get_mut(&node.id) {
             Some(slot) => {
@@ -359,6 +370,14 @@ fn name_taken(name: &str) -> PluginError {
     PluginError::Conflict(format!("another node is named {name:?}"))
 }
 
+fn shares_address(node: &Node, ipv4: Option<Ipv4Addr>, ipv6: Option<Ipv6Addr>) -> bool {
+    (ipv4.is_some() && node.ipv4 == ipv4) || (ipv6.is_some() && node.ipv6 == ipv6)
+}
+
+fn address_taken() -> PluginError {
+    PluginError::Conflict("another node has one of these addresses".into())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -425,6 +444,11 @@ mod tests {
     #[tokio::test]
     async fn node_creation_validates_user_and_machine_key() {
         suite::node_creation_validates_user_and_machine_key(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn addresses_are_unique() {
+        suite::addresses_are_unique(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

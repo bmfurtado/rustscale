@@ -57,10 +57,9 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   a pre-auth key can only carry tags that `tagOwners` defines. This is
   checked when the key is created and again when it registers a node, so
   a key outlived by its tag registers nothing. The refused attempt does
-  not use up a single-use key: it works again if the tag comes back. The
-  one exception is a policy replaced in the instant between the key being
-  spent and the registration being stored; the registration is still
-  refused, and the administrator issues a new key. Tailscale also asks that
+  not use up a single-use key: it works again if the tag comes back. A
+  registration is one transaction (see `0007-transactions.md`), so this
+  holds whenever the refusal comes. Tailscale also asks that
   whoever creates the key owns the tag; rustscale has no such person yet,
   since every key is made by the administrator, who may apply any tag
   (#30). Without a policy nothing defines tags and none is refused.
