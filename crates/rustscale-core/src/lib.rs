@@ -111,7 +111,10 @@ pub enum CoreError {
     NoSuchRegistration,
     #[error("that node key belongs to another machine")]
     NodeKeyInUse,
-    #[error("the operation took too long and was abandoned; nothing was changed")]
+    /// Nothing the operation wrote to the store is kept. A login that
+    /// was waiting on it is over, as after any failed completion: the
+    /// client asks again and is handed a new login URL.
+    #[error("the operation took too long and was abandoned; what it stored was undone")]
     TimedOut,
 }
 
