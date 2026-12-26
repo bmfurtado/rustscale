@@ -112,7 +112,12 @@ fn label(url: &Url) -> String {
 /// that have the same id.
 #[derive(Debug)]
 pub struct UrlDerpSource {
-    http: reqwest::Client,
+    /// For https URLs. Uses the proxy the environment names
+    /// (`HTTPS_PROXY`), which carries TLS it cannot read or change.
+    https: reqwest::Client,
+    /// For plain http, which is this machine only: never through a proxy,
+    /// or the map would cross the network unauthenticated after all.
+    local: reqwest::Client,
     urls: Vec<Url>,
     /// The last map read from each URL.
     maps: RwLock<Vec<Option<DerpMap>>>,
@@ -126,16 +131,23 @@ impl UrlDerpSource {
             .iter()
             .map(|u| parse_url(u.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("rustscale/", env!("CARGO_PKG_VERSION")))
-            .timeout(FETCH_TIMEOUT)
-            // The map decides which relays every client trusts with its
-            // traffic. It comes from the configured place or not at all.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| ConfigError::Client(e.to_string()))?;
+        let client = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("rustscale/", env!("CARGO_PKG_VERSION")))
+                .timeout(FETCH_TIMEOUT)
+                // The map decides which relays every client trusts with
+                // its traffic. It comes from the configured place or not
+                // at all.
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .build()
+                .map_err(|e| ConfigError::Client(e.to_string()))
+        };
         Ok(Self {
-            http,
+            https: build(client())?,
+            local: build(client().no_proxy())?,
             maps: RwLock::new(vec![None; urls.len()]),
             urls,
         })
@@ -193,8 +205,11 @@ impl UrlDerpSource {
             // The error's own text repeats the full URL, query included.
             FetchError::Http(error_chain(&e.without_url()))
         };
-        let mut response = self
-            .http
+        let client = match url.scheme() {
+            "https" => &self.https,
+            _ => &self.local,
+        };
+        let mut response = client
             .get(url.clone())
             .header(reqwest::header::ACCEPT, "application/json")
             .send()

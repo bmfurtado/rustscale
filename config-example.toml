@@ -92,8 +92,9 @@ default = "allow-all"
 # controlplane.tailscale.com to read the list. A server with
 # `[[derp.regions]]` fetches nothing unless `urls` is set, and then
 # announces both. `urls = []` never fetches. URLs must be https, or http
-# on this machine. If a list cannot be read the server starts without it
-# and keeps trying.
+# on this machine. https fetches use the proxy named by HTTPS_PROXY, if
+# any; http ones never use a proxy. If a list cannot be read the server
+# starts without it and keeps trying.
 # urls = ["https://controlplane.tailscale.com/derpmap/default"]
 # How often the lists are fetched again: a whole number and s, m, h, d
 # or w, at least 1m. Connected nodes are told about changes at once.
