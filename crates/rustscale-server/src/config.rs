@@ -46,6 +46,11 @@ pub struct Config {
     pub oidc: Option<OidcConfig>,
     #[serde(default)]
     pub policy: PolicyConfig,
+    /// How long one operation (a registration, a policy change, ...) may
+    /// take before it is abandoned and undone, so that a stuck one
+    /// cannot stall the others.
+    #[serde(default = "default_operation_timeout", deserialize_with = "duration")]
+    pub operation_timeout: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -445,6 +450,10 @@ fn default_noise_key_path() -> PathBuf {
     PathBuf::from("/var/lib/rustscale/noise_private.key")
 }
 
+fn default_operation_timeout() -> Duration {
+    rustscale_core::CoreConfig::DEFAULT_OPERATION_TIMEOUT
+}
+
 fn default_admin_socket() -> PathBuf {
     PathBuf::from(DEFAULT_ADMIN_SOCKET)
 }
@@ -482,6 +491,10 @@ impl Config {
         config.prefixes.validate()?;
         config.dns.validate(&config.server_url)?;
         config.derp.validate()?;
+        anyhow::ensure!(
+            !config.operation_timeout.is_zero(),
+            "operation_timeout must be longer than 0"
+        );
         Ok(config)
     }
 
@@ -516,6 +529,23 @@ mod tests {
         assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
         assert_eq!(cfg.node.expiry.0, Some(Duration::from_secs(180 * 86_400)));
         assert_eq!(cfg.oidc, None);
+        assert_eq!(cfg.operation_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn operation_timeout_is_a_duration_longer_than_zero() {
+        let with = |value: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://rs.example.com\"\noperation_timeout = {value}"
+            ))
+        };
+        assert_eq!(
+            with("\"30s\"").unwrap().operation_timeout,
+            Duration::from_secs(30)
+        );
+        assert!(with("\"0s\"").is_err());
+        assert!(with("\"soon\"").is_err());
+        assert!(with("30").is_err());
     }
 
     #[test]
