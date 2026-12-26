@@ -25,6 +25,8 @@ struct State {
     nodes: BTreeMap<NodeId, Node>,
     auth_keys: BTreeMap<AuthKeyId, AuthKey>,
     policy: Option<String>,
+    policy_version: u64,
+    generation: u64,
 }
 
 type Gate = tokio::sync::Mutex<()>;
@@ -320,8 +322,24 @@ impl Store for MemoryStore {
     }
 
     async fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
-        self.lock().await.policy = text.map(str::to_owned);
+        let mut s = self.lock().await;
+        s.policy = text.map(str::to_owned);
+        s.policy_version += 1;
         Ok(())
+    }
+
+    async fn policy_version(&self) -> PluginResult<u64> {
+        Ok(self.lock().await.policy_version)
+    }
+
+    async fn generation(&self) -> PluginResult<u64> {
+        Ok(self.lock().await.generation)
+    }
+
+    async fn bump_generation(&self) -> PluginResult<u64> {
+        let mut s = self.lock().await;
+        s.generation += 1;
+        Ok(s.generation)
     }
 }
 
@@ -352,6 +370,21 @@ mod tests {
     #[tokio::test]
     async fn policy_text_is_kept_verbatim() {
         suite::policy_text_is_kept_verbatim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn policy_version_counts_every_change() {
+        suite::policy_version_counts_every_change(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn generation_only_goes_up() {
+        suite::generation_only_goes_up(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn versions_follow_their_transaction() {
+        suite::versions_follow_their_transaction(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

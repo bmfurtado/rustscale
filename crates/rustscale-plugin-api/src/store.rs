@@ -112,6 +112,21 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn policy(&self) -> PluginResult<Option<String>>;
     /// Replaces the policy file; `None` goes back to having no policy.
     async fn set_policy(&self, text: Option<&str>) -> PluginResult<()>;
+    /// How many times [`Store::set_policy`] has taken effect: 0 until the
+    /// first, and one more with each, removals included. It names the
+    /// policy something was judged by, and tells a writer whether the
+    /// policy changed since they read it.
+    async fn policy_version(&self) -> PluginResult<u64>;
+
+    /// The tailnet generation: a counter that only goes up, 0 in a new
+    /// store. Whoever makes a change that clients can see bumps it as
+    /// part of that change, so everything built from the state of one
+    /// generation is the same.
+    async fn generation(&self) -> PluginResult<u64>;
+    /// Move to the next generation and return it. Inside a transaction
+    /// the new generation takes effect with the transaction's other
+    /// changes, or not at all.
+    async fn bump_generation(&self) -> PluginResult<u64>;
 }
 
 /// An open transaction: everything a [`Store`] does, applied together by

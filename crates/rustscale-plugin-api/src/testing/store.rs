@@ -692,3 +692,58 @@ pub async fn abandoned_calls_leave_no_trace(store: &dyn Store) {
     kept.sort();
     assert_eq!(names, kept);
 }
+
+/// The policy version starts at 0 and goes up by one each time the
+/// policy is set, removals and repeats included.
+pub async fn policy_version_counts_every_change(store: &dyn Store) {
+    assert_eq!(store.policy_version().await.unwrap(), 0);
+    store.set_policy(Some("{}")).await.unwrap();
+    assert_eq!(store.policy_version().await.unwrap(), 1);
+    store.set_policy(Some("{}")).await.unwrap();
+    assert_eq!(store.policy_version().await.unwrap(), 2);
+    store.set_policy(None).await.unwrap();
+    assert_eq!(store.policy_version().await.unwrap(), 3);
+    // Removing the policy does not start the count again.
+    store.set_policy(Some("{}")).await.unwrap();
+    assert_eq!(store.policy_version().await.unwrap(), 4);
+    // Nothing else moves it.
+    store.create_user("alice").await.unwrap();
+    store.bump_generation().await.unwrap();
+    assert_eq!(store.policy_version().await.unwrap(), 4);
+}
+
+/// The generation starts at 0 and moves only when asked to.
+pub async fn generation_only_goes_up(store: &dyn Store) {
+    assert_eq!(store.generation().await.unwrap(), 0);
+    assert_eq!(store.bump_generation().await.unwrap(), 1);
+    assert_eq!(store.bump_generation().await.unwrap(), 2);
+    assert_eq!(store.generation().await.unwrap(), 2);
+    let alice = store.create_user("alice").await.unwrap();
+    store.create_node(new_node(alice.id, 1)).await.unwrap();
+    store.set_policy(Some("{}")).await.unwrap();
+    assert_eq!(store.generation().await.unwrap(), 2);
+}
+
+/// Both counters move with the transaction that moved them: seen inside
+/// it at once, outside only after commit, and never if it is dropped.
+pub async fn versions_follow_their_transaction(store: &dyn Store) {
+    store.set_policy(Some("first")).await.unwrap();
+    store.bump_generation().await.unwrap();
+
+    let tx = store.begin().await.unwrap();
+    tx.set_policy(Some("dropped")).await.unwrap();
+    assert_eq!(tx.bump_generation().await.unwrap(), 2);
+    assert_eq!(tx.policy_version().await.unwrap(), 2);
+    assert_eq!(tx.generation().await.unwrap(), 2);
+    drop(tx);
+    assert_eq!(store.policy_version().await.unwrap(), 1);
+    assert_eq!(store.generation().await.unwrap(), 1);
+
+    let tx = store.begin().await.unwrap();
+    tx.set_policy(Some("kept")).await.unwrap();
+    assert_eq!(tx.bump_generation().await.unwrap(), 2);
+    tx.commit().await.unwrap();
+    assert_eq!(store.policy_version().await.unwrap(), 2);
+    assert_eq!(store.generation().await.unwrap(), 2);
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some("kept"));
+}
