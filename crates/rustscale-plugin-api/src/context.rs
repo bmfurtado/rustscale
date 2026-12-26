@@ -1,0 +1,124 @@
+//! What the core hands a plugin with every call.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::time::{Instant, SystemTime};
+
+use crate::{PluginResult, PolicyEngine, Store};
+
+/// Names one operation of the core in logs, across every plugin it calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestId(pub u64);
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:08x}", self.0)
+    }
+}
+
+/// The context every plugin call gets: which operation the call belongs
+/// to, what time that operation runs at, and when it has to be done.
+///
+/// A plugin takes the time from here and not from the system clock, so
+/// that every step of one operation agrees on what "now" is. That only
+/// holds while operations are short: whoever makes a context makes it
+/// after any long wait, never before, or expiry would be judged by a
+/// time that has passed.
+#[derive(Debug, Clone)]
+pub struct Ctx {
+    request: RequestId,
+    now: SystemTime,
+    deadline: Option<Instant>,
+}
+
+impl Ctx {
+    /// The context of an operation that starts now and has no deadline.
+    pub fn start(request: RequestId) -> Self {
+        Self {
+            request,
+            now: SystemTime::now(),
+            deadline: None,
+        }
+    }
+
+    /// The same operation at another time.
+    pub fn at(mut self, now: SystemTime) -> Self {
+        self.now = now;
+        self
+    }
+
+    /// The same operation, to be done by `deadline`.
+    pub fn until(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    /// The time the operation runs at.
+    pub fn now(&self) -> SystemTime {
+        self.now
+    }
+
+    /// When the caller stops waiting, if it does. Work that cannot be
+    /// done by then is better given up.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+}
+
+/// The context of a call that may read or change tailnet state.
+///
+/// It carries the store the call must use, so a plugin keeps no handle to
+/// the store of its own. When the core runs an operation in a
+/// transaction, this store is that transaction: what the plugin writes
+/// takes effect only if the whole operation does.
+#[derive(Clone, Copy)]
+pub struct StateCtx<'a> {
+    base: &'a Ctx,
+    store: &'a dyn Store,
+    policy: Option<&'a dyn PolicyEngine>,
+}
+
+impl<'a> StateCtx<'a> {
+    pub fn new(base: &'a Ctx, store: &'a dyn Store, policy: Option<&'a dyn PolicyEngine>) -> Self {
+        Self {
+            base,
+            store,
+            policy,
+        }
+    }
+
+    pub fn base(&self) -> &'a Ctx {
+        self.base
+    }
+
+    /// The store to use for this call.
+    pub fn store(&self) -> &'a dyn Store {
+        self.store
+    }
+
+    /// Whether a node may be given `tags` under the policy in force at
+    /// the moment of the call; see [`PolicyEngine::check_tags`]. Without
+    /// a policy engine every tag is allowed.
+    ///
+    /// The policy can be replaced before the operation finishes, so the
+    /// core may judge the same operation by a newer one.
+    // TODO(#37): judge the whole operation by one version of the policy.
+    pub fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+        match self.policy {
+            Some(policy) => policy.check_tags(self.base, tags),
+            None => Ok(()),
+        }
+    }
+}
+
+impl fmt::Debug for StateCtx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateCtx")
+            .field("base", self.base)
+            .finish_non_exhaustive()
+    }
+}

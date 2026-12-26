@@ -267,25 +267,29 @@ async fn userinfo(State(idp): State<Idp>, headers: HeaderMap) -> (StatusCode, Js
 async fn a_registration_has_one_login_in_progress_however_often_it_starts() {
     let idp = Idp::start().await;
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
-    let first = oidc.begin(&registration(1)).await.unwrap();
-    let mut latest = oidc.begin(&registration(1)).await.unwrap();
+    let first = oidc.begin(&ctx(), &registration(1)).await.unwrap();
+    let mut latest = oidc.begin(&ctx(), &registration(1)).await.unwrap();
     for _ in 0..10_001 {
-        latest = oidc.begin(&registration(1)).await.unwrap();
+        latest = oidc.begin(&ctx(), &registration(1)).await.unwrap();
     }
 
     // Reloading the login URL did not use up the logins of others.
-    let other = oidc.begin(&registration(2)).await.unwrap();
+    let other = oidc.begin(&ctx(), &registration(2)).await.unwrap();
     let code = idp.authorize(&other, "bob", Tamper::default());
-    identity(oidc.finish(callback(&other, &code)).await.unwrap());
+    identity(oidc.finish(&ctx(), callback(&other, &code)).await.unwrap());
 
     // Only the newest start for a registration can be finished.
     let code = idp.authorize(&first, "alice", Tamper::default());
     assert_denied(
-        oidc.finish(callback(&first, &code)).await.unwrap(),
+        oidc.finish(&ctx(), callback(&first, &code)).await.unwrap(),
         "superseded login",
     );
     let code = idp.authorize(&latest, "alice", Tamper::default());
-    identity(oidc.finish(callback(&latest, &code)).await.unwrap());
+    identity(oidc.finish(&ctx(), callback(&latest, &code)).await.unwrap());
+}
+
+fn ctx() -> Ctx {
+    Ctx::start(rustscale_plugin_api::RequestId(0))
 }
 
 fn registration(n: u8) -> RegistrationId {
@@ -303,9 +307,9 @@ fn callback(start: &LoginStart, code: &str) -> LoginCallback {
 
 /// A whole login as `sub`, with the provider misbehaving as `tamper` says.
 async fn login(oidc: &OidcLogin, idp: &Idp, sub: &str, tamper: Tamper) -> LoginOutcome {
-    let start = oidc.begin(&registration(1)).await.unwrap();
+    let start = oidc.begin(&ctx(), &registration(1)).await.unwrap();
     let code = idp.authorize(&start, sub, tamper);
-    oidc.finish(callback(&start, &code)).await.unwrap()
+    oidc.finish(&ctx(), callback(&start, &code)).await.unwrap()
 }
 
 fn identity(outcome: LoginOutcome) -> Identity {
@@ -338,7 +342,7 @@ async fn login_yields_the_users_identity() {
         .insert("prompt".into(), "select_account".into());
     let oidc = OidcLogin::discover(config).await.unwrap();
 
-    let start = oidc.begin(&registration(5)).await.unwrap();
+    let start = oidc.begin(&ctx(), &registration(5)).await.unwrap();
     let url = reqwest::Url::parse(&start.url).unwrap();
     assert!(
         start
@@ -356,7 +360,7 @@ async fn login_yields_the_users_identity() {
     assert!(!format!("{start:?}").contains(&start.browser_secret));
 
     let code = idp.authorize(&start, "alice", Tamper::default());
-    let outcome = oidc.finish(callback(&start, &code)).await.unwrap();
+    let outcome = oidc.finish(&ctx(), callback(&start, &code)).await.unwrap();
     let LoginOutcome::Authenticated {
         registration: for_registration,
         identity,
@@ -382,20 +386,20 @@ async fn login_yields_the_users_identity() {
 async fn each_login_can_be_finished_once_and_only_if_it_was_started() {
     let idp = Idp::start().await;
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
-    let start = oidc.begin(&registration(1)).await.unwrap();
+    let start = oidc.begin(&ctx(), &registration(1)).await.unwrap();
     let code = idp.authorize(&start, "alice", Tamper::default());
-    identity(oidc.finish(callback(&start, &code)).await.unwrap());
+    identity(oidc.finish(&ctx(), callback(&start, &code)).await.unwrap());
 
     // Replaying the callback, even with a fresh code, does nothing.
     let again = idp.authorize(&start, "alice", Tamper::default());
     assert_denied(
-        oidc.finish(callback(&start, &again)).await.unwrap(),
+        oidc.finish(&ctx(), callback(&start, &again)).await.unwrap(),
         "replayed state",
     );
 
     let mut forged = callback(&start, &again);
     forged.state = "0".repeat(64);
-    assert_denied(oidc.finish(forged).await.unwrap(), "unknown state");
+    assert_denied(oidc.finish(&ctx(), forged).await.unwrap(), "unknown state");
 }
 
 #[tokio::test]
@@ -405,25 +409,28 @@ async fn only_the_browser_that_started_a_login_can_finish_it() {
 
     // An attacker completes a login as themselves and sends the victim
     // the callback link: the victim's browser has no secret for it.
-    let start = oidc.begin(&registration(1)).await.unwrap();
+    let start = oidc.begin(&ctx(), &registration(1)).await.unwrap();
     let code = idp.authorize(&start, "mallory", Tamper::default());
     let mut link = callback(&start, &code);
     link.browser_secret = None;
-    assert_denied(oidc.finish(link).await.unwrap(), "no browser secret");
+    assert_denied(
+        oidc.finish(&ctx(), link).await.unwrap(),
+        "no browser secret",
+    );
     // The attempt spent the login: the right browser cannot finish it either.
     assert_denied(
-        oidc.finish(callback(&start, &code)).await.unwrap(),
+        oidc.finish(&ctx(), callback(&start, &code)).await.unwrap(),
         "spent state",
     );
 
     // A secret from another login of the same browser does not fit.
-    let first = oidc.begin(&registration(1)).await.unwrap();
-    let second = oidc.begin(&registration(2)).await.unwrap();
+    let first = oidc.begin(&ctx(), &registration(1)).await.unwrap();
+    let second = oidc.begin(&ctx(), &registration(2)).await.unwrap();
     let code = idp.authorize(&first, "alice", Tamper::default());
     let mut crossed = callback(&first, &code);
     crossed.browser_secret = Some(second.browser_secret.clone());
     assert_denied(
-        oidc.finish(crossed).await.unwrap(),
+        oidc.finish(&ctx(), crossed).await.unwrap(),
         "another login's secret",
     );
 }
@@ -478,20 +485,23 @@ async fn provider_errors_and_missing_codes_are_refused() {
     let idp = Idp::start().await;
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
 
-    let start = oidc.begin(&registration(1)).await.unwrap();
+    let start = oidc.begin(&ctx(), &registration(1)).await.unwrap();
     let mut refused = callback(&start, "unused");
     refused.code = None;
     refused.error = Some("access_denied".into());
-    assert_denied(oidc.finish(refused).await.unwrap(), "provider error");
+    assert_denied(
+        oidc.finish(&ctx(), refused).await.unwrap(),
+        "provider error",
+    );
 
-    let start = oidc.begin(&registration(1)).await.unwrap();
+    let start = oidc.begin(&ctx(), &registration(1)).await.unwrap();
     let mut empty = callback(&start, "unused");
     empty.code = None;
-    assert_denied(oidc.finish(empty).await.unwrap(), "no code");
+    assert_denied(oidc.finish(&ctx(), empty).await.unwrap(), "no code");
 
-    let start = oidc.begin(&registration(1)).await.unwrap();
+    let start = oidc.begin(&ctx(), &registration(1)).await.unwrap();
     assert_denied(
-        oidc.finish(callback(&start, "code-never-issued"))
+        oidc.finish(&ctx(), callback(&start, "code-never-issued"))
             .await
             .unwrap(),
         "unknown code",

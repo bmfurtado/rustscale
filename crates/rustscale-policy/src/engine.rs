@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
-use rustscale_plugin_api::{PluginError, PluginResult, PolicyEngine, TailnetView};
+use rustscale_plugin_api::{Ctx, PluginError, PluginResult, PolicyEngine, TailnetView};
 use rustscale_types::{FilterRule, NodeId};
 
 use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Tailnet};
@@ -144,17 +144,17 @@ impl PolicyEngine for AclPolicyEngine {
         "acl"
     }
 
-    fn check(&self, text: &str) -> PluginResult<()> {
+    fn check(&self, _ctx: &Ctx, text: &str) -> PluginResult<()> {
         parse(text).map(drop)
     }
 
-    fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
+    fn set_policy(&self, _ctx: &Ctx, text: Option<&str>) -> PluginResult<()> {
         let policy = text.map(parse).transpose()?.map(Arc::new);
         *self.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
         Ok(())
     }
 
-    fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(&self, _ctx: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()> {
         // Without a policy nothing defines tags, so nothing refuses one.
         let Some(policy) = self
             .policy
@@ -175,7 +175,12 @@ impl PolicyEngine for AclPolicyEngine {
         }
     }
 
-    fn filter_for(&self, view: TailnetView<'_>, node: NodeId) -> PluginResult<Vec<FilterRule>> {
+    fn filter_for(
+        &self,
+        _ctx: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<FilterRule>> {
         Ok(match self.evaluation(view) {
             Some(evaluation) => evaluation.filter(node.0).to_vec(),
             None => match self.default {
@@ -185,7 +190,12 @@ impl PolicyEngine for AclPolicyEngine {
         })
     }
 
-    fn visible_peers(&self, view: TailnetView<'_>, node: NodeId) -> PluginResult<Vec<NodeId>> {
+    fn visible_peers(
+        &self,
+        _ctx: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<NodeId>> {
         Ok(match self.evaluation(view) {
             Some(evaluation) => evaluation.peers(node.0).map(NodeId).collect(),
             None => match self.default {
@@ -208,6 +218,10 @@ mod tests {
     use rustscale_types::{MachineKey, Node, NodeKey, User, UserId};
 
     use super::*;
+
+    fn ctx() -> Ctx {
+        Ctx::start(rustscale_plugin_api::RequestId(0))
+    }
 
     fn node(id: u8, user: u64, tags: &[&str]) -> Node {
         Node {
@@ -245,12 +259,12 @@ mod tests {
     }"#;
 
     fn peers(engine: &AclPolicyEngine, view: TailnetView<'_>, node: u64) -> Vec<u64> {
-        let peers = engine.visible_peers(view, NodeId(node)).unwrap();
+        let peers = engine.visible_peers(&ctx(), view, NodeId(node)).unwrap();
         peers.into_iter().map(|id| id.0).collect()
     }
 
     fn sources(engine: &AclPolicyEngine, view: TailnetView<'_>, node: u64) -> Vec<Vec<String>> {
-        let rules = engine.filter_for(view, NodeId(node)).unwrap();
+        let rules = engine.filter_for(&ctx(), view, NodeId(node)).unwrap();
         rules.into_iter().map(|rule| rule.src_ips).collect()
     }
 
@@ -264,14 +278,14 @@ mod tests {
         let engine = AclPolicyEngine::new();
         assert_eq!(peers(&engine, view, 2), [1, 3]);
         assert_eq!(
-            engine.filter_for(view, NodeId(2)).unwrap(),
+            engine.filter_for(&ctx(), view, NodeId(2)).unwrap(),
             [FilterRule::allow_all()]
         );
 
         // The same again after a policy was set and then removed.
-        engine.set_policy(Some(POLICY)).unwrap();
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
         assert!(peers(&engine, view, 2).is_empty());
-        engine.set_policy(None).unwrap();
+        engine.set_policy(&ctx(), None).unwrap();
         assert_eq!(peers(&engine, view, 2), [1, 3]);
     }
 
@@ -284,10 +298,15 @@ mod tests {
         };
         let engine = AclPolicyEngine::with_default(DefaultPolicy::DenyAll);
         assert!(peers(&engine, view, 3).is_empty());
-        assert!(engine.filter_for(view, NodeId(3)).unwrap().is_empty());
+        assert!(
+            engine
+                .filter_for(&ctx(), view, NodeId(3))
+                .unwrap()
+                .is_empty()
+        );
 
         // A policy is enforced as written, not narrowed by the default.
-        engine.set_policy(Some(POLICY)).unwrap();
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
         assert_eq!(peers(&engine, view, 3), [1]);
         assert_eq!(
             sources(&engine, view, 3),
@@ -295,10 +314,10 @@ mod tests {
         );
 
         // A refused policy does not bring the default back either.
-        assert!(engine.set_policy(Some("{")).is_err());
+        assert!(engine.set_policy(&ctx(), Some("{")).is_err());
         assert_eq!(peers(&engine, view, 3), [1]);
 
-        engine.set_policy(None).unwrap();
+        engine.set_policy(&ctx(), None).unwrap();
         assert!(peers(&engine, view, 3).is_empty());
     }
 
@@ -309,13 +328,13 @@ mod tests {
         };
         let engine = AclPolicyEngine::with_default(DefaultPolicy::DenyAll);
         // No policy defines tags, so none is refused, whatever the default.
-        engine.check_tags(&tags(&["tag:anything"])).unwrap();
+        engine.check_tags(&ctx(), &tags(&["tag:anything"])).unwrap();
 
-        engine.set_policy(Some(POLICY)).unwrap();
-        engine.check_tags(&tags(&[])).unwrap();
-        engine.check_tags(&tags(&["tag:web"])).unwrap();
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
+        engine.check_tags(&ctx(), &tags(&[])).unwrap();
+        engine.check_tags(&ctx(), &tags(&["tag:web"])).unwrap();
         let err = engine
-            .check_tags(&tags(&["tag:web", "tag:db"]))
+            .check_tags(&ctx(), &tags(&["tag:web", "tag:db"]))
             .unwrap_err();
         assert!(
             matches!(&err, PluginError::Invalid(m) if m == "tag:db is not defined in the policy's tagOwners"),
@@ -324,10 +343,10 @@ mod tests {
 
         // The answer follows the policy as it is replaced.
         engine
-            .set_policy(Some(r#"{"tagOwners": {"tag:db": []}, "acls": []}"#))
+            .set_policy(&ctx(), Some(r#"{"tagOwners": {"tag:db": []}, "acls": []}"#))
             .unwrap();
-        engine.check_tags(&tags(&["tag:db"])).unwrap();
-        assert!(engine.check_tags(&tags(&["tag:web"])).is_err());
+        engine.check_tags(&ctx(), &tags(&["tag:db"])).unwrap();
+        assert!(engine.check_tags(&ctx(), &tags(&["tag:web"])).is_err());
     }
 
     #[test]
@@ -341,7 +360,7 @@ mod tests {
             nodes: &nodes,
         };
         let engine = AclPolicyEngine::new();
-        engine.set_policy(Some(POLICY)).unwrap();
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
 
         assert_eq!(
             sources(&engine, view, 3),
@@ -380,7 +399,7 @@ mod tests {
             nodes: &nodes,
         };
         let engine = AclPolicyEngine::new();
-        engine.set_policy(Some(POLICY)).unwrap();
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
         assert_eq!(peers(&engine, view, 3), [2]);
         assert!(peers(&engine, view, 1).is_empty());
     }
@@ -405,7 +424,7 @@ mod tests {
             nodes: &nodes,
         };
         let engine = AclPolicyEngine::new();
-        engine.set_policy(Some(policy)).unwrap();
+        engine.set_policy(&ctx(), Some(policy)).unwrap();
         // The local user keeps the rule; the login gains nothing from it.
         assert_eq!(peers(&engine, view, 3), [1]);
         assert!(peers(&engine, view, 2).is_empty());
@@ -416,7 +435,7 @@ mod tests {
         let users = users();
         let before = [node(1, 1, &[]), node(3, 1, &["tag:web"])];
         let engine = AclPolicyEngine::new();
-        engine.set_policy(Some(POLICY)).unwrap();
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
         let view = TailnetView {
             users: &users,
             nodes: &before,
@@ -456,7 +475,10 @@ mod tests {
 
         // The policy is replaced while the tailnet stays the same.
         engine
-            .set_policy(Some(r#"{"tagOwners": {"tag:web": []}, "acls": []}"#))
+            .set_policy(
+                &ctx(),
+                Some(r#"{"tagOwners": {"tag:web": []}, "acls": []}"#),
+            )
             .unwrap();
         assert!(peers(&engine, view, 3).is_empty());
     }
@@ -469,20 +491,23 @@ mod tests {
             nodes: &nodes,
         };
         let engine = AclPolicyEngine::new();
-        engine.set_policy(Some(POLICY)).unwrap();
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
 
         for bad in [
             "{",
             r#"{"acls": [{"action": "deny"}]}"#,
             r#"{"grants": [{}]}"#,
         ] {
-            assert!(matches!(engine.check(bad), Err(PluginError::Invalid(_))));
             assert!(matches!(
-                engine.set_policy(Some(bad)),
+                engine.check(&ctx(), bad),
+                Err(PluginError::Invalid(_))
+            ));
+            assert!(matches!(
+                engine.set_policy(&ctx(), Some(bad)),
                 Err(PluginError::Invalid(_))
             ));
             assert_eq!(peers(&engine, view, 3), [1], "{bad}");
         }
-        assert!(engine.check(POLICY).is_ok());
+        assert!(engine.check(&ctx(), POLICY).is_ok());
     }
 }

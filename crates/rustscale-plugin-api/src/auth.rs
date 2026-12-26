@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use rustscale_types::{MachineKey, NodeKey, UserId, UserProfile};
 
-use crate::{PluginResult, async_trait};
+use crate::{Ctx, PluginResult, StateCtx, async_trait};
 
 /// What a client presents when it registers or re-registers.
 #[derive(Debug, Clone)]
@@ -61,7 +61,13 @@ pub trait AuthProvider: Send + Sync + std::fmt::Debug {
     /// Short identifier used in config and logs, e.g. `"preauth"`, `"oidc"`.
     fn name(&self) -> &'static str;
 
-    async fn authenticate(&self, request: &RegistrationRequest) -> PluginResult<AuthDecision>;
+    /// Decide on `request`, reading and writing tailnet state only
+    /// through `ctx`.
+    async fn authenticate(
+        &self,
+        ctx: &StateCtx<'_>,
+        request: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision>;
 }
 
 /// Names a registration that waits for someone to log in or approve it.
@@ -172,15 +178,17 @@ pub enum LoginOutcome {
 /// The core owns the registrations waiting for a login and the front end
 /// owns the HTTP routes, so an implementation only talks to its provider:
 /// it never sees the client's request and cannot admit a node by itself.
+/// Because it calls another service it gets no access to tailnet state:
+/// nothing may wait on a provider while a transaction is open.
 #[async_trait]
 pub trait InteractiveAuth: Send + Sync + fmt::Debug {
     /// Short identifier used in config and logs, e.g. `"oidc"`.
     fn name(&self) -> &'static str;
 
     /// Start a login for `registration`.
-    async fn begin(&self, registration: &RegistrationId) -> PluginResult<LoginStart>;
+    async fn begin(&self, ctx: &Ctx, registration: &RegistrationId) -> PluginResult<LoginStart>;
 
     /// Finish the login the callback belongs to. Each login can be
     /// finished once; a replayed or unknown `state` is `Denied`.
-    async fn finish(&self, callback: LoginCallback) -> PluginResult<LoginOutcome>;
+    async fn finish(&self, ctx: &Ctx, callback: LoginCallback) -> PluginResult<LoginOutcome>;
 }

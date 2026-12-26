@@ -6,12 +6,11 @@
 //! there is nothing to brute-force that a slow hash would protect.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use rustscale_plugin_api::{
-    AuthDecision, AuthProvider, Grant, NewAuthKey, PluginError, PluginResult, PolicyEngine,
-    RegistrationRequest, Store, async_trait,
+    AuthDecision, AuthProvider, Grant, NewAuthKey, PluginError, PluginResult, RegistrationRequest,
+    StateCtx, Store, async_trait,
 };
 use rustscale_types::{AuthKey, UserId};
 use sha2::{Digest, Sha256};
@@ -53,30 +52,14 @@ pub async fn create_key(
     Ok((format!("{KEY_PREFIX}{prefix}-{secret}"), record))
 }
 
-/// The pre-auth key [`AuthProvider`].
-#[derive(Debug, Clone)]
-pub struct PreAuthKeys {
-    store: Arc<dyn Store>,
-    policy: Option<Arc<dyn PolicyEngine>>,
-}
+/// The pre-auth key [`AuthProvider`]. It keeps no state of its own: keys
+/// live in the store its context hands it.
+#[derive(Debug, Clone, Default)]
+pub struct PreAuthKeys;
 
 impl PreAuthKeys {
-    pub fn new(store: Arc<dyn Store>) -> Self {
-        Self {
-            store,
-            policy: None,
-        }
-    }
-
-    /// Ask `policy` about a key's tags before the key is spent, so a
-    /// single-use key whose tags the policy refuses stays usable once the
-    /// policy accepts them again. The core refuses such a registration
-    /// either way; without this the attempt would also use up the key.
-    /// A policy replaced between this check and the core's can still
-    /// cost the key: the two do not share a snapshot of the policy.
-    pub fn with_policy(mut self, policy: Arc<dyn PolicyEngine>) -> Self {
-        self.policy = Some(policy);
-        self
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -86,7 +69,11 @@ impl AuthProvider for PreAuthKeys {
         "preauth"
     }
 
-    async fn authenticate(&self, request: &RegistrationRequest) -> PluginResult<AuthDecision> {
+    async fn authenticate(
+        &self,
+        ctx: &StateCtx<'_>,
+        request: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
         let Some((prefix, secret)) = request.auth_key.as_deref().and_then(parse) else {
             return Ok(AuthDecision::NotHandled);
         };
@@ -96,24 +83,25 @@ impl AuthProvider for PreAuthKeys {
             })
         };
 
-        let Some(key) = self.store.auth_key_by_prefix(prefix).await? else {
+        let store = ctx.store();
+        let Some(key) = store.auth_key_by_prefix(prefix).await? else {
             return deny("invalid auth key");
         };
         if !bool::from(hash(secret).ct_eq(&key.secret_hash)) {
             return deny("invalid auth key");
         }
-        if key.expires_at.is_some_and(|t| t <= SystemTime::now()) {
+        if key.expires_at.is_some_and(|t| t <= ctx.base().now()) {
             return deny("auth key expired");
         }
-        if let Some(policy) = &self.policy {
-            match policy.check_tags(&key.tags) {
-                Ok(()) => {}
-                Err(PluginError::Invalid(reason)) => return deny(&reason),
-                Err(e) => return Err(e),
-            }
+        // Asked before the key is spent: a single-use key whose tags the
+        // policy refuses stays usable once the policy accepts them again.
+        match ctx.check_tags(&key.tags) {
+            Ok(()) => {}
+            Err(PluginError::Invalid(reason)) => return deny(&reason),
+            Err(e) => return Err(e),
         }
         if !key.reusable {
-            match self.store.mark_auth_key_used(key.id).await {
+            match store.mark_auth_key_used(key.id).await {
                 Ok(true) => {}
                 Ok(false) => return deny("auth key already used"),
                 Err(PluginError::NotFound(_)) => return deny("invalid auth key"),
@@ -149,8 +137,10 @@ fn random_hex(bytes: usize) -> PluginResult<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
     use rustscale_store_memory::MemoryStore;
     use rustscale_types::{MachineKey, NodeKey};
 
@@ -165,10 +155,31 @@ mod tests {
         }
     }
 
-    async fn setup() -> (Arc<dyn Store>, PreAuthKeys, UserId) {
+    /// Asks the provider the way the core does: with a context that
+    /// carries the store and, if there is one, the policy engine.
+    struct Asker {
+        store: Arc<dyn Store>,
+        policy: Option<Arc<dyn PolicyEngine>>,
+        now: SystemTime,
+    }
+
+    impl Asker {
+        async fn authenticate(&self, request: &RegistrationRequest) -> PluginResult<AuthDecision> {
+            let base = Ctx::start(RequestId(0)).at(self.now);
+            let ctx = StateCtx::new(&base, &*self.store, self.policy.as_deref());
+            PreAuthKeys::new().authenticate(&ctx, request).await
+        }
+    }
+
+    async fn setup() -> (Arc<dyn Store>, Asker, UserId) {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let user = store.create_user("alice").await.unwrap().id;
-        (store.clone(), PreAuthKeys::new(store), user)
+        let auth = Asker {
+            store: store.clone(),
+            policy: None,
+            now: SystemTime::now(),
+        };
+        (store, auth, user)
     }
 
     #[tokio::test]
@@ -221,13 +232,13 @@ mod tests {
         fn name(&self) -> &'static str {
             "test-gate"
         }
-        fn check(&self, _: &str) -> PluginResult<()> {
+        fn check(&self, _: &Ctx, _: &str) -> PluginResult<()> {
             Ok(())
         }
-        fn set_policy(&self, _: Option<&str>) -> PluginResult<()> {
+        fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
             Ok(())
         }
-        fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+        fn check_tags(&self, _: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()> {
             match tags.first() {
                 Some(tag) if self.closed.load(std::sync::atomic::Ordering::SeqCst) => {
                     Err(PluginError::Invalid(format!("{tag} is not defined")))
@@ -237,6 +248,7 @@ mod tests {
         }
         fn filter_for(
             &self,
+            _: &Ctx,
             _: rustscale_plugin_api::TailnetView<'_>,
             _: rustscale_types::NodeId,
         ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
@@ -244,6 +256,7 @@ mod tests {
         }
         fn visible_peers(
             &self,
+            _: &Ctx,
             _: rustscale_plugin_api::TailnetView<'_>,
             _: rustscale_types::NodeId,
         ) -> PluginResult<Vec<rustscale_types::NodeId>> {
@@ -255,9 +268,9 @@ mod tests {
     async fn a_key_whose_tags_the_policy_refuses_is_denied_without_being_spent() {
         use std::sync::atomic::Ordering;
 
-        let (store, _, user) = setup().await;
+        let (store, mut auth, user) = setup().await;
         let gate = Arc::new(TagGate::default());
-        let auth = PreAuthKeys::new(store.clone()).with_policy(gate.clone());
+        auth.policy = Some(gate.clone());
         let opts = KeyOptions {
             tags: BTreeSet::from(["tag:ci".to_string()]),
             ..KeyOptions::default()
@@ -328,6 +341,29 @@ mod tests {
         let (expired, _) = create_key(&*store, user, opts).await.unwrap();
         assert_eq!(
             auth.authenticate(&request(Some(&expired))).await.unwrap(),
+            AuthDecision::Denied {
+                reason: "auth key expired".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_is_judged_at_the_time_of_the_operation() {
+        let (store, mut auth, user) = setup().await;
+        let opts = KeyOptions {
+            reusable: true,
+            expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
+            ..Default::default()
+        };
+        let (text, _) = create_key(&*store, user, opts).await.unwrap();
+        assert!(matches!(
+            auth.authenticate(&request(Some(&text))).await.unwrap(),
+            AuthDecision::Authorized(_)
+        ));
+        // The same key, asked about by an operation two hours later.
+        auth.now += Duration::from_secs(7200);
+        assert_eq!(
+            auth.authenticate(&request(Some(&text))).await.unwrap(),
             AuthDecision::Denied {
                 reason: "auth key expired".into()
             }

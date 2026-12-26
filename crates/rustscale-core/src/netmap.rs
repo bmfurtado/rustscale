@@ -34,6 +34,7 @@ impl NetMap {
 }
 
 pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<NetMap>> {
+    let ctx = tailnet.ctx();
     let store = tailnet.store();
     let nodes = store.list_nodes().await?;
     let all_users = store.list_users().await?;
@@ -48,8 +49,8 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
                 nodes: &nodes,
             };
             (
-                policy.visible_peers(view, id)?,
-                policy.filter_for(view, id)?,
+                policy.visible_peers(&ctx, view, id)?,
+                policy.filter_for(&ctx, view, id)?,
             )
         }
         None => (
@@ -62,7 +63,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
 
     // A node whose key expired is cut off until it logs in again: it is
     // told about nobody, and nobody is told about it.
-    let now = std::time::SystemTime::now();
+    let now = ctx.now();
     let self_expired = crate::key_expired(&node, now);
     let peers: Vec<(Node, bool)> = nodes
         .iter()
@@ -99,7 +100,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         users,
         login_names,
         filter,
-        derp: tailnet.derp_map().await?,
+        derp: tailnet.derp_map_in(&ctx).await?,
         dns: DnsConfig::for_node(config.magic_dns, &config.base_domain),
         base_domain: config.base_domain.clone(),
     }))

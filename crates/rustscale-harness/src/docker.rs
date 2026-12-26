@@ -111,6 +111,16 @@ impl Container {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Freeze every process in the container until [`Self::unpause`].
+    /// Its network connections stay open, but nothing reads or writes them.
+    pub fn pause(&self) -> anyhow::Result<()> {
+        docker(["pause", &self.name]).map(drop)
+    }
+
+    pub fn unpause(&self) -> anyhow::Result<()> {
+        docker(["unpause", &self.name]).map(drop)
+    }
+
     pub fn logs(&self) -> String {
         docker_unchecked(["logs", &self.name])
             .map(|o| {

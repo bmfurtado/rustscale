@@ -21,7 +21,11 @@ impl AuthProvider for KeyAuth {
         "test-key"
     }
 
-    async fn authenticate(&self, r: &RegistrationRequest) -> PluginResult<AuthDecision> {
+    async fn authenticate(
+        &self,
+        _: &StateCtx<'_>,
+        r: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
         Ok(match r.auth_key.as_deref() {
             Some(k) if k == self.key => AuthDecision::Authorized(self.grant.clone()),
             _ => AuthDecision::NotHandled,
@@ -38,7 +42,11 @@ impl AuthProvider for Interactive {
         "test-interactive"
     }
 
-    async fn authenticate(&self, _: &RegistrationRequest) -> PluginResult<AuthDecision> {
+    async fn authenticate(
+        &self,
+        _: &StateCtx<'_>,
+        _: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
         Ok(AuthDecision::Interactive {
             url: "https://login.example/abc".into(),
         })
@@ -857,22 +865,22 @@ impl PolicyEngine for WordPolicy {
         "test-word"
     }
 
-    fn check(&self, text: &str) -> PluginResult<()> {
+    fn check(&self, _: &Ctx, text: &str) -> PluginResult<()> {
         match text {
             "open" | "closed" => Ok(()),
             other => Err(PluginError::Invalid(format!("unknown word {other:?}"))),
         }
     }
 
-    fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
+    fn set_policy(&self, ctx: &Ctx, text: Option<&str>) -> PluginResult<()> {
         if let Some(text) = text {
-            self.check(text)?;
+            self.check(ctx, text)?;
         }
         *self.closed.lock().unwrap() = text == Some("closed");
         Ok(())
     }
 
-    fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(&self, _: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()> {
         match tags.first() {
             Some(tag) if *self.closed.lock().unwrap() => {
                 Err(PluginError::Invalid(format!("{tag} is not defined")))
@@ -883,6 +891,7 @@ impl PolicyEngine for WordPolicy {
 
     fn filter_for(
         &self,
+        _: &Ctx,
         _: rustscale_plugin_api::TailnetView<'_>,
         _: NodeId,
     ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
@@ -891,6 +900,7 @@ impl PolicyEngine for WordPolicy {
 
     fn visible_peers(
         &self,
+        _: &Ctx,
         view: rustscale_plugin_api::TailnetView<'_>,
         node: NodeId,
     ) -> PluginResult<Vec<NodeId>> {
@@ -1054,5 +1064,75 @@ async fn registration_is_denied_when_the_policy_refuses_the_credentials_tags() {
             .register(input(1, 1, Some("tagged")))
             .await
             .unwrap(),
+    );
+}
+
+/// Authorizes everyone and remembers the time its operation ran at.
+#[derive(Debug)]
+struct Clock {
+    user: UserId,
+    asked_at: Mutex<Option<SystemTime>>,
+}
+
+#[async_trait]
+impl AuthProvider for Clock {
+    fn name(&self) -> &'static str {
+        "test-clock"
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &StateCtx<'_>,
+        _: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
+        *self.asked_at.lock().unwrap() = Some(ctx.base().now());
+        Ok(AuthDecision::Authorized(Grant::user(self.user)))
+    }
+}
+
+#[tokio::test]
+async fn credentials_are_judged_after_the_wait_for_a_login_not_before() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let clock = Arc::new(Clock {
+        user,
+        asked_at: Mutex::new(None),
+    });
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![clock.clone()];
+    let net = Tailnet::new(plugins);
+
+    // A request with no credential waits for a login; none comes while
+    // the client asks again, this time with a key.
+    let id = net
+        .inner
+        .pending
+        .insert(&input(1, 1, None))
+        .unwrap()
+        .unwrap();
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move {
+            let held = RegisterInput {
+                auth_key: Some("a key that expires during the wait".into()),
+                ..followup(1, 1, &id)
+            };
+            net.register(held).await.unwrap()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished());
+    assert_eq!(*clock.asked_at.lock().unwrap(), None);
+
+    // The wait ends without a login.
+    let wait_ended = SystemTime::now();
+    net.inner
+        .pending
+        .remove_machine(&MachineKey::from_bytes([1; 32]));
+    authorized(waiter.await.unwrap());
+    let asked_at = clock.asked_at.lock().unwrap().unwrap();
+    assert!(
+        asked_at >= wait_ended,
+        "the key was judged at a time from before the wait"
     );
 }

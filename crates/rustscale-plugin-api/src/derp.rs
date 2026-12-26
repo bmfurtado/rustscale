@@ -1,6 +1,6 @@
 use rustscale_types::DerpMap;
 
-use crate::{PluginResult, async_trait};
+use crate::{Ctx, PluginResult, async_trait};
 
 /// A source of DERP regions: a static config, a fetched URL such as
 /// Tailscale's public map, or the embedded relay.
@@ -8,7 +8,7 @@ use crate::{PluginResult, async_trait};
 pub trait DerpSource: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
 
-    async fn derp_map(&self) -> PluginResult<DerpMap>;
+    async fn derp_map(&self, ctx: &Ctx) -> PluginResult<DerpMap>;
 }
 
 /// A fixed DERP map, typically from the config file.
@@ -21,7 +21,7 @@ impl DerpSource for StaticDerpSource {
         "static"
     }
 
-    async fn derp_map(&self) -> PluginResult<DerpMap> {
+    async fn derp_map(&self, _ctx: &Ctx) -> PluginResult<DerpMap> {
         Ok(self.0.clone())
     }
 }

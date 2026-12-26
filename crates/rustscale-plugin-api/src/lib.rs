@@ -11,11 +11,16 @@
 //! enabled with Cargo features and selected in the config file. See
 //! `docs/decisions/0002-plugin-traits.md`.
 //!
+//! Every call starts with a context ([`Ctx`], or [`StateCtx`] where the
+//! call may touch tailnet state), except on [`Store`], which is what a
+//! [`StateCtx`] carries. See `docs/decisions/0007-transactions.md`.
+//!
 //! The traits use `async_trait` because the core holds plugins as
 //! `Arc<dyn Trait>`, and native `async fn` in traits is not yet
 //! dyn-compatible on stable Rust.
 
 mod auth;
+mod context;
 mod derp;
 mod error;
 mod exit_node;
@@ -32,6 +37,7 @@ pub use auth::{
     AuthDecision, AuthProvider, Grant, Identity, InteractiveAuth, LoginCallback, LoginOutcome,
     LoginStart, RegistrationId, RegistrationRequest,
 };
+pub use context::{Ctx, RequestId, StateCtx};
 pub use derp::{DerpSource, StaticDerpSource};
 pub use error::{PluginError, PluginResult};
 pub use exit_node::{ExitNodeProvider, ExternalExitNode};
