@@ -144,27 +144,43 @@ impl UrlDerpSource {
     /// Fetch every URL once. Failures are logged and leave that URL's
     /// last map in place.
     pub async fn refresh(&self) -> Refresh {
-        let mut fetched = Vec::with_capacity(self.urls.len());
-        for url in &self.urls {
-            let result = self.fetch(url).await;
-            match &result {
+        self.fetch_urls(false).await
+    }
+
+    /// Fetch only the URLs that have not been read since this source was
+    /// made, so that one unreachable URL does not make the others be
+    /// asked more often than their interval.
+    pub async fn retry_unread(&self) -> Refresh {
+        self.fetch_urls(true).await
+    }
+
+    async fn fetch_urls(&self, only_unread: bool) -> Refresh {
+        let read: Vec<bool> = {
+            let maps = self.maps.read().unwrap_or_else(|e| e.into_inner());
+            maps.iter().map(Option::is_some).collect()
+        };
+        let mut fetched = Vec::new();
+        let mut failed = 0;
+        for (index, url) in self.urls.iter().enumerate() {
+            if only_unread && read[index] {
+                continue;
+            }
+            match self.fetch(url).await {
                 Ok(map) => {
                     tracing::debug!(url = %label(url), regions = map.regions.len(), "read DERP map");
+                    fetched.push((index, map));
                 }
                 Err(error) => {
                     tracing::warn!(url = %label(url), %error, "could not read DERP map");
+                    failed += 1;
                 }
             }
-            fetched.push(result.ok());
         }
-        let failed = fetched.iter().filter(|m| m.is_none()).count();
 
         let mut maps = self.maps.write().unwrap_or_else(|e| e.into_inner());
         let before = merged(&maps);
-        for (slot, new) in maps.iter_mut().zip(fetched) {
-            if new.is_some() {
-                *slot = new;
-            }
+        for (index, map) in fetched {
+            maps[index] = Some(map);
         }
         Refresh {
             changed: merged(&maps) != before,
@@ -212,22 +228,27 @@ impl UrlDerpSource {
 
     /// Fetch again every `interval` for as long as the process runs, and
     /// call `on_change` whenever the map this source serves has changed.
-    /// While a URL has never been read it is retried sooner.
+    /// A URL that has never been read is retried sooner, on its own.
     pub fn spawn_refresh(
         self: &Arc<Self>,
         interval: Duration,
         on_change: impl Fn() + Send + 'static,
     ) -> tokio::task::JoinHandle<()> {
+        use tokio::time::Instant;
         let source = Arc::clone(self);
         tokio::spawn(async move {
+            let mut next_full = Instant::now() + interval;
             loop {
-                let wait = if source.is_incomplete() {
-                    interval.min(RETRY_INTERVAL)
+                let retry_at = Instant::now() + RETRY_INTERVAL;
+                let refresh = if source.is_incomplete() && retry_at < next_full {
+                    tokio::time::sleep_until(retry_at).await;
+                    source.retry_unread().await
                 } else {
-                    interval
+                    tokio::time::sleep_until(next_full).await;
+                    next_full = Instant::now() + interval;
+                    source.refresh().await
                 };
-                tokio::time::sleep(wait).await;
-                if source.refresh().await.changed {
+                if refresh.changed {
                     tracing::info!("the fetched DERP map changed");
                     on_change();
                 }

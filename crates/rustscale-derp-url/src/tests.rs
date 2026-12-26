@@ -233,6 +233,45 @@ async fn the_refresh_task_reports_changes_and_retries_unread_urls_sooner() {
     task.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_unread_url_is_retried_without_asking_the_others_more_often() {
+    let (good, good_served) = serve(map_json(1, "nyc")).await;
+    let (down, down_served) = serve(String::new()).await;
+    down_served.set(StatusCode::SERVICE_UNAVAILABLE, "");
+    let source = Arc::new(UrlDerpSource::new(&[good, down]).unwrap());
+    source.refresh().await;
+    assert_eq!((good_served.requests(), down_served.requests()), (1, 1));
+
+    let hour = Duration::from_secs(3600);
+    let task = source.spawn_refresh(hour, || {});
+    let pass = async |time: Duration| {
+        tokio::time::sleep(time).await;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+
+    // Ten retries of the URL that is down; the one already read is left
+    // alone until its interval is over.
+    for _ in 0..10 {
+        pass(RETRY_INTERVAL).await;
+    }
+    assert_eq!(good_served.requests(), 1);
+    assert!(down_served.requests() >= 10, "{}", down_served.requests());
+
+    pass(hour).await;
+    assert_eq!(good_served.requests(), 2);
+
+    // Once it answers, the retries stop.
+    down_served.set(StatusCode::OK, map_json(2, "sfo"));
+    pass(RETRY_INTERVAL * 2).await;
+    assert_eq!(codes(&source).await, [region(1, "nyc"), region(2, "sfo")]);
+    let asked = down_served.requests();
+    pass(RETRY_INTERVAL * 10).await;
+    assert_eq!(down_served.requests(), asked);
+    task.abort();
+}
+
 #[test]
 fn only_https_urls_and_http_on_this_machine_are_accepted() {
     for ok in [
