@@ -530,6 +530,35 @@ async fn without_magic_dns_clients_are_sent_empty_dns_settings() {
 }
 
 #[tokio::test]
+async fn every_map_tells_clients_to_upload_no_logs_unless_configured() {
+    for (config, debug) in [
+        ("", json!({"DisableLogTail": true})),
+        (
+            "[logtail]\nenabled = false",
+            json!({"DisableLogTail": true}),
+        ),
+        ("[logtail]\nenabled = true", Value::Null),
+    ] {
+        let server = server_with(config).await;
+        let opts = rustscale_auth_preauth::KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let key = server.auth_key("alice", opts).await;
+        let mut a = server.connect(1).await;
+        a.register(1, "laptop", Some(&key)).await;
+        let mut stream = a.map_stream(1, "").await;
+        assert_eq!(stream.next().await.unwrap()["Debug"], debug, "{config}");
+        // A later map repeats it: the client may have restarted since.
+        let mut b = server.connect(2).await;
+        b.register(2, "desktop", Some(&key)).await;
+        let _b_stream = b.map_stream(2, "").await;
+        let update = stream.until("peer", |m| m["Peers"][0].is_object()).await;
+        assert_eq!(update["Debug"], debug, "{config}");
+    }
+}
+
+#[tokio::test]
 async fn map_requests_are_bound_to_the_sessions_machine() {
     let server = server().await;
     let opts = rustscale_auth_preauth::KeyOptions {

@@ -22,7 +22,9 @@ use rustscale_plugin_api::{
     InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
     RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, Transaction,
 };
-use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId};
+use rustscale_types::{
+    AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
+};
 use tokio::sync::watch;
 
 pub use dns::DnsConfig;
@@ -74,6 +76,9 @@ pub struct CoreConfig {
     pub node_expiry: Option<Duration>,
     /// Whether clients are told to resolve node names themselves (MagicDNS).
     pub magic_dns: bool,
+    /// Whether clients may upload their logs to Tailscale's log server.
+    /// Clients do so unless the control server tells them not to.
+    pub client_log_upload: bool,
     /// How long an operation may take from its start to the point where
     /// it commits. One that takes longer is abandoned, which undoes what
     /// it wrote, so that a stuck operation cannot keep the store's
@@ -96,6 +101,7 @@ impl Default for CoreConfig {
             base_domain: "rustscale.internal".into(),
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
             magic_dns: true,
+            client_log_upload: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
         }
     }
@@ -707,6 +713,51 @@ impl Tailnet {
         commit_change(tx).await?;
         self.notify_changed();
         Ok(user)
+    }
+
+    /// Stop a pre-auth key from registering nodes, from now on. The key
+    /// stays, and so do the nodes it registered. A key that expired
+    /// earlier keeps that time. Returns whether there is such a key.
+    pub async fn expire_auth_key(&self, id: AuthKeyId) -> CoreResult<bool> {
+        let ctx = self.ctx();
+        let expired = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            let keys = tx.list_auth_keys().await?;
+            let Some(key) = keys.iter().find(|key| key.id == id) else {
+                return Ok(None);
+            };
+            if key.expires_at.is_some_and(|at| at <= ctx.now()) {
+                return Ok(Some(None));
+            }
+            tx.set_auth_key_expiry(id, ctx.now()).await?;
+            Ok(Some(Some(tx)))
+        })
+        .await?;
+        let Some(expired) = expired else {
+            return Ok(false);
+        };
+        if let Some(tx) = expired {
+            // Nothing a client can see: the generation stays.
+            tx.commit().await?;
+            tracing::info!(key = id.0, "pre-auth key expired by an administrator");
+        }
+        Ok(true)
+    }
+
+    /// Remove a pre-auth key. The nodes it registered stay. Returns
+    /// whether the key existed.
+    pub async fn delete_auth_key(&self, id: AuthKeyId) -> CoreResult<bool> {
+        let deleted = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            Ok(tx.delete_auth_key(id).await?.then_some(tx))
+        })
+        .await?;
+        let Some(tx) = deleted else {
+            return Ok(false);
+        };
+        tx.commit().await?;
+        tracing::info!(key = id.0, "pre-auth key deleted");
+        Ok(true)
     }
 
     /// What `user` is known by to peers and in listings; see

@@ -74,8 +74,14 @@ fn ssh_image() -> anyhow::Result<String> {
 
 impl TailscaleNode {
     pub fn start(net: &Network, hostname: &str) -> anyhow::Result<Self> {
+        Self::start_with_env(net, hostname, &[])
+    }
+
+    /// Like [`start`](Self::start), with extra `NAME=value` environment
+    /// variables for `tailscaled`.
+    pub fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
-        Self::start_image(net, hostname, &image, &[])
+        Self::start_image(net, hostname, &image, env, &[])
     }
 
     /// Like [`start`](Self::start), in a container that can also be an
@@ -87,6 +93,7 @@ impl TailscaleNode {
             net,
             hostname,
             &ssh_image()?,
+            &[],
             &["--statedir=/var/lib/tailscale"],
         )
     }
@@ -95,6 +102,7 @@ impl TailscaleNode {
         net: &Network,
         hostname: &str,
         image: &str,
+        env: &[&str],
         daemon_args: &[&str],
     ) -> anyhow::Result<Self> {
         let mut args = vec![
@@ -107,12 +115,17 @@ impl TailscaleNode {
             // Test relays speak DERP over plain HTTP.
             "--env",
             "TS_DEBUG_USE_DERP_HTTP=true",
+        ];
+        for var in env {
+            args.extend_from_slice(&["--env", var]);
+        }
+        args.extend_from_slice(&[
             "--entrypoint",
             "tailscaled",
             image,
             "--tun=userspace-networking",
             "--state=mem:",
-        ];
+        ]);
         args.extend_from_slice(daemon_args);
         let container = Container::run(unique_name(hostname), &args)?;
         let node = Self {

@@ -60,5 +60,9 @@ built on first use from the client image and `buildpack-deps`, and
 rules under running clients; another runs the same policy and logins
 against Headscale and requires the same outcome.
 
+Whether a client uploads its logs to Tailscale is tested with `LogSink`,
+which stands in for Tailscale's log server: a client started with
+`LogSink::client_env` sends its uploads there, and the test counts them.
+
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

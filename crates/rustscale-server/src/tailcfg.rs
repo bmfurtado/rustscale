@@ -130,6 +130,19 @@ pub struct MapResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub control_time: Option<SystemTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug: Option<Debug>,
+}
+
+/// The fields of `tailcfg.Debug` this server sets.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Debug {
+    /// Tells the client to stop uploading its logs to Tailscale's log
+    /// server. It holds until the client process restarts, and cannot be
+    /// taken back by a later map.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disable_log_tail: bool,
 }
 
 /// `tailcfg.SSHPolicy`: who the node's Tailscale SSH server lets in.
