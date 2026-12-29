@@ -198,6 +198,23 @@ enum NodesCommand {
         #[arg(short, long)]
         key: String,
     },
+    /// List the routes nodes advertise, are approved for, and serve.
+    ListRoutes {
+        /// Only the node with this id. Without it, every node that
+        /// advertises or is approved for a route.
+        #[arg(short = 'i', long = "identifier", visible_alias = "id")]
+        id: Option<u64>,
+    },
+    /// Set the routes a node is approved to serve, replacing the ones it
+    /// has. Approving `0.0.0.0/0` or `::/0` makes it an exit node.
+    ApproveRoutes {
+        /// The node's id.
+        #[arg(short = 'i', long = "identifier", visible_alias = "id")]
+        id: u64,
+        /// The routes, separated by commas; empty to approve none.
+        #[arg(short, long, value_delimiter = ',')]
+        routes: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -223,7 +240,9 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Configtest => {
-            Config::load(&cli.config)?;
+            // Everything `serve` would refuse to start with that can be
+            // seen without starting.
+            Config::load(&cli.config)?.read_extra_records()?;
             println!("config ok");
             Ok(())
         }
@@ -378,6 +397,22 @@ fn print_table(header: &[&str], rows: &[Vec<String>]) {
     for row in rows {
         line(row.iter().map(String::as_str).collect());
     }
+}
+
+fn print_routes(nodes: Vec<admin::Node>) {
+    let rows: Vec<_> = nodes
+        .into_iter()
+        .map(|n| {
+            vec![
+                n.id.to_string(),
+                n.name,
+                n.advertised_routes.join(", "),
+                n.approved_routes.join(", "),
+                n.serving_routes.join(", "),
+            ]
+        })
+        .collect();
+    print_table(&["ID", "NAME", "ADVERTISED", "APPROVED", "SERVING"], &rows);
 }
 
 fn yes_no(b: bool) -> String {
@@ -605,6 +640,34 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 return print_json(&node);
             }
             println!("node {} ({}) registered", node.id, node.hostname);
+        }
+        NodesCommand::ListRoutes { id } => {
+            let mut nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
+            match id {
+                Some(id) => {
+                    nodes.retain(|n| n.id == id);
+                    anyhow::ensure!(!nodes.is_empty(), "no node with id {id}");
+                }
+                None => nodes
+                    .retain(|n| !(n.advertised_routes.is_empty() && n.approved_routes.is_empty())),
+            }
+            if output == Output::Json {
+                return print_json(&nodes);
+            }
+            print_routes(nodes);
+        }
+        NodesCommand::ApproveRoutes { id, routes } => {
+            let routes = routes.into_iter().filter(|r| !r.is_empty()).collect();
+            let node: admin::Node = client
+                .put_for(
+                    &format!("/v1/nodes/{id}/routes"),
+                    &admin::ApproveRoutes { routes },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            print_routes(vec![node]);
         }
         NodesCommand::List => {
             let nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;

@@ -15,7 +15,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use rustscale_core::{NetMap, RegisterInput, RegisterOutcome};
 use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
-use rustscale_types::{DiscoKey, MachineKey, NodeKey};
+use rustscale_types::{DiscoKey, IpNet, MachineKey, NodeKey, is_exit_route};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -445,10 +445,19 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
     let mut peers: Vec<tailcfg::Node> = netmap
         .peers
         .iter()
-        .map(|(n, online)| ts_node(n, netmap.fqdn(n), Some(*online)))
+        .map(|(n, online)| {
+            let routes = routes_of(netmap, n);
+            ts_node(n, netmap.fqdn(n), routes, routes, Some(*online))
+        })
         .collect();
     peers.sort_by_key(|p| p.id);
-    let mut node = ts_node(&netmap.node, netmap.fqdn(&netmap.node), None);
+    let mut node = ts_node(
+        &netmap.node,
+        netmap.fqdn(&netmap.node),
+        &netmap.own_routes,
+        routes_of(netmap, &netmap.node),
+        None,
+    );
     node.cap_map = SELF_CAPABILITIES.iter().map(|cap| (*cap, [])).collect();
     tailcfg::MapResponse {
         node: Some(node),
@@ -570,8 +579,21 @@ fn next_key_expiry(netmap: &NetMap) -> Option<SystemTime> {
         .min()
 }
 
-/// `fqdn` is the node's full name without a trailing dot.
-fn ts_node(node: &rustscale_types::Node, fqdn: String, online: Option<bool>) -> tailcfg::Node {
+/// The routes `node` serves according to `netmap`.
+fn routes_of<'a>(netmap: &'a NetMap, node: &rustscale_types::Node) -> &'a [IpNet] {
+    netmap.routes.get(&node.id).map_or(&[], Vec::as_slice)
+}
+
+/// `fqdn` is the node's full name without a trailing dot. `allowed` are
+/// the routes traffic is accepted from the node for, and `serving` those
+/// of them it is serving now; both sorted.
+fn ts_node(
+    node: &rustscale_types::Node,
+    fqdn: String,
+    allowed: &[IpNet],
+    serving: &[IpNet],
+    online: Option<bool>,
+) -> tailcfg::Node {
     let mut addresses = Vec::new();
     if let Some(v4) = node.ipv4 {
         addresses.push(format!("{v4}/32"));
@@ -595,7 +617,16 @@ fn ts_node(node: &rustscale_types::Node, fqdn: String, online: Option<bool>) -> 
         key_expiry: node.key_expiry,
         machine: node.machine_key.to_string(),
         disco_key: node.disco_key.map(|k| k.to_string()),
-        allowed_ips: addresses.clone(),
+        allowed_ips: addresses
+            .iter()
+            .cloned()
+            .chain(allowed.iter().map(IpNet::to_string))
+            .collect(),
+        primary_routes: serving
+            .iter()
+            .filter(|route| !is_exit_route(route))
+            .map(IpNet::to_string)
+            .collect(),
         addresses,
         endpoints: node.endpoints.clone(),
         home_derp,

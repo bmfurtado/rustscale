@@ -13,6 +13,7 @@ pub mod tailcfg;
 pub mod tls;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
@@ -119,6 +120,14 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         "loading the stored policy (replace it with `rustscale policy set` \
          using a version of rustscale that accepts it)",
     )?;
+    // Like any other setting, records that cannot be read at start stop
+    // the server; a file that goes bad later does not.
+    if let (Some(path), Some((text, records))) =
+        (&config.dns.extra_records_path, config.read_extra_records()?)
+    {
+        tailnet.set_extra_records(records);
+        follow_extra_records(tailnet.clone(), path.clone(), text);
+    }
     // Ephemeral nodes left over from before the restart get the same
     // time to come back as ones that disconnect now.
     tailnet
@@ -134,6 +143,55 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         });
     }
     Ok(tailnet)
+}
+
+/// How often the extra records file is read again.
+const EXTRA_RECORDS_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(2)
+};
+
+/// Read the extra records file again and again for as long as the
+/// process runs, and give the tailnet its records whenever its text is
+/// not `last` any more. A file that is missing or cannot be used leaves
+/// the records as they were: it may be in the middle of being replaced,
+/// and names that vanish for a moment break more than stale ones.
+fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: String) {
+    tokio::spawn(async move {
+        let mut unreadable = false;
+        loop {
+            tokio::time::sleep(EXTRA_RECORDS_INTERVAL).await;
+            let text = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => text,
+                Err(error) => {
+                    // Said once per failure, not on every reading.
+                    if !unreadable {
+                        tracing::warn!(path = %path.display(), %error,
+                            "cannot read the extra records file; keeping the last records");
+                    }
+                    unreadable = true;
+                    continue;
+                }
+            };
+            unreadable = false;
+            if text == last {
+                continue;
+            }
+            match config::extra_records_from_json(&text) {
+                Ok(records) => {
+                    let count = records.len();
+                    if tailnet.set_extra_records(records) {
+                        tracing::info!(path = %path.display(), count,
+                            "extra records file changed");
+                    }
+                }
+                Err(error) => tracing::warn!(path = %path.display(), %error,
+                    "the extra records file cannot be used; keeping the last records"),
+            }
+            last = text;
+        }
+    });
 }
 
 #[cfg(feature = "oidc")]
@@ -847,6 +905,222 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes, json!([]));
+    }
+
+    #[tokio::test]
+    async fn admin_routes_are_approved_and_listed() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, Default::default())
+            .await
+            .unwrap();
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            hostname: "router".into(),
+            hostinfo: Some(json!({"RoutableIPs": ["10.1.0.0/16", "0.0.0.0/0", "::/0"]})),
+            auth_key: Some(key),
+            expiry: None,
+            followup: None,
+        };
+        state.tailnet.register(input).await.unwrap();
+        let _online = state.tailnet.connect(rustscale_types::NodeId(1));
+
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(
+            nodes[0]["advertised_routes"],
+            json!(["0.0.0.0/0", "10.1.0.0/16", "::/0"])
+        );
+        assert_eq!(nodes[0]["approved_routes"], json!([]));
+        assert_eq!(nodes[0]["serving_routes"], json!([]));
+
+        // One exit route approves both; a route not advertised is
+        // approved but not served.
+        let approve = json!({"routes": ["10.1.0.0/16", "::/0", "192.168.0.0/24"]});
+        let (status, node) = call(&app, "PUT", "/v1/nodes/1/routes", Some(approve)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            node["approved_routes"],
+            json!(["0.0.0.0/0", "10.1.0.0/16", "192.168.0.0/24", "::/0"])
+        );
+        assert_eq!(
+            node["serving_routes"],
+            json!(["0.0.0.0/0", "10.1.0.0/16", "::/0"])
+        );
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0], node);
+
+        // An empty list withdraws every approval.
+        let (status, node) = call(
+            &app,
+            "PUT",
+            "/v1/nodes/1/routes",
+            Some(json!({"routes": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(node["approved_routes"], json!([]));
+        assert_eq!(node["serving_routes"], json!([]));
+
+        let (status, body) = call(
+            &app,
+            "PUT",
+            "/v1/nodes/1/routes",
+            Some(json!({"routes": ["10.1.0.0"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, _) = call(
+            &app,
+            "PUT",
+            "/v1/nodes/9/routes",
+            Some(json!({"routes": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A tailnet with the real policy engine and three nodes of alice's:
+    /// a router (1), tagged `tag:router`, a client (2) and a server (3).
+    async fn tailnet_with_a_router(policy: &str) -> rustscale_core::Tailnet {
+        let state = state().await;
+        let store = &state.tailnet.plugins().store;
+        let alice = store.create_user("alice").await.unwrap();
+        for byte in [1, 2, 3] {
+            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
+            node.ipv4 = Some([100, 64, 0, byte].into());
+            if byte == 1 {
+                node.tags = ["tag:router".to_owned()].into();
+            }
+            store.create_node(node).await.unwrap();
+        }
+        state.tailnet.set_policy(policy).await.unwrap();
+        state.tailnet
+    }
+
+    /// Ids of the peers node `id` is told about.
+    async fn peers_of(tailnet: &rustscale_core::Tailnet, id: u64) -> Vec<u64> {
+        let map = tailnet.netmap(rustscale_types::NodeId(id)).await.unwrap();
+        map.unwrap().peers.iter().map(|(n, _)| n.id.0).collect()
+    }
+
+    /// The filter node `id` is sent.
+    async fn filter_of(
+        tailnet: &rustscale_core::Tailnet,
+        id: u64,
+    ) -> Vec<rustscale_types::FilterRule> {
+        let map = tailnet.netmap(rustscale_types::NodeId(id)).await.unwrap();
+        map.unwrap().filter
+    }
+
+    /// Every destination in the filter node `id` is sent.
+    async fn filter_destinations(tailnet: &rustscale_core::Tailnet, id: u64) -> Vec<String> {
+        let rules = filter_of(tailnet, id).await;
+        rules
+            .iter()
+            .flat_map(|rule| rule.dst_ports.iter().map(|dst| dst.ip.clone()))
+            .collect()
+    }
+
+    async fn advertise(tailnet: &rustscale_core::Tailnet, id: u64, routes: &[&str]) {
+        let hostinfo = json!({"RoutableIPs": routes});
+        tailnet
+            .update_endpoints(
+                rustscale_types::NodeId(id),
+                None,
+                Vec::new(),
+                Some(hostinfo),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_policy_counts_a_route_only_once_advertised_and_approved() {
+        // The client may reach the subnet, and nothing else.
+        let tailnet = tailnet_with_a_router(
+            r#"{
+                "tagOwners": {"tag:router": []},
+                "acls": [{"action": "accept", "src": ["alice@"], "dst": ["10.1.0.0/16:*"]}],
+            }"#,
+        )
+        .await;
+        let router = rustscale_types::NodeId(1);
+        let subnet = ["10.1.0.0/16".parse().unwrap()];
+        let nothing: [u64; 0] = [];
+
+        // Approved but not advertised, then advertised but not approved:
+        // the router is nobody's peer and is sent no rule.
+        tailnet.set_approved_routes(router, &subnet).await.unwrap();
+        assert_eq!(peers_of(&tailnet, 2).await, nothing);
+        assert!(filter_destinations(&tailnet, 1).await.is_empty());
+        tailnet.set_approved_routes(router, &[]).await.unwrap();
+        advertise(&tailnet, 1, &["10.1.0.0/16"]).await;
+        assert_eq!(peers_of(&tailnet, 2).await, nothing);
+        assert!(filter_destinations(&tailnet, 1).await.is_empty());
+
+        // Both: the clients see the router, which accepts traffic for
+        // the subnet.
+        tailnet.set_approved_routes(router, &subnet).await.unwrap();
+        assert_eq!(peers_of(&tailnet, 2).await, [1]);
+        assert_eq!(peers_of(&tailnet, 1).await, [2, 3]);
+        assert_eq!(filter_destinations(&tailnet, 1).await, ["10.1.0.0/16"]);
+
+        // No longer advertised: gone again.
+        advertise(&tailnet, 1, &[]).await;
+        assert_eq!(peers_of(&tailnet, 2).await, nothing);
+        assert!(filter_destinations(&tailnet, 1).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_route_naming_another_nodes_address_gives_its_router_nothing() {
+        // The client may reach the server; the router only its port 80.
+        let tailnet = tailnet_with_a_router(
+            r#"{
+                "tagOwners": {"tag:router": []},
+                "hosts": {"client": "100.64.0.2", "server": "100.64.0.3"},
+                "acls": [
+                    {"action": "accept", "src": ["client"], "dst": ["server:*"]},
+                    {"action": "accept", "src": ["*"], "dst": ["server:80"]},
+                ],
+            }"#,
+        )
+        .await;
+        let seen = async || {
+            (
+                peers_of(&tailnet, 1).await,
+                filter_of(&tailnet, 1).await,
+                peers_of(&tailnet, 2).await,
+                peers_of(&tailnet, 3).await,
+                filter_of(&tailnet, 3).await,
+            )
+        };
+        let before = seen().await;
+        assert_eq!(before.0, [3], "the router reaches the server's port 80");
+        assert!(before.1.is_empty());
+
+        // The router is approved for the client's and the server's own
+        // addresses, in every spelling, and advertises them.
+        let theirs = [
+            "100.64.0.2/32",
+            "100.64.0.3/32",
+            "::ffff:100.64.0.3/128",
+            "fd7a:115c:a1e0::3/128",
+        ];
+        advertise(&tailnet, 1, &theirs).await;
+        let approved: Vec<_> = theirs.iter().map(|r| r.parse().unwrap()).collect();
+        let stored = tailnet
+            .set_approved_routes(rustscale_types::NodeId(1), &approved)
+            .await
+            .unwrap();
+        assert_eq!(stored.approved_routes.len(), 4);
+
+        // Nothing changed for anyone: the router gained no peer and no
+        // rule, and the server is sent the same filter.
+        assert_eq!(before, seen().await);
+        assert!(tailnet.serving_routes().await.unwrap().is_empty());
     }
 
     #[tokio::test]

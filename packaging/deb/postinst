@@ -1,0 +1,30 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    if ! getent passwd rustscale >/dev/null; then
+        useradd --system --user-group --home-dir /var/lib/rustscale \
+            --no-create-home --shell /usr/sbin/nologin rustscale
+    fi
+
+    # $2 is the version configured before; empty on a first install.
+    if [ -z "$2" ]; then
+        # The config may come to hold a secret: only root and the server
+        # read it.
+        chown root:rustscale /etc/rustscale/config.toml
+        chmod 0640 /etc/rustscale/config.toml
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        if [ -z "$2" ]; then
+            # Enabled but not started: the server needs its own address in
+            # the config first.
+            systemctl enable rustscale.service
+            echo "rustscale: set server_url in /etc/rustscale/config.toml, then run"
+            echo "rustscale:   systemctl start rustscale"
+        else
+            systemctl try-restart rustscale.service
+        fi
+    fi
+fi
