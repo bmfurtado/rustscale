@@ -671,7 +671,13 @@ impl Tailnet {
                 if hostinfo.is_some() {
                     node.hostinfo = hostinfo;
                 }
-                node.key_expiry = key_expiry;
+                // A tagged node belongs to its tags, not to a login
+                // that could run out.
+                node.key_expiry = if node.tags.is_empty() {
+                    key_expiry
+                } else {
+                    None
+                };
                 store.update_node(node.clone()).await?;
                 node
             }
@@ -1082,10 +1088,17 @@ impl Tailnet {
             // transaction that writes the tags.
             self.follow_stored_policy(&ctx, &*tx).await?;
             self.check_tags_in(&ctx, &tags)?;
-            if node.tags == tags {
+            // A tagged node belongs to its tags and its key does not
+            // expire. A key that has already run out stays so: the
+            // device logs in again before it is let back in.
+            let expires = node.key_expiry.is_some() && !key_expired(&node, ctx.now());
+            if node.tags == tags && !expires {
                 return Ok(Some((None, node)));
             }
             node.tags = tags;
+            if expires {
+                node.key_expiry = None;
+            }
             tx.update_node(node.clone()).await?;
             Ok(Some((Some(tx), node)))
         })

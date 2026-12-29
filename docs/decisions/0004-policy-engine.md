@@ -88,6 +88,11 @@ packet filter and peer list of every node. `Policy` in that crate is pure
     again;
   - a login for another user never keeps the tags.
 
+  A node that has tags has no key expiry: tagging a node clears the
+  expiry its login gave it, and a login that leaves it tagged sets
+  none. A key that had already run out is not revived by tagging; the
+  device logs in again first.
+
   These are Headscale's rules, apart from the policy check, which is
   rustscale's. Nothing records who put a tag on a node, so tags from a
   key and tags from an administrator are treated alike. Telling them

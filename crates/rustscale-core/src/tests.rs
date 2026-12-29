@@ -771,6 +771,44 @@ async fn tags_the_policy_no_longer_defines_are_not_kept_at_a_login() {
 }
 
 #[tokio::test]
+async fn the_key_of_a_node_an_administrator_tags_no_longer_expires() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let web: BTreeSet<String> = ["tag:web".to_owned()].into();
+    let id = pending(net.register(input(2, 2, None)).await.unwrap());
+    let (node, _) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    assert!(node.key_expiry.unwrap() > SystemTime::now());
+
+    let tagged = net.set_node_tags(node.id, web.clone()).await.unwrap();
+    assert_eq!(tagged.unwrap().key_expiry, None);
+    let own = net.netmap(node.id).await.unwrap().unwrap();
+    assert_eq!(own.node.key_expiry, None);
+
+    // A key that had already run out stays so when the node is tagged:
+    // the device is let back in by a login, not by the tags.
+    let gone = Some(SystemTime::now() - Duration::from_secs(1));
+    let expired = net.set_node_expiry(node.id, gone).await.unwrap().unwrap();
+    assert_eq!(expired.key_expiry, gone);
+    let other: BTreeSet<String> = ["tag:db".to_owned()].into();
+    let retagged = net.set_node_tags(node.id, other.clone()).await.unwrap();
+    assert_eq!(retagged.unwrap().key_expiry, gone);
+
+    // The same user logging in on it again, under the node key it has,
+    // keeps the tags, and the login does not give the key an expiry.
+    let id = pending(net.register(input(2, 2, None)).await.unwrap());
+    let (back, _) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    assert_eq!(
+        (back.id, &back.tags, back.key_expiry),
+        (node.id, &other, None)
+    );
+}
+
+#[tokio::test]
 async fn a_login_for_another_user_does_not_inherit_a_nodes_tags() {
     let store = Arc::new(MemoryStore::new());
     let alice = store.create_user("alice").await.unwrap().id;
