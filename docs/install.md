@@ -81,6 +81,11 @@ A named volume, as above, is writable by the image's user from the start.
 A directory of the host mounted on `/var/lib/rustscale` must be owned by
 uid 65532 (`chown 65532:65532 <dir>`).
 
+The config file must be readable by that user too. If it holds a secret,
+such as an inline OIDC client secret, give it to that user alone instead
+of making it readable by everyone: `chown 65532 config.toml && chmod 0600
+config.toml`.
+
 Admin commands run inside the container, where the admin socket is:
 
 ```sh
