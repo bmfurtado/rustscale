@@ -192,7 +192,6 @@ enum Registered {
 pub struct RegisterInput {
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
-    pub old_node_key: Option<NodeKey>,
     pub hostname: String,
     pub hostinfo: Option<serde_json::Value>,
     pub auth_key: Option<String>,
@@ -472,18 +471,17 @@ impl Tailnet {
             return refused(CoreError::NodeKeyInUse.to_string());
         }
 
-        // A known machine presenting its current (or just-rotated) node key
-        // without new credentials is re-attaching, not registering. Once
-        // its key has expired it has to authenticate again.
-        // TODO(#25): a rotation that names the old key is how
-        // `tailscale up --force-reauth` arrives; Headscale sends that
-        // through a new login.
+        // A known machine presenting its current node key without new
+        // credentials is re-attaching, not registering. Once its key has
+        // expired it has to authenticate again, and so it does under a
+        // new node key, whether or not it names the one it had: that is
+        // how `tailscale up --force-reauth` arrives, and what it asks
+        // for is a new login.
         if input.auth_key.is_none()
             && let Some(mut node) = state.node_by_machine_key(&input.machine_key).await?
-            && (node.node_key == input.node_key || input.old_node_key == Some(node.node_key))
+            && node.node_key == input.node_key
             && !key_expired(&node, ctx.now())
         {
-            node.node_key = input.node_key;
             if input.hostinfo.is_some() {
                 node.hostinfo.clone_from(&input.hostinfo);
             }
@@ -722,24 +720,70 @@ impl Tailnet {
         Ok(node)
     }
 
+    /// Log out the node the request names, if it is this machine's.
+    ///
+    /// The node is kept with its key expired, so that it has its name and
+    /// addresses back when someone logs in on the machine again; until
+    /// then it is cut off like any node whose key ran out. An ephemeral
+    /// node is removed instead. A tagged node is left as it is: it
+    /// belongs to its tags and its key does not expire, so there is no
+    /// login to end; the client forgets its key all the same.
     async fn logout(&self, input: &RegisterInput) -> CoreResult<RegisterOutcome> {
-        let removed = within(&self.ctx(), async {
+        let ctx = self.ctx();
+        let changed = within(&ctx, async {
             let tx = self.store().begin().await?;
-            if let Some(node) = tx.node_by_node_key(&input.node_key).await?
-                && node.machine_key == input.machine_key
-            {
+            let Some(mut node) = tx
+                .node_by_node_key(&input.node_key)
+                .await?
+                .filter(|node| node.machine_key == input.machine_key)
+            else {
+                return Ok(None);
+            };
+            if node.ephemeral {
                 tx.delete_node(node.id).await?;
-                return Ok(Some((tx, node.id)));
+            } else if node.tags.is_empty() && !key_expired(&node, ctx.now()) {
+                node.key_expiry = Some(ctx.now());
+                tx.update_node(node.clone()).await?;
+            } else {
+                return Ok(None);
             }
-            Ok(None)
+            Ok(Some((tx, node.id)))
         })
         .await?;
-        if let Some((tx, node)) = removed {
+        if let Some((tx, node)) = changed {
             commit_change(tx).await?;
             tracing::info!(node = node.0, "node logged out");
             self.notify_changed();
         }
         Ok(RegisterOutcome::LoggedOut)
+    }
+
+    /// Set when the key of `node` expires: a time that has passed cuts
+    /// the node off until someone logs in on it again, `None` lets the
+    /// key live for good. Returns the node as it now is, or `None` if
+    /// there is no such node.
+    pub async fn set_node_expiry(
+        &self,
+        node: NodeId,
+        key_expiry: Option<SystemTime>,
+    ) -> CoreResult<Option<Node>> {
+        let found = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(node).await? else {
+                return Ok(None);
+            };
+            node.key_expiry = key_expiry;
+            tx.update_node(node.clone()).await?;
+            Ok(Some((tx, node)))
+        })
+        .await?;
+        let Some((tx, node)) = found else {
+            return Ok(None);
+        };
+        commit_change(tx).await?;
+        tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expiry set");
+        self.notify_changed();
+        Ok(Some(node))
     }
 
     /// Create a local user. A new user can change what others are
