@@ -18,8 +18,10 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   test: the filter must match rule for rule, the peer list must match, and
   a rejected policy must be rejected with Tailscale's message. Captures
   that do not match are listed by name with a reason in `KNOWN_GAPS`, and
-  the test fails when a listed one starts matching. The list is empty for
-  the 215 ACL captures.
+  the test fails when a listed one starts matching. Of the 231 ACL
+  captures one is listed: a policy with neither `acls` nor `grants`, which
+  Tailscale reads as allowing everything and rustscale as allowing
+  nothing (see below).
 - **Reduced, compressed fixtures.** The original ACL captures are 46 MB
   because they hold whole netmaps. `cargo xtask import-captures` keeps the
   policy, the answer, the tailnet, each filter and each peer list, one
@@ -51,7 +53,15 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   exception: it is validated and stored but approves nothing until nodes
   can advertise routes (#19), which cannot widen access.
 - **Fail closed at startup.** If the stored policy is not one this version
-  accepts, the server does not start. It never falls back to the default,
+  can enforce, the server does not start. Upgrading must not turn a
+  working policy into such a one: forms an earlier version accepted and
+  this one refuses only because Tailscale does (`0.0.0.0/0` as a
+  destination, an `autoApprovers` route with host bits set,
+  `user:*@domain` as a group member) are still read from the stored
+  policy, with the meaning they had and a warning in the log, and are
+  refused by `policy set` and `policy check`. There is no command yet to
+  replace the policy of a server that does not start (#62). It never
+  falls back to the default,
   not even a `deny-all` one: the operator set rules, and starting with
   different ones would hide that they are gone.
 - **A tag has to be defined to be handed out.** With a policy in force,
@@ -71,9 +81,21 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   as their name.
 - **Ported where Tailscale's behaviour had to be discovered.** The engine
   is written against the captures, but the order rules are emitted in, how
-  sources are merged into ranges, and what subnet routers and exit nodes
-  receive follow Headscale's `hscontrol/policy/v2`, which worked them out.
-  The files that do say so in their header.
+  sources are written, what subnet routers and exit nodes receive and who
+  is told about whom follow Headscale's `hscontrol/policy/v2`, which
+  worked them out. The files that do say so in their header.
+- **A user's own devices see each other only where a rule links them.**
+  Tailscale lists them as peers whatever the rules say, so that a client
+  can send a file to the user's other device. rustscale does not, because
+  the note above promises that only what a policy accepts is allowed, and
+  an operator may keep the devices of a shared account apart. Whether to
+  follow Tailscale here is open with the maintainer.
+- **Peer lists are not always mutual.** Normally two devices see each
+  other when either may send to the other. Tailscale also tells a device
+  about some that are not told about it, for example the devices of a
+  user whose router carries another user's address, so
+  `PolicyEngine::visible_peers` is asked per device and its answers are
+  not assumed symmetric.
 
 ## Changes to the plugin traits
 

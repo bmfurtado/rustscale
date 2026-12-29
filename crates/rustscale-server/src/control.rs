@@ -171,9 +171,6 @@ async fn register(
     let Ok(Some(node_key)) = parse_key::<NodeKey>(&req.node_key) else {
         return bad_request("invalid NodeKey");
     };
-    let Ok(old_node_key) = parse_key::<NodeKey>(&req.old_node_key) else {
-        return bad_request("invalid OldNodeKey");
-    };
     let hostname = req
         .hostinfo
         .as_ref()
@@ -184,7 +181,6 @@ async fn register(
     let input = RegisterInput {
         machine_key: session.machine_key,
         node_key,
-        old_node_key,
         hostname,
         hostinfo: req.hostinfo,
         auth_key: req.auth.map(|a| a.auth_key).filter(|k| !k.is_empty()),
@@ -471,10 +467,7 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
                 profile_pic_url: u.profile_pic_url.clone().unwrap_or_default(),
             })
             .collect(),
-        dns_config: Some(tailcfg::DnsConfig {
-            domains: netmap.dns.search_domains.clone(),
-            proxied: netmap.dns.magic_dns,
-        }),
+        dns_config: Some(dns_config(&netmap.dns)),
         ssh_policy: Some(tailcfg::SshPolicy {
             rules: netmap.ssh.iter().map(ssh_rule).collect(),
         }),
@@ -526,6 +519,36 @@ fn ssh_rule(rule: &rustscale_types::SshRule) -> tailcfg::SshRule {
         ssh_users: rule.ssh_users.clone(),
         action,
         accept_env: rule.accept_env.clone(),
+    }
+}
+
+fn dns_config(dns: &rustscale_core::DnsConfig) -> tailcfg::DnsConfig {
+    let resolvers = |list: &[rustscale_core::Resolver]| {
+        list.iter()
+            .map(|r| tailcfg::Resolver {
+                addr: r.to_string(),
+            })
+            .collect::<Vec<_>>()
+    };
+    tailcfg::DnsConfig {
+        domains: dns.search_domains.clone(),
+        proxied: dns.magic_dns,
+        resolvers: resolvers(&dns.resolvers),
+        fallback_resolvers: resolvers(&dns.fallback_resolvers),
+        routes: dns
+            .routes
+            .iter()
+            .map(|(domain, list)| (domain.clone(), resolvers(list)))
+            .collect(),
+        extra_records: dns
+            .extra_records
+            .iter()
+            .map(|record| tailcfg::DnsRecord {
+                name: record.name.clone(),
+                kind: if record.addr.is_ipv4() { "A" } else { "AAAA" },
+                value: record.addr.to_string(),
+            })
+            .collect(),
     }
 }
 

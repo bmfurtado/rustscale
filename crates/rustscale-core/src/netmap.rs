@@ -111,7 +111,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         // A node whose key expired is cut off from SSH as from the rest.
         ssh: if self_expired { Vec::new() } else { ssh },
         derp: tailnet.derp_map_in(&ctx).await?,
-        dns: DnsConfig::for_node(config.magic_dns, &config.base_domain),
+        dns: DnsConfig::for_node(config.magic_dns, &config.base_domain, &config.dns),
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,
     }))

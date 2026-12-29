@@ -190,15 +190,19 @@ fn tailnet<D>(capture: &Capture<D>) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeM
     (users, nodes, ids)
 }
 
-/// Captures the engine is known to answer differently, with the reason.
-/// The test fails if one of them starts matching, so the list cannot go
-/// stale.
-const KNOWN_GAPS: &[(&str, &str)] = &[];
+/// Captures of accepted policies the engine is known to answer
+/// differently, with the reason. The tests fail if one of them starts
+/// matching, so the list cannot go stale.
+const KNOWN_GAPS: &[(&str, &str)] = &[(
+    "acl-n01",
+    "a policy with neither acls nor grants allows everything on Tailscale and nothing here \
+     (docs/decisions/0004-policy-engine.md)",
+)];
 
 #[test]
 fn acl_packet_filters_match_tailscale() {
     let captures: Vec<Capture> = load("acl");
-    assert!(captures.len() >= 200, "only {} captures", captures.len());
+    assert!(captures.len() >= 231, "only {} captures", captures.len());
 
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
     let mut compared = 0;
@@ -236,7 +240,7 @@ fn acl_packet_filters_match_tailscale() {
     }
     assert!(compared >= 1500, "only {compared} device filters compared");
 
-    check_against_known_gaps(KNOWN_GAPS, failures);
+    check_against_known_gaps(failures, KNOWN_GAPS);
 }
 
 #[test]
@@ -272,14 +276,14 @@ fn acl_peer_visibility_matches_tailscale() {
         compared >= 1500,
         "only {compared} device peer lists compared"
     );
-    check_against_known_gaps(KNOWN_GAPS, failures);
+    check_against_known_gaps(failures, KNOWN_GAPS);
 }
 
 #[test]
 fn acl_policies_tailscale_rejects_are_rejected_with_its_message() {
     let captures: Vec<Capture> = load("acl");
     let rejected: Vec<_> = captures.iter().filter(|c| !c.accepted).collect();
-    assert!(rejected.len() >= 16, "only {} rejections", rejected.len());
+    assert!(rejected.len() >= 24, "only {} rejections", rejected.len());
 
     let mut failures = BTreeMap::new();
     for capture in rejected {
@@ -297,12 +301,12 @@ fn acl_policies_tailscale_rejects_are_rejected_with_its_message() {
             Err(_) => {}
         }
     }
-    check_against_known_gaps(KNOWN_GAPS, failures);
+    check_against_known_gaps(failures, &[]);
 }
 
-fn check_against_known_gaps(known: &[(&str, &str)], mut failures: BTreeMap<String, String>) {
+fn check_against_known_gaps(mut failures: BTreeMap<String, String>, gaps: &[(&str, &str)]) {
     let mut fixed = Vec::new();
-    for (id, _) in known {
+    for (id, _) in gaps {
         if failures.remove(*id).is_none() {
             fixed.push(*id);
         }
@@ -536,7 +540,7 @@ fn ssh_rules_match_tailscale() {
     // Newer captures, taken once Tailscale refused the login name `0`.
     let newer = compare_ssh_rules("ssh-forwarding", false, &mut failures);
     assert!(newer >= 4, "only {newer} devices compared");
-    check_against_known_gaps(KNOWN_SSH_GAPS, failures);
+    check_against_known_gaps(failures, KNOWN_SSH_GAPS);
 }
 
 #[test]
@@ -562,5 +566,5 @@ fn ssh_policies_tailscale_rejects_are_rejected_with_its_message() {
         }
     }
     assert!(rejections >= 34, "only {rejections} rejections");
-    check_against_known_gaps(KNOWN_SSH_REJECTION_GAPS, failures);
+    check_against_known_gaps(failures, KNOWN_SSH_REJECTION_GAPS);
 }

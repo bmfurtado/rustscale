@@ -179,7 +179,6 @@ impl Site {
         let input = RegisterInput {
             machine_key: MachineKey::from_bytes([machine; 32]),
             node_key: NodeKey::from_bytes([machine; 32]),
-            old_node_key: None,
             hostname: hostname.into(),
             hostinfo: Some(serde_json::json!({"OS": "linux"})),
             auth_key: None,

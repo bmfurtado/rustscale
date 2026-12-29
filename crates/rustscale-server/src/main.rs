@@ -60,8 +60,75 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum UsersCommand {
-    Create { name: String },
+    Create {
+        name: String,
+    },
     List,
+    /// Remove a user and their pre-auth keys. A user who still has nodes
+    /// is not removed: delete the nodes first.
+    #[command(visible_alias = "delete")]
+    Destroy {
+        #[command(flatten)]
+        user: WhichUser,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Rename a user created with `users create`.
+    Rename {
+        #[command(flatten)]
+        user: WhichUser,
+        #[arg(short = 'r', long)]
+        new_name: String,
+    },
+}
+
+/// The user a command is about, by id or by name.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+struct WhichUser {
+    /// The user's id, as `users list` shows it.
+    #[arg(short, long)]
+    identifier: Option<u64>,
+    /// The user's name. Use the id where several users share a name.
+    #[arg(short, long)]
+    name: Option<String>,
+}
+
+impl WhichUser {
+    async fn find(self, client: &admin::Client) -> anyhow::Result<admin::User> {
+        let users: Vec<admin::User> = client.get("/v1/users").await?;
+        let mut found = users
+            .into_iter()
+            .filter(|u| match (&self.identifier, &self.name) {
+                (Some(id), _) => u.id == *id,
+                (None, name) => Some(&u.name) == name.as_ref(),
+            });
+        match (found.next(), found.next(), self.identifier, self.name) {
+            (Some(user), None, ..) => Ok(user),
+            (Some(_), Some(_), _, name) => anyhow::bail!(
+                "several users are named {:?}; pick one with --identifier",
+                name.unwrap_or_default()
+            ),
+            (None, _, Some(id), _) => anyhow::bail!("no user with id {id}"),
+            (None, _, None, name) => {
+                anyhow::bail!("no user named {:?}", name.unwrap_or_default())
+            }
+        }
+    }
+}
+
+/// Ask a yes-or-no question on the terminal; anything but yes is no.
+fn confirmed(question: &str) -> anyhow::Result<bool> {
+    use std::io::Write;
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 #[derive(Debug, Subcommand)]
@@ -107,6 +174,18 @@ enum NodesCommand {
     List,
     Delete {
         id: u64,
+    },
+    /// End a node's login: it is kept, cut off from the others, until
+    /// someone logs in on it again. With `--expiry` the login ends at
+    /// that time instead of now, and `--disable` lets it last for good.
+    Expire {
+        id: u64,
+        /// When the login ends, in RFC 3339, e.g. `2030-01-31T10:00:00Z`.
+        #[arg(short, long, conflicts_with = "disable")]
+        expiry: Option<String>,
+        /// The node's key never expires.
+        #[arg(short, long)]
+        disable: bool,
     },
     /// Approve a node waiting at its login URL and assign it to a user.
     Register {
@@ -198,7 +277,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
     let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
@@ -216,6 +295,23 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())
+}
+
+/// Waits until the server is asked to stop: Ctrl-C in a terminal, or the
+/// SIGTERM that `docker stop` and systemd send. The server runs as the first
+/// process of its container, where a SIGTERM nobody listens for does nothing.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let interrupt = tokio::signal::ctrl_c();
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => tokio::select! {
+            _ = interrupt => {}
+            _ = terminate.recv() => {}
+        },
+        Err(_) => {
+            let _ = interrupt.await;
+        }
+    }
 }
 
 /// The admin socket to use: `--socket`, else the config file's, else the default.
@@ -271,6 +367,34 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
             vec![user]
         }
         UsersCommand::List => client.get("/v1/users").await?,
+        UsersCommand::Destroy { user, force } => {
+            let user = user.find(client).await?;
+            let question = format!(
+                "Remove user {:?} (id {}) and their pre-auth keys?",
+                user.name, user.id
+            );
+            if !force && !confirmed(&question)? {
+                anyhow::bail!("not confirmed; nothing was removed (--force skips the question)");
+            }
+            client.delete(&format!("/v1/users/{}", user.id)).await?;
+            if output == Output::Table {
+                println!("user {} ({}) destroyed", user.name, user.id);
+            }
+            return Ok(());
+        }
+        UsersCommand::Rename { user, new_name } => {
+            let id = user.find(client).await?.id;
+            let user: admin::User = client
+                .post(
+                    &format!("/v1/users/{id}/rename"),
+                    &admin::RenameUser { new_name },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&user);
+            }
+            vec![user]
+        }
     };
     if output == Output::Json {
         return print_json(&users);
@@ -424,6 +548,26 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 println!("node {id} deleted");
             }
         }
+        NodesCommand::Expire {
+            id,
+            expiry,
+            disable,
+        } => {
+            let node: admin::Node = client
+                .post(
+                    &format!("/v1/nodes/{id}/expire"),
+                    &admin::ExpireNode { expiry, disable },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            match node.key_expiry {
+                Some(_) if node.expired => println!("node {id} ({}) expired", node.hostname),
+                Some(at) => println!("node {id} ({}) expires at {at}", node.hostname),
+                None => println!("node {id} ({}) never expires", node.hostname),
+            }
+        }
         NodesCommand::Register { user, key } => {
             let node: admin::Node = client
                 .post("/v1/nodes/register", &admin::RegisterNode { user, key })
@@ -450,7 +594,11 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         n.ipv6.unwrap_or_default(),
                         yes_no(n.online),
                         yes_no(n.ephemeral),
-                        n.key_expiry.unwrap_or_else(|| "never".into()),
+                        match n.key_expiry {
+                            Some(_) if n.expired => "expired".into(),
+                            Some(at) => at,
+                            None => "never".into(),
+                        },
                         n.tags.join(","),
                     ]
                 })

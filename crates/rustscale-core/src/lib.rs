@@ -27,7 +27,7 @@ use rustscale_types::{
 };
 use tokio::sync::watch;
 
-pub use dns::DnsConfig;
+pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use netmap::NetMap;
 pub use pending::PendingRegistration;
 use pending::{Pending, Wait};
@@ -76,6 +76,8 @@ pub struct CoreConfig {
     pub node_expiry: Option<Duration>,
     /// Whether clients are told to resolve node names themselves (MagicDNS).
     pub magic_dns: bool,
+    /// Nameservers, search domains and records clients are sent.
+    pub dns: DnsSettings,
     /// Whether clients may upload their logs to Tailscale's log server.
     /// Clients do so unless the control server tells them not to.
     pub client_log_upload: bool,
@@ -101,6 +103,7 @@ impl Default for CoreConfig {
             base_domain: "rustscale.internal".into(),
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
             magic_dns: true,
+            dns: DnsSettings::default(),
             client_log_upload: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
         }
@@ -189,7 +192,6 @@ enum Registered {
 pub struct RegisterInput {
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
-    pub old_node_key: Option<NodeKey>,
     pub hostname: String,
     pub hostinfo: Option<serde_json::Value>,
     pub auth_key: Option<String>,
@@ -300,6 +302,12 @@ impl Tailnet {
 
     fn store(&self) -> &dyn Store {
         &*self.plugins.store
+    }
+
+    /// Names no node is given, because an extra DNS record has them.
+    fn reserved_names(&self) -> Vec<String> {
+        let config = &self.inner.config;
+        dns::reserved_names(&config.dns.extra_records, &config.base_domain)
     }
 
     /// Wake every map stream so it recomputes its netmap.
@@ -437,18 +445,17 @@ impl Tailnet {
             return refused(CoreError::NodeKeyInUse.to_string());
         }
 
-        // A known machine presenting its current (or just-rotated) node key
-        // without new credentials is re-attaching, not registering. Once
-        // its key has expired it has to authenticate again.
-        // TODO(#25): a rotation that names the old key is how
-        // `tailscale up --force-reauth` arrives; Headscale sends that
-        // through a new login.
+        // A known machine presenting its current node key without new
+        // credentials is re-attaching, not registering. Once its key has
+        // expired it has to authenticate again, and so it does under a
+        // new node key, whether or not it names the one it had: that is
+        // how `tailscale up --force-reauth` arrives, and what it asks
+        // for is a new login.
         if input.auth_key.is_none()
             && let Some(mut node) = state.node_by_machine_key(&input.machine_key).await?
-            && (node.node_key == input.node_key || input.old_node_key == Some(node.node_key))
+            && node.node_key == input.node_key
             && !key_expired(&node, ctx.now())
         {
-            node.node_key = input.node_key;
             if input.hostinfo.is_some() {
                 node.hostinfo.clone_from(&input.hostinfo);
             }
@@ -634,7 +641,8 @@ impl Tailnet {
             Some(mut node) => {
                 // TODO(#26): Headscale creates a second node when the
                 // login is for a different user than the node's owner.
-                node.given_name = dns::given_name_for(&hostname, Some(&node), &taken);
+                node.given_name =
+                    dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
@@ -655,7 +663,12 @@ impl Tailnet {
                 store
                     .create_node(NewNode {
                         user: grant.user,
-                        given_name: dns::given_name_for(&hostname, None, &taken),
+                        given_name: dns::given_name_for(
+                            &hostname,
+                            None,
+                            &taken,
+                            &self.reserved_names(),
+                        ),
                         hostname,
                         machine_key,
                         node_key,
@@ -681,24 +694,70 @@ impl Tailnet {
         Ok(node)
     }
 
+    /// Log out the node the request names, if it is this machine's.
+    ///
+    /// The node is kept with its key expired, so that it has its name and
+    /// addresses back when someone logs in on the machine again; until
+    /// then it is cut off like any node whose key ran out. An ephemeral
+    /// node is removed instead. A tagged node is left as it is: it
+    /// belongs to its tags and its key does not expire, so there is no
+    /// login to end; the client forgets its key all the same.
     async fn logout(&self, input: &RegisterInput) -> CoreResult<RegisterOutcome> {
-        let removed = within(&self.ctx(), async {
+        let ctx = self.ctx();
+        let changed = within(&ctx, async {
             let tx = self.store().begin().await?;
-            if let Some(node) = tx.node_by_node_key(&input.node_key).await?
-                && node.machine_key == input.machine_key
-            {
+            let Some(mut node) = tx
+                .node_by_node_key(&input.node_key)
+                .await?
+                .filter(|node| node.machine_key == input.machine_key)
+            else {
+                return Ok(None);
+            };
+            if node.ephemeral {
                 tx.delete_node(node.id).await?;
-                return Ok(Some((tx, node.id)));
+            } else if node.tags.is_empty() && !key_expired(&node, ctx.now()) {
+                node.key_expiry = Some(ctx.now());
+                tx.update_node(node.clone()).await?;
+            } else {
+                return Ok(None);
             }
-            Ok(None)
+            Ok(Some((tx, node.id)))
         })
         .await?;
-        if let Some((tx, node)) = removed {
+        if let Some((tx, node)) = changed {
             commit_change(tx).await?;
             tracing::info!(node = node.0, "node logged out");
             self.notify_changed();
         }
         Ok(RegisterOutcome::LoggedOut)
+    }
+
+    /// Set when the key of `node` expires: a time that has passed cuts
+    /// the node off until someone logs in on it again, `None` lets the
+    /// key live for good. Returns the node as it now is, or `None` if
+    /// there is no such node.
+    pub async fn set_node_expiry(
+        &self,
+        node: NodeId,
+        key_expiry: Option<SystemTime>,
+    ) -> CoreResult<Option<Node>> {
+        let found = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(node).await? else {
+                return Ok(None);
+            };
+            node.key_expiry = key_expiry;
+            tx.update_node(node.clone()).await?;
+            Ok(Some((tx, node)))
+        })
+        .await?;
+        let Some((tx, node)) = found else {
+            return Ok(None);
+        };
+        commit_change(tx).await?;
+        tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expiry set");
+        self.notify_changed();
+        Ok(Some(node))
     }
 
     /// Create a local user. A new user can change what others are
@@ -713,6 +772,66 @@ impl Tailnet {
         commit_change(tx).await?;
         self.notify_changed();
         Ok(user)
+    }
+
+    /// Give a local user another name. Nodes are told: the name is what
+    /// peers know the user's nodes by.
+    ///
+    /// A policy that names the user by the old name no longer matches
+    /// them, as on Headscale: it is the administrator's to update.
+    pub async fn rename_user(&self, id: UserId, name: &str) -> CoreResult<User> {
+        let (tx, user) = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let user = tx.rename_user(id, name).await?;
+            Ok((tx, user))
+        })
+        .await?;
+        commit_change(tx).await?;
+        tracing::info!(user = id.0, name = %user.name, "user renamed");
+        self.notify_changed();
+        Ok(user)
+    }
+
+    /// Remove a user and their pre-auth keys. Returns whether the user
+    /// existed. Fails with [`PluginError::Conflict`] while the user has
+    /// nodes, which have to be deleted first.
+    // TODO(#53): a tagged node still belongs to a user here, so unlike
+    // on Headscale it keeps its user from being deleted.
+    pub async fn delete_user(&self, id: UserId) -> CoreResult<bool> {
+        let deleted = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            if tx.get_user(id).await?.is_none() {
+                return Ok(None);
+            }
+            let nodes = tx.list_nodes().await?;
+            let owned = nodes.iter().filter(|n| n.user == id).count();
+            if owned > 0 {
+                return Err(PluginError::Conflict(format!(
+                    "user {} still has {owned} node(s); delete them first",
+                    id.0
+                ))
+                .into());
+            }
+            let mut keys = 0;
+            for key in tx.list_auth_keys().await? {
+                if key.user == id {
+                    tx.delete_auth_key(key.id).await?;
+                    keys += 1;
+                }
+            }
+            tx.delete_user(id).await?;
+            Ok(Some((tx, keys)))
+        })
+        .await?;
+        let Some((tx, keys)) = deleted else {
+            return Ok(false);
+        };
+        // Other users can be known by another name once this one is gone
+        // (see [`User::login_name`]), so nodes are told.
+        commit_change(tx).await?;
+        tracing::info!(user = id.0, keys, "user deleted with their pre-auth keys");
+        self.notify_changed();
+        Ok(true)
     }
 
     /// Stop a pre-auth key from registering nodes, from now on. The key
@@ -820,7 +939,8 @@ impl Tailnet {
                 && hostname != current.hostname
             {
                 let taken = tx.list_nodes().await?;
-                current.given_name = dns::given_name_for(&hostname, Some(&current), &taken);
+                current.given_name =
+                    dns::given_name_for(&hostname, Some(&current), &taken, &self.reserved_names());
                 current.hostname = hostname;
                 tracing::info!(node = node.0, name = %current.given_name, "node renamed");
             }

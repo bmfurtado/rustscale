@@ -306,7 +306,7 @@ impl<'p> CompiledSsh<'p> {
     fn new(policy: &Policy, tailnet: Tailnet<'_>, rule: &'p Ssh) -> Option<Self> {
         let mut sources = IpSet::new();
         for alias in &rule.sources {
-            sources.add_set(&policy.resolve(tailnet, alias));
+            sources.add_set(&policy.resolve(tailnet, alias).set);
         }
         if sources.is_empty() {
             return None;
@@ -395,7 +395,7 @@ impl<'p> CompiledSsh<'p> {
             } else {
                 destinations
                     .get_or_insert_with(IpSet::new)
-                    .add_set(&policy.resolve(tailnet, alias));
+                    .add_set(&policy.resolve(tailnet, alias).set);
             }
         }
 
