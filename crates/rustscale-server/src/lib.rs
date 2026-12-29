@@ -871,6 +871,29 @@ mod tests {
         );
         let (status, _) = set("nobody", "admin").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A local user named exactly as a provider user without an
+        // e-mail is listed: the login fits both, so it names neither.
+        let profile = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-2"),
+            name: "eve".into(),
+            display_name: None,
+            email: None,
+            profile_pic_url: None,
+        };
+        store.upsert_provider_user(profile).await.unwrap();
+        let shared = "https://idp.example#sub-2";
+        call(&app, "POST", "/v1/users", Some(json!({"name": shared}))).await;
+        let (status, body) = set(shared, "owner").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let as_shared = json!({"user": "alice", "created_by": shared});
+        let (status, _) = call(&app, "POST", "/v1/preauthkeys", Some(as_shared)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        assert_eq!(
+            (&users[2]["role"], &users[3]["role"]),
+            (&json!("member"), &json!("member"))
+        );
         let (_, users) = call(&app, "GET", "/v1/users", None).await;
         assert_eq!(users[0]["role"], "network-admin");
     }

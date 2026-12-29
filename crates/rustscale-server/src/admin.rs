@@ -40,7 +40,9 @@ pub struct User {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<rustscale_types::ProviderIdentity>,
     /// What the user is known by to peers, in the policy and in the
-    /// commands that name a user; no two users share one.
+    /// commands that name a user. Two users share one only when a local
+    /// user is named as a provider user's identity is written out; such
+    /// a login is refused where it would decide who gets authority.
     pub login: String,
     pub role: Role,
 }
@@ -312,16 +314,24 @@ async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<User>> {
 /// whose rights a key carries.
 async fn user_by_login(state: &AppState, login: &str) -> Result<rustscale_types::User, ApiError> {
     let users = state.tailnet.plugins().store.list_users().await?;
-    users
-        .iter()
-        .find(|user| user.login_name(&users) == login)
-        .cloned()
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::NOT_FOUND,
-                format!("no user is known as {login:?}; see the LOGIN column of `users list`"),
-            )
-        })
+    let mut known = users.iter().filter(|user| user.login_name(&users) == login);
+    match (known.next(), known.next()) {
+        (Some(user), None) => Ok(user.clone()),
+        // A local user can be named exactly as a provider user's
+        // identity is written out. A login that fits two users names
+        // neither, as in the policy: authority is not handed to whoever
+        // happens to be listed first.
+        (Some(_), Some(_)) => Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "several users are known as {login:?}; rename the local one with `users rename`"
+            ),
+        )),
+        (None, _) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no user is known as {login:?}; see the LOGIN column of `users list`"),
+        )),
+    }
 }
 
 async fn set_role(State(state): State<AppState>, Json(req): Json<SetRole>) -> ApiResult<User> {
