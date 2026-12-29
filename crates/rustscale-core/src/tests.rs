@@ -775,6 +775,16 @@ impl Store for FailingRead {
     async fn mark_auth_key_used(&self, id: rustscale_types::AuthKeyId) -> PluginResult<bool> {
         self.inner.mark_auth_key_used(id).await
     }
+    async fn set_auth_key_expiry(
+        &self,
+        id: rustscale_types::AuthKeyId,
+        expires_at: SystemTime,
+    ) -> PluginResult<bool> {
+        self.inner.set_auth_key_expiry(id, expires_at).await
+    }
+    async fn delete_auth_key(&self, id: rustscale_types::AuthKeyId) -> PluginResult<bool> {
+        self.inner.delete_auth_key(id).await
+    }
     async fn policy(&self) -> PluginResult<Option<String>> {
         self.inner.policy().await
     }
