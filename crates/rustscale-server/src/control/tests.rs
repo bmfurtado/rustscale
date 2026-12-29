@@ -1316,3 +1316,68 @@ async fn metrics_count_registrations_map_responses_and_connected_nodes() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test]
+async fn metrics_count_logouts_failed_registrations_and_keep_alives() {
+    let server = server_with("operation_timeout = \"1s\"").await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let scrape = || crate::metrics::scrape(&server.state);
+    let count = |scrape: &str, series: &str| crate::metrics::sample(scrape, series);
+    let mut a = server.connect(1).await;
+    a.register(1, "a", Some(&key)).await;
+
+    // An idle stream is kept open with keep-alives, counted apart from
+    // the full map that opened it. The clock is the test's from here, so
+    // the wait for one takes no time.
+    let mut stream = a.map_stream(1, "").await;
+    stream.next().await.unwrap();
+    tokio::time::pause();
+    for _ in 0..2 {
+        loop {
+            let frame = stream.body.frame().await.unwrap().unwrap();
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            // A keep-alive is small enough to arrive whole.
+            let message = data.get(4..).map(serde_json::from_slice::<Value>);
+            if matches!(message, Some(Ok(m)) if m["KeepAlive"] == true) {
+                break;
+            }
+        }
+    }
+    tokio::time::resume();
+    let idle = scrape().await;
+    let kept = "rustscale_map_responses_sent_total{kind=\"keepalive\"}";
+    assert!(count(&idle, kept) >= Some(2.0), "{idle}");
+    drop(stream);
+
+    // What clients send to log out: a time long past.
+    let res = a
+        .post(
+            "/machine/register",
+            json!({"NodeKey": node_key(1), "Expiry": "1970-01-01T00:02:03Z"}),
+        )
+        .await;
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["NodeKeyExpired"], true, "{body}");
+
+    // A registration the server fails to handle: something else holds
+    // the store for longer than an operation may take.
+    let held = server.state.tailnet.plugins().store.begin().await.unwrap();
+    let mut b = server.connect(2).await;
+    let res = b.register(2, "b", None).await;
+    assert_eq!(res["Error"], "internal error", "{res}");
+    drop(held);
+
+    let after = scrape().await;
+    let registrations = |outcome: &str| {
+        count(
+            &after,
+            &format!("rustscale_registrations_total{{outcome=\"{outcome}\"}}"),
+        )
+    };
+    assert_eq!(registrations("authorized"), Some(1.0), "{after}");
+    assert_eq!(registrations("logged_out"), Some(1.0), "{after}");
+    assert_eq!(registrations("error"), Some(1.0), "{after}");
+}

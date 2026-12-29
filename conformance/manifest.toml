@@ -610,6 +610,7 @@ tests = [
     "rustscale-server::metrics_are_served_by_the_metrics_router_only",
     "rustscale-server::metrics_count_and_time_requests_by_route_and_status",
     "rustscale-server::metrics_count_registrations_map_responses_and_connected_nodes",
+    "rustscale-server::metrics_count_logouts_failed_registrations_and_keep_alives",
     "rustscale-server::metrics_listen_addr_is_an_address_and_port",
 ]
 

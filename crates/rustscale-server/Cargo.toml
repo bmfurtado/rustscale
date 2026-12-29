@@ -61,6 +61,7 @@ rustscale-noise = { workspace = true, features = ["test-client"] }
 tempfile = "3"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 tower.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
