@@ -38,11 +38,18 @@ every pre-auth key a creator, and checks tags against the creator.
 - **Role autogroups name exactly the holders of that role.**
   `autogroup:owner`, `autogroup:admin`, `autogroup:network-admin`,
   `autogroup:it-admin`, `autogroup:billing-admin` and `autogroup:auditor`
-  resolve to the users with that role, as tag owners, as auto-approvers
-  and as sources and destinations of rules (their untagged devices).
+  resolve to the users with that role, as tag owners and as sources and
+  destinations of rules (their untagged devices). They are accepted as
+  auto-approvers too, and approve nothing until routes can be approved
+  at all (#19).
   `autogroup:admin` does not include Owners: Tailscale documents each as
   "all members in the tailnet with the X role". `autogroup:member` stays
   every user, whatever their role.
+- **A role change takes effect at once.** Roles feed the packet filter
+  through the role autogroups, so `set-role` is a change to the tailnet
+  like a new policy: every connected node is sent its new filter and
+  peer list. A demoted user does not keep the reach of the old role
+  until something else happens.
 - **A key records who created it**: the admin socket, or a user. This is
   separate from the user its nodes will belong to. Keys that exist when
   this arrives were all made on the socket and are recorded so.
@@ -80,11 +87,20 @@ Billing admin and Auditor; Members administer nothing). That is where
 
 - `User` gains `role`; `Store` gains `set_user_role`. Creating a user,
   locally or at first login, gives `member`.
-- `AuthKey` and `NewAuthKey` gain `created_by`, a `KeyCreator`: `Admin`
-  or `User(id)`.
+- A new type, `Actor`, says who is asking for something: `Admin` (the
+  socket) or `User(id)`. It is not named after keys because tags asked
+  for by clients (#22) and callers of the API v2 (#8) are judged the
+  same way.
+- `AuthKey` and `NewAuthKey` gain `created_by`, an `Actor`.
 - `PolicyEngine::check_tags` and `StateCtx::check_tags` take the users of
-  the tailnet and the `KeyCreator` asking. An engine without a notion of
+  the tailnet and the `Actor` asking. An engine without a notion of
   ownership ignores them.
+- `Grant` gains `tags_by`, the `Actor` on whose authority a provider
+  hands out the grant's tags. The core checks every grant's tags against
+  it after the provider has answered, so ownership is enforced for any
+  provider, not only for pre-auth keys. `Grant::user` sets it to the
+  node's own user, never to `Admin`: a provider gets the administrator's
+  freedom only by saying so.
 - SQLite: one migration adding `users.role` (default `member`) and
   `auth_keys.created_by` (null for the socket).
 
@@ -96,6 +112,7 @@ the pre-auth provider. With official clients in the harness: a key made
 `--as` a tag owner registers a tagged node; after the owner is taken out
 of `tagOwners`, or demoted from a role that carried the tag, the same
 key is refused and the client shows the reason. Role autogroups as rule
-sources are checked by which peers a client can reach. Headscale has no
+sources are checked by which peers a client can reach, and loses, when
+roles change and nothing else does. Headscale has no
 roles, so there is nothing to compare against there; Tailscale's own
 captures do not cover them either.
