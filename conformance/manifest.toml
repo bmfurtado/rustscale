@@ -674,6 +674,56 @@ tests = [
 ]
 
 [[feature]]
+id = "config.prefixes.allocation"
+area = "server"
+source = "headscale"
+description = "Sequential or random address allocation (`prefixes.allocation`)"
+status = "implemented"
+tests = [
+    "rustscale-server::nodes_with_randomly_allocated_addresses_reach_each_other",
+    "rustscale-core::random_allocation_picks_inside_the_prefix_and_skips_what_is_not_free",
+    "rustscale-core::random_allocation_falls_back_to_the_lowest_free_address",
+    "rustscale-core::random_allocation_spreads_over_the_prefix",
+    "rustscale-core::new_and_missing_addresses_are_picked_at_random_when_configured",
+    "rustscale-server::address_allocation_is_sequential_or_random",
+]
+
+[[feature]]
+id = "config.log"
+area = "server"
+source = "headscale"
+description = "Log level and text or JSON log format (`log.level`, `log.format`)"
+status = "implemented"
+tests = [
+    "rustscale-server::log_format_json_writes_one_json_object_per_line",
+    "rustscale-server::the_log_level_comes_from_the_config_unless_rust_log_is_set",
+    "rustscale-server::log_level_and_format_are_read_from_the_config",
+]
+
+[[feature]]
+id = "config.admin-socket-permission"
+area = "server"
+source = "headscale"
+description = "File mode of the admin socket (`admin_socket_permission`; Headscale's `unix_socket_permission`)"
+status = "implemented"
+tests = [
+    "rustscale-server::the_admin_socket_gets_the_configured_permission",
+    "rustscale-server::admin_client_talks_to_the_socket",
+    "rustscale-server::admin_socket_permission_is_an_octal_file_mode",
+]
+
+[[feature]]
+id = "config.oidc.only-start-if-available"
+area = "auth"
+source = "headscale"
+description = "Start without OIDC login when the provider cannot be reached (`oidc.only_start_if_oidc_is_available`)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins",
+    "rustscale-server::an_unreachable_oidc_provider_stops_startup_unless_told_otherwise",
+]
+
+[[feature]]
 id = "server.tls-acme"
 area = "server"
 source = "headscale"

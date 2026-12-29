@@ -2420,6 +2420,46 @@ async fn nodes_missing_an_address_are_given_the_next_free_one() {
     }
 }
 
+#[tokio::test]
+async fn new_and_missing_addresses_are_picked_at_random_when_configured() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store.clone());
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
+    let config = CoreConfig {
+        ip_allocation: IpAllocation::Random,
+        ..CoreConfig::default()
+    };
+    let (v4, v6) = (config.ipv4_prefix, config.ipv6_prefix);
+    let net = Tailnet::with_config(plugins, config);
+    let a = authorized(net.register(named(1, "a")).await.unwrap());
+    let b = authorized(net.register(named(2, "b")).await.unwrap());
+    // The lowest address of an 80-bit range is not what a pick gives.
+    let first: std::net::Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+    for node in [&a, &b] {
+        assert!(v4.contains(&node.ipv4.unwrap()) && v6.contains(&node.ipv6.unwrap()));
+        assert_ne!(node.ipv6, Some(first));
+    }
+    assert_ne!(a.ipv6, b.ipv6);
+
+    // An address that is filled in later is picked the same way.
+    store
+        .update_node(Node {
+            ipv6: None,
+            ..a.clone()
+        })
+        .await
+        .unwrap();
+    store.bump_generation().await.unwrap();
+    assert_eq!(net.backfill_addresses().await.unwrap().len(), 1);
+    let filled = store.get_node(a.id).await.unwrap().unwrap().ipv6.unwrap();
+    assert!(v6.contains(&filled));
+    assert!(filled != first && Some(filled) != b.ipv6);
+}
+
 fn nets(routes: &[&str]) -> Vec<IpNet> {
     routes.iter().map(|r| r.parse().unwrap()).collect()
 }

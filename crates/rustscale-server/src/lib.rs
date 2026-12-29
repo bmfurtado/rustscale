@@ -68,7 +68,28 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     };
     let mut plugins = Plugins::with_store(store.clone());
     if let Some(oidc) = &config.oidc {
-        plugins.interactive = Some(oidc_login(config, oidc).await?);
+        // Settings that can never work stop startup whatever the option
+        // says. A provider that cannot be reached, or does not answer as
+        // the issuer the config names, may be started without: a provider
+        // that is down behind its proxy answers wrongly too, so the two
+        // cannot be told apart.
+        let settings = oidc_settings(config, oidc)?;
+        match oidc_discover(settings).await {
+            Ok(login) => {
+                tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
+                plugins.interactive = Some(login);
+            }
+            Err(error) if !oidc.only_start_if_oidc_is_available && provider_unreachable(&error) => {
+                tracing::warn!(
+                    issuer = %oidc.issuer,
+                    error = format!("{error:#}"),
+                    "OIDC login is not available and stays off until the server is restarted \
+                 (check the issuer if the provider is up); \
+                     nodes without a pre-auth key wait for `rustscale nodes register`"
+                )
+            }
+            Err(error) => return Err(error),
+        }
     }
     let default = match config.policy.default {
         config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
@@ -105,6 +126,10 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     let core = CoreConfig {
         ipv4_prefix: config.prefixes.v4,
         ipv6_prefix: config.prefixes.v6,
+        ip_allocation: match config.prefixes.allocation {
+            config::Allocation::Sequential => rustscale_core::IpAllocation::Sequential,
+            config::Allocation::Random => rustscale_core::IpAllocation::Random,
+        },
         base_domain: config.dns.base_domain.clone(),
         node_expiry: config.node.expiry.0,
         magic_dns: config.dns.magic_dns,
@@ -194,12 +219,13 @@ fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: St
     });
 }
 
+/// The provider settings the config describes.
 #[cfg(feature = "oidc")]
-async fn oidc_login(
+fn oidc_settings(
     config: &Config,
     oidc: &config::OidcConfig,
-) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
-    let settings = rustscale_auth_oidc::OidcConfig {
+) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
+    Ok(rustscale_auth_oidc::OidcConfig {
         issuer: oidc.issuer.clone(),
         client_id: oidc.client_id.clone(),
         client_secret: oidc.read_client_secret()?,
@@ -215,18 +241,50 @@ async fn oidc_login(
         allowed_groups: oidc.allowed_groups.clone(),
         require_verified_email: oidc.require_verified_email,
         use_expiry_from_token: oidc.use_expiry_from_token,
-    };
-    let login = rustscale_auth_oidc::OidcLogin::discover(settings).await?;
-    tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
-    Ok(Arc::new(login))
+    })
+}
+
+/// Ask the provider how to log in through it.
+#[cfg(feature = "oidc")]
+async fn oidc_discover(
+    settings: rustscale_auth_oidc::OidcConfig,
+) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+    Ok(Arc::new(
+        rustscale_auth_oidc::OidcLogin::discover(settings).await?,
+    ))
+}
+
+/// Whether `error` came from asking the provider (no answer, or not the
+/// answer of the configured issuer), as opposed to settings that can
+/// never work.
+#[cfg(feature = "oidc")]
+fn provider_unreachable(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(rustscale_auth_oidc::OidcError::Discovery { .. })
+    )
 }
 
 #[cfg(not(feature = "oidc"))]
-async fn oidc_login(
-    _: &Config,
-    _: &config::OidcConfig,
-) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+fn provider_unreachable(_: &anyhow::Error) -> bool {
+    false
+}
+
+/// Stands in for the provider settings in a build without OIDC, which
+/// never has any.
+#[cfg(not(feature = "oidc"))]
+enum NoOidc {}
+
+#[cfg(not(feature = "oidc"))]
+fn oidc_settings(_: &Config, _: &config::OidcConfig) -> anyhow::Result<NoOidc> {
     anyhow::bail!("the config has an [oidc] section, but this rustscale was built without OIDC")
+}
+
+#[cfg(not(feature = "oidc"))]
+async fn oidc_discover(
+    settings: NoOidc,
+) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+    match settings {}
 }
 
 /// The public router: everything Tailscale clients reach.
@@ -1506,6 +1564,67 @@ mod tests {
         );
     }
 
+    /// A provider nobody listens at: the server refuses to start, unless
+    /// told to start without OIDC login.
+    #[cfg(feature = "oidc")]
+    #[tokio::test]
+    async fn an_unreachable_oidc_provider_stops_startup_unless_told_otherwise() {
+        let config = |extra: &str| {
+            Config::from_toml(&format!(
+                "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+                 [oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
+                 client_secret = \"s\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        assert!(build_tailnet(&config("")).await.is_err());
+        assert!(
+            build_tailnet(&config("only_start_if_oidc_is_available = true\n"))
+                .await
+                .is_err()
+        );
+
+        // A mistake in the config is not an unreachable provider: the
+        // secret's file does not exist.
+        let broken = Config::from_toml(&format!(
+            "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+             [oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
+             client_secret_path = \"/nonexistent/secret\"\n\
+             only_start_if_oidc_is_available = false\n"
+        ))
+        .unwrap();
+        let error = build_tailnet(&broken).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("/nonexistent/secret"),
+            "{error:#}"
+        );
+
+        // Nor are settings the provider would never be asked with.
+        for (issuer, client_id) in [
+            ("htps//127.0.0.1:9", "rustscale"),
+            ("http://127.0.0.1:9", ""),
+        ] {
+            let broken = Config::from_toml(&format!(
+                "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+                 [oidc]\nissuer = \"{issuer}\"\nclient_id = \"{client_id}\"\n\
+                 client_secret = \"s\"\nonly_start_if_oidc_is_available = false\n"
+            ))
+            .unwrap();
+            let error = build_tailnet(&broken).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("invalid OIDC configuration"),
+                "{issuer:?} {client_id:?}: {error:#}"
+            );
+        }
+
+        let tailnet = build_tailnet(&config("only_start_if_oidc_is_available = false\n"))
+            .await
+            .unwrap();
+        // It runs as a server without OIDC: a node without a key waits
+        // for an administrator.
+        assert!(tailnet.plugins().interactive.is_none());
+    }
+
     #[tokio::test]
     async fn admin_client_talks_to_the_socket() {
         use std::os::unix::fs::PermissionsExt;
@@ -1515,9 +1634,57 @@ mod tests {
         // A stale socket file from a previous run is replaced.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"stale").unwrap();
-        let listener = admin::bind(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o660, "socket must not be world-accessible");
+        let mode_of =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        // The mode is the configured one, whatever the process's umask.
+        let other = dir.path().join("other.sock");
+        let _owner_only = admin::bind(&other, config::SocketMode(0o600)).unwrap();
+        assert_eq!(mode_of(&other), 0o600);
+        let _group_too = admin::bind(&other, config::SocketMode(0o770)).unwrap();
+        assert_eq!(mode_of(&other), 0o770);
+
+        let listener = admin::bind(&path, config::SocketMode::default()).unwrap();
+        // Nothing is left next to the socket.
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["admin.sock"]);
+
+        // What was in the directory before stays, whatever its name, and
+        // a second socket in the same directory does not disturb the first.
+        let beside = path.parent().unwrap();
+        let theirs = beside.join(".s");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("kept"), "x").unwrap();
+        let other = beside.join("other.sock");
+        let _other = admin::bind(&other, config::SocketMode::default()).unwrap();
+        assert!(theirs.join("kept").exists());
+        let mut left: Vec<_> = std::fs::read_dir(beside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".s", "admin.sock", "other.sock"]);
+
+        // A path at the limit for sockets still works: the socket's first
+        // path is no longer than its final one.
+        let room = 107 - dir.path().as_os_str().len() - "/".len();
+        let longest = dir.path().join("s".repeat(room));
+        let _at_the_limit = admin::bind(&longest, config::SocketMode::default()).unwrap();
+        assert_eq!(mode_of(&longest), 0o660);
+        // So does one with a short file name.
+        for name in ["a.s", "ab.s", "abc.s", "abcd.s"] {
+            let room = 107 - dir.path().as_os_str().len() - "//".len() - name.len();
+            let deep = dir.path().join("d".repeat(room));
+            std::fs::create_dir_all(&deep).unwrap();
+            let short = deep.join(name);
+            assert_eq!(short.as_os_str().len(), 107);
+            let _short = admin::bind(&short, config::SocketMode::default()).unwrap();
+            assert_eq!(mode_of(&short), 0o660);
+            assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 1);
+        }
+        assert_eq!(mode_of(&path), 0o660, "socket must not be world-accessible");
         tokio::spawn(async move {
             axum::serve(listener, admin_router(state().await))
                 .await

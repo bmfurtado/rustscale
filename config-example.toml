@@ -22,8 +22,12 @@ listen_addr = "0.0.0.0:8080"
 noise_private_key_path = "/var/lib/rustscale/noise_private.key"
 
 # Unix socket of the admin API the `rustscale` CLI talks to. Anyone who can
-# open it administers the server; it is created with mode 0660.
+# open it administers the server; `admin_socket_permission` sets its mode.
 admin_socket = "/var/run/rustscale/rustscale.sock"
+# File mode of the admin socket, in octal. "0660" lets its owner and group
+# in; give others access and every user of the machine administers the
+# server.
+admin_socket_permission = "0660"
 
 # How long one operation (a registration, a policy change, a node's update)
 # may take before the server abandons it and undoes what it wrote. Other
@@ -36,6 +40,17 @@ operation_timeout = "10s"
 [prefixes]
 v4 = "100.64.0.0/10"
 v6 = "fd7a:115c:a1e0::/48"
+# How a new node's addresses are picked: "sequential" takes the lowest free
+# address, "random" a free address anywhere in the range, so that addresses
+# do not show the order nodes joined in. Nodes keep the addresses they have.
+allocation = "sequential"
+
+[log]
+# The least severe messages logged: "error", "warn", "info", "debug" or
+# "trace". The RUST_LOG environment variable, when set, is used instead.
+level = "info"
+# "text" for one line per message, "json" for one JSON object per message.
+format = "text"
 
 [dns]
 # MagicDNS: clients resolve each other by name. A node is named after its
@@ -128,6 +143,12 @@ inactivity_timeout = "30m"
 # require_verified_email = true
 # # Expire a node when the ID token of its login does, not after node.expiry.
 # use_expiry_from_token = false
+# # Set to false to start even if the provider cannot be reached or does
+# # not answer as this issuer. The server then runs without OIDC login
+# # until it is restarted: nodes without a pre-auth key wait for
+# # `rustscale nodes register`. A mistyped issuer on a host that answers
+# # looks the same, so read the warning the server logs.
+# only_start_if_oidc_is_available = true
 # # Extra query parameters for the provider's login page.
 # [oidc.extra_params]
 # domain_hint = "example.com"
