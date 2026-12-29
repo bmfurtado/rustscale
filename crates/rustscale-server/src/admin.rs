@@ -697,17 +697,29 @@ pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixLis
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 
     // Socket paths are limited to about a hundred bytes, so the socket's
-    // first path is kept as short as a file name of four letters. One
-    // name will do: only one server can have this socket anyway.
-    let private = dir.join(".s");
-    // Left behind by a server that was killed mid-way.
-    let _ = std::fs::remove_dir_all(&private);
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&private)
-        .with_context(|| format!("creating {}", private.display()))?;
+    // first path is kept as short as a file name of six letters. The
+    // directory is always a new one of this call's own: nothing that was
+    // already there is touched, and servers whose sockets share a
+    // directory do not meet. One left behind by a server that was killed
+    // mid-way stays, holding at most a socket nobody listens on.
+    let mut attempts = 0;
+    let private = loop {
+        let mut random = [0u8; 2];
+        getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+        let name = u16::from_be_bytes(random) & 0xfff;
+        let private = dir.join(format!(".{name:03x}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&private) {
+            Ok(()) => break private,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 32 => {
+                attempts += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating {}", private.display()));
+            }
+        }
+    };
+    let staged = private.join("s");
     let made = (|| {
-        let staged = private.join("s");
         let listener = tokio::net::UnixListener::bind(&staged).with_context(|| {
             format!(
                 "binding admin socket {} (made at {} first)",
@@ -722,7 +734,10 @@ pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixLis
             .with_context(|| format!("putting the admin socket at {}", path.display()))?;
         Ok(listener)
     })();
-    let _ = std::fs::remove_dir_all(&private);
+    // After the move the directory is empty; after a failure it may still
+    // hold the socket.
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&private);
     made
 }
 

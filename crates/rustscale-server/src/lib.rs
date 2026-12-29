@@ -1651,6 +1651,22 @@ mod tests {
             .collect();
         assert_eq!(left, ["admin.sock"]);
 
+        // What was in the directory before stays, whatever its name, and
+        // a second socket in the same directory does not disturb the first.
+        let beside = path.parent().unwrap();
+        let theirs = beside.join(".s");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("kept"), "x").unwrap();
+        let other = beside.join("other.sock");
+        let _other = admin::bind(&other, config::SocketMode::default()).unwrap();
+        assert!(theirs.join("kept").exists());
+        let mut left: Vec<_> = std::fs::read_dir(beside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".s", "admin.sock", "other.sock"]);
+
         // A path at the limit for sockets still works: the socket's first
         // path is no longer than its final one.
         let room = 107 - dir.path().as_os_str().len() - "/".len();
