@@ -14,7 +14,7 @@ use std::path::Path;
 
 use ipnet::IpNet;
 use rustscale_policy::{Policy, PolicyNode, PolicyUser, Tailnet};
-use rustscale_types::{FilterRule, SshAction, SshRule};
+use rustscale_types::{CapMap, FilterRule, SshAction, SshRule};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -39,11 +39,15 @@ struct CapturedUser {
 
 #[derive(Debug, Deserialize)]
 struct CapturedNode {
+    #[serde(default, deserialize_with = "null_as_default")]
     tags: BTreeSet<String>,
     ipv4: IpAddr,
     ipv6: IpAddr,
+    #[serde(default)]
     user: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     routable_ips: Vec<IpNet>,
+    #[serde(default, deserialize_with = "null_as_default")]
     approved_routes: Vec<IpNet>,
 }
 
@@ -58,11 +62,31 @@ struct CapturedDevice {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct WireRule {
-    #[serde(rename = "SrcIPs")]
+    #[serde(rename = "SrcIPs", default, deserialize_with = "null_as_default")]
     src_ips: Vec<String>,
+    #[serde(default)]
     dst_ports: Vec<WireDst>,
     #[serde(rename = "IPProto", default)]
     ip_proto: Vec<u8>,
+    #[serde(default)]
+    cap_grant: Vec<WireCapGrant>,
+}
+
+/// Go writes an empty list as `null`.
+fn null_as_default<'de, D, T>(from: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(from)?.unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct WireCapGrant {
+    #[serde(default, deserialize_with = "null_as_default")]
+    dsts: Vec<String>,
+    cap_map: CapMap,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +112,8 @@ struct Normal {
     src_ips: Vec<String>,
     dst_ports: Vec<(String, u16, u16)>,
     ip_proto: Vec<u8>,
+    /// In the order sent: it follows the grant's destinations.
+    cap_grant: Vec<(Vec<String>, CapMap)>,
 }
 
 impl Normal {
@@ -95,6 +121,7 @@ impl Normal {
         mut src_ips: Vec<String>,
         mut dst_ports: Vec<(String, u16, u16)>,
         mut ip_proto: Vec<u8>,
+        cap_grant: Vec<(Vec<String>, CapMap)>,
     ) -> Self {
         src_ips.sort();
         dst_ports.sort();
@@ -103,6 +130,7 @@ impl Normal {
             src_ips,
             dst_ports,
             ip_proto,
+            cap_grant,
         }
     }
 
@@ -114,6 +142,10 @@ impl Normal {
                 .map(|d| (d.ip.clone(), d.ports.first, d.ports.last))
                 .collect(),
             rule.ip_proto.clone(),
+            rule.cap_grant
+                .iter()
+                .map(|grant| (grant.dsts.clone(), grant.cap_map.clone()))
+                .collect(),
         )
     }
 
@@ -125,6 +157,10 @@ impl Normal {
                 .map(|d| (d.ip.clone(), d.ports.first, d.ports.last))
                 .collect(),
             rule.ip_proto.clone(),
+            rule.cap_grant
+                .iter()
+                .map(|grant| (grant.dsts.clone(), grant.cap_map.clone()))
+                .collect(),
         )
     }
 }
@@ -151,15 +187,31 @@ fn load<D: DeserializeOwned>(category: &str) -> Vec<Capture<D>> {
 
 /// The capture's tailnet, and each device's id by name.
 fn tailnet<D>(capture: &Capture<D>) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeMap<String, u64>) {
-    let users: Vec<PolicyUser> = capture
+    let mut users: Vec<PolicyUser> = capture
         .users
         .iter()
+        .filter(|user| !user.email.is_empty())
         .map(|user| PolicyUser {
             id: user.id,
             name: user.name.clone(),
             email: Some(user.email.clone()),
         })
         .collect();
+    // Every capture was taken in the same tailnet of three users. Some
+    // record only the ones with devices, or none of their addresses.
+    for (id, name, email) in [
+        (1, "odin", "odin@example.com"),
+        (2, "thor", "thor@example.org"),
+        (3, "freya", "freya@example.com"),
+    ] {
+        if !users.iter().any(|user| user.name == name) {
+            users.push(PolicyUser {
+                id: 100 + id,
+                name: name.to_owned(),
+                email: Some(email.to_owned()),
+            });
+        }
+    }
 
     let mut ids = BTreeMap::new();
     let mut nodes = Vec::new();
@@ -199,11 +251,10 @@ const KNOWN_GAPS: &[(&str, &str)] = &[(
      (docs/decisions/0004-policy-engine.md)",
 )];
 
-#[test]
-fn acl_packet_filters_match_tailscale() {
-    let captures: Vec<Capture> = load("acl");
-    assert!(captures.len() >= 231, "only {} captures", captures.len());
-
+/// Compares the filter of every device under every accepted policy of
+/// `category`. Returns the captures that differ.
+fn filter_failures(category: &str, at_least: usize) -> BTreeMap<String, String> {
+    let captures = load::<CapturedDevice>(category);
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
     let mut compared = 0;
     for capture in captures.iter().filter(|c| c.accepted) {
@@ -238,16 +289,22 @@ fn acl_packet_filters_match_tailscale() {
             }
         }
     }
-    assert!(compared >= 1500, "only {compared} device filters compared");
-
-    check_against_known_gaps(failures, KNOWN_GAPS);
+    assert!(
+        compared >= at_least,
+        "only {compared} device filters compared"
+    );
+    failures
 }
 
-#[test]
-fn acl_peer_visibility_matches_tailscale() {
+/// Compares the peer list of every device under every accepted policy of
+/// `category`. Returns the captures that differ.
+fn peer_failures(category: &str, at_least: usize) -> BTreeMap<String, String> {
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
     let mut compared = 0;
-    for capture in load::<CapturedDevice>("acl").iter().filter(|c| c.accepted) {
+    for capture in load::<CapturedDevice>(category)
+        .iter()
+        .filter(|c| c.accepted)
+    {
         let Ok(policy) = Policy::parse(&capture.policy) else {
             failures.insert(capture.test_id.clone(), "rejected".to_owned());
             continue;
@@ -273,17 +330,22 @@ fn acl_peer_visibility_matches_tailscale() {
         }
     }
     assert!(
-        compared >= 1500,
+        compared >= at_least,
         "only {compared} device peer lists compared"
     );
-    check_against_known_gaps(failures, KNOWN_GAPS);
+    failures
 }
 
-#[test]
-fn acl_policies_tailscale_rejects_are_rejected_with_its_message() {
-    let captures: Vec<Capture> = load("acl");
+/// Checks that every policy of `category` Tailscale refused is refused
+/// with the same message. Returns the captures that differ.
+fn refusal_failures(category: &str, at_least: usize) -> BTreeMap<String, String> {
+    let captures = load::<CapturedDevice>(category);
     let rejected: Vec<_> = captures.iter().filter(|c| !c.accepted).collect();
-    assert!(rejected.len() >= 24, "only {} rejections", rejected.len());
+    assert!(
+        rejected.len() >= at_least,
+        "only {} rejections",
+        rejected.len()
+    );
 
     let mut failures = BTreeMap::new();
     for capture in rejected {
@@ -301,7 +363,56 @@ fn acl_policies_tailscale_rejects_are_rejected_with_its_message() {
             Err(_) => {}
         }
     }
-    check_against_known_gaps(failures, &[]);
+    failures
+}
+
+#[test]
+fn acl_packet_filters_match_tailscale() {
+    assert!(load::<CapturedDevice>("acl").len() >= 231);
+    check_against_known_gaps(filter_failures("acl", 1500), KNOWN_GAPS);
+}
+
+#[test]
+fn acl_peer_visibility_matches_tailscale() {
+    check_against_known_gaps(peer_failures("acl", 1500), KNOWN_GAPS);
+}
+
+#[test]
+fn acl_policies_tailscale_rejects_are_rejected_with_its_message() {
+    check_against_known_gaps(refusal_failures("acl", 24), &[]);
+}
+
+#[test]
+fn grant_packet_filters_match_tailscale() {
+    assert!(load::<CapturedDevice>("grant").len() >= 340);
+    check_against_known_gaps(filter_failures("grant", 2000), &[]);
+}
+
+/// Grant captures whose peer lists the engine is known to answer
+/// differently.
+const GRANT_PEER_GAPS: &[(&str, &str)] = &[
+    (
+        "grant-via-internet-exit-is-source",
+        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
+    ),
+    (
+        "grant-via-router-covered",
+        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
+    ),
+];
+
+const OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE: &str = "Tailscale lists a user's own devices to \
+    each other whatever the rules say; here only a rule does \
+    (docs/decisions/0004-policy-engine.md)";
+
+#[test]
+fn grant_peer_visibility_matches_tailscale() {
+    check_against_known_gaps(peer_failures("grant", 2000), GRANT_PEER_GAPS);
+}
+
+#[test]
+fn grant_policies_tailscale_rejects_are_rejected_with_its_message() {
+    check_against_known_gaps(refusal_failures("grant", 40), &[]);
 }
 
 fn check_against_known_gaps(mut failures: BTreeMap<String, String>, gaps: &[(&str, &str)]) {
@@ -419,40 +530,16 @@ impl NormalSsh {
     }
 }
 
-/// The policy of an SSH capture as this engine is asked to read it.
-fn ssh_policy<D>(capture: &Capture<D>) -> String {
-    let json = rustscale_policy::hujson::to_json(&capture.policy)
-        .unwrap_or_else(|e| panic!("{}: {e}", capture.test_id));
-    let mut policy: serde_json::Value =
-        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{}: {e}", capture.test_id));
-    // TODO(#20): many of these policies open the network with a grant,
-    // which the engine refuses until it enforces grants. A grant has no
-    // bearing on the SSH rules compared here.
-    if let Some(fields) = policy.as_object_mut() {
-        fields.remove("grants");
-    }
-    policy.to_string()
-}
-
 /// Accepted SSH captures the engine is known to answer differently,
 /// with the reason. As with [`KNOWN_GAPS`], one that starts matching
 /// fails the test.
-const KNOWN_SSH_GAPS: &[(&str, &str)] = &[
-    (
-        "ssh-b5",
-        "user:*@<domain> sources are refused: this server keeps no record of a tailnet's domains",
-    ),
-    (
-        "ssh-d10",
-        "user:*@<domain> sources are refused: this server keeps no record of a tailnet's domains",
-    ),
-];
+const KNOWN_SSH_GAPS: &[(&str, &str)] = &[];
 
 /// The same for SSH policies Tailscale rejects.
 const KNOWN_SSH_REJECTION_GAPS: &[(&str, &str)] = &[
     (
         "ssh-b4",
-        "user:*@<domain> sources are refused whatever the domain, so the message differs",
+        "user:*@<domain> is accepted for any domain; Tailscale wants one of the tailnet's own",
     ),
     (
         "ssh-d1",
@@ -487,7 +574,7 @@ fn compare_ssh_rules(
 ) -> usize {
     let mut compared = 0;
     for capture in load::<SshDevice>(category).iter().filter(|c| c.accepted) {
-        let policy = match Policy::parse(&ssh_policy(capture)) {
+        let policy = match Policy::parse(&capture.policy) {
             Ok(policy) => policy,
             Err(e) => {
                 failures.insert(capture.test_id.clone(), format!("rejected: {e}"));
@@ -551,7 +638,7 @@ fn ssh_policies_tailscale_rejects_are_rejected_with_its_message() {
         for capture in load::<SshDevice>(category).iter().filter(|c| !c.accepted) {
             rejections += 1;
             let want = capture.error.as_deref().expect("a rejection has a message");
-            match Policy::parse(&ssh_policy(capture)) {
+            match Policy::parse(&capture.policy) {
                 Ok(_) => {
                     failures.insert(capture.test_id.clone(), format!("accepted; want {want:?}"));
                 }

@@ -38,8 +38,9 @@ local user, and the device's own SSH server applies them.
   also names that user outright. And an address two users hold gives
   neither a login, as it names neither elsewhere in a policy. Headscale has no such
   guard, and the captures hold no such address.
-- **`user:*@<domain>` as a source is refused**, for the same missing
-  record: read as a user name it would match nobody without saying so.
+- **`user:*@<domain>` as a source accepts any domain**, for the same
+  missing record, and as the same alias does in `acls` and `grants`: it
+  stands for every user whose address on record is in that domain.
 - **The login name `0` is refused unless a rule names it**, next to
   `root`. Tailscale started sending this after most captures were taken;
   the engine always does, since some systems read `0` as root's user id.
@@ -60,5 +61,5 @@ turns them into the wire form, so an engine never deals in URLs.
 
 - How a person proves who they are for a `check` rule on a server
   without a login provider (#49).
-- A record of the domains a tailnet owns, which `user:*@<domain>` and
-  Tailscale's stricter reading of `localpart:` need.
+- A record of the domains a tailnet owns, which Tailscale's stricter
+  reading of `user:*@<domain>` and `localpart:` needs.

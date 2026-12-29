@@ -26,6 +26,7 @@ enum Keep {
 /// what is kept of each device.
 const CATEGORIES: &[(&str, &str, Keep)] = &[
     ("acl_results", "acl", Keep::Filters),
+    ("grant_results", "grant", Keep::Filters),
     ("ssh_results", "ssh", Keep::SshRules),
     ("ssh_results/forwarding", "ssh-forwarding", Keep::SshRules),
 ];

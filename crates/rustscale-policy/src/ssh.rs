@@ -78,13 +78,6 @@ pub(crate) fn parse_ssh(value: &Value) -> Result<Ssh, PolicyError> {
             "src" => {
                 for source in array(value, "ssh src")? {
                     let text = string(source, "an ssh src entry")?.trim();
-                    // Tailscale reads this as every user of a domain it
-                    // has on record for the tailnet. This server keeps no
-                    // such record, and reading it as a user name would
-                    // match nobody without saying so.
-                    if text.starts_with("user:*@") {
-                        return invalid(format!("src={text:?}: user:*@<domain> is not supported"));
-                    }
                     sources.push(Alias::parse(text)?);
                 }
             }
@@ -174,7 +167,9 @@ impl Policy {
                 Alias::Group(group) if !self.groups.contains_key(group) => {
                     return invalid(format!("src=group not found: {group:?}"));
                 }
-                Alias::Group(_) | Alias::AutoGroup(AutoGroup::Member) => from_user_sets = true,
+                Alias::Group(_) | Alias::UserDomain(_) | Alias::AutoGroup(AutoGroup::Member) => {
+                    from_user_sets = true;
+                }
                 Alias::Tag(tag) if !self.tag_owners.contains_key(tag) => {
                     return invalid(format!("src=tag not found: {tag:?}"));
                 }
@@ -248,6 +243,9 @@ impl Policy {
                 }
                 Alias::Host(name) => return invalid(format!("invalid dst {name:?}")),
                 Alias::Group(group) => return invalid(format!("invalid dst {group:?}")),
+                Alias::UserDomain(domain) => {
+                    return invalid(format!("invalid dst \"user:*@{domain}\""));
+                }
                 Alias::Prefix(net) => return invalid(format!("invalid dst \"{net}\"")),
             }
         }
@@ -526,6 +524,7 @@ mod tests {
             r#""tag:db""#,
             r#""autogroup:member""#,
             r#""autogroup:tagged""#,
+            r#""user:*@example.com""#,
         ] {
             assert!(parse(&rule(src, r#""tag:web""#)).is_ok(), "{src}");
         }
@@ -539,10 +538,6 @@ mod tests {
             (r#""autogroup:danger-all""#, "not valid on the src side"),
             (r#""group:nope""#, "group not found"),
             (r#""tag:nope""#, "tag not found"),
-            (
-                r#""user:*@example.com""#,
-                "user:*@<domain> is not supported",
-            ),
         ] {
             let message = rejected(&rule(src, r#""tag:web""#));
             assert!(message.contains(why), "{src}: {message}");

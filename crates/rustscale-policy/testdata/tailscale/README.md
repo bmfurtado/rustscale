@@ -1,8 +1,10 @@
 # Captures from Tailscale's hosted control plane
 
 Each file records a policy submitted to Tailscale, whether Tailscale
-accepted it, and for an accepted policy what every device of a fixed
-tailnet was then sent: the packet filter and peer list, or the SSH rules. They are the
+accepted it, and for an accepted policy what every device of the tailnet
+was then sent: the packet filter and peer list, or the SSH rules. The ACL
+and SSH captures share one eight-device tailnet; the grant captures bring
+their own, of up to fifteen devices. They are the
 reference the policy engine is tested against
 (`tests/tailscale_captures.rs`).
 
@@ -13,7 +15,7 @@ project and are published in its repository under
 main branch at commit `69349bdc` (after v0.30.0-beta.1).
 
 They are a reduced form of the originals, which hold each device's whole
-netmap (50 MB for the ACL set). Each `.jsonl.zst` file is zstd-compressed
+netmap (50 MB for the ACL set, 188 MB for the grants). Each `.jsonl.zst` file is zstd-compressed
 text with one capture per line, as JSON. To read one:
 
 ```sh
@@ -31,6 +33,7 @@ cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata
 | File | Source directory | What |
 | --- | --- | --- |
 | `acl.jsonl.zst` | `acl_results/` | 231 policies using `acls`: 207 accepted, 24 rejected with an error message |
+| `grant.jsonl.zst` | `grant_results/` | 340 policies using `grants`, 94 of them with `via`: 291 accepted, 49 rejected with an error message |
 | `ssh.jsonl.zst` | `ssh_results/` | 108 policies using `ssh`: 80 accepted, 28 rejected |
 | `ssh-forwarding.jsonl.zst` | `ssh_results/forwarding/` | 8 newer policies using `ssh`: 2 accepted, 6 rejected for a field that does not exist |
 

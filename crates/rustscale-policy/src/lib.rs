@@ -16,5 +16,8 @@ mod ssh;
 
 pub use compile::{Evaluation, PolicyNode, PolicyUser, Tailnet};
 pub use engine::{AclPolicyEngine, DefaultPolicy};
-pub use model::{Acl, Alias, AutoApprovers, AutoGroup, Destination, Owner, Policy, PolicyError};
+pub use model::{
+    Acl, Alias, AutoApprovers, AutoGroup, Destination, Grant, Owner, Policy, PolicyError,
+    ProtocolPorts,
+};
 pub use ssh::{CheckPeriod, Ssh};
