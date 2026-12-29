@@ -360,6 +360,13 @@ impl<'p> CompiledSsh<'p> {
                 else {
                     continue;
                 };
+                // An address must never be a way to root that the rule
+                // does not spell out: whoever hands out addresses at the
+                // identity provider would be handing out root.
+                let is_root = matches!(local, "root" | "0");
+                if is_root && !rule.users.iter().any(|user| user == local) {
+                    continue;
+                }
                 if domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
                     localparts.insert(user.id, local.to_owned());
                 }
@@ -711,6 +718,55 @@ mod tests {
                 .filter(|rule| rule.ssh_users.len() > 1)
                 .all(|rule| rule.ssh_users["root"].is_empty() && rule.ssh_users["0"].is_empty())
         );
+    }
+
+    #[test]
+    fn an_address_does_not_make_someone_root_unless_the_rule_names_root() {
+        let users = [
+            user(1, "mallory", Some("root@example.com")),
+            user(2, "trudy", Some("0@example.com")),
+            user(3, "carol", Some("carol@example.com")),
+        ];
+        let nodes = [
+            node(1, 1, &[]),
+            node(2, 2, &[]),
+            node(3, 3, &[]),
+            node(4, 3, &["tag:web"]),
+        ];
+        // What each rule sent to the web server lets someone log in as.
+        let logins = |users_json: &str| -> Vec<(String, String)> {
+            let policy = parse(&format!(
+                r#"{{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:web"],
+                     "users": {users_json}}}"#
+            ))
+            .unwrap();
+            let evaluation = policy.evaluate(Tailnet {
+                users: &users,
+                nodes: &nodes,
+            });
+            let mut logins = Vec::new();
+            for rule in evaluation.ssh(4) {
+                for local in rule.ssh_users.values().filter(|local| !local.is_empty()) {
+                    for principal in &rule.principals {
+                        logins.push((principal.to_string(), local.clone()));
+                    }
+                }
+            }
+            logins
+        };
+        let login = |ip: &str, local: &str| (ip.to_owned(), local.to_owned());
+
+        // Only carol's address gives her a login.
+        assert_eq!(
+            logins(r#"["localpart:*@example.com"]"#),
+            [login("100.64.0.3", "carol")]
+        );
+        // A rule that names root gives root to every source anyway, and
+        // then the address may say so too.
+        let with_root = logins(r#"["localpart:*@example.com", "root"]"#);
+        assert!(with_root.contains(&login("100.64.0.1", "root")));
+        assert!(with_root.contains(&login("100.64.0.3", "root")));
+        assert!(!with_root.iter().any(|(_, local)| local == "0"));
     }
 
     #[test]

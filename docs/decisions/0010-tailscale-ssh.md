@@ -32,7 +32,10 @@ local user, and the device's own SSH server applies them.
   Tailscale accepts only a domain it has on record for the tailnet;
   rustscale keeps no such record and accepts any domain, as Headscale
   does. Naming a domain whose addresses the provider does not vouch for
-  is the operator's mistake to avoid.
+  is the operator's mistake to avoid. One thing an address never does
+  is make someone root: a local part of `root` or `0` gives no login
+  unless the rule also names that user outright. Headscale has no such
+  guard, and the captures hold no such address.
 - **`user:*@<domain>` as a source is refused**, for the same missing
   record: read as a user name it would match nobody without saying so.
 - **The login name `0` is refused unless a rule names it**, next to
