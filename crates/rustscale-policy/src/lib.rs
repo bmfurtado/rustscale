@@ -12,7 +12,9 @@ pub mod ipset;
 mod compile;
 mod engine;
 mod model;
+mod ssh;
 
 pub use compile::{Evaluation, PolicyNode, PolicyUser, Tailnet};
 pub use engine::{AclPolicyEngine, DefaultPolicy};
 pub use model::{Acl, Alias, AutoApprovers, AutoGroup, Destination, Owner, Policy, PolicyError};
+pub use ssh::{CheckPeriod, Ssh};

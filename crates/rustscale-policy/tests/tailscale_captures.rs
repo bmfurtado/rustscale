@@ -2,7 +2,7 @@
 //!
 //! Each line of a file under `testdata/tailscale/` records a policy
 //! submitted to Tailscale, whether it was accepted, and what every device
-//! in a fixed eight-device tailnet was then sent. `cargo xtask
+//! of a fixed tailnet was then sent. `cargo xtask
 //! import-captures` produces the files from the captures Headscale
 //! publishes; the README next to them describes the format.
 
@@ -14,18 +14,20 @@ use std::path::Path;
 
 use ipnet::IpNet;
 use rustscale_policy::{Policy, PolicyNode, PolicyUser, Tailnet};
-use rustscale_types::FilterRule;
+use rustscale_types::{FilterRule, SshAction, SshRule};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
+/// A capture whose devices each recorded a `D`.
 #[derive(Debug, Deserialize)]
-struct Capture {
+struct Capture<D = CapturedDevice> {
     test_id: String,
     policy: String,
     accepted: bool,
     error: Option<String>,
     users: Vec<CapturedUser>,
     nodes: BTreeMap<String, CapturedNode>,
-    devices: BTreeMap<String, CapturedDevice>,
+    devices: BTreeMap<String, D>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,7 +129,7 @@ impl Normal {
     }
 }
 
-fn load(category: &str) -> Vec<Capture> {
+fn load<D: DeserializeOwned>(category: &str) -> Vec<Capture<D>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("testdata/tailscale")
         .join(format!("{category}.jsonl.zst"));
@@ -148,7 +150,7 @@ fn load(category: &str) -> Vec<Capture> {
 }
 
 /// The capture's tailnet, and each device's id by name.
-fn tailnet(capture: &Capture) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeMap<String, u64>) {
+fn tailnet<D>(capture: &Capture<D>) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeMap<String, u64>) {
     let users: Vec<PolicyUser> = capture
         .users
         .iter()
@@ -195,7 +197,7 @@ const KNOWN_GAPS: &[(&str, &str)] = &[];
 
 #[test]
 fn acl_packet_filters_match_tailscale() {
-    let captures = load("acl");
+    let captures: Vec<Capture> = load("acl");
     assert!(captures.len() >= 200, "only {} captures", captures.len());
 
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
@@ -234,14 +236,14 @@ fn acl_packet_filters_match_tailscale() {
     }
     assert!(compared >= 1500, "only {compared} device filters compared");
 
-    check_against_known_gaps(failures);
+    check_against_known_gaps(KNOWN_GAPS, failures);
 }
 
 #[test]
 fn acl_peer_visibility_matches_tailscale() {
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
     let mut compared = 0;
-    for capture in load("acl").iter().filter(|c| c.accepted) {
+    for capture in load::<CapturedDevice>("acl").iter().filter(|c| c.accepted) {
         let Ok(policy) = Policy::parse(&capture.policy) else {
             failures.insert(capture.test_id.clone(), "rejected".to_owned());
             continue;
@@ -270,12 +272,12 @@ fn acl_peer_visibility_matches_tailscale() {
         compared >= 1500,
         "only {compared} device peer lists compared"
     );
-    check_against_known_gaps(failures);
+    check_against_known_gaps(KNOWN_GAPS, failures);
 }
 
 #[test]
 fn acl_policies_tailscale_rejects_are_rejected_with_its_message() {
-    let captures = load("acl");
+    let captures: Vec<Capture> = load("acl");
     let rejected: Vec<_> = captures.iter().filter(|c| !c.accepted).collect();
     assert!(rejected.len() >= 16, "only {} rejections", rejected.len());
 
@@ -295,12 +297,12 @@ fn acl_policies_tailscale_rejects_are_rejected_with_its_message() {
             Err(_) => {}
         }
     }
-    check_against_known_gaps(failures);
+    check_against_known_gaps(KNOWN_GAPS, failures);
 }
 
-fn check_against_known_gaps(mut failures: BTreeMap<String, String>) {
+fn check_against_known_gaps(known: &[(&str, &str)], mut failures: BTreeMap<String, String>) {
     let mut fixed = Vec::new();
-    for (id, _) in KNOWN_GAPS {
+    for (id, _) in known {
         if failures.remove(*id).is_none() {
             fixed.push(*id);
         }
@@ -316,6 +318,242 @@ fn check_against_known_gaps(mut failures: BTreeMap<String, String>) {
     );
     assert!(
         fixed.is_empty(),
-        "these now match Tailscale; remove them from KNOWN_GAPS: {fixed:?}"
+        "these now match Tailscale; remove them from the list of known gaps: {fixed:?}"
     );
+}
+
+#[derive(Debug, Deserialize)]
+struct SshDevice {
+    ssh_rules: Vec<WireSshRule>,
+}
+
+/// An SSH rule as Tailscale serialises it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireSshRule {
+    principals: Vec<WirePrincipal>,
+    ssh_users: BTreeMap<String, String>,
+    action: WireSshAction,
+    #[serde(default)]
+    accept_env: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WirePrincipal {
+    #[serde(rename = "nodeIP")]
+    node_ip: IpAddr,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireSshAction {
+    #[serde(default)]
+    accept: bool,
+    #[serde(default)]
+    allow_agent_forwarding: bool,
+    #[serde(default)]
+    allow_local_port_forwarding: bool,
+    #[serde(default)]
+    allow_remote_port_forwarding: bool,
+    /// Where the device asks whether to let the session in. The captures
+    /// hold a placeholder host, so only its presence is compared.
+    #[serde(default)]
+    hold_and_delegate: String,
+}
+
+/// An SSH rule with its principals sorted: their order carries no meaning
+/// to a device, while a repeated address is kept as Tailscale sends it.
+/// The order of rules is compared, because the first match wins.
+#[derive(Debug, PartialEq, Eq)]
+struct NormalSsh {
+    principals: Vec<IpAddr>,
+    ssh_users: BTreeMap<String, String>,
+    action: SshAction,
+    accept_env: Vec<String>,
+}
+
+impl NormalSsh {
+    fn of_wire(rule: &WireSshRule, test_id: &str) -> Self {
+        let action = &rule.action;
+        let accept = action.accept
+            && action.allow_agent_forwarding
+            && action.allow_local_port_forwarding
+            && action.allow_remote_port_forwarding;
+        let check = !action.hold_and_delegate.is_empty()
+            && !action.accept
+            && !action.allow_agent_forwarding
+            && !action.allow_local_port_forwarding
+            && !action.allow_remote_port_forwarding;
+        assert!(
+            accept != check,
+            "{test_id}: an action that is neither a plain accept nor a plain check: {action:?}"
+        );
+        let mut principals: Vec<IpAddr> = rule.principals.iter().map(|p| p.node_ip).collect();
+        principals.sort_unstable();
+        Self {
+            principals,
+            ssh_users: rule.ssh_users.clone(),
+            action: if check {
+                SshAction::Check
+            } else {
+                SshAction::Accept
+            },
+            accept_env: rule.accept_env.clone(),
+        }
+    }
+
+    fn of_rule(rule: &SshRule) -> Self {
+        let mut principals = rule.principals.clone();
+        principals.sort_unstable();
+        Self {
+            principals,
+            ssh_users: rule.ssh_users.clone(),
+            action: rule.action,
+            accept_env: rule.accept_env.clone(),
+        }
+    }
+}
+
+/// The policy of an SSH capture as this engine is asked to read it.
+fn ssh_policy<D>(capture: &Capture<D>) -> String {
+    let json = rustscale_policy::hujson::to_json(&capture.policy)
+        .unwrap_or_else(|e| panic!("{}: {e}", capture.test_id));
+    let mut policy: serde_json::Value =
+        serde_json::from_str(&json).unwrap_or_else(|e| panic!("{}: {e}", capture.test_id));
+    // TODO(#20): many of these policies open the network with a grant,
+    // which the engine refuses until it enforces grants. A grant has no
+    // bearing on the SSH rules compared here.
+    if let Some(fields) = policy.as_object_mut() {
+        fields.remove("grants");
+    }
+    policy.to_string()
+}
+
+/// Accepted SSH captures the engine is known to answer differently,
+/// with the reason. As with [`KNOWN_GAPS`], one that starts matching
+/// fails the test.
+const KNOWN_SSH_GAPS: &[(&str, &str)] = &[
+    (
+        "ssh-b5",
+        "user:*@<domain> sources are refused: this server keeps no record of a tailnet's domains",
+    ),
+    (
+        "ssh-d10",
+        "user:*@<domain> sources are refused: this server keeps no record of a tailnet's domains",
+    ),
+];
+
+/// The same for SSH policies Tailscale rejects.
+const KNOWN_SSH_REJECTION_GAPS: &[(&str, &str)] = &[
+    (
+        "ssh-b4",
+        "user:*@<domain> sources are refused whatever the domain, so the message differs",
+    ),
+    (
+        "ssh-d1",
+        "localpart:*@<domain> is accepted for any domain, as in Headscale; Tailscale wants the \
+         tailnet's own",
+    ),
+    (
+        "ssh-e1",
+        "localpart:*@<domain> is accepted for any domain, as in Headscale; Tailscale wants the \
+         tailnet's own",
+    ),
+    (
+        "ssh-e2",
+        "localpart:*@<domain> is accepted for any domain, as in Headscale; Tailscale wants the \
+         tailnet's own",
+    ),
+    (
+        "ssh-malformed-user-localpart-multi-glob",
+        "localpart:*@<domain> is accepted for any domain, as in Headscale; Tailscale wants the \
+         tailnet's own",
+    ),
+];
+
+/// Compares the SSH rules of every device of every accepted capture of
+/// `category`, and returns how many devices were compared.
+fn compare_ssh_rules(category: &str, failures: &mut BTreeMap<String, String>) -> usize {
+    let mut compared = 0;
+    for capture in load::<SshDevice>(category).iter().filter(|c| c.accepted) {
+        let policy = match Policy::parse(&ssh_policy(capture)) {
+            Ok(policy) => policy,
+            Err(e) => {
+                failures.insert(capture.test_id.clone(), format!("rejected: {e}"));
+                continue;
+            }
+        };
+        let (users, nodes, ids) = tailnet(capture);
+        let evaluation = policy.evaluate(Tailnet {
+            users: &users,
+            nodes: &nodes,
+        });
+        for (name, device) in &capture.devices {
+            let want: Vec<NormalSsh> = device
+                .ssh_rules
+                .iter()
+                .map(|rule| NormalSsh::of_wire(rule, &capture.test_id))
+                .collect();
+            let mut got: Vec<NormalSsh> = evaluation
+                .ssh(ids[name])
+                .iter()
+                .map(NormalSsh::of_rule)
+                .collect();
+            // Tailscale began refusing the login name `0` after most of
+            // these captures were taken. The engine always refuses it, so
+            // the entry is set aside where a capture predates it.
+            for (want, got) in want.iter().zip(&mut got) {
+                if !want.ssh_users.contains_key("0")
+                    && got.ssh_users.get("0") == Some(&String::new())
+                {
+                    got.ssh_users.remove("0");
+                }
+            }
+            compared += 1;
+            if want != got {
+                failures
+                    .entry(capture.test_id.clone())
+                    .or_insert_with(|| format!("{name}:\n   want {want:?}\n    got {got:?}"));
+            }
+        }
+    }
+    compared
+}
+
+#[test]
+fn ssh_rules_match_tailscale() {
+    let mut failures = BTreeMap::new();
+    let compared = compare_ssh_rules("ssh", &mut failures);
+    assert!(compared >= 1100, "only {compared} devices compared");
+    // Newer captures, taken once Tailscale refused the login name `0`.
+    let newer = compare_ssh_rules("ssh-forwarding", &mut failures);
+    assert!(newer >= 4, "only {newer} devices compared");
+    check_against_known_gaps(KNOWN_SSH_GAPS, failures);
+}
+
+#[test]
+fn ssh_policies_tailscale_rejects_are_rejected_with_its_message() {
+    let mut failures = BTreeMap::new();
+    let mut rejections = 0;
+    for category in ["ssh", "ssh-forwarding"] {
+        for capture in load::<SshDevice>(category).iter().filter(|c| !c.accepted) {
+            rejections += 1;
+            let want = capture.error.as_deref().expect("a rejection has a message");
+            match Policy::parse(&ssh_policy(capture)) {
+                Ok(_) => {
+                    failures.insert(capture.test_id.clone(), format!("accepted; want {want:?}"));
+                }
+                Err(e) if e.to_string() != want => {
+                    failures.insert(
+                        capture.test_id.clone(),
+                        format!("want {want:?}\n    got {:?}", e.to_string()),
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    assert!(rejections >= 34, "only {rejections} rejections");
+    check_against_known_gaps(KNOWN_SSH_REJECTION_GAPS, failures);
 }

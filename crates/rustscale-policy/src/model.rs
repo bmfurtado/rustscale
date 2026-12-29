@@ -15,6 +15,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::hujson;
+use crate::ssh::{Ssh, parse_ssh};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PolicyError {
@@ -31,11 +32,11 @@ pub enum PolicyError {
     Invalid(String),
 }
 
-fn invalid<T>(message: impl Into<String>) -> Result<T, PolicyError> {
+pub(crate) fn invalid<T>(message: impl Into<String>) -> Result<T, PolicyError> {
     Err(PolicyError::Invalid(message.into()))
 }
 
-fn syntax<T>(message: impl Into<String>) -> Result<T, PolicyError> {
+pub(crate) fn syntax<T>(message: impl Into<String>) -> Result<T, PolicyError> {
     Err(PolicyError::Syntax(message.into()))
 }
 
@@ -194,13 +195,14 @@ pub struct Policy {
     /// Tag name (with `tag:`) to who may apply it.
     pub tag_owners: BTreeMap<String, Vec<Owner>>,
     pub acls: Vec<Acl>,
+    /// Tailscale SSH rules, in the order written.
+    pub ssh: Vec<Ssh>,
     pub auto_approvers: AutoApprovers,
 }
 
 /// Sections of a Tailscale policy file this engine does not act on.
 const UNSUPPORTED_SECTIONS: &[&str] = &[
     "grants",
-    "ssh",
     "nodeAttrs",
     "tests",
     "sshTests",
@@ -225,6 +227,7 @@ impl Policy {
 
         let mut policy = Policy::default();
         let mut acls = None;
+        let mut ssh = None;
         for (key, value) in &top {
             match key.as_str() {
                 "groups" => policy.groups = parse_groups(value)?,
@@ -233,6 +236,7 @@ impl Policy {
                 "autoApprovers" => policy.auto_approvers = parse_auto_approvers(value)?,
                 // Parsed after the loop: rules refer to the other sections.
                 "acls" => acls = Some(value),
+                "ssh" => ssh = Some(value),
                 "$schema" => {}
                 section if UNSUPPORTED_SECTIONS.contains(&section) => {
                     if !is_empty(value) {
@@ -246,6 +250,12 @@ impl Policy {
             policy.acls = array(value, "acls")?
                 .iter()
                 .map(parse_acl)
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(value) = ssh {
+            policy.ssh = array(value, "ssh")?
+                .iter()
+                .map(parse_ssh)
                 .collect::<Result<_, _>>()?;
         }
 
@@ -269,6 +279,9 @@ impl Policy {
         }
         for acl in &self.acls {
             self.validate_acl(acl)?;
+        }
+        for rule in &self.ssh {
+            self.validate_ssh(rule)?;
         }
         Ok(())
     }
@@ -372,7 +385,7 @@ fn is_empty(value: &Value) -> bool {
     }
 }
 
-fn array<'a>(value: &'a Value, what: &str) -> Result<&'a [Value], PolicyError> {
+pub(crate) fn array<'a>(value: &'a Value, what: &str) -> Result<&'a [Value], PolicyError> {
     match value {
         Value::Array(items) => Ok(items),
         Value::Null => Ok(&[]),
@@ -391,7 +404,7 @@ fn object<'a>(
     }
 }
 
-fn string<'a>(value: &'a Value, what: &str) -> Result<&'a str, PolicyError> {
+pub(crate) fn string<'a>(value: &'a Value, what: &str) -> Result<&'a str, PolicyError> {
     value
         .as_str()
         .ok_or_else(|| PolicyError::Syntax(format!("{what} must be a string")))
@@ -408,7 +421,17 @@ fn parse_groups(value: &Value) -> Result<BTreeMap<String, Vec<String>>, PolicyEr
         for member in array(members, &at)? {
             let member = string(member, &format!("a member of {at}"))?;
             if member.starts_with("group:") {
-                return invalid(format!("{at}: {member:?}: groups cannot contain groups"));
+                // Tailscale reports the innermost of two nested levels.
+                let nested = value.get(member).and_then(|inner| {
+                    let inner = inner.as_array()?.iter().filter_map(Value::as_str);
+                    Some((member, inner.into_iter().find(|m| m.starts_with("group:"))?))
+                });
+                return invalid(match nested {
+                    Some((group, member)) => {
+                        format!("groups[{group:?}]: {member:?}: group members cannot be recursive")
+                    }
+                    None => format!("{at}: {member:?}: group members cannot be recursive"),
+                });
             }
             if !member.contains('@') {
                 return invalid(format!(
@@ -451,6 +474,11 @@ fn parse_tag_owners(value: &Value) -> Result<BTreeMap<String, Vec<Owner>>, Polic
     for (tag, owners) in object(value, "tagOwners")?.into_iter().flatten() {
         if tag.strip_prefix("tag:").is_none_or(str::is_empty) {
             return invalid(format!("tag name {tag:?} must start with \"tag:\""));
+        }
+        if !tag["tag:".len()..].starts_with(|first: char| first.is_ascii_alphabetic()) {
+            return invalid(format!(
+                "tagOwners[{tag:?}]: tag names must start with a letter, after 'tag:'"
+            ));
         }
         tags.insert(
             tag.clone(),
@@ -882,7 +910,7 @@ mod tests {
         assert!(
             err.unwrap_err()
                 .to_string()
-                .contains("cannot contain groups")
+                .contains("group members cannot be recursive")
         );
         let err = Policy::parse(r#"{"groups": {"group:a": ["alice"]}}"#);
         assert!(err.unwrap_err().to_string().contains("must be a user"));
@@ -892,7 +920,7 @@ mod tests {
 
     #[test]
     fn sections_that_are_not_enforced_are_refused_unless_empty() {
-        for section in ["grants", "ssh", "nodeAttrs", "tests", "postures"] {
+        for section in ["grants", "nodeAttrs", "tests", "sshTests", "postures"] {
             let text = format!(r#"{{"{section}": [{{"x": 1}}]}}"#);
             assert_eq!(
                 Policy::parse(&text),

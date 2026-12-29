@@ -413,6 +413,14 @@ async fn map_stream_sends_self_then_peer_updates() {
             "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}],
         }])
     );
+    // The node may run its SSH server, and so far it lets nobody in. The
+    // empty policy is spelled out: a client keeps the rules it has when
+    // none is sent.
+    assert_eq!(
+        first["Node"]["CapMap"],
+        json!({"https://tailscale.com/cap/ssh": [], "ssh-env-vars": []})
+    );
+    assert_eq!(first["SSHPolicy"], json!({"rules": []}));
     assert!(first["DERPMap"]["Regions"].is_object());
 
     // A second node joins: the first stream learns about it, online, with
@@ -863,6 +871,91 @@ fn a_provider_users_chosen_name_is_never_their_login_name() {
 
     posing.email = Some("mallory@example.com".into());
     assert_eq!(posing.login_name(&[]), "mallory@example.com");
+}
+
+#[tokio::test]
+async fn ssh_rules_reach_the_device_they_open_and_leave_with_the_policy() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "").await;
+    let mut b = server.connect(2).await;
+    b.register(2, "web", Some(&web_key)).await;
+    let mut stream_b = b.map_stream(2, "").await;
+
+    let policy = r#"{
+        "tagOwners": {"tag:web": ["alice@"]},
+        "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:22"]}],
+        "ssh": [{
+            "action": "accept",
+            "src": ["alice@"],
+            "dst": ["tag:web"],
+            "users": ["autogroup:nonroot", "deploy"],
+            "acceptEnv": ["LANG"],
+        }],
+    }"#;
+    server.state.tailnet.set_policy(policy).await.unwrap();
+
+    // The web server is told to let alice's laptop in, as anyone but
+    // root.
+    let on_web = stream_b
+        .until("an ssh rule", |m| m["SSHPolicy"]["rules"][0].is_object())
+        .await;
+    assert_eq!(
+        on_web["SSHPolicy"],
+        json!({"rules": [{
+            "principals": [{"nodeIP": "100.64.0.1"}, {"nodeIP": "fd7a:115c:a1e0::1"}],
+            "sshUsers": {"*": "=", "0": "", "deploy": "deploy", "root": ""},
+            "action": {
+                "accept": true,
+                "allowAgentForwarding": true,
+                "allowLocalPortForwarding": true,
+                "allowRemotePortForwarding": true,
+            },
+            "acceptEnv": ["LANG"],
+        }]})
+    );
+    // The laptop is the source of the rule and opens nothing itself.
+    let on_laptop = stream_a
+        .until("the filter of the new policy", |m| {
+            m["PacketFilter"] == json!([])
+        })
+        .await;
+    assert_eq!(on_laptop["SSHPolicy"], json!({"rules": []}));
+
+    // Taking the rule out of the policy takes it off the device.
+    server
+        .state
+        .tailnet
+        .set_policy(r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
+        .await
+        .unwrap();
+    stream_b
+        .until("no ssh rules", |m| m["SSHPolicy"] == json!({"rules": []}))
+        .await;
+
+    // A rule that wants a check is refused until the server can answer
+    // one, and the policy in force stays.
+    let check = r#"{
+        "tagOwners": {"tag:web": ["alice@"]},
+        "ssh": [{"action": "check", "src": ["alice@"], "dst": ["tag:web"], "users": ["root"]}],
+    }"#;
+    let err = server.state.tailnet.set_policy(check).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("ssh action \"check\" is not supported yet"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

@@ -43,8 +43,9 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   Once a policy is set, only what it accepts is allowed, whatever the
   option says; a policy without `acls` allows nothing.
 - **A policy that cannot be enforced in full is refused.** The engine
-  handles `acls`, `groups`, `hosts` and `tagOwners`. A policy with a
-  non-empty `grants`, `ssh`, `tests`, `nodeAttrs`, `postures` or similar
+  handles `acls`, `groups`, `hosts`, `tagOwners` and `ssh` (see
+  `0009-tailscale-ssh.md`). A policy with a
+  non-empty `grants`, `tests`, `nodeAttrs`, `postures` or similar
   section is rejected by name, because ignoring a section would leave the
   operator with rules that silently do nothing. `autoApprovers` is the
   exception: it is validated and stored but approves nothing until nodes

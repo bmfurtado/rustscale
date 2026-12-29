@@ -95,6 +95,18 @@ impl Headscale {
         Self::run(net, 8080, "", &[])
     }
 
+    /// Start a Headscale that enforces `policy`, a Tailscale policy file.
+    pub fn start_with_policy(net: &Network, policy: &str) -> anyhow::Result<Self> {
+        Self::run_with_files(
+            net,
+            8080,
+            // A later `policy` key replaces the one in the base config.
+            "",
+            &[],
+            Some(policy),
+        )
+    }
+
     /// Start a Headscale that logs users in through `dex`, which must
     /// have been started with [`Dex::ALIAS`](crate::Dex::ALIAS) as its
     /// issuer host and [`oidc_callback`](Self::oidc_callback) of `port`
@@ -125,12 +137,27 @@ impl Headscale {
         extra_config: &str,
         docker_args: &[&str],
     ) -> anyhow::Result<Self> {
+        Self::run_with_files(net, port, extra_config, docker_args, None)
+    }
+
+    fn run_with_files(
+        net: &Network,
+        port: u16,
+        extra_config: &str,
+        docker_args: &[&str],
+        policy: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let image =
             std::env::var("RUSTSCALE_HEADSCALE_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
         let config_dir = tempfile::tempdir()?;
+        let mut config = config_on(Self::ALIAS, port, true);
+        if let Some(policy) = policy {
+            std::fs::write(config_dir.path().join("policy.hujson"), policy)?;
+            config = config.replace("path: \"\"\n", "path: /etc/headscale/policy.hujson\n");
+        }
         std::fs::write(
             config_dir.path().join("config.yaml"),
-            format!("{}{extra_config}", config_on(Self::ALIAS, port, true)),
+            format!("{config}{extra_config}"),
         )?;
         let mount = format!("{}:/etc/headscale:ro", config_dir.path().display());
         let mut args = vec!["--network", net.name(), "--network-alias", Self::ALIAS];
@@ -200,16 +227,27 @@ impl Headscale {
 
     /// Create a reusable pre-auth key for `user_id`.
     pub fn create_auth_key(&self, user_id: u64) -> anyhow::Result<String> {
-        let out = self.container.exec_ok(&[
+        self.create_tagged_auth_key(user_id, &[])
+    }
+
+    /// Create a reusable pre-auth key for `user_id` whose nodes get `tags`.
+    pub fn create_tagged_auth_key(&self, user_id: u64, tags: &[&str]) -> anyhow::Result<String> {
+        let user = user_id.to_string();
+        let tags = tags.join(",");
+        let mut command = vec![
             "headscale",
             "preauthkeys",
             "create",
             "--user",
-            &user_id.to_string(),
+            &user,
             "--reusable",
             "--expiration",
             "1h",
-        ])?;
+        ];
+        if !tags.is_empty() {
+            command.extend_from_slice(&["--tags", &tags]);
+        }
+        let out = self.container.exec_ok(&command)?;
         out.lines()
             .last()
             .map(|l| l.trim().to_owned())

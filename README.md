@@ -11,10 +11,10 @@ device posture checks.
 > pre-auth key or by logging in through an OpenID Connect provider, see
 > each other and connect, the server keeps its state in SQLite across
 > restarts, a Tailscale policy file (`acls`, `groups`, `hosts`,
-> `tagOwners`) decides who may reach what, and nodes resolve each other by
-> name (MagicDNS). Nodes relay through Tailscale's public DERP relays
-> unless you configure your own. Grants, SSH rules and subnet routes are
-> not there yet. Not ready for real use; see
+> `tagOwners`, `ssh`) decides who may reach what and who may log in over
+> Tailscale SSH, and nodes resolve each other by name (MagicDNS). Nodes
+> relay through Tailscale's public DERP relays unless you configure your
+> own. Grants, SSH check mode and subnet routes are not there yet. Not ready for real use; see
 > [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.

@@ -8,7 +8,7 @@
 //! Copyright (c) Tailscale Inc & AUTHORS).
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -121,11 +121,56 @@ pub struct MapResponse {
     /// config clears them.
     #[serde(rename = "DNSConfig", skip_serializing_if = "Option::is_none")]
     pub dns_config: Option<DnsConfig>,
+    /// `None` leaves the client's SSH rules as they are, so a full map
+    /// always carries a policy: one without rules lets nobody in.
+    #[serde(rename = "SSHPolicy", skip_serializing_if = "Option::is_none")]
+    pub ssh_policy: Option<SshPolicy>,
     #[serde(
         serialize_with = "go_time_out",
         skip_serializing_if = "Option::is_none"
     )]
     pub control_time: Option<SystemTime>,
+}
+
+/// `tailcfg.SSHPolicy`: who the node's Tailscale SSH server lets in.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SshPolicy {
+    /// Tried in order; the first match decides.
+    pub rules: Vec<SshRule>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshRule {
+    pub principals: Vec<SshPrincipal>,
+    pub ssh_users: BTreeMap<String, String>,
+    pub action: SshAction,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accept_env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SshPrincipal {
+    #[serde(rename = "nodeIP")]
+    pub node_ip: IpAddr,
+}
+
+/// The fields of `tailcfg.SSHAction` this server sets.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshAction {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reject: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub accept: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_agent_forwarding: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_local_port_forwarding: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_remote_port_forwarding: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -169,6 +214,10 @@ pub struct Node {
     pub machine_authorized: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+    /// What the node may do, by capability name. Each value is the
+    /// capability's arguments, of which the ones sent here have none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cap_map: BTreeMap<&'static str, [(); 0]>,
 }
 
 /// The fields of `tailcfg.DNSConfig` this server sets.

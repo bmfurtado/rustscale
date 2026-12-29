@@ -370,6 +370,255 @@ fn the_policy_decides_who_reaches_what() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn ssh_rules_decide_who_logs_in_as_whom() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    // Everyone may reach the web server on every port. Whether its SSH
+    // server lets them in is a separate matter.
+    let policy = |ssh: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:web": ["alice@"]}},
+                "acls": [{{"action": "accept", "src": ["*"], "dst": ["tag:web:*"]}}],
+                {ssh}
+            }}"#
+        )
+    };
+    server.set_policy(&policy("")).unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+
+    let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+    let phone = TailscaleNode::start_with_ssh(&net, "phone").unwrap();
+    let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &phone, &bob);
+    join(&server, &web, &tagged);
+    web.add_local_user("deploy").unwrap();
+    // The server lets every node run an SSH server; a client refuses to
+    // turn it on otherwise.
+    web.enable_ssh()
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let wait = Duration::from_secs(30);
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    phone.wait_for_peer_names(&["web"], wait).unwrap();
+
+    let context = || {
+        format!(
+            "Server log:\n{}\nweb log:\n{}",
+            server.logs(),
+            web.container().logs()
+        )
+    };
+    let login =
+        |from: &TailscaleNode, user: &str| from.ssh(user, "web", "whoami", Duration::from_secs(20));
+    // Rules reach the web server a moment after the policy is set.
+    let eventually = |from: &TailscaleNode, user: &str| {
+        let deadline = Instant::now() + wait;
+        loop {
+            match login(from, user) {
+                Ok(name) => return name,
+                Err(e) if Instant::now() >= deadline => panic!("{e}\n{}", context()),
+                Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+    };
+    let refused = |from: &TailscaleNode, user: &str| {
+        let deadline = Instant::now() + wait;
+        while let Ok(name) = login(from, user) {
+            assert!(
+                Instant::now() < deadline,
+                "{} still logs in as {name}\n{}",
+                from.hostname(),
+                context()
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+
+    // Reaching port 22 is not enough: with no SSH rule nobody gets in.
+    refused(&laptop, "deploy");
+    refused(&laptop, "root");
+
+    // Alice's devices may log in as deploy, and only as deploy.
+    server
+        .set_policy(&policy(
+            r#""ssh": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web"],
+                        "users": ["deploy"]}],"#,
+        ))
+        .unwrap();
+    assert_eq!(eventually(&laptop, "deploy"), "deploy");
+    refused(&laptop, "root");
+    refused(&phone, "deploy");
+
+    // The rule now names root instead: the login as deploy stops working.
+    server
+        .set_policy(&policy(
+            r#""ssh": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web"],
+                        "users": ["root"]}],"#,
+        ))
+        .unwrap();
+    assert_eq!(eventually(&laptop, "root"), "root");
+    refused(&laptop, "deploy");
+    refused(&phone, "root");
+
+    // autogroup:nonroot lets a member in under any name but root's.
+    server
+        .set_policy(&policy(
+            r#""ssh": [{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:web"],
+                        "users": ["autogroup:nonroot"]}],"#,
+        ))
+        .unwrap();
+    assert_eq!(eventually(&phone, "deploy"), "deploy");
+    refused(&phone, "root");
+
+    // Taking the rules out of the policy shuts everyone out again.
+    server.set_policy(&policy("")).unwrap();
+    refused(&phone, "deploy");
+    refused(&laptop, "root");
+}
+
+/// One policy, the same three clients on each server: who gets in as
+/// whom must not depend on which server handed out the rules.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn ssh_rules_let_in_the_same_logins_as_on_headscale() {
+    require_docker!();
+    let policy = r#"{
+        "tagOwners": {"tag:web": ["alice@"]},
+        "groups": {"group:ops": ["alice@"]},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+        "ssh": [
+            {"action": "accept", "src": ["group:ops"], "dst": ["tag:web"], "users": ["root"]},
+            {"action": "accept", "src": ["autogroup:member"], "dst": ["tag:web"],
+             "users": ["autogroup:nonroot"]},
+            {"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self"],
+             "users": ["deploy"]},
+        ],
+    }"#;
+
+    // Every login tried, as (from, to, user), and what came of it.
+    type Outcomes = Vec<((&'static str, &'static str, &'static str), Option<String>)>;
+    let outcomes = |nodes: &[&TailscaleNode], context: &dyn Fn() -> String| -> Outcomes {
+        let wait = Duration::from_secs(30);
+        for node in nodes {
+            node.add_local_user("deploy").unwrap();
+            node.add_local_user("builder").unwrap();
+            node.enable_ssh()
+                .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+            node.wait_for_peers(nodes.len() - 1, wait)
+                .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+        }
+        let by_name = |name: &str| {
+            *nodes
+                .iter()
+                .find(|node| node.hostname() == name)
+                .expect("a node of that name")
+        };
+        // The rules arrive with the netmap, a moment after the peers.
+        let deadline = Instant::now() + wait;
+        while by_name("laptop")
+            .ssh("root", "web", "whoami", Duration::from_secs(20))
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "no login yet\n{}", context());
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let mut seen = Vec::new();
+        for (from, to) in [
+            ("laptop", "web"),
+            ("phone", "web"),
+            ("web", "laptop"),
+            ("laptop", "phone"),
+            ("laptop", "desktop"),
+        ] {
+            for user in ["root", "deploy", "builder"] {
+                let login = by_name(from).ssh(user, to, "whoami", Duration::from_secs(20));
+                seen.push(((from, to, user), login.ok()));
+            }
+        }
+        seen
+    };
+
+    let on_rustscale = {
+        let (net, _relay, server) = setup();
+        server.set_policy(policy).unwrap();
+        server.create_user("alice").unwrap();
+        server.create_user("bob").unwrap();
+        let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+        let bob = server.create_auth_key("bob", &[]).unwrap();
+        let tagged = server
+            .create_auth_key("alice", &["--tag", "tag:web"])
+            .unwrap();
+        let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+        let desktop = TailscaleNode::start_with_ssh(&net, "desktop").unwrap();
+        let phone = TailscaleNode::start_with_ssh(&net, "phone").unwrap();
+        let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+        join(&server, &laptop, &alice);
+        join(&server, &desktop, &alice);
+        join(&server, &phone, &bob);
+        join(&server, &web, &tagged);
+        outcomes(&[&laptop, &desktop, &phone, &web], &|| {
+            format!("Server log:\n{}", server.logs())
+        })
+    };
+
+    let on_headscale = {
+        let net = Network::create().unwrap();
+        let headscale = Headscale::start_with_policy(&net, policy).unwrap();
+        let alice = headscale.create_user("alice").unwrap();
+        let bob = headscale.create_user("bob").unwrap();
+        let alice_key = headscale.create_auth_key(alice).unwrap();
+        let bob_key = headscale.create_auth_key(bob).unwrap();
+        let tagged = headscale
+            .create_tagged_auth_key(alice, &["tag:web"])
+            .unwrap();
+        let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+        let desktop = TailscaleNode::start_with_ssh(&net, "desktop").unwrap();
+        let phone = TailscaleNode::start_with_ssh(&net, "phone").unwrap();
+        let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+        for (node, key) in [
+            (&laptop, &alice_key),
+            (&desktop, &alice_key),
+            (&phone, &bob_key),
+            (&web, &tagged),
+        ] {
+            let up = node
+                .up(&headscale.login_server(), key, Duration::from_secs(60))
+                .unwrap();
+            assert!(up.success, "{}\n{}", up.output, headscale.logs());
+        }
+        outcomes(&[&laptop, &desktop, &phone, &web], &|| {
+            format!("Headscale log:\n{}", headscale.logs())
+        })
+    };
+
+    assert_eq!(on_rustscale, on_headscale);
+    // And they are the logins the policy describes.
+    let let_in: Vec<_> = on_rustscale
+        .iter()
+        .filter_map(|(login, user)| Some((*login, user.as_deref()?)))
+        .collect();
+    assert_eq!(
+        let_in,
+        [
+            (("laptop", "web", "root"), "root"),
+            (("laptop", "web", "deploy"), "deploy"),
+            (("laptop", "web", "builder"), "builder"),
+            (("phone", "web", "deploy"), "deploy"),
+            (("phone", "web", "builder"), "builder"),
+            (("laptop", "desktop", "deploy"), "deploy"),
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn a_deny_all_default_isolates_nodes_until_a_policy_is_set() {
     require_docker!();
     let net = Network::create().unwrap();

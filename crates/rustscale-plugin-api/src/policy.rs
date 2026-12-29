@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use rustscale_types::{FilterRule, Node, NodeId, User};
+use rustscale_types::{FilterRule, Node, NodeId, SshRule, User};
 
 use crate::{Ctx, PluginResult};
 
@@ -43,6 +43,16 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
         view: TailnetView<'_>,
         node: NodeId,
     ) -> PluginResult<Vec<FilterRule>>;
+
+    /// The Tailscale SSH rules to send to `node`, in the order its SSH
+    /// server is to try them. The node lets in only what a rule accepts,
+    /// so an engine without SSH rules returns none.
+    fn ssh_rules_for(
+        &self,
+        ctx: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<SshRule>>;
 
     /// Which peers `node` should see in its netmap.
     fn visible_peers(

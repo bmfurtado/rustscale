@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rustscale_plugin_api::TailnetView;
-use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User, UserId};
+use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
@@ -20,6 +20,9 @@ pub struct NetMap {
     /// [`User::login_name`].
     pub login_names: BTreeMap<UserId, String>,
     pub filter: Vec<FilterRule>,
+    /// Who may open a Tailscale SSH session to this node, and as whom.
+    /// Empty means nobody.
+    pub ssh: Vec<SshRule>,
     pub derp: DerpMap,
     pub base_domain: String,
     pub dns: DnsConfig,
@@ -41,7 +44,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         return Ok(None);
     };
 
-    let (visible, filter) = match &tailnet.plugins.policy {
+    let (visible, filter, ssh) = match &tailnet.plugins.policy {
         Some(policy) => {
             let view = TailnetView {
                 users: all_users,
@@ -50,6 +53,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
             (
                 policy.visible_peers(&ctx, view, id)?,
                 policy.filter_for(&ctx, view, id)?,
+                policy.ssh_rules_for(&ctx, view, id)?,
             )
         }
         None => (
@@ -57,6 +61,9 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
             // With no policy engine configured every node may reach every
             // other, matching Headscale's behaviour without a policy file.
             vec![FilterRule::allow_all()],
+            // SSH sessions are let in by rules only, and nothing here
+            // makes any.
+            Vec::new(),
         ),
     };
 
@@ -99,6 +106,8 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         users,
         login_names,
         filter,
+        // A node whose key expired is cut off from SSH as from the rest.
+        ssh: if self_expired { Vec::new() } else { ssh },
         derp: tailnet.derp_map_in(&ctx).await?,
         dns: DnsConfig::for_node(config.magic_dns, &config.base_domain),
         base_domain: config.base_domain.clone(),

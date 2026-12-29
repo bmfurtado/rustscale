@@ -27,10 +27,11 @@ The policy engine has a stronger reference than Headscale: captures from
 Tailscale's hosted control plane, in
 `crates/rustscale-policy/testdata/tailscale/` (see the README there).
 `tests/tailscale_captures.rs` runs every one and requires the same packet
-filter, the same peer list, and for a rejected policy the same error
-message. A capture that does not match has to be listed in `KNOWN_GAPS`
-with the reason, and the test fails once a listed capture matches, so the
-list only ever shrinks. Behaviour the captures do not reach is unit-tested
+filter, the same peer list, the same SSH rules in the same order, and for
+a rejected policy the same error message. A capture that does not match
+has to be listed in `KNOWN_GAPS` (or its SSH counterparts) with the
+reason, and the test fails once a listed capture matches, so the lists
+only ever shrink. Behaviour the captures do not reach is unit-tested
 next to the code and says so.
 
 Plugins of the same kind are held to one behaviour by shared suites in
@@ -51,6 +52,13 @@ Browser logins are tested against a real identity provider:
 scripted HTTP client that keeps cookies, follows redirects and submits
 forms as a person would. Clients are logged in with `tailscale up`
 without a key; the test reads the login URL from the client's status.
+
+Tailscale SSH is tested by logging in: `TailscaleNode::start_with_ssh`
+runs the client in an image that also has OpenSSH and a Debian userland,
+built on first use from the client image and `buildpack-deps`, and
+`TailscaleNode::ssh` runs `tailscale ssh`. One scenario changes the
+rules under running clients; another runs the same policy and logins
+against Headscale and requires the same outcome.
 
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

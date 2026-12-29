@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use std::rc::Rc;
 
 use ipnet::IpNet;
-use rustscale_types::{FilterRule, NetPortRange, PortRange};
+use rustscale_types::{FilterRule, NetPortRange, PortRange, SshRule};
 
 use crate::ipset::{IpSet, net_string};
 use crate::model::{Acl, Alias, AutoGroup, Policy};
@@ -46,7 +46,7 @@ pub struct PolicyNode {
 }
 
 impl PolicyNode {
-    fn is_tagged(&self) -> bool {
+    pub(crate) fn is_tagged(&self) -> bool {
         !self.tags.is_empty()
     }
 
@@ -74,7 +74,7 @@ impl PolicyNode {
         }
     }
 
-    fn in_set(&self, set: &IpSet) -> bool {
+    pub(crate) fn in_set(&self, set: &IpSet) -> bool {
         self.ips.iter().any(|ip| set.contains(*ip))
     }
 }
@@ -157,7 +157,7 @@ impl Policy {
     /// The addresses an alias stands for. `autogroup:self` depends on the
     /// device being compiled for and is handled by the caller; here it is
     /// empty.
-    fn resolve(&self, tailnet: Tailnet<'_>, alias: &Alias) -> IpSet {
+    pub(crate) fn resolve(&self, tailnet: Tailnet<'_>, alias: &Alias) -> IpSet {
         let mut set = IpSet::new();
         match alias {
             Alias::Wildcard => return tailnet_addresses(),
@@ -299,6 +299,7 @@ impl Policy {
                 .map(|(id, rules)| (id, rules.into_iter().map(|c| c.rule).collect()))
                 .collect(),
             peers,
+            ssh: self.compile_ssh(tailnet),
         }
     }
 
@@ -334,9 +335,16 @@ impl Policy {
 pub struct Evaluation {
     filters: BTreeMap<u64, Vec<FilterRule>>,
     peers: BTreeMap<u64, BTreeSet<u64>>,
+    ssh: BTreeMap<u64, Vec<SshRule>>,
 }
 
 impl Evaluation {
+    /// The Tailscale SSH rules to send to `node`, in the order its SSH
+    /// server tries them. Empty for a device no rule opens.
+    pub fn ssh(&self, node: u64) -> &[SshRule] {
+        self.ssh.get(&node).map_or(&[], Vec::as_slice)
+    }
+
     /// The packet filter to send to `node`: every rule with a destination
     /// that device serves, cut down to those destinations. Empty for a
     /// device that was not in the tailnet.

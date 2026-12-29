@@ -1,4 +1,7 @@
-//! Compiled packet-filter rules, the output of a policy engine.
+//! Compiled packet-filter and SSH rules, the output of a policy engine.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +66,36 @@ impl FilterRule {
             ip_proto: Vec::new(),
         }
     }
+}
+
+/// What a device's Tailscale SSH server does with a connection a rule
+/// matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SshAction {
+    /// Let the connection in.
+    Accept,
+    /// Hold the connection and ask the control server, which lets it in
+    /// once the person connecting has recently proved who they are.
+    Check,
+}
+
+/// One Tailscale SSH rule delivered to a device: connections from any of
+/// `principals` may log in as the local users `ssh_users` allows. A
+/// device's SSH server uses the first rule that matches and refuses a
+/// connection no rule matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshRule {
+    /// Tailnet addresses the rule applies to connections from. An address
+    /// may be listed more than once, as Tailscale does.
+    pub principals: Vec<IpAddr>,
+    /// The login name asked for, to the local user it becomes. A key of
+    /// `*` covers every name not listed; a value of `=` means the name
+    /// asked for, and an empty value refuses the name.
+    pub ssh_users: BTreeMap<String, String>,
+    pub action: SshAction,
+    /// Names of environment variables the connecting side may set, where
+    /// `*` and `?` are wildcards.
+    pub accept_env: Vec<String>,
 }
 
 #[cfg(test)]

@@ -1,3 +1,6 @@
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -25,28 +28,93 @@ pub struct UpOutcome {
     pub output: String,
 }
 
+/// The client image with an OpenSSH client and a Debian userland added,
+/// for tests of Tailscale SSH: `tailscale ssh` runs the system's `ssh`,
+/// and the SSH server logs people in as local users. Built on first use
+/// from images only, so it needs no package mirror.
+fn ssh_image() -> anyhow::Result<String> {
+    static BUILT: OnceLock<Result<String, String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let version = tailscale_version();
+            let tag = format!("rustscale-harness/tailscale-ssh:{version}");
+            let dockerfile = format!(
+                "FROM tailscale/tailscale:{version} AS tailscale\n\
+                 FROM buildpack-deps:bookworm-scm\n\
+                 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled \
+                 /usr/local/bin/\n"
+            );
+            let mut build = Command::new("docker")
+                .args(["build", "--quiet", "--tag", &tag, "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("running docker build: {e}"))?;
+            build
+                .stdin
+                .take()
+                .expect("stdin is piped")
+                .write_all(dockerfile.as_bytes())
+                .map_err(|e| format!("writing the Dockerfile: {e}"))?;
+            let out = build
+                .wait_with_output()
+                .map_err(|e| format!("waiting for docker build: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "docker build failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(tag)
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
 impl TailscaleNode {
     pub fn start(net: &Network, hostname: &str) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
-        let container = Container::run(
-            unique_name(hostname),
-            &[
-                "--network",
-                net.name(),
-                "--hostname",
-                hostname,
-                // Lets the client reach a control server running on the host.
-                "--add-host=host.docker.internal:host-gateway",
-                // Test relays speak DERP over plain HTTP.
-                "--env",
-                "TS_DEBUG_USE_DERP_HTTP=true",
-                "--entrypoint",
-                "tailscaled",
-                &image,
-                "--tun=userspace-networking",
-                "--state=mem:",
-            ],
-        )?;
+        Self::start_image(net, hostname, &image, &[])
+    }
+
+    /// Like [`start`](Self::start), in a container that can also be an
+    /// SSH client and has local users to log in as.
+    pub fn start_with_ssh(net: &Network, hostname: &str) -> anyhow::Result<Self> {
+        // The SSH server keeps its host keys in a directory of its own,
+        // even while the node's state is held in memory.
+        Self::start_image(
+            net,
+            hostname,
+            &ssh_image()?,
+            &["--statedir=/var/lib/tailscale"],
+        )
+    }
+
+    fn start_image(
+        net: &Network,
+        hostname: &str,
+        image: &str,
+        daemon_args: &[&str],
+    ) -> anyhow::Result<Self> {
+        let mut args = vec![
+            "--network",
+            net.name(),
+            "--hostname",
+            hostname,
+            // Lets the client reach a control server running on the host.
+            "--add-host=host.docker.internal:host-gateway",
+            // Test relays speak DERP over plain HTTP.
+            "--env",
+            "TS_DEBUG_USE_DERP_HTTP=true",
+            "--entrypoint",
+            "tailscaled",
+            image,
+            "--tun=userspace-networking",
+            "--state=mem:",
+        ];
+        args.extend_from_slice(daemon_args);
+        let container = Container::run(unique_name(hostname), &args)?;
         let node = Self {
             container,
             hostname: hostname.to_owned(),
@@ -317,6 +385,48 @@ impl TailscaleNode {
             );
         }
         Ok(text)
+    }
+
+    /// Turn on this node's Tailscale SSH server.
+    pub fn enable_ssh(&self) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&["tailscale", "set", "--ssh"])
+            .map(drop)
+    }
+
+    /// Create a local user to log in as. Needs
+    /// [`start_with_ssh`](Self::start_with_ssh).
+    pub fn add_local_user(&self, name: &str) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&["useradd", "--create-home", name])
+            .map(drop)
+    }
+
+    /// `tailscale ssh <user>@<host> <command>` from this node, which
+    /// needs [`start_with_ssh`](Self::start_with_ssh). Returns what the
+    /// command printed; fails with ssh's complaint if the other side does
+    /// not let the session in, or nothing answers within `timeout`.
+    pub fn ssh(
+        &self,
+        user: &str,
+        host: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<String> {
+        let secs = timeout.as_secs().max(1).to_string();
+        let target = format!("{user}@{host}");
+        let out = self
+            .container
+            .exec(&["timeout", &secs, "tailscale", "ssh", &target, command])?;
+        if !out.status.success() {
+            bail!(
+                "{} could not ssh to {target}: {}{}",
+                self.hostname,
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
     /// `tailscale ping` (disco-level ping); returns its output on success.

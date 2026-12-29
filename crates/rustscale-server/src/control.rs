@@ -452,8 +452,10 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         .map(|(n, online)| ts_node(n, netmap.fqdn(n), Some(*online)))
         .collect();
     peers.sort_by_key(|p| p.id);
+    let mut node = ts_node(&netmap.node, netmap.fqdn(&netmap.node), None);
+    node.cap_map = SELF_CAPABILITIES.iter().map(|cap| (*cap, [])).collect();
     tailcfg::MapResponse {
-        node: Some(ts_node(&netmap.node, netmap.fqdn(&netmap.node), None)),
+        node: Some(node),
         derp_map: Some(derp_map(&netmap.derp)),
         peers: Some(peers),
         peers_removed,
@@ -473,8 +475,53 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
             domains: netmap.dns.search_domains.clone(),
             proxied: netmap.dns.magic_dns,
         }),
+        ssh_policy: Some(tailcfg::SshPolicy {
+            rules: netmap.ssh.iter().map(ssh_rule).collect(),
+        }),
         control_time: Some(SystemTime::now()),
         ..Default::default()
+    }
+}
+
+/// What every node is told it may do.
+const SELF_CAPABILITIES: &[&str] = &[
+    // Without this a client refuses to turn its SSH server on. Who is
+    // let in is still up to the SSH rules, and there are none unless the
+    // policy makes some.
+    "https://tailscale.com/cap/ssh",
+    // Lets the SSH server honour a rule's `acceptEnv`.
+    "ssh-env-vars",
+];
+
+fn ssh_rule(rule: &rustscale_types::SshRule) -> tailcfg::SshRule {
+    let action = match rule.action {
+        rustscale_types::SshAction::Accept => tailcfg::SshAction {
+            accept: true,
+            allow_agent_forwarding: true,
+            allow_local_port_forwarding: true,
+            allow_remote_port_forwarding: true,
+            ..Default::default()
+        },
+        // TODO(#49): hold the session and have the node ask this server
+        // whether to let it in. Until the server can answer, a rule that
+        // wants a check lets nothing in.
+        rustscale_types::SshAction::Check => tailcfg::SshAction {
+            reject: true,
+            message: "This connection needs a check that the control server cannot perform \
+                      yet.\n"
+                .to_owned(),
+            ..Default::default()
+        },
+    };
+    tailcfg::SshRule {
+        principals: rule
+            .principals
+            .iter()
+            .map(|ip| tailcfg::SshPrincipal { node_ip: *ip })
+            .collect(),
+        ssh_users: rule.ssh_users.clone(),
+        action,
+        accept_env: rule.accept_env.clone(),
     }
 }
 
@@ -531,6 +578,7 @@ fn ts_node(node: &rustscale_types::Node, fqdn: String, online: Option<bool>) -> 
         online,
         machine_authorized: true,
         expired: node.key_expiry.is_some_and(|t| t <= SystemTime::now()),
+        cap_map: Default::default(),
     }
 }
 

@@ -351,7 +351,7 @@ mod tests {
         let (status, body) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": broken}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body, json!({"error": "src=tag not found: \"tag:nope\""}));
-        let unsupported = r#"{"ssh": [{"action": "accept"}]}"#;
+        let unsupported = r#"{"postures": {"posture:linux": ["node:os == 'linux'"]}}"#;
         let (status, body) = call(
             &app,
             "PUT",
@@ -364,7 +364,7 @@ mod tests {
             body["error"]
                 .as_str()
                 .unwrap()
-                .contains("\"ssh\" is not supported")
+                .contains("\"postures\" is not supported")
         );
         let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": null}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -416,13 +416,15 @@ mod tests {
         second
             .plugins()
             .store
-            .set_policy(Some(r#"{"ssh": [{"action": "accept"}]}"#))
+            .set_policy(Some(
+                r#"{"postures": {"posture:linux": ["node:os == 'linux'"]}}"#,
+            ))
             .await
             .unwrap();
         drop(second);
         let err = build_tailnet(&config).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("\"ssh\" is not supported"),
+            format!("{err:#}").contains("\"postures\" is not supported"),
             "{err:#}"
         );
     }

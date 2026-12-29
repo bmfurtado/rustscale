@@ -1,0 +1,59 @@
+# 0009: Tailscale SSH rules
+
+Status: proposed (2026-12-29).
+
+## Decision
+
+The policy file's `ssh` section is enforced: each device is sent the
+rules that say who may open a Tailscale SSH session to it and as which
+local user, and the device's own SSH server applies them.
+
+- **The reference is Tailscale's output**, as for ACLs (`0004`). The 116
+  SSH captures Headscale publishes are tests: same rules, same order,
+  same error for a rejected policy. The rule shapes follow Headscale's
+  compiler, which worked them out.
+- **SSH access comes from rules only.** With no policy, or a policy
+  without `ssh`, a device is sent an empty rule list and lets nobody in,
+  whatever `[policy] default` says about the network. The list is always
+  sent, because a client that is sent none keeps the rules it had.
+- **Every node may turn its SSH server on.** Clients refuse to unless
+  the control server says the tailnet allows it, so the capability is
+  always sent, as Headscale does. There is no switch to turn Tailscale
+  SSH off for a whole server; a policy without `ssh` rules has that
+  effect.
+- **The network rules still apply.** An SSH rule does not open port 22.
+  As on Tailscale, a session needs an ACL that lets the source reach the
+  destination and an SSH rule that lets it log in.
+- **`localpart:*@<domain>` trusts the address on record.** It lets a
+  user log in under the local part of their e-mail address. That address
+  only exists for users who logged in through an identity provider, and
+  only when the provider's word for it is accepted (`0005`). Users
+  created by the administrator have none and get no login from it.
+  Tailscale accepts only a domain it has on record for the tailnet;
+  rustscale keeps no such record and accepts any domain, as Headscale
+  does. Naming a domain whose addresses the provider does not vouch for
+  is the operator's mistake to avoid.
+- **`user:*@<domain>` as a source is refused**, for the same missing
+  record: read as a user name it would match nobody without saying so.
+- **The login name `0` is refused unless a rule names it**, next to
+  `root`. Tailscale started sending this after most captures were taken;
+  the engine always does, since some systems read `0` as root's user id.
+- **`check` rules are refused for now** (#49), like every part of a
+  policy that would not be enforced as written. The engine already works
+  out their rules and matches the captures; what is missing is the
+  server's answer when a device asks whether to let a session in.
+  `sshTests` is refused too (#50).
+
+## Changes to the plugin traits
+
+`PolicyEngine` gains `ssh_rules_for`, next to `filter_for`. It has no
+default: an engine has to say that it lets nobody in. `SshRule` and
+`SshAction` in `rustscale-types` are what an engine returns; the server
+turns them into the wire form, so an engine never deals in URLs.
+
+## Not decided here
+
+- How a person proves who they are for a `check` rule on a server
+  without a login provider (#49).
+- A record of the domains a tailnet owns, which `user:*@<domain>` and
+  Tailscale's stricter reading of `localpart:` need.

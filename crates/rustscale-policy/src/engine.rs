@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rustscale_plugin_api::{Ctx, PluginError, PluginResult, PolicyEngine, TailnetView};
-use rustscale_types::{FilterRule, NodeId};
+use rustscale_types::{FilterRule, NodeId, SshAction, SshRule};
 
 use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Tailnet};
 
@@ -136,7 +136,20 @@ impl AclPolicyEngine {
 }
 
 fn parse(text: &str) -> PluginResult<Policy> {
-    Policy::parse(text).map_err(|e| PluginError::Invalid(e.to_string()))
+    let policy = Policy::parse(text).map_err(|e| PluginError::Invalid(e.to_string()))?;
+    // TODO(#49): a check rule has a device ask the server whether to let
+    // a session in, which the server cannot answer yet. Refused like any
+    // other part of a policy that would not be enforced as written.
+    if policy
+        .ssh
+        .iter()
+        .any(|rule| rule.action == SshAction::Check)
+    {
+        return Err(PluginError::Invalid(
+            "ssh action \"check\" is not supported yet".to_owned(),
+        ));
+    }
+    Ok(policy)
 }
 
 impl PolicyEngine for AclPolicyEngine {
@@ -188,6 +201,21 @@ impl PolicyEngine for AclPolicyEngine {
                 DefaultPolicy::DenyAll => Vec::new(),
             },
         })
+    }
+
+    fn ssh_rules_for(
+        &self,
+        _ctx: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<SshRule>> {
+        // SSH access is only ever granted by a rule. With no policy set
+        // there are none, even where the default lets every device reach
+        // every other.
+        Ok(self
+            .evaluation(view)
+            .map(|evaluation| evaluation.ssh(node.0).to_vec())
+            .unwrap_or_default())
     }
 
     fn visible_peers(

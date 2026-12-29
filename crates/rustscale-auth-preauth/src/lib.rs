@@ -254,6 +254,14 @@ mod tests {
         ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
             Ok(Vec::new())
         }
+        fn ssh_rules_for(
+            &self,
+            _: &Ctx,
+            _: rustscale_plugin_api::TailnetView<'_>,
+            _: rustscale_types::NodeId,
+        ) -> PluginResult<Vec<rustscale_types::SshRule>> {
+            Ok(Vec::new())
+        }
         fn visible_peers(
             &self,
             _: &Ctx,
