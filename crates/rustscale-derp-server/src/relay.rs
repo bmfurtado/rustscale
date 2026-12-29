@@ -45,8 +45,12 @@ pub const ADMISSION_RECHECK: Duration = Duration::from_secs(60);
 const QUEUE_DEPTH: usize = 32;
 /// Notices waiting for one client (peer gone, pong).
 const NOTICE_DEPTH: usize = 64;
-/// Largest client info frame read from a client nobody knows yet.
-const MAX_CLIENT_INFO: usize = 256 << 10;
+/// Largest client info frame read from a client nobody knows yet. The
+/// frame is read into memory before the client has proven anything, so
+/// the limit is what any number of idle connections can each make the
+/// server hold. Clients send about a hundred bytes; Tailscale's relay
+/// allows 256 KiB.
+pub(crate) const MAX_CLIENT_INFO: usize = 4 << 10;
 /// Largest frame of a kind this server does not know that is skipped
 /// rather than ending the connection.
 const MAX_UNKNOWN_FRAME: usize = MAX_PACKET_SIZE + frame::KEY_LEN;

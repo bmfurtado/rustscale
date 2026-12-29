@@ -564,7 +564,8 @@ impl DerpServer {
             .filter(|uri| uri.host().is_some());
         let Some(uri) = uri else {
             anyhow::bail!(
-                "derp.server needs server_url = {server_url:?} to name the host nodes reach                  the relay at"
+                "derp.server needs server_url = {server_url:?} to name the host nodes reach \
+                 the relay at"
             );
         };
         let derp_port = uri.port_u16().unwrap_or(match uri.scheme_str() {

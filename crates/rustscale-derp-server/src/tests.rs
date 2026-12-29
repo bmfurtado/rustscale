@@ -164,6 +164,15 @@ async fn a_client_that_cannot_prove_its_key_gets_nothing() {
     altered.write_raw(frame::CLIENT_INFO, &body).await;
     assert!(matches!(altered.ended().await, RelayError::NotProven));
 
+    // A frame that claims more than a client has to say: refused on its
+    // header, before any of it is read into memory.
+    let (mut long, _) = TestClient::dial(&relay).await;
+    let len = u32::try_from(crate::relay::MAX_CLIENT_INFO + 1).unwrap();
+    let mut header = vec![frame::CLIENT_INFO];
+    header.extend_from_slice(&len.to_be_bytes());
+    long.io.write_all(&header).await.unwrap();
+    assert!(matches!(long.ended().await, RelayError::Protocol(_)));
+
     let (mut short, _) = TestClient::dial(&relay).await;
     let key = short.key.public();
     short.write_raw(frame::CLIENT_INFO, &key).await;
