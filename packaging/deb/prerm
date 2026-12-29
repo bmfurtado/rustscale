@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+# An upgrade leaves the server running; the new package restarts it. A
+# removal stops it but leaves it enabled, like the config it keeps, so
+# that installing the package again brings back what was there.
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl stop rustscale.service
+fi

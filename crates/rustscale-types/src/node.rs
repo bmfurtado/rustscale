@@ -6,6 +6,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::{DiscoKey, MachineKey, NodeKey};
@@ -242,6 +243,53 @@ pub struct Node {
     pub created_at: SystemTime,
     /// When the node key expires; `None` means it never does.
     pub key_expiry: Option<SystemTime>,
+    /// Routes an administrator has approved this node to serve, whether
+    /// or not it advertises them now. Sorted, without duplicates. An approval only has an
+    /// effect while the node advertises the route; see [`Node::routes`].
+    #[serde(default)]
+    pub approved_routes: Vec<IpNet>,
+}
+
+/// Whether `route` is one of the two routes that make a node an exit
+/// node: `0.0.0.0/0` and `::/0`.
+pub fn is_exit_route(route: &IpNet) -> bool {
+    route.prefix_len() == 0
+}
+
+impl Node {
+    /// The routes the device offers to serve, as it last reported them
+    /// in `Hostinfo.RoutableIPs`: subnets behind it, and the two exit
+    /// routes if it offers to be an exit node. Sorted, without
+    /// duplicates. Offering a route gives nobody access to it.
+    pub fn advertised_routes(&self) -> Vec<IpNet> {
+        let mut routes: Vec<IpNet> = self
+            .hostinfo
+            .as_ref()
+            .and_then(|hostinfo| hostinfo.get("RoutableIPs"))
+            .and_then(|routes| routes.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|route| route.as_str()?.parse::<IpNet>().ok())
+            .map(|route| route.trunc())
+            .collect();
+        routes.sort();
+        routes.dedup();
+        routes
+    }
+
+    /// The routes the node may serve: those it advertises that are also
+    /// approved. Sorted, without duplicates.
+    pub fn routes(&self) -> Vec<IpNet> {
+        let mut routes = self.advertised_routes();
+        routes.retain(|route| self.approved_routes.contains(route));
+        routes
+    }
+
+    /// Whether the node may serve as an exit node: it advertises an exit
+    /// route that is approved.
+    pub fn is_exit_node(&self) -> bool {
+        self.routes().iter().any(is_exit_route)
+    }
 }
 
 /// A pre-auth key as stored. The secret part is only ever kept hashed.

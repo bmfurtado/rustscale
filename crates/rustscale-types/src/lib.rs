@@ -11,9 +11,10 @@ mod node;
 mod policy;
 
 pub use derp::{DerpMap, DerpNode, DerpRegion};
+pub use ipnet::IpNet;
 pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey};
 pub use node::{
     Actor, AuthKey, AuthKeyId, Node, NodeId, ProviderIdentity, Role, UnknownRole, User, UserId,
-    UserProfile,
+    UserProfile, is_exit_route,
 };
 pub use policy::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange};

@@ -29,6 +29,7 @@ pub fn new_node(user: UserId, byte: u8) -> NewNode {
         ephemeral: false,
         created_at: SystemTime::UNIX_EPOCH,
         key_expiry: None,
+        approved_routes: Vec::new(),
     }
 }
 
@@ -438,8 +439,15 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
         ephemeral: true,
         created_at,
         key_expiry: Some(created_at + Duration::from_secs(86_400)),
+        approved_routes: vec![
+            "0.0.0.0/0".parse().unwrap(),
+            "10.1.0.0/16".parse().unwrap(),
+            "::/0".parse().unwrap(),
+            "fd00:1::/64".parse().unwrap(),
+        ],
     };
     let node = store.create_node(full.clone()).await.unwrap();
+    assert_eq!(node.approved_routes, full.approved_routes);
     assert_eq!(node.disco_key, full.disco_key);
     assert_eq!(node.tags, full.tags);
     assert_eq!(node.endpoints, full.endpoints);
@@ -459,8 +467,17 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     cleared.hostinfo = None;
     cleared.ephemeral = false;
     cleared.key_expiry = None;
+    cleared.approved_routes.clear();
     store.update_node(cleared.clone()).await.unwrap();
-    assert_eq!(store.get_node(cleared.id).await.unwrap(), Some(cleared));
+    assert_eq!(
+        store.get_node(cleared.id).await.unwrap(),
+        Some(cleared.clone())
+    );
+
+    let mut approved = cleared;
+    approved.approved_routes = vec!["192.168.7.0/24".parse().unwrap()];
+    store.update_node(approved.clone()).await.unwrap();
+    assert_eq!(store.get_node(approved.id).await.unwrap(), Some(approved));
 }
 
 pub async fn node_creation_validates_user_and_machine_key(store: &dyn Store) {

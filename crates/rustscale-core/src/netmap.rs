@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
 use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User, UserId};
 
@@ -20,6 +21,14 @@ pub struct NetMap {
     /// [`User::login_name`].
     pub login_names: BTreeMap<UserId, String>,
     pub filter: Vec<FilterRule>,
+    /// The routes this node and its peers serve now, beyond their own
+    /// addresses: subnet routes each was chosen to serve, and exit
+    /// routes. A node serving none has no entry.
+    pub routes: BTreeMap<NodeId, Vec<IpNet>>,
+    /// Every route this node may serve itself, sorted: also a subnet
+    /// that another node is serving for now, which this one must still
+    /// be ready to take traffic for.
+    pub own_routes: Vec<IpNet>,
     pub derp: DerpMap,
     pub base_domain: String,
     pub dns: DnsConfig,
@@ -73,6 +82,13 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .map(|n| (n.clone(), tailnet.is_online(n.id)))
         .collect();
 
+    let mut serving = tailnet.serving(nodes, now);
+    serving
+        .retain(|served_by, _| *served_by == id || peers.iter().any(|(n, _)| n.id == *served_by));
+
+    let config = tailnet.config();
+    let own_routes = node.routes();
+
     let mut user_ids: Vec<_> = peers
         .iter()
         .map(|(n, _)| n.user)
@@ -93,7 +109,6 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .map(|u| (u.id, u.login_name(all_users).into_owned()))
         .collect();
 
-    let config = tailnet.config();
     Ok(Some(NetMap {
         node,
         user,
@@ -101,8 +116,15 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         users,
         login_names,
         filter,
+        routes: serving,
+        own_routes,
         derp: tailnet.derp_map_in(&ctx).await?,
-        dns: DnsConfig::for_node(config.magic_dns, &config.base_domain, &config.dns),
+        dns: DnsConfig::for_node(
+            config.magic_dns,
+            &config.base_domain,
+            &config.dns,
+            &tailnet.extra_records(),
+        ),
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,
     }))
