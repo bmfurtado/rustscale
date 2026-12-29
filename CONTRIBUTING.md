@@ -34,3 +34,20 @@ signed commits, PRs only, squash merges only, no force pushes or deletion.
 GitHub does not sync this file: after changing it, re-import it under
 Settings → Rules → Rulesets (or edit the ruleset there and update the
 file to match).
+
+## Releasing
+
+A release is a tag. Set `version` under `[workspace.package]` in
+`Cargo.toml` (and the same number on the crates under
+`[workspace.dependencies]`) in a pull request, merge it, then tag that
+commit `v<version>` and push the tag. The
+[Package workflow](.github/workflows/package.yml) refuses a tag that does
+not match the version, builds and checks the image and the archives for
+both architectures, pushes the image to the repository's container
+registry, and creates the GitHub release with the archives, their
+checksums and generated notes. A version with a suffix, such as
+`v0.2.0-rc.1`, is published as a pre-release and leaves the `latest`
+image tag alone.
+
+The first image pushed to the registry is private until its visibility
+is changed under the package's settings on GitHub.
