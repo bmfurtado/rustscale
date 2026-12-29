@@ -46,6 +46,9 @@ local user, and the device's own SSH server applies them.
 - **The login name `0` is refused unless a rule names it**, next to
   `root`. Tailscale started sending this after most captures were taken;
   the engine always does, since some systems read `0` as root's user id.
+  Only that exact name is covered, as on Tailscale: under
+  `autogroup:nonroot` another spelling a device reads as zero, such as
+  `00`, is still passed to the device as written.
 - **`check` rules are refused for now** (#49), like every part of a
   policy that would not be enforced as written. The engine already works
   out their rules and matches the captures; what is missing is the
