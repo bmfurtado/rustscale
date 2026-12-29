@@ -3,10 +3,59 @@
 //! Everything that decides what a node is called in DNS lives here, so
 //! that the naming scheme can change in one place (#33).
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::IpAddr;
+
 use rustscale_types::{Node, NodeId};
 
 /// The longest DNS label.
 const MAX_LABEL: usize = 63;
+
+/// A DNS server clients are told to send queries to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Resolver {
+    /// Plain DNS on port 53 of this address.
+    Ip(IpAddr),
+    /// DNS over HTTPS at this `https://` URL.
+    Https(String),
+}
+
+impl fmt::Display for Resolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(ip) => ip.fmt(f),
+            Self::Https(url) => url.fmt(f),
+        }
+    }
+}
+
+/// An address record clients answer themselves, next to the names of
+/// their peers: an A record for an IPv4 address, an AAAA record for an
+/// IPv6 one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRecord {
+    /// The full name, lowercase and without a trailing dot.
+    pub name: String,
+    pub addr: IpAddr,
+}
+
+/// The DNS settings of the tailnet beyond node names, the same for every
+/// node. Domains are lowercase and carry no trailing dot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsSettings {
+    /// Resolvers for every name no other rule covers.
+    pub nameservers: Vec<Resolver>,
+    /// Whether `nameservers` replace the resolvers a device already has
+    /// (from its network or its user), or are only used by devices that
+    /// have none.
+    pub override_local_dns: bool,
+    /// Resolvers for the names under one domain (split DNS).
+    pub split: BTreeMap<String, Vec<Resolver>>,
+    /// Domains bare names are tried under, after the base domain.
+    pub search_domains: Vec<String>,
+    pub extra_records: Vec<DnsRecord>,
+}
 
 /// The DNS settings one node is sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -19,19 +68,42 @@ pub struct DnsConfig {
     /// Domains the client tries a bare name under, most preferred first,
     /// without trailing dots.
     pub search_domains: Vec<String>,
+    /// Resolvers the client uses instead of the device's own.
+    pub resolvers: Vec<Resolver>,
+    /// Resolvers the client uses only where the device has none.
+    pub fallback_resolvers: Vec<Resolver>,
+    /// Domains whose names are looked up at particular resolvers.
+    pub routes: BTreeMap<String, Vec<Resolver>>,
+    /// Records the client answers itself.
+    pub extra_records: Vec<DnsRecord>,
 }
 
 impl DnsConfig {
-    pub(crate) fn for_node(magic_dns: bool, base_domain: &str) -> Self {
+    pub(crate) fn for_node(magic_dns: bool, base_domain: &str, settings: &DnsSettings) -> Self {
+        // The base domain only helps as a search domain where something
+        // answers for it, and only MagicDNS answers for it.
+        let mut search_domains = Vec::new();
+        let base = magic_dns.then(|| base_domain.to_owned());
+        for domain in base
+            .into_iter()
+            .chain(settings.search_domains.iter().cloned())
+        {
+            if !search_domains.contains(&domain) {
+                search_domains.push(domain);
+            }
+        }
+        let (resolvers, fallback_resolvers) = if settings.override_local_dns {
+            (settings.nameservers.clone(), Vec::new())
+        } else {
+            (Vec::new(), settings.nameservers.clone())
+        };
         Self {
             magic_dns,
-            // The search domain only helps where something answers for
-            // it, and only MagicDNS answers for the base domain.
-            search_domains: if magic_dns {
-                vec![base_domain.to_owned()]
-            } else {
-                Vec::new()
-            },
+            search_domains,
+            resolvers,
+            fallback_resolvers,
+            routes: settings.split.clone(),
+            extra_records: settings.extra_records.clone(),
         }
     }
 }
@@ -95,24 +167,32 @@ fn follows_hostname(given_name: &str, hostname: &str) -> bool {
     })
 }
 
-/// The name a node with `hostname` gets: the hostname itself if no node
-/// other than `own` has it, otherwise the hostname with the lowest free
-/// `-1`, `-2`, ... appended, as Tailscale names a second `laptop`
-/// `laptop-1`. A node that already holds a name of that form keeps it.
+/// The name a node with `hostname` gets: the hostname itself if it is
+/// free, otherwise the hostname with the lowest free `-1`, `-2`, ...
+/// appended, as Tailscale names a second `laptop` `laptop-1`. A name is
+/// free if no node other than `own` has it and it is not `reserved`. A
+/// node that already holds a name of that form keeps it, also when the
+/// name was reserved after the node took it.
 ///
 /// A name an administrator chose for `own` is kept whatever the device
 /// is called: it stops following the hostname.
-pub(crate) fn given_name_for(hostname: &str, own: Option<&Node>, nodes: &[Node]) -> String {
+pub(crate) fn given_name_for(
+    hostname: &str,
+    own: Option<&Node>,
+    nodes: &[Node],
+    reserved: &[String],
+) -> String {
     let own_id: Option<NodeId> = own.map(|n| n.id);
-    let taken = |name: &str| {
+    let held = |name: &str| {
         nodes
             .iter()
             .any(|n| Some(n.id) != own_id && n.given_name == name)
     };
+    let taken = |name: &str| held(name) || reserved.iter().any(|r| r == name);
     if let Some(own) = own
         && !own.given_name.is_empty()
         && (own.hostname == hostname || !follows_hostname(&own.given_name, &own.hostname))
-        && !taken(&own.given_name)
+        && !held(&own.given_name)
     {
         return own.given_name.clone();
     }
@@ -156,9 +236,79 @@ pub(crate) fn check_given_name(name: &str, base_domain: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// The node names `records` use up: the label of each record that sits
+/// directly under the base domain, where a node of that name would
+/// share the record's full name. Clients answer a shared name with the
+/// record's addresses and the node's together, so whoever names a device
+/// after a record would receive part of what was meant for the record.
+pub(crate) fn reserved_names(records: &[DnsRecord], base_domain: &str) -> Vec<String> {
+    let mut names: Vec<String> = records
+        .iter()
+        .filter_map(|record| record.name.strip_suffix(base_domain)?.strip_suffix('.'))
+        .filter(|label| !label.contains('.'))
+        .map(str::to_owned)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nameservers_override_local_dns_or_stand_in_for_it() {
+        let ip = |s: &str| Resolver::Ip(s.parse().unwrap());
+        let mut settings = DnsSettings {
+            nameservers: vec![
+                ip("9.9.9.9"),
+                Resolver::Https("https://dns.example/q".into()),
+            ],
+            override_local_dns: true,
+            split: BTreeMap::from([("corp.example.com".to_owned(), vec![ip("10.0.0.53")])]),
+            search_domains: vec!["corp.example.com".into(), "ts.example.com".into()],
+            extra_records: vec![DnsRecord {
+                name: "grafana.ts.example.com".into(),
+                addr: "100.64.0.9".parse().unwrap(),
+            }],
+        };
+        let sent = DnsConfig::for_node(true, "ts.example.com", &settings);
+        assert_eq!(sent.resolvers, settings.nameservers);
+        assert_eq!(sent.fallback_resolvers, []);
+        assert_eq!(sent.routes, settings.split);
+        assert_eq!(sent.extra_records, settings.extra_records);
+        // The base domain comes first and is not repeated.
+        assert_eq!(sent.search_domains, ["ts.example.com", "corp.example.com"]);
+
+        settings.override_local_dns = false;
+        let sent = DnsConfig::for_node(false, "ts.example.com", &settings);
+        assert_eq!(sent.resolvers, []);
+        assert_eq!(sent.fallback_resolvers, settings.nameservers);
+        // Without MagicDNS the base domain is a search domain only if
+        // the administrator lists it.
+        assert_eq!(sent.search_domains, ["corp.example.com", "ts.example.com"]);
+        assert_eq!(sent.routes, settings.split);
+        assert_eq!(sent.extra_records, settings.extra_records);
+    }
+
+    #[test]
+    fn records_directly_under_the_base_domain_reserve_their_label() {
+        let record = |name: &str| DnsRecord {
+            name: name.into(),
+            addr: "100.64.0.9".parse().unwrap(),
+        };
+        let records = [
+            record("grafana.ts.example.com"),
+            record("grafana.ts.example.com"),
+            // Not names a node could have.
+            record("a.b.ts.example.com"),
+            record("ts.example.com"),
+            record("wiki.example.com"),
+            record("grafana.nots.example.com"),
+        ];
+        assert_eq!(reserved_names(&records, "ts.example.com"), ["grafana"]);
+    }
 
     #[test]
     fn hostnames_become_dns_labels() {
@@ -191,12 +341,12 @@ mod tests {
         };
         let long = "a".repeat(63);
         let mut nodes = vec![node(1, &long)];
-        let second = given_name_for(&long, None, &nodes);
+        let second = given_name_for(&long, None, &nodes, &[]);
         assert_eq!(second, format!("{}-1", "a".repeat(61)));
         nodes.push(node(2, &second));
         // Ten or more of them need a shorter stem still.
         for n in 2..=10 {
-            let name = given_name_for(&long, None, &nodes);
+            let name = given_name_for(&long, None, &nodes, &[]);
             assert!(
                 name.len() <= 63 && name.ends_with(&format!("-{n}")),
                 "{name}"
@@ -226,7 +376,7 @@ mod tests {
         for derived in ["laptop", "laptop-1", "laptop-12"] {
             let own = named(1, "laptop", derived);
             assert_eq!(
-                given_name_for("desk", Some(&own), std::slice::from_ref(&own)),
+                given_name_for("desk", Some(&own), std::slice::from_ref(&own), &[]),
                 "desk"
             );
         }
@@ -234,20 +384,20 @@ mod tests {
         for chosen in ["bruno", "laptop-x", "laptop-01", "my-laptop", "laptop-"] {
             let own = named(1, "laptop", chosen);
             let nodes = [own.clone(), named(2, "desk", "desk")];
-            assert_eq!(given_name_for("desk", Some(&own), &nodes), chosen);
-            assert_eq!(given_name_for("laptop", Some(&own), &nodes), chosen);
+            assert_eq!(given_name_for("desk", Some(&own), &nodes, &[]), chosen);
+            assert_eq!(given_name_for("laptop", Some(&own), &nodes, &[]), chosen);
         }
         // A hostname cut to fit before its number is still recognised.
         let long = "a".repeat(63);
         let own = named(1, &long, &format!("{}-1", "a".repeat(61)));
         assert_eq!(
-            given_name_for("desk", Some(&own), std::slice::from_ref(&own)),
+            given_name_for("desk", Some(&own), std::slice::from_ref(&own), &[]),
             "desk"
         );
         // So is the name of a hostname stored with a hyphen at its end.
         let own = named(1, "old-", "old");
         assert_eq!(
-            given_name_for("new", Some(&own), std::slice::from_ref(&own)),
+            given_name_for("new", Some(&own), std::slice::from_ref(&own), &[]),
             "new"
         );
     }
