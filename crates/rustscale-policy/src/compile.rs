@@ -570,8 +570,12 @@ fn self_rules(sources: &Sources, ip: &[ProtocolPorts], devices: &[&PolicyNode]) 
             continue;
         }
         for source in &named {
+            // In the order every other rule writes its sources, or a rule
+            // with the same sources would not merge with this one.
+            let mut src_ips = source.strings();
+            src_ips.sort();
             rules.push(Rule::new(
-                source.strings(),
+                src_ips,
                 dst_ports.clone(),
                 ip.proto,
                 Rc::new(source.set.clone()),
@@ -1115,6 +1119,29 @@ mod tests {
         assert_eq!(peers(&evaluation, 1), [2]);
         assert_eq!(peers(&evaluation, 2), [1, 3]);
         assert_eq!(peers(&evaluation, 3), [1, 2]);
+    }
+
+    #[test]
+    fn a_users_own_rule_joins_their_other_rule_whatever_their_addresses() {
+        let users = [user(1, "alice")];
+        // As text, 100.64.0.10 sorts before 100.64.0.2.
+        let nodes = [node(2, 1, &[], &[]), node(10, 1, &[], &[])];
+        let evaluation = evaluate(
+            r#"{"action": "accept", "src": ["alice@"],
+                "dst": ["100.64.0.0/10:80", "autogroup:self:22"]}"#,
+            &users,
+            &nodes,
+        );
+        assert_eq!(
+            sources(&evaluation, 2),
+            [vec![
+                "100.64.0.10",
+                "100.64.0.2",
+                "fd7a:115c:a1e0::10",
+                "fd7a:115c:a1e0::2"
+            ]]
+        );
+        assert_eq!(evaluation.filter(2)[0].dst_ports.len(), 3);
     }
 
     #[test]
