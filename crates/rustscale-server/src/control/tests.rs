@@ -4,7 +4,7 @@
 
 use std::io::Read;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -522,6 +522,56 @@ async fn without_magic_dns_clients_are_sent_empty_dns_settings() {
 }
 
 #[tokio::test]
+async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records() {
+    let dns = r#"
+        [dns]
+        base_domain = "ts.example.com"
+        search_domains = ["corp.example.com"]
+        extra_records = [
+            { name = "grafana.ts.example.com", type = "A", value = "100.64.0.9" },
+            { name = "grafana.ts.example.com", value = "fd7a:115c:a1e0::9" },
+        ]
+        [dns.nameservers]
+        global = ["9.9.9.9", "https://dns.nextdns.io/abc123"]
+        [dns.nameservers.split]
+        "corp.example.com" = ["10.0.0.53", "fd00::53"]
+    "#;
+    let server = server_with(dns).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let first = a.map_stream(1, "").await.next().await.unwrap();
+    assert_eq!(
+        first["DNSConfig"],
+        json!({
+            "Proxied": true,
+            "Domains": ["ts.example.com", "corp.example.com"],
+            "Resolvers": [{"Addr": "9.9.9.9"}, {"Addr": "https://dns.nextdns.io/abc123"}],
+            "Routes": {"corp.example.com": [{"Addr": "10.0.0.53"}, {"Addr": "fd00::53"}]},
+            "ExtraRecords": [
+                {"Name": "grafana.ts.example.com", "Type": "A", "Value": "100.64.0.9"},
+                {"Name": "grafana.ts.example.com", "Type": "AAAA", "Value": "fd7a:115c:a1e0::9"},
+            ],
+        })
+    );
+}
+
+#[tokio::test]
+async fn nameservers_that_do_not_override_are_sent_as_fallbacks() {
+    let dns = "[dns]\nmagic_dns = false\noverride_local_dns = false\n\
+               [dns.nameservers]\nglobal = [\"9.9.9.9\"]";
+    let server = server_with(dns).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let first = a.map_stream(1, "").await.next().await.unwrap();
+    assert_eq!(
+        first["DNSConfig"],
+        json!({"FallbackResolvers": [{"Addr": "9.9.9.9"}]})
+    );
+}
+
+#[tokio::test]
 async fn every_map_tells_clients_to_upload_no_logs_unless_configured() {
     for (config, debug) in [
         ("", json!({"DisableLogTail": true})),
@@ -731,32 +781,77 @@ async fn oversized_requests_are_refused() {
 }
 
 #[tokio::test]
-async fn logout_removes_the_node() {
+async fn logout_keeps_the_node_with_its_key_expired() {
     let server = server().await;
     let key = server.auth_key("alice", Default::default()).await;
     let mut a = server.connect(1).await;
     a.register(1, "node-a", Some(&key)).await;
 
+    // What clients send to log out: a time long past.
     let res = a
         .post(
             "/machine/register",
-            json!({"NodeKey": node_key(1), "Expiry": "1970-01-01T00:00:01Z"}),
+            json!({"NodeKey": node_key(1), "Expiry": "1970-01-01T00:02:03Z"}),
         )
         .await;
     let body: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["NodeKeyExpired"], true);
+    let nodes = server
+        .state
+        .tailnet
+        .plugins()
+        .store
+        .list_nodes()
+        .await
+        .unwrap();
+    assert_eq!(nodes.len(), 1);
+    // Expired as of the logout, not as of the time the client named.
+    let expiry = nodes[0].key_expiry.unwrap();
+    let age = SystemTime::now().duration_since(expiry).unwrap();
+    assert!(age < Duration::from_secs(60), "{expiry:?}");
+
+    // The key it had is not let back in; the node is sent to log in.
+    let again = a.register(1, "node-a", None).await;
+    assert_ne!(again["MachineAuthorized"], true, "{again}");
     assert!(
-        server
-            .state
-            .tailnet
-            .plugins()
-            .store
-            .list_nodes()
-            .await
-            .unwrap()
-            .is_empty()
+        again["AuthURL"]
+            .as_str()
+            .is_some_and(|url| url.contains("/register/")),
+        "{again}"
     );
+}
+
+#[tokio::test]
+async fn a_new_node_key_without_a_credential_is_sent_to_log_in() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+
+    // `tailscale up --force-reauth`: a new node key that names the old.
+    let res = a
+        .post(
+            "/machine/register",
+            json!({
+                "NodeKey": node_key(2),
+                "OldNodeKey": node_key(1),
+                "Hostinfo": {"Hostname": "node-a"},
+            }),
+        )
+        .await;
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_ne!(body["MachineAuthorized"], true, "{body}");
+    assert!(
+        body["AuthURL"]
+            .as_str()
+            .is_some_and(|url| url.contains("/register/")),
+        "{body}"
+    );
+    // The node still answers to the key it has.
+    let back = a.register(1, "node-a", None).await;
+    assert_eq!(back["MachineAuthorized"], true, "{back}");
 }
 
 fn registration_of(auth_url: &Value) -> rustscale_plugin_api::RegistrationId {

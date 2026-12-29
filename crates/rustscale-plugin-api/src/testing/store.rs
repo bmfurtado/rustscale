@@ -61,6 +61,88 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
 }
 
+pub async fn users_are_renamed_and_deleted(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let carol = store
+        .upsert_provider_user(profile("sub-1", "carol"))
+        .await
+        .unwrap();
+
+    let renamed = store.rename_user(alice.id, "alicia").await.unwrap();
+    assert_eq!(
+        renamed,
+        User {
+            name: "alicia".into(),
+            ..alice.clone()
+        }
+    );
+    assert_eq!(
+        store.get_user(alice.id).await.unwrap(),
+        Some(renamed.clone())
+    );
+    assert_eq!(store.user_by_name("alice").await.unwrap(), None);
+    assert_eq!(
+        store.user_by_name("alicia").await.unwrap(),
+        Some(renamed.clone())
+    );
+    // To its own name, to a provider user's name: fine. To another local
+    // user's: not.
+    assert_eq!(
+        store.rename_user(alice.id, "alicia").await.unwrap(),
+        renamed
+    );
+    let shared = store.rename_user(alice.id, "carol").await.unwrap();
+    assert_eq!(shared.name, "carol");
+    assert!(matches!(
+        store.rename_user(alice.id, "bob").await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.rename_user(carol.id, "caroline").await,
+        Err(PluginError::Invalid(_))
+    ));
+    assert!(matches!(
+        store.rename_user(UserId(99), "nobody").await,
+        Err(PluginError::NotFound(_))
+    ));
+    assert_eq!(store.get_user(carol.id).await.unwrap(), Some(carol.clone()));
+    assert_eq!(store.get_user(bob.id).await.unwrap(), Some(bob.clone()));
+
+    // A user with a node or a key is not deleted, and loses nothing.
+    let node = store.create_node(new_node(bob.id, 1)).await.unwrap();
+    assert!(matches!(
+        store.delete_user(bob.id).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(store.delete_node(node.id).await.unwrap());
+    let key = store.create_auth_key(new_key(bob.id, "abc")).await.unwrap();
+    assert!(matches!(
+        store.delete_user(bob.id).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert_eq!(store.get_user(bob.id).await.unwrap(), Some(bob.clone()));
+    assert_eq!(store.list_auth_keys().await.unwrap(), vec![key.clone()]);
+    assert!(store.delete_auth_key(key.id).await.unwrap());
+
+    assert!(store.delete_user(bob.id).await.unwrap());
+    assert!(!store.delete_user(bob.id).await.unwrap());
+    assert!(!store.delete_user(UserId(99)).await.unwrap());
+    assert_eq!(store.get_user(bob.id).await.unwrap(), None);
+    assert!(store.delete_user(carol.id).await.unwrap());
+    assert_eq!(
+        store
+            .user_by_provider_identity(&identity("sub-1"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.list_users().await.unwrap(), vec![shared]);
+    // The name is free again, the id is not.
+    let again = store.create_user("bob").await.unwrap();
+    assert!(again.id > carol.id);
+}
+
 /// Subject `sub` at the test provider.
 pub fn identity(sub: &str) -> ProviderIdentity {
     ProviderIdentity::new("https://idp.example", sub)
