@@ -1,6 +1,6 @@
 //! What one node is told: itself, its peers, the filter and the DERP map.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
@@ -52,12 +52,30 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         return Ok(None);
     };
 
+    let now = ctx.now();
+    let mut serving = tailnet.serving(nodes, now);
     let (visible, filter) = match &tailnet.plugins.policy {
         Some(policy) => {
             let view = TailnetView {
                 users: all_users,
                 nodes,
             };
+            // Of the routes peers serve, the node is told only of those
+            // the policy lets it use. What it serves itself is its own.
+            let offered: BTreeSet<IpNet> = serving
+                .iter()
+                .filter(|(served_by, _)| **served_by != id)
+                .flat_map(|(_, routes)| routes.iter().copied())
+                .collect();
+            if !offered.is_empty() {
+                let offered: Vec<IpNet> = offered.into_iter().collect();
+                let usable = policy.usable_routes(&ctx, view, id, &offered)?;
+                for (served_by, routes) in &mut serving {
+                    if *served_by != id {
+                        routes.retain(|route| usable.contains(route));
+                    }
+                }
+            }
             (
                 policy.visible_peers(&ctx, view, id)?,
                 policy.filter_for(&ctx, view, id)?,
@@ -73,7 +91,6 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
 
     // A node whose key expired is cut off until it logs in again: it is
     // told about nobody, and nobody is told about it.
-    let now = ctx.now();
     let self_expired = crate::key_expired(&node, now);
     let peers: Vec<(Node, bool)> = nodes
         .iter()
@@ -82,9 +99,9 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .map(|n| (n.clone(), tailnet.is_online(n.id)))
         .collect();
 
-    let mut serving = tailnet.serving(nodes, now);
-    serving
-        .retain(|served_by, _| *served_by == id || peers.iter().any(|(n, _)| n.id == *served_by));
+    serving.retain(|served_by, routes| {
+        !routes.is_empty() && (*served_by == id || peers.iter().any(|(n, _)| n.id == *served_by))
+    });
 
     let config = tailnet.config();
     let own_routes = node.routes();
