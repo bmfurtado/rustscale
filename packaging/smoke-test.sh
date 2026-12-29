@@ -70,6 +70,10 @@ docker rm "$name" >/dev/null
 
 echo "== its state survives a restart"
 start
-docker exec "$name" rustscale --output json users list | grep -q '"smoke"'
+# Read to the end before searching: a search that stops at the first match
+# closes the pipe while the listing is still being written, which fails
+# the pipeline now and then.
+users=$(docker exec "$name" rustscale --output json users list)
+grep -q '"smoke"' <<<"$users"
 
 echo "ok"
