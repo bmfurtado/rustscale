@@ -56,5 +56,11 @@ Whether a client uploads its logs to Tailscale is tested with `LogSink`,
 which stands in for Tailscale's log server: a client started with
 `LogSink::client_env` sends its uploads there, and the test counts them.
 
+HTTPS is tested with a certificate authority made for the test
+(`TestCa`). `RustscaleProcess::start_with_tls` serves a certificate from
+it, and clients started with `TailscaleNode::start_trusting` have that
+authority as their only root, so they check the certificate as they would
+a public one.
+
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

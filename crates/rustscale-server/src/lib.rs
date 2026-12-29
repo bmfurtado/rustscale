@@ -3,13 +3,14 @@
 //! [`router`] serves what Tailscale clients talk to: `/key`, and `/ts2021`,
 //! which upgrades to the Noise channel carrying registration and map
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
-//! on a Unix socket.
+//! on a Unix socket. [`tls`] serves the public router over HTTPS.
 
 pub mod admin;
 pub mod config;
 mod control;
 mod login;
 pub mod tailcfg;
+pub mod tls;
 
 use std::sync::Arc;
 

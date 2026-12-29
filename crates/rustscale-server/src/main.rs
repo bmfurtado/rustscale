@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -7,6 +8,7 @@ use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
 use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, parse_duration_secs};
+use rustscale_server::tls::{RELOAD_INTERVAL, TlsListener};
 use rustscale_server::{AppState, admin};
 use tracing_subscriber::EnvFilter;
 
@@ -193,6 +195,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         addr = %listener.local_addr()?,
         server_url = %config.server_url,
         admin_socket = %config.admin_socket.display(),
+        tls = config.tls().is_some(),
         "listening"
     );
 
@@ -210,9 +213,24 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         rustscale_server::admin_router(state.clone()),
     )
     .with_graceful_shutdown(stopped(shutdown_rx.clone()));
-    let public = axum::serve(listener, rustscale_server::router(state))
-        .with_graceful_shutdown(stopped(shutdown_rx));
-    let result = tokio::try_join!(async { admin.await }, async { public.await });
+    let router = rustscale_server::router(state);
+    let stop_public = stopped(shutdown_rx);
+    let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match config.tls() {
+        Some(files) => {
+            let listener = TlsListener::new(listener, files, RELOAD_INTERVAL)?;
+            Box::pin(async {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(stop_public)
+                    .await
+            })
+        }
+        None => Box::pin(async {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(stop_public)
+                .await
+        }),
+    };
+    let result = tokio::try_join!(async { admin.await }, public);
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())

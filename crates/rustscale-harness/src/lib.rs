@@ -15,6 +15,7 @@
 //! - `RUSTSCALE_DEX_IMAGE`: the Dex identity provider image.
 
 mod browser;
+mod certs;
 mod derp;
 mod dex;
 mod docker;
@@ -24,6 +25,7 @@ mod rustscale;
 mod tailscale;
 
 pub use browser::{Browser, Page};
+pub use certs::{IssuedCert, TestCa};
 pub use derp::{DerpMapServer, DerpRelay};
 pub use dex::Dex;
 pub use docker::{Container, Network, docker_available, unique_name};
