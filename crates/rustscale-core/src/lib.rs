@@ -70,9 +70,11 @@ pub struct CoreConfig {
     pub ipv6_prefix: Ipv6Net,
     /// Domain under which node names live, e.g. `ts.example.com`.
     pub base_domain: String,
-    /// How long the key of a node admitted by an interactive login stays
-    /// valid, unless the login itself says. `None` means it never
-    /// expires. Nodes admitted by a pre-auth key do not expire.
+    /// How long the key of a node that belongs to a user stays valid
+    /// from the moment someone logs in on it or it joins with a pre-auth
+    /// key, unless the login itself says. `None` means it never expires.
+    /// A tagged node belongs to its tags, not to a person who could log
+    /// in again, and its key does not expire.
     pub node_expiry: Option<Duration>,
     /// Whether clients are told to resolve node names themselves (MagicDNS).
     pub magic_dns: bool,
@@ -497,8 +499,6 @@ impl Tailnet {
             Err(e) => return Err(e),
         }
 
-        // Nodes admitted by a credential do not expire: a pre-auth key is
-        // for machines nobody is there to log in again.
         let node = self
             .admit(
                 ctx,
@@ -565,23 +565,16 @@ impl Tailnet {
                 .pending
                 .take(id)
                 .ok_or(CoreError::NoSuchRegistration)?;
-            let now = ctx.now();
-            // A lifetime too long to be a point in time is no expiry.
-            let default_expiry = self
-                .inner
-                .config
-                .node_expiry
-                .and_then(|d| now.checked_add(d));
             let (user, key_expiry) = match approval {
                 Approval::Login(identity) => {
                     let user = state.upsert_provider_user(identity.profile).await?;
-                    (user.id, identity.key_expiry.or(default_expiry))
+                    (user.id, identity.key_expiry)
                 }
                 Approval::Admin(user) => {
                     if state.get_user(user).await?.is_none() {
                         return Err(PluginError::NotFound(format!("user {}", user.0)).into());
                     }
-                    (user, default_expiry)
+                    (user, None)
                 }
             };
             let node = self
@@ -618,6 +611,11 @@ impl Tailnet {
     /// Create the node for a machine, or hand an existing machine's node
     /// to the granted user, keeping its id and addresses. `store` is the
     /// caller's transaction.
+    ///
+    /// `key_expiry` is when whoever vouched for the node wants its key
+    /// to expire, if they said; otherwise the configured lifetime
+    /// applies. Either way only to a node that belongs to a user: the
+    /// key of a tagged node does not expire.
     #[allow(clippy::too_many_arguments)]
     async fn admit(
         &self,
@@ -635,6 +633,13 @@ impl Tailnet {
         if node_key_in_use(store, &node_key, &machine_key).await? {
             return Err(CoreError::NodeKeyInUse);
         }
+        let key_expiry = if grant.tags.is_empty() {
+            // A lifetime too long to be a point in time is no expiry.
+            let lifetime = self.inner.config.node_expiry;
+            key_expiry.or_else(|| lifetime.and_then(|d| ctx.now().checked_add(d)))
+        } else {
+            None
+        };
         let hostname = dns::sanitize_hostname(hostname);
         let taken = store.list_nodes().await?;
         let node = match store.node_by_machine_key(&machine_key).await? {

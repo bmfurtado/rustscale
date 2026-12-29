@@ -117,7 +117,8 @@ tests = [
     "rustscale-server::an_expired_node_is_cut_off_until_its_user_logs_in_again",
     "rustscale-server::a_node_whose_key_expires_is_cut_off_while_connected",
     "rustscale-core::an_expired_node_must_log_in_again_and_is_cut_off_meanwhile",
-    "rustscale-core::interactive_logins_expire_and_pre_auth_keys_do_not",
+    "rustscale-core::nodes_of_users_expire_and_tagged_nodes_do_not",
+    "rustscale-server::nodes_joined_with_a_key_expire_unless_tagged_as_on_headscale",
     "rustscale-server::forcing_a_new_login_goes_through_the_login_page_as_on_headscale",
     "rustscale-server::a_new_node_key_without_a_credential_is_sent_to_log_in",
     "rustscale-core::a_new_node_key_takes_a_new_login_even_on_a_known_machine",
@@ -406,7 +407,18 @@ id = "policy.grants"
 area = "policy"
 source = "headscale"
 description = "Grants syntax"
-status = "planned"
+# `ip` and `app` grants are enforced, including the paired capabilities
+# for Taildrive and peer relays. `via` is compiled and checked against
+# Tailscale's captures but gives no access until nodes have routes (#19,
+# #60).
+status = "partial"
+tests = [
+    "rustscale-policy::grant_packet_filters_match_tailscale",
+    "rustscale-policy::grant_peer_visibility_matches_tailscale",
+    "rustscale-policy::grant_policies_tailscale_rejects_are_rejected_with_its_message",
+    "rustscale-server::a_rule_granting_capabilities_is_written_as_tailscale_writes_it",
+    "rustscale-server::grants_open_ports_and_hand_out_capabilities",
+]
 
 [[feature]]
 id = "policy.tags"

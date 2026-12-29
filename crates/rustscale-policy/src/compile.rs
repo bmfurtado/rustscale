@@ -13,10 +13,10 @@ use std::net::IpAddr;
 use std::rc::Rc;
 
 use ipnet::IpNet;
-use rustscale_types::{FilterRule, NetPortRange, PortRange};
+use rustscale_types::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange};
 
-use crate::ipset::IpSet;
-use crate::model::{Acl, Alias, AutoGroup, Policy};
+use crate::ipset::{IpSet, net_string};
+use crate::model::{Acl, Alias, AutoGroup, Grant, Policy};
 
 /// A user as the policy sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +196,19 @@ impl Policy {
         match alias {
             Alias::Wildcard => return Resolved::merged(tailnet_addresses()),
             Alias::User(name) => self.user_devices(tailnet, name, &mut set),
+            Alias::UserDomain(domain) => {
+                let in_domain = |user: &&PolicyUser| {
+                    user.email
+                        .as_deref()
+                        .and_then(|email| email.rsplit_once('@'))
+                        .is_some_and(|(_, theirs)| theirs.eq_ignore_ascii_case(domain))
+                };
+                for user in tailnet.users.iter().filter(in_domain) {
+                    for node in tailnet.nodes.iter().filter(|n| n.owner() == Some(user.id)) {
+                        node.add_ips_to(&mut set);
+                    }
+                }
+            }
             Alias::Group(group) => {
                 for member in self.groups.get(group).into_iter().flatten() {
                     self.user_devices(tailnet, member, &mut set);
@@ -254,13 +267,17 @@ impl Policy {
             }
         }
 
-        let grants: Vec<Compiled> = self
-            .acls
-            .iter()
-            .flat_map(|acl| {
-                let sources = Rc::new(Sources::resolve(self, tailnet, &acl.sources));
-                accesses_of(acl, sources)
-            })
+        // Grants come before ACLs, whatever order the file has them in.
+        let from_grants = self.grants.iter().flat_map(|grant| {
+            let sources = Rc::new(Sources::resolve(self, tailnet, &grant.sources));
+            accesses_of_grant(grant, sources)
+        });
+        let from_acls = self.acls.iter().flat_map(|acl| {
+            let sources = Rc::new(Sources::resolve(self, tailnet, &acl.sources));
+            accesses_of(acl, sources)
+        });
+        let grants: Vec<Compiled> = from_grants
+            .chain(from_acls)
             .map(|access| self.compile(tailnet, &access, &by_owner))
             .collect();
 
@@ -287,18 +304,36 @@ impl Policy {
     ) -> Compiled {
         let is_self = |alias: &&Alias| **alias == Alias::AutoGroup(AutoGroup::SelfDevices);
         let sources = &access.sources;
+        let mut compiled = Compiled {
+            rules: Vec::new(),
+            to_self: BTreeMap::new(),
+            via: None,
+        };
+        if sources.aliases.is_empty() || access.destinations.is_empty() {
+            return compiled;
+        }
 
-        let mut rules = Vec::new();
+        if !access.via.is_empty() {
+            if !sources.strings.is_empty() {
+                compiled.via = Some(self.compile_via(tailnet, access));
+            }
+            return compiled;
+        }
+
+        let others: Vec<&Alias> = access
+            .destinations
+            .iter()
+            .copied()
+            .filter(|alias| !is_self(alias))
+            .collect();
         if !sources.strings.is_empty() {
             for ip in &access.ip {
-                let dst_ports: Vec<NetPortRange> = access
-                    .destinations
+                let dst_ports: Vec<NetPortRange> = others
                     .iter()
-                    .filter(|alias| !is_self(alias))
                     .flat_map(|alias| self.destination_ports(tailnet, alias, &ip.ports))
                     .collect();
                 if !dst_ports.is_empty() {
-                    rules.push(Rule::new(
+                    compiled.rules.push(Rule::ports(
                         sources.strings.clone(),
                         dst_ports,
                         ip.proto,
@@ -308,13 +343,73 @@ impl Policy {
             }
         }
 
-        let mut to_self = BTreeMap::new();
-        if access.destinations.iter().any(is_self) {
-            for (owner, devices) in by_owner {
-                to_self.insert(*owner, self_rules(sources, &access.ip, devices));
+        // Capabilities are granted even when the sources name no device
+        // yet; the rule then has no sources.
+        if let Some(app) = access.app {
+            let routes = subnet_routes(tailnet);
+            let mut cap_grants = Vec::new();
+            let mut destinations = Vec::new();
+            for (index, alias) in others.iter().enumerate() {
+                // A destination the grant repeats is written once.
+                if others[..index].contains(alias) {
+                    continue;
+                }
+                let resolved = self.resolve(tailnet, alias);
+                let mut prefixes = resolved.set.prefixes();
+                // `*` takes in every approved subnet route, as it does in
+                // a source.
+                if **alias == Alias::Wildcard {
+                    prefixes.extend(&routes);
+                }
+                cap_grants.push(CapGrant {
+                    dsts: prefixes.iter().map(IpNet::to_string).collect(),
+                    cap_map: app.clone(),
+                });
+                destinations.extend(resolved.strings());
+            }
+            if !cap_grants.is_empty() {
+                compiled
+                    .rules
+                    .push(Rule::caps(sources.strings.clone(), cap_grants));
+                if others.contains(&&Alias::Wildcard) {
+                    destinations.extend(routes.iter().map(IpNet::to_string));
+                }
+                compiled
+                    .rules
+                    .extend(companion_rules(&destinations, &sources.prefixes(), app));
             }
         }
-        Compiled { rules, to_self }
+
+        if access.destinations.iter().any(is_self) {
+            for (owner, devices) in by_owner {
+                compiled
+                    .to_self
+                    .insert(*owner, self_rules(sources, &access.ip, access.app, devices));
+            }
+        }
+        compiled
+    }
+
+    /// Network access that must go through routers: nothing is offered to
+    /// every device, and what a router is sent depends on its tags and
+    /// routes.
+    fn compile_via(&self, tailnet: Tailnet<'_>, access: &Access<'_>) -> Via {
+        let mut destinations = Vec::new();
+        let mut internet = false;
+        for alias in &access.destinations {
+            if **alias == Alias::AutoGroup(AutoGroup::Internet) {
+                internet = true;
+            } else {
+                destinations.extend(self.resolve(tailnet, alias).set.prefixes());
+            }
+        }
+        Via {
+            tags: access.via.to_vec(),
+            destinations,
+            internet,
+            ip: access.ip.clone(),
+            sources: Rc::clone(&access.sources),
+        }
     }
 
     fn destination_ports(
@@ -366,18 +461,66 @@ impl Evaluation {
 
 /// Ports under one protocol.
 #[derive(Debug, Clone)]
-struct ProtocolPorts {
+struct Ports {
     /// IANA protocol number, or `None` for the client's default set.
     proto: Option<u8>,
     ports: Vec<PortRange>,
 }
 
 /// One grant of access: these sources may reach these destinations on
-/// these ports. An ACL is one of these per destination.
+/// these ports, or hold these capabilities towards them. An ACL is one of
+/// these per destination.
 struct Access<'p> {
     sources: Rc<Sources>,
     destinations: Vec<&'p Alias>,
-    ip: Vec<ProtocolPorts>,
+    ip: Vec<Ports>,
+    app: Option<&'p CapMap>,
+    /// Tags of the routers the network access goes through; empty when it
+    /// goes straight to the destinations.
+    via: &'p [String],
+}
+
+/// A grant as accesses. `via` steers only the network access, so a grant
+/// with `via` that also grants capabilities counts as two: its network
+/// access through the routers, then its capabilities without them.
+fn accesses_of_grant(grant: &Grant, sources: Rc<Sources>) -> Vec<Access<'_>> {
+    let network = || {
+        grant
+            .ip
+            .iter()
+            .map(|ip| Ports {
+                proto: ip.proto,
+                ports: vec![ip.ports],
+            })
+            .collect()
+    };
+    let destinations = || grant.destinations.iter().collect();
+    if !grant.has_via() {
+        return vec![Access {
+            sources,
+            destinations: destinations(),
+            ip: network(),
+            app: grant.app.as_ref(),
+            via: &[],
+        }];
+    }
+    let mut accesses = vec![Access {
+        sources: Rc::clone(&sources),
+        destinations: destinations(),
+        ip: network(),
+        app: None,
+        via: &grant.via,
+    }];
+    if let Some(app) = grant.app.as_ref().filter(|app| !app.is_empty()) {
+        accesses.push(Access {
+            sources,
+            destinations: destinations(),
+            ip: Vec::new(),
+            app: Some(app),
+            via: &[],
+        });
+    }
+    accesses
 }
 
 /// An ACL as accesses, in the order their rules are emitted. With only
@@ -413,10 +556,12 @@ fn accesses_of(acl: &Acl, sources: Rc<Sources>) -> Vec<Access<'_>> {
         .map(|(alias, ports)| Access {
             sources: Rc::clone(&sources),
             destinations: vec![alias],
-            ip: vec![ProtocolPorts {
+            ip: vec![Ports {
                 proto: acl.proto,
                 ports,
             }],
+            app: None,
+            via: &[],
         })
         .collect()
 }
@@ -426,48 +571,122 @@ fn accesses_of(acl: &Acl, sources: Rc<Sources>) -> Vec<Access<'_>> {
 #[derive(Debug, Clone)]
 struct Rule {
     rule: FilterRule,
-    /// Rules with equal keys merge into the first of them.
-    key: String,
+    /// Rules with equal keys merge into the first of them. A rule that
+    /// grants capabilities has none and never merges.
+    key: Option<String>,
     /// The addresses `src_ips` stand for.
     sources: Rc<IpSet>,
-    /// The addresses `dst_ports` stand for.
+    /// The addresses the rule's destinations stand for.
     destinations: Rc<IpSet>,
-    /// Whether a destination lies outside every private range, which is
-    /// what an exit node carries.
+    /// Whether traffic is let through to an address outside every private
+    /// range, which is what an exit node carries.
     to_internet: bool,
+    /// Whether a capability is held towards such an address. It carries
+    /// no traffic, so it makes nobody a user of an exit node.
+    caps_to_internet: bool,
+}
+
+/// The addresses a list of rule entries stands for. An entry that cannot
+/// be read adds nothing.
+fn parse_set<'a>(entries: impl IntoIterator<Item = &'a str>) -> IpSet {
+    let mut all = IpSet::new();
+    let mut last = "";
+    for entry in entries {
+        // Entries for the same address tend to follow each other.
+        if entry != last
+            && let Some(set) = IpSet::parse(entry)
+        {
+            all.add_set(&set);
+        }
+        last = entry;
+    }
+    all
 }
 
 impl Rule {
-    fn new(
+    /// A rule about traffic.
+    fn ports(
         src_ips: Vec<String>,
         dst_ports: Vec<NetPortRange>,
         proto: Option<u8>,
         sources: Rc<IpSet>,
     ) -> Self {
-        let mut destinations = IpSet::new();
-        let mut last = "";
-        for dst in &dst_ports {
-            // Entries for the same address follow each other.
-            if dst.ip != last
-                && let Some(set) = IpSet::parse(&dst.ip)
-            {
-                destinations.add_set(&set);
-            }
-            last = &dst.ip;
-        }
+        let destinations = parse_set(dst_ports.iter().map(|dst| dst.ip.as_str()));
         let ip_proto: Vec<u8> = proto.into_iter().collect();
         Self {
-            key: format!("{}|{ip_proto:?}", src_ips.join(",")),
+            key: Some(format!("{}|{ip_proto:?}", src_ips.join(","))),
             to_internet: destinations.overlaps_set(&internet()),
+            caps_to_internet: false,
             destinations: Rc::new(destinations),
             sources,
             rule: FilterRule {
                 src_ips,
                 dst_ports,
                 ip_proto,
+                cap_grant: Vec::new(),
             },
         }
     }
+
+    /// A rule that grants capabilities.
+    fn caps(src_ips: Vec<String>, cap_grant: Vec<CapGrant>) -> Self {
+        let destinations = parse_set(
+            cap_grant
+                .iter()
+                .flat_map(|grant| grant.dsts.iter().map(String::as_str)),
+        );
+        Self {
+            key: None,
+            to_internet: false,
+            caps_to_internet: destinations.overlaps_set(&internet()),
+            destinations: Rc::new(destinations),
+            sources: Rc::new(parse_set(src_ips.iter().map(String::as_str))),
+            rule: FilterRule {
+                src_ips,
+                dst_ports: Vec::new(),
+                ip_proto: Vec::new(),
+                cap_grant,
+            },
+        }
+    }
+}
+
+/// Some of Tailscale's own capabilities come in pairs: granting the first
+/// to the sources also tells the destinations who may use it, with a rule
+/// in the other direction that carries the second and no values.
+const COMPANION_CAPS: &[(&str, &str)] = &[
+    ("tailscale.com/cap/drive", "tailscale.com/cap/drive-sharer"),
+    ("tailscale.com/cap/relay", "tailscale.com/cap/relay-target"),
+];
+
+/// The reversed rules for the paired capabilities in `app`: from the
+/// grant's destinations to its sources.
+fn companion_rules(destinations: &[String], sources: &[IpNet], app: &CapMap) -> Vec<Rule> {
+    COMPANION_CAPS
+        .iter()
+        .filter(|(granted, _)| app.contains_key(*granted))
+        .map(|(_, companion)| {
+            Rule::caps(
+                destinations.to_vec(),
+                vec![CapGrant {
+                    dsts: sources.iter().map(IpNet::to_string).collect(),
+                    cap_map: CapMap::from([((*companion).to_owned(), None)]),
+                }],
+            )
+        })
+        .collect()
+}
+
+/// Every approved subnet route of the tailnet once, sorted as text.
+fn subnet_routes(tailnet: Tailnet<'_>) -> Vec<IpNet> {
+    let mut routes: Vec<IpNet> = tailnet
+        .nodes
+        .iter()
+        .flat_map(PolicyNode::subnet_routes)
+        .collect();
+    routes.sort_by_key(IpNet::to_string);
+    routes.dedup();
+    routes
 }
 
 /// An access with its aliases resolved.
@@ -477,6 +696,90 @@ struct Compiled {
     /// For an `autogroup:self` destination, each user's rules to their own
     /// devices. Empty without such a destination.
     to_self: BTreeMap<u64, Vec<Rule>>,
+    /// Set for network access that goes through routers.
+    via: Option<Via>,
+}
+
+/// Network access steered through the routers carrying one of `tags`.
+struct Via {
+    tags: Vec<String>,
+    /// The destinations other than `autogroup:internet`.
+    destinations: Vec<IpNet>,
+    /// Whether `autogroup:internet` is a destination.
+    internet: bool,
+    ip: Vec<Ports>,
+    sources: Rc<Sources>,
+}
+
+impl Via {
+    /// The destinations `node` carries for this grant: none unless it has
+    /// one of the tags, then those an approved route of its overlaps, and
+    /// the internet if it is an exit node. A destination wider or narrower
+    /// than the route counts, and is sent as the policy wrote it.
+    fn destinations_on(&self, node: &PolicyNode) -> (Vec<IpNet>, bool) {
+        if !self.tags.iter().any(|tag| node.tags.contains(tag)) {
+            return (Vec::new(), false);
+        }
+        let destinations = self
+            .destinations
+            .iter()
+            .copied()
+            .filter(|dst| node.approved_routes.iter().any(|route| overlap(dst, route)))
+            .collect();
+        (destinations, self.internet && node.is_exit_node())
+    }
+
+    /// Whether `node` carries the sources' traffic, which makes it their
+    /// peer: through a subnet route for any destination, through an exit
+    /// route only for one on the internet.
+    fn served_by(&self, node: &PolicyNode) -> bool {
+        let (destinations, to_internet) = self.destinations_on(node);
+        to_internet
+            || destinations.iter().any(|dst| {
+                node.subnet_routes().any(|route| overlap(dst, &route))
+                    || internet().overlaps_net(*dst)
+            })
+    }
+
+    /// The rules `node` is sent for this grant.
+    fn rules_on(&self, node: &PolicyNode) -> Vec<Rule> {
+        let (destinations, to_internet) = self.destinations_on(node);
+        let mut ips: Vec<String> = destinations.into_iter().map(net_string).collect();
+        if to_internet {
+            ips.extend(internet().range_strings());
+        }
+        if ips.is_empty() {
+            return Vec::new();
+        }
+        self.ip
+            .iter()
+            .map(|ip| {
+                let dst_ports = ips
+                    .iter()
+                    .flat_map(|dst| {
+                        ip.ports.iter().map(|ports| NetPortRange {
+                            ip: dst.clone(),
+                            ports: *ports,
+                        })
+                    })
+                    .collect();
+                let mut rule = Rule::ports(
+                    self.sources.strings.clone(),
+                    dst_ports,
+                    ip.proto,
+                    Rc::clone(&self.sources.covered),
+                );
+                // A rule through routers merges only with rules through
+                // the same routers.
+                rule.key = rule.key.map(|key| format!("via:{:?}|{key}", self.tags));
+                rule
+            })
+            .collect()
+    }
+}
+
+fn overlap(a: &IpNet, b: &IpNet) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
 }
 
 /// The sources of one rule of the policy, resolved once.
@@ -490,6 +793,14 @@ struct Sources {
 }
 
 impl Sources {
+    /// Every alias as prefixes, one alias after the other.
+    fn prefixes(&self) -> Vec<IpNet> {
+        self.aliases
+            .iter()
+            .flat_map(|alias| alias.set.prefixes())
+            .collect()
+    }
+
     /// Writes sources as Tailscale does: each alias on its own, then all of
     /// them together without repeats. `*` also covers traffic arriving
     /// through approved subnet routes, which are listed one by one rather
@@ -512,13 +823,7 @@ impl Sources {
             strings = vec!["*".to_owned()];
         } else {
             if sources.contains(&Alias::Wildcard) {
-                strings.extend(
-                    tailnet
-                        .nodes
-                        .iter()
-                        .flat_map(PolicyNode::subnet_routes)
-                        .map(|route| route.to_string()),
-                );
+                strings.extend(subnet_routes(tailnet).iter().map(IpNet::to_string));
             }
             strings.sort_unstable();
             strings.dedup();
@@ -540,7 +845,14 @@ impl Sources {
 
 /// The `autogroup:self` rules of one user: for each source alias, that
 /// user's devices it names may reach all of that user's devices.
-fn self_rules(sources: &Sources, ip: &[ProtocolPorts], devices: &[&PolicyNode]) -> Vec<Rule> {
+/// Capabilities are granted once, to all the devices the sources name.
+fn self_rules(
+    sources: &Sources,
+    ip: &[Ports],
+    app: Option<&CapMap>,
+    devices: &[&PolicyNode],
+) -> Vec<Rule> {
+    let mut all = IpSet::new();
     let named: Vec<Resolved> = sources
         .aliases
         .iter()
@@ -549,9 +861,13 @@ fn self_rules(sources: &Sources, ip: &[ProtocolPorts], devices: &[&PolicyNode]) 
             for device in devices.iter().filter(|d| d.in_set(&alias.set)) {
                 device.add_ips_to(&mut set);
             }
+            all.add_set(&set);
             (!set.is_empty()).then(|| Resolved::devices(set))
         })
         .collect();
+    if named.is_empty() {
+        return Vec::new();
+    }
 
     let mut rules = Vec::new();
     for ip in ip {
@@ -574,12 +890,35 @@ fn self_rules(sources: &Sources, ip: &[ProtocolPorts], devices: &[&PolicyNode]) 
             // with the same sources would not merge with this one.
             let mut src_ips = source.strings();
             src_ips.sort();
-            rules.push(Rule::new(
+            rules.push(Rule::ports(
                 src_ips,
                 dst_ports.clone(),
                 ip.proto,
                 Rc::new(source.set.clone()),
             ));
+        }
+    }
+
+    if let Some(app) = app {
+        let all = Resolved::devices(all);
+        let cap_grants: Vec<CapGrant> = devices
+            .iter()
+            .map(|device| CapGrant {
+                dsts: device
+                    .ips
+                    .iter()
+                    .map(|ip| IpNet::from(*ip).to_string())
+                    .collect(),
+                cap_map: app.clone(),
+            })
+            .collect();
+        if !cap_grants.is_empty() {
+            let destinations: Vec<String> = devices
+                .iter()
+                .flat_map(|device| device.ips.iter().map(IpAddr::to_string))
+                .collect();
+            rules.push(Rule::caps(all.strings(), cap_grants));
+            rules.extend(companion_rules(&destinations, &all.set.prefixes(), app));
         }
     }
     rules
@@ -643,13 +982,26 @@ impl Owners {
 /// The rules `node` is offered, merged but not yet cut down to it.
 fn rules_for(grants: &[Compiled], node: &PolicyNode, owners: &Owners) -> Vec<FilterRule> {
     let users = owners.users_served_by(node);
-    let rules = grants.iter().flat_map(|grant| {
-        grant.rules.iter().chain(
-            users
-                .iter()
-                .filter_map(|user| grant.to_self.get(user))
-                .flatten(),
-        )
+    let via: Vec<Vec<Rule>> = grants
+        .iter()
+        .map(|grant| {
+            grant
+                .via
+                .as_ref()
+                .map_or_else(Vec::new, |via| via.rules_on(node))
+        })
+        .collect();
+    let rules = grants.iter().zip(&via).flat_map(|(grant, via)| {
+        grant
+            .rules
+            .iter()
+            .chain(
+                users
+                    .iter()
+                    .filter_map(|user| grant.to_self.get(user))
+                    .flatten(),
+            )
+            .chain(via)
     });
 
     // Rules with the same sources and protocols join into the first of
@@ -657,12 +1009,16 @@ fn rules_for(grants: &[Compiled], node: &PolicyNode, owners: &Owners) -> Vec<Fil
     let mut merged: Vec<FilterRule> = Vec::new();
     let mut index: BTreeMap<&str, usize> = BTreeMap::new();
     for rule in rules {
-        match index.get(rule.key.as_str()) {
+        let Some(key) = &rule.key else {
+            merged.push(rule.rule.clone());
+            continue;
+        };
+        match index.get(key.as_str()) {
             Some(at) => merged[*at]
                 .dst_ports
                 .extend(rule.rule.dst_ports.iter().cloned()),
             None => {
-                index.insert(&rule.key, merged.len());
+                index.insert(key, merged.len());
                 merged.push(rule.rule.clone());
             }
         }
@@ -677,6 +1033,9 @@ fn reduce(node: &PolicyNode, rules: Vec<FilterRule>) -> Vec<FilterRule> {
     rules
         .into_iter()
         .filter_map(|mut rule| {
+            if !rule.cap_grant.is_empty() {
+                return reduce_caps(node, rule);
+            }
             rule.dst_ports.retain(|dst| {
                 IpSet::parse(&dst.ip).is_some_and(|set| {
                     node.in_set(&set)
@@ -689,6 +1048,34 @@ fn reduce(node: &PolicyNode, rules: Vec<FilterRule>) -> Vec<FilterRule> {
             (!rule.dst_ports.is_empty()).then_some(rule)
         })
         .collect()
+}
+
+/// Keeps the capabilities held towards `node` itself, each narrowed to the
+/// node's own addresses. A destination the node only routes does not
+/// count: a router is sent no capability for its subnet.
+fn reduce_caps(node: &PolicyNode, mut rule: FilterRule) -> Option<FilterRule> {
+    rule.cap_grant.retain_mut(|grant| {
+        let mut own: Vec<IpAddr> = node
+            .ips
+            .iter()
+            .copied()
+            .filter(|ip| {
+                grant
+                    .dsts
+                    .iter()
+                    .filter_map(|dst| dst.parse::<IpNet>().ok())
+                    .any(|dst| dst.contains(ip))
+            })
+            .collect();
+        own.sort_unstable();
+        own.dedup();
+        grant.dsts = own
+            .into_iter()
+            .map(|ip| IpNet::from(ip).to_string())
+            .collect();
+        !grant.dsts.is_empty()
+    });
+    (!rule.cap_grant.is_empty()).then_some(rule)
 }
 
 /// Who is told about whom.
@@ -717,6 +1104,10 @@ fn peers(
             peers.entry(b).or_default().insert(a);
         }
     };
+    // Devices told about another that is not told about them, as
+    // (viewer, peer). See the end of this function.
+    let mut one_sided: Vec<(u64, u64)> = Vec::new();
+    let mut cap_sources: BTreeSet<u64> = BTreeSet::new();
 
     let routes: Vec<IpSet> = tailnet
         .nodes
@@ -757,6 +1148,9 @@ fn peers(
         if sends.is_empty() {
             continue;
         }
+        if rule.caps_to_internet {
+            cap_sources.extend(sends.iter().map(|node| node.id));
+        }
         let receives = tailnet.nodes.iter().zip(&routes).filter(|(node, routes)| {
             node.in_set(&rule.destinations)
                 || rule.destinations.overlaps_set(routes)
@@ -771,10 +1165,42 @@ fn peers(
         }
     }
 
-    // One case is not mutual. When a user's device routes an address of
-    // another user's device, and that device is a source of its own
-    // user's autogroup:self rules, every device of the router's user is
-    // told about it; it is told about the router alone.
+    // A router that carries a grant's traffic sees the grant's sources,
+    // and they see it; nothing else is linked by such a grant.
+    for via in grants.iter().filter_map(|grant| grant.via.as_ref()) {
+        let sources = &via.sources.covered;
+        for router in tailnet.nodes.iter().filter(|node| via.served_by(node)) {
+            for (node, routes) in tailnet.nodes.iter().zip(&routes) {
+                if node.in_set(sources) || sources.overlaps_set(routes) {
+                    link(router.id, node.id);
+                    continue;
+                }
+                // A device approved as an exit node for one address family
+                // only is offered to nobody as one; its route counts as a
+                // route over the sources it covers.
+                let exit: Vec<&IpNet> = node
+                    .approved_routes
+                    .iter()
+                    .filter(|route| route.prefix_len() == 0)
+                    .collect();
+                if exit.len() == 1 && sources.overlaps_net(*exit[0]) {
+                    one_sided.push((router.id, node.id));
+                }
+            }
+        }
+    }
+
+    // An exit node is told about whoever holds a capability towards an
+    // address on the internet. The capability carries no traffic, so the
+    // holder is not told about the exit node.
+    for exit in tailnet.nodes.iter().filter(|node| node.is_exit_node()) {
+        one_sided.extend(cap_sources.iter().map(|source| (exit.id, *source)));
+    }
+
+    // When a user's device routes an address of another user's device, and
+    // that device is a source of its own user's autogroup:self rules,
+    // every device of the router's user is told about it; it is told about
+    // the router alone.
     let has_self = grants.iter().any(|grant| !grant.to_self.is_empty());
     for router in tailnet.nodes.iter().filter(|_| has_self) {
         let Some(user) = router.owner() else {
@@ -795,15 +1221,18 @@ fn peers(
                     .any(|rule| routed.in_set(&rule.sources));
                 if is_self_source {
                     for viewer in by_owner.get(&user).into_iter().flatten() {
-                        if viewer.id != device {
-                            peers.entry(viewer.id).or_default().insert(device);
-                        }
+                        one_sided.push((viewer.id, device));
                     }
                 }
             }
         }
     }
 
+    for (viewer, peer) in one_sided {
+        if viewer != peer {
+            peers.entry(viewer).or_default().insert(peer);
+        }
+    }
     peers
 }
 
@@ -1119,6 +1548,86 @@ mod tests {
         assert_eq!(peers(&evaluation, 1), [2]);
         assert_eq!(peers(&evaluation, 2), [1, 3]);
         assert_eq!(peers(&evaluation, 3), [1, 2]);
+    }
+
+    fn evaluate_grants(grants: &str, users: &[PolicyUser], nodes: &[PolicyNode]) -> Evaluation {
+        let policy = Policy::parse(&format!(
+            r#"{{"tagOwners": {{"tag:router": [], "tag:web": []}}, "grants": [{grants}]}}"#
+        ))
+        .unwrap();
+        policy.evaluate(Tailnet { users, nodes })
+    }
+
+    #[test]
+    fn capabilities_reach_the_destination_and_open_no_port() {
+        let users = [user(1, "alice")];
+        let nodes = [node(1, 1, &[], &[]), node(2, 1, &["tag:web"], &[])];
+        let evaluation = evaluate_grants(
+            r#"{"src": ["alice@"], "dst": ["tag:web"], "app": {"example.com/cap/notes": [{}]}}"#,
+            &users,
+            &nodes,
+        );
+        let rules = evaluation.filter(2);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].src_ips, ["100.64.0.1", "fd7a:115c:a1e0::1"]);
+        assert!(rules[0].dst_ports.is_empty());
+        assert_eq!(
+            rules[0].cap_grant[0].dsts,
+            ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"]
+        );
+        assert!(
+            rules[0].cap_grant[0]
+                .cap_map
+                .contains_key("example.com/cap/notes")
+        );
+        // The holder is sent nothing, and the two see each other.
+        assert!(evaluation.filter(1).is_empty());
+        assert_eq!(peers(&evaluation, 1), [2]);
+    }
+
+    #[test]
+    fn granting_relay_use_tells_the_relay_who_may_use_it() {
+        let users = [user(1, "alice")];
+        let nodes = [node(1, 1, &[], &[]), node(2, 1, &["tag:web"], &[])];
+        let evaluation = evaluate_grants(
+            r#"{"src": ["alice@"], "dst": ["tag:web"], "app": {"tailscale.com/cap/relay": []}}"#,
+            &users,
+            &nodes,
+        );
+        // The relay learns alice may use it; alice's device learns which
+        // peer is a relay for it, through the paired capability.
+        assert!(
+            evaluation.filter(2)[0].cap_grant[0]
+                .cap_map
+                .contains_key("tailscale.com/cap/relay")
+        );
+        let back = &evaluation.filter(1)[0];
+        assert_eq!(back.src_ips, ["100.64.0.2", "fd7a:115c:a1e0::2"]);
+        assert_eq!(
+            back.cap_grant[0].cap_map,
+            CapMap::from([("tailscale.com/cap/relay-target".to_owned(), None)])
+        );
+    }
+
+    #[test]
+    fn access_through_routers_exists_only_on_a_named_router_with_the_route() {
+        let users = [user(1, "alice")];
+        let grant = r#"{"src": ["alice@"], "dst": ["10.0.0.0/8"], "ip": ["tcp:443"],
+                        "via": ["tag:router"]}"#;
+        let nodes = [
+            node(1, 1, &[], &[]),
+            node(2, 1, &["tag:router"], &["10.0.0.0/8"]),
+            // Routes the same prefix but is not named by the grant.
+            node(3, 1, &["tag:web"], &["10.0.0.0/8"]),
+            // Named, but has no such route.
+            node(4, 1, &["tag:router"], &[]),
+        ];
+        let evaluation = evaluate_grants(grant, &users, &nodes);
+        assert_eq!(destinations(&evaluation.filter(2)[0]), ["10.0.0.0/8"]);
+        assert!(evaluation.filter(3).is_empty());
+        assert!(evaluation.filter(4).is_empty());
+        assert_eq!(peers(&evaluation, 1), [2]);
+        assert!(peers(&evaluation, 3).is_empty());
     }
 
     #[test]
