@@ -68,6 +68,19 @@ enum UsersCommand {
 enum KeysCommand {
     Create(CreateKey),
     List,
+    /// Stop a key from registering nodes. Nodes it registered stay.
+    #[command(visible_alias = "revoke")]
+    Expire {
+        /// The key's id, as `preauthkeys list` shows it.
+        #[arg(short, long)]
+        id: u64,
+    },
+    /// Remove a key. Nodes it registered stay.
+    Delete {
+        /// The key's id, as `preauthkeys list` shows it.
+        #[arg(short, long)]
+        id: u64,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -322,6 +335,20 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
             }
             // Only the key itself, so the output can be piped into `tailscale up`.
             println!("{}", key.key.unwrap_or_default());
+        }
+        KeysCommand::Expire { id } => {
+            client
+                .post_empty(&format!("/v1/preauthkeys/{id}/expire"))
+                .await?;
+            if output == Output::Table {
+                println!("key {id} expired");
+            }
+        }
+        KeysCommand::Delete { id } => {
+            client.delete(&format!("/v1/preauthkeys/{id}")).await?;
+            if output == Output::Table {
+                println!("key {id} deleted");
+            }
         }
         KeysCommand::List => {
             let keys: Vec<admin::PreAuthKey> = client.get("/v1/preauthkeys").await?;
