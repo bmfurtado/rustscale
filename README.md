@@ -12,7 +12,8 @@ device posture checks.
 > each other and connect, the server keeps its state in SQLite across
 > restarts, a Tailscale policy file (`acls`, `groups`, `hosts`,
 > `tagOwners`) decides who may reach what, and nodes resolve each other by
-> name (MagicDNS). Nodes relay through Tailscale's public DERP relays
+> name (MagicDNS) and can be given nameservers, split DNS and extra
+> records. Nodes relay through Tailscale's public DERP relays
 > unless you configure your own. Grants, SSH rules and subnet routes are
 > not there yet. Not ready for real use; see
 > [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
@@ -20,6 +21,10 @@ device posture checks.
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 
 ## Trying it
+
+[docs/install.md](docs/install.md) covers installing it properly: the
+container image, release binaries with a systemd unit, and the reverse
+proxy in front. To try it from a checkout:
 
 ```sh
 cargo build --release
@@ -67,6 +72,8 @@ a `rustscale nodes register` command for an administrator to run.
 | `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a DERP relay and a Dex identity provider in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
+| `Dockerfile`, `packaging` | The container image, the systemd unit, and the check that the image works |
+| `docs/install.md` | How to install and run it |
 | `docs/decisions` | Design decisions and their reasons |
 | `AGENTS.md` | Rules for coding agents writing or reviewing changes |
 

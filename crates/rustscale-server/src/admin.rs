@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::tailcfg::format_time;
+use crate::tailcfg::{format_time, parse_time};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
@@ -60,9 +60,26 @@ pub struct RegisterNode {
     pub key: String,
 }
 
+/// When a node's key is to expire, for `/v1/nodes/{id}/expire`. With
+/// neither field set the key expires now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExpireNode {
+    /// The time the key expires, in RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<String>,
+    /// The key never expires.
+    #[serde(default)]
+    pub disable: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateUser {
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameUser {
+    pub new_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +98,10 @@ pub struct Node {
     /// When the node has to log in again; absent if never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_expiry: Option<String>,
+    /// Whether that time has passed: the node is cut off until someone
+    /// logs in on it again.
+    #[serde(default)]
+    pub expired: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -139,6 +160,7 @@ impl From<PluginError> for ApiError {
         let status = match e {
             PluginError::NotFound(_) => StatusCode::NOT_FOUND,
             PluginError::Conflict(_) => StatusCode::CONFLICT,
+            PluginError::Invalid(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         ApiError(status, e.to_string())
@@ -150,12 +172,15 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/users", get(list_users).post(create_user))
+        .route("/v1/users/{id}", delete(delete_user))
+        .route("/v1/users/{id}/rename", post(rename_user))
         .route("/v1/preauthkeys", get(list_keys).post(create_key))
         .route("/v1/preauthkeys/{id}", delete(delete_key))
         .route("/v1/preauthkeys/{id}/expire", post(expire_key))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/{id}", delete(delete_node))
+        .route("/v1/nodes/{id}/expire", post(expire_node))
         .route("/v1/policy", get(get_policy).put(set_policy))
 }
 
@@ -196,15 +221,52 @@ async fn create_user(
     State(state): State<AppState>,
     Json(req): Json<CreateUser>,
 ) -> ApiResult<User> {
-    let name = req.name.trim();
+    let name = user_name(&req.name)?;
+    let user = state.tailnet.create_user(name).await.map_err(core_error)?;
+    Ok(Json(user.into()))
+}
+
+/// A user name as an administrator typed it, without the space around it.
+fn user_name(typed: &str) -> Result<&str, ApiError> {
+    let name = typed.trim();
     if name.is_empty() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "user name must not be empty".into(),
         ));
     }
-    let user = state.tailnet.create_user(name).await.map_err(core_error)?;
+    Ok(name)
+}
+
+/// Rename a local user. A user from an identity provider is named by the
+/// provider, and is refused.
+async fn rename_user(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<RenameUser>,
+) -> ApiResult<User> {
+    let name = user_name(&req.new_name)?;
+    let user = state
+        .tailnet
+        .rename_user(rustscale_types::UserId(id), name)
+        .await
+        .map_err(core_error)?;
     Ok(Json(user.into()))
+}
+
+/// Remove a user who has no nodes, with their pre-auth keys.
+async fn delete_user(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+) -> Result<StatusCode, ApiError> {
+    match state.tailnet.delete_user(rustscale_types::UserId(id)).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no user with id {id}"),
+        )),
+        Err(e) => Err(core_error(e)),
+    }
 }
 
 async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<User>> {
@@ -370,6 +432,7 @@ async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
 }
 
 fn node_view(state: &AppState, n: rustscale_types::Node, user: String) -> Node {
+    let expired = rustscale_core::key_expired(&n, SystemTime::now());
     Node {
         id: n.id.0,
         user,
@@ -379,6 +442,7 @@ fn node_view(state: &AppState, n: rustscale_types::Node, user: String) -> Node {
         ephemeral: n.ephemeral,
         online: state.tailnet.is_online(n.id),
         created_at: format_time(n.created_at),
+        expired,
         key_expiry: n.key_expiry.map(format_time),
         name: n.given_name,
         hostname: n.hostname,
@@ -424,6 +488,48 @@ async fn delete_node(
         )),
         Err(e) => Err(core_error(e)),
     }
+}
+
+async fn expire_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<ExpireNode>,
+) -> ApiResult<Node> {
+    let bad_request = |why: String| ApiError(StatusCode::BAD_REQUEST, why);
+    let now = SystemTime::now();
+    let expiry = match (req.disable, req.expiry) {
+        (true, Some(_)) => {
+            return Err(bad_request(
+                "give a time for the key to expire or disable its expiry, not both".into(),
+            ));
+        }
+        (true, None) => None,
+        (false, None) => Some(now),
+        (false, Some(text)) => {
+            let at = parse_time(&text).ok_or_else(|| {
+                bad_request(format!(
+                    "{text:?} is not a time in RFC 3339, such as 2030-01-31T10:00:00Z"
+                ))
+            })?;
+            // Within what every store can hold; a longer life is no expiry.
+            let latest = now + Duration::from_secs(crate::config::MAX_EXPIRY_SECS);
+            if at < SystemTime::UNIX_EPOCH || at > latest {
+                return Err(bad_request(format!(
+                    "{text:?} is too far away: use a time within 100 years, or disable expiry"
+                )));
+            }
+            Some(at)
+        }
+    };
+    let node = state
+        .tailnet
+        .set_node_expiry(NodeId(id), expiry)
+        .await
+        .map_err(core_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
+    let name_of = user_names(&state).await?;
+    let user = name_of(node.user);
+    Ok(Json(node_view(&state, node, user)))
 }
 
 /// Bind the admin socket, replacing a stale one, readable and writable by
