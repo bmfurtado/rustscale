@@ -79,6 +79,8 @@ pub struct CoreConfig {
     /// Whether clients may upload their logs to Tailscale's log server.
     /// Clients do so unless the control server tells them not to.
     pub client_log_upload: bool,
+    /// Whether nodes may send files to each other (Taildrop).
+    pub taildrop: bool,
     /// How long an operation may take from its start to the point where
     /// it commits. One that takes longer is abandoned, which undoes what
     /// it wrote, so that a stuck operation cannot keep the store's
@@ -102,6 +104,7 @@ impl Default for CoreConfig {
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
             magic_dns: true,
             client_log_upload: false,
+            taildrop: true,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
         }
     }

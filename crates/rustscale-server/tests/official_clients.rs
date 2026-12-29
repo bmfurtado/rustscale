@@ -752,3 +752,60 @@ fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
     let key = hs.create_auth_key(user).unwrap();
     assert_eq!(log_uploads_after_joining(&net, &hs.login_server(), &key), 0);
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_node_sends_files_to_its_users_other_nodes_with_taildrop() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    let c = TailscaleNode::start(&net, "node-c").unwrap();
+    join(&server, &a, &alice);
+    join(&server, &b, &alice);
+    join(&server, &c, &bob);
+    a.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    b.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+
+    // Files go to the same user's nodes only, as on Tailscale.
+    assert_eq!(a.file_targets().unwrap(), ["node-b"]);
+    assert_eq!(c.file_targets().unwrap(), [""; 0]);
+
+    a.send_file("hello.txt", "hello from node-a", "node-b")
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(b.receive_file("hello.txt").unwrap(), "hello from node-a");
+    let refused = a.send_file("hello.txt", "hello", "node-c").unwrap_err();
+    assert!(refused.to_string().contains("node-c"), "{refused}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn with_taildrop_turned_off_no_node_can_send_files() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let config = format!("[taildrop]\nenabled = false\n{}", relay.rustscale_config());
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    let refused = a.file_targets().unwrap_err().to_string();
+    assert!(refused.contains("file sharing not enabled"), "{refused}");
+    let refused = a
+        .send_file("hello.txt", "hello", "node-b")
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("can't send to node-b"), "{refused}");
+}

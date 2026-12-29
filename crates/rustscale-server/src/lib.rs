@@ -107,6 +107,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         node_expiry: config.node.expiry.0,
         magic_dns: config.dns.magic_dns,
         client_log_upload: config.logtail.enabled,
+        taildrop: config.taildrop.enabled,
         operation_timeout: config.operation_timeout,
     };
     let tailnet = Tailnet::with_config(plugins, core);

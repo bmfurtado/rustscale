@@ -536,8 +536,13 @@ tests = [
 id = "server.taildrop"
 area = "server"
 source = "headscale"
-description = "Taildrop file sharing"
-status = "planned"
+description = "Taildrop file sharing between a user's nodes, unless `taildrop.enabled` is off"
+status = "implemented"
+tests = [
+    "rustscale-server::a_node_sends_files_to_its_users_other_nodes_with_taildrop",
+    "rustscale-server::with_taildrop_turned_off_no_node_can_send_files",
+    "rustscale-server::a_node_is_given_the_file_sharing_capability_unless_taildrop_is_off",
+]
 
 [[feature]]
 id = "api.oauth-token"

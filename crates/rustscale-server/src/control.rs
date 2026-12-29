@@ -452,8 +452,10 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         .map(|(n, online)| ts_node(n, netmap.fqdn(n), Some(*online)))
         .collect();
     peers.sort_by_key(|p| p.id);
+    let mut node = ts_node(&netmap.node, netmap.fqdn(&netmap.node), None);
+    node.cap_map = netmap.capabilities.clone();
     tailcfg::MapResponse {
-        node: Some(ts_node(&netmap.node, netmap.fqdn(&netmap.node), None)),
+        node: Some(node),
         derp_map: Some(derp_map(&netmap.derp)),
         peers: Some(peers),
         peers_removed,
@@ -535,6 +537,7 @@ fn ts_node(node: &rustscale_types::Node, fqdn: String, online: Option<bool>) -> 
         online,
         machine_authorized: true,
         expired: node.key_expiry.is_some_and(|t| t <= SystemTime::now()),
+        cap_map: Default::default(),
     }
 }
 

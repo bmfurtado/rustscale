@@ -54,6 +54,8 @@ impl TailscaleNode {
             &image,
             "--tun=userspace-networking",
             "--state=mem:",
+            // Where files received by Taildrop wait to be picked up.
+            "--statedir=/var/lib/tailscale",
         ]);
         let container = Container::run(unique_name(hostname), &args)?;
         let node = Self {
@@ -326,6 +328,38 @@ impl TailscaleNode {
             );
         }
         Ok(text)
+    }
+
+    /// The hostnames of the nodes this one may send files to, as
+    /// `tailscale file cp --targets` lists them.
+    pub fn file_targets(&self) -> anyhow::Result<Vec<String>> {
+        let out = self
+            .container
+            .exec_ok(&["tailscale", "file", "cp", "--targets"])?;
+        // One line per target: its address, then its name.
+        Ok(out
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Send a file called `name` holding `contents` to the node `target`
+    /// with `tailscale file cp`.
+    pub fn send_file(&self, name: &str, contents: &str, target: &str) -> anyhow::Result<()> {
+        let script = format!(
+            "mkdir -p /tmp/out && printf %s '{contents}' > /tmp/out/{name} && \
+             tailscale file cp /tmp/out/{name} {target}:"
+        );
+        self.container.exec_ok(&["sh", "-c", &script]).map(drop)
+    }
+
+    /// Pick up the file called `name` that another node sent here, with
+    /// `tailscale file get`, and return its contents.
+    pub fn receive_file(&self, name: &str) -> anyhow::Result<String> {
+        let script =
+            format!("mkdir -p /tmp/in && tailscale file get --wait /tmp/in && cat /tmp/in/{name}");
+        self.container.exec_ok(&["sh", "-c", &script])
     }
 
     /// `tailscale ping` (disco-level ping); returns its output on success.

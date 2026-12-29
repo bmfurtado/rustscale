@@ -7,6 +7,10 @@ use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User, UserId};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
+/// Lets a node send files to, and receive them from, the other nodes of
+/// its user (Taildrop).
+pub const CAP_FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
+
 /// A node's view of the tailnet at one moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetMap {
@@ -25,6 +29,10 @@ pub struct NetMap {
     pub dns: DnsConfig,
     /// Whether this node may upload its logs to Tailscale's log server.
     pub client_log_upload: bool,
+    /// What this node is allowed to do or told to do beyond reaching its
+    /// peers, by Tailscale's capability name (`tailcfg.NodeCapMap`). Each
+    /// comes with a list of values, empty for most.
+    pub capabilities: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
 impl NetMap {
@@ -94,6 +102,10 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .collect();
 
     let config = tailnet.config();
+    let mut capabilities = BTreeMap::new();
+    if config.taildrop {
+        capabilities.insert(CAP_FILE_SHARING.to_owned(), Vec::new());
+    }
     Ok(Some(NetMap {
         node,
         user,
@@ -105,5 +117,6 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         dns: DnsConfig::for_node(config.magic_dns, &config.base_domain),
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,
+        capabilities,
     }))
 }
