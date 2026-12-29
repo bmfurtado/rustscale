@@ -33,9 +33,11 @@ local user, and the device's own SSH server applies them.
   rustscale keeps no such record and accepts any domain, as Headscale
   does. Naming a domain whose addresses the provider does not vouch for
   is the operator's mistake to avoid. One thing an address never does
-  is make someone root: a local part of `root`, or one made of digits,
-  which a device may read as a user id, gives no login unless the rule
-  also names that user outright. And an address two users hold gives
+  is make someone root: only a local part that is plainly a user name
+  (a letter or `_`, then letters, digits, `_`, `.`, `-`) and is not
+  `root` gives a login. Any other, such as `0` or `+0`, which a device
+  may read as root's user id, gives none unless the rule also names
+  that user outright. And an address two users hold gives
   neither a login, as it names neither elsewhere in a policy. Headscale has no such
   guard, and the captures hold no such address.
 - **`user:*@<domain>` as a source accepts any domain**, for the same

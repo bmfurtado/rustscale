@@ -47,6 +47,19 @@ pub struct Ssh {
 
 const NON_ROOT: &str = "autogroup:nonroot";
 
+/// Whether `name` can only be read as the name of a local user other
+/// than root: a letter or underscore, then letters, digits, `_`, `.` and
+/// `-`. Anything else may be read as a number or an option by the
+/// device looking the user up.
+fn is_plain_user_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name != "root"
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// The domain of a `localpart:*@<domain>` user entry. Anything else that
 /// starts with `localpart:` is an ordinary, if odd, user name.
 fn localpart_domain(user: &str) -> Option<&str> {
@@ -359,11 +372,12 @@ impl<'p> CompiledSsh<'p> {
                 };
                 // An address must never be a way to root that the rule
                 // does not spell out: whoever hands out addresses at the
-                // identity provider would be handing out root.
-                // A name made of digits counts as root too: a device may
-                // read it as a user id, and `00` is as much zero as `0`.
-                let is_root = local == "root" || local.bytes().all(|b| b.is_ascii_digit());
-                if is_root && !rule.users.iter().any(|user| user == local) {
+                // identity provider would be handing out root. `root` is
+                // not the only spelling: a device may read a name as a
+                // user id, and its user database takes `00`, `+0`, `-0`
+                // and ` 0` for zero. So only a local part that is plainly
+                // a user name gives a login, unless the rule names it.
+                if !is_plain_user_name(local) && !rule.users.iter().any(|user| user == local) {
                     continue;
                 }
                 // As everywhere else in a policy, an address that two
@@ -738,6 +752,10 @@ mod tests {
             // Two accounts that report one address: it names neither.
             user(6, "dave", Some("dave@example.com")),
             user(7, "dave-again", Some("Dave@example.com")),
+            // Spellings a device's user database reads as user id zero.
+            user(8, "eve", Some("+0@example.com")),
+            user(9, "oscar", Some("-0@example.com")),
+            user(10, "victor", Some(" 0@example.com")),
         ];
         let nodes = [
             node(1, 1, &[]),
@@ -747,6 +765,9 @@ mod tests {
             node(5, 5, &[]),
             node(6, 6, &[]),
             node(7, 7, &[]),
+            node(8, 8, &[]),
+            node(9, 9, &[]),
+            node(10, 10, &[]),
         ];
         // What each rule sent to the web server lets someone log in as.
         let logins = |users_json: &str| -> Vec<(String, String)> {
@@ -781,11 +802,15 @@ mod tests {
         let with_root = logins(r#"["localpart:*@example.com", "root"]"#);
         assert!(with_root.contains(&login("100.64.0.1", "root")));
         assert!(with_root.contains(&login("100.64.0.3", "root")));
-        assert!(
-            !with_root
-                .iter()
-                .any(|(_, local)| matches!(local.as_str(), "0" | "00" | "dave" | "Dave"))
-        );
+        assert!(!with_root.iter().any(|(_, local)| matches!(
+            local.as_str(),
+            "0" | "00" | "+0" | "-0" | " 0" | "dave" | "Dave"
+        )));
+        // A rule that names such a login outright still gives it, to
+        // every source, as it would without the address.
+        let named = logins(r#"["localpart:*@example.com", "+0"]"#);
+        assert!(named.contains(&login("100.64.0.3", "+0")));
+        assert!(!named.iter().any(|(_, local)| local == "-0"));
     }
 
     #[test]
