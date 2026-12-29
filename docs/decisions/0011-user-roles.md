@@ -39,9 +39,10 @@ every pre-auth key a creator, and checks tags against the creator.
   `autogroup:owner`, `autogroup:admin`, `autogroup:network-admin`,
   `autogroup:it-admin`, `autogroup:billing-admin` and `autogroup:auditor`
   resolve to the users with that role, as tag owners and as sources and
-  destinations of rules (their untagged devices). They are accepted as
-  auto-approvers too, and approve nothing until routes can be approved
-  at all (#19).
+  destinations of rules (their untagged devices). As auto-approvers
+  they approve routes for those same devices, also at the moment a user
+  is given the role. As with every approval by the policy, losing the
+  role withdraws none (see `0009-routes.md`).
   `autogroup:admin` does not include Owners: Tailscale documents each as
   "all members in the tailnet with the X role". `autogroup:member` stays
   every user, whatever their role.

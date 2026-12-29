@@ -64,8 +64,22 @@ enum Command {
 enum UsersCommand {
     Create {
         name: String,
+        /// How the user is shown to people, in place of the name.
+        #[arg(short, long)]
+        display_name: Option<String>,
+        /// Where clients fetch the user's picture.
+        #[arg(short, long)]
+        picture_url: Option<String>,
     },
-    List,
+    /// List users: all of them, or those that fit every option given.
+    List {
+        #[arg(short, long)]
+        identifier: Option<u64>,
+        #[arg(short, long)]
+        name: Option<String>,
+        #[arg(short, long)]
+        email: Option<String>,
+    },
     /// Give a user a role: owner, admin, network-admin, it-admin,
     /// billing-admin, auditor or member.
     SetRole {
@@ -187,9 +201,20 @@ struct CreateKey {
 
 #[derive(Debug, Subcommand)]
 enum NodesCommand {
-    List,
+    List {
+        /// Only the nodes of this user, named as the USER column does.
+        #[arg(short, long)]
+        user: Option<String>,
+    },
     Delete {
         id: u64,
+    },
+    /// Give nodes that lack an IPv4 or IPv6 address one.
+    Backfillips {
+        /// Accepted as on Headscale; nothing is asked, since no address
+        /// a node already has is changed.
+        #[arg(long)]
+        force: bool,
     },
     /// End a node's login: it is kept, cut off from the others, until
     /// someone logs in on it again. With `--expiry` the login ends at
@@ -413,6 +438,19 @@ fn print_table(header: &[&str], rows: &[Vec<String>]) {
     }
 }
 
+/// `text` as the value of a URL query parameter.
+fn query_value(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn print_routes(nodes: Vec<admin::Node>) {
     let rows: Vec<_> = nodes
         .into_iter()
@@ -435,16 +473,37 @@ fn yes_no(b: bool) -> String {
 
 async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> anyhow::Result<()> {
     let users: Vec<admin::User> = match cmd {
-        UsersCommand::Create { name } => {
-            let user: admin::User = client
-                .post("/v1/users", &admin::CreateUser { name })
-                .await?;
+        UsersCommand::Create {
+            name,
+            display_name,
+            picture_url,
+        } => {
+            let req = admin::CreateUser {
+                name,
+                display_name,
+                picture_url,
+            };
+            let user: admin::User = client.post("/v1/users", &req).await?;
             if output == Output::Json {
                 return print_json(&user);
             }
             vec![user]
         }
-        UsersCommand::List => client.get("/v1/users").await?,
+        UsersCommand::List {
+            identifier,
+            name,
+            email,
+        } => {
+            let filters = [
+                identifier.map(|id| format!("id={id}")),
+                name.map(|name| format!("name={}", query_value(&name))),
+                email.map(|email| format!("email={}", query_value(&email))),
+            ];
+            let query: Vec<String> = filters.into_iter().flatten().collect();
+            client
+                .get(&format!("/v1/users?{}", query.join("&")))
+                .await?
+        }
         UsersCommand::SetRole { user, role } => {
             let user: admin::User = client
                 .post("/v1/users/role", &admin::SetRole { user, role })
@@ -654,6 +713,18 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 println!("node {id} deleted");
             }
         }
+        NodesCommand::Backfillips { force: _ } => {
+            let done: admin::Backfill = client.post("/v1/nodes/backfillips", &()).await?;
+            if output == Output::Json {
+                return print_json(&done);
+            }
+            if done.changes.is_empty() {
+                println!("no node lacks an address");
+            }
+            for change in done.changes {
+                println!("{change}");
+            }
+        }
         NodesCommand::Expire {
             id,
             expiry,
@@ -711,8 +782,12 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             }
             print_routes(vec![node]);
         }
-        NodesCommand::List => {
-            let nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
+        NodesCommand::List { user } => {
+            let path = match user {
+                Some(user) => format!("/v1/nodes?user={}", query_value(&user)),
+                None => "/v1/nodes".into(),
+            };
+            let nodes: Vec<admin::Node> = client.get(&path).await?;
             if output == Output::Json {
                 return print_json(&nodes);
             }
@@ -784,6 +859,15 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn query_values_are_escaped() {
+        assert_eq!(query_value("alice"), "alice");
+        assert_eq!(
+            query_value("https://idp.example#a b&c=d@é"),
+            "https%3A%2F%2Fidp.example%23a%20b%26c%3Dd%40%C3%A9"
+        );
     }
 
     #[test]

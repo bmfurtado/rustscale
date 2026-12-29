@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -19,7 +19,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
 use rustscale_core::{Approval, CoreError};
-use rustscale_plugin_api::{PluginError, RegistrationId};
+use rustscale_plugin_api::{LocalProfile, PluginError, RegistrationId};
 use rustscale_types::{Actor, AuthKeyId, IpNet, NodeId, Role};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ pub struct User {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
     /// Set for users who log in through an identity provider: the
     /// provider's issuer and its subject for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +58,7 @@ impl User {
             name: u.name,
             display_name: u.display_name,
             email: u.email,
+            picture_url: u.profile_pic_url,
             provider: u.provider,
             role: u.role,
         }
@@ -91,6 +94,12 @@ pub struct ExpireNode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateUser {
     pub name: String,
+    /// How the user is shown to people, in place of the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Where clients fetch the user's picture; an `http(s)` URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +143,12 @@ pub struct Node {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApproveRoutes {
     pub routes: Vec<String>,
+}
+
+/// What `nodes backfillips` did: one line per address given to a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backfill {
+    pub changes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -221,6 +236,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/preauthkeys/{id}/expire", post(expire_key))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
+        .route("/v1/nodes/backfillips", post(backfill_ips))
         .route("/v1/nodes/{id}", delete(delete_node))
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
@@ -265,7 +281,32 @@ async fn create_user(
     Json(req): Json<CreateUser>,
 ) -> ApiResult<User> {
     let name = user_name(&req.name)?;
-    let user = state.tailnet.create_user(name).await.map_err(core_error)?;
+    // A field given must say something; left out, it is simply absent.
+    let given = |what: &str, value: Option<String>| match value {
+        Some(value) if value.trim().is_empty() => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("{what} must not be empty"),
+        )),
+        value => Ok(value.map(|value| value.trim().to_owned())),
+    };
+    let profile = LocalProfile {
+        display_name: given("display name", req.display_name)?,
+        profile_pic_url: given("picture URL", req.picture_url)?,
+    };
+    // Clients fetch the picture: nothing but a web address is passed on.
+    if let Some(url) = &profile.profile_pic_url
+        && !(url.starts_with("https://") || url.starts_with("http://"))
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "picture URL must start with https:// or http://".into(),
+        ));
+    }
+    let user = state
+        .tailnet
+        .create_user(name, profile)
+        .await
+        .map_err(core_error)?;
     shown(&state, user).await
 }
 
@@ -319,9 +360,32 @@ async fn delete_user(
     }
 }
 
-async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<User>> {
+/// Which users a listing is to show: those that fit every field given.
+#[derive(Debug, Default, Deserialize)]
+struct UserFilter {
+    id: Option<u64>,
+    name: Option<String>,
+    email: Option<String>,
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    Query(filter): Query<UserFilter>,
+) -> ApiResult<Vec<User>> {
     let users = state.tailnet.plugins().store.list_users().await?;
-    let views = users.iter().cloned().map(|u| User::view(u, &users));
+    let wanted = |u: &rustscale_types::User| {
+        filter.id.is_none_or(|id| u.id.0 == id)
+            && filter.name.as_ref().is_none_or(|name| &u.name == name)
+            && filter
+                .email
+                .as_ref()
+                .is_none_or(|email| u.email.as_ref() == Some(email))
+    };
+    let views = users
+        .iter()
+        .filter(|u| wanted(u))
+        .cloned()
+        .map(|u| User::view(u, &users));
     Ok(Json(views.collect()))
 }
 
@@ -526,7 +590,17 @@ async fn delete_key(
     }
 }
 
-async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
+/// Which nodes a listing is to show.
+#[derive(Debug, Default, Deserialize)]
+struct NodeFilter {
+    /// Only the nodes of the user listings show under this name.
+    user: Option<String>,
+}
+
+async fn list_nodes(
+    State(state): State<AppState>,
+    Query(filter): Query<NodeFilter>,
+) -> ApiResult<Vec<Node>> {
     let name_of = user_names(&state).await?;
     let nodes = state.tailnet.plugins().store.list_nodes().await?;
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
@@ -537,6 +611,7 @@ async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
                 let user = name_of(n.user);
                 node_view(&state, &serving, n, user)
             })
+            .filter(|n| filter.user.as_ref().is_none_or(|user| &n.user == user))
             .collect(),
     ))
 }
@@ -614,6 +689,16 @@ async fn delete_node(
         )),
         Err(e) => Err(core_error(e)),
     }
+}
+
+/// Give nodes that lack an address one.
+async fn backfill_ips(State(state): State<AppState>) -> ApiResult<Backfill> {
+    let changes = state
+        .tailnet
+        .backfill_addresses()
+        .await
+        .map_err(core_error)?;
+    Ok(Json(Backfill { changes }))
 }
 
 async fn approve_routes(

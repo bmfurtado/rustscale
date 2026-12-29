@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use rustscale_types::{Actor, FilterRule, Node, NodeId, User};
+use rustscale_types::{Actor, FilterRule, IpNet, Node, NodeId, User};
 
 use crate::{Ctx, PluginResult};
 
@@ -56,6 +56,34 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
         view: TailnetView<'_>,
         node: NodeId,
     ) -> PluginResult<Vec<FilterRule>>;
+
+    /// The routes `node` advertises that the policy approves for it
+    /// without an administrator, as Tailscale's `autoApprovers` do. The
+    /// core adds them to the node's approved routes and never takes an
+    /// approval away on the engine's word. An engine that approves
+    /// nothing keeps the default.
+    fn auto_approved_routes(
+        &self,
+        _ctx: &Ctx,
+        _view: TailnetView<'_>,
+        _node: NodeId,
+    ) -> PluginResult<Vec<IpNet>> {
+        Ok(Vec::new())
+    }
+
+    /// Which of `routes`, each served by some peer of `node`, the node
+    /// is to be told of. A route it is not told of is left out of the
+    /// peer's `AllowedIPs`, so the node never sends that way. An engine
+    /// that keeps no route back keeps the default.
+    fn usable_routes(
+        &self,
+        _ctx: &Ctx,
+        _view: TailnetView<'_>,
+        _node: NodeId,
+        routes: &[IpNet],
+    ) -> PluginResult<Vec<IpNet>> {
+        Ok(routes.to_vec())
+    }
 
     /// Which peers `node` should see in its netmap.
     fn visible_peers(

@@ -20,8 +20,9 @@ use std::time::{Duration, SystemTime};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
-    InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
-    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, TailnetView, Transaction,
+    InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
+    PostureProvider, RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, TailnetView,
+    Transaction,
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
@@ -538,6 +539,7 @@ impl Tailnet {
         {
             if input.hostinfo.is_some() {
                 node.hostinfo.clone_from(&input.hostinfo);
+                self.approve_by_policy(ctx, state, &mut node).await?;
             }
             state.update_node(node.clone()).await?;
             let user = user_of(state, &node).await?;
@@ -775,6 +777,13 @@ impl Tailnet {
                     .await?
             }
         };
+        // The routes it advertises that the policy approves for it as
+        // it now is, with its user and tags.
+        let mut node = node;
+        self.follow_stored_policy(ctx, store).await?;
+        if self.approve_by_policy(ctx, store, &mut node).await? {
+            store.update_node(node.clone()).await?;
+        }
         // Whatever this machine asked for before is settled: a login URL
         // it was given earlier must not move the node afterwards. Done
         // while the transaction is still open, so no completion can slip
@@ -850,12 +859,16 @@ impl Tailnet {
         Ok(Some(node))
     }
 
-    /// Create a local user. A new user can change what others are
-    /// known by (see [`User::login_name`]), so nodes are told.
-    pub async fn create_user(&self, name: &str) -> CoreResult<User> {
+    /// Create a local user, described by `profile`. A new user can change
+    /// what others are known by (see [`User::login_name`]), so nodes are
+    /// told.
+    pub async fn create_user(&self, name: &str, profile: LocalProfile) -> CoreResult<User> {
         let (tx, user) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
-            let user = tx.create_user(name).await?;
+            let mut user = tx.create_user(name).await?;
+            if profile != LocalProfile::default() {
+                user = tx.set_user_profile(user.id, profile).await?;
+            }
             Ok((tx, user))
         })
         .await?;
@@ -865,7 +878,9 @@ impl Tailnet {
     }
 
     /// Give a user a role. Roles decide who is in the policy's role
-    /// autogroups, so nodes are told.
+    /// autogroups, so nodes are told, and routes the policy approves for
+    /// the holders of a role are approved for the user's nodes. As with
+    /// any approval by the policy, losing the role withdraws none.
     pub async fn set_user_role(&self, user: UserId, role: Role) -> CoreResult<()> {
         let tx = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
@@ -874,6 +889,11 @@ impl Tailnet {
         })
         .await?;
         commit_change(tx).await?;
+        // The role is set either way; a failure here leaves routes to be
+        // approved when their nodes next report them.
+        if let Err(e) = self.approve_all_by_policy().await {
+            tracing::warn!(error = %e, "approving routes under the new role");
+        }
         self.notify_changed();
         Ok(())
     }
@@ -1020,7 +1040,8 @@ impl Tailnet {
         // older copy would otherwise undo a rename made by the other.
         // Names are chosen in it too, so two nodes cannot pick one at
         // once.
-        let changed = within(&self.ctx(), async {
+        let ctx = self.ctx();
+        let changed = within(&ctx, async {
             let tx = self.store().begin().await?;
             let Some(mut current) = tx.get_node(node).await? else {
                 return Ok(None);
@@ -1051,6 +1072,10 @@ impl Tailnet {
             }
             if current == before {
                 return Ok(None);
+            }
+            if current.hostinfo != before.hostinfo {
+                self.follow_stored_policy(&ctx, &*tx).await?;
+                self.approve_by_policy(&ctx, &*tx, &mut current).await?;
             }
             tx.update_node(current).await?;
             Ok(Some(tx))
@@ -1092,6 +1117,74 @@ impl Tailnet {
         Ok(stored)
     }
 
+    /// Add to `node`'s approved routes those it advertises that the
+    /// policy approves for it, and return whether that added any. `node`
+    /// is as it is about to be stored, and `state` the caller's
+    /// transaction, which has followed the stored policy. An approval
+    /// is only ever added here: one the policy no longer gives stays
+    /// until an administrator withdraws it.
+    async fn approve_by_policy(
+        &self,
+        ctx: &Ctx,
+        state: &dyn Store,
+        node: &mut Node,
+    ) -> CoreResult<bool> {
+        let Some(engine) = &self.plugins.policy else {
+            return Ok(false);
+        };
+        let advertised = node.advertised_routes();
+        if advertised
+            .iter()
+            .all(|route| node.approved_routes.contains(route))
+        {
+            return Ok(false);
+        }
+        let users = state.list_users().await?;
+        let mut nodes = state.list_nodes().await?;
+        match nodes.iter_mut().find(|n| n.id == node.id) {
+            Some(stored) => *stored = node.clone(),
+            None => nodes.push(node.clone()),
+        }
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let mut approved = node.approved_routes.clone();
+        approved.extend(engine.auto_approved_routes(ctx, view, node.id)?);
+        let approved = routes::normalize(&approved);
+        if approved == node.approved_routes {
+            return Ok(false);
+        }
+        tracing::info!(node = node.id.0, routes = ?approved, "routes approved by the policy");
+        node.approved_routes = approved;
+        Ok(true)
+    }
+
+    /// Have the policy approve what it approves of the routes every node
+    /// advertises. Run after the policy changes: routes advertised
+    /// before the policy approved them would otherwise wait for their
+    /// node to advertise them again.
+    async fn approve_all_by_policy(&self) -> CoreResult<()> {
+        let ctx = self.ctx();
+        let changed = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            self.follow_stored_policy(&ctx, &*tx).await?;
+            let mut changed = false;
+            for mut node in tx.list_nodes().await? {
+                if self.approve_by_policy(&ctx, &*tx, &mut node).await? {
+                    tx.update_node(node).await?;
+                    changed = true;
+                }
+            }
+            Ok(changed.then_some(tx))
+        })
+        .await?;
+        if let Some(tx) = changed {
+            commit_change(tx).await?;
+        }
+        Ok(())
+    }
+
     /// The routes each node is serving now: the subnet routes it was
     /// chosen for among the nodes that could serve them, and its exit
     /// routes. Nodes serving none are left out.
@@ -1123,7 +1216,10 @@ impl Tailnet {
             // again and find they have nothing new to send.
             self.notify_changed();
         }
-        routes::serving(nodes, &primaries)
+        // A node whose key has run out is nobody's peer: it is offered
+        // as an exit node to no one.
+        let current = nodes.iter().filter(|n| !key_expired(n, now));
+        routes::serving(current, &primaries)
     }
 
     /// Remove a node. Its open map stream, if any, is told the node is
@@ -1141,6 +1237,45 @@ impl Tailnet {
         tracing::info!(node = node.0, "node deleted");
         self.notify_changed();
         Ok(true)
+    }
+
+    /// Give every node that lacks an IPv4 or an IPv6 address the next
+    /// free one, as a node gets when it registers. Addresses nodes
+    /// already have are left alone. Returns one line per address given.
+    pub async fn backfill_addresses(&self) -> CoreResult<Vec<String>> {
+        let config = &self.inner.config;
+        let (tx, changes) = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let mut nodes = tx.list_nodes().await?;
+            let mut changes = Vec::new();
+            for at in 0..nodes.len() {
+                let (id, hostname) = (nodes[at].id.0, nodes[at].hostname.clone());
+                let before = changes.len();
+                if nodes[at].ipv4.is_none() {
+                    let ip = ipalloc::next_v4(config.ipv4_prefix, &nodes)
+                        .ok_or(CoreError::AddressesExhausted)?;
+                    nodes[at].ipv4 = Some(ip);
+                    changes.push(format!("assigned IPv4 {ip} to node {id} ({hostname})"));
+                }
+                if nodes[at].ipv6.is_none() {
+                    let ip = ipalloc::next_v6(config.ipv6_prefix, &nodes)
+                        .ok_or(CoreError::AddressesExhausted)?;
+                    nodes[at].ipv6 = Some(ip);
+                    changes.push(format!("assigned IPv6 {ip} to node {id} ({hostname})"));
+                }
+                if changes.len() > before {
+                    tx.update_node(nodes[at].clone()).await?;
+                }
+            }
+            Ok((tx, changes))
+        })
+        .await?;
+        if !changes.is_empty() {
+            commit_change(tx).await?;
+            tracing::info!(addresses = changes.len(), "addresses backfilled");
+            self.notify_changed();
+        }
+        Ok(changes)
     }
 
     /// Mark a node connected for as long as the returned guard lives.
@@ -1460,6 +1595,11 @@ impl Tailnet {
         .await?;
         commit_change(tx).await?;
         self.give_engine(&ctx, engine, version, Some(text))?;
+        // The policy is in force either way; a failure here leaves routes
+        // to be approved when their nodes next report them.
+        if let Err(e) = self.approve_all_by_policy().await {
+            tracing::warn!(error = %e, "approving routes under the new policy");
+        }
         self.notify_changed();
         tracing::info!(bytes = text.len(), version, "policy replaced");
         Ok(())
