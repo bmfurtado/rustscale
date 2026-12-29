@@ -20,7 +20,7 @@ use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
 use rustscale_core::{Approval, CoreError};
 use rustscale_plugin_api::{PluginError, RegistrationId};
-use rustscale_types::NodeId;
+use rustscale_types::{AuthKeyId, NodeId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +151,8 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/users", get(list_users).post(create_user))
         .route("/v1/preauthkeys", get(list_keys).post(create_key))
+        .route("/v1/preauthkeys/{id}", delete(delete_key))
+        .route("/v1/preauthkeys/{id}/expire", post(expire_key))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/{id}", delete(delete_node))
@@ -321,6 +323,38 @@ async fn list_keys(State(state): State<AppState>) -> ApiResult<Vec<PreAuthKey>> 
     ))
 }
 
+fn no_such_key(id: u64) -> ApiError {
+    ApiError(
+        StatusCode::NOT_FOUND,
+        format!("no pre-auth key with id {id}"),
+    )
+}
+
+/// Stop a key from registering nodes, from now on. The key stays listed,
+/// and the nodes it registered stay.
+async fn expire_key(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+) -> Result<StatusCode, ApiError> {
+    match state.tailnet.expire_auth_key(AuthKeyId(id)).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(no_such_key(id)),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+/// Remove a key. The nodes it registered stay.
+async fn delete_key(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+) -> Result<StatusCode, ApiError> {
+    match state.tailnet.delete_auth_key(AuthKeyId(id)).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(no_such_key(id)),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
 async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
     let name_of = user_names(&state).await?;
     let nodes = state.tailnet.plugins().store.list_nodes().await?;
@@ -439,6 +473,11 @@ impl Client {
             .send("POST", path, Some(serde_json::to_vec(body)?))
             .await?;
         Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// A POST that sends nothing and expects nothing back.
+    pub async fn post_empty(&self, path: &str) -> anyhow::Result<()> {
+        self.send("POST", path, None).await.map(drop)
     }
 
     pub async fn put<B: Serialize>(&self, path: &str, body: &B) -> anyhow::Result<()> {
