@@ -550,412 +550,6 @@ async fn a_node_is_renamed_when_its_device_is() {
     assert_eq!(kept.given_name, "phone-1");
 }
 
-#[tokio::test]
-async fn a_name_an_administrator_gives_a_node_is_kept() {
-    for store in both_stores() {
-        let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth = vec![Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        })];
-        let net = Tailnet::new(plugins);
-        let a = authorized(net.register(named(1, "laptop")).await.unwrap());
-        let b = authorized(net.register(named(2, "phone")).await.unwrap());
-        let mut woken = net.subscribe();
-        woken.mark_unchanged();
-        let before = store.generation().await.unwrap();
-
-        let renamed = net.rename_node(a.id, "db").await.unwrap().unwrap();
-        assert_eq!(
-            (renamed.given_name.as_str(), renamed.hostname.as_str()),
-            ("db", "laptop")
-        );
-        assert_eq!(
-            renamed,
-            Node {
-                given_name: "db".into(),
-                ..a.clone()
-            }
-        );
-        assert!(store.generation().await.unwrap() > before);
-        assert!(woken.has_changed().unwrap());
-        // Peers and the node itself are told the new name.
-        let map = net.netmap(b.id).await.unwrap().unwrap();
-        assert_eq!(map.fqdn(&map.peers[0].0), "db.rustscale.internal");
-        let map = net.netmap(a.id).await.unwrap().unwrap();
-        assert_eq!(map.fqdn(&map.node), "db.rustscale.internal");
-
-        // Refusals, and a rename to the name it has, change nothing.
-        let before = store.generation().await.unwrap();
-        woken.mark_unchanged();
-        assert!(matches!(
-            net.rename_node(a.id, "phone").await,
-            Err(CoreError::Plugin(PluginError::Conflict(_)))
-        ));
-        for bad in ["", "Db", "my db", "db.example", "-db", &"d".repeat(64)] {
-            assert!(
-                matches!(
-                    net.rename_node(a.id, bad).await,
-                    Err(CoreError::Plugin(PluginError::Invalid(_)))
-                ),
-                "{bad:?}"
-            );
-        }
-        assert_eq!(net.rename_node(NodeId(99), "ghost").await.unwrap(), None);
-        assert_eq!(net.rename_node(a.id, "db").await.unwrap(), Some(renamed));
-        assert_eq!(store.generation().await.unwrap(), before);
-        assert!(!woken.has_changed().unwrap());
-
-        // The name stays when the device is renamed, and when it
-        // registers again; only the hostname follows the device.
-        let hostinfo = serde_json::json!({"Hostname": "Work Laptop"});
-        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo))
-            .await
-            .unwrap();
-        let reported = store.get_node(a.id).await.unwrap().unwrap();
-        assert_eq!(
-            (reported.given_name.as_str(), reported.hostname.as_str()),
-            ("db", "work-laptop")
-        );
-        let again = authorized(net.register(named(1, "tablet")).await.unwrap());
-        assert_eq!(
-            (again.id, again.given_name.as_str(), again.hostname.as_str()),
-            (a.id, "db", "tablet")
-        );
-
-        // The name the node gave up is free, the one it took is not.
-        let c = authorized(net.register(named(3, "laptop")).await.unwrap());
-        assert_eq!(c.given_name, "laptop");
-        let d = authorized(net.register(named(4, "db")).await.unwrap());
-        assert_eq!(d.given_name, "db-1");
-        // Renamed back to its hostname, the node follows the device again.
-        net.rename_node(a.id, "tablet").await.unwrap().unwrap();
-        let hostinfo = serde_json::json!({"Hostname": "slate"});
-        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo))
-            .await
-            .unwrap();
-        let following = store.get_node(a.id).await.unwrap().unwrap();
-        assert_eq!(following.given_name, "slate");
-    }
-}
-
-#[tokio::test]
-async fn a_node_name_must_leave_room_for_the_base_domain() {
-    let store = Arc::new(MemoryStore::new());
-    let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    })];
-    let config = CoreConfig {
-        base_domain: format!("{}.example", "b".repeat(63)).repeat(3),
-        ..CoreConfig::default()
-    };
-    let net = Tailnet::with_config(plugins, config);
-    let a = authorized(net.register(named(1, "laptop")).await.unwrap());
-    assert!(net.rename_node(a.id, &"a".repeat(40)).await.is_ok());
-    let err = net.rename_node(a.id, &"a".repeat(41)).await.unwrap_err();
-    assert!(
-        matches!(&err, CoreError::Plugin(PluginError::Invalid(why)) if why.contains("at most 255")),
-        "{err}"
-    );
-}
-
-#[tokio::test]
-async fn an_administrator_sets_the_tags_the_policy_defines() {
-    let store = Arc::new(MemoryStore::new());
-    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
-    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    let tags = |names: &[&str]| -> BTreeSet<String> {
-        names.iter().map(|name| (*name).to_owned()).collect()
-    };
-    let mut woken = net.subscribe();
-    woken.mark_unchanged();
-    let before = store.generation().await.unwrap();
-
-    let tagged = net
-        .set_node_tags(a.id, tags(&["tag:web", "tag:prod"]))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        tagged,
-        Node {
-            tags: tags(&["tag:prod", "tag:web"]),
-            ..a.clone()
-        }
-    );
-    assert!(store.generation().await.unwrap() > before);
-    assert!(woken.has_changed().unwrap());
-    // The node itself is told its tags.
-    let map = net.netmap(a.id).await.unwrap().unwrap();
-    assert_eq!(map.node.tags, tags(&["tag:prod", "tag:web"]));
-
-    // The new set replaces the old one.
-    let retagged = net
-        .set_node_tags(a.id, tags(&["tag:db"]))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(retagged.tags, tags(&["tag:db"]));
-
-    // Refusals and the same tags again change nothing.
-    let before = store.generation().await.unwrap();
-    woken.mark_unchanged();
-    let invalid = async |wanted: &[&str]| match net.set_node_tags(a.id, tags(wanted)).await {
-        Err(CoreError::Plugin(PluginError::Invalid(why))) => why,
-        other => panic!("{wanted:?} should be refused, got {other:?}"),
-    };
-    assert!(invalid(&[]).await.contains("at least one tag"));
-    assert!(invalid(&["web"]).await.contains("tag:name"));
-    assert!(invalid(&["tag:web", "tag:"]).await.contains("tag:name"));
-    assert_eq!(
-        net.set_node_tags(NodeId(99), tags(&["tag:db"]))
-            .await
-            .unwrap(),
-        None
-    );
-    net.set_node_tags(a.id, tags(&["tag:db"])).await.unwrap();
-    assert_eq!(store.generation().await.unwrap(), before);
-    assert!(!woken.has_changed().unwrap());
-
-    // A tag the policy in force does not define is refused, judged by
-    // the policy the store holds even if the engine has not been handed
-    // it yet.
-    store.set_policy(Some("closed")).await.unwrap();
-    assert_eq!(invalid(&["tag:web"]).await, "tag:web is not defined");
-    let kept = store.get_node(a.id).await.unwrap().unwrap();
-    assert_eq!(kept.tags, tags(&["tag:db"]));
-}
-
-#[tokio::test]
-async fn tags_an_administrator_set_last_until_the_node_logs_in_anew() {
-    let (net, user) = tailnet_with_user(Grant::user).await;
-    let tags = |names: &[&str]| -> BTreeSet<String> {
-        names.iter().map(|name| (*name).to_owned()).collect()
-    };
-    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    net.set_node_tags(a.id, tags(&["tag:web"])).await.unwrap();
-
-    // The same device coming back with its untagged key, under the node
-    // key it has, keeps the tags; so does re-attaching with no key.
-    let again = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    assert_eq!((again.id, &again.tags), (a.id, &tags(&["tag:web"])));
-    let reattached = authorized(net.register(input(1, 1, None)).await.unwrap());
-    assert_eq!(reattached.tags, tags(&["tag:web"]));
-
-    // A new login, with a new node key and an untagged key, makes the
-    // node its user's again.
-    let anew = authorized(net.register(input(1, 3, Some("good"))).await.unwrap());
-    assert_eq!((anew.id, anew.user, &anew.tags), (a.id, user, &tags(&[])));
-}
-
-#[tokio::test]
-async fn tags_the_policy_no_longer_defines_are_not_kept_at_a_login() {
-    let store = Arc::new(MemoryStore::new());
-    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
-    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    let web: BTreeSet<String> = ["tag:web".to_owned()].into();
-    net.set_node_tags(a.id, web.clone()).await.unwrap();
-    let again = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    assert_eq!(again.tags, web);
-
-    // The policy stops defining the tag: the same device coming back is
-    // its user's node again, and stays so if the tag returns.
-    net.set_policy("closed").await.unwrap();
-    let again = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    assert_eq!((again.id, again.user), (a.id, a.user));
-    assert!(again.tags.is_empty(), "{:?}", again.tags);
-}
-
-#[tokio::test]
-async fn the_key_of_a_node_an_administrator_tags_no_longer_expires() {
-    let (net, _) = tailnet_with_user(Grant::user).await;
-    let web: BTreeSet<String> = ["tag:web".to_owned()].into();
-    let id = pending(net.register(input(2, 2, None)).await.unwrap());
-    let (node, _) = net
-        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
-        .await
-        .unwrap();
-    assert!(node.key_expiry.unwrap() > SystemTime::now());
-
-    let tagged = net.set_node_tags(node.id, web.clone()).await.unwrap();
-    assert_eq!(tagged.unwrap().key_expiry, None);
-    let own = net.netmap(node.id).await.unwrap().unwrap();
-    assert_eq!(own.node.key_expiry, None);
-
-    // A key that had already run out stays so when the node is tagged:
-    // the device is let back in by a login, not by the tags.
-    let gone = Some(SystemTime::now() - Duration::from_secs(1));
-    let expired = net.set_node_expiry(node.id, gone).await.unwrap().unwrap();
-    assert_eq!(expired.key_expiry, gone);
-    let other: BTreeSet<String> = ["tag:db".to_owned()].into();
-    let retagged = net.set_node_tags(node.id, other.clone()).await.unwrap();
-    assert_eq!(retagged.unwrap().key_expiry, gone);
-
-    // The same user logging in on it again, under the node key it has,
-    // keeps the tags, and the login does not give the key an expiry.
-    let id = pending(net.register(input(2, 2, None)).await.unwrap());
-    let (back, _) = net
-        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
-        .await
-        .unwrap();
-    assert_eq!(
-        (back.id, &back.tags, back.key_expiry),
-        (node.id, &other, None)
-    );
-}
-
-#[tokio::test]
-async fn tags_kept_at_a_login_are_judged_by_the_stored_policy() {
-    let store = Arc::new(MemoryStore::new());
-    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
-    let alice = store.list_users().await.unwrap()[0].id;
-    let web: BTreeSet<String> = ["tag:web".to_owned()].into();
-    let id = pending(net.register(input(1, 1, None)).await.unwrap());
-    let (node, _) = net
-        .complete_registration(&id, Approval::Admin(alice))
-        .await
-        .unwrap();
-    net.set_node_tags(node.id, web.clone()).await.unwrap();
-    net.set_node_expiry(node.id, Some(SystemTime::now() - Duration::from_secs(1)))
-        .await
-        .unwrap();
-
-    // The policy that drops the tag reaches the store while the login is
-    // under way, and the engine has not been handed it when the login
-    // completes.
-    let id = pending(net.register(input(1, 1, None)).await.unwrap());
-    store.set_policy(Some("closed")).await.unwrap();
-    let (back, _) = net
-        .complete_registration(&id, Approval::Admin(alice))
-        .await
-        .unwrap();
-    assert_eq!(back.id, node.id);
-    assert!(back.tags.is_empty(), "{:?}", back.tags);
-    assert!(back.key_expiry.unwrap() > SystemTime::now());
-}
-
-#[tokio::test]
-async fn a_login_for_another_user_does_not_inherit_a_nodes_tags() {
-    let store = Arc::new(MemoryStore::new());
-    let alice = store.create_user("alice").await.unwrap().id;
-    let bob = store.create_user("bob").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![
-        Arc::new(KeyAuth {
-            key: "alice",
-            grant: Grant::user(alice),
-        }),
-        Arc::new(KeyAuth {
-            key: "bob",
-            grant: Grant::user(bob),
-        }),
-    ];
-    let net = Tailnet::new(plugins);
-    let prod: BTreeSet<String> = ["tag:prod".to_owned()].into();
-
-    // Another user's untagged key, under the node key the node has,
-    // takes the node without its tags.
-    let a = authorized(net.register(input(1, 1, Some("alice"))).await.unwrap());
-    net.set_node_tags(a.id, prod.clone()).await.unwrap();
-    let taken = authorized(net.register(input(1, 1, Some("bob"))).await.unwrap());
-    assert_eq!((taken.id, taken.user), (a.id, bob));
-    assert!(taken.tags.is_empty(), "{:?}", taken.tags);
-}
-
-#[tokio::test]
-async fn a_login_with_tags_replaces_the_tags_a_node_has() {
-    let (net, _) = tailnet_with_user(|user| Grant {
-        user,
-        tags: ["tag:ci".to_owned()].into(),
-        ephemeral: false,
-    })
-    .await;
-    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    let web: BTreeSet<String> = ["tag:web".to_owned()].into();
-    net.set_node_tags(a.id, web.clone()).await.unwrap();
-    // Under the same node key or a new one, the login's tags win.
-    for node_key in [1, 2] {
-        net.set_node_tags(a.id, web.clone()).await.unwrap();
-        let again = authorized(
-            net.register(input(1, node_key, Some("good")))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(again.tags, ["tag:ci".to_owned()].into());
-    }
-}
-
-#[tokio::test]
-async fn nodes_missing_an_address_are_given_the_next_free_one() {
-    for store in both_stores() {
-        let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth = vec![Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        })];
-        let net = Tailnet::new(plugins);
-        let a = authorized(net.register(named(1, "a")).await.unwrap());
-        let b = authorized(net.register(named(2, "b")).await.unwrap());
-        let c = authorized(net.register(named(3, "c")).await.unwrap());
-        assert_eq!(c.ipv4, Some("100.64.0.3".parse().unwrap()));
-
-        // Nothing is missing: nothing happens.
-        let before = store.generation().await.unwrap();
-        assert!(net.backfill_addresses().await.unwrap().is_empty());
-        assert_eq!(store.generation().await.unwrap(), before);
-
-        // As a database from elsewhere might be: a has no IPv6 address,
-        // b has neither.
-        store
-            .update_node(Node {
-                ipv6: None,
-                ..a.clone()
-            })
-            .await
-            .unwrap();
-        store
-            .update_node(Node {
-                ipv4: None,
-                ipv6: None,
-                ..b.clone()
-            })
-            .await
-            .unwrap();
-        store.bump_generation().await.unwrap();
-        let mut woken = net.subscribe();
-        woken.mark_unchanged();
-        let before = store.generation().await.unwrap();
-
-        let changes = net.backfill_addresses().await.unwrap();
-        assert_eq!(
-            changes,
-            [
-                "assigned IPv6 fd7a:115c:a1e0::1 to node 1 (a)",
-                "assigned IPv4 100.64.0.2 to node 2 (b)",
-                "assigned IPv6 fd7a:115c:a1e0::2 to node 2 (b)",
-            ]
-        );
-        assert!(store.generation().await.unwrap() > before);
-        assert!(woken.has_changed().unwrap());
-        // Every node is as it was registered: only what was missing was
-        // filled in, and no two nodes share an address.
-        assert_eq!(
-            store.list_nodes().await.unwrap(),
-            vec![a.clone(), b.clone(), c]
-        );
-        // Peers are told the addresses.
-        let map = net.netmap(a.id).await.unwrap().unwrap();
-        let peer = &map.peers.iter().find(|(n, _)| n.id == b.id).unwrap().0;
-        assert_eq!((peer.ipv4, peer.ipv6), (b.ipv4, b.ipv6));
-        assert!(net.backfill_addresses().await.unwrap().is_empty());
-    }
-}
-
 /// Clients send map requests that overlap. One that says nothing about
 /// the hostname must not write back the name the node had when it started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1065,15 +659,6 @@ async fn a_node_is_not_given_the_name_of_an_extra_record() {
     // Registering again does not move a name it may keep.
     let again = authorized(net.register(named(1, "Grafana")).await.unwrap());
     assert_eq!(again.given_name, "grafana-1");
-
-    // An administrator cannot give a node the record's name either.
-    let refused = net.rename_node(first.id, "grafana").await.unwrap_err();
-    assert!(
-        matches!(&refused, CoreError::Plugin(PluginError::Conflict(why)) if why.contains("DNS record")),
-        "{refused}"
-    );
-    let kept = net.netmap(first.id).await.unwrap().unwrap();
-    assert_eq!(kept.node.given_name, "grafana-1");
 }
 
 #[tokio::test]
@@ -2133,13 +1718,16 @@ async fn a_snapshot_is_of_one_generation() {
 async fn a_user_created_through_the_core_is_seen_at_once() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let before = net.snapshot().await.unwrap();
-    let bob = net.create_user("bob").await.unwrap();
+    let bob = net
+        .create_user("bob", LocalProfile::default())
+        .await
+        .unwrap();
     let after = net.snapshot().await.unwrap();
     assert!(after.generation > before.generation);
     assert!(after.users.contains(&bob));
     // A name that is taken changes nothing.
     assert!(matches!(
-        net.create_user("bob").await,
+        net.create_user("bob", LocalProfile::default()).await,
         Err(CoreError::Plugin(PluginError::Conflict(_)))
     ));
     assert!(Arc::ptr_eq(&after, &net.snapshot().await.unwrap()));
@@ -2172,7 +1760,9 @@ async fn renaming_a_user_renames_them_to_their_peers() {
         assert_eq!(known_as().await, ("alicia".into(), "alicia".into()));
 
         // Refusals change nothing and wake nobody.
-        net.create_user("bob").await.unwrap();
+        net.create_user("bob", LocalProfile::default())
+            .await
+            .unwrap();
         let carol = store
             .upsert_provider_user(UserProfile {
                 identity: ProviderIdentity::new("https://idp.example", "sub-1"),
@@ -2447,4 +2037,71 @@ async fn a_netmap_waits_out_a_busy_store() {
     assert!(!building.is_finished());
     drop(held);
     assert_eq!(building.await.unwrap().unwrap().unwrap().node, node);
+}
+
+#[tokio::test]
+async fn nodes_missing_an_address_are_given_the_next_free_one() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth = vec![Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        })];
+        let net = Tailnet::new(plugins);
+        let a = authorized(net.register(named(1, "a")).await.unwrap());
+        let b = authorized(net.register(named(2, "b")).await.unwrap());
+        let c = authorized(net.register(named(3, "c")).await.unwrap());
+        assert_eq!(c.ipv4, Some("100.64.0.3".parse().unwrap()));
+
+        // Nothing is missing: nothing happens.
+        let before = store.generation().await.unwrap();
+        assert!(net.backfill_addresses().await.unwrap().is_empty());
+        assert_eq!(store.generation().await.unwrap(), before);
+
+        // As a database from elsewhere might be: a has no IPv6 address,
+        // b has neither.
+        store
+            .update_node(Node {
+                ipv6: None,
+                ..a.clone()
+            })
+            .await
+            .unwrap();
+        store
+            .update_node(Node {
+                ipv4: None,
+                ipv6: None,
+                ..b.clone()
+            })
+            .await
+            .unwrap();
+        store.bump_generation().await.unwrap();
+        let mut woken = net.subscribe();
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+
+        let changes = net.backfill_addresses().await.unwrap();
+        assert_eq!(
+            changes,
+            [
+                "assigned IPv6 fd7a:115c:a1e0::1 to node 1 (a)",
+                "assigned IPv4 100.64.0.2 to node 2 (b)",
+                "assigned IPv6 fd7a:115c:a1e0::2 to node 2 (b)",
+            ]
+        );
+        assert!(store.generation().await.unwrap() > before);
+        assert!(woken.has_changed().unwrap());
+        // Every node is as it was registered: only what was missing was
+        // filled in, and no two nodes share an address.
+        assert_eq!(
+            store.list_nodes().await.unwrap(),
+            vec![a.clone(), b.clone(), c]
+        );
+        // Peers are told the addresses.
+        let map = net.netmap(a.id).await.unwrap().unwrap();
+        let peer = &map.peers.iter().find(|(n, _)| n.id == b.id).unwrap().0;
+        assert_eq!((peer.ipv4, peer.ipv6), (b.ipv4, b.ipv6));
+        assert!(net.backfill_addresses().await.unwrap().is_empty());
+    }
 }

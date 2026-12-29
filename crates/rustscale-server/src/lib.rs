@@ -230,9 +230,6 @@ mod tests {
             ("DELETE", "/v1/preauthkeys/1", None),
             ("POST", "/v1/users", Some(json!({"name": "alice"}))),
             ("DELETE", "/v1/users/1", None),
-            ("POST", "/v1/nodes/1/rename", Some(json!({"new_name": "a"}))),
-            ("POST", "/v1/nodes/1/tags", Some(json!({"tags": ["tag:a"]}))),
-            ("POST", "/v1/nodes/backfillips", Some(json!(null))),
             (
                 "POST",
                 "/v1/users/1/rename",
@@ -308,6 +305,63 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (_, users) = call(&app, "GET", "/v1/users", None).await;
         assert_eq!(users, json!([{"id": 1, "name": "alice"}]));
+    }
+
+    #[tokio::test]
+    async fn admin_users_create_with_a_profile_and_list_filtered() {
+        let app = admin_router(state().await);
+        let full = json!({
+            "name": "alice",
+            "display_name": " Alice Example ",
+            "email": "alice@example.com",
+            "picture_url": "https://example.com/alice.png",
+        });
+        let (status, alice) = call(&app, "POST", "/v1/users", Some(full)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            alice,
+            json!({
+                "id": 1,
+                "name": "alice",
+                "display_name": "Alice Example",
+                "email": "alice@example.com",
+                "picture_url": "https://example.com/alice.png",
+            })
+        );
+        let (_, bob) = call(
+            &app,
+            "POST",
+            "/v1/users",
+            Some(json!({"name": "bob", "email": "bob@example.com"})),
+        )
+        .await;
+        assert_eq!(
+            bob,
+            json!({"id": 2, "name": "bob", "email": "bob@example.com"})
+        );
+        // Refused, and no user is left behind.
+        for bad in [
+            json!({"name": "carol", "email": " "}),
+            json!({"name": "carol", "display_name": ""}),
+            json!({"name": "carol", "picture_url": "javascript:alert(1)"}),
+            json!({"name": "carol", "picture_url": "example.com/carol.png"}),
+        ] {
+            let (status, body) = call(&app, "POST", "/v1/users", Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        }
+
+        let list = |query: &str| {
+            let (app, path) = (app.clone(), format!("/v1/users{query}"));
+            async move { call(&app, "GET", &path, None).await.1 }
+        };
+        assert_eq!(list("").await, json!([alice, bob]));
+        assert_eq!(list("?").await, json!([alice, bob]));
+        assert_eq!(list("?id=2").await, json!([bob]));
+        assert_eq!(list("?name=alice").await, json!([alice]));
+        assert_eq!(list("?email=bob%40example.com").await, json!([bob]));
+        assert_eq!(list("?name=alice&email=bob%40example.com").await, json!([]));
+        assert_eq!(list("?name=carol").await, json!([]));
+        assert_eq!(list("?email=alice").await, json!([]));
     }
 
     #[tokio::test]
@@ -844,7 +898,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_nodes_rename_tag_and_backfill() {
+    async fn admin_nodes_list_by_user_and_backfill() {
         let state = state().await;
         let app = admin_router(state.clone());
         let store = &state.tailnet.plugins().store;
@@ -872,37 +926,6 @@ mod tests {
             let (app, path) = (app.clone(), path.to_owned());
             async move { call(&app, "POST", &path, Some(body)).await }
         };
-
-        let (status, node) = post("/v1/nodes/1/rename", json!({"new_name": "db"})).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            (&node["name"], &node["hostname"]),
-            (&json!("db"), &json!("laptop"))
-        );
-        assert_eq!(node["user"], "alice");
-        let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": "phone"})).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": "My DB"})).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        let (status, _) = post("/v1/nodes/9/rename", json!({"new_name": "ghost"})).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        // Tags are checked against the policy in force.
-        let policy = r#"{"tagOwners": {"tag:web": [], "tag:db": []}, "acls": []}"#;
-        state.tailnet.set_policy(policy).await.unwrap();
-        let (status, node) = post("/v1/nodes/1/tags", json!({"tags": ["tag:web", "tag:db"]})).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(node["tags"], json!(["tag:db", "tag:web"]));
-        for refused in [json!([]), json!(["web"]), json!(["tag:web", "tag:nope"])] {
-            let (status, body) = post("/v1/nodes/1/tags", json!({"tags": refused})).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
-        }
-        let (status, _) = post("/v1/nodes/9/tags", json!({"tags": ["tag:web"]})).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
-        assert_eq!(nodes[0]["name"], "db");
-        assert_eq!(nodes[0]["tags"], json!(["tag:db", "tag:web"]));
-        assert_eq!(nodes[1]["tags"], json!([]));
 
         // A listing can be narrowed to one user's nodes.
         store.create_user("bob & co").await.unwrap();
@@ -1174,11 +1197,15 @@ mod tests {
                 "/v1/users",
                 &admin::CreateUser {
                     name: "alice".into(),
+                    display_name: Some("Alice".into()),
+                    email: None,
+                    picture_url: None,
                 },
             )
             .await
             .unwrap();
         assert_eq!(user.name, "alice");
+        assert_eq!(user.display_name.as_deref(), Some("Alice"));
         let users: Vec<admin::User> = client.get("/v1/users").await.unwrap();
         assert_eq!(users, vec![user]);
         let err = client.delete("/v1/nodes/42").await.unwrap_err();

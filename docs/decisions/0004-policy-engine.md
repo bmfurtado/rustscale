@@ -73,35 +73,15 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   whoever creates the key owns the tag; rustscale has no such person yet,
   since every key is made by the administrator, who may apply any tag
   (#30). Without a policy nothing defines tags and none is refused.
-- **An administrator can tag a node, and a login decides whether tags
-  stay.** Proposed 2026-12-29 with `nodes tag`; the maintainer has not
-  yet confirmed it. `nodes tag` replaces a node's tags with a set the
-  policy defines, never an empty one, as Headscale's does. At a login
-  for an existing node:
-  - a login that brings tags (a tagged key) replaces the node's tags;
-  - a login without tags, under a new node key (`tailscale logout` and
-    `login`), makes the node its user's again. This is how tags are
-    taken off, whether an administrator or a key put them there;
-  - a login without tags, for the same user and under the node key the
-    node has, is the same device coming back and keeps the tags, if the
-    policy still defines all of them. Otherwise it is the user's node
-    again;
-  - a login for another user never keeps the tags.
-
-  A node that has tags has no key expiry: tagging a node clears the
-  expiry its login gave it, and a login that leaves it tagged sets
-  none. A key that had already run out is not revived by tagging; the
-  device logs in again first.
-
-  These are Headscale's rules, apart from the policy check, which is
-  rustscale's. Nothing records who put a tag on a node, so tags from a
-  key and tags from an administrator are treated alike. Telling them
-  apart would need a stored origin per node.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no
   devices. An e-mail address is looked at only when no user has the alias
-  as their name.
+  as their name, and only an address an identity provider gave: one an
+  administrator notes on a local user with `users create --email` is for
+  people to read and names nobody. This keeps what was true before that
+  option existed, that a local user is named by their name alone, and is
+  stricter than Headscale, which also matches such an address.
 - **Ported where Tailscale's behaviour had to be discovered.** The engine
   is written against the captures, but the order rules are emitted in, how
   sources are written, what subnet routers and exit nodes receive and who
@@ -174,7 +154,6 @@ nodes are a target.
 ## Not decided here
 
 - Tags a client asks for with `--advertise-tags` (#22). Tags come only
-  from pre-auth keys and from `nodes tag` today, both in an
-  administrator's hands.
+  from pre-auth keys today, which an administrator creates.
 - Policy self-tests (#20), SSH rules (#21), subnet routes, exit nodes and
   auto-approval (#19).

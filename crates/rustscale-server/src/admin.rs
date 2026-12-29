@@ -19,7 +19,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
 use rustscale_core::{Approval, CoreError};
-use rustscale_plugin_api::{PluginError, RegistrationId};
+use rustscale_plugin_api::{LocalProfile, PluginError, RegistrationId};
 use rustscale_types::{AuthKeyId, NodeId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ pub struct User {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
     /// Set for users who log in through an identity provider: the
     /// provider's issuer and its subject for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +50,7 @@ impl From<rustscale_types::User> for User {
             name: u.name,
             display_name: u.display_name,
             email: u.email,
+            picture_url: u.profile_pic_url,
             provider: u.provider,
         }
     }
@@ -75,6 +78,15 @@ pub struct ExpireNode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateUser {
     pub name: String,
+    /// How the user is shown to people, in place of the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// For people to read. It does not name the user in a policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Where clients fetch the user's picture; an `http(s)` URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,17 +114,6 @@ pub struct Node {
     /// logs in on it again.
     #[serde(default)]
     pub expired: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RenameNode {
-    pub new_name: String,
-}
-
-/// The tags a node is to carry from now on, in place of those it has.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TagNode {
-    pub tags: Vec<String>,
 }
 
 /// What `nodes backfillips` did: one line per address given to a node.
@@ -198,8 +199,6 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/backfillips", post(backfill_ips))
         .route("/v1/nodes/{id}", delete(delete_node))
-        .route("/v1/nodes/{id}/rename", post(rename_node))
-        .route("/v1/nodes/{id}/tags", post(tag_node))
         .route("/v1/nodes/{id}/expire", post(expire_node))
         .route("/v1/policy", get(get_policy).put(set_policy))
 }
@@ -242,7 +241,33 @@ async fn create_user(
     Json(req): Json<CreateUser>,
 ) -> ApiResult<User> {
     let name = user_name(&req.name)?;
-    let user = state.tailnet.create_user(name).await.map_err(core_error)?;
+    // A field given must say something; left out, it is simply absent.
+    let given = |what: &str, value: Option<String>| match value {
+        Some(value) if value.trim().is_empty() => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("{what} must not be empty"),
+        )),
+        value => Ok(value.map(|value| value.trim().to_owned())),
+    };
+    let profile = LocalProfile {
+        display_name: given("display name", req.display_name)?,
+        email: given("email", req.email)?,
+        profile_pic_url: given("picture URL", req.picture_url)?,
+    };
+    // Clients fetch the picture: nothing but a web address is passed on.
+    if let Some(url) = &profile.profile_pic_url
+        && !(url.starts_with("https://") || url.starts_with("http://"))
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "picture URL must start with https:// or http://".into(),
+        ));
+    }
+    let user = state
+        .tailnet
+        .create_user(name, profile)
+        .await
+        .map_err(core_error)?;
     Ok(Json(user.into()))
 }
 
@@ -289,9 +314,30 @@ async fn delete_user(
     }
 }
 
-async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<User>> {
+/// Which users a listing is to show: those that fit every field given.
+#[derive(Debug, Default, Deserialize)]
+struct UserFilter {
+    id: Option<u64>,
+    name: Option<String>,
+    email: Option<String>,
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    Query(filter): Query<UserFilter>,
+) -> ApiResult<Vec<User>> {
     let users = state.tailnet.plugins().store.list_users().await?;
-    Ok(Json(users.into_iter().map(User::from).collect()))
+    let shown = |u: &rustscale_types::User| {
+        filter.id.is_none_or(|id| u.id.0 == id)
+            && filter.name.as_ref().is_none_or(|name| &u.name == name)
+            && filter
+                .email
+                .as_ref()
+                .is_none_or(|email| u.email.as_ref() == Some(email))
+    };
+    Ok(Json(
+        users.into_iter().filter(shown).map(User::from).collect(),
+    ))
 }
 
 /// Owners as listings show them: the same account label peers see, so a
@@ -347,7 +393,10 @@ async fn create_key(
     let user = local_user(&state, &req.user).await?;
     let mut tags = BTreeSet::new();
     for tag in req.tags {
-        if !rustscale_core::is_tag(&tag) {
+        if !tag
+            .strip_prefix("tag:")
+            .is_some_and(|name| !name.is_empty())
+        {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
                 format!("tag {tag:?} must look like tag:name"),
@@ -516,42 +565,6 @@ async fn delete_node(
         )),
         Err(e) => Err(core_error(e)),
     }
-}
-
-/// A node an operation changed, as listings show it, or 404 if the
-/// operation found no node `id`.
-async fn changed_node(
-    state: &AppState,
-    id: u64,
-    result: Result<Option<rustscale_types::Node>, CoreError>,
-) -> ApiResult<Node> {
-    let node = result
-        .map_err(core_error)?
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
-    let name_of = user_names(state).await?;
-    let owner = name_of(node.user);
-    Ok(Json(node_view(state, node, owner)))
-}
-
-/// Name a node in MagicDNS. The name is used as given or refused.
-async fn rename_node(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<u64>,
-    Json(req): Json<RenameNode>,
-) -> ApiResult<Node> {
-    let result = state.tailnet.rename_node(NodeId(id), &req.new_name).await;
-    changed_node(&state, id, result).await
-}
-
-/// Replace a node's tags.
-async fn tag_node(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<u64>,
-    Json(req): Json<TagNode>,
-) -> ApiResult<Node> {
-    let tags = req.tags.into_iter().collect();
-    let result = state.tailnet.set_node_tags(NodeId(id), tags).await;
-    changed_node(&state, id, result).await
 }
 
 /// Give nodes that lack an address one.

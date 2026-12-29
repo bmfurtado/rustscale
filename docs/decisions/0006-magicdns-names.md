@@ -17,10 +17,9 @@ Status: proposed (2026-12-25).
   `-1`, `-2`, ... when another node has it, as Tailscale does. The stores
   enforce the uniqueness, so no path can produce two nodes with one name.
 - **The given name follows the device.** When a device reports a new
-  hostname the node is renamed to match, unless an administrator named
-  the node (below). A node keeps its name while its hostname stays the
-  same, even if a shorter name becomes free: names that move on their
-  own break whatever was pointed at them.
+  hostname the node is renamed to match. A node keeps its name while its
+  hostname stays the same, even if a shorter name becomes free: names
+  that move on their own break whatever was pointed at them.
 - **MagicDNS is on by default** (`[dns] magic_dns`), like Headscale.
 - **The base domain may not contain the server.** With MagicDNS on,
   clients answer every name under the base domain themselves, so a
@@ -64,42 +63,12 @@ The global nameservers replace a device's own unless
 `override_local_dns = false`, as in Headscale. The base domain stays the
 first search domain.
 
-## Names an administrator gives
-
-Status of this section: proposed (2026-12-29), added with
-`nodes rename` (#14). The maintainer has not yet confirmed the choice
-between reading the name's form and storing a flag; the first was taken
-because it is what Headscale does and the second can still be added.
-
-- **The name is checked, not corrected.** A hostname comes from the
-  device and is turned into a label; a name an administrator types is
-  used as written or refused. It must be a DNS label (lowercase letters,
-  digits and hyphens, 1 to 63 characters, no hyphen at either end) that
-  leaves room for the base domain in a 255-character name, that no other
-  node has, and that is not the label of an extra record. Headscale
-  checks the same, apart from the extra records.
-- **A name an administrator chose stops following the device.** It
-  stays when the device later reports another hostname. Renaming the
-  node back to its hostname makes it follow the device again.
-- **Whether a name was chosen is read from its form; nothing is
-  stored.** A name that is the node's hostname, or the hostname with a
-  number appended, counts as derived from the device. Any other name
-  counts as chosen. Headscale tells the two apart the same way, so a
-  database moved between the two behaves alike, and no migration is
-  needed.
-
-  The cost is one case that is judged wrongly: an administrator who
-  deliberately names a node `laptop-2` while its device calls itself
-  `laptop` has picked a name of the derived form, and that name is
-  replaced when the hostname next changes. The alternative is a stored
-  "chosen" flag on the node, which gets that case right at the price of
-  a column, a migration and a difference from Headscale's data. It can
-  be added later without changing any name that exists by then.
-
 ## Not decided here
 
-Extra records that change without a restart (#47), and whether NextDNS
-is told which device is asking (#48).
+Renaming a node from the CLI (#14), which needs a rule for when an
+administrator's name stops following the device. Extra records that
+change without a restart (#47), and whether NextDNS is told which device
+is asking (#48).
 
 ## Room for zones
 

@@ -263,6 +263,61 @@ fn login_names(node: &TailscaleNode) -> Vec<String> {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn clients_show_the_profile_a_user_was_created_with() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    let picture = "https://example.com/alice.png";
+    let created = server
+        .admin(&[
+            "users",
+            "create",
+            "alice",
+            "--display-name",
+            "Alice Example",
+            "--email",
+            "alice@example.com",
+            "--picture-url",
+            picture,
+        ])
+        .unwrap();
+    assert_eq!(created["display_name"], "Alice Example");
+    server.create_user("bob").unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &server.create_auth_key("alice", &[]).unwrap());
+    join(&server, &b, &server.create_auth_key("bob", &[]).unwrap());
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    // The login is the name; the display name and picture are the ones
+    // given, to the user's own client and to a peer's.
+    assert_eq!(
+        a.account().unwrap(),
+        ("alice".to_owned(), "Alice Example".to_owned())
+    );
+    let status = b.status().unwrap();
+    let users = status["User"].as_object().unwrap();
+    let alice = users.values().find(|u| u["LoginName"] == "alice").unwrap();
+    assert_eq!(alice["DisplayName"], "Alice Example");
+    assert_eq!(alice["ProfilePicURL"], picture);
+    // A user created with a name only is shown by it.
+    assert_eq!(b.account().unwrap(), ("bob".to_owned(), "bob".to_owned()));
+
+    let named = |filter: &[&str]| {
+        let mut args = vec!["users", "list"];
+        args.extend_from_slice(filter);
+        let users = server.admin(&args).unwrap();
+        let names = users.as_array().unwrap().iter().map(|u| u["name"].clone());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(named(&[]), ["alice", "bob"]);
+    assert_eq!(named(&["--email", "alice@example.com"]), ["alice"]);
+    assert_eq!(named(&["--name", "bob"]), ["bob"]);
+    assert_eq!(named(&["--identifier", "2"]), ["bob"]);
+    assert!(named(&["--name", "bob", "--email", "alice@example.com"]).is_empty());
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed() {
     require_docker!();
     let (net, _relay, server) = setup();
@@ -548,176 +603,6 @@ fn the_policy_decides_who_reaches_what() {
     laptop.wait_for_peer_names(&[], wait).unwrap();
     web.wait_for_peer_names(&[], wait).unwrap();
     assert!(reach(&laptop, 8080).is_err());
-}
-
-/// The id the server lists the node with `hostname` under.
-fn node_id(server: &RustscaleProcess, hostname: &str) -> String {
-    let nodes = server.nodes().unwrap();
-    let node = nodes.iter().find(|n| n["hostname"] == hostname);
-    node.unwrap_or_else(|| panic!("no node {hostname} in {nodes:?}"))["id"].to_string()
-}
-
-#[test]
-#[ignore = "needs docker; run in the integration CI job"]
-fn a_node_renamed_by_an_administrator_is_found_under_that_name() {
-    require_docker!();
-    let (net, _relay, server) = setup();
-    server.create_user("alice").unwrap();
-    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
-    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
-    let web = TailscaleNode::start(&net, "web").unwrap();
-    join(&server, &laptop, &key);
-    join(&server, &web, &key);
-    let wait = Duration::from_secs(30);
-    laptop.wait_for_peers(1, wait).unwrap();
-    let web_ip = web.ipv4().unwrap();
-    assert_eq!(
-        laptop.resolve("web.rustscale.internal").unwrap(),
-        [web_ip.as_str()]
-    );
-    let id = node_id(&server, "web");
-
-    // Names that cannot be used are refused and change nothing.
-    for (bad, why) in [
-        ("Web Server", "not a DNS label"),
-        ("laptop", "another node"),
-    ] {
-        let err = server
-            .admin(&["nodes", "rename", "--identifier", &id, bad])
-            .unwrap_err();
-        assert!(err.to_string().contains(why), "{bad}: {err}");
-    }
-    let renamed = server
-        .admin(&["nodes", "rename", "--identifier", &id, "intranet"])
-        .unwrap();
-    assert_eq!(renamed["name"], "intranet");
-    assert_eq!(renamed["hostname"], "web");
-
-    // The peer finds the node under the new name and no longer under the
-    // old one, and the node itself reports the new name.
-    let until = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + wait;
-        while !done() {
-            assert!(
-                Instant::now() < deadline,
-                "{what}\nServer log:\n{}",
-                server.logs()
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    };
-    until("the new name does not resolve", &|| {
-        laptop.resolve("intranet.rustscale.internal").unwrap() == [web_ip.as_str()]
-    });
-    assert_eq!(
-        laptop.resolve("web.rustscale.internal").unwrap(),
-        [] as [&str; 0]
-    );
-    until("the node does not report its new name", &|| {
-        web.status().unwrap()["Self"]["DNSName"] == "intranet.rustscale.internal."
-    });
-
-    // The device changing its hostname does not undo the administrator's
-    // choice: the server records the hostname and keeps the name.
-    web.set_hostname("build-box").unwrap();
-    until("the server did not learn the new hostname", &|| {
-        let nodes = server.nodes().unwrap();
-        nodes.iter().any(|n| n["hostname"] == "build-box")
-    });
-    let nodes = server.nodes().unwrap();
-    let node = nodes.iter().find(|n| n["hostname"] == "build-box").unwrap();
-    assert_eq!(node["name"], "intranet", "{nodes:?}");
-    assert_eq!(
-        laptop.resolve("intranet.rustscale.internal").unwrap(),
-        [web_ip.as_str()]
-    );
-    assert_eq!(
-        laptop.resolve("build-box.rustscale.internal").unwrap(),
-        [] as [&str; 0]
-    );
-}
-
-#[test]
-#[ignore = "needs docker; run in the integration CI job"]
-fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
-    require_docker!();
-    let (net, _relay, server) = setup();
-    server.create_user("alice").unwrap();
-    server.create_user("bob").unwrap();
-    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
-    let web = TailscaleNode::start(&net, "web").unwrap();
-    join(
-        &server,
-        &laptop,
-        &server.create_auth_key("alice", &[]).unwrap(),
-    );
-    join(&server, &web, &server.create_auth_key("bob", &[]).unwrap());
-    let web_ip = web.ipv4().unwrap();
-    web.serve_greeting(8080, "open").unwrap();
-    let wait = Duration::from_secs(30);
-    let reach = |from: &TailscaleNode| from.read_greeting(&web_ip, 8080, Duration::from_secs(10));
-
-    // Only nodes tagged as web servers may be reached, and bob's node is
-    // not tagged: alice's laptop is told about nobody.
-    server
-        .set_policy(
-            r#"{
-                "tagOwners": {"tag:web": ["alice@"], "tag:prod": ["alice@"]},
-                "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:8080"]}],
-            }"#,
-        )
-        .unwrap();
-    laptop.wait_for_peer_names(&[], wait).unwrap();
-    assert!(reach(&laptop).is_err());
-    let id = node_id(&server, "web");
-    let tag = |tags: &str| server.admin(&["nodes", "tag", "--identifier", &id, "--tags", tags]);
-
-    // A tag the policy does not define, or no tag at all, is refused.
-    let err = tag("tag:web,tag:nope").unwrap_err();
-    assert!(err.to_string().contains("tag:nope is not defined"), "{err}");
-    let err = tag("web").unwrap_err();
-    assert!(err.to_string().contains("tag:name"), "{err}");
-    assert_eq!(server.nodes().unwrap()[1]["tags"], serde_json::json!([]));
-
-    // The listing can be narrowed to one user's nodes.
-    let of = |user: &str| server.admin(&["nodes", "list", "--user", user]).unwrap();
-    assert_eq!(of("bob")[0]["hostname"], "web");
-    assert_eq!(of("bob").as_array().unwrap().len(), 1);
-    assert_eq!(of("alice")[0]["hostname"], "laptop");
-    assert_eq!(of("carol"), serde_json::json!([]));
-
-    // Tagged, the node is what the rule is about: the laptop sees it and
-    // gets through, and the node reports its own tags.
-    let tagged = tag("tag:web,tag:prod").unwrap();
-    assert_eq!(tagged["tags"], serde_json::json!(["tag:prod", "tag:web"]));
-    laptop
-        .wait_for_peer_names(&["web"], wait)
-        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
-    assert_eq!(
-        reach(&laptop).unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs())),
-        "open"
-    );
-    let deadline = Instant::now() + wait;
-    let own_tags = || web.status().unwrap()["Self"]["Tags"].clone();
-    while own_tags() != serde_json::json!(["tag:prod", "tag:web"]) {
-        assert!(Instant::now() < deadline, "web reports tags {}", own_tags());
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    let peer_tags = laptop.status().unwrap()["Peer"]
-        .as_object()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()["Tags"]
-        .clone();
-    assert_eq!(peer_tags, serde_json::json!(["tag:prod", "tag:web"]));
-
-    // Tags are replaced, not added to: without the web tag the rule no
-    // longer covers the node.
-    let retagged = tag("tag:prod").unwrap();
-    assert_eq!(retagged["tags"], serde_json::json!(["tag:prod"]));
-    laptop.wait_for_peer_names(&[], wait).unwrap();
-    assert!(reach(&laptop).is_err());
 }
 
 #[test]

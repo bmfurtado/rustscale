@@ -19,8 +19,8 @@ use std::time::{Duration, SystemTime};
 use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
-    InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
-    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, Transaction,
+    InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
+    PostureProvider, RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, Transaction,
 };
 use rustscale_types::{
     AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
@@ -643,46 +643,15 @@ impl Tailnet {
                 // login is for a different user than the node's owner.
                 node.given_name =
                     dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
-                // A login that brings no tags, for the user the node
-                // has and under the node key it has, is the same device
-                // coming back (a container restarting with its key,
-                // say): tags it was given since, by an administrator
-                // for one, stay. With a new node key it is a fresh
-                // login, and an untagged one makes the node its user's
-                // again, as on Headscale and on Tailscale's own service.
-                // A login for another user never inherits the tags, and
-                // tags the policy no longer defines are not kept: like
-                // tags a key brings, they are judged at every login.
-                let same_device_again =
-                    grant.tags.is_empty() && node.node_key == node_key && node.user == grant.user;
-                if same_device_again && !node.tags.is_empty() {
-                    // Judged by the policy the store holds now, which
-                    // not every caller has handed the engine yet.
-                    self.follow_stored_policy(ctx, store).await?;
-                }
-                let keeps_tags = same_device_again
-                    && match self.check_tags_in(ctx, &node.tags) {
-                        Ok(()) => true,
-                        Err(CoreError::Plugin(PluginError::Invalid(_))) => false,
-                        Err(e) => return Err(e),
-                    };
                 node.user = grant.user;
-                if !keeps_tags {
-                    node.tags = grant.tags;
-                }
+                node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
                 node.node_key = node_key;
                 node.hostname = hostname;
                 if hostinfo.is_some() {
                     node.hostinfo = hostinfo;
                 }
-                // A tagged node belongs to its tags, not to a login
-                // that could run out.
-                node.key_expiry = if node.tags.is_empty() {
-                    key_expiry
-                } else {
-                    None
-                };
+                node.key_expiry = key_expiry;
                 store.update_node(node.clone()).await?;
                 node
             }
@@ -791,12 +760,16 @@ impl Tailnet {
         Ok(Some(node))
     }
 
-    /// Create a local user. A new user can change what others are
-    /// known by (see [`User::login_name`]), so nodes are told.
-    pub async fn create_user(&self, name: &str) -> CoreResult<User> {
+    /// Create a local user, described by `profile`. A new user can change
+    /// what others are known by (see [`User::login_name`]), so nodes are
+    /// told.
+    pub async fn create_user(&self, name: &str, profile: LocalProfile) -> CoreResult<User> {
         let (tx, user) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
-            let user = tx.create_user(name).await?;
+            let mut user = tx.create_user(name).await?;
+            if profile != LocalProfile::default() {
+                user = tx.set_user_profile(user.id, profile).await?;
+            }
             Ok((tx, user))
         })
         .await?;
@@ -1004,119 +977,6 @@ impl Tailnet {
         tracing::info!(node = node.0, "node deleted");
         self.notify_changed();
         Ok(true)
-    }
-
-    /// Give a node the name an administrator chose, in place of the one
-    /// derived from its hostname. Returns `None` if there is no such
-    /// node.
-    ///
-    /// The name is taken exactly or refused: with
-    /// [`PluginError::Invalid`] if it is not a name the DNS can carry,
-    /// with [`PluginError::Conflict`] if another node or an extra DNS
-    /// record has it. From then
-    /// on the name stays when the device changes its hostname.
-    pub async fn rename_node(&self, id: NodeId, name: &str) -> CoreResult<Option<Node>> {
-        dns::check_given_name(name, &self.inner.config.base_domain)
-            .map_err(PluginError::Invalid)?;
-        let renamed = within(&self.ctx(), async {
-            let tx = self.store().begin().await?;
-            let Some(mut node) = tx.get_node(id).await? else {
-                return Ok(None);
-            };
-            if node.given_name == name {
-                return Ok(Some((None, node)));
-            }
-            // A node sharing a record's name would be sent part of
-            // what was meant for the record.
-            if self.reserved_names().iter().any(|r| r == name) {
-                return Err(PluginError::Conflict(format!(
-                    "{name:?} is the name of an extra DNS record"
-                ))
-                .into());
-            }
-            let taken = tx.list_nodes().await?;
-            if taken.iter().any(|n| n.id != id && n.given_name == name) {
-                return Err(
-                    PluginError::Conflict(format!("another node is named {name:?}")).into(),
-                );
-            }
-            name.clone_into(&mut node.given_name);
-            tx.update_node(node.clone()).await?;
-            Ok(Some((Some(tx), node)))
-        })
-        .await?;
-        let Some((tx, node)) = renamed else {
-            return Ok(None);
-        };
-        if let Some(tx) = tx {
-            commit_change(tx).await?;
-            tracing::info!(node = id.0, name = %node.given_name, "node renamed by an administrator");
-            self.notify_changed();
-        }
-        Ok(Some(node))
-    }
-
-    /// Replace a node's tags with `tags`, which makes it a tagged node:
-    /// one the policy treats as owned by its tags rather than its user.
-    /// Returns `None` if there is no such node.
-    ///
-    /// The tags last until the node logs in anew: a login with a new
-    /// node key carries its own tags, or none, and those replace these.
-    ///
-    /// Fails with [`PluginError::Invalid`] if `tags` is empty, since
-    /// tags are not taken off a node this way, as on Headscale; if one
-    /// of them is not of the form `tag:name`; or if the policy in force
-    /// does not define one of them.
-    pub async fn set_node_tags(
-        &self,
-        id: NodeId,
-        tags: BTreeSet<String>,
-    ) -> CoreResult<Option<Node>> {
-        if tags.is_empty() {
-            return Err(PluginError::Invalid(
-                "a node's tags cannot all be removed: name at least one tag".into(),
-            )
-            .into());
-        }
-        if let Some(tag) = tags.iter().find(|tag| !is_tag(tag)) {
-            return Err(
-                PluginError::Invalid(format!("tag {tag:?} must look like tag:name")).into(),
-            );
-        }
-        let ctx = self.ctx();
-        let tagged = within(&ctx, async {
-            let tx = self.store().begin().await?;
-            let Some(mut node) = tx.get_node(id).await? else {
-                return Ok(None);
-            };
-            // Judged by the policy the store holds now, in the
-            // transaction that writes the tags.
-            self.follow_stored_policy(&ctx, &*tx).await?;
-            self.check_tags_in(&ctx, &tags)?;
-            // A tagged node belongs to its tags and its key does not
-            // expire. A key that has already run out stays so: the
-            // device logs in again before it is let back in.
-            let expires = node.key_expiry.is_some() && !key_expired(&node, ctx.now());
-            if node.tags == tags && !expires {
-                return Ok(Some((None, node)));
-            }
-            node.tags = tags;
-            if expires {
-                node.key_expiry = None;
-            }
-            tx.update_node(node.clone()).await?;
-            Ok(Some((Some(tx), node)))
-        })
-        .await?;
-        let Some((tx, node)) = tagged else {
-            return Ok(None);
-        };
-        if let Some(tx) = tx {
-            commit_change(tx).await?;
-            tracing::info!(node = id.0, tags = ?node.tags, "node tags set by an administrator");
-            self.notify_changed();
-        }
-        Ok(Some(node))
     }
 
     /// Give every node that lacks an IPv4 or an IPv6 address the next
@@ -1429,12 +1289,6 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.tailnet.disconnect(self.node);
     }
-}
-
-/// Whether `tag` has the form of an ACL tag, `tag:name`.
-pub fn is_tag(tag: &str) -> bool {
-    tag.strip_prefix("tag:")
-        .is_some_and(|name| !name.is_empty())
 }
 
 /// Whether the node's key has expired, so that it has to log in again

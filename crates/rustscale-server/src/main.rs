@@ -64,8 +64,26 @@ enum Command {
 enum UsersCommand {
     Create {
         name: String,
+        /// How the user is shown to people, in place of the name.
+        #[arg(short, long)]
+        display_name: Option<String>,
+        /// The user's address, for people to read. A policy names a user
+        /// created here by name, not by this.
+        #[arg(short, long)]
+        email: Option<String>,
+        /// Where clients fetch the user's picture.
+        #[arg(short, long)]
+        picture_url: Option<String>,
     },
-    List,
+    /// List users: all of them, or those that fit every option given.
+    List {
+        #[arg(short, long)]
+        identifier: Option<u64>,
+        #[arg(short, long)]
+        name: Option<String>,
+        #[arg(short, long)]
+        email: Option<String>,
+    },
     /// Remove a user and their pre-auth keys. A user who still has nodes
     /// is not removed: delete the nodes first.
     #[command(visible_alias = "delete")]
@@ -180,27 +198,6 @@ enum NodesCommand {
     },
     Delete {
         id: u64,
-    },
-    /// Give a node another name in MagicDNS. The name is used as given
-    /// and no longer follows the device's hostname.
-    Rename {
-        /// The node's id, as `nodes list` shows it.
-        #[arg(short, long)]
-        identifier: u64,
-        /// A DNS label: lower-case letters, digits and hyphens.
-        new_name: String,
-    },
-    /// Replace a node's tags. A tagged node belongs to its tags rather
-    /// than its user. The tags cannot all be taken off here; they last
-    /// until the node logs in anew, which sets them again.
-    #[command(visible_alias = "tags")]
-    Tag {
-        /// The node's id, as `nodes list` shows it.
-        #[arg(short, long)]
-        identifier: u64,
-        /// The tags the node is to have, e.g. `tag:server,tag:prod`.
-        #[arg(short, long, value_delimiter = ',', required = true)]
-        tags: Vec<String>,
     },
     /// Give nodes that lack an IPv4 or IPv6 address one.
     Backfillips {
@@ -431,16 +428,39 @@ fn yes_no(b: bool) -> String {
 
 async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> anyhow::Result<()> {
     let users: Vec<admin::User> = match cmd {
-        UsersCommand::Create { name } => {
-            let user: admin::User = client
-                .post("/v1/users", &admin::CreateUser { name })
-                .await?;
+        UsersCommand::Create {
+            name,
+            display_name,
+            email,
+            picture_url,
+        } => {
+            let req = admin::CreateUser {
+                name,
+                display_name,
+                email,
+                picture_url,
+            };
+            let user: admin::User = client.post("/v1/users", &req).await?;
             if output == Output::Json {
                 return print_json(&user);
             }
             vec![user]
         }
-        UsersCommand::List => client.get("/v1/users").await?,
+        UsersCommand::List {
+            identifier,
+            name,
+            email,
+        } => {
+            let filters = [
+                identifier.map(|id| format!("id={id}")),
+                name.map(|name| format!("name={}", query_value(&name))),
+                email.map(|email| format!("email={}", query_value(&email))),
+            ];
+            let query: Vec<String> = filters.into_iter().flatten().collect();
+            client
+                .get(&format!("/v1/users?{}", query.join("&")))
+                .await?
+        }
         UsersCommand::Destroy { user, force } => {
             let user = user.find(client).await?;
             let question = format!(
@@ -621,33 +641,6 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             if output == Output::Table {
                 println!("node {id} deleted");
             }
-        }
-        NodesCommand::Rename {
-            identifier,
-            new_name,
-        } => {
-            let node: admin::Node = client
-                .post(
-                    &format!("/v1/nodes/{identifier}/rename"),
-                    &admin::RenameNode { new_name },
-                )
-                .await?;
-            if output == Output::Json {
-                return print_json(&node);
-            }
-            println!("node {} renamed to {}", node.id, node.name);
-        }
-        NodesCommand::Tag { identifier, tags } => {
-            let node: admin::Node = client
-                .post(
-                    &format!("/v1/nodes/{identifier}/tags"),
-                    &admin::TagNode { tags },
-                )
-                .await?;
-            if output == Output::Json {
-                return print_json(&node);
-            }
-            println!("node {} tagged {}", node.id, node.tags.join(","));
         }
         NodesCommand::Backfillips { force: _ } => {
             let done: admin::Backfill = client.post("/v1/nodes/backfillips", &()).await?;

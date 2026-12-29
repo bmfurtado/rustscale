@@ -130,52 +130,12 @@ pub(crate) fn sanitize_hostname(raw: &str) -> String {
     }
 }
 
-/// The label names are derived from for a device called `hostname`.
-/// Hostnames stored by earlier versions may end in a hyphen; a name does
-/// not.
-fn stem_of(hostname: &str) -> &str {
-    match hostname.trim_end_matches('-') {
-        "" => "node",
-        stem => stem,
-    }
-}
-
-/// `stem` with `-n` appended, shortened so the whole fits a DNS label.
-fn numbered(stem: &str, n: &str) -> String {
-    let head: String = stem.chars().take(MAX_LABEL - 1 - n.len()).collect();
-    format!("{}-{n}", head.trim_end_matches('-'))
-}
-
-/// Whether `given_name` is one [`given_name_for`] derives from
-/// `hostname`: the hostname itself, or with a number appended. Any other
-/// name was chosen by an administrator.
-///
-/// Nothing records who chose a name, so one an administrator picked that
-/// happens to have this form counts as derived. Headscale tells the two
-/// apart the same way.
-fn follows_hostname(given_name: &str, hostname: &str) -> bool {
-    let stem = stem_of(hostname);
-    if given_name == stem {
-        return true;
-    }
-    given_name.rsplit_once('-').is_some_and(|(_, n)| {
-        !n.is_empty()
-            && !n.starts_with('0')
-            && n.bytes().all(|b| b.is_ascii_digit())
-            && n.len() < MAX_LABEL - 1
-            && given_name == numbered(stem, n)
-    })
-}
-
 /// The name a node with `hostname` gets: the hostname itself if it is
 /// free, otherwise the hostname with the lowest free `-1`, `-2`, ...
 /// appended, as Tailscale names a second `laptop` `laptop-1`. A name is
 /// free if no node other than `own` has it and it is not `reserved`. A
 /// node that already holds a name of that form keeps it, also when the
 /// name was reserved after the node took it.
-///
-/// A name an administrator chose for `own` is kept whatever the device
-/// is called: it stops following the hostname.
 pub(crate) fn given_name_for(
     hostname: &str,
     own: Option<&Node>,
@@ -190,8 +150,8 @@ pub(crate) fn given_name_for(
     };
     let taken = |name: &str| held(name) || reserved.iter().any(|r| r == name);
     if let Some(own) = own
+        && own.hostname == hostname
         && !own.given_name.is_empty()
-        && (own.hostname == hostname || !follows_hostname(&own.given_name, &own.hostname))
         && !held(&own.given_name)
     {
         return own.given_name.clone();
@@ -200,40 +160,13 @@ pub(crate) fn given_name_for(
         return hostname.to_owned();
     }
     (1u64..)
-        .map(|n| numbered(hostname, &n.to_string()))
+        .map(|n| {
+            let suffix = format!("-{n}");
+            let stem: String = hostname.chars().take(MAX_LABEL - suffix.len()).collect();
+            format!("{}{suffix}", stem.trim_end_matches('-'))
+        })
         .find(|name| !taken(name))
         .expect("fewer nodes than integers")
-}
-
-/// The longest name the DNS allows, dots included.
-const MAX_FQDN: usize = 255;
-
-/// Whether an administrator may name a node `name` under `base_domain`.
-/// The name is taken as typed or refused, never corrected: it must be a
-/// DNS label in lower case, and short enough for the full name to be one
-/// the DNS can carry. Returns what is wrong with it.
-pub(crate) fn check_given_name(name: &str, base_domain: &str) -> Result<(), String> {
-    if name.is_empty() || name.len() > MAX_LABEL {
-        return Err(format!(
-            "a node name has 1 to {MAX_LABEL} characters, {name:?} has {}",
-            name.len()
-        ));
-    }
-    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-    if !name.chars().all(allowed) || name.starts_with('-') || name.ends_with('-') {
-        return Err(format!(
-            "{name:?} is not a DNS label: use lower-case letters, digits and hyphens, \
-             with no hyphen at either end"
-        ));
-    }
-    // With the dot between the two and the one at the end.
-    let fqdn = name.len() + base_domain.len() + 2;
-    if fqdn > MAX_FQDN {
-        return Err(format!(
-            "{name}.{base_domain} is {fqdn} characters long; a DNS name has at most {MAX_FQDN}"
-        ));
-    }
-    Ok(())
 }
 
 /// The node names `records` use up: the label of each record that sits
@@ -354,78 +287,5 @@ mod tests {
             nodes.push(node(n + 1, &name));
         }
         assert_eq!(nodes[10].given_name, format!("{}-10", "a".repeat(60)));
-    }
-
-    fn named(id: u64, hostname: &str, given_name: &str) -> Node {
-        let mut node: Node = serde_json::from_value(serde_json::json!({
-            "id": id, "user": 1, "hostname": hostname, "given_name": given_name,
-            "machine_key": format!("mkey:{}", "01".repeat(32)),
-            "node_key": format!("nodekey:{}", "01".repeat(32)),
-            "disco_key": null, "ipv4": null, "ipv6": null, "tags": [],
-            "endpoints": [], "hostinfo": null, "ephemeral": false,
-            "created_at": std::time::SystemTime::UNIX_EPOCH, "key_expiry": null,
-        }))
-        .unwrap();
-        node.id = NodeId(id);
-        node
-    }
-
-    #[test]
-    fn a_name_an_administrator_chose_does_not_follow_the_hostname() {
-        // Derived names follow the device when it is renamed.
-        for derived in ["laptop", "laptop-1", "laptop-12"] {
-            let own = named(1, "laptop", derived);
-            assert_eq!(
-                given_name_for("desk", Some(&own), std::slice::from_ref(&own), &[]),
-                "desk"
-            );
-        }
-        // Chosen ones stay, also when the device registers again.
-        for chosen in ["bruno", "laptop-x", "laptop-01", "my-laptop", "laptop-"] {
-            let own = named(1, "laptop", chosen);
-            let nodes = [own.clone(), named(2, "desk", "desk")];
-            assert_eq!(given_name_for("desk", Some(&own), &nodes, &[]), chosen);
-            assert_eq!(given_name_for("laptop", Some(&own), &nodes, &[]), chosen);
-        }
-        // A hostname cut to fit before its number is still recognised.
-        let long = "a".repeat(63);
-        let own = named(1, &long, &format!("{}-1", "a".repeat(61)));
-        assert_eq!(
-            given_name_for("desk", Some(&own), std::slice::from_ref(&own), &[]),
-            "desk"
-        );
-        // So is the name of a hostname stored with a hyphen at its end.
-        let own = named(1, "old-", "old");
-        assert_eq!(
-            given_name_for("new", Some(&own), std::slice::from_ref(&own), &[]),
-            "new"
-        );
-    }
-
-    #[test]
-    fn node_names_are_checked_not_corrected() {
-        let base = "ts.example.com";
-        for good in ["a", "web-01", "0", &"a".repeat(63)] {
-            assert_eq!(check_given_name(good, base), Ok(()), "{good}");
-        }
-        for bad in [
-            "",
-            "Web",
-            "web_01",
-            "web.01",
-            "-web",
-            "web-",
-            "wéb",
-            "web 01",
-            &"a".repeat(64),
-        ] {
-            assert!(check_given_name(bad, base).is_err(), "{bad:?}");
-        }
-        // A label that fits can still make the whole name too long.
-        let base = format!("{}.example", "b".repeat(63)).repeat(3);
-        assert_eq!(base.len(), 213);
-        assert_eq!(check_given_name(&"a".repeat(40), &base), Ok(()));
-        let why = check_given_name(&"a".repeat(41), &base).unwrap_err();
-        assert!(why.contains("256 characters long"), "{why}");
     }
 }
