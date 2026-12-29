@@ -2158,6 +2158,61 @@ async fn approving_one_exit_route_approves_both_and_needs_no_connection() {
 }
 
 #[tokio::test]
+async fn approvals_do_not_follow_a_machine_to_another_user_or_other_tags() {
+    let store = Arc::new(MemoryStore::new());
+    let alice = store.create_user("alice").await.unwrap().id;
+    let bob = store.create_user("bob").await.unwrap().id;
+    let tagged = Grant {
+        tags: ["tag:router".to_owned()].into(),
+        ..Grant::user(alice)
+    };
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "alice",
+            grant: Grant::user(alice),
+        }),
+        Arc::new(KeyAuth {
+            key: "bob",
+            grant: Grant::user(bob),
+        }),
+        Arc::new(KeyAuth {
+            key: "tagged",
+            grant: tagged,
+        }),
+    ];
+    let net = Tailnet::new(plugins);
+    let routes = nets(&["0.0.0.0/0", "10.0.0.0/8", "::/0"]);
+    let offer = serde_json::json!({"RoutableIPs": ["10.0.0.0/8", "0.0.0.0/0", "::/0"]});
+    let login = |node_key: u8, key: &'static str| RegisterInput {
+        hostinfo: Some(offer.clone()),
+        ..input(1, node_key, Some(key))
+    };
+
+    let router = authorized(net.register(login(1, "alice")).await.unwrap());
+    net.set_approved_routes(router.id, &routes).await.unwrap();
+    let _online = net.connect(router.id);
+    assert_eq!(net.serving_routes().await.unwrap()[&router.id], routes);
+
+    // The same user logs in again on the machine: the approvals stay.
+    let again = authorized(net.register(login(2, "alice")).await.unwrap());
+    assert_eq!((again.id, &again.approved_routes), (router.id, &routes));
+
+    // Another user does: nothing was approved for them.
+    let bobs = authorized(net.register(login(3, "bob")).await.unwrap());
+    assert_eq!((bobs.id, bobs.user), (router.id, bob));
+    assert!(bobs.approved_routes.is_empty() && bobs.routes().is_empty());
+    assert!(net.serving_routes().await.unwrap().is_empty());
+
+    // Nor do approvals for a user's device carry over to a tagged one.
+    let alices = authorized(net.register(login(4, "alice")).await.unwrap());
+    net.set_approved_routes(alices.id, &routes).await.unwrap();
+    let as_router = authorized(net.register(login(5, "tagged")).await.unwrap());
+    assert!(as_router.approved_routes.is_empty());
+    assert!(net.serving_routes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_shared_subnet_is_served_by_one_connected_router_at_a_time() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());

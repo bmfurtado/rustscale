@@ -17,6 +17,9 @@ the places where it does not are listed under trade-offs.
   outlives the device withdrawing it.
 - **Approving replaces.** `approve-routes` sets the whole list, as in
   Headscale; an empty list withdraws every approval.
+- **Approvals belong to the node as it was approved.** When a machine
+  registers again under another user or with other tags, it keeps its
+  node and addresses but starts with no approved routes.
 - **An exit node needs both exit routes.** Approving `0.0.0.0/0` or
   `::/0` approves both, because clients only offer a peer as an exit
   node when it has both.

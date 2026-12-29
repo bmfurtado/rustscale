@@ -529,6 +529,7 @@ tests = [
     "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
     "rustscale-core::a_route_is_served_only_once_advertised_and_approved",
     "rustscale-core::a_route_naming_another_nodes_address_is_never_served",
+    "rustscale-core::approvals_do_not_follow_a_machine_to_another_user_or_other_tags",
     "rustscale-server::the_policy_counts_a_route_only_once_advertised_and_approved",
     "rustscale-server::a_route_naming_another_nodes_address_gives_its_router_nothing",
 ]

@@ -649,6 +649,11 @@ impl Tailnet {
                 // login is for a different user than the node's owner.
                 node.given_name =
                     dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
+                // Routes were approved for the node as it was: under
+                // another user or other tags it starts with none.
+                if node.user != grant.user || node.tags != grant.tags {
+                    node.approved_routes.clear();
+                }
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
