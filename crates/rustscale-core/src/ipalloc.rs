@@ -11,6 +11,13 @@ use rustscale_types::Node;
 const QUAD100: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 const SERVICE_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
 
+/// fd7a:115c:a1e0:b1a::/64, where Tailscale maps IPv4 subnets behind a
+/// router into IPv6 (4via6). Clients route it to subnet routers, so it is
+/// never a node's own address.
+fn via_range(ip: Ipv6Addr) -> bool {
+    ip.segments()[..4] == [0xfd7a, 0x115c, 0xa1e0, 0xb1a]
+}
+
 /// 100.115.92.0/23, which ChromeOS uses for its VMs. Tailscale keeps it out
 /// of tailnets, and `*` in a policy does not cover it.
 fn chromeos_vm_range(ip: Ipv4Addr) -> bool {
@@ -28,13 +35,23 @@ pub(crate) fn next_v4(prefix: Ipv4Net, nodes: &[Node]) -> Option<Ipv4Addr> {
 }
 
 /// Lowest free IPv6 address in `prefix`, starting at `::1` of the prefix and
-/// skipping fd7a:115c:a1e0::53.
+/// skipping fd7a:115c:a1e0::53 and the 4via6 range.
 pub(crate) fn next_v6(prefix: Ipv6Net, nodes: &[Node]) -> Option<Ipv6Addr> {
     let taken: HashSet<Ipv6Addr> = nodes.iter().filter_map(|n| n.ipv6).collect();
-    prefix
-        .hosts()
-        .skip(1)
-        .find(|ip| *ip != SERVICE_V6 && !taken.contains(ip))
+    let last = u128::from(prefix.broadcast());
+    let mut next = u128::from(prefix.network()).checked_add(1)?;
+    while next <= last {
+        let ip = Ipv6Addr::from(next);
+        if via_range(ip) {
+            // Step over the whole range at once: it has 2^64 addresses.
+            next = (next | u128::from(u64::MAX)).checked_add(1)?;
+        } else if ip != SERVICE_V6 && !taken.contains(&ip) {
+            return Some(ip);
+        } else {
+            next = next.checked_add(1)?;
+        }
+    }
+    None
 }
 
 /// How a new node's addresses are chosen.
@@ -94,7 +111,7 @@ pub(crate) fn random_v6(
     let (network, hostmask) = (u128::from(prefix.network()), u128::from(prefix.hostmask()));
     for _ in 0..RANDOM_PICKS {
         let ip = Ipv6Addr::from(network | (random() & hostmask));
-        if ip != prefix.network() && ip != SERVICE_V6 && !taken.contains(&ip) {
+        if ip != prefix.network() && ip != SERVICE_V6 && !via_range(ip) && !taken.contains(&ip) {
             return Some(ip);
         }
     }
@@ -228,6 +245,23 @@ mod tests {
         assert_eq!(
             random_v6(v6, &[], counting(0x53)),
             Some("fd7a:115c:a1e0::54".parse().unwrap())
+        );
+        // The 4via6 range belongs to subnet routers: every pick in it is
+        // made again, here until the picks leave it.
+        let last_via = (0xb1a_u128 << 64) | u128::from(u64::MAX);
+        assert_eq!(
+            random_v6(v6, &[], counting(last_via - 2)),
+            Some("fd7a:115c:a1e0:b1b::".parse().unwrap())
+        );
+        // A prefix that is nothing but that range has no address to give.
+        let via: Ipv6Net = "fd7a:115c:a1e0:b1a::/64".parse().unwrap();
+        assert_eq!(random_v6(via, &[], counting(1)), None);
+        assert_eq!(next_v6(via, &[]), None);
+        // Sequential allocation steps over the range without walking it.
+        let across: Ipv6Net = "fd7a:115c:a1e0:b1a::/63".parse().unwrap();
+        assert_eq!(
+            next_v6(across, &[]),
+            Some("fd7a:115c:a1e0:b1b::".parse().unwrap())
         );
     }
 
