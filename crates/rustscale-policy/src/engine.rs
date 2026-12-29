@@ -451,13 +451,14 @@ mod tests {
         };
         assert_eq!(peers(&engine, view, 3), [1, 2]);
 
-        // A node loses its tag: same ids, different meaning.
+        // A node loses its tag: same ids, different meaning. It is now
+        // one of its user's own devices, which see each other.
         let untagged = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &[])];
         let view = TailnetView {
             users: &users,
             nodes: &untagged,
         };
-        assert!(peers(&engine, view, 3).is_empty());
+        assert_eq!(peers(&engine, view, 3), [1]);
 
         // A user is renamed, so the policy's name no longer matches.
         let view = TailnetView {

@@ -394,9 +394,11 @@ mod tests {
 
         let first = build_tailnet(&config).await.unwrap();
         let store = &first.plugins().store;
-        let alice = store.create_user("alice").await.unwrap();
-        for byte in [1, 2] {
-            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
+        // Two users, because a user's own devices see each other under
+        // any policy.
+        for (byte, name) in [(1, "alice"), (2, "bob")] {
+            let user = store.create_user(name).await.unwrap();
+            let mut node = rustscale_plugin_api::testing::store::new_node(user.id, byte);
             node.ipv4 = Some([100, 64, 0, byte].into());
             store.create_node(node).await.unwrap();
         }
@@ -446,9 +448,11 @@ mod tests {
 
         let tailnet = build_tailnet(&config("deny-all")).await.unwrap();
         let store = &tailnet.plugins().store;
-        let alice = store.create_user("alice").await.unwrap();
-        for byte in [1, 2] {
-            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
+        // Two users, because a user's own devices see each other under
+        // any policy.
+        for (byte, name) in [(1, "alice"), (2, "bob")] {
+            let user = store.create_user(name).await.unwrap();
+            let mut node = rustscale_plugin_api::testing::store::new_node(user.id, byte);
             node.ipv4 = Some([100, 64, 0, byte].into());
             store.create_node(node).await.unwrap();
         }

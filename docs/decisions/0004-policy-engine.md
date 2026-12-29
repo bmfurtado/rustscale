@@ -18,8 +18,10 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   test: the filter must match rule for rule, the peer list must match, and
   a rejected policy must be rejected with Tailscale's message. Captures
   that do not match are listed by name with a reason in `KNOWN_GAPS`, and
-  the test fails when a listed one starts matching. The list is empty for
-  the 215 ACL captures.
+  the test fails when a listed one starts matching. Of the 231 ACL
+  captures one is listed: a policy with neither `acls` nor `grants`, which
+  Tailscale reads as allowing everything and rustscale as allowing
+  nothing (see below).
 - **Reduced, compressed fixtures.** The original ACL captures are 46 MB
   because they hold whole netmaps. `cargo xtask import-captures` keeps the
   policy, the answer, the tailnet, each filter and each peer list, one
@@ -70,9 +72,20 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   as their name.
 - **Ported where Tailscale's behaviour had to be discovered.** The engine
   is written against the captures, but the order rules are emitted in, how
-  sources are merged into ranges, and what subnet routers and exit nodes
-  receive follow Headscale's `hscontrol/policy/v2`, which worked them out.
-  The files that do say so in their header.
+  sources are written, what subnet routers and exit nodes receive and who
+  is told about whom follow Headscale's `hscontrol/policy/v2`, which
+  worked them out. The files that do say so in their header.
+- **A user's own devices always see each other.** Tailscale lists them as
+  peers whatever the rules say, because a client needs the peer to send a
+  file to the user's other device. Seeing a device grants nothing: the
+  packet filter still decides what can connect. Tagged devices belong to
+  no user and are not part of this.
+- **Peer lists are not always mutual.** Normally two devices see each
+  other when either may send to the other. Tailscale also tells a device
+  about some that are not told about it, for example the devices of a
+  user whose router carries another user's address, so
+  `PolicyEngine::visible_peers` is asked per device and its answers are
+  not assumed symmetric.
 
 ## Changes to the plugin traits
 

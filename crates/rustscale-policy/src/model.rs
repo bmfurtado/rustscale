@@ -279,7 +279,7 @@ impl Policy {
                 invalid(format!("{at}: group not found: {group:?}"))
             }
             Owner::Tag(tag) if !self.tag_owners.contains_key(tag) => {
-                invalid(format!("{at}: tag not found: {tag:?}"))
+                invalid(format!("{at}: {tag:?}: does not exist"))
             }
             _ => Ok(()),
         }
@@ -292,7 +292,7 @@ impl Policy {
                     return invalid(format!("src=tag not found: {tag:?}"));
                 }
                 Alias::Group(group) if !self.groups.contains_key(group) => {
-                    return invalid(format!("src=group not found: {group:?}"));
+                    return invalid(format!("group not found: {group:?}"));
                 }
                 Alias::Host(host) if !self.hosts.contains_key(host) => {
                     return invalid(format!("src=host not found: {host:?}"));
@@ -313,7 +313,7 @@ impl Policy {
                     return invalid(format!("dst={tag:?}: tag not found: {tag:?}"));
                 }
                 Alias::Group(group) if !self.groups.contains_key(group) => {
-                    return invalid(format!("dst={group:?}: group not found: {group:?}"));
+                    return invalid(format!("group not found: {group:?}"));
                 }
                 Alias::Host(host) if !self.hosts.contains_key(host) => {
                     return invalid(format!("dst={host:?}: host not found: {host:?}"));
@@ -410,6 +410,9 @@ fn parse_groups(value: &Value) -> Result<BTreeMap<String, Vec<String>>, PolicyEr
             if member.starts_with("group:") {
                 return invalid(format!("{at}: {member:?}: groups cannot contain groups"));
             }
+            if member.starts_with("user:*@") {
+                return invalid(format!("{at}: {member:?}: invalid group member type"));
+            }
             if !member.contains('@') {
                 return invalid(format!(
                     "{at}: {member:?}: a group member must be a user, written with an \"@\""
@@ -472,8 +475,15 @@ fn parse_auto_approvers(value: &Value) -> Result<AutoApprovers, PolicyError> {
                             "autoApprovers.routes: {route:?} is not a CIDR prefix"
                         ));
                     };
+                    if net != net.trunc() {
+                        return invalid(format!(
+                            "autoApprovers.routes[{route:?}]: has non-address bits set; \
+                             expected {}",
+                            net.trunc()
+                        ));
+                    }
                     approvers.routes.insert(
-                        net.trunc(),
+                        net,
                         parse_owners(owners, &format!("autoApprovers.routes[{route:?}]"))?,
                     );
                 }
@@ -553,10 +563,18 @@ fn parse_destination(text: &str) -> Result<Destination, PolicyError> {
     let ports = parse_ports(ports).map_err(|why| {
         PolicyError::Invalid(format!("dst={text:?}: port range {ports:?}: {why}"))
     })?;
-    Ok(Destination {
-        alias: Alias::parse(alias)?,
-        ports,
-    })
+    let alias = Alias::parse(alias)?;
+    // Tailscale refuses the default routes as a destination and says what
+    // to write instead.
+    match alias {
+        Alias::Prefix(IpNet::V4(net)) if net.prefix_len() == 0 => invalid(format!(
+            "dst={text:?}: to allow all IP addresses, use *:port, not 0.0.0.0/0:port"
+        )),
+        Alias::Prefix(IpNet::V6(net)) if net.prefix_len() == 0 => invalid(format!(
+            "dst={text:?}: to allow all IP addresses, use \"*\" or \"autogroup:internet\""
+        )),
+        alias => Ok(Destination { alias, ports }),
+    }
 }
 
 /// `*`, or a comma-separated list of ports and `first-last` ranges.
@@ -781,9 +799,12 @@ mod tests {
         let err = Policy::parse(r#"{"tagOwners": {"tag:a": ["group:missing"]}}"#).unwrap_err();
         assert!(err.to_string().contains("group not found"), "{err}");
         let err = Policy::parse(r#"{"tagOwners": {"tag:a": ["tag:missing"]}}"#).unwrap_err();
-        assert!(err.to_string().contains("tag not found"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "tagOwners[\"tag:a\"]: \"tag:missing\": does not exist"
+        );
         let err = Policy::parse(r#"{"autoApprovers": {"exitNode": ["tag:missing"]}}"#).unwrap_err();
-        assert!(err.to_string().contains("tag not found"), "{err}");
+        assert!(err.to_string().contains("does not exist"), "{err}");
         let err = Policy::parse(r#"{"tagOwners": {"tag:a": ["web"]}}"#).unwrap_err();
         assert!(err.to_string().contains("invalid owner"), "{err}");
     }
@@ -888,6 +909,11 @@ mod tests {
         assert!(err.unwrap_err().to_string().contains("must be a user"));
         let err = Policy::parse(r#"{"groups": {"admins": []}}"#);
         assert!(err.unwrap_err().to_string().contains("must start with"));
+        let err = Policy::parse(r#"{"groups": {"group:a": ["user:*@example.com"]}}"#);
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "groups[\"group:a\"]: \"user:*@example.com\": invalid group member type"
+        );
     }
 
     #[test]
@@ -909,6 +935,30 @@ mod tests {
             Policy::parse(r#"{"acl": []}"#),
             Err(PolicyError::Invalid(message)) if message.contains("unknown policy section")
         ));
+    }
+
+    #[test]
+    fn the_default_routes_are_refused_as_a_destination() {
+        assert_eq!(
+            rejected(r#"{"action":"accept","src":["*"],"dst":["0.0.0.0/0:443"]}"#),
+            "dst=\"0.0.0.0/0:443\": to allow all IP addresses, use *:port, not 0.0.0.0/0:port"
+        );
+        assert!(
+            rejected(r#"{"action":"accept","src":["*"],"dst":["[::]/0:*"]}"#)
+                .contains("use \"*\" or \"autogroup:internet\"")
+        );
+        // As a source they are an address range like any other.
+        assert!(policy(r#"{"action":"accept","src":["0.0.0.0/0"],"dst":["tag:web:*"]}"#).is_ok());
+    }
+
+    #[test]
+    fn an_auto_approved_route_must_be_written_without_host_bits() {
+        let err = Policy::parse(r#"{"autoApprovers": {"routes": {"10.9.0.1/24": []}}}"#);
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "autoApprovers.routes[\"10.9.0.1/24\"]: has non-address bits set; expected 10.9.0.0/24"
+        );
+        assert!(Policy::parse(r#"{"autoApprovers": {"routes": {"10.9.0.0/24": []}}}"#).is_ok());
     }
 
     #[test]
