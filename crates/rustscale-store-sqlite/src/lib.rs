@@ -31,8 +31,8 @@ use rustscale_plugin_api::{
     NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
 };
 use rustscale_types::{
-    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User,
-    UserId, UserProfile,
+    Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role,
+    User, UserId, UserProfile,
 };
 
 const PLUGIN: &str = "sqlite";
@@ -284,7 +284,7 @@ fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
     .map_err(backend)
 }
 
-const USER_COLUMNS: &str = "id, name, issuer, subject, display_name, email, profile_pic_url";
+const USER_COLUMNS: &str = "id, name, issuer, subject, display_name, email, profile_pic_url, role";
 
 fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
@@ -298,6 +298,16 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
         display_name: row.get(4)?,
         email: row.get(5)?,
         profile_pic_url: row.get(6)?,
+        role: {
+            let role: String = row.get(7)?;
+            role.parse().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    7,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?
+        },
     })
 }
 
@@ -453,8 +463,8 @@ fn node_fields(node: &Node) -> NewNode {
     }
 }
 
-const AUTH_KEY_COLUMNS: &str =
-    "id, prefix, secret_hash, user_id, reusable, ephemeral, used, tags, created_at, expires_at";
+const AUTH_KEY_COLUMNS: &str = "id, prefix, secret_hash, user_id, reusable, ephemeral, used, tags, created_at, expires_at, \
+     created_by";
 
 struct RawAuthKey {
     id: i64,
@@ -467,6 +477,7 @@ struct RawAuthKey {
     tags: String,
     created_at: i64,
     expires_at: Option<i64>,
+    created_by: Option<i64>,
 }
 
 fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
@@ -481,6 +492,7 @@ fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
         tags: row.get(7)?,
         created_at: row.get(8)?,
         expires_at: row.get(9)?,
+        created_by: row.get(10)?,
     })
 }
 
@@ -493,6 +505,10 @@ impl RawAuthKey {
             prefix: self.prefix,
             secret_hash: key32("key hash", self.secret_hash)?,
             user: UserId(self.user as u64),
+            created_by: match self.created_by {
+                Some(id) => Actor::User(UserId(id as u64)),
+                None => Actor::Admin,
+            },
             reusable: self.reusable,
             ephemeral: self.ephemeral,
             used: self.used,
@@ -641,6 +657,22 @@ impl Store for SqliteStore {
                 .map_err(backend)?;
             let rows = stmt.query_map([], user_from).map_err(backend)?;
             rows.map(|row| row.map_err(backend)).collect()
+        })
+        .await
+    }
+
+    async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()> {
+        self.with(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE users SET role = ?2 WHERE id = ?1",
+                    params![id.0 as i64, role.as_str()],
+                )
+                .map_err(backend)?;
+            match changed {
+                0 => Err(PluginError::NotFound(format!("user {}", id.0))),
+                _ => Ok(()),
+            }
         })
         .await
     }
@@ -796,9 +828,17 @@ impl Store for SqliteStore {
             if !user_exists(&tx, new.user)? {
                 return Err(PluginError::NotFound(format!("user {}", new.user.0)));
             }
+            let created_by = match new.created_by {
+                Actor::Admin => None,
+                Actor::User(creator) if user_exists(&tx, creator)? => Some(creator.0 as i64),
+                Actor::User(creator) => {
+                    return Err(PluginError::NotFound(format!("user {}", creator.0)));
+                }
+            };
             let inserted = tx.execute(
                 "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used, \
-                 tags, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+                 tags, created_at, expires_at, created_by) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
                 params![
                     new.prefix,
                     new.secret_hash,
@@ -807,7 +847,8 @@ impl Store for SqliteStore {
                     new.ephemeral,
                     tags,
                     created_at,
-                    expires_at
+                    expires_at,
+                    created_by
                 ],
             );
             match inserted {
@@ -824,6 +865,7 @@ impl Store for SqliteStore {
                 prefix: new.prefix,
                 secret_hash: new.secret_hash,
                 user: new.user,
+                created_by: new.created_by,
                 reusable: new.reusable,
                 ephemeral: new.ephemeral,
                 used: false,

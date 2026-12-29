@@ -12,10 +12,10 @@ use std::net::IpAddr;
 use std::rc::Rc;
 
 use ipnet::IpNet;
-use rustscale_types::{FilterRule, NetPortRange, PortRange};
+use rustscale_types::{FilterRule, NetPortRange, PortRange, Role};
 
 use crate::ipset::{IpSet, net_string};
-use crate::model::{Acl, Alias, AutoGroup, Policy};
+use crate::model::{Acl, Alias, AutoGroup, Owner, Policy, role_autogroup};
 
 /// A user as the policy sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +28,19 @@ pub struct PolicyUser {
     /// A policy may also name the user by this address, unless it is
     /// another user's `name`.
     pub email: Option<String>,
+    /// Decides which role autogroup the user is in, and whether they may
+    /// apply tags they do not own.
+    pub role: Role,
+}
+
+/// Why tags may not be given to a device.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TagsRefused {
+    #[error("{0} is not defined in the policy's tagOwners")]
+    Undefined(String),
+    /// Worded as Tailscale words it to the client.
+    #[error("requested tags [{}] are invalid or not permitted", .0.join(" "))]
+    NotPermitted(Vec<String>),
 }
 
 /// A device as the policy sees it.
@@ -122,6 +135,77 @@ fn internet() -> IpSet {
 }
 
 impl Policy {
+    /// Whether the user with id `by`, or the server's administrator when
+    /// there is none, may give a device `tags`.
+    ///
+    /// Every tag has to be defined in `tagOwners`, whoever asks. The
+    /// administrator and the roles that apply any tag need nothing more.
+    /// Anyone else has to own each tag: be listed for it, be in a group
+    /// or hold a role that is, or own a tag that is. A user who is not
+    /// among `users` owns nothing.
+    pub fn check_tags(
+        &self,
+        users: &[PolicyUser],
+        by: Option<u64>,
+        tags: &BTreeSet<String>,
+    ) -> Result<(), TagsRefused> {
+        if let Some(tag) = tags.iter().find(|tag| !self.tag_owners.contains_key(*tag)) {
+            return Err(TagsRefused::Undefined(tag.clone()));
+        }
+        let Some(id) = by else {
+            return Ok(());
+        };
+        let user = users.iter().find(|user| user.id == id);
+        let refused: Vec<String> = match user {
+            Some(user) if user.role.applies_any_tag() => Vec::new(),
+            Some(user) => tags
+                .iter()
+                .filter(|tag| !self.owns(users, user, tag, &mut BTreeSet::new()))
+                .cloned()
+                .collect(),
+            None => tags.iter().cloned().collect(),
+        };
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(TagsRefused::NotPermitted(refused))
+        }
+    }
+
+    /// Whether `user` owns `tag`. `seen` holds the tags already being
+    /// asked about, so tags that own each other in a circle end the
+    /// search instead of prolonging it.
+    fn owns<'a>(
+        &'a self,
+        users: &[PolicyUser],
+        user: &PolicyUser,
+        tag: &'a str,
+        seen: &mut BTreeSet<&'a str>,
+    ) -> bool {
+        if !seen.insert(tag) {
+            return false;
+        }
+        let tailnet = Tailnet { users, nodes: &[] };
+        let is_user = |name: &str| self.user_id(tailnet, name) == Some(user.id);
+        self.tag_owners
+            .get(tag)
+            .into_iter()
+            .flatten()
+            .any(|owner| match owner {
+                Owner::User(name) => is_user(name),
+                Owner::Group(group) => self
+                    .groups
+                    .get(group)
+                    .into_iter()
+                    .flatten()
+                    .any(|member| is_user(member)),
+                Owner::Tag(owning) => self.owns(users, user, owning, seen),
+                Owner::AutoGroup(group) => {
+                    group == "autogroup:member" || role_autogroup(group) == Some(user.role)
+                }
+            })
+    }
+
     fn user_id(&self, tailnet: Tailnet<'_>, name: &str) -> Option<u64> {
         // A name that fits two users identifies neither.
         fn only<'a>(mut matches: impl Iterator<Item = &'a PolicyUser>) -> Option<Option<u64>> {
@@ -182,6 +266,21 @@ impl Policy {
             Alias::Prefix(net) => set.add_net(*net),
             Alias::AutoGroup(AutoGroup::Member) => {
                 for node in tailnet.nodes.iter().filter(|n| !n.is_tagged()) {
+                    node.add_ips_to(&mut set);
+                }
+            }
+            Alias::AutoGroup(AutoGroup::Role(role)) => {
+                let holds = |id| {
+                    tailnet
+                        .users
+                        .iter()
+                        .any(|user| user.id == id && user.role == *role)
+                };
+                for node in tailnet
+                    .nodes
+                    .iter()
+                    .filter(|n| n.owner().is_some_and(holds))
+                {
                     node.add_ips_to(&mut set);
                 }
             }
@@ -573,6 +672,7 @@ mod tests {
             id,
             name: name.to_owned(),
             email: None,
+            role: Role::Member,
         }
     }
 
@@ -635,6 +735,7 @@ mod tests {
                 id: 2,
                 name: "bob".to_owned(),
                 email: Some("bob@example.com".to_owned()),
+                role: Role::Member,
             },
         ];
         let nodes = [
@@ -700,6 +801,7 @@ mod tests {
             id,
             name: name.to_owned(),
             email: Some("sam".to_owned()),
+            role: Role::Member,
         };
         // Two users called the same, or two with the same address.
         for users in [
@@ -718,6 +820,7 @@ mod tests {
                 id: 2,
                 name: "other".to_owned(),
                 email: Some("sam".to_owned()),
+                role: Role::Member,
             },
         ];
         let nodes = [
@@ -844,5 +947,171 @@ mod tests {
         assert!(rules[0].ip_proto.is_empty());
         assert_eq!(rules[1].ip_proto, [17]);
         assert_eq!(rules[1].dst_ports.len(), 4);
+    }
+
+    fn with_role(id: u64, name: &str, role: Role) -> PolicyUser {
+        PolicyUser {
+            role,
+            ..user(id, name)
+        }
+    }
+
+    fn tags(tags: &[&str]) -> BTreeSet<String> {
+        tags.iter().map(|t| (*t).to_owned()).collect()
+    }
+
+    const OWNERS: &str = r#"{
+        "groups": {"group:ops": ["bob@", "carol@example.com"]},
+        "tagOwners": {
+            "tag:alice":   ["alice@"],
+            "tag:ops":     ["group:ops"],
+            "tag:via-ops": ["tag:ops"],
+            "tag:deeper":  ["tag:via-ops"],
+            "tag:it":      ["autogroup:it-admin"],
+            "tag:anyone":  ["autogroup:member"],
+            "tag:nobody":  [],
+            "tag:loop-a":  ["tag:loop-b"],
+            "tag:loop-b":  ["tag:loop-a"],
+            "tag:devices": ["autogroup:tagged"],
+        },
+    }"#;
+
+    /// Which of the tags in `OWNERS` a user may hand out.
+    fn may_apply(users: &[PolicyUser], by: Option<u64>) -> Vec<String> {
+        let policy = Policy::parse(OWNERS).unwrap();
+        policy
+            .tag_owners
+            .keys()
+            .filter(|tag| policy.check_tags(users, by, &tags(&[tag])).is_ok())
+            .map(|tag| tag.strip_prefix("tag:").unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_tag_is_handed_out_only_by_its_owners() {
+        let users = [
+            user(1, "alice"),
+            user(2, "bob"),
+            PolicyUser {
+                email: Some("carol@example.com".into()),
+                ..user(3, "https://idp.example#carol")
+            },
+            with_role(4, "dave", Role::ItAdmin),
+            with_role(5, "erin", Role::Auditor),
+        ];
+        // Listed by name.
+        assert_eq!(may_apply(&users, Some(1)), ["alice", "anyone"]);
+        // Through a group, and through tags owned by a tag the group owns.
+        let through_ops = ["anyone", "deeper", "ops", "via-ops"];
+        assert_eq!(may_apply(&users, Some(2)), through_ops);
+        // A user from an identity provider is in the group by e-mail.
+        assert_eq!(may_apply(&users, Some(3)), through_ops);
+        // Through the role autogroup of exactly their role.
+        assert_eq!(may_apply(&users, Some(4)), ["anyone", "it"]);
+        assert_eq!(may_apply(&users, Some(5)), ["anyone"]);
+        // Someone who is not a user of the tailnet owns nothing, not
+        // even what every member owns.
+        assert!(may_apply(&users, Some(9)).is_empty());
+    }
+
+    #[test]
+    fn the_administrator_and_three_roles_apply_any_defined_tag() {
+        let every_tag = Policy::parse(OWNERS).unwrap().tag_owners.len();
+        assert_eq!(may_apply(&[], None).len(), every_tag);
+        for role in Role::ALL {
+            let users = [with_role(1, "zed", role)];
+            let all = may_apply(&users, Some(1)).len() == every_tag;
+            let expected = matches!(role, Role::Owner | Role::Admin | Role::NetworkAdmin);
+            assert_eq!(all, expected, "{role}");
+        }
+
+        // Defined is still required, of everyone.
+        let policy = Policy::parse(OWNERS).unwrap();
+        let users = [with_role(1, "zed", Role::Owner)];
+        for by in [None, Some(1)] {
+            assert_eq!(
+                policy.check_tags(&users, by, &tags(&["tag:alice", "tag:missing"])),
+                Err(TagsRefused::Undefined("tag:missing".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_tags_as_tailscale_does() {
+        let policy = Policy::parse(OWNERS).unwrap();
+        let users = [user(1, "alice")];
+        let err = policy
+            .check_tags(
+                &users,
+                Some(1),
+                &tags(&["tag:alice", "tag:ops", "tag:nobody"]),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "requested tags [tag:nobody tag:ops] are invalid or not permitted"
+        );
+        // No tags, nothing to refuse.
+        assert_eq!(policy.check_tags(&users, Some(1), &tags(&[])), Ok(()));
+        assert_eq!(policy.check_tags(&users, Some(9), &tags(&[])), Ok(()));
+    }
+
+    #[test]
+    fn role_autogroups_are_the_untagged_devices_of_exactly_that_role() {
+        let users = [
+            with_role(1, "owner", Role::Owner),
+            with_role(2, "admin", Role::Admin),
+            with_role(3, "netadmin", Role::NetworkAdmin),
+            user(4, "member"),
+        ];
+        let nodes = [
+            node(1, 1, &[], &[]),
+            node(2, 2, &[], &[]),
+            node(3, 3, &[], &[]),
+            node(4, 4, &[], &[]),
+            // Registered by the admin, but it belongs to its tag.
+            node(5, 2, &["tag:web"], &[]),
+        ];
+        let from = |group: &str| {
+            let rule =
+                format!(r#"{{"action": "accept", "src": ["{group}"], "dst": ["tag:web:*"]}}"#);
+            let evaluation = evaluate(&rule, &users, &nodes);
+            // Who the web server is told about.
+            peers(&evaluation, 5)
+        };
+        assert_eq!(from("autogroup:owner"), [1]);
+        // Not the Owner, and not the admin's tagged device.
+        assert_eq!(from("autogroup:admin"), [2]);
+        assert_eq!(from("autogroup:network-admin"), [3]);
+        assert_eq!(from("autogroup:it-admin"), Vec::<u64>::new());
+        assert_eq!(from("autogroup:auditor"), Vec::<u64>::new());
+        assert_eq!(from("autogroup:billing-admin"), Vec::<u64>::new());
+        // Every user is a member, whatever else they are.
+        assert_eq!(from("autogroup:member"), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn role_autogroups_are_destinations_and_reach_their_own_devices() {
+        let users = [with_role(1, "admin", Role::Admin), user(2, "member")];
+        let nodes = [
+            node(1, 1, &[], &[]),
+            node(2, 1, &[], &[]),
+            node(3, 2, &[], &[]),
+        ];
+        let evaluation = evaluate(
+            r#"{"action": "accept", "src": ["member@"], "dst": ["autogroup:admin:22"]},
+               {"action": "accept", "src": ["autogroup:admin"], "dst": ["autogroup:self:*"]}"#,
+            &users,
+            &nodes,
+        );
+        assert_eq!(peers(&evaluation, 3), [1, 2]);
+        assert_eq!(peers(&evaluation, 1), [2, 3]);
+        assert!(evaluation.filter(3).is_empty());
+        assert!(
+            Policy::parse(
+                r#"{"acls": [{"action": "accept", "src": ["autogroup:root"], "dst": ["*:*"]}]}"#
+            )
+            .is_err()
+        );
     }
 }

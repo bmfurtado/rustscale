@@ -64,7 +64,7 @@ impl Server {
             Some(u) => u,
             None => store.create_user(user).await.unwrap(),
         };
-        rustscale_auth_preauth::create_key(&**store, user.id, opts)
+        rustscale_auth_preauth::create_key(&**store, user.id, rustscale_types::Actor::Admin, opts)
             .await
             .unwrap()
             .0

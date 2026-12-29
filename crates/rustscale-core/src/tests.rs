@@ -521,9 +521,8 @@ async fn changes_wake_subscribers() {
 #[tokio::test]
 async fn ephemeral_nodes_are_removed_when_their_stream_ends() {
     let (net, _) = tailnet_with_user(|u| Grant {
-        user: u,
-        tags: BTreeSet::new(),
         ephemeral: true,
+        ..Grant::user(u)
     })
     .await;
     let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
@@ -883,7 +882,13 @@ impl PolicyEngine for WordPolicy {
         Ok(())
     }
 
-    fn check_tags(&self, _: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(
+        &self,
+        _: &Ctx,
+        _: &[User],
+        _: Actor,
+        tags: &BTreeSet<String>,
+    ) -> PluginResult<()> {
         match tags.first() {
             Some(tag) if *self.closed.lock().unwrap() => {
                 Err(PluginError::Invalid(format!("{tag} is not defined")))
@@ -1180,6 +1185,7 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
             prefix: "one".into(),
             secret_hash: [0; 32],
             user: alice,
+            created_by: Actor::Admin,
             reusable: false,
             ephemeral: false,
             tags: BTreeSet::new(),
@@ -1374,16 +1380,16 @@ async fn the_engine_never_goes_back_to_an_older_policy() {
     net.set_policy("closed").await.unwrap();
     let engine = net.policy_engine().unwrap();
     let tags = BTreeSet::from(["tag:ci".to_owned()]);
-    assert!(net.check_tags(&tags).is_err());
+    assert!(net.check_tags(Actor::Admin, &tags).await.is_err());
 
     // The first change, arriving after the second.
     net.give_engine(&net.ctx(), engine, 1, Some("open"))
         .unwrap();
-    assert!(net.check_tags(&tags).is_err());
+    assert!(net.check_tags(Actor::Admin, &tags).await.is_err());
     // A newer one is taken.
     net.give_engine(&net.ctx(), engine, 3, Some("open"))
         .unwrap();
-    assert!(net.check_tags(&tags).is_ok());
+    assert!(net.check_tags(Actor::Admin, &tags).await.is_ok());
 }
 
 /// Policy changes made at once leave the engine enforcing the one the
@@ -1410,7 +1416,7 @@ async fn policy_changes_at_once_leave_the_engine_and_the_store_agreeing() {
         }
         let stored = store.policy().await.unwrap();
         assert_eq!(
-            net.check_tags(&tags).is_err(),
+            net.check_tags(Actor::Admin, &tags).await.is_err(),
             stored.as_deref() == Some("closed"),
             "round {round}: the store holds {stored:?}"
         );
@@ -1589,6 +1595,7 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
             prefix: "one".into(),
             secret_hash: [0; 32],
             user: alice,
+            created_by: Actor::Admin,
             reusable: false,
             ephemeral: false,
             tags: BTreeSet::new(),
@@ -1730,4 +1737,31 @@ async fn a_netmap_waits_out_a_busy_store() {
     assert!(!building.is_finished());
     drop(held);
     assert_eq!(building.await.unwrap().unwrap().unwrap().node, node);
+}
+
+/// A role decides who is in the policy's role autogroups, so changing
+/// one is a change every node has to hear about.
+#[tokio::test]
+async fn changing_a_role_moves_the_generation_and_wakes_map_streams() {
+    let store = Arc::new(MemoryStore::new());
+    let net = Tailnet::new(Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>));
+    let alice = net.create_user("alice").await.unwrap();
+    assert_eq!(alice.role, Role::Member);
+    let before = store.generation().await.unwrap();
+    let mut rx = net.subscribe();
+
+    net.set_user_role(alice.id, Role::Admin).await.unwrap();
+    assert_eq!(
+        store.get_user(alice.id).await.unwrap().unwrap().role,
+        Role::Admin
+    );
+    assert!(store.generation().await.unwrap() > before);
+    assert!(rx.has_changed().unwrap());
+    rx.borrow_and_update();
+
+    // A user who does not exist changes nothing and wakes nobody.
+    let before = store.generation().await.unwrap();
+    assert!(net.set_user_role(UserId(42), Role::Admin).await.is_err());
+    assert_eq!(store.generation().await.unwrap(), before);
+    assert!(!rx.has_changed().unwrap());
 }

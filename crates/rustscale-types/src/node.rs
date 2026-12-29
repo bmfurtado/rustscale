@@ -39,6 +39,92 @@ pub struct User {
     /// (or if the provider is configured not to require that).
     pub email: Option<String>,
     pub profile_pic_url: Option<String>,
+    /// What the user may administer, and which role autogroup of the
+    /// policy they are in. Set by an administrator, never by the
+    /// identity provider.
+    #[serde(default)]
+    pub role: Role,
+}
+
+/// A user's role, with Tailscale's names and meanings.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Role {
+    Owner,
+    Admin,
+    NetworkAdmin,
+    ItAdmin,
+    BillingAdmin,
+    Auditor,
+    #[default]
+    Member,
+}
+
+impl Role {
+    pub const ALL: [Role; 7] = [
+        Role::Owner,
+        Role::Admin,
+        Role::NetworkAdmin,
+        Role::ItAdmin,
+        Role::BillingAdmin,
+        Role::Auditor,
+        Role::Member,
+    ];
+
+    /// The role as the Tailscale API and the policy's autogroups spell
+    /// it: `autogroup:<this>`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Owner => "owner",
+            Role::Admin => "admin",
+            Role::NetworkAdmin => "network-admin",
+            Role::ItAdmin => "it-admin",
+            Role::BillingAdmin => "billing-admin",
+            Role::Auditor => "auditor",
+            Role::Member => "member",
+        }
+    }
+
+    /// Whether holders may apply any tag the policy defines, without
+    /// being one of its owners.
+    pub const fn applies_any_tag(self) -> bool {
+        matches!(self, Role::Owner | Role::Admin | Role::NetworkAdmin)
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A role name that is none of [`Role::ALL`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "unknown role {0:?}: expected owner, admin, network-admin, it-admin, billing-admin, auditor or member"
+)]
+pub struct UnknownRole(pub String);
+
+impl std::str::FromStr for Role {
+    type Err = UnknownRole;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Role::ALL
+            .into_iter()
+            .find(|role| role.as_str() == s)
+            .ok_or_else(|| UnknownRole(s.to_owned()))
+    }
+}
+
+/// Who is asking for something to be done: the administrator of the
+/// server, who reaches it through the admin socket and may do anything
+/// an Owner may, or a user, judged by their role and by the policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Actor {
+    Admin,
+    User(UserId),
 }
 
 impl User {
@@ -51,6 +137,7 @@ impl User {
             display_name: None,
             email: None,
             profile_pic_url: None,
+            role: Role::Member,
         }
     }
 
@@ -165,7 +252,11 @@ pub struct AuthKey {
     pub prefix: String,
     /// SHA-256 of the secret part.
     pub secret_hash: [u8; 32],
+    /// The user the key's nodes belong to.
     pub user: UserId,
+    /// Who created the key. Its tags are theirs to hand out or not,
+    /// when it is created and each time it is used.
+    pub created_by: Actor,
     pub reusable: bool,
     pub ephemeral: bool,
     pub used: bool,
@@ -177,6 +268,18 @@ pub struct AuthKey {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[test]
+    fn roles_are_spelled_as_the_tailscale_api_spells_them() {
+        for role in Role::ALL {
+            assert_eq!(role.as_str().parse::<Role>().unwrap(), role);
+            assert_eq!(serde_json::to_string(&role).unwrap(), format!("\"{role}\""));
+        }
+        assert_eq!("network-admin".parse::<Role>().unwrap(), Role::NetworkAdmin);
+        assert!("Owner".parse::<Role>().is_err());
+        assert!("root".parse::<Role>().is_err());
+        assert_eq!(Role::default(), Role::Member);
+    }
 
     #[test]
     fn written_out_identities_stay_distinct() {

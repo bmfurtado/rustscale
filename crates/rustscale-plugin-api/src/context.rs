@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{Instant, SystemTime};
 
+use rustscale_types::Actor;
+
 use crate::{PluginResult, PolicyEngine, Store};
 
 /// Names one operation of the core in logs, across every plugin it calls.
@@ -100,17 +102,21 @@ impl<'a> StateCtx<'a> {
         self.store
     }
 
-    /// Whether a node may be given `tags` under the policy in force at
+    /// Whether `by` may give a node `tags` under the policy in force at
     /// the moment of the call; see [`PolicyEngine::check_tags`]. Without
     /// a policy engine every tag is allowed.
     ///
     /// When the store of this context is the operation's transaction,
     /// the policy cannot change before the operation finishes: the core
     /// judges the whole operation by this one.
-    pub fn check_tags(&self, tags: &BTreeSet<String>) -> PluginResult<()> {
+    pub async fn check_tags(&self, by: Actor, tags: &BTreeSet<String>) -> PluginResult<()> {
         match self.policy {
-            Some(policy) => policy.check_tags(self.base, tags),
-            None => Ok(()),
+            // No tags, nothing to ask: most registrations carry none.
+            Some(policy) if !tags.is_empty() => {
+                let users = self.store.list_users().await?;
+                policy.check_tags(self.base, &users, by, tags)
+            }
+            _ => Ok(()),
         }
     }
 }

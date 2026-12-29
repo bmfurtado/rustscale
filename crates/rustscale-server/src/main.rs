@@ -60,8 +60,17 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum UsersCommand {
-    Create { name: String },
+    Create {
+        name: String,
+    },
     List,
+    /// Give a user a role: owner, admin, network-admin, it-admin,
+    /// billing-admin, auditor or member.
+    SetRole {
+        /// The user, as the LOGIN column of `users list` shows them.
+        user: String,
+        role: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -87,6 +96,12 @@ struct CreateKey {
     /// Tag given to nodes registered with this key, e.g. `tag:server`. Repeatable.
     #[arg(long = "tag")]
     tags: Vec<String>,
+    /// Make the key on behalf of this user (a LOGIN of `users list`): it
+    /// can only carry tags the policy lets them apply, and stops working
+    /// if they lose that right. Without this the key is the
+    /// administrator's own and may carry any tag the policy defines.
+    #[arg(long = "as", value_name = "USER")]
+    created_by: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -258,6 +273,15 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
             vec![user]
         }
         UsersCommand::List => client.get("/v1/users").await?,
+        UsersCommand::SetRole { user, role } => {
+            let user: admin::User = client
+                .post("/v1/users/role", &admin::SetRole { user, role })
+                .await?;
+            if output == Output::Json {
+                return print_json(&user);
+            }
+            vec![user]
+        }
     };
     if output == Output::Json {
         return print_json(&users);
@@ -267,6 +291,8 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
         .map(|u| {
             vec![
                 u.id.to_string(),
+                u.login,
+                u.role.to_string(),
                 u.name,
                 u.email.unwrap_or_default(),
                 u.provider
@@ -277,7 +303,10 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
             ]
         })
         .collect();
-    print_table(&["ID", "NAME", "EMAIL", "ISSUER", "SUBJECT"], &rows);
+    print_table(
+        &["ID", "LOGIN", "ROLE", "NAME", "EMAIL", "ISSUER", "SUBJECT"],
+        &rows,
+    );
     Ok(())
 }
 
@@ -298,6 +327,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                 ephemeral: args.ephemeral,
                 tags: args.tags,
                 expires_in_secs,
+                created_by: args.created_by,
             };
             let key: admin::PreAuthKey = client.post("/v1/preauthkeys", &req).await?;
             if output == Output::Json {
@@ -318,6 +348,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                         k.id.to_string(),
                         k.prefix,
                         k.user,
+                        k.created_by.unwrap_or_else(|| "admin".into()),
                         yes_no(k.reusable),
                         yes_no(k.ephemeral),
                         yes_no(k.used),
@@ -331,6 +362,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                     "ID",
                     "PREFIX",
                     "USER",
+                    "CREATED BY",
                     "REUSABLE",
                     "EPHEMERAL",
                     "USED",

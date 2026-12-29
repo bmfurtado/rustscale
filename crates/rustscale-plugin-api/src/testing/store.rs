@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
-    DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, User, UserId, UserProfile,
+    Actor, DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, Role, User, UserId, UserProfile,
 };
 
 use crate::{NewAuthKey, NewNode, PluginError, Store};
@@ -37,6 +37,7 @@ pub fn new_key(user: UserId, prefix: &str) -> NewAuthKey {
         prefix: prefix.into(),
         secret_hash: [0; 32],
         user,
+        created_by: Actor::Admin,
         reusable: false,
         ephemeral: false,
         tags: BTreeSet::new(),
@@ -151,6 +152,90 @@ pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
     assert_eq!(again.profile_pic_url, None);
     assert_eq!(store.get_user(first.id).await.unwrap(), Some(again.clone()));
     assert_eq!(store.list_users().await.unwrap(), vec![again]);
+}
+
+pub async fn roles_are_set_by_hand_and_survive_logins(store: &dyn Store) {
+    let local = store.create_user("alice").await.unwrap();
+    let provider = store
+        .upsert_provider_user(profile("sub-1", "bob"))
+        .await
+        .unwrap();
+    assert_eq!((local.role, provider.role), (Role::Member, Role::Member));
+
+    for role in Role::ALL {
+        store.set_user_role(local.id, role).await.unwrap();
+        assert_eq!(store.get_user(local.id).await.unwrap().unwrap().role, role);
+    }
+    store
+        .set_user_role(provider.id, Role::NetworkAdmin)
+        .await
+        .unwrap();
+    // Logging in again refreshes the profile and leaves the role.
+    let again = store
+        .upsert_provider_user(profile("sub-1", "robert"))
+        .await
+        .unwrap();
+    assert_eq!((again.id, again.role), (provider.id, Role::NetworkAdmin));
+    assert_eq!(again.name, "robert");
+    let roles: Vec<Role> = store
+        .list_users()
+        .await
+        .unwrap()
+        .iter()
+        .map(|user| user.role)
+        .collect();
+    assert_eq!(roles, [Role::Member, Role::NetworkAdmin]);
+    let by_identity = store
+        .user_by_provider_identity(&identity("sub-1"))
+        .await
+        .unwrap();
+    assert_eq!(by_identity.unwrap().role, Role::NetworkAdmin);
+
+    assert!(matches!(
+        store.set_user_role(UserId(42), Role::Admin).await,
+        Err(PluginError::NotFound(_))
+    ));
+}
+
+pub async fn auth_keys_record_who_created_them(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let by_admin = store
+        .create_auth_key(new_key(alice.id, "aaa"))
+        .await
+        .unwrap();
+    assert_eq!(by_admin.created_by, Actor::Admin);
+    // Made by one user for another: the two are kept apart.
+    let by_bob = store
+        .create_auth_key(NewAuthKey {
+            created_by: Actor::User(bob.id),
+            ..new_key(alice.id, "bbb")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (by_bob.user, by_bob.created_by),
+        (alice.id, Actor::User(bob.id))
+    );
+    assert_eq!(
+        store.auth_key_by_prefix("bbb").await.unwrap(),
+        Some(by_bob.clone())
+    );
+    assert_eq!(
+        store.list_auth_keys().await.unwrap(),
+        vec![by_admin, by_bob]
+    );
+    // A creator has to exist.
+    assert!(matches!(
+        store
+            .create_auth_key(NewAuthKey {
+                created_by: Actor::User(UserId(42)),
+                ..new_key(alice.id, "ccc")
+            })
+            .await,
+        Err(PluginError::NotFound(_))
+    ));
+    assert_eq!(store.auth_key_by_prefix("ccc").await.unwrap(), None);
 }
 
 pub async fn names_shared_by_provider_users_are_ambiguous(store: &dyn Store) {

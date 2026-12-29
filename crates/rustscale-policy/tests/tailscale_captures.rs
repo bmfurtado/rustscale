@@ -156,6 +156,7 @@ fn tailnet(capture: &Capture) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeMap<Str
             id: user.id,
             name: user.name.clone(),
             email: Some(user.email.clone()),
+            role: rustscale_types::Role::Member,
         })
         .collect();
 

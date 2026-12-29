@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rustscale_plugin_api::{Ctx, PluginError, PluginResult, PolicyEngine, TailnetView};
-use rustscale_types::{FilterRule, NodeId};
+use rustscale_types::{Actor, FilterRule, NodeId, User};
 
 use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Tailnet};
 
@@ -19,21 +19,7 @@ struct Snapshot {
 impl Snapshot {
     fn of(view: TailnetView<'_>) -> Self {
         Self {
-            users: view
-                .users
-                .iter()
-                // A policy names a local user by name and a user from an
-                // identity provider by email, or by issuer and subject
-                // written out; never by a name they picked there.
-                .map(|user| PolicyUser {
-                    id: user.id.0,
-                    name: match &user.provider {
-                        Some(identity) => identity.to_string(),
-                        None => user.name.clone(),
-                    },
-                    email: user.email.clone(),
-                })
-                .collect(),
+            users: policy_users(view.users),
             nodes: view
                 .nodes
                 .iter()
@@ -54,6 +40,24 @@ impl Snapshot {
                 .collect(),
         }
     }
+}
+
+/// A policy names a local user by name and a user from an identity
+/// provider by email, or by issuer and subject written out; never by a
+/// name they picked there.
+fn policy_users(users: &[User]) -> Vec<PolicyUser> {
+    users
+        .iter()
+        .map(|user| PolicyUser {
+            id: user.id.0,
+            name: match &user.provider {
+                Some(identity) => identity.to_string(),
+                None => user.name.clone(),
+            },
+            email: user.email.clone(),
+            role: user.role,
+        })
+        .collect()
 }
 
 /// An evaluation and what it was computed from.
@@ -154,7 +158,13 @@ impl PolicyEngine for AclPolicyEngine {
         Ok(())
     }
 
-    fn check_tags(&self, _ctx: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(
+        &self,
+        _ctx: &Ctx,
+        users: &[User],
+        by: Actor,
+        tags: &BTreeSet<String>,
+    ) -> PluginResult<()> {
         // Without a policy nothing defines tags, so nothing refuses one.
         let Some(policy) = self
             .policy
@@ -164,15 +174,13 @@ impl PolicyEngine for AclPolicyEngine {
         else {
             return Ok(());
         };
-        match tags
-            .iter()
-            .find(|tag| !policy.tag_owners.contains_key(*tag))
-        {
-            Some(tag) => Err(PluginError::Invalid(format!(
-                "{tag} is not defined in the policy's tagOwners"
-            ))),
-            None => Ok(()),
-        }
+        let by = match by {
+            Actor::Admin => None,
+            Actor::User(id) => Some(id.0),
+        };
+        policy
+            .check_tags(&policy_users(users), by, tags)
+            .map_err(|e| PluginError::Invalid(e.to_string()))
     }
 
     fn filter_for(
@@ -328,13 +336,19 @@ mod tests {
         };
         let engine = AclPolicyEngine::with_default(DefaultPolicy::DenyAll);
         // No policy defines tags, so none is refused, whatever the default.
-        engine.check_tags(&ctx(), &tags(&["tag:anything"])).unwrap();
+        engine
+            .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:anything"]))
+            .unwrap();
 
         engine.set_policy(&ctx(), Some(POLICY)).unwrap();
-        engine.check_tags(&ctx(), &tags(&[])).unwrap();
-        engine.check_tags(&ctx(), &tags(&["tag:web"])).unwrap();
+        engine
+            .check_tags(&ctx(), &[], Actor::Admin, &tags(&[]))
+            .unwrap();
+        engine
+            .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:web"]))
+            .unwrap();
         let err = engine
-            .check_tags(&ctx(), &tags(&["tag:web", "tag:db"]))
+            .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:web", "tag:db"]))
             .unwrap_err();
         assert!(
             matches!(&err, PluginError::Invalid(m) if m == "tag:db is not defined in the policy's tagOwners"),
@@ -345,8 +359,58 @@ mod tests {
         engine
             .set_policy(&ctx(), Some(r#"{"tagOwners": {"tag:db": []}, "acls": []}"#))
             .unwrap();
-        engine.check_tags(&ctx(), &tags(&["tag:db"])).unwrap();
-        assert!(engine.check_tags(&ctx(), &tags(&["tag:web"])).is_err());
+        engine
+            .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:db"]))
+            .unwrap();
+        assert!(
+            engine
+                .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:web"]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tags_are_checked_against_who_asks_and_their_role_today() {
+        use rustscale_types::Role;
+
+        let engine = AclPolicyEngine::new();
+        let web = BTreeSet::from(["tag:web".to_owned()]);
+        let mut users = users();
+        let (alice, bob) = (Actor::User(UserId(1)), Actor::User(UserId(2)));
+        let ask = |users: &[User], by| engine.check_tags(&ctx(), users, by, &web);
+
+        // Without a policy nobody is refused anything.
+        ask(&users, bob).unwrap();
+
+        // `POLICY` gives the tag to alice alone.
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
+        ask(&users, Actor::Admin).unwrap();
+        ask(&users, alice).unwrap();
+        let err = ask(&users, bob).unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Invalid(m) if m == "requested tags [tag:web] are invalid or not permitted"),
+            "{err}"
+        );
+        // A user who no longer exists hands out nothing.
+        assert!(ask(&users[1..], alice).is_err());
+
+        // A role that applies any tag does, for as long as it is held.
+        users[1].role = Role::NetworkAdmin;
+        ask(&users, bob).unwrap();
+        users[1].role = Role::ItAdmin;
+        assert!(ask(&users, bob).is_err());
+
+        // A user from an identity provider owns what names their e-mail,
+        // never what names the name they chose there.
+        let mut posing = User::local(UserId(3), "alice");
+        posing.provider = Some(rustscale_types::ProviderIdentity::new(
+            "https://idp.example",
+            "sub-3",
+        ));
+        posing.email = Some("mallory@example.com".into());
+        users.push(posing);
+        assert!(ask(&users, Actor::User(UserId(3))).is_err());
+        ask(&users, alice).unwrap();
     }
 
     #[test]

@@ -22,7 +22,9 @@ use rustscale_plugin_api::{
     InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
     RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, Transaction,
 };
-use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId};
+use rustscale_types::{
+    Actor, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
+};
 use tokio::sync::watch;
 
 pub use dns::DnsConfig;
@@ -475,13 +477,14 @@ impl Tailnet {
             }
             Some(AuthDecision::NotHandled) | None => return Ok(Registered::NeedsLogin),
         };
-        // The policy may have changed since the credential was issued.
-        // Refusing here undoes what the provider wrote: a single-use key
-        // is not used up.
-        match self.check_tags_in(ctx, &grant.tags) {
+        // The policy, or the standing of whoever the tags come from, may
+        // have changed since the credential was issued. Refusing here
+        // undoes what the provider wrote: a single-use key is not used up.
+        let asked = StateCtx::new(ctx, state, self.plugins.policy.as_deref());
+        match asked.check_tags(grant.tags_by, &grant.tags).await {
             Ok(()) => {}
-            Err(CoreError::Plugin(PluginError::Invalid(reason))) => return refused(reason),
-            Err(e) => return Err(e),
+            Err(PluginError::Invalid(reason)) => return refused(reason),
+            Err(e) => return Err(e.into()),
         }
 
         // Nodes admitted by a credential do not expire: a pre-auth key is
@@ -707,6 +710,20 @@ impl Tailnet {
         commit_change(tx).await?;
         self.notify_changed();
         Ok(user)
+    }
+
+    /// Give a user a role. Roles decide who is in the policy's role
+    /// autogroups, so nodes are told.
+    pub async fn set_user_role(&self, user: UserId, role: Role) -> CoreResult<()> {
+        let tx = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            tx.set_user_role(user, role).await?;
+            Ok(tx)
+        })
+        .await?;
+        commit_change(tx).await?;
+        self.notify_changed();
+        Ok(())
     }
 
     /// What `user` is known by to peers and in listings; see
@@ -982,17 +999,13 @@ impl Tailnet {
         Ok(self.policy_engine()?.check(&self.ctx(), text)?)
     }
 
-    /// Whether the policy in force lets a node carry `tags`. Without a
-    /// policy engine nothing restricts tags.
-    pub fn check_tags(&self, tags: &BTreeSet<String>) -> CoreResult<()> {
-        self.check_tags_in(&self.ctx(), tags)
-    }
-
-    fn check_tags_in(&self, ctx: &Ctx, tags: &BTreeSet<String>) -> CoreResult<()> {
-        match &self.plugins.policy {
-            Some(engine) => Ok(engine.check_tags(ctx, tags)?),
-            None => Ok(()),
-        }
+    /// Whether the policy in force lets `by` give a node `tags`. Without
+    /// a policy engine nothing restricts tags.
+    pub async fn check_tags(&self, by: Actor, tags: &BTreeSet<String>) -> CoreResult<()> {
+        let ctx = self.ctx();
+        let store = self.store();
+        let asked = StateCtx::new(&ctx, store, self.plugins.policy.as_deref());
+        Ok(asked.check_tags(by, tags).await?)
     }
 
     /// Replaces the policy and has every connected node told what it now
