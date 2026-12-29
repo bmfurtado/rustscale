@@ -65,6 +65,11 @@ pub struct CreateUser {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameUser {
+    pub new_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub id: u64,
@@ -155,6 +160,7 @@ impl From<PluginError> for ApiError {
         let status = match e {
             PluginError::NotFound(_) => StatusCode::NOT_FOUND,
             PluginError::Conflict(_) => StatusCode::CONFLICT,
+            PluginError::Invalid(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         ApiError(status, e.to_string())
@@ -166,6 +172,8 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/users", get(list_users).post(create_user))
+        .route("/v1/users/{id}", delete(delete_user))
+        .route("/v1/users/{id}/rename", post(rename_user))
         .route("/v1/preauthkeys", get(list_keys).post(create_key))
         .route("/v1/preauthkeys/{id}", delete(delete_key))
         .route("/v1/preauthkeys/{id}/expire", post(expire_key))
@@ -213,15 +221,52 @@ async fn create_user(
     State(state): State<AppState>,
     Json(req): Json<CreateUser>,
 ) -> ApiResult<User> {
-    let name = req.name.trim();
+    let name = user_name(&req.name)?;
+    let user = state.tailnet.create_user(name).await.map_err(core_error)?;
+    Ok(Json(user.into()))
+}
+
+/// A user name as an administrator typed it, without the space around it.
+fn user_name(typed: &str) -> Result<&str, ApiError> {
+    let name = typed.trim();
     if name.is_empty() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "user name must not be empty".into(),
         ));
     }
-    let user = state.tailnet.create_user(name).await.map_err(core_error)?;
+    Ok(name)
+}
+
+/// Rename a local user. A user from an identity provider is named by the
+/// provider, and is refused.
+async fn rename_user(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<RenameUser>,
+) -> ApiResult<User> {
+    let name = user_name(&req.new_name)?;
+    let user = state
+        .tailnet
+        .rename_user(rustscale_types::UserId(id), name)
+        .await
+        .map_err(core_error)?;
     Ok(Json(user.into()))
+}
+
+/// Remove a user who has no nodes, with their pre-auth keys.
+async fn delete_user(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+) -> Result<StatusCode, ApiError> {
+    match state.tailnet.delete_user(rustscale_types::UserId(id)).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no user with id {id}"),
+        )),
+        Err(e) => Err(core_error(e)),
+    }
 }
 
 async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<User>> {

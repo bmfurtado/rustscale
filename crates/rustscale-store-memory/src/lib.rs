@@ -33,6 +33,8 @@ struct State {
 
 type Gate = tokio::sync::Mutex<()>;
 
+const PROVIDER_NAMES: &str = "a user from an identity provider is named by the provider";
+
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     /// The committed state, or for a transaction its working copy.
@@ -186,6 +188,37 @@ impl Store for MemoryStore {
 
     async fn list_users(&self) -> PluginResult<Vec<User>> {
         Ok(self.lock().await.users.values().cloned().collect())
+    }
+
+    async fn rename_user(&self, id: UserId, name: &str) -> PluginResult<User> {
+        let mut s = self.lock().await;
+        let taken = s
+            .users
+            .values()
+            .any(|u| u.id != id && u.provider.is_none() && u.name == name);
+        let user = s
+            .users
+            .get_mut(&id)
+            .ok_or_else(|| PluginError::NotFound(format!("user {}", id.0)))?;
+        if user.provider.is_some() {
+            return Err(PluginError::Invalid(PROVIDER_NAMES.into()));
+        }
+        if taken {
+            return Err(PluginError::Conflict(format!("user {name:?} exists")));
+        }
+        name.clone_into(&mut user.name);
+        Ok(user.clone())
+    }
+
+    async fn delete_user(&self, id: UserId) -> PluginResult<bool> {
+        let mut s = self.lock().await;
+        if s.nodes.values().any(|n| n.user == id) || s.auth_keys.values().any(|k| k.user == id) {
+            return Err(PluginError::Conflict(format!(
+                "user {} still has nodes or pre-auth keys",
+                id.0
+            )));
+        }
+        Ok(s.users.remove(&id).is_some())
     }
 
     async fn create_node(&self, new: NewNode) -> PluginResult<Node> {
@@ -425,6 +458,11 @@ mod tests {
     #[tokio::test]
     async fn users_get_sequential_ids_and_unique_names() {
         suite::users_get_sequential_ids_and_unique_names(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn users_are_renamed_and_deleted() {
+        suite::users_are_renamed_and_deleted(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

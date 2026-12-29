@@ -652,6 +652,55 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn rename_user(&self, id: UserId, name: &str) -> PluginResult<User> {
+        let name = name.to_owned();
+        self.with(move |conn| {
+            let renamed = conn.query_row(
+                &format!(
+                    "UPDATE users SET name = ?2 WHERE id = ?1 AND issuer IS NULL \
+                     RETURNING {USER_COLUMNS}"
+                ),
+                params![id.0 as i64, name],
+                user_from,
+            );
+            match renamed.optional() {
+                Ok(Some(user)) => Ok(user),
+                Ok(None) if user_exists(conn, id)? => Err(PluginError::Invalid(
+                    "a user from an identity provider is named by the provider".into(),
+                )),
+                Ok(None) => Err(PluginError::NotFound(format!("user {}", id.0))),
+                Err(e) if is_unique_violation(&e) => {
+                    Err(PluginError::Conflict(format!("user {name:?} exists")))
+                }
+                Err(e) => Err(backend(e)),
+            }
+        })
+        .await
+    }
+
+    async fn delete_user(&self, id: UserId) -> PluginResult<bool> {
+        self.with(move |conn| {
+            // One statement, so nothing can come to belong to the user
+            // between the check and the removal.
+            let deleted = conn
+                .execute(
+                    "DELETE FROM users WHERE id = ?1 \
+                     AND NOT EXISTS (SELECT 1 FROM nodes WHERE user_id = ?1) \
+                     AND NOT EXISTS (SELECT 1 FROM auth_keys WHERE user_id = ?1)",
+                    [id.0 as i64],
+                )
+                .map_err(backend)?;
+            if deleted == 0 && user_exists(conn, id)? {
+                return Err(PluginError::Conflict(format!(
+                    "user {} still has nodes or pre-auth keys",
+                    id.0
+                )));
+            }
+            Ok(deleted > 0)
+        })
+        .await
+    }
+
     async fn create_node(&self, new: NewNode) -> PluginResult<Node> {
         self.with(move |conn| {
             let c = NodeColumns::encode(&new)?;
