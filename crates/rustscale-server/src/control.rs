@@ -535,7 +535,6 @@ async fn map(
                         break;
                     }
                     match tailnet.netmap(node.id).await {
-                        Ok(Some(netmap)) if last_sent.as_ref() == Some(&netmap) => continue,
                         Ok(Some(netmap)) => {
                             let whole = map_response(&netmap, None, &server_url);
                             let (response, kind) = match (&last_sent, &sent_whole) {
@@ -853,7 +852,7 @@ fn display_name(user: &rustscale_types::User) -> &str {
     user.display_name.as_deref().unwrap_or(&user.name)
 }
 
-/// When the next key in this map expires: the map has to be rebuilt
+/// When the next key in this map expires: the map has to be sent again
 /// then, even if nothing else changes, to cut the expired node off.
 fn next_key_expiry(netmap: &NetMap) -> Option<SystemTime> {
     let now = SystemTime::now();

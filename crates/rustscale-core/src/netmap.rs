@@ -150,13 +150,17 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     let node = as_told(&node);
 
     // A node whose key expired is cut off until it logs in again: it is
-    // told about nobody, and nobody is told about it.
+    // told about nobody. Its peers go on being told about it, with the
+    // expiry that makes their clients stop talking to it, so that it
+    // shows as expired rather than vanishing; it is never online to them.
     let self_expired = crate::key_expired(&node, now);
     let peers: Vec<(Node, bool)> = nodes
         .iter()
-        .filter(|n| n.id != id && visible.contains(&n.id))
-        .filter(|n| !self_expired && !crate::key_expired(n, now))
-        .map(|n| (as_told(n), tailnet.is_online(n.id)))
+        .filter(|n| !self_expired && n.id != id && visible.contains(&n.id))
+        .map(|n| {
+            let online = !crate::key_expired(n, now) && tailnet.is_online(n.id);
+            (as_told(n), online)
+        })
         .collect();
 
     serving.retain(|served_by, routes| {

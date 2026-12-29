@@ -1527,12 +1527,18 @@ async fn a_node_whose_key_expires_is_cut_off_while_connected() {
         saw_peer = map["Peers"].as_array().is_some_and(|p| p.len() == 1);
     }
 
-    // Nothing else changes; the expiry alone must produce new maps.
+    // Nothing else changes; the expiry alone must produce new maps. The
+    // peer goes on being told about the node, as expired and offline
+    // though its stream is still open.
     loop {
         let map = peer.next().await.unwrap();
-        if map["PeersRemoved"] == json!([node.id.0]) {
+        let listed = &map["Peers"][0];
+        assert_eq!(listed["ID"], node.id.0, "{map}");
+        if listed["Expired"] == true {
+            assert_eq!(listed["Online"], false, "{map}");
             break;
         }
+        assert!(listed.get("Expired").is_none(), "{map}");
     }
     loop {
         let map = own.next().await.unwrap();
@@ -1547,6 +1553,39 @@ async fn a_node_whose_key_expires_is_cut_off_while_connected() {
     let res = again.register(1, "a", None).await;
     assert_eq!(res["MachineAuthorized"], false);
     assert!(!res["AuthURL"].as_str().unwrap().is_empty());
+}
+
+/// A key that runs out changes nothing stored, and for a node that is
+/// not connected nothing else about it changes either. Its peers are
+/// still told.
+#[tokio::test]
+async fn a_node_whose_key_expires_while_it_is_away_is_shown_expired_to_its_peer() {
+    let server = server().await;
+    let key = server.auth_key("bob", Default::default()).await;
+    let mut a = server.connect(1).await;
+    let mut b = server.connect(2).await;
+    assert_eq!(
+        b.register(2, "b", Some(&key)).await["MachineAuthorized"],
+        true
+    );
+    let res = a.register(1, "a", None).await;
+    let id = registration_of(&res["AuthURL"]);
+    let mut short = alice();
+    short.key_expiry = Some(std::time::SystemTime::now() + Duration::from_secs(2));
+    let login = rustscale_core::Approval::Login(short);
+    let tailnet = &server.state.tailnet;
+    let (node, _) = tailnet.complete_registration(&id, login).await.unwrap();
+
+    let mut peer = b.map_stream(2, "").await;
+    loop {
+        let map = peer.next().await.unwrap();
+        let listed = &map["Peers"][0];
+        assert_eq!(listed["ID"], node.id.0, "{map}");
+        assert_eq!(listed["Online"], false, "{map}");
+        if listed["Expired"] == true {
+            break;
+        }
+    }
 }
 
 #[test]
