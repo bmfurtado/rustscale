@@ -169,6 +169,11 @@ impl RustscaleProcess {
         }
     }
 
+    /// `rustscale nodes expire`: end the login of node `id` now.
+    pub fn expire_node(&self, id: u64) -> anyhow::Result<serde_json::Value> {
+        self.admin(&["nodes", "expire", &id.to_string()])
+    }
+
     /// Replace the policy with `text` through `rustscale policy set`.
     pub fn set_policy(&self, text: &str) -> anyhow::Result<()> {
         let file = self.config_path.with_file_name("policy.hujson");

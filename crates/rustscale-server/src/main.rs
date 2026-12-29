@@ -175,6 +175,18 @@ enum NodesCommand {
     Delete {
         id: u64,
     },
+    /// End a node's login: it is kept, cut off from the others, until
+    /// someone logs in on it again. With `--expiry` the login ends at
+    /// that time instead of now, and `--disable` lets it last for good.
+    Expire {
+        id: u64,
+        /// When the login ends, in RFC 3339, e.g. `2030-01-31T10:00:00Z`.
+        #[arg(short, long, conflicts_with = "disable")]
+        expiry: Option<String>,
+        /// The node's key never expires.
+        #[arg(short, long)]
+        disable: bool,
+    },
     /// Approve a node waiting at its login URL and assign it to a user.
     Register {
         /// User the node will belong to.
@@ -272,7 +284,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
     let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
@@ -299,6 +311,23 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())
+}
+
+/// Waits until the server is asked to stop: Ctrl-C in a terminal, or the
+/// SIGTERM that `docker stop` and systemd send. The server runs as the first
+/// process of its container, where a SIGTERM nobody listens for does nothing.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let interrupt = tokio::signal::ctrl_c();
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => tokio::select! {
+            _ = interrupt => {}
+            _ = terminate.recv() => {}
+        },
+        Err(_) => {
+            let _ = interrupt.await;
+        }
+    }
 }
 
 /// The admin socket to use: `--socket`, else the config file's, else the default.
@@ -535,6 +564,26 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 println!("node {id} deleted");
             }
         }
+        NodesCommand::Expire {
+            id,
+            expiry,
+            disable,
+        } => {
+            let node: admin::Node = client
+                .post(
+                    &format!("/v1/nodes/{id}/expire"),
+                    &admin::ExpireNode { expiry, disable },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            match node.key_expiry {
+                Some(_) if node.expired => println!("node {id} ({}) expired", node.hostname),
+                Some(at) => println!("node {id} ({}) expires at {at}", node.hostname),
+                None => println!("node {id} ({}) never expires", node.hostname),
+            }
+        }
         NodesCommand::Register { user, key } => {
             let node: admin::Node = client
                 .post("/v1/nodes/register", &admin::RegisterNode { user, key })
@@ -561,7 +610,11 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         n.ipv6.unwrap_or_default(),
                         yes_no(n.online),
                         yes_no(n.ephemeral),
-                        n.key_expiry.unwrap_or_else(|| "never".into()),
+                        match n.key_expiry {
+                            Some(_) if n.expired => "expired".into(),
+                            Some(at) => at,
+                            None => "never".into(),
+                        },
                         n.tags.join(","),
                     ]
                 })
