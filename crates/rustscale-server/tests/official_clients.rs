@@ -294,6 +294,59 @@ fn login_names(node: &TailscaleNode) -> Vec<String> {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn clients_show_the_profile_a_user_was_created_with() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    let picture = "https://example.com/alice.png";
+    let created = server
+        .admin(&[
+            "users",
+            "create",
+            "alice",
+            "--display-name",
+            "Alice Example",
+            "--picture-url",
+            picture,
+        ])
+        .unwrap();
+    assert_eq!(created["display_name"], "Alice Example");
+    server.create_user("bob").unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &server.create_auth_key("alice", &[]).unwrap());
+    join(&server, &b, &server.create_auth_key("bob", &[]).unwrap());
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    // The login is the name; the display name and picture are the ones
+    // given, to the user's own client and to a peer's.
+    assert_eq!(
+        a.account().unwrap(),
+        ("alice".to_owned(), "Alice Example".to_owned())
+    );
+    let status = b.status().unwrap();
+    let users = status["User"].as_object().unwrap();
+    let alice = users.values().find(|u| u["LoginName"] == "alice").unwrap();
+    assert_eq!(alice["DisplayName"], "Alice Example");
+    assert_eq!(alice["ProfilePicURL"], picture);
+    // A user created with a name only is shown by it.
+    assert_eq!(b.account().unwrap(), ("bob".to_owned(), "bob".to_owned()));
+
+    let named = |filter: &[&str]| {
+        let mut args = vec!["users", "list"];
+        args.extend_from_slice(filter);
+        let users = server.admin(&args).unwrap();
+        let names = users.as_array().unwrap().iter().map(|u| u["name"].clone());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(named(&[]), ["alice", "bob"]);
+    assert_eq!(named(&["--name", "bob"]), ["bob"]);
+    assert_eq!(named(&["--identifier", "2"]), ["bob"]);
+    assert!(named(&["--name", "bob", "--identifier", "1"]).is_empty());
+    assert!(named(&["--email", "alice@example.com"]).is_empty());
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed() {
     require_docker!();
     let (net, _relay, server) = setup();

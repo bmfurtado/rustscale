@@ -373,6 +373,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_users_create_with_a_profile_and_list_filtered() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let full = json!({
+            "name": "alice",
+            "display_name": " Alice Example ",
+            "picture_url": "https://example.com/alice.png",
+        });
+        let (status, alice) = call(&app, "POST", "/v1/users", Some(full)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            alice,
+            json!({
+                "id": 1,
+                "name": "alice",
+                "display_name": "Alice Example",
+                "picture_url": "https://example.com/alice.png",
+            })
+        );
+        let (_, bob) = call(&app, "POST", "/v1/users", Some(json!({"name": "bob"}))).await;
+        assert_eq!(bob, json!({"id": 2, "name": "bob"}));
+        // Refused, and no user is left behind.
+        for bad in [
+            json!({"name": "carol", "display_name": ""}),
+            json!({"name": "carol", "picture_url": " "}),
+            json!({"name": "carol", "picture_url": "javascript:alert(1)"}),
+            json!({"name": "carol", "picture_url": "example.com/carol.png"}),
+        ] {
+            let (status, body) = call(&app, "POST", "/v1/users", Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        }
+        // A user from an identity provider, who has an address.
+        let dave = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1"),
+            name: "dave".into(),
+            display_name: None,
+            email: Some("dave@example.com".into()),
+            profile_pic_url: None,
+        };
+        let store = &state.tailnet.plugins().store;
+        store.upsert_provider_user(dave).await.unwrap();
+
+        let list = |query: &str| {
+            let (app, path) = (app.clone(), format!("/v1/users{query}"));
+            async move {
+                let (_, users) = call(&app, "GET", &path, None).await;
+                let ids = users.as_array().unwrap().iter().map(|u| u["id"].clone());
+                ids.collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(list("").await, [1, 2, 3]);
+        assert_eq!(list("?").await, [1, 2, 3]);
+        assert_eq!(list("?id=2").await, [2]);
+        assert_eq!(list("?name=alice").await, [1]);
+        assert_eq!(list("?email=dave%40example.com").await, [3]);
+        assert!(
+            list("?name=alice&email=dave%40example.com")
+                .await
+                .is_empty()
+        );
+        assert!(list("?name=carol").await.is_empty());
+        assert!(list("?email=dave").await.is_empty());
+    }
+
+    #[tokio::test]
     async fn admin_users_rename_and_destroy() {
         let state = state().await;
         let app = admin_router(state.clone());
@@ -908,6 +973,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_nodes_list_by_user_and_backfill() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let opts = rustscale_auth_preauth::KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, opts)
+            .await
+            .unwrap();
+        for (machine, hostname) in [(1, "laptop"), (2, "phone")] {
+            let input = rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+                hostname: hostname.into(),
+                hostinfo: None,
+                auth_key: Some(key.clone()),
+                expiry: None,
+                followup: None,
+            };
+            state.tailnet.register(input).await.unwrap();
+        }
+        let post = |path: &str, body: Value| {
+            let (app, path) = (app.clone(), path.to_owned());
+            async move { call(&app, "POST", &path, Some(body)).await }
+        };
+
+        // A listing can be narrowed to one user's nodes.
+        store.create_user("bob & co").await.unwrap();
+        let (_, nodes) = call(&app, "GET", "/v1/nodes?user=alice", None).await;
+        assert_eq!(nodes.as_array().unwrap().len(), 2);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes?user=bob%20%26%20co", None).await;
+        assert_eq!(nodes, json!([]));
+        let (_, nodes) = call(&app, "GET", "/v1/nodes?user=nobody", None).await;
+        assert_eq!(nodes, json!([]));
+
+        // Nothing lacks an address, then one node does.
+        let (status, done) = post("/v1/nodes/backfillips", json!(null)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(done, json!({"changes": []}));
+        let mut phone = store
+            .get_node(rustscale_types::NodeId(2))
+            .await
+            .unwrap()
+            .unwrap();
+        phone.ipv6 = None;
+        store.update_node(phone).await.unwrap();
+        store.bump_generation().await.unwrap();
+        let (_, done) = post("/v1/nodes/backfillips", json!(null)).await;
+        assert_eq!(
+            done,
+            json!({"changes": ["assigned IPv6 fd7a:115c:a1e0::2 to node 2 (phone)"]})
+        );
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[1]["ipv6"], "fd7a:115c:a1e0::2");
+        assert_eq!(nodes[1]["ipv4"], "100.64.0.2");
+    }
+
+    #[tokio::test]
     async fn admin_routes_are_approved_and_listed() {
         let state = state().await;
         let app = admin_router(state.clone());
@@ -1362,11 +1488,14 @@ mod tests {
                 "/v1/users",
                 &admin::CreateUser {
                     name: "alice".into(),
+                    display_name: Some("Alice".into()),
+                    picture_url: None,
                 },
             )
             .await
             .unwrap();
         assert_eq!(user.name, "alice");
+        assert_eq!(user.display_name.as_deref(), Some("Alice"));
         let users: Vec<admin::User> = client.get("/v1/users").await.unwrap();
         assert_eq!(users, vec![user]);
         let err = client.delete("/v1/nodes/42").await.unwrap_err();

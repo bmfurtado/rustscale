@@ -20,8 +20,9 @@ use std::time::{Duration, SystemTime};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
-    InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
-    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, TailnetView, Transaction,
+    InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
+    PostureProvider, RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, TailnetView,
+    Transaction,
 };
 use rustscale_types::{
     AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
@@ -849,12 +850,16 @@ impl Tailnet {
         Ok(Some(node))
     }
 
-    /// Create a local user. A new user can change what others are
-    /// known by (see [`User::login_name`]), so nodes are told.
-    pub async fn create_user(&self, name: &str) -> CoreResult<User> {
+    /// Create a local user, described by `profile`. A new user can change
+    /// what others are known by (see [`User::login_name`]), so nodes are
+    /// told.
+    pub async fn create_user(&self, name: &str, profile: LocalProfile) -> CoreResult<User> {
         let (tx, user) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
-            let user = tx.create_user(name).await?;
+            let mut user = tx.create_user(name).await?;
+            if profile != LocalProfile::default() {
+                user = tx.set_user_profile(user.id, profile).await?;
+            }
             Ok((tx, user))
         })
         .await?;
@@ -1125,6 +1130,45 @@ impl Tailnet {
         tracing::info!(node = node.0, "node deleted");
         self.notify_changed();
         Ok(true)
+    }
+
+    /// Give every node that lacks an IPv4 or an IPv6 address the next
+    /// free one, as a node gets when it registers. Addresses nodes
+    /// already have are left alone. Returns one line per address given.
+    pub async fn backfill_addresses(&self) -> CoreResult<Vec<String>> {
+        let config = &self.inner.config;
+        let (tx, changes) = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let mut nodes = tx.list_nodes().await?;
+            let mut changes = Vec::new();
+            for at in 0..nodes.len() {
+                let (id, hostname) = (nodes[at].id.0, nodes[at].hostname.clone());
+                let before = changes.len();
+                if nodes[at].ipv4.is_none() {
+                    let ip = ipalloc::next_v4(config.ipv4_prefix, &nodes)
+                        .ok_or(CoreError::AddressesExhausted)?;
+                    nodes[at].ipv4 = Some(ip);
+                    changes.push(format!("assigned IPv4 {ip} to node {id} ({hostname})"));
+                }
+                if nodes[at].ipv6.is_none() {
+                    let ip = ipalloc::next_v6(config.ipv6_prefix, &nodes)
+                        .ok_or(CoreError::AddressesExhausted)?;
+                    nodes[at].ipv6 = Some(ip);
+                    changes.push(format!("assigned IPv6 {ip} to node {id} ({hostname})"));
+                }
+                if changes.len() > before {
+                    tx.update_node(nodes[at].clone()).await?;
+                }
+            }
+            Ok((tx, changes))
+        })
+        .await?;
+        if !changes.is_empty() {
+            commit_change(tx).await?;
+            tracing::info!(addresses = changes.len(), "addresses backfilled");
+            self.notify_changed();
+        }
+        Ok(changes)
     }
 
     /// Mark a node connected for as long as the returned guard lives.
