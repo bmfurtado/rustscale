@@ -49,6 +49,16 @@ rustscale is stricter than Headscale:
   be announced (below), so the config does not get to say it by
   accident.
 
+- **A record's name is not given to a node.** Clients answer a name
+  that a record and a node share with the addresses of both, and users
+  choose their devices' hostnames, so a device named after a record
+  would receive part of what was meant for it. A record directly under
+  the base domain therefore uses up its label like a node does: a
+  device calling itself `grafana` becomes `grafana-1`. Headscale does
+  not do this. A node that had the name before the record keeps it,
+  since names do not move on their own; the administrator who adds
+  such a record renames the device or picks another name.
+
 The global nameservers replace a device's own unless
 `override_local_dns = false`, as in Headscale. The base domain stays the
 first search domain.

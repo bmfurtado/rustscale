@@ -685,6 +685,21 @@ fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
         resolve("web.rustscale.internal"),
         [web.ipv4().unwrap().as_str()]
     );
+
+    // A device that calls itself what a record is called does not get
+    // the record's name, and so none of what is sent to it.
+    let impostor = TailscaleNode::start(&net, "grafana").unwrap();
+    join(&server, &impostor, &key);
+    laptop.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    assert_eq!(
+        impostor.status().unwrap()["Self"]["DNSName"],
+        "grafana-1.rustscale.internal."
+    );
+    assert_eq!(resolve("grafana.rustscale.internal"), ["100.64.0.9"]);
+    assert_eq!(
+        resolve("grafana-1.rustscale.internal"),
+        [impostor.ipv4().unwrap().as_str()]
+    );
 }
 
 #[test]

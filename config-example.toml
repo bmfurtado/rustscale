@@ -43,8 +43,9 @@ base_domain = "rustscale.internal"
 # search_domains = ["corp.example.com"]
 # Address records clients answer themselves, wherever MagicDNS or the
 # nameservers below make the client the device's resolver. `type` is
-# "A" or "AAAA" and may be left out. A name may have several records;
-# give none the name of a node.
+# "A" or "AAAA" and may be left out. A name may have several records.
+# A device that later calls itself `grafana` is named `grafana-1`; give
+# no record the name a node already has, or lookups get both addresses.
 # extra_records = [
 #     { name = "grafana.rustscale.internal", type = "A", value = "100.64.0.9" },
 # ]

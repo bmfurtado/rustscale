@@ -130,21 +130,29 @@ pub(crate) fn sanitize_hostname(raw: &str) -> String {
     }
 }
 
-/// The name a node with `hostname` gets: the hostname itself if no node
-/// other than `own` has it, otherwise the hostname with the lowest free
-/// `-1`, `-2`, ... appended, as Tailscale names a second `laptop`
-/// `laptop-1`. A node that already holds a name of that form keeps it.
-pub(crate) fn given_name_for(hostname: &str, own: Option<&Node>, nodes: &[Node]) -> String {
+/// The name a node with `hostname` gets: the hostname itself if it is
+/// free, otherwise the hostname with the lowest free `-1`, `-2`, ...
+/// appended, as Tailscale names a second `laptop` `laptop-1`. A name is
+/// free if no node other than `own` has it and it is not `reserved`. A
+/// node that already holds a name of that form keeps it, also when the
+/// name was reserved after the node took it.
+pub(crate) fn given_name_for(
+    hostname: &str,
+    own: Option<&Node>,
+    nodes: &[Node],
+    reserved: &[String],
+) -> String {
     let own_id: Option<NodeId> = own.map(|n| n.id);
-    let taken = |name: &str| {
+    let held = |name: &str| {
         nodes
             .iter()
             .any(|n| Some(n.id) != own_id && n.given_name == name)
     };
+    let taken = |name: &str| held(name) || reserved.iter().any(|r| r == name);
     if let Some(own) = own
         && own.hostname == hostname
         && !own.given_name.is_empty()
-        && !taken(&own.given_name)
+        && !held(&own.given_name)
     {
         return own.given_name.clone();
     }
@@ -159,6 +167,23 @@ pub(crate) fn given_name_for(hostname: &str, own: Option<&Node>, nodes: &[Node])
         })
         .find(|name| !taken(name))
         .expect("fewer nodes than integers")
+}
+
+/// The node names `records` use up: the label of each record that sits
+/// directly under the base domain, where a node of that name would
+/// share the record's full name. Clients answer a shared name with the
+/// record's addresses and the node's together, so whoever names a device
+/// after a record would receive part of what was meant for the record.
+pub(crate) fn reserved_names(records: &[DnsRecord], base_domain: &str) -> Vec<String> {
+    let mut names: Vec<String> = records
+        .iter()
+        .filter_map(|record| record.name.strip_suffix(base_domain)?.strip_suffix('.'))
+        .filter(|label| !label.contains('.'))
+        .map(str::to_owned)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
@@ -201,6 +226,24 @@ mod tests {
     }
 
     #[test]
+    fn records_directly_under_the_base_domain_reserve_their_label() {
+        let record = |name: &str| DnsRecord {
+            name: name.into(),
+            addr: "100.64.0.9".parse().unwrap(),
+        };
+        let records = [
+            record("grafana.ts.example.com"),
+            record("grafana.ts.example.com"),
+            // Not names a node could have.
+            record("a.b.ts.example.com"),
+            record("ts.example.com"),
+            record("wiki.example.com"),
+            record("grafana.nots.example.com"),
+        ];
+        assert_eq!(reserved_names(&records, "ts.example.com"), ["grafana"]);
+    }
+
+    #[test]
     fn hostnames_become_dns_labels() {
         assert_eq!(
             sanitize_hostname("Bruno's MacBook Pro"),
@@ -231,12 +274,12 @@ mod tests {
         };
         let long = "a".repeat(63);
         let mut nodes = vec![node(1, &long)];
-        let second = given_name_for(&long, None, &nodes);
+        let second = given_name_for(&long, None, &nodes, &[]);
         assert_eq!(second, format!("{}-1", "a".repeat(61)));
         nodes.push(node(2, &second));
         // Ten or more of them need a shorter stem still.
         for n in 2..=10 {
-            let name = given_name_for(&long, None, &nodes);
+            let name = given_name_for(&long, None, &nodes, &[]);
             assert!(
                 name.len() <= 63 && name.ends_with(&format!("-{n}")),
                 "{name}"

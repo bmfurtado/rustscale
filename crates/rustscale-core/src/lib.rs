@@ -299,6 +299,12 @@ impl Tailnet {
         &*self.plugins.store
     }
 
+    /// Names no node is given, because an extra DNS record has them.
+    fn reserved_names(&self) -> Vec<String> {
+        let config = &self.inner.config;
+        dns::reserved_names(&config.dns.extra_records, &config.base_domain)
+    }
+
     /// Wake every map stream so it recomputes its netmap.
     pub fn notify_changed(&self) {
         self.inner.changes.send_modify(|g| *g += 1);
@@ -631,7 +637,8 @@ impl Tailnet {
             Some(mut node) => {
                 // TODO(#26): Headscale creates a second node when the
                 // login is for a different user than the node's owner.
-                node.given_name = dns::given_name_for(&hostname, Some(&node), &taken);
+                node.given_name =
+                    dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
@@ -652,7 +659,12 @@ impl Tailnet {
                 store
                     .create_node(NewNode {
                         user: grant.user,
-                        given_name: dns::given_name_for(&hostname, None, &taken),
+                        given_name: dns::given_name_for(
+                            &hostname,
+                            None,
+                            &taken,
+                            &self.reserved_names(),
+                        ),
                         hostname,
                         machine_key,
                         node_key,
@@ -772,7 +784,8 @@ impl Tailnet {
                 && hostname != current.hostname
             {
                 let taken = tx.list_nodes().await?;
-                current.given_name = dns::given_name_for(&hostname, Some(&current), &taken);
+                current.given_name =
+                    dns::given_name_for(&hostname, Some(&current), &taken, &self.reserved_names());
                 current.hostname = hostname;
                 tracing::info!(node = node.0, name = %current.given_name, "node renamed");
             }

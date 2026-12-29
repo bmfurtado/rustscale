@@ -488,6 +488,46 @@ async fn netmap_carries_dns_settings_only_with_magic_dns() {
 }
 
 #[tokio::test]
+async fn a_node_is_not_given_the_name_of_an_extra_record() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
+    let mut config = CoreConfig {
+        base_domain: "ts.example.com".into(),
+        ..CoreConfig::default()
+    };
+    config.dns.extra_records = vec![crate::DnsRecord {
+        name: "grafana.ts.example.com".into(),
+        addr: "100.64.0.9".parse().unwrap(),
+    }];
+    let net = Tailnet::with_config(plugins, config);
+
+    // A device that calls itself what the record is called gets the
+    // next free name, as if a node had it, on joining and on renaming.
+    let first = authorized(net.register(named(1, "Grafana")).await.unwrap());
+    assert_eq!(first.given_name, "grafana-1");
+    let second = authorized(net.register(named(2, "laptop")).await.unwrap());
+    assert_eq!(second.given_name, "laptop");
+    net.update_endpoints(
+        second.id,
+        None,
+        vec![],
+        Some(serde_json::json!({"Hostname": "grafana"})),
+    )
+    .await
+    .unwrap();
+    let map = net.netmap(second.id).await.unwrap().unwrap();
+    assert_eq!(map.node.given_name, "grafana-2");
+    // Registering again does not move a name it may keep.
+    let again = authorized(net.register(named(1, "Grafana")).await.unwrap());
+    assert_eq!(again.given_name, "grafana-1");
+}
+
+#[tokio::test]
 async fn changes_wake_subscribers() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let mut rx = net.subscribe();
