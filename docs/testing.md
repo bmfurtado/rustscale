@@ -57,5 +57,9 @@ Nameservers clients are told to use are real ones too:
 `RUSTSCALE_COREDNS_IMAGE`) answering a list of names the test chooses,
 so that the answer a client gets shows which nameserver it asked.
 
+Whether a client uploads its logs to Tailscale is tested with `LogSink`,
+which stands in for Tailscale's log server: a client started with
+`LogSink::client_env` sends its uploads there, and the test counts them.
+
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

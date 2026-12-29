@@ -23,6 +23,8 @@ pub struct NetMap {
     pub derp: DerpMap,
     pub base_domain: String,
     pub dns: DnsConfig,
+    /// Whether this node may upload its logs to Tailscale's log server.
+    pub client_log_upload: bool,
 }
 
 impl NetMap {
@@ -102,5 +104,6 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         derp: tailnet.derp_map_in(&ctx).await?,
         dns: DnsConfig::for_node(config.magic_dns, &config.base_domain, &config.dns),
         base_domain: config.base_domain.clone(),
+        client_log_upload: config.client_log_upload,
     }))
 }
