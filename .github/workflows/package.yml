@@ -137,12 +137,18 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           image=ghcr.io/${GITHUB_REPOSITORY,,}
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          # A pre-release (`v1.2.3-rc.1`) gets its own tag only; a release
-          # also moves `1.2` and `latest`.
+          # A pre-release (`v1.2.3-rc.1`) gets its own tag only. A release
+          # also moves `1.2`, and `latest` unless a newer release exists:
+          # a fix for an older series must not take `latest` back to it.
           tags=("$version")
           case "$version" in
             *-*) ;;
-            *) tags+=("${version%.*}" latest) ;;
+            *)
+              tags+=("${version%.*}")
+              newest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' \
+                | sed 's|^refs/tags/v||' | grep -v -- - | sort -V | tail -n1)
+              if [ "$version" = "$newest" ]; then tags+=(latest); fi
+              ;;
           esac
           for tag in "${tags[@]}"; do
             docker buildx imagetools create --tag "$image:$tag" \

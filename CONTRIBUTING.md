@@ -47,7 +47,7 @@ both architectures, pushes the image to the repository's container
 registry, and creates the GitHub release with the archives, their
 checksums and generated notes. A version with a suffix, such as
 `v0.2.0-rc.1`, is published as a pre-release and leaves the `latest`
-image tag alone.
+image tag alone, as does a release older than the newest one.
 
 The first image pushed to the registry is private until its visibility
 is changed under the package's settings on GitHub.
