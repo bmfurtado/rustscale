@@ -59,8 +59,10 @@ every pre-auth key a creator, and checks tags against the creator.
   exercised by real clients before the API v2 has callers of its own.
 - **The creator must own every tag on the key.** A user owns a tag when
   `tagOwners` lists them, a group they are in, a role autogroup they
-  hold, `autogroup:member`, or another tag they own (followed through
-  any number of tags; a cycle owns nothing by itself). Owners, Admins
+  hold, or `autogroup:member`. A tag listed as an owner gives a user
+  nothing: `"tag:prod": ["tag:ci"]` lets devices tagged `tag:ci` apply
+  `tag:prod`, not the people who own `tag:ci`. Tailscale reads it so,
+  and Headscale's `resolveTagOwners` follows it. Owners, Admins
   and Network admins may apply any defined tag, which is what
   `"tag:x": []` relies on. The socket may too. A tag still has to be
   defined in `tagOwners`, for everyone. Without a policy nothing defines

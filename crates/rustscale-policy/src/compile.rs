@@ -140,9 +140,9 @@ impl Policy {
     ///
     /// Every tag has to be defined in `tagOwners`, whoever asks. The
     /// administrator and the roles that apply any tag need nothing more.
-    /// Anyone else has to own each tag: be listed for it, be in a group
-    /// or hold a role that is, or own a tag that is. A user who is not
-    /// among `users` owns nothing.
+    /// Anyone else has to own each tag: be listed for it, or be in a
+    /// group or hold a role that is. A user who is not among `users`
+    /// owns nothing.
     pub fn check_tags(
         &self,
         users: &[PolicyUser],
@@ -160,7 +160,7 @@ impl Policy {
             Some(user) if user.role.applies_any_tag() => Vec::new(),
             Some(user) => tags
                 .iter()
-                .filter(|tag| !self.owns(users, user, tag, &mut BTreeSet::new()))
+                .filter(|tag| !self.owns(users, user, tag))
                 .cloned()
                 .collect(),
             None => tags.iter().cloned().collect(),
@@ -172,19 +172,13 @@ impl Policy {
         }
     }
 
-    /// Whether `user` owns `tag`. `seen` holds the tags already being
-    /// asked about, so tags that own each other in a circle end the
-    /// search instead of prolonging it.
-    fn owns<'a>(
-        &'a self,
-        users: &[PolicyUser],
-        user: &PolicyUser,
-        tag: &'a str,
-        seen: &mut BTreeSet<&'a str>,
-    ) -> bool {
-        if !seen.insert(tag) {
-            return false;
-        }
+    /// Whether `user` owns `tag`.
+    ///
+    /// A tag listed as an owner stands for the devices carrying it, not
+    /// for the people who own it: owning `tag:ci` does not give a user
+    /// the tags `tag:ci` owns. That is how Tailscale reads it, and
+    /// Headscale after it.
+    fn owns(&self, users: &[PolicyUser], user: &PolicyUser, tag: &str) -> bool {
         let tailnet = Tailnet { users, nodes: &[] };
         let is_user = |name: &str| self.user_id(tailnet, name) == Some(user.id);
         self.tag_owners
@@ -199,7 +193,7 @@ impl Policy {
                     .into_iter()
                     .flatten()
                     .any(|member| is_user(member)),
-                Owner::Tag(owning) => self.owns(users, user, owning, seen),
+                Owner::Tag(_) => false,
                 Owner::AutoGroup(group) => {
                     group == "autogroup:member" || role_autogroup(group) == Some(user.role)
                 }
@@ -966,12 +960,10 @@ mod tests {
             "tag:alice":   ["alice@"],
             "tag:ops":     ["group:ops"],
             "tag:via-ops": ["tag:ops"],
-            "tag:deeper":  ["tag:via-ops"],
             "tag:it":      ["autogroup:it-admin"],
             "tag:anyone":  ["autogroup:member"],
             "tag:nobody":  [],
-            "tag:loop-a":  ["tag:loop-b"],
-            "tag:loop-b":  ["tag:loop-a"],
+            "tag:mixed":   ["tag:ops", "alice@"],
             "tag:devices": ["autogroup:tagged"],
         },
     }"#;
@@ -1000,9 +992,10 @@ mod tests {
             with_role(5, "erin", Role::Auditor),
         ];
         // Listed by name.
-        assert_eq!(may_apply(&users, Some(1)), ["alice", "anyone"]);
-        // Through a group, and through tags owned by a tag the group owns.
-        let through_ops = ["anyone", "deeper", "ops", "via-ops"];
+        assert_eq!(may_apply(&users, Some(1)), ["alice", "anyone", "mixed"]);
+        // Through a group. A tag owned by `tag:ops` is for devices that
+        // carry `tag:ops`, not for the people who own it.
+        let through_ops = ["anyone", "ops"];
         assert_eq!(may_apply(&users, Some(2)), through_ops);
         // A user from an identity provider is in the group by e-mail.
         assert_eq!(may_apply(&users, Some(3)), through_ops);
