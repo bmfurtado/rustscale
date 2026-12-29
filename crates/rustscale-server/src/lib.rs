@@ -1193,6 +1193,12 @@ mod tests {
         assert_eq!(mode_of(&other), 0o770);
 
         let listener = admin::bind(&path, config::SocketMode::default()).unwrap();
+        // Nothing is left next to the socket.
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["admin.sock"]);
         assert_eq!(mode_of(&path), 0o660, "socket must not be world-accessible");
         tokio::spawn(async move {
             axum::serve(listener, admin_router(state().await))

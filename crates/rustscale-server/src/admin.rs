@@ -535,22 +535,39 @@ async fn expire_node(
 
 /// Bind the admin socket, replacing a stale one, with file mode `mode`:
 /// who may open it administers the server.
+///
+/// A socket is created with whatever mode the process's umask leaves, and
+/// a connection made before its mode is set stays open afterwards. So the
+/// socket is made inside a directory only this user can enter, given its
+/// mode there, and then moved into place.
 pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixListener> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("removing stale socket {}", path.display()));
-        }
-    }
-    let listener = tokio::net::UnixListener::bind(path)
-        .with_context(|| format!("binding admin socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode.0))
-        .with_context(|| format!("setting permissions on {}", path.display()))?;
-    Ok(listener)
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    // A short name: socket paths are limited to about a hundred bytes.
+    let private = dir.join(format!(".rs{}", std::process::id()));
+    // Left behind by a process of the same id that was killed mid-way.
+    let _ = std::fs::remove_dir_all(&private);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
+        .with_context(|| format!("creating {}", private.display()))?;
+    let made = (|| {
+        let staged = private.join("s");
+        let listener = tokio::net::UnixListener::bind(&staged)
+            .with_context(|| format!("binding admin socket {}", path.display()))?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode.0))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+        // Replaces a stale socket in one step.
+        std::fs::rename(&staged, path)
+            .with_context(|| format!("putting the admin socket at {}", path.display()))?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_dir_all(&private);
+    made
 }
 
 /// Client for the admin API over its Unix socket.
