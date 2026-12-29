@@ -53,7 +53,10 @@ Every difference left has to be listed in the test's `KNOWN` with its
 reason, an issue or a decision note; an unlisted difference fails the
 test, and so does a listed one that no longer shows, so the list only
 shrinks. A change to what clients are sent that Headscale does not make
-shows up here first. To see every difference of a run, set
+shows up here first. It is also the check on how maps are sent: an open
+stream is only sent what changed, so the map a client holds at each step
+is the first map with every change applied, and has to come out the same
+as under Headscale. To see every difference of a run, set
 `RUSTSCALE_SHOW_NETMAP_DIFFERENCES=1` and pass `--nocapture`: the test
 then runs to the end and prints them all before it fails for the
 unlisted ones.
