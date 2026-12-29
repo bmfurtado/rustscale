@@ -67,8 +67,11 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     };
     let mut plugins = Plugins::with_store(store.clone());
     if let Some(oidc) = &config.oidc {
-        // Mistakes in the config stop startup whatever the option says;
-        // only a provider that does not answer may be started without.
+        // Settings that can never work stop startup whatever the option
+        // says. A provider that cannot be reached, or does not answer as
+        // the issuer the config names, may be started without: a provider
+        // that is down behind its proxy answers wrongly too, so the two
+        // cannot be told apart.
         let settings = oidc_settings(config, oidc)?;
         match oidc_discover(settings).await {
             Ok(login) => {
@@ -79,7 +82,8 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
                 tracing::warn!(
                     issuer = %oidc.issuer,
                     error = format!("{error:#}"),
-                    "OIDC login is not available and stays off until the server is restarted; \
+                    "OIDC login is not available and stays off until the server is restarted \
+                 (check the issuer if the provider is up); \
                      nodes without a pre-auth key wait for `rustscale nodes register`"
                 )
             }
@@ -185,8 +189,9 @@ async fn oidc_discover(
     ))
 }
 
-/// Whether `error` is the provider not answering, as opposed to settings
-/// that can never work.
+/// Whether `error` came from asking the provider (no answer, or not the
+/// answer of the configured issuer), as opposed to settings that can
+/// never work.
 #[cfg(feature = "oidc")]
 fn provider_unreachable(error: &anyhow::Error) -> bool {
     matches!(

@@ -127,9 +127,11 @@ expiry = "180d"
 # require_verified_email = true
 # # Expire a node when the ID token of its login does, not after node.expiry.
 # use_expiry_from_token = false
-# # Set to false to start even if the provider cannot be reached. The
-# # server then runs without OIDC login until it is restarted: nodes
-# # without a pre-auth key wait for `rustscale nodes register`.
+# # Set to false to start even if the provider cannot be reached or does
+# # not answer as this issuer. The server then runs without OIDC login
+# # until it is restarted: nodes without a pre-auth key wait for
+# # `rustscale nodes register`. A mistyped issuer on a host that answers
+# # looks the same, so read the warning the server logs.
 # only_start_if_oidc_is_available = true
 # # Extra query parameters for the provider's login page.
 # [oidc.extra_params]
