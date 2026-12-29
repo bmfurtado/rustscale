@@ -538,7 +538,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                         k.id.to_string(),
                         k.prefix,
                         k.user,
-                        k.created_by.unwrap_or_else(|| "admin".into()),
+                        k.created_by.unwrap_or_else(|| "-".into()),
                         yes_no(k.reusable),
                         yes_no(k.ephemeral),
                         yes_no(k.used),
