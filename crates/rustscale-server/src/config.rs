@@ -696,6 +696,21 @@ impl Config {
         Ok(config)
     }
 
+    /// The text and records of the extra records file, if the config
+    /// names one, or why the file cannot be used. Not part of
+    /// [`Self::load`]: commands that only talk to a running server read
+    /// the config too, and must work while the file is being replaced.
+    pub fn read_extra_records(&self) -> anyhow::Result<Option<(String, Vec<DnsRecord>)>> {
+        let Some(path) = &self.dns.extra_records_path else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading dns.extra_records_path {}", path.display()))?;
+        let records = extra_records_from_json(&text)
+            .with_context(|| format!("in dns.extra_records_path {}", path.display()))?;
+        Ok(Some((text, records)))
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;

@@ -118,13 +118,11 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         "loading the stored policy (replace it with `rustscale policy set` \
          using a version of rustscale that accepts it)",
     )?;
-    if let Some(path) = &config.dns.extra_records_path {
-        // Like any other setting, records that cannot be read at start
-        // stop the server; a file that goes bad later does not.
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading dns.extra_records_path {}", path.display()))?;
-        let records = config::extra_records_from_json(&text)
-            .with_context(|| format!("in dns.extra_records_path {}", path.display()))?;
+    // Like any other setting, records that cannot be read at start stop
+    // the server; a file that goes bad later does not.
+    if let (Some(path), Some((text, records))) =
+        (&config.dns.extra_records_path, config.read_extra_records()?)
+    {
         tailnet.set_extra_records(records);
         follow_extra_records(tailnet.clone(), path.clone(), text);
     }

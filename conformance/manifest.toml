@@ -20,6 +20,7 @@ status = "partial"
 tests = [
     "rustscale-server::minimal_config_uses_defaults",
     "rustscale-server::unknown_keys_are_rejected",
+    "rustscale-server::configtest_refuses_an_extra_records_file_the_server_could_not_start_with",
 ]
 
 [[feature]]

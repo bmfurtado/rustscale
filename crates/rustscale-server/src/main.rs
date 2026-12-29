@@ -221,7 +221,9 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Configtest => {
-            Config::load(&cli.config)?;
+            // Everything `serve` would refuse to start with that can be
+            // seen without starting.
+            Config::load(&cli.config)?.read_extra_records()?;
             println!("config ok");
             Ok(())
         }
