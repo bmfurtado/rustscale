@@ -122,7 +122,6 @@ impl Server {
             .register(RegisterInput {
                 machine_key: MachineKey::from_bytes([machine; 32]),
                 node_key: NodeKey::from_bytes(key.public()),
-                old_node_key: None,
                 hostname: format!("node{machine}"),
                 hostinfo: None,
                 auth_key: Some(auth_key),

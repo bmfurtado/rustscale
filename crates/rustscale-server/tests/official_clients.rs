@@ -751,7 +751,7 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
 fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     // Two nameservers that disagree about one name, so that the answer
     // shows which of them was asked.
     let everything = Nameserver::start(
@@ -856,7 +856,7 @@ fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
 fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Once with nameservers that replace the device's own, once with
     // nameservers that only stand in for missing ones.
@@ -999,6 +999,372 @@ fn keys_for_tags_the_policy_does_not_define_register_nothing() {
     assert_eq!(nodes[1]["tags"], serde_json::json!(["tag:old"]));
 }
 
+/// A node as a control server's administrator sees it listed.
+#[derive(Debug, Clone)]
+struct Listed {
+    hostname: String,
+    id: u64,
+    ipv4: String,
+    /// Its key has expired.
+    expired: bool,
+}
+
+/// A control server as the scenario below drives it: rustscale or the
+/// reference Headscale.
+struct Control<'a> {
+    login_server: String,
+    /// A reusable pre-auth key.
+    key: String,
+    nodes: Box<dyn Fn() -> Vec<Listed> + 'a>,
+    /// The administrator's `nodes expire`.
+    expire: Box<dyn Fn(u64) + 'a>,
+    logs: Box<dyn Fn() -> String + 'a>,
+}
+
+impl Control<'_> {
+    fn node(&self, hostname: &str) -> Listed {
+        let nodes = (self.nodes)();
+        let found = nodes.iter().find(|node| node.hostname == hostname);
+        found
+            .unwrap_or_else(|| panic!("no {hostname} in {nodes:?}"))
+            .clone()
+    }
+
+    fn join(&self, node: &TailscaleNode) {
+        let up = node
+            .up(&self.login_server, &self.key, Duration::from_secs(60))
+            .unwrap();
+        assert!(up.success, "{}\nServer log:\n{}", up.output, (self.logs)());
+    }
+}
+
+fn rustscale_nodes(server: &RustscaleProcess) -> Vec<Listed> {
+    let listed = |node: &serde_json::Value| {
+        Some(Listed {
+            hostname: node["hostname"].as_str()?.to_owned(),
+            id: node["id"].as_u64()?,
+            ipv4: node["ipv4"].as_str()?.to_owned(),
+            expired: node["expired"].as_bool()?,
+        })
+    };
+    let nodes = server.nodes().unwrap();
+    nodes
+        .iter()
+        .map(|node| listed(node).unwrap_or_else(|| panic!("{node:#}")))
+        .collect()
+}
+
+fn headscale_nodes(hs: &Headscale) -> Vec<Listed> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let listed = |node: &serde_json::Value| {
+        // A node that never expires has no expiry, or the year 1.
+        let expiry = node["expiry"]["seconds"].as_i64();
+        Some(Listed {
+            hostname: node["name"].as_str()?.to_owned(),
+            id: node["id"].as_u64()?,
+            ipv4: node["ip_addresses"][0].as_str()?.to_owned(),
+            expired: expiry.is_some_and(|at| at > 0 && at.unsigned_abs() <= now),
+        })
+    };
+    let nodes = hs.nodes().unwrap();
+    nodes
+        .iter()
+        .map(|node| listed(node).unwrap_or_else(|| panic!("{node:#}")))
+        .collect()
+}
+
+/// Wait until `observer` no longer lists `hostname` as a peer it can
+/// use: gone from its list, or listed as expired. Says which.
+fn wait_cut_off(observer: &TailscaleNode, hostname: &str, logs: &dyn Fn() -> String) -> String {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        match observer.peer(hostname).unwrap() {
+            None => return "not listed".into(),
+            Some(peer) if peer["Expired"] == true => return "listed as expired".into(),
+            Some(peer) => assert!(
+                Instant::now() < deadline,
+                "{} still lists {hostname}: {peer:#}\nServer log:\n{}",
+                observer.hostname(),
+                logs()
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// A user logs a node out, an administrator expires another, and both
+/// log in again. Returns what could be observed, for comparing servers.
+fn log_out_expire_and_return(net: &Network, control: &Control<'_>) -> serde_json::Value {
+    let logs = &control.logs;
+    let a = TailscaleNode::start(net, "node-a").unwrap();
+    let b = TailscaleNode::start(net, "node-b").unwrap();
+    let c = TailscaleNode::start(net, "node-c").unwrap();
+    for node in [&a, &b, &c] {
+        control.join(node);
+    }
+    let joined = Instant::now();
+    c.wait_for_peers(2, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let (a_first, b_first) = (control.node("node-a"), control.node("node-b"));
+    assert!(
+        !a_first.expired && !b_first.expired,
+        "{a_first:?} {b_first:?}"
+    );
+
+    // The user of node-b logs out. The node stays, expired, and the
+    // others are cut off from it.
+    b.logout().unwrap();
+    b.wait_for_state("NeedsLogin", Duration::from_secs(30))
+        .unwrap();
+    let after_logout = wait_cut_off(&c, "node-b", logs);
+    let b_logged_out = control.node("node-b");
+
+    // An administrator expires node-a: its client is told at once and
+    // asks to log in.
+    (control.expire)(a_first.id);
+    a.wait_for_state("NeedsLogin", Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let after_expire = wait_cut_off(&c, "node-a", logs);
+    let a_expired = control.node("node-a");
+    assert_eq!(c.backend_state().unwrap(), "Running");
+    let listed_while_out = (control.nodes)().len();
+
+    // A client that redials within two minutes of its last dial insists
+    // on HTTPS on port 443, which the test servers do not offer.
+    std::thread::sleep(Duration::from_secs(125).saturating_sub(joined.elapsed()));
+
+    // Both log in again and are the nodes they were.
+    for node in [&a, &b] {
+        let up = node
+            .up_again(&control.login_server, &control.key, Duration::from_secs(60))
+            .unwrap();
+        assert!(up.success, "{}\nServer log:\n{}", up.output, logs());
+    }
+    c.wait_for_peers(2, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let (a_back, b_back) = (control.node("node-a"), control.node("node-b"));
+    let out = c
+        .ping(&b.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    assert!(out.contains("pong"), "{out}");
+
+    serde_json::json!({
+        "peer after logout": after_logout,
+        "peer after nodes expire": after_expire,
+        "logged-out node kept": b_logged_out.id == b_first.id,
+        "logged-out node expired": b_logged_out.expired,
+        "expired node expired": a_expired.expired,
+        "nodes while both are out": listed_while_out,
+        "nodes after both returned": (control.nodes)().len(),
+        "same nodes after logging in again": (a_back.id, b_back.id) == (a_first.id, b_first.id),
+        "same addresses after logging in again":
+            (&a_back.ipv4, &b_back.ipv4) == (&a_first.ipv4, &b_first.ipv4)
+            && a.ipv4().unwrap() == a_first.ipv4
+            && b.ipv4().unwrap() == b_first.ipv4,
+        "expired after logging in again": a_back.expired || b_back.expired,
+    })
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn logout_and_nodes_expire_keep_the_node_as_headscale_does() {
+    require_docker!();
+    let ours = std::thread::spawn(|| {
+        let (net, _relay, server) = setup();
+        server.create_user("alice").unwrap();
+        let control = Control {
+            login_server: server.login_server(),
+            key: server.create_auth_key("alice", &["--reusable"]).unwrap(),
+            nodes: Box::new(|| rustscale_nodes(&server)),
+            expire: Box::new(|id| {
+                server.expire_node(id).unwrap();
+            }),
+            logs: Box::new(|| server.logs()),
+        };
+        log_out_expire_and_return(&net, &control)
+    });
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let control = Control {
+        login_server: hs.login_server(),
+        key: hs.create_auth_key(user).unwrap(),
+        nodes: Box::new(|| headscale_nodes(&hs)),
+        expire: Box::new(|id| hs.expire_node(id).unwrap()),
+        logs: Box::new(|| hs.logs()),
+    };
+    let mut theirs = log_out_expire_and_return(&net, &control);
+    let mut ours = ours.join().unwrap();
+
+    // The one difference: Headscale goes on listing a node whose key
+    // expired to its peers, marked expired, and leaves it to them not to
+    // talk to it. rustscale stops telling them about it.
+    // TODO(#80): list it as Headscale does.
+    for how in ["peer after logout", "peer after nodes expire"] {
+        assert_eq!(ours[how].take(), "not listed", "{how}");
+        assert_eq!(theirs[how].take(), "listed as expired", "{how}");
+    }
+    assert_eq!(ours, theirs);
+    assert_eq!(
+        ours,
+        serde_json::json!({
+            "peer after logout": null,
+            "peer after nodes expire": null,
+            "logged-out node kept": true,
+            "logged-out node expired": true,
+            "expired node expired": true,
+            "nodes while both are out": 3,
+            "nodes after both returned": 3,
+            "same nodes after logging in again": true,
+            "same addresses after logging in again": true,
+            "expired after logging in again": false,
+        })
+    );
+}
+
+/// `tailscale up --force-reauth` on a node that is logged in, with
+/// nobody there to approve it at first. Returns what could be observed.
+fn force_a_new_login(
+    net: &Network,
+    login_server: &str,
+    approve: &dyn Fn(&str),
+    nodes: &dyn Fn() -> Vec<Listed>,
+    logs: &dyn Fn() -> String,
+) -> serde_json::Value {
+    let a = TailscaleNode::start(net, "node-a").unwrap();
+    let login = || {
+        a.start_login(login_server, Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()))
+    };
+    let first_url = login();
+    approve(&first_url);
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let joined = Instant::now();
+    let first = nodes();
+    let address = a.ipv4().unwrap();
+
+    // A client that redials within two minutes of its last dial insists
+    // on HTTPS on port 443, which the test servers do not offer.
+    std::thread::sleep(Duration::from_secs(125).saturating_sub(joined.elapsed()));
+
+    // Asked to log in again, the client is given a new login URL
+    // rather than being let through on the strength of its old key.
+    let second_url = login();
+    assert_ne!(second_url, first_url);
+    let state_while_waiting = a.backend_state().unwrap();
+    let nodes_while_waiting = nodes();
+
+    approve(&second_url);
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let after = nodes();
+    serde_json::json!({
+        "state while waiting for the new login": state_while_waiting,
+        "nodes before, while waiting, after":
+            (first.len(), nodes_while_waiting.len(), after.len()),
+        "same node": first[0].id == after[0].id,
+        "same address": first[0].ipv4 == after[0].ipv4 && a.ipv4().unwrap() == address,
+        "expired": (first[0].expired, nodes_while_waiting[0].expired, after[0].expired),
+    })
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn forcing_a_new_login_goes_through_the_login_page_as_on_headscale() {
+    require_docker!();
+    let ours = std::thread::spawn(|| {
+        // No expiry, as Headscale has by default.
+        let net = Network::create().unwrap();
+        let relay = EmbeddedRelay::new().unwrap();
+        let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+        let config = format!("[node]\nexpiry = \"0\"\n{}", relay.rustscale_config());
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        force_a_new_login(
+            &net,
+            &server.login_server(),
+            &|url| {
+                server.register_node("alice", url).unwrap();
+            },
+            &|| rustscale_nodes(&server),
+            &|| server.logs(),
+        )
+    });
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    hs.create_user("alice").unwrap();
+    let theirs = force_a_new_login(
+        &net,
+        &hs.login_server(),
+        &|url| hs.register_node("alice", url).unwrap(),
+        &|| headscale_nodes(&hs),
+        &|| hs.logs(),
+    );
+    let ours = ours.join().unwrap();
+    assert_eq!(ours, theirs);
+    assert_eq!(
+        ours,
+        serde_json::json!({
+            "state while waiting for the new login": "Running",
+            "nodes before, while waiting, after": [1, 1, 1],
+            "same node": true,
+            "same address": true,
+            "expired": [false, false, false],
+        })
+    );
+}
+
+/// How many batches of log lines a client that has joined
+/// `login_server` uploads to Tailscale's log server, here a stand-in,
+/// over half a minute in which it keeps doing things it logs.
+fn log_uploads_after_joining(net: &Network, login_server: &str, key: &str) -> usize {
+    let sink = LogSink::start().unwrap();
+    let node = TailscaleNode::start_with_env(net, "node-a", &[&sink.client_env()]).unwrap();
+    let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+    assert!(up.success, "{}", up.output);
+    // What the client logged before its first map may still be on its way.
+    std::thread::sleep(Duration::from_secs(10));
+    let before = sink.uploads();
+    for round in 0..15 {
+        node.set_hostname(&format!("node-a-{round}")).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    sink.uploads() - before
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let join_rustscale = |config: &str| {
+        let config = format!("{config}\n{}", relay.rustscale_config());
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        let key = server.create_auth_key("alice", &[]).unwrap();
+        log_uploads_after_joining(&net, &server.login_server(), &key)
+    };
+
+    // Left on, the client keeps uploading, which also shows that this
+    // test would see uploads if there were any.
+    assert!(join_rustscale("[logtail]\nenabled = true") > 0);
+    assert_eq!(join_rustscale(""), 0);
+
+    // Headscale's clients are as quiet by default.
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let key = hs.create_auth_key(user).unwrap();
+    assert_eq!(log_uploads_after_joining(&net, &hs.login_server(), &key), 0);
+}
+
 /// What two clients that may only talk through a relay report.
 #[derive(Debug, PartialEq, Eq)]
 struct Relayed {
@@ -1103,49 +1469,4 @@ fn nodes_reach_each_other_through_the_embedded_relay_as_under_headscale() {
         assert!(up.success, "{}\n{}", up.output, hs.logs());
     });
     assert_eq!(ours, theirs);
-}
-
-/// How many batches of log lines a client that has joined
-/// `login_server` uploads to Tailscale's log server, here a stand-in,
-/// over half a minute in which it keeps doing things it logs.
-fn log_uploads_after_joining(net: &Network, login_server: &str, key: &str) -> usize {
-    let sink = LogSink::start().unwrap();
-    let node = TailscaleNode::start_with_env(net, "node-a", &[&sink.client_env()]).unwrap();
-    let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
-    assert!(up.success, "{}", up.output);
-    // What the client logged before its first map may still be on its way.
-    std::thread::sleep(Duration::from_secs(10));
-    let before = sink.uploads();
-    for round in 0..15 {
-        node.set_hostname(&format!("node-a-{round}")).unwrap();
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    sink.uploads() - before
-}
-
-#[test]
-#[ignore = "needs docker; run in the integration CI job"]
-fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
-    require_docker!();
-    let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
-    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let join_rustscale = |config: &str| {
-        let config = format!("{config}\n{}", relay.rustscale_config());
-        let server = RustscaleProcess::start(bin, &config).unwrap();
-        server.create_user("alice").unwrap();
-        let key = server.create_auth_key("alice", &[]).unwrap();
-        log_uploads_after_joining(&net, &server.login_server(), &key)
-    };
-
-    // Left on, the client keeps uploading, which also shows that this
-    // test would see uploads if there were any.
-    assert!(join_rustscale("[logtail]\nenabled = true") > 0);
-    assert_eq!(join_rustscale(""), 0);
-
-    // Headscale's clients are as quiet by default.
-    let hs = Headscale::start(&net).unwrap();
-    let user = hs.create_user("alice").unwrap();
-    let key = hs.create_auth_key(user).unwrap();
-    assert_eq!(log_uploads_after_joining(&net, &hs.login_server(), &key), 0);
 }
