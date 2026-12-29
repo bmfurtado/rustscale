@@ -851,10 +851,13 @@ async fn a_short_timeout_still_lets_an_ephemeral_node_connect_first() {
     tokio::time::sleep(GRACE).await;
     assert!(is_stored(&restarted, &connects).await);
 
-    // Once its stream ends, the timeout is the configured one.
-    drop((stream, again));
+    // Once its stream ends, the timeout is the configured one. The
+    // server from before the restart has no part in it: there the node
+    // still counts as connected.
+    drop(again);
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(!is_stored(&restarted, &connects).await);
+    drop(stream);
 }
 
 #[tokio::test(start_paused = true)]
