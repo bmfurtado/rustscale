@@ -2,17 +2,20 @@
 //!
 //! Run with: cargo test -p rustscale-server -- --ignored
 
+// The clients relay through the server's own relay.
+#![cfg(feature = "derp-server")]
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    DerpRelay, Headscale, Network, RustscaleProcess, TailscaleNode, require_docker,
+    DerpRelay, EmbeddedRelay, Headscale, Network, RustscaleProcess, TailscaleNode, require_docker,
 };
 
-/// A network with a relay on it, and a rustscale server announcing that relay.
-fn setup() -> (Network, DerpRelay, RustscaleProcess) {
+/// A network, and a rustscale server that relays for its nodes itself.
+fn setup() -> (Network, EmbeddedRelay, RustscaleProcess) {
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     (net, relay, server)
@@ -373,7 +376,7 @@ fn the_policy_decides_who_reaches_what() {
 fn a_deny_all_default_isolates_nodes_until_a_policy_is_set() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
         "{}\n[policy]\ndefault = \"deny-all\"\n",
@@ -509,7 +512,7 @@ fn clients_resolve_each_other_by_magic_dns_name() {
 fn without_magic_dns_clients_are_told_it_is_off() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!("[dns]\nmagic_dns = false\n{}", relay.rustscale_config());
     let server = RustscaleProcess::start(bin, &config).unwrap();
@@ -538,7 +541,8 @@ fn without_magic_dns_clients_are_told_it_is_off() {
 #[ignore = "needs docker; run in the integration CI job"]
 fn clients_report_the_same_dns_settings_as_under_headscale() {
     require_docker!();
-    let (net, relay, _) = setup();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     // Headscale in the harness uses this base domain.
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
@@ -653,4 +657,110 @@ fn keys_for_tags_the_policy_does_not_define_register_nothing() {
     let nodes = server.nodes().unwrap();
     assert_eq!(nodes.len(), 2, "{nodes:?}");
     assert_eq!(nodes[1]["tags"], serde_json::json!(["tag:old"]));
+}
+
+/// What two clients that may only talk through a relay report.
+#[derive(Debug, PartialEq, Eq)]
+struct Relayed {
+    /// The relay each client calls home is the server's own.
+    home_is_the_servers_relay: bool,
+    /// STUN told the client its address (`UDP` in `tailscale netcheck`).
+    udp: bool,
+    /// The client measured its latency to the server's relay region.
+    measured_latency: bool,
+    /// Pings are answered, every one of them through the relay.
+    pings_through_relay: usize,
+    /// What a TCP connection to the peer read: WireGuard through the relay.
+    greeting: String,
+}
+
+/// Join two clients that never talk directly and see what they make of
+/// the relay with region `id` and `code`.
+fn relayed(net: &Network, id: u32, code: &str, join: &dyn Fn(&TailscaleNode)) -> Relayed {
+    let a = TailscaleNode::start_relay_only(net, "node-a").unwrap();
+    let b = TailscaleNode::start_relay_only(net, "node-b").unwrap();
+    join(&a);
+    join(&b);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    let home = |node: &TailscaleNode| node.status().unwrap()["Self"]["Relay"] == code;
+    let netcheck = a.netcheck().unwrap();
+    let b_ip = b.ipv4().unwrap();
+    // The first ping can go out before the peer's relay connection is
+    // up; the ones counted below follow that one.
+    let ping = [
+        "tailscale",
+        "ping",
+        "--until-direct=false",
+        "-c",
+        "5",
+        &b_ip,
+    ];
+    a.container().exec(&ping).unwrap();
+    let pings = a
+        .container()
+        .exec_ok(&ping)
+        .unwrap_or_else(|e| panic!("{e}\nClient log:\n{}", a.container().logs()));
+    let via = format!("via DERP({code})");
+    assert!(
+        pings.lines().all(|line| line.contains(&via)),
+        "a ping took another way:\n{pings}"
+    );
+    b.serve_greeting(8080, "hello-through-the-relay").unwrap();
+    let greeting = a
+        .read_greeting(&b_ip, 8080, Duration::from_secs(20))
+        .unwrap_or_else(|e| panic!("{e}\nClient log:\n{}", a.container().logs()));
+    Relayed {
+        home_is_the_servers_relay: home(&a) && home(&b),
+        udp: netcheck["UDP"] == true,
+        measured_latency: netcheck["PreferredDERP"] == id
+            && netcheck["RegionLatency"][id.to_string()].is_number(),
+        pings_through_relay: pings.lines().filter(|line| line.contains("pong")).count(),
+        greeting,
+    }
+}
+
+/// The server's own relay and STUN server are all two nodes need: with
+/// no other relay announced and no direct path allowed, they find their
+/// address, make the relay their home, and reach each other through it,
+/// exactly as two nodes of a Headscale with its embedded relay do.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn nodes_reach_each_other_through_the_embedded_relay_as_under_headscale() {
+    require_docker!();
+    let (net, relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let ours = relayed(
+        &net,
+        EmbeddedRelay::REGION_ID,
+        EmbeddedRelay::REGION_CODE,
+        &|node| join(&server, node, &key),
+    );
+    assert_eq!(
+        ours,
+        Relayed {
+            home_is_the_servers_relay: true,
+            udp: true,
+            measured_latency: true,
+            pings_through_relay: 5,
+            greeting: "hello-through-the-relay".into(),
+        },
+        "STUN port {}\nServer log:\n{}",
+        relay.stun_port(),
+        server.logs()
+    );
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let key = hs.create_auth_key(user).unwrap();
+    let theirs = relayed(&net, 999, "hs", &|node| {
+        let up = node
+            .up(&hs.login_server(), &key, Duration::from_secs(60))
+            .unwrap();
+        assert!(up.success, "{}\n{}", up.output, hs.logs());
+    });
+    assert_eq!(ours, theirs);
 }

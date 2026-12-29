@@ -13,7 +13,8 @@ device posture checks.
 > restarts, a Tailscale policy file (`acls`, `groups`, `hosts`,
 > `tagOwners`) decides who may reach what, and nodes resolve each other by
 > name (MagicDNS). Nodes relay through Tailscale's public DERP relays
-> unless you configure your own. Grants, SSH rules and subnet routes are
+> unless you configure your own or turn on the relay and STUN server
+> built into rustscale. Grants, SSH rules and subnet routes are
 > not there yet. Not ready for real use; see
 > [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
 
@@ -61,10 +62,11 @@ a `rustscale nodes register` command for an administrator to run.
 | `crates/rustscale-store-memory` | In-memory `Store` plugin, for tests |
 | `crates/rustscale-auth-preauth` | Pre-auth key `AuthProvider` plugin |
 | `crates/rustscale-auth-oidc` | OpenID Connect `InteractiveAuth` plugin |
+| `crates/rustscale-derp-server` | The DERP relay and STUN server rustscale can run itself |
 | `crates/rustscale-derp-url` | `DerpSource` plugin: DERP maps fetched from URLs, by default Tailscale's public relays |
 | `crates/rustscale-policy` | Policy file parser and packet-filter compiler, and the `PolicyEngine` plugin built on them |
 | `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
-| `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a DERP relay and a Dex identity provider in Docker |
+| `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a relay that is not rustscale's and a Dex identity provider in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
 | `docs/decisions` | Design decisions and their reasons |

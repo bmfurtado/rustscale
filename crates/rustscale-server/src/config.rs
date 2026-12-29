@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
 use ipnet::{Ipv4Net, Ipv6Net};
-use rustscale_types::DerpRegion;
+use rustscale_types::{DerpNode, DerpRegion};
 use serde::Deserialize;
 
 /// Where the admin socket lives unless the config says otherwise.
@@ -338,6 +338,128 @@ pub struct Derp {
     /// Relays of your own. A region here replaces a fetched one with the
     /// same id.
     pub regions: Vec<DerpRegion>,
+    /// The relay this server runs itself.
+    pub server: DerpServer,
+}
+
+/// `[derp.server]`: a DERP relay and STUN server inside rustscale, so
+/// that nodes need no relay from anyone else. The relay answers on the
+/// server's own address under `/derp`; STUN needs a UDP port of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerpServer {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Id the relay's region is announced under. Tailscale leaves 900 to
+    /// 999 to relays of your own.
+    #[serde(default = "default_derp_region_id")]
+    pub region_id: u32,
+    #[serde(default = "default_derp_region_code")]
+    pub region_code: String,
+    #[serde(default = "default_derp_region_name")]
+    pub region_name: String,
+    /// UDP address the STUN server listens on. Nodes are told its port.
+    #[serde(default = "default_stun_listen_addr")]
+    pub stun_listen_addr: SocketAddr,
+    /// The relay's private key. Created on first start.
+    #[serde(default = "default_derp_key_path")]
+    pub private_key_path: PathBuf,
+    /// Serve only this server's nodes. Turned off, anyone who can reach
+    /// the server can relay through it.
+    #[serde(default = "yes")]
+    pub verify_clients: bool,
+    /// The server's public addresses, so nodes reach the relay and STUN
+    /// without a DNS lookup.
+    #[serde(default)]
+    pub ipv4: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl Default for DerpServer {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            region_id: default_derp_region_id(),
+            region_code: default_derp_region_code(),
+            region_name: default_derp_region_name(),
+            stun_listen_addr: default_stun_listen_addr(),
+            private_key_path: default_derp_key_path(),
+            verify_clients: true,
+            ipv4: None,
+            ipv6: None,
+        }
+    }
+}
+
+impl DerpServer {
+    /// The region nodes are told about: one node, at the host and port
+    /// of `server_url`, where they reach this server already.
+    pub fn region(&self, server_url: &str) -> anyhow::Result<DerpRegion> {
+        let uri = server_url
+            .parse::<axum::http::Uri>()
+            .ok()
+            .filter(|uri| uri.host().is_some());
+        let Some(uri) = uri else {
+            anyhow::bail!(
+                "derp.server needs server_url = {server_url:?} to name the host nodes reach                  the relay at"
+            );
+        };
+        let derp_port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("http") => 80,
+            _ => 443,
+        });
+        let host = uri.host().unwrap_or_default();
+        Ok(DerpRegion {
+            id: self.region_id,
+            code: self.region_code.clone(),
+            name: self.region_name.clone(),
+            avoid: false,
+            no_measure_no_home: false,
+            nodes: vec![DerpNode {
+                name: format!("{}a", self.region_id),
+                // Brackets are how a URL writes an IPv6 address, not part
+                // of it.
+                host_name: host.trim_matches(['[', ']']).to_owned(),
+                cert_name: None,
+                ipv4: self.ipv4,
+                ipv6: self.ipv6,
+                no_ipv4: false,
+                no_ipv6: false,
+                derp_port,
+                stun_port: Some(self.stun_listen_addr.port()),
+                stun_only: false,
+                can_port_80: false,
+            }],
+        })
+    }
+
+    fn validate(&self, server_url: &str, regions: &[DerpRegion]) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            cfg!(feature = "derp-server"),
+            "derp.server is enabled, but this rustscale was built without the `derp-server` \
+             feature and has no relay"
+        );
+        anyhow::ensure!(self.region_id != 0, "derp.server.region_id must not be 0");
+        anyhow::ensure!(
+            !self.region_code.trim().is_empty(),
+            "derp.server.region_code must not be empty"
+        );
+        anyhow::ensure!(
+            self.stun_listen_addr.port() != 0,
+            "derp.server.stun_listen_addr needs a fixed port: nodes are told which one"
+        );
+        // Which of the two would nodes get? Neither silently.
+        anyhow::ensure!(
+            regions.iter().all(|region| region.id != self.region_id),
+            "derp.server.region_id = {} is also the id of a [[derp.regions]] entry",
+            self.region_id
+        );
+        self.region(server_url).map(drop)
+    }
 }
 
 /// `[derp]` as it is written in the config file.
@@ -352,6 +474,8 @@ struct DerpFile {
     refresh_interval: Duration,
     #[serde(default)]
     regions: Vec<DerpRegion>,
+    #[serde(default)]
+    server: DerpServer,
 }
 
 impl From<DerpFile> for Derp {
@@ -360,14 +484,17 @@ impl From<DerpFile> for Derp {
         // of its own. One that names its own keeps to them unless it asks
         // for more: nodes pick their home relay by latency, and would
         // otherwise start relaying through servers nobody chose.
-        let urls = file.urls.unwrap_or_else(|| match file.regions.is_empty() {
-            true => default_derp_urls(),
-            false => Vec::new(),
+        // The relay the server runs itself is a relay of its own too.
+        let own_relays = !file.regions.is_empty() || file.server.enabled;
+        let urls = file.urls.unwrap_or_else(|| match own_relays {
+            false => default_derp_urls(),
+            true => Vec::new(),
         });
         Self {
             urls,
             refresh_interval: file.refresh_interval,
             regions: file.regions,
+            server: file.server,
         }
     }
 }
@@ -378,6 +505,7 @@ impl Default for Derp {
             urls: default_derp_urls(),
             refresh_interval: default_derp_refresh_interval(),
             regions: Vec::new(),
+            server: DerpServer::default(),
         }
     }
 }
@@ -387,7 +515,8 @@ impl Derp {
     /// servers, and relay lists change a few times a year.
     const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-    fn validate(&self) -> anyhow::Result<()> {
+    fn validate(&self, server_url: &str) -> anyhow::Result<()> {
+        self.server.validate(server_url, &self.regions)?;
         #[cfg(feature = "derp-url")]
         for url in &self.urls {
             rustscale_derp_url::check_url(url).context("derp.urls")?;
@@ -473,6 +602,26 @@ fn default_derp_urls() -> Vec<String> {
     Vec::new()
 }
 
+fn default_derp_region_id() -> u32 {
+    999
+}
+
+fn default_derp_region_code() -> String {
+    "rustscale".into()
+}
+
+fn default_derp_region_name() -> String {
+    "rustscale embedded relay".into()
+}
+
+fn default_stun_listen_addr() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 3478))
+}
+
+fn default_derp_key_path() -> PathBuf {
+    PathBuf::from("/var/lib/rustscale/derp_private.key")
+}
+
 fn default_derp_refresh_interval() -> Duration {
     Duration::from_secs(3 * 3600)
 }
@@ -490,7 +639,7 @@ impl Config {
         let config: Self = toml::from_str(text)?;
         config.prefixes.validate()?;
         config.dns.validate(&config.server_url)?;
-        config.derp.validate()?;
+        config.derp.validate(&config.server_url)?;
         anyhow::ensure!(
             !config.operation_timeout.is_zero(),
             "operation_timeout must be longer than 0"
@@ -827,6 +976,103 @@ mod tests {
             "[derp]\nurls = [\"https://controlplane.tailscale.com/derpmap/default\"]\n{REGION}"
         ));
         assert_eq!((both.urls, both.regions.len()), (tailscale, 1));
+    }
+
+    #[test]
+    #[cfg(feature = "derp-server")]
+    fn the_embedded_relay_is_off_by_default_and_announced_at_the_server_url() {
+        let with =
+            |url: &str, derp: &str| Config::from_toml(&format!("server_url = \"{url}\"\n{derp}"));
+        let off = with("https://ts.example.com", "").unwrap().derp;
+        assert!(!off.server.enabled);
+        assert_eq!(off.server, DerpServer::default());
+
+        let on = with("https://ts.example.com", "[derp.server]\nenabled = true")
+            .unwrap()
+            .derp;
+        assert!(
+            on.server.verify_clients,
+            "an open relay has to be asked for"
+        );
+        assert_eq!(on.server.stun_listen_addr.port(), 3478);
+        let region = on.server.region("https://ts.example.com").unwrap();
+        assert_eq!((region.id, region.code.as_str()), (999, "rustscale"));
+        let node = &region.nodes[0];
+        assert_eq!(
+            (node.host_name.as_str(), node.derp_port, node.stun_port),
+            ("ts.example.com", 443, Some(3478))
+        );
+
+        // The port of the URL, or the scheme's.
+        let port = |url: &str| on.server.region(url).unwrap().nodes[0].derp_port;
+        assert_eq!(port("https://ts.example.com:8443/"), 8443);
+        assert_eq!(port("http://ts.example.com"), 80);
+        assert_eq!(port("http://ts.example.com:8080"), 8080);
+        let v6 = on.server.region("https://[2001:db8::1]:8443").unwrap();
+        assert_eq!(v6.nodes[0].host_name, "2001:db8::1");
+
+        let custom = with(
+            "https://ts.example.com",
+            "[derp.server]\nenabled = true\nregion_id = 901\nregion_code = \"home\"\n\
+             stun_listen_addr = \"[::]:3479\"\nverify_clients = false\n\
+             ipv4 = \"203.0.113.10\"\nipv6 = \"2001:db8::10\"\n\
+             private_key_path = \"/tmp/derp.key\"",
+        )
+        .unwrap()
+        .derp
+        .server;
+        let node = &custom.region("https://ts.example.com").unwrap().nodes[0];
+        assert_eq!(node.name, "901a");
+        assert_eq!(node.stun_port, Some(3479));
+        assert_eq!(node.ipv4, Some("203.0.113.10".parse().unwrap()));
+        assert_eq!(node.ipv6, Some("2001:db8::10".parse().unwrap()));
+        assert!(!custom.verify_clients);
+    }
+
+    #[test]
+    #[cfg(feature = "derp-server")]
+    fn embedded_relay_settings_that_cannot_work_are_refused() {
+        const REGION: &str = "[[derp.regions]]\nid = 999\ncode = \"home\"\nname = \"Home\"\n\
+            [[derp.regions.nodes]]\nname = \"999a\"\nhost_name = \"derp.example.com\"\n\
+            derp_port = 443\n";
+        let error = |url: &str, derp: &str| {
+            Config::from_toml(&format!("server_url = \"{url}\"\n{derp}"))
+                .unwrap_err()
+                .to_string()
+        };
+        let on = "[derp.server]\nenabled = true\n";
+        let url = "https://ts.example.com";
+        assert!(error(url, &format!("{on}region_id = 0")).contains("region_id"));
+        assert!(error(url, &format!("{on}region_code = \" \"")).contains("region_code"));
+        assert!(
+            error(url, &format!("{on}stun_listen_addr = \"0.0.0.0:0\"")).contains("fixed port")
+        );
+        // Two regions with one id: nodes would get only one of them.
+        assert!(error(url, &format!("{REGION}{on}")).contains("also the id"));
+        assert!(error("not a url", on).contains("server_url"));
+        assert!(Config::from_toml(&format!("server_url = \"{url}\"\n{on}typo = 1")).is_err());
+        // None of it matters while the relay is off.
+        let off = format!("server_url = \"{url}\"\n{REGION}[derp.server]\nregion_id = 999");
+        assert!(Config::from_toml(&off).is_ok());
+    }
+
+    /// The server's own relay is a relay of your own: with it, Tailscale's
+    /// are announced only when the config names them.
+    #[test]
+    #[cfg(all(feature = "derp-server", feature = "derp-url"))]
+    fn enabling_the_embedded_relay_stops_the_default_fetch_of_tailscales_relays() {
+        let with = |derp: &str| {
+            let text = format!("server_url = \"https://ts.example.com\"\n{derp}");
+            Config::from_toml(&text).unwrap().derp
+        };
+        assert!(with("[derp.server]\nenabled = true").urls.is_empty());
+        assert_eq!(
+            with("[derp.server]\nenabled = false").urls,
+            default_derp_urls()
+        );
+        let both = "[derp]\nurls = [\"https://controlplane.tailscale.com/derpmap/default\"]\n\
+            [derp.server]\nenabled = true";
+        assert_eq!(with(both).urls, default_derp_urls());
     }
 
     #[test]

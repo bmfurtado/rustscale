@@ -8,6 +8,8 @@
 pub mod admin;
 pub mod config;
 mod control;
+#[cfg(feature = "derp-server")]
+pub mod derp;
 mod login;
 pub mod tailcfg;
 
@@ -37,6 +39,9 @@ pub struct AppState {
     /// trailing slash. Login URLs handed to clients are built on it.
     pub server_url: Arc<str>,
     logins: Arc<login::Confirmations>,
+    /// The relay this server runs itself, if any.
+    #[cfg(feature = "derp-server")]
+    relay: Option<Arc<rustscale_derp_server::Relay>>,
 }
 
 impl AppState {
@@ -46,7 +51,16 @@ impl AppState {
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
             logins: Arc::default(),
+            #[cfg(feature = "derp-server")]
+            relay: None,
         }
+    }
+
+    /// Serve `relay` on `/derp`; see [`derp::start`].
+    #[cfg(feature = "derp-server")]
+    pub fn with_relay(mut self, relay: Option<Arc<rustscale_derp_server::Relay>>) -> Self {
+        self.relay = relay;
+        self
     }
 }
 
@@ -94,9 +108,15 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
             Some(source)
         }
     };
-    if !config.derp.regions.is_empty() {
+    // The server's own relay is announced with the relays written in the
+    // config; the two never share an id.
+    let mut own_regions = config.derp.regions.clone();
+    if config.derp.server.enabled {
+        own_regions.push(config.derp.server.region(&config.server_url)?);
+    }
+    if !own_regions.is_empty() {
         let map = DerpMap {
-            regions: config.derp.regions.clone(),
+            regions: own_regions,
         };
         plugins.derp.push(Arc::new(StaticDerpSource(map)));
     }
@@ -163,12 +183,13 @@ async fn oidc_login(
 
 /// The public router: everything Tailscale clients reach.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .merge(control::routes())
-        .merge(login::routes())
-        .fallback(unknown_endpoint)
-        .with_state(state)
+        .merge(login::routes());
+    #[cfg(feature = "derp-server")]
+    let router = router.merge(derp::routes());
+    router.fallback(unknown_endpoint).with_state(state)
 }
 
 /// The admin API router, to be served on the admin socket only.

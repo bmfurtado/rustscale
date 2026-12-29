@@ -27,26 +27,40 @@ pub struct UpOutcome {
 
 impl TailscaleNode {
     pub fn start(net: &Network, hostname: &str) -> anyhow::Result<Self> {
+        Self::start_with_env(net, hostname, &[])
+    }
+
+    /// A client that never talks to its peers directly: everything goes
+    /// through a relay, as between two networks that let nothing else
+    /// through.
+    pub fn start_relay_only(net: &Network, hostname: &str) -> anyhow::Result<Self> {
+        Self::start_with_env(net, hostname, &["TS_DEBUG_ALWAYS_USE_DERP=true"])
+    }
+
+    fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
-        let container = Container::run(
-            unique_name(hostname),
-            &[
-                "--network",
-                net.name(),
-                "--hostname",
-                hostname,
-                // Lets the client reach a control server running on the host.
-                "--add-host=host.docker.internal:host-gateway",
-                // Test relays speak DERP over plain HTTP.
-                "--env",
-                "TS_DEBUG_USE_DERP_HTTP=true",
-                "--entrypoint",
-                "tailscaled",
-                &image,
-                "--tun=userspace-networking",
-                "--state=mem:",
-            ],
-        )?;
+        let mut args = vec![
+            "--network",
+            net.name(),
+            "--hostname",
+            hostname,
+            // Lets the client reach a control server running on the host.
+            "--add-host=host.docker.internal:host-gateway",
+            // Test relays speak DERP over plain HTTP.
+            "--env",
+            "TS_DEBUG_USE_DERP_HTTP=true",
+        ];
+        for var in env {
+            args.extend(["--env", var]);
+        }
+        args.extend([
+            "--entrypoint",
+            "tailscaled",
+            &image,
+            "--tun=userspace-networking",
+            "--state=mem:",
+        ]);
+        let container = Container::run(unique_name(hostname), &args)?;
         let node = Self {
             container,
             hostname: hostname.to_owned(),
@@ -317,6 +331,15 @@ impl TailscaleNode {
             );
         }
         Ok(text)
+    }
+
+    /// `tailscale netcheck --format=json`: what the client finds out
+    /// about its network from the relays' STUN servers.
+    pub fn netcheck(&self) -> anyhow::Result<serde_json::Value> {
+        let text = self
+            .container
+            .exec_ok(&["tailscale", "netcheck", "--format=json"])?;
+        serde_json::from_str(&text).context("parsing tailscale netcheck --format=json")
     }
 
     /// `tailscale ping` (disco-level ping); returns its output on success.
