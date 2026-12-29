@@ -118,6 +118,22 @@ tests = [
     "rustscale-server::a_node_whose_key_expires_is_cut_off_while_connected",
     "rustscale-core::an_expired_node_must_log_in_again_and_is_cut_off_meanwhile",
     "rustscale-core::interactive_logins_expire_and_pre_auth_keys_do_not",
+    "rustscale-server::forcing_a_new_login_goes_through_the_login_page_as_on_headscale",
+    "rustscale-server::a_new_node_key_without_a_credential_is_sent_to_log_in",
+    "rustscale-core::a_new_node_key_takes_a_new_login_even_on_a_known_machine",
+]
+
+[[feature]]
+id = "protocol.logout"
+area = "protocol"
+source = "headscale"
+description = "`tailscale logout` keeps the node, expired, until someone logs in on it again"
+status = "partial"
+tests = [
+    "rustscale-server::logout_and_nodes_expire_keep_the_node_as_headscale_does",
+    "rustscale-server::logout_keeps_the_node_with_its_key_expired",
+    "rustscale-core::logout_expires_the_callers_own_node_and_keeps_it",
+    "rustscale-core::logout_removes_an_ephemeral_node_and_leaves_a_tagged_one_alone",
 ]
 
 [[feature]]
@@ -204,7 +220,12 @@ id = "cli.nodes.expire"
 area = "nodes"
 source = "headscale"
 description = "Expire (log out) a node"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::logout_and_nodes_expire_keep_the_node_as_headscale_does",
+    "rustscale-server::admin_nodes_expire_sets_ends_and_disables_key_expiry",
+    "rustscale-core::an_administrator_can_expire_a_node_and_restore_it",
+]
 
 [[feature]]
 id = "cli.nodes.list"

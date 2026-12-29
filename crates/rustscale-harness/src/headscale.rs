@@ -259,6 +259,42 @@ impl Headscale {
             .map(drop)
     }
 
+    /// Approve the node waiting at `login_url` and give it to the user
+    /// named `user`, as an administrator does without a provider.
+    pub fn register_node(&self, user: &str, login_url: &str) -> anyhow::Result<()> {
+        let id = login_url.rsplit('/').next().unwrap_or_default();
+        self.container
+            .exec_ok(&[
+                "headscale",
+                "auth",
+                "register",
+                "--auth-id",
+                id,
+                "--user",
+                user,
+            ])
+            .map(drop)
+    }
+
+    /// The nodes Headscale knows, as its CLI reports them.
+    pub fn nodes(&self) -> anyhow::Result<Vec<serde_json::Value>> {
+        let out = self
+            .container
+            .exec_ok(&["headscale", "nodes", "list", "-o", "json"])?;
+        match serde_json::from_str(&out)? {
+            serde_json::Value::Array(nodes) => Ok(nodes),
+            serde_json::Value::Null => Ok(Vec::new()),
+            other => bail!("unexpected nodes list output: {other}"),
+        }
+    }
+
+    /// `headscale nodes expire`: end the login of node `id` now.
+    pub fn expire_node(&self, id: u64) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&["headscale", "nodes", "expire", "-i", &id.to_string()])
+            .map(drop)
+    }
+
     pub fn logs(&self) -> String {
         self.container.logs()
     }

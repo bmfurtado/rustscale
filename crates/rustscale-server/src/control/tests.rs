@@ -4,7 +4,7 @@
 
 use std::io::Read;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -706,32 +706,77 @@ async fn oversized_requests_are_refused() {
 }
 
 #[tokio::test]
-async fn logout_removes_the_node() {
+async fn logout_keeps_the_node_with_its_key_expired() {
     let server = server().await;
     let key = server.auth_key("alice", Default::default()).await;
     let mut a = server.connect(1).await;
     a.register(1, "node-a", Some(&key)).await;
 
+    // What clients send to log out: a time long past.
     let res = a
         .post(
             "/machine/register",
-            json!({"NodeKey": node_key(1), "Expiry": "1970-01-01T00:00:01Z"}),
+            json!({"NodeKey": node_key(1), "Expiry": "1970-01-01T00:02:03Z"}),
         )
         .await;
     let body: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["NodeKeyExpired"], true);
+    let nodes = server
+        .state
+        .tailnet
+        .plugins()
+        .store
+        .list_nodes()
+        .await
+        .unwrap();
+    assert_eq!(nodes.len(), 1);
+    // Expired as of the logout, not as of the time the client named.
+    let expiry = nodes[0].key_expiry.unwrap();
+    let age = SystemTime::now().duration_since(expiry).unwrap();
+    assert!(age < Duration::from_secs(60), "{expiry:?}");
+
+    // The key it had is not let back in; the node is sent to log in.
+    let again = a.register(1, "node-a", None).await;
+    assert_ne!(again["MachineAuthorized"], true, "{again}");
     assert!(
-        server
-            .state
-            .tailnet
-            .plugins()
-            .store
-            .list_nodes()
-            .await
-            .unwrap()
-            .is_empty()
+        again["AuthURL"]
+            .as_str()
+            .is_some_and(|url| url.contains("/register/")),
+        "{again}"
     );
+}
+
+#[tokio::test]
+async fn a_new_node_key_without_a_credential_is_sent_to_log_in() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+
+    // `tailscale up --force-reauth`: a new node key that names the old.
+    let res = a
+        .post(
+            "/machine/register",
+            json!({
+                "NodeKey": node_key(2),
+                "OldNodeKey": node_key(1),
+                "Hostinfo": {"Hostname": "node-a"},
+            }),
+        )
+        .await;
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_ne!(body["MachineAuthorized"], true, "{body}");
+    assert!(
+        body["AuthURL"]
+            .as_str()
+            .is_some_and(|url| url.contains("/register/")),
+        "{body}"
+    );
+    // The node still answers to the key it has.
+    let back = a.register(1, "node-a", None).await;
+    assert_eq!(back["MachineAuthorized"], true, "{back}");
 }
 
 fn registration_of(auth_url: &Value) -> rustscale_plugin_api::RegistrationId {

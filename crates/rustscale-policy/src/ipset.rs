@@ -214,6 +214,77 @@ impl IpSet {
         out
     }
 
+    /// Whether the two sets share an address.
+    pub fn overlaps_set(&self, other: &IpSet) -> bool {
+        // Both lists are sorted, so one pass over each is enough.
+        let (mut a, mut b) = (
+            self.ranges.iter().peekable(),
+            other.ranges.iter().peekable(),
+        );
+        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+            if x.overlaps(y) {
+                return true;
+            }
+            if (x.v6, x.to) < (y.v6, y.to) {
+                a.next();
+            } else {
+                b.next();
+            }
+        }
+        false
+    }
+
+    /// Every address of the set, IPv4 first, ascending. Meant for sets of
+    /// device addresses; a set holding a wide prefix yields every address
+    /// in it.
+    pub fn addrs(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.ranges.iter().flat_map(|range| {
+            let v6 = range.v6;
+            (range.from..=range.to).map(move |value| value_addr(v6, value))
+        })
+    }
+
+    /// Reads one entry of a packet-filter rule: `*`, a bare address, a
+    /// CIDR prefix or a `first-last` range. `None` if it is none of those.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut set = Self::new();
+        if text == "*" {
+            set.add_net("0.0.0.0/0".parse().ok()?);
+            set.add_net("::/0".parse().ok()?);
+        } else if let Ok(addr) = text.parse::<IpAddr>() {
+            set.add_addr(addr);
+        } else if let Ok(net) = text.parse::<IpNet>() {
+            set.add_net(net);
+        } else {
+            let (first, last) = text.split_once('-')?;
+            let (first, last): (IpAddr, IpAddr) = (first.parse().ok()?, last.parse().ok()?);
+            if first.is_ipv6() != last.is_ipv6() || first > last {
+                return None;
+            }
+            set.ranges.push(Range {
+                v6: first.is_ipv6(),
+                from: addr_value(first),
+                to: addr_value(last),
+            });
+        }
+        Some(set)
+    }
+
+    /// One `first-last` string per merged range, also where a range is a
+    /// single CIDR block.
+    pub fn range_strings(&self) -> Vec<String> {
+        self.ranges
+            .iter()
+            .map(|range| {
+                format!(
+                    "{}-{}",
+                    value_addr(range.v6, range.from),
+                    value_addr(range.v6, range.to)
+                )
+            })
+            .collect()
+    }
+
     /// One string per merged range: a bare address, a CIDR prefix, or
     /// `first-last` when the range is not a single block.
     pub fn strings(&self) -> Vec<String> {
