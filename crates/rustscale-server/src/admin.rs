@@ -697,17 +697,21 @@ pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixLis
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 
     // Socket paths are limited to about a hundred bytes, so the socket's
-    // first path is kept as short as a file name of six letters. The
-    // directory is always a new one of this call's own: nothing that was
-    // already there is touched, and servers whose sockets share a
+    // first path is no longer than its final one, for any file name of
+    // three bytes or more: the directory's name shrinks with the file name.
+    // The directory is always a new one of this call's own: nothing that
+    // was already there is touched, and servers whose sockets share a
     // directory do not meet. One left behind by a server that was killed
     // mid-way stays, holding at most a socket nobody listens on.
+    let name_len = path.file_name().map_or(0, |name| name.len());
+    let digits = name_len.saturating_sub(3).clamp(1, 3);
+    let hidden = if name_len >= 4 { "." } else { "" };
     let mut attempts = 0;
     let private = loop {
         let mut random = [0u8; 2];
         getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
-        let name = u16::from_be_bytes(random) & 0xfff;
-        let private = dir.join(format!(".{name:03x}"));
+        let name = format!("{:03x}", u16::from_be_bytes(random) & 0xfff);
+        let private = dir.join(format!("{hidden}{}", &name[..digits]));
         match std::fs::DirBuilder::new().mode(0o700).create(&private) {
             Ok(()) => break private,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 32 => {

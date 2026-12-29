@@ -1673,6 +1673,17 @@ mod tests {
         let longest = dir.path().join("s".repeat(room));
         let _at_the_limit = admin::bind(&longest, config::SocketMode::default()).unwrap();
         assert_eq!(mode_of(&longest), 0o660);
+        // So does one with a short file name.
+        for name in ["a.s", "ab.s", "abc.s", "abcd.s"] {
+            let room = 107 - dir.path().as_os_str().len() - "//".len() - name.len();
+            let deep = dir.path().join("d".repeat(room));
+            std::fs::create_dir_all(&deep).unwrap();
+            let short = deep.join(name);
+            assert_eq!(short.as_os_str().len(), 107);
+            let _short = admin::bind(&short, config::SocketMode::default()).unwrap();
+            assert_eq!(mode_of(&short), 0o660);
+            assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 1);
+        }
         assert_eq!(mode_of(&path), 0o660, "socket must not be world-accessible");
         tokio::spawn(async move {
             axum::serve(listener, admin_router(state().await))
