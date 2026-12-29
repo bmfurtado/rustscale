@@ -360,6 +360,13 @@ impl Prefixes {
             self.v6,
             default_v6()
         );
+        let via: Ipv6Net = "fd7a:115c:a1e0:b1a::/64".parse().expect("valid");
+        anyhow::ensure!(
+            !via.contains(&self.v6),
+            "prefixes.v6 = {} lies inside {via}, which Tailscale clients route to subnet \
+             routers (4via6): no node can have an address there",
+            self.v6
+        );
         Ok(())
     }
 }
@@ -1001,6 +1008,13 @@ mod tests {
         let v6 = with(r#"v6 = "fd00::/8""#).unwrap_err().to_string();
         assert!(v6.contains("prefixes.v6 = fd00::/8"), "{v6}");
         assert!(with("v4 = \"100.100.0.0/16\"\nv6 = \"fd7a:115c:a1e0:ab12::/64\"").is_ok());
+        // The 4via6 range holds no node addresses; a prefix that only
+        // reaches into it has others to give.
+        for inside in ["fd7a:115c:a1e0:b1a::/64", "fd7a:115c:a1e0:b1a:1::/80"] {
+            let err = with(&format!("v6 = \"{inside}\"")).unwrap_err().to_string();
+            assert!(err.contains("4via6"), "{err}");
+        }
+        assert!(with(r#"v6 = "fd7a:115c:a1e0:b1a::/63""#).is_ok());
     }
 
     #[test]
