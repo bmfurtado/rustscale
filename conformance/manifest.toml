@@ -15,16 +15,16 @@ tests = ["rustscale-server::health_returns_ok"]
 id = "server.version"
 area = "server"
 source = "headscale"
-description = "Version endpoint (`/version`)"
-status = "implemented"
+description = "Version endpoint (`/version`); reports the version only, no commit or build time"
+status = "partial"
 tests = ["rustscale-server::version_endpoint_reports_the_build"]
 
 [[feature]]
 id = "cli.version"
 area = "cli"
 source = "headscale"
-description = "Print the version (`version`)"
-status = "implemented"
+description = "Print the version (`version`); the version only, no commit or build time"
+status = "partial"
 tests = ["rustscale-server::version_command_prints_the_version_without_a_server_or_config"]
 
 [[feature]]
