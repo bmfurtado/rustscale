@@ -22,7 +22,9 @@ use serde_json::{Map, Value, json};
 ///   the packet filter and the peer list still have to agree on who is
 ///   who. A node is named by the first label of its DNS name.
 /// - A user id is replaced by the user's login name, and the user
-///   profiles are listed by login name.
+///   profiles are listed by login name. The profile of a user with no
+///   node in the map is left out: a client may go on holding the
+///   profile of a peer that is gone, depending on how it was told.
 /// - Times (`Created`, `LastSeen`, `KeyExpiry`) and endpoints are
 ///   replaced by a marker: whether one is set is compared, its value is
 ///   not.
@@ -79,10 +81,22 @@ pub fn comparable(netmap: &Value) -> Value {
     }
     map["Peers"] = Value::Object(by_name);
 
+    let owners: Vec<Value> = std::iter::once(&map["SelfNode"])
+        .chain(
+            map["Peers"]
+                .as_object()
+                .into_iter()
+                .flat_map(|p| p.values()),
+        )
+        .map(|node| node["User"].clone())
+        .collect();
     let profiles = map["UserProfiles"].as_object_mut().map(std::mem::take);
     let mut by_login = Map::new();
     for (_, mut profile) in profiles.unwrap_or_default() {
         let login = profile["LoginName"].as_str().unwrap_or_default().to_owned();
+        if !owners.contains(&json!(login)) {
+            continue;
+        }
         profile["ID"] = json!(login);
         by_login.insert(login, profile);
     }
@@ -207,14 +221,16 @@ pub struct Difference {
 }
 
 impl Difference {
-    /// Whether this difference is at `place` or inside it. `place` is a
-    /// path with `/` between its steps, such as `Peers/*/Cap`, where `*`
-    /// stands for any one step.
+    /// Whether this difference is exactly at `place`: a path with `/`
+    /// between its steps, such as `Peers/*/Cap`, where `*` stands for
+    /// any one step. A difference further inside `place` is not at it.
     pub fn is_at(&self, place: &str) -> bool {
-        let mut path = self.path.iter();
-        place
-            .split('/')
-            .all(|step| path.next().is_some_and(|at| step == "*" || step == at))
+        let steps: Vec<&str> = place.split('/').collect();
+        steps.len() == self.path.len()
+            && steps
+                .iter()
+                .zip(&self.path)
+                .all(|(step, at)| *step == "*" || step == at)
     }
 }
 
@@ -331,6 +347,8 @@ mod tests {
             "PacketFilterRules": [{"SrcIPs": [ip(2)]}],
             "UserProfiles": {
                 (seed + 10).to_string(): {"ID": seed + 10, "LoginName": "alice", "DisplayName": "Alice"},
+                // Left from a peer that is gone.
+                (seed + 20).to_string(): {"ID": seed + 20, "LoginName": format!("gone{seed}")},
             },
             "DERPMap": {"Regions": {"999": {"RegionID": 999, "Nodes": [
                 {"Name": "999", "HostName": format!("relay{seed}"), "DERPPort": 8080},
@@ -354,6 +372,7 @@ mod tests {
             json!(["10.33.0.0/16", "router.v4/32"])
         );
         assert_eq!(ours["UserProfiles"]["alice"]["DisplayName"], "Alice");
+        assert_eq!(ours["UserProfiles"].as_object().unwrap().len(), 1);
         assert_eq!(
             ours["SelfNode"]["Hostinfo"],
             json!({"Hostname": "laptop", "Services": [{"Proto": "peerapi4", "Port": 0}]})
@@ -398,9 +417,10 @@ mod tests {
             found[2].to_string(),
             "Peers/router/Cap: nothing here, 130 on the reference"
         );
-        assert!(found[2].is_at("Peers/*/Cap") && found[2].is_at("Peers"));
+        assert!(found[2].is_at("Peers/*/Cap") && found[2].is_at("Peers/router/Cap"));
         assert!(!found[2].is_at("Peers/*/Online") && !found[2].is_at("Peers/router/Cap/x"));
-        assert!(!found[2].is_at("Peer"));
+        // Nor at a place it is only inside of.
+        assert!(!found[2].is_at("Peers") && !found[2].is_at("Peers/router"));
     }
 
     #[test]

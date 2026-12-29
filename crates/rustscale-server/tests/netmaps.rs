@@ -77,7 +77,8 @@ const DEVICES: [(&str, &str, Option<&str>); 4] = [
 
 /// A place where the maps are known to differ, and why. `viewer` is the
 /// device whose map it is, or `*` for every device; `place` is as for
-/// [`Difference::is_at`].
+/// [`Difference::is_at`], so a difference inside a listed place is not
+/// covered by it.
 struct Known {
     viewer: &'static str,
     place: &'static str,
@@ -122,25 +123,29 @@ const KNOWN: &[Known] = &[
         "Tailscale SSH (#21): Headscale sends an empty policy.",
     ),
     known(
-        "*",
+        "server",
         "SelfNode/User",
         "Headscale shows a tagged node under a `tagged-devices` user, rustscale under the \
          user who joined it (#53).",
     ),
-    known("*", "Peers/*/User", "As SelfNode/User."),
-    known("*", "UserProfiles/tagged-devices", "As SelfNode/User."),
+    known("router", "SelfNode/User", "As for the server."),
+    known("*", "Peers/server/User", "As SelfNode/User: a tagged peer."),
+    known("*", "Peers/router/User", "As SelfNode/User: a tagged peer."),
     known(
         "*",
-        "UserProfiles/alice",
-        "As SelfNode/User: the owner of a tagged peer is listed where Headscale lists \
-         `tagged-devices`.",
+        "UserProfiles/tagged-devices",
+        "As SelfNode/User: only Headscale has this user.",
     ),
     known(
-        "server",
-        "UserProfiles/bob",
-        "After bob's only device is deleted. Headscale takes the peer away with a change to \
-         the map the client holds, which leaves the profile behind; rustscale sends the \
-         whole map again (#13).",
+        "phone",
+        "UserProfiles/alice",
+        "As SelfNode/User: bob's phone sees alice only as the owner of the tagged server, \
+         so under Headscale it has no profile for her at all.",
+    ),
+    known(
+        "router",
+        "UserProfiles/alice",
+        "As for the phone, before the router has the laptop as a peer.",
     ),
     known(
         "server",
