@@ -141,6 +141,54 @@ impl TailscaleNode {
             .map(drop)
     }
 
+    /// `tailscale up --force-reauth` with a key: log in anew on a client
+    /// that may be logged in already.
+    pub fn up_again(
+        &self,
+        login_server: &str,
+        auth_key: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<UpOutcome> {
+        let timeout = format!("{}s", timeout.as_secs());
+        let out = self.container.exec(&[
+            "tailscale",
+            "up",
+            "--login-server",
+            login_server,
+            "--authkey",
+            auth_key,
+            "--hostname",
+            &self.hostname,
+            "--timeout",
+            &timeout,
+            "--force-reauth",
+        ])?;
+        Ok(UpOutcome {
+            success: out.status.success(),
+            output: format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        })
+    }
+
+    /// `tailscale logout`.
+    pub fn logout(&self) -> anyhow::Result<()> {
+        self.container.exec_ok(&["tailscale", "logout"]).map(drop)
+    }
+
+    /// How this client lists the peer named `hostname`, if it does.
+    pub fn peer(&self, hostname: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        let status = self.status()?;
+        Ok(status["Peer"]
+            .as_object()
+            .into_iter()
+            .flat_map(|peers| peers.values())
+            .find(|peer| peer["HostName"] == hostname)
+            .cloned())
+    }
+
     /// `tailscale up --login-server <url>` with no key: the client asks
     /// to log in interactively. Returns the login URL it shows the user.
     /// `tailscale up` itself keeps waiting in the background until the
