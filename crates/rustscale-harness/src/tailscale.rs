@@ -37,7 +37,9 @@ impl TailscaleNode {
         Self::start_with_env(net, hostname, &["TS_DEBUG_ALWAYS_USE_DERP=true"])
     }
 
-    fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
+    /// Like [`start`](Self::start), with extra `NAME=value` environment
+    /// variables for `tailscaled`.
+    pub fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
         let mut args = vec![
             "--network",
@@ -51,9 +53,9 @@ impl TailscaleNode {
             "TS_DEBUG_USE_DERP_HTTP=true",
         ];
         for var in env {
-            args.extend(["--env", var]);
+            args.extend_from_slice(&["--env", var]);
         }
-        args.extend([
+        args.extend_from_slice(&[
             "--entrypoint",
             "tailscaled",
             &image,

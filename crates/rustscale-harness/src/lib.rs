@@ -19,6 +19,7 @@ mod derp;
 mod dex;
 mod docker;
 mod headscale;
+mod logsink;
 mod rustscale;
 mod tailscale;
 
@@ -27,6 +28,7 @@ pub use derp::{DerpMapServer, DerpRelay, EmbeddedRelay};
 pub use dex::Dex;
 pub use docker::{Container, Network, docker_available, unique_name};
 pub use headscale::Headscale;
+pub use logsink::LogSink;
 pub use rustscale::{RustscaleProcess, free_port};
 pub use tailscale::{TailscaleNode, UpOutcome, tailscale_version};
 

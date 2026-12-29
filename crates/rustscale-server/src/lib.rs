@@ -126,6 +126,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         base_domain: config.dns.base_domain.clone(),
         node_expiry: config.node.expiry.0,
         magic_dns: config.dns.magic_dns,
+        client_log_upload: config.logtail.enabled,
         operation_timeout: config.operation_timeout,
     };
     let tailnet = Tailnet::with_config(plugins, core);
@@ -244,7 +245,15 @@ mod tests {
 
         for (method, path, body) in [
             ("DELETE", "/v1/nodes/1", None),
+            ("POST", "/v1/preauthkeys/1/expire", None),
+            ("DELETE", "/v1/preauthkeys/1", None),
             ("POST", "/v1/users", Some(json!({"name": "alice"}))),
+            ("DELETE", "/v1/users/1", None),
+            (
+                "POST",
+                "/v1/users/1/rename",
+                Some(json!({"new_name": "bob"})),
+            ),
         ] {
             let (status, body) = call(&app, method, path, body).await;
             assert_eq!(
@@ -318,6 +327,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_users_rename_and_destroy() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        for name in ["alice", "bob"] {
+            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+        }
+        let rename = |id: u64, name: &str| {
+            let body = json!({"new_name": name});
+            let path = format!("/v1/users/{id}/rename");
+            let app = app.clone();
+            async move { call(&app, "POST", &path, Some(body)).await }
+        };
+
+        let (status, user) = rename(1, " alicia ").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(user, json!({"id": 1, "name": "alicia"}));
+        let (status, _) = rename(1, "bob").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = rename(1, "  ").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = rename(9, "nobody").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A user who logs in through a provider keeps the provider's name.
+        let carol = state
+            .tailnet
+            .plugins()
+            .store
+            .upsert_provider_user(rustscale_types::UserProfile {
+                identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1"),
+                name: "carol".into(),
+                display_name: None,
+                email: None,
+                profile_pic_url: None,
+            })
+            .await
+            .unwrap();
+        let (status, body) = rename(carol.id.0, "caroline").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        let names: Vec<_> = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| &u["name"])
+            .collect();
+        assert_eq!(names, ["alicia", "bob", "carol"]);
+
+        // A user with a node stays, keys and all, until the node is gone.
+        let key = json!({"user": "alicia", "reusable": true});
+        let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
+        call(
+            &app,
+            "POST",
+            "/v1/preauthkeys",
+            Some(json!({"user": "bob"})),
+        )
+        .await;
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            old_node_key: None,
+            hostname: "laptop".into(),
+            hostinfo: None,
+            auth_key: Some(key["key"].as_str().unwrap().to_owned()),
+            expiry: None,
+            followup: None,
+        };
+        state.tailnet.register(input).await.unwrap();
+        let (status, body) = call(&app, "DELETE", "/v1/users/1", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body["error"].as_str().unwrap().contains("1 node"), "{body}");
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(keys.as_array().unwrap().len(), 2);
+
+        let (status, _) = call(&app, "DELETE", "/v1/nodes/1", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "DELETE", "/v1/users/1", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "DELETE", "/v1/users/1", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Only bob's key is left, and the name is free again.
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(keys.as_array().unwrap().len(), 1);
+        assert_eq!(keys[0]["user"], "bob");
+        let (status, user) = call(&app, "POST", "/v1/users", Some(json!({"name": "alicia"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(user["id"], carol.id.0 + 1);
+        // A provider user can be removed too.
+        let path = format!("/v1/users/{}", carol.id.0);
+        let (status, _) = call(&app, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
     async fn admin_preauthkeys_create_and_list() {
         let app = admin_router(state().await);
         call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
@@ -350,6 +453,117 @@ mod tests {
         let bad_tag = json!({"user": "alice", "tags": ["server"]});
         let (status, _) = call(&app, "POST", "/v1/preauthkeys", Some(bad_tag)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn admin_preauthkeys_expire_and_delete() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let create = || async {
+            let req = json!({"user": "alice", "reusable": true, "expires_in_secs": 3600});
+            let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+            (
+                key["id"].as_u64().unwrap(),
+                key["key"].as_str().unwrap().to_owned(),
+            )
+        };
+        let (expired, expired_text) = create().await;
+        let (deleted, deleted_text) = create().await;
+        let (kept, kept_text) = create().await;
+        let register = |machine: u8, key: &str| {
+            state.tailnet.register(rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+                old_node_key: None,
+                hostname: format!("node-{machine}"),
+                hostinfo: None,
+                auth_key: Some(key.to_owned()),
+                expiry: None,
+                followup: None,
+            })
+        };
+        let denied = |reason: &str| rustscale_core::RegisterOutcome::Denied {
+            reason: reason.into(),
+        };
+        // Each key registers a node while it is good.
+        for (machine, key) in [(1, &expired_text), (2, &deleted_text)] {
+            let outcome = register(machine, key).await.unwrap();
+            assert!(
+                matches!(outcome, rustscale_core::RegisterOutcome::Authorized { .. }),
+                "{outcome:?}"
+            );
+        }
+        let listed = || async {
+            let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+            keys.as_array().unwrap().clone()
+        };
+        let before = listed().await;
+
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("/v1/preauthkeys/{expired}/expire"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            register(3, &expired_text).await.unwrap(),
+            denied("auth key expired")
+        );
+        // Still listed, with only its expiry moved, to no later than now.
+        let after = listed().await;
+        assert_eq!(after.len(), 3);
+        let at = |keys: &[Value]| keys[0]["expires_at"].as_str().unwrap().to_owned();
+        assert!(at(&after) < at(&before), "{after:?}");
+        assert!(at(&after) <= crate::tailcfg::format_time(std::time::SystemTime::now()));
+        assert_eq!(after[1..], before[1..]);
+        // Expiring it again keeps the time it stopped working.
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("/v1/preauthkeys/{expired}/expire"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(listed().await, after);
+
+        let (status, _) = call(&app, "DELETE", &format!("/v1/preauthkeys/{deleted}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            register(4, &deleted_text).await.unwrap(),
+            denied("invalid auth key")
+        );
+        let ids: Vec<_> = listed().await.iter().map(|k| k["id"].clone()).collect();
+        assert_eq!(ids, [json!(expired), json!(kept)]);
+
+        // A key that is gone, or never was, is reported as such.
+        for (method, path) in [
+            ("DELETE", format!("/v1/preauthkeys/{deleted}")),
+            ("POST", format!("/v1/preauthkeys/{deleted}/expire")),
+            ("POST", "/v1/preauthkeys/99/expire".to_owned()),
+        ] {
+            let (status, body) = call(&app, method, &path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("no pre-auth key with id"),
+                "{body}"
+            );
+        }
+
+        // The nodes both keys registered are untouched, and the key left
+        // alone still works.
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes.as_array().unwrap().len(), 2);
+        assert!(matches!(
+            register(5, &kept_text).await.unwrap(),
+            rustscale_core::RegisterOutcome::Authorized { .. }
+        ));
     }
 
     #[tokio::test]

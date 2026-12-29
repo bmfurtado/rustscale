@@ -136,7 +136,13 @@ id = "cli.users.destroy"
 area = "users"
 source = "headscale"
 description = "Delete a user"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::admin_users_rename_and_destroy",
+    "rustscale-core::a_user_is_deleted_with_their_keys_once_their_nodes_are_gone",
+    "rustscale-store-sqlite::users_are_renamed_and_deleted",
+]
 
 [[feature]]
 id = "cli.users.list"
@@ -154,7 +160,13 @@ id = "cli.users.rename"
 area = "users"
 source = "headscale"
 description = "Rename a user"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::admin_users_rename_and_destroy",
+    "rustscale-core::renaming_a_user_renames_them_to_their_peers",
+    "rustscale-store-sqlite::users_are_renamed_and_deleted",
+]
 
 [[feature]]
 id = "cli.nodes.approve-routes"
@@ -237,14 +249,24 @@ id = "cli.preauthkeys.delete"
 area = "auth-keys"
 source = "headscale"
 description = "Delete a pre-auth key"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::expired_and_deleted_keys_register_nothing_more",
+    "rustscale-server::admin_preauthkeys_expire_and_delete",
+    "rustscale-store-sqlite::auth_keys_are_expired_and_deleted",
+]
 
 [[feature]]
 id = "cli.preauthkeys.expire"
 area = "auth-keys"
 source = "headscale"
 description = "Expire a pre-auth key"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::expired_and_deleted_keys_register_nothing_more",
+    "rustscale-server::admin_preauthkeys_expire_and_delete",
+    "rustscale-store-sqlite::auth_keys_are_expired_and_deleted",
+]
 
 [[feature]]
 id = "cli.preauthkeys.list"
@@ -524,6 +546,17 @@ area = "server"
 source = "headscale"
 description = "Prometheus metrics"
 status = "planned"
+
+[[feature]]
+id = "server.logtail"
+area = "server"
+source = "headscale"
+description = "Clients upload no logs to Tailscale unless `logtail.enabled` is set"
+status = "implemented"
+tests = [
+    "rustscale-server::clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on",
+    "rustscale-server::every_map_tells_clients_to_upload_no_logs_unless_configured",
+]
 
 [[feature]]
 id = "server.taildrop"

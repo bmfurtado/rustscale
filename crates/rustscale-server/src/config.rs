@@ -46,6 +46,8 @@ pub struct Config {
     pub oidc: Option<OidcConfig>,
     #[serde(default)]
     pub policy: PolicyConfig,
+    #[serde(default)]
+    pub logtail: Logtail,
     /// How long one operation (a registration, a policy change, ...) may
     /// take before it is abandoned and undone, so that a stuck one
     /// cannot stall the others.
@@ -258,6 +260,16 @@ impl Prefixes {
         );
         Ok(())
     }
+}
+
+/// Tailscale clients upload their own logs to Tailscale's log server
+/// (`log.tailscale.com`) unless the control server tells them not to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Logtail {
+    /// Whether clients are left to upload their logs to Tailscale.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -668,6 +680,7 @@ mod tests {
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
         assert!(cfg.dns.magic_dns);
+        assert!(!cfg.logtail.enabled);
         #[cfg(feature = "derp-url")]
         assert_eq!(
             cfg.derp.urls,
@@ -873,6 +886,14 @@ mod tests {
         let v6 = with(r#"v6 = "fd00::/8""#).unwrap_err().to_string();
         assert!(v6.contains("prefixes.v6 = fd00::/8"), "{v6}");
         assert!(with("v4 = \"100.100.0.0/16\"\nv6 = \"fd7a:115c:a1e0:ab12::/64\"").is_ok());
+    }
+
+    #[test]
+    fn client_log_uploads_can_be_left_on() {
+        let cfg =
+            Config::from_toml("server_url = \"https://ts.example.com\"\n[logtail]\nenabled = true")
+                .unwrap();
+        assert!(cfg.logtail.enabled);
     }
 
     #[test]

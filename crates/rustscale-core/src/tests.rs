@@ -1556,6 +1556,134 @@ async fn a_user_created_through_the_core_is_seen_at_once() {
     assert!(Arc::ptr_eq(&after, &net.snapshot().await.unwrap()));
 }
 
+#[tokio::test]
+async fn renaming_a_user_renames_them_to_their_peers() {
+    for store in both_stores() {
+        let alice = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(alice),
+        }));
+        let net = Tailnet::new(plugins);
+        let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let known_as = async || {
+            let map = net.netmap(node.id).await.unwrap().unwrap();
+            (map.user.name.clone(), map.login_names[&alice].clone())
+        };
+        assert_eq!(known_as().await, ("alice".into(), "alice".into()));
+        let mut woken = net.subscribe();
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+
+        let renamed = net.rename_user(alice, "alicia").await.unwrap();
+        assert_eq!(renamed.name, "alicia");
+        assert!(store.generation().await.unwrap() > before);
+        assert!(woken.has_changed().unwrap());
+        assert_eq!(known_as().await, ("alicia".into(), "alicia".into()));
+
+        // Refusals change nothing and wake nobody.
+        net.create_user("bob").await.unwrap();
+        let carol = store
+            .upsert_provider_user(UserProfile {
+                identity: ProviderIdentity::new("https://idp.example", "sub-1"),
+                name: "carol".into(),
+                display_name: None,
+                email: None,
+                profile_pic_url: None,
+            })
+            .await
+            .unwrap();
+        let before = store.generation().await.unwrap();
+        woken.mark_unchanged();
+        assert!(matches!(
+            net.rename_user(alice, "bob").await,
+            Err(CoreError::Plugin(PluginError::Conflict(_)))
+        ));
+        assert!(matches!(
+            net.rename_user(carol.id, "caroline").await,
+            Err(CoreError::Plugin(PluginError::Invalid(_)))
+        ));
+        assert!(matches!(
+            net.rename_user(UserId(99), "nobody").await,
+            Err(CoreError::Plugin(PluginError::NotFound(_)))
+        ));
+        assert_eq!(store.generation().await.unwrap(), before);
+        assert!(!woken.has_changed().unwrap());
+        assert_eq!(known_as().await.0, "alicia");
+    }
+}
+
+#[tokio::test]
+async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
+    for store in both_stores() {
+        let alice = store.create_user("alice").await.unwrap().id;
+        let bob = store.create_user("bob").await.unwrap().id;
+        let key = |user, prefix: &str| rustscale_plugin_api::NewAuthKey {
+            prefix: prefix.into(),
+            secret_hash: [0; 32],
+            user,
+            reusable: true,
+            ephemeral: false,
+            tags: BTreeSet::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            expires_at: None,
+        };
+        store.create_auth_key(key(alice, "a1")).await.unwrap();
+        store.create_auth_key(key(alice, "a2")).await.unwrap();
+        let bobs = store.create_auth_key(key(bob, "b1")).await.unwrap();
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        // A tagged node: it still belongs to the user who registered it.
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant {
+                user: alice,
+                tags: ["tag:server".to_owned()].into(),
+                ephemeral: false,
+            },
+        }));
+        let net = Tailnet::new(plugins);
+        let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let mut woken = net.subscribe();
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+
+        // While the user has a node, nothing of theirs is removed.
+        let refused = net.delete_user(alice).await.unwrap_err();
+        assert!(
+            matches!(&refused, CoreError::Plugin(PluginError::Conflict(why)) if why.contains("1 node")),
+            "{refused}"
+        );
+        assert_eq!(store.list_auth_keys().await.unwrap().len(), 3);
+        assert!(store.get_user(alice).await.unwrap().is_some());
+        assert_eq!(store.generation().await.unwrap(), before);
+        assert!(!woken.has_changed().unwrap());
+
+        assert!(net.delete_node(node.id).await.unwrap());
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+        assert!(net.delete_user(alice).await.unwrap());
+        assert!(store.get_user(alice).await.unwrap().is_none());
+        // Their keys went with them; nobody else's did.
+        assert_eq!(store.list_auth_keys().await.unwrap(), vec![bobs]);
+        assert!(store.generation().await.unwrap() > before);
+        assert!(woken.has_changed().unwrap());
+        assert!(
+            !net.snapshot()
+                .await
+                .unwrap()
+                .users
+                .iter()
+                .any(|u| u.id == alice)
+        );
+
+        // Deleting a user who is gone changes nothing.
+        let before = store.generation().await.unwrap();
+        assert!(!net.delete_user(alice).await.unwrap());
+        assert_eq!(store.generation().await.unwrap(), before);
+    }
+}
+
 /// Spends the single-use key `one` and then never answers.
 #[derive(Debug)]
 struct Stuck;
