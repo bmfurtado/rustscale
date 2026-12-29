@@ -284,7 +284,7 @@ impl Policy {
             match key.as_str() {
                 "groups" => policy.groups = parse_groups(value, tolerated)?,
                 "hosts" => policy.hosts = parse_hosts(value)?,
-                "tagOwners" => policy.tag_owners = parse_tag_owners(value)?,
+                "tagOwners" => policy.tag_owners = parse_tag_owners(value, tolerated)?,
                 "autoApprovers" => {
                     policy.auto_approvers = parse_auto_approvers(value, tolerated)?;
                 }
@@ -708,16 +708,22 @@ fn parse_owners(value: &Value, at: &str) -> Result<Vec<Owner>, PolicyError> {
         .collect()
 }
 
-fn parse_tag_owners(value: &Value) -> Result<BTreeMap<String, Vec<Owner>>, PolicyError> {
+fn parse_tag_owners(
+    value: &Value,
+    tolerated: &mut Tolerated,
+) -> Result<BTreeMap<String, Vec<Owner>>, PolicyError> {
     let mut tags = BTreeMap::new();
     for (tag, owners) in object(value, "tagOwners")?.into_iter().flatten() {
         if tag.strip_prefix("tag:").is_none_or(str::is_empty) {
             return invalid(format!("tag name {tag:?} must start with \"tag:\""));
         }
         if !tag["tag:".len()..].starts_with(|first: char| first.is_ascii_alphabetic()) {
-            return invalid(format!(
-                "tagOwners[{tag:?}]: tag names must start with a letter, after 'tag:'"
-            ));
+            // Refused only since the engine follows Tailscale here; a
+            // stored policy may hold such a tag with devices carrying it.
+            refuse(
+                tolerated,
+                format!("tagOwners[{tag:?}]: tag names must start with a letter, after 'tag:'"),
+            )?;
         }
         tags.insert(
             tag.clone(),
@@ -1548,8 +1554,10 @@ mod tests {
     fn a_stored_policy_keeps_forms_that_are_now_refused() {
         let text = r#"{
             "groups": {"group:a": ["user:*@example.com"]},
+            "tagOwners": {"tag:1web": []},
             "autoApprovers": {"routes": {"10.9.0.1/24": []}},
-            "acls": [{"action": "accept", "src": ["group:a"], "dst": ["0.0.0.0/0:443", "::/0:*"]}],
+            "acls": [{"action": "accept", "src": ["group:a"],
+                      "dst": ["0.0.0.0/0:443", "::/0:*", "tag:1web:22"]}],
         }"#;
         assert!(Policy::parse(text).is_err());
         let (policy, notes) = Policy::parse_stored(text).unwrap();
@@ -1559,12 +1567,13 @@ mod tests {
                 "autoApprovers.routes[\"10.9.0.1/24\"]: has non-address bits set; expected \
                  10.9.0.0/24",
                 "groups[\"group:a\"]: \"user:*@example.com\": invalid group member type",
+                "tagOwners[\"tag:1web\"]: tag names must start with a letter, after 'tag:'",
                 "dst=\"0.0.0.0/0:443\": to allow all IP addresses, use *:port, not 0.0.0.0/0:port",
                 "dst=\"::/0:*\": to allow all IP addresses, use \"*\" or \"autogroup:internet\"",
             ]
         );
         // They mean what they meant: the route without its host bits, a
-        // member nobody is, and the prefixes as written.
+        // member nobody is, the tag as named, and the prefixes as written.
         assert!(
             policy
                 .auto_approvers
@@ -1572,7 +1581,8 @@ mod tests {
                 .contains_key(&"10.9.0.0/24".parse().unwrap())
         );
         assert_eq!(policy.groups["group:a"], ["user:*@example.com"]);
-        assert_eq!(policy.acls[0].destinations.len(), 2);
+        assert_eq!(policy.acls[0].destinations.len(), 3);
+        assert!(policy.tag_owners.contains_key("tag:1web"));
         // Everything else is refused as for a new policy, and a policy
         // without such forms has nothing noted.
         assert!(Policy::parse_stored(r#"{"ssh": [{"action": "accept"}]}"#).is_err());
