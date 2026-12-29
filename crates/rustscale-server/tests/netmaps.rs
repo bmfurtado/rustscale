@@ -81,13 +81,25 @@ const DEVICES: [(&str, &str, Option<&str>); 4] = [
 /// covered by it.
 struct Known {
     viewer: &'static str,
-    place: &'static str,
+    place: &'static [&'static str],
     why: &'static str,
 }
 
-const fn known(viewer: &'static str, place: &'static str, why: &'static str) -> Known {
+const fn known(viewer: &'static str, place: &'static [&'static str], why: &'static str) -> Known {
     Known { viewer, place, why }
 }
+
+const FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
+const SSH: &str = "https://tailscale.com/cap/ssh";
+const ADMIN: &str = "https://tailscale.com/cap/is-admin";
+const TAGGED: &str = "Headscale shows a tagged node under a `tagged-devices` user, rustscale under \
+                      the user who joined it (#53).";
+const EXIT_ROUTES: &str = "Headscale offers an exit node to every peer of it; rustscale, as \
+                           Tailscale's own service, only to devices a rule lets send to the \
+                           internet (docs/decisions/0009-routes.md).";
+const OWN_SUBNET: &str = "Headscale leaves a router's own subnet out of what it tells the router \
+                          when no rule lets the router send there; rustscale always tells a \
+                          router what it serves (docs/decisions/0009-routes.md).";
 
 /// Every difference the comparison is allowed to find. One that is not
 /// listed fails the test, and so does a listed one that no longer shows,
@@ -95,76 +107,101 @@ const fn known(viewer: &'static str, place: &'static str, why: &'static str) -> 
 const KNOWN: &[Known] = &[
     known(
         "*",
-        "Domain",
+        &["Domain"],
         "Headscale names the tailnet after the host in its own URL, rustscale after the base \
          domain. Clients only show it.",
     ),
+    // The capabilities of the node itself, as the server sent them
+    // (`CapMap`) and as the client lists them (`AllCaps`).
     known(
         "*",
-        "AllCaps",
-        "The capabilities of the node itself: file sharing (#68), SSH (#21), administrator \
-         and auto-update default (#101).",
+        &["SelfNode", "CapMap", FILE_SHARING],
+        "Taildrop (#68).",
     ),
-    known("*", "SelfNode/CapMap", "As AllCaps."),
+    known("*", &["AllCaps", FILE_SHARING], "Taildrop (#68)."),
+    known("*", &["SelfNode", "CapMap", SSH], "Tailscale SSH (#21)."),
+    known("*", &["AllCaps", SSH], "Tailscale SSH (#21)."),
     known(
         "*",
-        "SelfNode/Cap",
+        &["SelfNode", "CapMap", "ssh-env-vars"],
+        "Tailscale SSH (#21).",
+    ),
+    known("*", &["AllCaps", "ssh-env-vars"], "Tailscale SSH (#21)."),
+    known(
+        "*",
+        &["SelfNode", "CapMap", ADMIN],
+        "Every node an administrator (#101).",
+    ),
+    known(
+        "*",
+        &["AllCaps", ADMIN],
+        "Every node an administrator (#101).",
+    ),
+    known(
+        "*",
+        &["SelfNode", "CapMap", "default-auto-update"],
+        "The default for a client's auto-update setting (#101).",
+    ),
+    known(
+        "*",
+        &["AllCaps", "default-auto-update"],
+        "As in CapMap (#101).",
+    ),
+    known(
+        "*",
+        &["SelfNode", "Cap"],
         "The client's capability version (#100).",
     ),
-    known("*", "Peers/*/Cap", "Each peer's capability version (#100)."),
     known(
         "*",
-        "Peers/router/CapMap",
+        &["Peers", "*", "Cap"],
+        "Each peer's capability version (#100).",
+    ),
+    known(
+        "*",
+        &["Peers", "router", "CapMap", "suggest-exit-node"],
         "Exit nodes are not yet marked for `tailscale exit-node suggest` (#86).",
     ),
     known(
         "*",
-        "SSHPolicy",
-        "Tailscale SSH (#21): Headscale sends an empty policy.",
+        &["SSHPolicy", "rules"],
+        "Tailscale SSH (#21): Headscale sends a policy with no rules, rustscale none.",
     ),
-    known(
-        "server",
-        "SelfNode/User",
-        "Headscale shows a tagged node under a `tagged-devices` user, rustscale under the \
-         user who joined it (#53).",
-    ),
-    known("router", "SelfNode/User", "As for the server."),
-    known("*", "Peers/server/User", "As SelfNode/User: a tagged peer."),
-    known("*", "Peers/router/User", "As SelfNode/User: a tagged peer."),
-    known(
-        "*",
-        "UserProfiles/tagged-devices",
-        "As SelfNode/User: only Headscale has this user.",
-    ),
+    known("server", &["SelfNode", "User"], TAGGED),
+    known("router", &["SelfNode", "User"], TAGGED),
+    known("*", &["Peers", "server", "User"], TAGGED),
+    known("*", &["Peers", "router", "User"], TAGGED),
+    known("*", &["UserProfiles", "tagged-devices"], TAGGED),
     known(
         "phone",
-        "UserProfiles/alice",
-        "As SelfNode/User: bob's phone sees alice only as the owner of the tagged server, \
-         so under Headscale it has no profile for her at all.",
+        &["UserProfiles", "alice"],
+        "As for tagged nodes (#53): bob's phone sees alice only as the owner of the tagged \
+         server, so under Headscale it has no profile for her at all.",
     ),
     known(
         "router",
-        "UserProfiles/alice",
+        &["UserProfiles", "alice"],
         "As for the phone, before the router has the laptop as a peer.",
     ),
     known(
         "server",
-        "Peers/router/AllowedIPs",
-        "Headscale offers an exit node to every peer of it; rustscale, as Tailscale's own \
-         service, only to devices a rule lets send to the internet \
-         (docs/decisions/0009-routes.md).",
+        &["Peers", "router", "AllowedIPs", "0.0.0.0/0"],
+        EXIT_ROUTES,
+    ),
+    known(
+        "server",
+        &["Peers", "router", "AllowedIPs", "::/0"],
+        EXIT_ROUTES,
     ),
     known(
         "router",
-        "SelfNode/AllowedIPs",
-        "Headscale leaves a router's own subnet out of what it tells the router when no \
-         rule lets the router send there; rustscale always tells a router what it serves \
-         (docs/decisions/0009-routes.md).",
+        &["SelfNode", "AllowedIPs", "10.33.0.0/16"],
+        OWN_SUBNET,
     ),
     known(
         "router",
-        "SelfNode/PrimaryRoutes",
-        "As SelfNode/AllowedIPs.",
+        &["SelfNode", "PrimaryRoutes", "10.33.0.0/16"],
+        OWN_SUBNET,
     ),
 ];
 
@@ -472,7 +509,10 @@ fn clients_hold_the_same_network_map_as_under_headscale() {
         .iter()
         .enumerate()
         .filter(|(at, _)| !used.contains(at))
-        .map(|(_, known)| format!("{} in {}'s map ({})", known.place, known.viewer, known.why))
+        .map(|(_, known)| {
+            let place = known.place.join("/");
+            format!("{place} in {}'s map ({})", known.viewer, known.why)
+        })
         .collect();
     assert!(
         stale.is_empty(),

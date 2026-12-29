@@ -221,13 +221,12 @@ pub struct Difference {
 }
 
 impl Difference {
-    /// Whether this difference is exactly at `place`: a path with `/`
-    /// between its steps, such as `Peers/*/Cap`, where `*` stands for
-    /// any one step. A difference further inside `place` is not at it.
-    pub fn is_at(&self, place: &str) -> bool {
-        let steps: Vec<&str> = place.split('/').collect();
-        steps.len() == self.path.len()
-            && steps
+    /// Whether this difference is exactly at `place`, the steps of a
+    /// path such as `["Peers", "*", "Cap"]`, where `*` stands for any
+    /// one step. A difference further inside `place` is not at it.
+    pub fn is_at(&self, place: &[&str]) -> bool {
+        place.len() == self.path.len()
+            && place
                 .iter()
                 .zip(&self.path)
                 .all(|(step, at)| *step == "*" || step == at)
@@ -250,13 +249,25 @@ impl fmt::Display for Difference {
     }
 }
 
-/// Every place where `ours` and `theirs` differ. Objects are compared
-/// field by field, and lists of the same length item by item; lists of
-/// different lengths differ as a whole. A field only one side has is a
-/// difference whatever its value: in a map keyed by data, such as the
-/// DNS routes or a node's capabilities, the key being there is what
-/// counts. Where both have the field, `null`, an empty list and an
-/// empty object count as the same: clients treat them alike.
+/// Every place where `ours` and `theirs` differ, each as narrowly as it
+/// can be told:
+///
+/// - Objects are compared field by field. A field only one side has is
+///   a difference whatever its value: in a map keyed by data, such as
+///   the DNS routes or a node's capabilities, the key being there is
+///   what counts. Where both have the field, `null`, an empty list and
+///   an empty object count as the same: clients treat them alike.
+/// - A list of strings (routes, capabilities, tags) is compared by what
+///   is in it: each string only one side has is a difference of its
+///   own, with the string as the last step of its path. Two such lists
+///   holding the same strings in another order differ as a whole. A
+///   list one side lacks counts as empty here.
+/// - Other lists of the same length are compared item by item, and
+///   those of different lengths differ as a whole.
+/// - A map one side lacks is compared field by field if it says things
+///   by its keys (every value is `null` or a list, as in a node's
+///   capabilities). Any other object one side lacks differs as a whole,
+///   as a peer only one side has does.
 pub fn differences(ours: &Value, theirs: &Value) -> Vec<Difference> {
     let mut found = Vec::new();
     compare(&mut Vec::new(), Some(ours), Some(theirs), &mut found);
@@ -272,14 +283,34 @@ fn empty(value: &Value) -> bool {
     }
 }
 
+/// The strings of a list holding nothing else, or of a list that is
+/// not there.
+fn strings(value: Option<&Value>) -> Option<Vec<&str>> {
+    match value {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(items)) => items.iter().map(Value::as_str).collect(),
+        Some(_) => None,
+    }
+}
+
+/// The fields of a map that says things by its keys: every value is
+/// `null` or a list, as in a node's capabilities.
+fn map_of_keys(value: Option<&Value>) -> Option<&Map<String, Value>> {
+    let fields = value?.as_object()?;
+    let by_key = |value: &Value| value.is_null() || value.is_array();
+    fields.values().all(by_key).then_some(fields)
+}
+
 fn compare(
     path: &mut Vec<String>,
     ours: Option<&Value>,
     theirs: Option<&Value>,
     found: &mut Vec<Difference>,
 ) {
-    match (ours, theirs) {
-        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+    let absent = |value: Option<&Value>| value.is_none_or(Value::is_null);
+    let no_fields = Map::new();
+    let mut fields_differ =
+        |path: &mut Vec<String>, a: &Map<String, Value>, b: &Map<String, Value>| {
             let mut fields: Vec<&String> = a.keys().chain(b.keys()).collect();
             fields.sort();
             fields.dedup();
@@ -287,6 +318,49 @@ fn compare(
                 path.push(field.clone());
                 compare(path, a.get(field), b.get(field), found);
                 path.pop();
+            }
+        };
+    match (ours, theirs) {
+        (Some(Value::Object(a)), Some(Value::Object(b))) => fields_differ(path, a, b),
+        (a, b) if absent(a) && map_of_keys(b).is_some_and(|b| !b.is_empty()) => {
+            fields_differ(path, &no_fields, map_of_keys(b).unwrap_or(&no_fields));
+        }
+        (a, b) if absent(b) && map_of_keys(a).is_some_and(|a| !a.is_empty()) => {
+            fields_differ(path, map_of_keys(a).unwrap_or(&no_fields), &no_fields);
+        }
+        (Some(a), Some(b)) if a == b || (empty(a) && empty(b)) => {}
+        (a, b)
+            if strings(a).is_some_and(|a| !a.is_empty()) && strings(b).is_some()
+                || strings(b).is_some_and(|b| !b.is_empty()) && strings(a).is_some() =>
+        {
+            let (ours, theirs) = (
+                strings(a).unwrap_or_default(),
+                strings(b).unwrap_or_default(),
+            );
+            let mut only_one_side = false;
+            let mut all: Vec<&str> = ours.iter().chain(&theirs).copied().collect();
+            all.sort_unstable();
+            all.dedup();
+            for item in all {
+                let (here, there) = (ours.contains(&item), theirs.contains(&item));
+                if here != there {
+                    only_one_side = true;
+                    let mut path = path.clone();
+                    path.push(item.to_owned());
+                    found.push(Difference {
+                        path,
+                        ours: here.then(|| json!(item)),
+                        theirs: there.then(|| json!(item)),
+                    });
+                }
+            }
+            // The same strings, in another order or another number.
+            if !only_one_side {
+                found.push(Difference {
+                    path: path.clone(),
+                    ours: a.cloned(),
+                    theirs: b.cloned(),
+                });
             }
         }
         (Some(Value::Array(a)), Some(Value::Array(b))) if a.len() == b.len() => {
@@ -296,7 +370,6 @@ fn compare(
                 path.pop();
             }
         }
-        (Some(a), Some(b)) if a == b || (empty(a) && empty(b)) => {}
         _ => found.push(Difference {
             path: path.clone(),
             ours: ours.cloned(),
@@ -388,6 +461,13 @@ mod tests {
         // Another route, a peer shown offline, a filter for another
         // node, a field only one side sends, and another user.
         theirs["Peers"][0]["AllowedIPs"][0] = json!("10.34.0.0/16");
+        theirs["Peers"][0]["AllowedIPs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("0.0.0.0/0"));
+        // Capabilities only one side sends at all.
+        theirs["SelfNode"]["CapMap"] = json!({"ssh": [], "is-admin": null});
+        theirs["AllCaps"] = json!(["is-admin", "ssh"]);
         theirs["Peers"][0]["Online"] = json!(false);
         theirs["PacketFilter"][0]["Srcs"][0] = theirs["SelfNode"]["Addresses"][0].clone();
         theirs["Peers"][0]["Cap"] = json!(130);
@@ -407,29 +487,55 @@ mod tests {
         assert_eq!(
             places,
             [
+                "AllCaps/is-admin",
+                "AllCaps/ssh",
                 "DNS/Routes/64.100.in-addr.arpa",
-                "PacketFilter/0/Srcs/0",
-                "Peers/router/AllowedIPs/0",
+                "PacketFilter/0/Srcs/laptop.v4/32",
+                "PacketFilter/0/Srcs/router.v4/32",
+                "Peers/router/AllowedIPs/0.0.0.0/0",
+                "Peers/router/AllowedIPs/10.33.0.0/16",
+                "Peers/router/AllowedIPs/10.34.0.0/16",
                 "Peers/router/Cap",
                 "Peers/router/Online",
                 "Peers/router/User",
+                "SelfNode/CapMap/is-admin",
+                "SelfNode/CapMap/ssh",
                 "SelfNode/User",
                 "UserProfiles/alice",
                 "UserProfiles/bob",
             ]
         );
+        let shown: Vec<String> = found.iter().map(ToString::to_string).collect();
         assert_eq!(
-            found[1].to_string(),
-            r#"PacketFilter/0/Srcs/0: "router.v4/32" here, "laptop.v4/32" on the reference"#
+            shown[4],
+            r#"PacketFilter/0/Srcs/router.v4/32: "router.v4/32" here, nothing on the reference"#
         );
         assert_eq!(
-            found[3].to_string(),
+            shown[5],
+            r#"Peers/router/AllowedIPs/0.0.0.0/0: nothing here, "0.0.0.0/0" on the reference"#
+        );
+        let cap = found.iter().find(|d| d.path.ends_with(&["Cap".into()]));
+        let cap = cap.unwrap();
+        assert_eq!(
+            cap.to_string(),
             "Peers/router/Cap: nothing here, 130 on the reference"
         );
-        assert!(found[3].is_at("Peers/*/Cap") && found[3].is_at("Peers/router/Cap"));
-        assert!(!found[3].is_at("Peers/*/Online") && !found[3].is_at("Peers/router/Cap/x"));
+        assert!(cap.is_at(&["Peers", "*", "Cap"]) && cap.is_at(&["Peers", "router", "Cap"]));
+        assert!(!cap.is_at(&["Peers", "*", "Online"]));
+        assert!(!cap.is_at(&["Peers", "router", "Cap", "x"]));
         // Nor at a place it is only inside of.
-        assert!(!found[3].is_at("Peers") && !found[3].is_at("Peers/router"));
+        assert!(!cap.is_at(&["Peers"]) && !cap.is_at(&["Peers", "router"]));
+        // A route is one step, whatever is in it.
+        assert!(found[5].is_at(&["Peers", "router", "AllowedIPs", "0.0.0.0/0"]));
+    }
+
+    #[test]
+    fn lists_of_strings_in_another_order_differ_as_a_whole() {
+        let ours = json!({"Domains": ["ts.test", "corp.test"], "Tags": ["tag:a"]});
+        let theirs = json!({"Domains": ["corp.test", "ts.test"], "Tags": ["tag:a"]});
+        let found = differences(&ours, &theirs);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].path, ["Domains"]);
     }
 
     #[test]
@@ -440,9 +546,10 @@ mod tests {
         let found = differences(&comparable(&ours), &comparable(&theirs));
         // The filter still names the router's address, which now has
         // no node to be called after.
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert_eq!(found[0].path, ["PacketFilter", "0", "Srcs", "0"]);
-        assert_eq!(found[1].path, ["Peers", "router"]);
-        assert!(found[1].theirs.is_none());
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found[0].path[..3], ["PacketFilter", "0", "Srcs"]);
+        assert_eq!(found[1].path[..3], ["PacketFilter", "0", "Srcs"]);
+        assert_eq!(found[2].path, ["Peers", "router"]);
+        assert!(found[2].theirs.is_none());
     }
 }
