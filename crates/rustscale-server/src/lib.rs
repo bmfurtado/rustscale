@@ -3,12 +3,14 @@
 //! [`router`] serves what Tailscale clients talk to: `/key`, and `/ts2021`,
 //! which upgrades to the Noise channel carrying registration and map
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
-//! on a Unix socket.
+//! on a Unix socket. [`metrics_router`] serves Prometheus metrics, on a
+//! listener of its own.
 
 pub mod admin;
 pub mod config;
 mod control;
 mod login;
+pub mod metrics;
 pub mod tailcfg;
 
 use std::sync::Arc;
@@ -27,6 +29,7 @@ use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::DerpMap;
 
 use crate::config::{Config, StoreConfig};
+use crate::metrics::Metrics;
 
 /// What every request handler needs.
 #[derive(Debug, Clone)]
@@ -36,6 +39,7 @@ pub struct AppState {
     /// The URL clients and browsers reach this server at, without a
     /// trailing slash. Login URLs handed to clients are built on it.
     pub server_url: Arc<str>,
+    pub metrics: Arc<Metrics>,
     logins: Arc<login::Confirmations>,
 }
 
@@ -45,6 +49,7 @@ impl AppState {
             tailnet,
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
+            metrics: Arc::default(),
             logins: Arc::default(),
         }
     }
@@ -169,12 +174,24 @@ pub fn router(state: AppState) -> Router {
         .merge(control::routes())
         .merge(login::routes())
         .fallback(unknown_endpoint)
+        .layer(axum::middleware::from_fn_with_state(
+            state.metrics.clone(),
+            metrics::track_http,
+        ))
         .with_state(state)
 }
 
 /// The admin API router, to be served on the admin socket only.
 pub fn admin_router(state: AppState) -> Router {
     admin::routes().with_state(state)
+}
+
+/// The metrics router, to be served on the metrics listener only: what
+/// it shows is for the operator, and it asks nobody who they are.
+pub fn metrics_router(state: AppState) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics::serve))
+        .with_state(state)
 }
 
 async fn unknown_endpoint(uri: Uri) -> StatusCode {
@@ -283,6 +300,97 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// What the metrics show is for the operator alone, so neither the
+    /// port clients reach nor the admin socket serves them.
+    #[tokio::test]
+    async fn metrics_are_served_by_the_metrics_router_only() {
+        let state = state().await;
+        for method in ["GET", "POST"] {
+            let (status, _) = call(&router(state.clone()), method, "/metrics", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let (status, _) = call(&admin_router(state.clone()), method, "/metrics", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        let scrape = metrics::scrape(&state).await;
+        assert!(
+            scrape.contains("# TYPE rustscale_nodes_connected gauge\n"),
+            "{scrape}"
+        );
+        assert!(scrape.ends_with("# EOF\n"), "{scrape}");
+        // Nothing else is on the metrics listener: not the admin API, not
+        // what clients use.
+        for path in ["/v1/users", "/key", "/health", "/"] {
+            let (status, _) = call(&metrics_router(state.clone()), "GET", path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_count_and_time_requests_by_route_and_status() {
+        let state = state().await;
+        let app = router(state.clone());
+        for _ in 0..3 {
+            call(&app, "GET", "/health", None).await;
+        }
+        call(&app, "GET", "/key", None).await;
+        call(&app, "POST", "/health", None).await;
+        // Paths and methods of a client's own making.
+        call(&app, "GET", "/wp-login.php", None).await;
+        call(&app, "GET", "/admin/secret-token-123", None).await;
+        call(&app, "BREW", "/coffee", None).await;
+
+        let scrape = metrics::scrape(&state).await;
+        let requests = |labels: &str| {
+            metrics::sample(
+                &scrape,
+                &format!("rustscale_http_requests_total{{{labels}}}"),
+            )
+        };
+        assert_eq!(
+            requests(r#"method="GET",path="/health",code="200""#),
+            Some(3.0),
+            "{scrape}"
+        );
+        assert_eq!(
+            requests(r#"method="GET",path="/key",code="200""#),
+            Some(1.0)
+        );
+        assert_eq!(
+            requests(r#"method="POST",path="/health",code="405""#),
+            Some(1.0)
+        );
+        // They are counted without becoming label values, or anyone could
+        // grow the server's metrics without bound, and put text in them.
+        assert_eq!(
+            requests(r#"method="GET",path="unmatched",code="404""#),
+            Some(2.0)
+        );
+        assert_eq!(
+            requests(r#"method="other",path="unmatched",code="404""#),
+            Some(1.0)
+        );
+        for made_up in ["wp-login", "secret-token", "BREW", "coffee"] {
+            assert!(!scrape.contains(made_up), "{scrape}");
+        }
+
+        // Every request is in the duration histogram of its route.
+        let timed = |labels: &str| {
+            metrics::sample(
+                &scrape,
+                &format!("rustscale_http_request_duration_seconds_count{{{labels}}}"),
+            )
+        };
+        assert_eq!(timed(r#"method="GET",path="/health""#), Some(3.0));
+        assert_eq!(timed(r#"method="GET",path="unmatched""#), Some(2.0));
+        let slowest_bucket = metrics::sample(
+            &scrape,
+            r#"rustscale_http_request_duration_seconds_bucket{le="+Inf",method="GET",path="/health"}"#,
+        );
+        assert_eq!(slowest_bucket, Some(3.0), "{scrape}");
+        // Scrapes are not requests from clients.
+        assert!(!scrape.contains("/metrics"), "{scrape}");
     }
 
     #[tokio::test]

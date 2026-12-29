@@ -1,0 +1,38 @@
+# Metrics
+
+With `metrics_listen_addr` set in the config, rustscale serves metrics for
+[Prometheus](https://prometheus.io) at `/metrics` on that address:
+
+```toml
+metrics_listen_addr = "127.0.0.1:9090"
+```
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: rustscale
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+```
+
+The endpoint has no authentication, so it gets a listener of its own and
+is never served on `listen_addr`, the port clients reach. Bind it to an
+address only your Prometheus can reach. Without the key, no metrics are
+served.
+
+| Metric | Type | Labels | What it counts |
+| --- | --- | --- | --- |
+| `rustscale_nodes_connected` | gauge | | Nodes with a map stream open, which is what `nodes list` shows as online |
+| `rustscale_registrations_total` | counter | `outcome` | Registration requests from clients: `authorized`, `login_required` (sent to a login page, or still waiting at one), `logged_out`, `denied`, `error` |
+| `rustscale_map_responses_sent_total` | counter | `kind` | Map responses sent: `full` (a node's whole map), `keepalive`, `node_gone` (the node was deleted) |
+| `rustscale_http_requests_total` | counter | `method`, `path`, `code` | HTTP requests from clients, on the public listener and inside Noise sessions (`/machine/register`, `/machine/map`) |
+| `rustscale_http_request_duration_seconds` | histogram | `method`, `path` | Time from a request to the start of its response. A map stream stays open long after that |
+
+`path` is the route that handled the request, or `unmatched` when none
+did, and `method` is `other` for methods the server has no routes for:
+label values never hold text a client chose. No metric names a node, a
+user or a key.
+
+The output is in the OpenMetrics text format, which Prometheus reads.
+Metric names differ from Headscale's (`headscale_...`), so dashboards made
+for Headscale need their queries changed.

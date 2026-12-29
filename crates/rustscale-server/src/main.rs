@@ -196,6 +196,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         "listening"
     );
 
+    let metrics_listener = match config.metrics_listen_addr {
+        Some(addr) => {
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding metrics_listen_addr {addr}"))?;
+            tracing::info!(addr = %listener.local_addr()?, "serving metrics");
+            Some(listener)
+        }
+        None => None,
+    };
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
@@ -210,9 +221,18 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         rustscale_server::admin_router(state.clone()),
     )
     .with_graceful_shutdown(stopped(shutdown_rx.clone()));
+    let metrics = metrics_listener.map(|listener| {
+        axum::serve(listener, rustscale_server::metrics_router(state.clone()))
+            .with_graceful_shutdown(stopped(shutdown_rx.clone()))
+    });
     let public = axum::serve(listener, rustscale_server::router(state))
         .with_graceful_shutdown(stopped(shutdown_rx));
-    let result = tokio::try_join!(async { admin.await }, async { public.await });
+    let result = tokio::try_join!(async { admin.await }, async { public.await }, async {
+        match metrics {
+            Some(metrics) => metrics.await,
+            None => Ok(()),
+        }
+    });
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())
