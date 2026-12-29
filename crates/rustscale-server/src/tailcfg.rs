@@ -148,8 +148,14 @@ pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disco_key: Option<String>,
     pub addresses: Vec<String>,
+    /// The node's addresses, and the routes it serves: peers send it
+    /// traffic for these.
     #[serde(rename = "AllowedIPs")]
     pub allowed_ips: Vec<String>,
+    /// The subnet routes among `allowed_ips` that this node, of the
+    /// nodes that could, is the one serving. Exit routes are never here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub primary_routes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<SocketAddr>,
     #[serde(rename = "HomeDERP", skip_serializing_if = "is_zero")]

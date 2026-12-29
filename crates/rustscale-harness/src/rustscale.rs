@@ -164,6 +164,13 @@ impl RustscaleProcess {
         }
     }
 
+    /// Set the routes node `id` is approved to serve, through `rustscale
+    /// nodes approve-routes`, and return the node as listed afterwards.
+    pub fn approve_routes(&self, id: u64, routes: &[&str]) -> anyhow::Result<serde_json::Value> {
+        let (id, routes) = (id.to_string(), routes.join(","));
+        self.admin(&["nodes", "approve-routes", "--id", &id, "--routes", &routes])
+    }
+
     /// Replace the policy with `text` through `rustscale policy set`.
     pub fn set_policy(&self, text: &str) -> anyhow::Result<()> {
         let file = self.config_path.with_file_name("policy.hujson");

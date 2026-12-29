@@ -224,6 +224,7 @@ impl Store for MemoryStore {
             ephemeral: new.ephemeral,
             created_at: new.created_at,
             key_expiry: new.key_expiry,
+            approved_routes: new.approved_routes,
         };
         s.nodes.insert(node.id, node.clone());
         Ok(node)

@@ -9,14 +9,15 @@ pub mod dns;
 mod ipalloc;
 mod netmap;
 mod pending;
+mod routes;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
@@ -239,6 +240,10 @@ struct Inner {
     requests: AtomicU64,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
+    /// Which node serves each subnet route; see [`routes::elect`]. Kept
+    /// so that a route stays with the node serving it for as long as
+    /// that node can.
+    primaries: Mutex<BTreeMap<IpNet, NodeId>>,
     pending: Pending,
 }
 
@@ -264,6 +269,7 @@ impl Tailnet {
                 changes,
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
+                primaries: Mutex::new(BTreeMap::new()),
                 pending: Pending::default(),
             }),
         }
@@ -662,6 +668,7 @@ impl Tailnet {
                         ephemeral: grant.ephemeral,
                         created_at: ctx.now(),
                         key_expiry,
+                        approved_routes: Vec::new(),
                     })
                     .await?
             }
@@ -785,6 +792,60 @@ impl Tailnet {
             self.notify_changed();
         }
         Ok(())
+    }
+
+    /// Replace the routes `node` is approved to serve, and return the
+    /// node as stored. A route takes effect once the node advertises it;
+    /// approving one it does not advertise yet is allowed, and approvals
+    /// of routes it stops advertising are kept. Approving either exit
+    /// route approves both, because clients only treat a node as an exit
+    /// node when it has both.
+    pub async fn set_approved_routes(&self, node: NodeId, routes: &[IpNet]) -> CoreResult<Node> {
+        let approved = routes::normalize(routes);
+        let (changed, stored) = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let Some(mut current) = tx.get_node(node).await? else {
+                return Err(PluginError::NotFound(format!("node {}", node.0)).into());
+            };
+            if current.approved_routes == approved {
+                return Ok((None, current));
+            }
+            current.approved_routes = approved;
+            tx.update_node(current.clone()).await?;
+            Ok((Some(tx), current))
+        })
+        .await?;
+        if let Some(tx) = changed {
+            commit_change(tx).await?;
+            tracing::info!(node = node.0, routes = ?stored.approved_routes, "approved routes set");
+            self.notify_changed();
+        }
+        Ok(stored)
+    }
+
+    /// The routes each node is serving now: the subnet routes it was
+    /// chosen for among the nodes that could serve them, and its exit
+    /// routes. Nodes serving none are left out.
+    pub async fn serving_routes(&self) -> CoreResult<BTreeMap<NodeId, Vec<IpNet>>> {
+        let snapshot = self.snapshot().await?;
+        Ok(self.serving(&snapshot.nodes, self.ctx().now()))
+    }
+
+    pub(crate) fn serving(&self, nodes: &[Node], now: SystemTime) -> BTreeMap<NodeId, Vec<IpNet>> {
+        let config = &self.inner.config;
+        let able: Vec<&Node> = nodes
+            .iter()
+            .filter(|n| self.is_online(n.id) && !key_expired(n, now))
+            .collect();
+        let mut primaries = self
+            .inner
+            .primaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *primaries = routes::elect(&able, &primaries, |route| {
+            routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix)
+        });
+        routes::serving(nodes, &primaries)
     }
 
     /// Remove a node. Its open map stream, if any, is told the node is

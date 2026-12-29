@@ -608,6 +608,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_routes_are_approved_and_listed() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, Default::default())
+            .await
+            .unwrap();
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            old_node_key: None,
+            hostname: "router".into(),
+            hostinfo: Some(json!({"RoutableIPs": ["10.1.0.0/16", "0.0.0.0/0", "::/0"]})),
+            auth_key: Some(key),
+            expiry: None,
+            followup: None,
+        };
+        state.tailnet.register(input).await.unwrap();
+        let _online = state.tailnet.connect(rustscale_types::NodeId(1));
+
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(
+            nodes[0]["advertised_routes"],
+            json!(["0.0.0.0/0", "10.1.0.0/16", "::/0"])
+        );
+        assert_eq!(nodes[0]["approved_routes"], json!([]));
+        assert_eq!(nodes[0]["serving_routes"], json!([]));
+
+        // One exit route approves both; a route not advertised is
+        // approved but not served.
+        let approve = json!({"routes": ["10.1.0.0/16", "::/0", "192.168.0.0/24"]});
+        let (status, node) = call(&app, "PUT", "/v1/nodes/1/routes", Some(approve)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            node["approved_routes"],
+            json!(["0.0.0.0/0", "10.1.0.0/16", "192.168.0.0/24", "::/0"])
+        );
+        assert_eq!(
+            node["serving_routes"],
+            json!(["0.0.0.0/0", "10.1.0.0/16", "::/0"])
+        );
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0], node);
+
+        // An empty list withdraws every approval.
+        let (status, node) = call(
+            &app,
+            "PUT",
+            "/v1/nodes/1/routes",
+            Some(json!({"routes": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(node["approved_routes"], json!([]));
+        assert_eq!(node["serving_routes"], json!([]));
+
+        let (status, body) = call(
+            &app,
+            "PUT",
+            "/v1/nodes/1/routes",
+            Some(json!({"routes": ["10.1.0.0"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, _) = call(
+            &app,
+            "PUT",
+            "/v1/nodes/9/routes",
+            Some(json!({"routes": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn admin_nodes_register_approves_a_waiting_node() {
         let state = state().await;
         let app = admin_router(state.clone());

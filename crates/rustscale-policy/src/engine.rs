@@ -47,9 +47,9 @@ impl Snapshot {
                         .into_iter()
                         .chain(node.ipv6.map(IpAddr::V6))
                         .collect(),
-                    // TODO(#19): approved subnet and exit routes, once
-                    // nodes can advertise them.
-                    approved_routes: Vec::new(),
+                    // Only what the node both advertises and is approved
+                    // for: an approval alone forwards nothing.
+                    approved_routes: node.routes(),
                 })
                 .collect(),
         }
@@ -240,6 +240,7 @@ mod tests {
             ephemeral: false,
             created_at: SystemTime::UNIX_EPOCH,
             key_expiry: None,
+            approved_routes: Vec::new(),
         }
     }
 

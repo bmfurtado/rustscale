@@ -185,6 +185,25 @@ impl TailscaleNode {
         Ok((text("LoginName"), text("DisplayName")))
     }
 
+    /// `tailscale set <args>`: change this client's preferences, such as
+    /// `--advertise-routes=10.0.0.0/24` or `--exit-node=100.64.0.1`.
+    pub fn set(&self, args: &[&str]) -> anyhow::Result<()> {
+        let mut cmd = vec!["tailscale", "set"];
+        cmd.extend_from_slice(args);
+        self.container.exec_ok(&cmd).map(drop)
+    }
+
+    /// What `tailscale status --json` says about the peer whose device
+    /// is called `hostname`.
+    pub fn peer(&self, hostname: &str) -> anyhow::Result<serde_json::Value> {
+        let status = self.status()?;
+        status["Peer"]
+            .as_object()
+            .and_then(|peers| peers.values().find(|p| p["HostName"] == hostname))
+            .cloned()
+            .with_context(|| format!("{} has no peer {hostname}: {status:#}", self.hostname))
+    }
+
     /// `tailscale status --json`, parsed.
     pub fn status(&self) -> anyhow::Result<serde_json::Value> {
         let text = self.container.exec_ok(&["tailscale", "status", "--json"])?;
@@ -323,5 +342,44 @@ impl TailscaleNode {
     pub fn ping(&self, target: &str) -> anyhow::Result<String> {
         self.container
             .exec_ok(&["tailscale", "ping", "-c", "5", target])
+    }
+}
+
+/// A machine that is not on the tailnet: it answers every TCP connection
+/// to one port with a greeting. Tests put it on a network of its own to
+/// stand for a device behind a subnet router.
+#[derive(Debug)]
+pub struct GreetingHost {
+    container: Container,
+    port: u16,
+}
+
+impl GreetingHost {
+    pub fn start(net: &Network, port: u16, greeting: &str) -> anyhow::Result<Self> {
+        // The Tailscale image is already there and has `nc`.
+        let image = format!("tailscale/tailscale:{}", tailscale_version());
+        let script = format!("while true; do echo {greeting} | nc -l -p {port}; done");
+        let container = Container::run(
+            unique_name("host"),
+            &[
+                "--network",
+                net.name(),
+                "--entrypoint",
+                "sh",
+                &image,
+                "-c",
+                &script,
+            ],
+        )?;
+        Ok(Self { container, port })
+    }
+
+    /// The host's address on `net`, which it was started on.
+    pub fn ip_on(&self, net: &Network) -> anyhow::Result<String> {
+        self.container.ip_on(net)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 }
