@@ -1,4 +1,4 @@
-# 0014: A machine has a node for each user
+# 0015: A machine has a node for each user
 
 Status: proposed (2026-12-29).
 
