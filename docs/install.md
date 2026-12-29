@@ -144,6 +144,15 @@ see the comment in the unit.
 Admin commands need access to the admin socket: run them as root, or add
 your user to the `rustscale` group.
 
+Members of that group can read the config file, which the admin tool
+needs for the socket's path. Keep secrets out of it: put the OIDC client
+secret in a file only the server reads and name it with
+`client_secret_path` instead of writing `client_secret` in the config.
+
+```sh
+install -m 0600 -o rustscale secret.txt /etc/rustscale/oidc_client_secret
+```
+
 ```sh
 rustscale users create alice
 journalctl -u rustscale -f              # the server's log
