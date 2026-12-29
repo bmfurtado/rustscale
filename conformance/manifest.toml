@@ -154,6 +154,8 @@ source = "headscale"
 description = "Create a user"
 status = "partial"
 tests = [
+    "rustscale-server::clients_show_the_profile_a_user_was_created_with",
+    "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::admin_users_create_and_list",
 ]
@@ -178,6 +180,8 @@ source = "headscale"
 description = "List users"
 status = "partial"
 tests = [
+    "rustscale-server::clients_show_the_profile_a_user_was_created_with",
+    "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
     "rustscale-server::admin_users_create_and_list",
     "rustscale-server::admin_client_talks_to_the_socket",
 ]
@@ -213,7 +217,11 @@ id = "cli.nodes.backfillips"
 area = "nodes"
 source = "headscale"
 description = "Backfill missing node IPs"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-core::nodes_missing_an_address_are_given_the_next_free_one",
+    "rustscale-server::admin_nodes_list_by_user_and_backfill",
+]
 
 [[feature]]
 id = "cli.nodes.delete"
@@ -245,6 +253,7 @@ source = "headscale"
 description = "List nodes"
 status = "partial"
 tests = [
+    "rustscale-server::admin_nodes_list_by_user_and_backfill",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::admin_nodes_list_and_delete",
 ]

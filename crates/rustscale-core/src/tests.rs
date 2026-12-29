@@ -2030,13 +2030,16 @@ async fn a_snapshot_is_of_one_generation() {
 async fn a_user_created_through_the_core_is_seen_at_once() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let before = net.snapshot().await.unwrap();
-    let bob = net.create_user("bob").await.unwrap();
+    let bob = net
+        .create_user("bob", LocalProfile::default())
+        .await
+        .unwrap();
     let after = net.snapshot().await.unwrap();
     assert!(after.generation > before.generation);
     assert!(after.users.contains(&bob));
     // A name that is taken changes nothing.
     assert!(matches!(
-        net.create_user("bob").await,
+        net.create_user("bob", LocalProfile::default()).await,
         Err(CoreError::Plugin(PluginError::Conflict(_)))
     ));
     assert!(Arc::ptr_eq(&after, &net.snapshot().await.unwrap()));
@@ -2069,7 +2072,9 @@ async fn renaming_a_user_renames_them_to_their_peers() {
         assert_eq!(known_as().await, ("alicia".into(), "alicia".into()));
 
         // Refusals change nothing and wake nobody.
-        net.create_user("bob").await.unwrap();
+        net.create_user("bob", LocalProfile::default())
+            .await
+            .unwrap();
         let carol = store
             .upsert_provider_user(UserProfile {
                 identity: ProviderIdentity::new("https://idp.example", "sub-1"),
@@ -2346,6 +2351,73 @@ async fn a_netmap_waits_out_a_busy_store() {
     assert!(!building.is_finished());
     drop(held);
     assert_eq!(building.await.unwrap().unwrap().unwrap().node, node);
+}
+
+#[tokio::test]
+async fn nodes_missing_an_address_are_given_the_next_free_one() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth = vec![Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        })];
+        let net = Tailnet::new(plugins);
+        let a = authorized(net.register(named(1, "a")).await.unwrap());
+        let b = authorized(net.register(named(2, "b")).await.unwrap());
+        let c = authorized(net.register(named(3, "c")).await.unwrap());
+        assert_eq!(c.ipv4, Some("100.64.0.3".parse().unwrap()));
+
+        // Nothing is missing: nothing happens.
+        let before = store.generation().await.unwrap();
+        assert!(net.backfill_addresses().await.unwrap().is_empty());
+        assert_eq!(store.generation().await.unwrap(), before);
+
+        // As a database from elsewhere might be: a has no IPv6 address,
+        // b has neither.
+        store
+            .update_node(Node {
+                ipv6: None,
+                ..a.clone()
+            })
+            .await
+            .unwrap();
+        store
+            .update_node(Node {
+                ipv4: None,
+                ipv6: None,
+                ..b.clone()
+            })
+            .await
+            .unwrap();
+        store.bump_generation().await.unwrap();
+        let mut woken = net.subscribe();
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+
+        let changes = net.backfill_addresses().await.unwrap();
+        assert_eq!(
+            changes,
+            [
+                "assigned IPv6 fd7a:115c:a1e0::1 to node 1 (a)",
+                "assigned IPv4 100.64.0.2 to node 2 (b)",
+                "assigned IPv6 fd7a:115c:a1e0::2 to node 2 (b)",
+            ]
+        );
+        assert!(store.generation().await.unwrap() > before);
+        assert!(woken.has_changed().unwrap());
+        // Every node is as it was registered: only what was missing was
+        // filled in, and no two nodes share an address.
+        assert_eq!(
+            store.list_nodes().await.unwrap(),
+            vec![a.clone(), b.clone(), c]
+        );
+        // Peers are told the addresses.
+        let map = net.netmap(a.id).await.unwrap().unwrap();
+        let peer = &map.peers.iter().find(|(n, _)| n.id == b.id).unwrap().0;
+        assert_eq!((peer.ipv4, peer.ipv6), (b.ipv4, b.ipv6));
+        assert!(net.backfill_addresses().await.unwrap().is_empty());
+    }
 }
 
 fn nets(routes: &[&str]) -> Vec<IpNet> {
