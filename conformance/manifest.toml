@@ -536,7 +536,7 @@ tests = [
 id = "server.taildrop"
 area = "server"
 source = "headscale"
-description = "Taildrop file sharing between a user's nodes, unless `taildrop.enabled` is off"
+description = "Taildrop file sharing between a user's untagged nodes, unless `taildrop.enabled` is off (docs/decisions/0010)"
 status = "implemented"
 tests = [
     "rustscale-server::a_node_sends_files_to_its_users_other_nodes_with_taildrop",
