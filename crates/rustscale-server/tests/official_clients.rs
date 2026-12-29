@@ -271,29 +271,28 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
     std::thread::sleep(Duration::from_secs(125));
     assert_eq!(listed(&server, "node-b").unwrap()["online"], true);
 
-    // The ephemeral client loses its connection and is back before the
-    // timeout ends: its connection is cut by restarting the server, with
-    // the clients frozen so that none dials while it is down.
-    for node in [&a, &b] {
-        node.container().pause().unwrap();
-    }
-    server.restart().unwrap();
-    let restarted = Instant::now();
-    std::thread::sleep(Duration::from_secs(10));
-    assert_eq!(listed(&server, "node-b").unwrap()["online"], false);
-    for node in [&a, &b] {
-        node.container().unpause().unwrap();
-    }
+    // The ephemeral client drops its connection to a server that keeps
+    // running, and is back before the timeout ends.
+    b.down().unwrap();
+    wait_until(
+        "node-b is offline",
+        Duration::from_secs(15),
+        &server,
+        || listed(&server, "node-b").unwrap()["online"] == false,
+    );
+    let offline_since = Instant::now();
+    std::thread::sleep(Duration::from_secs(15));
+    b.reconnect(&server.login_server()).unwrap();
     wait_until(
         "node-b is back online",
-        Duration::from_secs(25),
+        Duration::from_secs(20),
         &server,
         || listed(&server, "node-b").is_some_and(|n| n["online"] == true),
     );
 
     // Long after the timeout would have ended it is the same node, with
     // the same addresses, and reachable.
-    while restarted.elapsed() < Duration::from_secs(75) {
+    while offline_since.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_secs(1));
     }
     let after = listed(&server, "node-b").unwrap();
@@ -307,8 +306,8 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
     // An ephemeral node that is gone when the server comes back is
     // removed once the timeout has passed since the restart, or the
     // minute every stored node is given to come back if that is longer.
-    // The other client redials more than two minutes after its last dial.
-    std::thread::sleep(Duration::from_secs(65));
+    // The other client is frozen across the restart so that it does not
+    // dial while the server is down.
     drop(b);
     a.container().pause().unwrap();
     server.restart().unwrap();
