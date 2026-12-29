@@ -45,12 +45,25 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   Once a policy is set, only what it accepts is allowed, whatever the
   option says; a policy without `acls` allows nothing.
 - **A policy that cannot be enforced in full is refused.** The engine
-  handles `acls`, `grants`, `groups`, `hosts`, `tagOwners` and `tests`. A
-  policy with a non-empty `ssh`, `nodeAttrs`, `postures` or similar
-  section is rejected by name, because ignoring a section would leave the
-  operator with rules that silently do nothing. `autoApprovers` is the
+  handles `acls`, `grants`, `groups`, `hosts`, `tagOwners`, `tests`,
+  `nodeAttrs` and `randomizeClientPort`. A policy with a non-empty `ssh`,
+  `postures` or similar section is rejected by name, because ignoring a
+  section would leave the operator with rules that silently do nothing.
+  `autoApprovers` is the
   exception: it is validated and stored but approves nothing until nodes
   can advertise routes (#19), which cannot widen access.
+- **Node attributes go to the client as written, except those that
+  cannot work here.** (Proposed 2026-12-29, not yet discussed with the
+  maintainer.) An attribute in `nodeAttrs` is a name the client
+  interprets, such as `drive:share`; Tailscale hands out any name,
+  including ones it does not know, and so does this engine, as Headscale
+  does. Refused, by the rule above, are the ones that need a part of the
+  server that does not exist: `funnel` (Tailscale's ingress relays),
+  `nextdns:` (rewriting resolvers per node, #64) and `ipPool` (address
+  pools). `disable-ipv4` is acted on by the core, which leaves the IPv4
+  address out of what the node and its peers are told. The alternative,
+  a fixed list of allowed names, would have to follow every client
+  release.
 - **Fail closed at startup.** If the stored policy is not one this version
   can enforce, the server does not start. Upgrading must not turn a
   working policy into such a one: forms an earlier version accepted and

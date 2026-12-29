@@ -60,11 +60,18 @@ struct CapturedNode {
 
 #[derive(Debug, Deserialize)]
 struct CapturedDevice {
+    #[serde(default)]
     packet_filter_rules: Vec<WireRule>,
     /// Names of the devices in this device's netmap.
+    #[serde(default)]
     peers: BTreeSet<String>,
     /// By peer, the routes this device was told the peer serves.
+    #[serde(default)]
     peer_routes: BTreeMap<String, CapturedRoutes>,
+    /// The names in the device's own capability map. Only recorded for
+    /// captures about `nodeAttrs`.
+    #[serde(default)]
+    capabilities: BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,7 +364,11 @@ fn peer_failures(category: &str, at_least: usize) -> BTreeMap<String, String> {
 /// with the same message. Returns the captures that differ.
 fn refusal_failures(category: &str, at_least: usize) -> BTreeMap<String, String> {
     let captures = load(category);
-    let rejected: Vec<_> = captures.iter().filter(|c| !c.accepted).collect();
+    let rejected: Vec<_> = captures
+        .iter()
+        .filter(about_node_attrs)
+        .filter(|c| !c.accepted)
+        .collect();
     assert!(
         rejected.len() >= at_least,
         "only {} rejections",
@@ -772,6 +783,145 @@ fn grants_steer_routes_to_the_routers_tailscale_steers_them_to() {
         "only {told} routes told and {withheld} withheld"
     );
     check_against_known_gaps(failures, &[]);
+}
+
+/// Capabilities Tailscale's service gives devices for reasons other than
+/// `nodeAttrs`: the tailnet's settings, the role of the device's owner,
+/// features every tailnet has. The policy engine has no say in them, so
+/// they are left out on both sides of the comparison.
+const NOT_FROM_NODE_ATTRS: &[&str] = &[
+    "default-auto-update",
+    "https://tailscale.com/cap/file-sharing",
+    "https://tailscale.com/cap/is-admin",
+    "https://tailscale.com/cap/is-owner",
+    "https://tailscale.com/cap/ssh",
+    "https://tailscale.com/cap/tailnet-lock",
+    "never-gso-equal-tail",
+    "probe-udp-lifetime",
+    "ssh-behavior-v1",
+    "ssh-env-vars",
+    "store-appc-routes",
+    "tailnet-display-name",
+];
+
+const FUNNEL: &str = "Funnel needs Tailscale's ingress relays; the attribute is refused";
+const IP_POOL: &str = "addresses are not handed out from pools; ipPool is refused";
+const ROLES: &str = "autogroup:admin and autogroup:owner need user roles (#30)";
+const NEXTDNS: &str = "nextdns: attributes are refused until resolvers can be rewritten (#64)";
+
+/// Captures filed with the `nodeAttrs` ones that are about the policy's
+/// `derpMap` section instead. Relays are set in the server's
+/// configuration, and the section is refused as unsupported, so these
+/// say nothing about node attributes.
+fn about_node_attrs(capture: &&Capture) -> bool {
+    !capture.test_id.starts_with("nodeattrs-derpmap-")
+}
+
+/// `nodeAttrs` captures the engine is known to answer differently.
+const NODE_ATTR_GAPS: &[(&str, &str)] = &[
+    ("nodeattrs-attr-c1-funnel", FUNNEL),
+    ("nodeattrs-funnel-f1-tag", FUNNEL),
+    ("nodeattrs-funnel-f2-user", FUNNEL),
+    ("nodeattrs-ippool-g1-admin", IP_POOL),
+    ("nodeattrs-ippool-g2-group", IP_POOL),
+    ("nodeattrs-ippool-g3-mixed", IP_POOL),
+    ("nodeattrs-target-a10-autogroup-admin", ROLES),
+    ("nodeattrs-target-a11-autogroup-owner", ROLES),
+    ("nodeattrs-merge-b5-multiple-nextdns", NEXTDNS),
+    ("nodeattrs-nextdns-d1-profile", NEXTDNS),
+    ("nodeattrs-nextdns-d2-no-device-info", NEXTDNS),
+    ("nodeattrs-nextdns-d3-per-tag", NEXTDNS),
+    ("nodeattrs-nextdns-d4-empty-profile", NEXTDNS),
+    ("nodeattrs-nextdns-d5-profile-path", NEXTDNS),
+    ("nodeattrs-nextdns-d6-profile-query", NEXTDNS),
+    ("nodeattrs-nextdns-d7-profile-space", NEXTDNS),
+    ("nodeattrs-nextdns-d11-resolver-profile", NEXTDNS),
+    ("nodeattrs-nextdns-d13-resolver-malformed", NEXTDNS),
+    ("nodeattrs-interaction-h3-policy-uses-everything", NEXTDNS),
+];
+
+#[test]
+fn node_attributes_match_tailscale() {
+    let captures = load("nodeattrs");
+    let captures: Vec<&Capture> = captures.iter().filter(about_node_attrs).collect();
+    assert!(captures.len() >= 60, "only {} captures", captures.len());
+
+    let mut failures: BTreeMap<String, String> = BTreeMap::new();
+    let mut compared = 0;
+    for capture in captures.iter().filter(|c| c.accepted) {
+        let policy = match Policy::parse(&capture.policy) {
+            Ok(policy) => policy,
+            Err(e) => {
+                failures.insert(capture.test_id.clone(), format!("rejected: {e}"));
+                continue;
+            }
+        };
+        let (users, nodes, ids) = tailnet(capture);
+        let evaluation = policy.evaluate(Tailnet {
+            users: &users,
+            nodes: &nodes,
+        });
+        for (name, device) in &capture.devices {
+            let from_policy =
+                |attribute: &&String| !NOT_FROM_NODE_ATTRS.contains(&attribute.as_str());
+            let want: BTreeSet<&String> = device.capabilities.iter().filter(from_policy).collect();
+            let got: BTreeSet<&String> = evaluation
+                .attributes()
+                .get(&ids[name])
+                .into_iter()
+                .flatten()
+                .filter(from_policy)
+                .collect();
+            compared += 1;
+            if want != got {
+                failures
+                    .entry(capture.test_id.clone())
+                    .or_insert_with(|| format!("{name}:\n   want {want:?}\n    got {got:?}"));
+            }
+        }
+    }
+    assert!(compared >= 280, "only {compared} devices compared");
+    check_against_known_gaps(failures, NODE_ATTR_GAPS);
+}
+
+#[test]
+fn node_attribute_policies_tailscale_rejects_are_rejected() {
+    let captures = load("nodeattrs");
+    let rejected: Vec<_> = captures
+        .iter()
+        .filter(about_node_attrs)
+        .filter(|c| !c.accepted)
+        .collect();
+    assert!(rejected.len() >= 4, "only {} rejections", rejected.len());
+
+    let mut failures = BTreeMap::new();
+    for capture in rejected {
+        // Tailscale answered one of them with "internal server error",
+        // which is not a message to match.
+        let want = capture
+            .error
+            .as_deref()
+            .filter(|m| *m != "internal server error");
+        match (Policy::parse(&capture.policy), want) {
+            (Ok(_), _) => {
+                failures.insert(capture.test_id.clone(), "accepted".to_owned());
+            }
+            (Err(e), Some(want)) if e.to_string() != want => {
+                failures.insert(
+                    capture.test_id.clone(),
+                    format!("want {want:?}\n    got {:?}", e.to_string()),
+                );
+            }
+            (Err(_), _) => {}
+        }
+    }
+    check_against_known_gaps(
+        failures,
+        &[(
+            "nodeattrs-error-e4-reserved-ippool",
+            "refused as unsupported before the pool's range is looked at",
+        )],
+    );
 }
 
 fn check_against_known_gaps(mut failures: BTreeMap<String, String>, gaps: &[(&str, &str)]) {

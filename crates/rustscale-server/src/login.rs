@@ -179,7 +179,7 @@ fn page(status: StatusCode, title: &str, body: &str) -> Response {
          body{{font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1rem;\
          line-height:1.5;color:#1c1c1c}}h1{{font-size:1.4rem}}\
          dl{{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1rem}}\
-         dt{{color:#555}}dd{{margin:0;overflow-wrap:anywhere}}\
+         dt{{color:#645}}dd{{margin:0;overflow-wrap:anywhere}}\
          code{{background:#f1f1f1;padding:.15rem .3rem;border-radius:.2rem;overflow-wrap:anywhere}}\
          button{{font:inherit;padding:.5rem 1.2rem;cursor:pointer}}\
          </style></head><body><h1>{title}</h1>{body}</body></html>\n",

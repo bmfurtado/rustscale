@@ -34,6 +34,7 @@ cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata
 | --- | --- | --- |
 | `acl.jsonl.zst` | `acl_results/` | 231 policies using `acls`: 207 accepted, 24 rejected with an error message |
 | `grant.jsonl.zst` | `grant_results/` | 340 policies using `grants`, 94 of them with `via`: 291 accepted, 49 rejected with an error message |
+| `nodeattrs.jsonl.zst` | `nodeattrs_results/` | 101 policies: 66 using `nodeAttrs` or `randomizeClientPort` (62 accepted, 4 rejected) and 35 about the `derpMap` section, which the tests leave out |
 | `policytest.jsonl.zst` | `policytest_results/` | 72 policies with a `tests` section: 13 accepted, 59 refused over their tests |
 | `routes.jsonl.zst` | `routes_results/` | 153 policies on tailnets with subnet routers and exit nodes, most with `autoApprovers` |
 
@@ -51,3 +52,12 @@ Fields of a capture:
   failed (`user` is the entry's `src`) and what Tailscale said of each.
 - `devices.<name>.packet_filter_rules`: the filter sent to that device.
 - `devices.<name>.peers`: the devices in its netmap.
+
+The `nodeAttrs` captures record something else about each device, and
+leave the filter and peers out:
+
+- `devices.<name>.capabilities`: the names in the device's own capability
+  map. That holds the attributes the policy gave it, among others that
+  Tailscale gives every device or derives from the tailnet's settings.
+- `devices.<name>.addresses`: the device's own addresses, which lack the
+  IPv4 one under the `disable-ipv4` attribute.

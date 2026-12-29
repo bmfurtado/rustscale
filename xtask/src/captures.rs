@@ -2,8 +2,9 @@
 //!
 //! Headscale publishes these under `hscontrol/policy/v2/testdata/`
 //! (BSD-3-Clause). A capture holds the whole netmap of every device, of
-//! which the policy tests need only the packet filter and the list of
-//! peers, so the import keeps those and drops the rest.
+//! which the policy tests need only the packet filter, the list of peers
+//! and, for `nodeAttrs`, the device's capabilities, so the import keeps
+//! those and drops the rest.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 const CATEGORIES: &[(&str, &str)] = &[
     ("acl_results", "acl"),
     ("grant_results", "grant"),
+    ("nodeattrs_results", "nodeattrs"),
     ("policytest_results", "policytest"),
     ("routes_results", "routes"),
 ];
@@ -38,7 +40,8 @@ pub fn import(root: &Path, headscale_testdata: &Path) -> anyhow::Result<()> {
         let mut lines = String::new();
         for path in &paths {
             let text = fs::read_to_string(path)?;
-            let reduced = reduce(&text).with_context(|| format!("reducing {}", path.display()))?;
+            let reduced = reduce(&text, *name == "nodeattrs")
+                .with_context(|| format!("reducing {}", path.display()))?;
             lines.push_str(&serde_json::to_string(&reduced)?);
             lines.push('\n');
         }
@@ -61,7 +64,9 @@ pub fn import(root: &Path, headscale_testdata: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn reduce(text: &str) -> anyhow::Result<Value> {
+/// `capabilities` adds what the capture is about when it is about
+/// `nodeAttrs`: the names in each device's own capability map.
+fn reduce(text: &str, capabilities: bool) -> anyhow::Result<Value> {
     let capture: Value = serde_json::from_str(&rustscale_policy::hujson::to_json(text)?)?;
     let input = &capture["input"];
 
@@ -75,6 +80,9 @@ fn reduce(text: &str) -> anyhow::Result<Value> {
     let accepted = match input["api_response_code"].as_u64() {
         Some(200) => true,
         Some(400) => false,
+        // Tailscale answered "internal server error": not accepted, but
+        // with no message worth matching.
+        Some(500) => false,
         other => bail!("unexpected api_response_code: {other:?}"),
     };
 
@@ -111,14 +119,24 @@ fn reduce(text: &str) -> anyhow::Result<Value> {
                 Value::Null => json!([]),
                 rules => rules.clone(),
             };
-            devices.insert(
-                name.clone(),
-                json!({
-                    "packet_filter_rules": rules,
-                    "peers": peers,
-                    "peer_routes": peer_routes,
-                }),
-            );
+            let mut reduced = json!({
+                "packet_filter_rules": rules,
+                "peers": peers,
+                "peer_routes": peer_routes,
+            });
+            if capabilities {
+                // The filters of these captures are those of whatever
+                // else the policy holds, which other captures cover.
+                reduced = json!({});
+                let Some(caps) = device["netmap"]["SelfNode"]["CapMap"].as_object() else {
+                    // Captured without its netmap: it says nothing here.
+                    continue;
+                };
+                // serde_json keeps object keys sorted.
+                reduced["capabilities"] = json!(caps.keys().collect::<Vec<_>>());
+                reduced["addresses"] = device["netmap"]["SelfNode"]["Addresses"].clone();
+            }
+            devices.insert(name.clone(), reduced);
         }
     }
 

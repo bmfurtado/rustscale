@@ -26,6 +26,11 @@ pub enum PolicyError {
     /// effect.
     #[error("policy section \"{0}\" is not supported yet")]
     Unsupported(String),
+    /// A node attribute Tailscale accepts but this server cannot make
+    /// work. Handing it out would leave a node claiming a feature that
+    /// does nothing.
+    #[error("nodeAttrs: {0} is not supported yet")]
+    UnsupportedAttribute(String),
     /// The policy is well-formed but breaks a rule.
     #[error("{0}")]
     Invalid(String),
@@ -222,6 +227,16 @@ pub struct AutoApprovers {
     pub exit_node: Vec<Owner>,
 }
 
+/// One `nodeAttrs` entry: every device among `targets` is given `attrs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeAttr {
+    pub targets: Vec<Alias>,
+    /// Attribute names, passed to the device as they are written. Most
+    /// switch a client feature on or off; the client decides what a name
+    /// means, and ignores one it does not know.
+    pub attrs: Vec<String>,
+}
+
 /// A parsed and validated policy file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -236,6 +251,11 @@ pub struct Policy {
     /// What the policy's author expects it to allow and refuse. See
     /// [`Policy::run_tests`].
     pub tests: Vec<PolicyTest>,
+    pub node_attrs: Vec<NodeAttr>,
+    /// `randomizeClientPort`: every device picks a random port for
+    /// WireGuard instead of 41641. The same as giving every device the
+    /// `randomize-client-port` attribute.
+    pub randomize_client_port: bool,
 }
 
 /// One entry of the `tests` section: connections from `src` that the
@@ -256,13 +276,11 @@ pub struct PolicyTest {
 /// Sections of a Tailscale policy file this engine does not act on.
 const UNSUPPORTED_SECTIONS: &[&str] = &[
     "ssh",
-    "nodeAttrs",
     "sshTests",
     "postures",
     "ipsets",
     "derpMap",
     "disableIPv4",
-    "randomizeClientPort",
     "oneCGNATRoute",
 ];
 
@@ -294,6 +312,7 @@ impl Policy {
         let mut policy = Policy::default();
         let mut acls = None;
         let mut grants = None;
+        let mut node_attrs = None;
         for (key, value) in &top {
             match key.as_str() {
                 "groups" => policy.groups = parse_groups(value, tolerated)?,
@@ -306,6 +325,14 @@ impl Policy {
                 // Parsed after the loop: rules refer to the other sections.
                 "acls" => acls = Some(value),
                 "grants" => grants = Some(value),
+                "nodeAttrs" => node_attrs = Some(value),
+                "randomizeClientPort" => {
+                    policy.randomize_client_port = match value {
+                        Value::Bool(on) => *on,
+                        Value::Null => false,
+                        _ => return syntax("randomizeClientPort must be true or false"),
+                    };
+                }
                 "$schema" => {}
                 section if UNSUPPORTED_SECTIONS.contains(&section) => {
                     if !is_empty(value) {
@@ -325,6 +352,13 @@ impl Policy {
             policy.grants = array(value, "grants")?
                 .iter()
                 .map(parse_grant)
+                .collect::<Result<_, _>>()?;
+        }
+
+        if let Some(value) = node_attrs {
+            policy.node_attrs = array(value, "nodeAttrs")?
+                .iter()
+                .map(parse_node_attr)
                 .collect::<Result<_, _>>()?;
         }
 
@@ -351,6 +385,40 @@ impl Policy {
         }
         for grant in &self.grants {
             self.validate_grant(grant)?;
+        }
+        for entry in &self.node_attrs {
+            self.validate_node_attr(entry)?;
+        }
+        Ok(())
+    }
+
+    fn validate_node_attr(&self, entry: &NodeAttr) -> Result<(), PolicyError> {
+        for target in &entry.targets {
+            match target {
+                Alias::Tag(tag) if !self.tag_owners.contains_key(tag) => {
+                    return invalid(format!("tag not found: {tag:?}"));
+                }
+                Alias::Group(group) if !self.groups.contains_key(group) => {
+                    return invalid(format!("group not found: {group:?}"));
+                }
+                Alias::Host(host) if !self.hosts.contains_key(host) => {
+                    return invalid(format!("{host:?}: invalid address"));
+                }
+                Alias::AutoGroup(
+                    group @ (AutoGroup::SelfDevices | AutoGroup::Internet | AutoGroup::DangerAll),
+                ) => {
+                    return invalid(format!(
+                        "{:?} not valid as a nodeAttrs target",
+                        group.as_str()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for attr in &entry.attrs {
+            if let Some(what) = unsupported_attribute(attr) {
+                return Err(PolicyError::UnsupportedAttribute(what.to_owned()));
+            }
         }
         Ok(())
     }
@@ -593,6 +661,54 @@ fn check_capability_name(name: &str) -> Result<(), PolicyError> {
         return invalid("capability name must not be in the tailscale.com domain");
     }
     Ok(())
+}
+
+/// Why `attr` is refused, if it is: attributes that only work with a
+/// part of the control server this one does not have.
+fn unsupported_attribute(attr: &str) -> Option<&'static str> {
+    if attr == "funnel" {
+        // Funnel needs Tailscale's public ingress relays.
+        Some("\"funnel\"")
+    } else if attr.starts_with("nextdns:") {
+        // TODO(#64): rewrite the configured NextDNS resolvers per node.
+        Some("\"nextdns:\" (#64)")
+    } else {
+        None
+    }
+}
+
+fn parse_node_attr(value: &Value) -> Result<NodeAttr, PolicyError> {
+    let Some(fields) = object(value, "a nodeAttrs entry")? else {
+        return syntax("a nodeAttrs entry must be an object");
+    };
+    let mut entry = NodeAttr {
+        targets: Vec::new(),
+        attrs: Vec::new(),
+    };
+    for (key, value) in fields {
+        match key.as_str() {
+            "target" => {
+                entry.targets = array(value, "nodeAttrs target")?
+                    .iter()
+                    .map(|target| Alias::parse(string(target, "a nodeAttrs target")?))
+                    .collect::<Result<_, _>>()?;
+            }
+            "attr" => {
+                entry.attrs = array(value, "nodeAttrs attr")?
+                    .iter()
+                    .map(|attr| string(attr, "a nodeAttrs attr").map(str::to_owned))
+                    .collect::<Result<_, _>>()?;
+            }
+            // Addresses are not handed out from per-group pools.
+            "ipPool" => {
+                if !is_empty(value) {
+                    return Err(PolicyError::UnsupportedAttribute("ipPool".to_owned()));
+                }
+            }
+            other => return invalid(format!("unknown nodeAttrs field {other:?}")),
+        }
+    }
+    Ok(entry)
 }
 
 fn is_empty(value: &Value) -> bool {
@@ -1317,7 +1433,7 @@ mod tests {
 
     #[test]
     fn sections_that_are_not_enforced_are_refused_unless_empty() {
-        for section in ["ssh", "nodeAttrs", "sshTests", "postures"] {
+        for section in ["ssh", "sshTests", "postures"] {
             let text = format!(r#"{{"{section}": [{{"x": 1}}]}}"#);
             assert_eq!(
                 Policy::parse(&text),
@@ -1326,10 +1442,10 @@ mod tests {
             assert!(Policy::parse(&format!(r#"{{"{section}": []}}"#)).is_ok());
         }
         assert_eq!(
-            Policy::parse(r#"{"randomizeClientPort": true}"#),
-            Err(PolicyError::Unsupported("randomizeClientPort".into()))
+            Policy::parse(r#"{"disableIPv4": true}"#),
+            Err(PolicyError::Unsupported("disableIPv4".into()))
         );
-        assert!(Policy::parse(r#"{"randomizeClientPort": false}"#).is_ok());
+        assert!(Policy::parse(r#"{"disableIPv4": false}"#).is_ok());
         assert!(matches!(
             Policy::parse(r#"{"acl": []}"#),
             Err(PolicyError::Invalid(message)) if message.contains("unknown policy section")
@@ -1644,6 +1760,63 @@ mod tests {
             Policy::parse(r#"{"tests": [{"src": "alice@", "accept": "a:1"}]}"#),
             Err(PolicyError::Syntax(_))
         ));
+    }
+
+    #[test]
+    fn node_attributes_that_cannot_work_here_are_refused() {
+        let with = |entry: &str| Policy::parse(&format!(r#"{{"nodeAttrs": [{entry}]}}"#));
+        let refused = |what: &str| Err(PolicyError::UnsupportedAttribute(what.to_owned()));
+        assert_eq!(
+            with(r#"{"target": ["*"], "attr": ["funnel"]}"#),
+            refused("\"funnel\"")
+        );
+        assert_eq!(
+            with(r#"{"target": ["*"], "attr": ["drive:share", "nextdns:abc123"]}"#),
+            refused("\"nextdns:\" (#64)")
+        );
+        assert_eq!(
+            with(r#"{"target": ["*"], "ipPool": ["100.81.0.0/16"]}"#),
+            refused("ipPool")
+        );
+        // Any other name goes to the client, which knows what it means.
+        let policy = with(r#"{"target": ["*"], "attr": ["drive:share", "custom:x"]}"#).unwrap();
+        assert_eq!(policy.node_attrs[0].attrs, ["drive:share", "custom:x"]);
+        assert_eq!(policy.node_attrs[0].targets, [Alias::Wildcard]);
+    }
+
+    #[test]
+    fn node_attribute_targets_must_exist_and_be_devices() {
+        let with = |target: &str| {
+            Policy::parse(&format!(
+                r#"{{"groups": {{"group:dev": []}}, "tagOwners": {{"tag:web": []}},
+                    "hosts": {{"box": "100.64.0.1"}},
+                    "nodeAttrs": [{{"target": ["{target}"], "attr": ["drive:share"]}}]}}"#
+            ))
+        };
+        for target in [
+            "*",
+            "alice@",
+            "group:dev",
+            "tag:web",
+            "box",
+            "100.64.0.0/24",
+            "autogroup:member",
+            "autogroup:tagged",
+        ] {
+            assert!(with(target).is_ok(), "{target}");
+        }
+        for target in [
+            "group:none",
+            "tag:none",
+            "nowhere",
+            "autogroup:self",
+            "autogroup:internet",
+        ] {
+            assert!(
+                matches!(with(target), Err(PolicyError::Invalid(_))),
+                "{target}"
+            );
+        }
     }
 
     #[test]
