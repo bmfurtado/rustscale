@@ -73,6 +73,25 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   whoever creates the key owns the tag; rustscale has no such person yet,
   since every key is made by the administrator, who may apply any tag
   (#30). Without a policy nothing defines tags and none is refused.
+- **An administrator can tag a node, and a login decides whether tags
+  stay.** Proposed 2026-12-29 with `nodes tag`; the maintainer has not
+  yet confirmed it. `nodes tag` replaces a node's tags with a set the
+  policy defines, never an empty one, as Headscale's does. At a login
+  for an existing node:
+  - a login that brings tags (a tagged key) replaces the node's tags;
+  - a login without tags, under a new node key (`tailscale logout` and
+    `login`), makes the node its user's again. This is how tags are
+    taken off, whether an administrator or a key put them there;
+  - a login without tags, for the same user and under the node key the
+    node has, is the same device coming back and keeps the tags, if the
+    policy still defines all of them. Otherwise it is the user's node
+    again;
+  - a login for another user never keeps the tags.
+
+  These are Headscale's rules, apart from the policy check, which is
+  rustscale's. Nothing records who put a tag on a node, so tags from a
+  key and tags from an administrator are treated alike. Telling them
+  apart would need a stored origin per node.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no
@@ -121,6 +140,7 @@ nodes are a target.
 ## Not decided here
 
 - Tags a client asks for with `--advertise-tags` (#22). Tags come only
-  from pre-auth keys today, which an administrator creates.
+  from pre-auth keys and from `nodes tag` today, both in an
+  administrator's hands.
 - Grants and policy self-tests (#20), SSH rules (#21), subnet routes, exit
   nodes and auto-approval (#19).

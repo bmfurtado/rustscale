@@ -753,6 +753,24 @@ async fn tags_an_administrator_set_last_until_the_node_logs_in_anew() {
 }
 
 #[tokio::test]
+async fn tags_the_policy_no_longer_defines_are_not_kept_at_a_login() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let web: BTreeSet<String> = ["tag:web".to_owned()].into();
+    net.set_node_tags(a.id, web.clone()).await.unwrap();
+    let again = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert_eq!(again.tags, web);
+
+    // The policy stops defining the tag: the same device coming back is
+    // its user's node again, and stays so if the tag returns.
+    net.set_policy("closed").await.unwrap();
+    let again = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert_eq!((again.id, again.user), (a.id, a.user));
+    assert!(again.tags.is_empty(), "{:?}", again.tags);
+}
+
+#[tokio::test]
 async fn a_login_for_another_user_does_not_inherit_a_nodes_tags() {
     let store = Arc::new(MemoryStore::new());
     let alice = store.create_user("alice").await.unwrap().id;

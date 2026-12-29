@@ -650,11 +650,19 @@ impl Tailnet {
                 // for one, stay. With a new node key it is a fresh
                 // login, and an untagged one makes the node its user's
                 // again, as on Headscale and on Tailscale's own service.
-                // A login for another user never inherits the tags.
+                // A login for another user never inherits the tags, and
+                // tags the policy no longer defines are not kept: like
+                // tags a key brings, they are judged at every login.
                 let same_device_again =
                     grant.tags.is_empty() && node.node_key == node_key && node.user == grant.user;
+                let keeps_tags = same_device_again
+                    && match self.check_tags_in(ctx, &node.tags) {
+                        Ok(()) => true,
+                        Err(CoreError::Plugin(PluginError::Invalid(_))) => false,
+                        Err(e) => return Err(e),
+                    };
                 node.user = grant.user;
-                if !same_device_again {
+                if !keeps_tags {
                     node.tags = grant.tags;
                 }
                 node.ephemeral = grant.ephemeral;
