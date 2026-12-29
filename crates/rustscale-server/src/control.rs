@@ -497,10 +497,11 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
 }
 
 /// The capability version from which a client is sent changes to the
-/// map it holds instead of the whole map again. Every field
-/// [`map_changes`] uses is understood from this version on; the last to
-/// arrive were the patches to a peer's key, expiry and online state.
-const MIN_VERSION_FOR_CHANGES: u32 = 54;
+/// map it holds instead of the whole map again: the first to understand
+/// every field [`map_changes`] uses. Patches to a peer came with version
+/// 33 for its relay and endpoints, and with 36 for its keys, expiry and
+/// online state; the other fields are older.
+const MIN_VERSION_FOR_CHANGES: u32 = 36;
 
 /// What turns `old`, the whole map as a client holds it, into `new`:
 /// only the parts that differ, and of the peers only those that are

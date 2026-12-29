@@ -248,7 +248,6 @@ impl MapStream {
             let peer = peers.iter_mut().find(|peer| id(peer) == patch["NodeID"]);
             let peer = peer.expect("a patch is for a peer the client has");
             for (from, to) in [
-                ("DERPRegion", "HomeDERP"),
                 ("Endpoints", "Endpoints"),
                 ("Key", "Key"),
                 ("DiscoKey", "DiscoKey"),
@@ -1005,6 +1004,23 @@ async fn a_change_a_patch_cannot_say_sends_the_peer_whole() {
         "renamed.rustscale.internal."
     );
     assert_eq!(sent["PeersChanged"][0]["ID"], 2);
+
+    // The device moves to another home relay: that is part of the
+    // Hostinfo a patch does not carry.
+    let moved = json!({
+        "Version": 130,
+        "NodeKey": node_key(2),
+        "OmitPeers": true,
+        "Hostinfo": {"Hostname": "renamed", "OS": "linux", "NetInfo": {"PreferredDERP": 9}},
+    });
+    assert_eq!(b.post("/machine/map", moved).await.status(), 200);
+    let sent = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&sent), ["PeersChanged"], "{sent:#}");
+    assert_eq!(sent["PeersChanged"][0]["HomeDERP"], 9);
+    assert_eq!(
+        sent["PeersChanged"][0]["Hostinfo"]["NetInfo"]["PreferredDERP"],
+        9
+    );
 }
 
 #[tokio::test]

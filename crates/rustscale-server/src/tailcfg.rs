@@ -140,14 +140,15 @@ pub struct MapResponse {
 /// `tailcfg.PeerChange`: the fields of one peer that changed. A field
 /// left out stays as the client has it, so a patch can set a field but
 /// never clear one.
+///
+/// `DERPRegion` is left out: a node's home relay is part of its
+/// `Hostinfo`, which no patch carries, so a peer that changes relay is
+/// always sent whole.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PeerChange {
     #[serde(rename = "NodeID")]
     pub node_id: u64,
-    /// The peer's home relay.
-    #[serde(rename = "DERPRegion", skip_serializing_if = "is_zero")]
-    pub derp_region: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<SocketAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,7 +171,6 @@ impl PeerChange {
         let changed = |differs: bool| differs.then_some(());
         let patch = Self {
             node_id: new.id,
-            derp_region: changed(old.home_derp != new.home_derp).map_or(0, |()| new.home_derp),
             endpoints: changed(old.endpoints != new.endpoints)
                 .map(|()| new.endpoints.clone())
                 .unwrap_or_default(),
@@ -185,9 +185,6 @@ impl PeerChange {
     /// `node` as a client holds it after this patch.
     fn applied_to(&self, node: &Node) -> Node {
         let mut node = node.clone();
-        if self.derp_region != 0 {
-            node.home_derp = self.derp_region;
-        }
         if !self.endpoints.is_empty() {
             node.endpoints.clone_from(&self.endpoints);
         }
@@ -569,7 +566,6 @@ mod tests {
         let new = Node {
             key: "nodekey:bb".into(),
             disco_key: Some("discokey:bb".into()),
-            home_derp: 9,
             key_expiry: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
             ..old.clone()
         };
@@ -578,7 +574,7 @@ mod tests {
             serde_json::to_value(&patch).unwrap(),
             serde_json::json!({
                 "NodeID": 2, "Key": "nodekey:bb", "DiscoKey": "discokey:bb",
-                "DERPRegion": 9, "KeyExpiry": "1970-01-01T00:00:01Z",
+                "KeyExpiry": "1970-01-01T00:00:01Z",
             })
         );
 
@@ -590,7 +586,7 @@ mod tests {
                 ..old.clone()
             },
             Node {
-                home_derp: 0,
+                home_derp: 9,
                 ..old.clone()
             },
             Node {

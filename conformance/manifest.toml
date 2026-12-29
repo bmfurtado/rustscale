@@ -94,7 +94,7 @@ source = "tailscale-client"
 description = "Streaming network map updates"
 # An open stream is sent only what changed: new and changed peers, patches
 # to single fields of a peer, removed peers, and the parts of the map that
-# differ. Clients older than capability version 54 get the whole map again.
+# differ. Clients older than capability version 36 get the whole map again.
 status = "partial"
 tests = [
     "rustscale-server::an_open_stream_is_sent_only_what_changed",
