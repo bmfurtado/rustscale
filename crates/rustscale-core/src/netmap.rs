@@ -154,6 +154,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         dns: DnsConfig::for_node(
             config.magic_dns,
             &config.base_domain,
+            (config.ipv4_prefix, config.ipv6_prefix),
             &config.dns,
             &tailnet.extra_records(),
         ),

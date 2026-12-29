@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 
+use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_types::{Node, NodeId};
 
 /// The longest DNS label.
@@ -75,7 +76,11 @@ pub struct DnsConfig {
     pub resolvers: Vec<Resolver>,
     /// Resolvers the client uses only where the device has none.
     pub fallback_resolvers: Vec<Resolver>,
-    /// Domains whose names are looked up at particular resolvers.
+    /// Domains whose names are looked up at particular resolvers. A
+    /// domain with no resolvers is one the client answers itself: with
+    /// MagicDNS, the reverse-lookup zones of the address ranges nodes are
+    /// numbered from, so that the name of a node's address is asked of
+    /// the client and not of a nameserver that cannot know it.
     pub routes: BTreeMap<String, Vec<Resolver>>,
     /// Records the client answers itself.
     pub extra_records: Vec<DnsRecord>,
@@ -85,6 +90,7 @@ impl DnsConfig {
     pub(crate) fn for_node(
         magic_dns: bool,
         base_domain: &str,
+        prefixes: (Ipv4Net, Ipv6Net),
         settings: &DnsSettings,
         extra_records: &[DnsRecord],
     ) -> Self {
@@ -105,15 +111,86 @@ impl DnsConfig {
         } else {
             (Vec::new(), settings.nameservers.clone())
         };
+        let mut routes = settings.split.clone();
+        if magic_dns {
+            let zones = reverse_zones_v4(prefixes.0)
+                .into_iter()
+                .chain(reverse_zones_v6(prefixes.1));
+            for zone in zones {
+                // Resolvers the administrator set for a zone stay.
+                routes.entry(zone).or_default();
+            }
+        }
         Self {
             magic_dns,
             search_domains,
             resolvers,
             fallback_resolvers,
-            routes: settings.split.clone(),
+            routes,
             extra_records: extra_records.to_vec(),
         }
     }
+}
+
+/// The reverse-lookup zones that together hold exactly the addresses of
+/// `prefix`, without trailing dots: `100.64.0.0/10` gives
+/// `64.100.in-addr.arpa` to `127.100.in-addr.arpa`. A zone ends on a
+/// whole octet, so a prefix that does not is covered by several.
+fn reverse_zones_v4(prefix: Ipv4Net) -> Vec<String> {
+    let octets = prefix.network().octets();
+    let whole = usize::from(prefix.prefix_len() / 8);
+    let zone = |labels: &[u8]| {
+        let labels: Vec<String> = labels.iter().rev().map(u8::to_string).collect();
+        format!("{}.in-addr.arpa", labels.join("."))
+    };
+    let spare = prefix.prefix_len() % 8;
+    if whole == 0 && spare == 0 {
+        return vec!["in-addr.arpa".to_owned()];
+    }
+    if spare == 0 {
+        return vec![zone(&octets[..whole])];
+    }
+    let first = octets[whole];
+    (0..1u16 << (8 - spare))
+        .filter_map(|n| u8::try_from(u16::from(first) + n).ok())
+        .map(|last| {
+            let mut labels = octets[..whole].to_vec();
+            labels.push(last);
+            zone(&labels)
+        })
+        .collect()
+}
+
+/// As [`reverse_zones_v4`], for an IPv6 prefix: its zones end on a whole
+/// hexadecimal digit. `fd7a:115c:a1e0::/48` gives
+/// `0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa`.
+fn reverse_zones_v6(prefix: Ipv6Net) -> Vec<String> {
+    let digits: Vec<u8> = prefix
+        .network()
+        .octets()
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0xf])
+        .collect();
+    let whole = usize::from(prefix.prefix_len() / 4);
+    let zone = |digits: &[u8]| {
+        let labels: Vec<String> = digits.iter().rev().map(|d| format!("{d:x}")).collect();
+        match labels.is_empty() {
+            true => "ip6.arpa".to_owned(),
+            false => format!("{}.ip6.arpa", labels.join(".")),
+        }
+    };
+    let spare = prefix.prefix_len() % 4;
+    if spare == 0 {
+        return vec![zone(&digits[..whole])];
+    }
+    let first = digits[whole];
+    (0..1u8 << (4 - spare))
+        .map(|n| {
+            let mut labels = digits[..whole].to_vec();
+            labels.push(first + n);
+            zone(&labels)
+        })
+        .collect()
 }
 
 /// The fully qualified name of `node`, without a trailing dot.
@@ -214,23 +291,96 @@ mod tests {
                 addr: "100.64.0.9".parse().unwrap(),
             }],
         };
-        let sent = DnsConfig::for_node(true, "ts.example.com", &settings, &settings.extra_records);
+        let prefixes = (
+            "100.64.0.0/10".parse().unwrap(),
+            "fd7a:115c:a1e0::/48".parse().unwrap(),
+        );
+        let sent = DnsConfig::for_node(
+            true,
+            "ts.example.com",
+            prefixes,
+            &settings,
+            &settings.extra_records,
+        );
         assert_eq!(sent.resolvers, settings.nameservers);
         assert_eq!(sent.fallback_resolvers, []);
-        assert_eq!(sent.routes, settings.split);
+        // The split domain keeps its resolvers; the zones for looking
+        // up a node's address have none, so the client answers them.
+        assert_eq!(sent.routes["corp.example.com"], [ip("10.0.0.53")]);
+        assert_eq!(sent.routes["64.100.in-addr.arpa"], []);
+        assert_eq!(sent.routes["127.100.in-addr.arpa"], []);
+        assert_eq!(sent.routes["0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"], []);
+        assert_eq!(sent.routes.len(), 1 + 64 + 1);
         assert_eq!(sent.extra_records, settings.extra_records);
         // The base domain comes first and is not repeated.
         assert_eq!(sent.search_domains, ["ts.example.com", "corp.example.com"]);
 
         settings.override_local_dns = false;
-        let sent = DnsConfig::for_node(false, "ts.example.com", &settings, &settings.extra_records);
+        let sent = DnsConfig::for_node(
+            false,
+            "ts.example.com",
+            prefixes,
+            &settings,
+            &settings.extra_records,
+        );
         assert_eq!(sent.resolvers, []);
         assert_eq!(sent.fallback_resolvers, settings.nameservers);
         // Without MagicDNS the base domain is a search domain only if
         // the administrator lists it.
         assert_eq!(sent.search_domains, ["corp.example.com", "ts.example.com"]);
+        // And nothing answers for the nodes' addresses.
         assert_eq!(sent.routes, settings.split);
         assert_eq!(sent.extra_records, settings.extra_records);
+    }
+
+    #[test]
+    fn an_administrators_resolvers_for_a_reverse_zone_are_kept() {
+        let ip = |s: &str| Resolver::Ip(s.parse().unwrap());
+        let settings = DnsSettings {
+            split: BTreeMap::from([("64.100.in-addr.arpa".to_owned(), vec![ip("10.0.0.53")])]),
+            ..DnsSettings::default()
+        };
+        let prefixes = (
+            "100.64.0.0/10".parse().unwrap(),
+            "fd7a:115c:a1e0::/48".parse().unwrap(),
+        );
+        let sent = DnsConfig::for_node(true, "ts.example.com", prefixes, &settings, &[]);
+        assert_eq!(sent.routes["64.100.in-addr.arpa"], [ip("10.0.0.53")]);
+        assert_eq!(sent.routes["65.100.in-addr.arpa"], []);
+    }
+
+    #[test]
+    fn reverse_zones_cover_exactly_the_prefix() {
+        let v4 = |prefix: &str| reverse_zones_v4(prefix.parse().unwrap());
+        let zones = v4("100.64.0.0/10");
+        assert_eq!(zones.len(), 64);
+        assert_eq!(zones[0], "64.100.in-addr.arpa");
+        assert_eq!(zones[63], "127.100.in-addr.arpa");
+        assert_eq!(v4("100.72.0.0/16"), ["72.100.in-addr.arpa"]);
+        assert_eq!(v4("10.0.0.0/8"), ["10.in-addr.arpa"]);
+        assert_eq!(
+            v4("192.168.4.0/23"),
+            ["4.168.192.in-addr.arpa", "5.168.192.in-addr.arpa"]
+        );
+        assert_eq!(v4("192.168.4.7/32"), ["7.4.168.192.in-addr.arpa"]);
+        assert_eq!(v4("0.0.0.0/0"), ["in-addr.arpa"]);
+        assert_eq!(v4("128.0.0.0/1").len(), 128);
+
+        let v6 = |prefix: &str| reverse_zones_v6(prefix.parse().unwrap());
+        assert_eq!(
+            v6("fd7a:115c:a1e0::/48"),
+            ["0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"]
+        );
+        assert_eq!(
+            v6("fd7a:115c:a1e8::/46"),
+            [
+                "8.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa",
+                "9.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa",
+                "a.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa",
+                "b.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa",
+            ]
+        );
+        assert_eq!(v6("::/0"), ["ip6.arpa"]);
     }
 
     #[test]

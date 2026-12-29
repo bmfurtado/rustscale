@@ -457,7 +457,8 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
             netmap.fqdn(&netmap.node),
             &netmap.own_routes,
             routes_of(netmap, &netmap.node),
-            None,
+            // The node asking is connected, or it would not be asking.
+            Some(true),
         )),
         derp_map: Some(derp_map(&netmap.derp)),
         peers: Some(peers),
