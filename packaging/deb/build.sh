@@ -56,4 +56,6 @@ Description: Self-hosted Tailscale control server
 CONTROL
 
 mkdir -p "$out"
-dpkg-deb --root-owner-group --build "$pkg" "$out/rustscale_${deb_version}_${arch}.deb"
+# The file keeps the version as tagged: GitHub renames release files that
+# contain a `~`, which would no longer match their line in SHA256SUMS.
+dpkg-deb --root-owner-group --build "$pkg" "$out/rustscale_${version}_${arch}.deb"
