@@ -328,6 +328,59 @@ fn login_names(node: &TailscaleNode) -> Vec<String> {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn clients_show_the_profile_a_user_was_created_with() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    let picture = "https://example.com/alice.png";
+    let created = server
+        .admin(&[
+            "users",
+            "create",
+            "alice",
+            "--display-name",
+            "Alice Example",
+            "--picture-url",
+            picture,
+        ])
+        .unwrap();
+    assert_eq!(created["display_name"], "Alice Example");
+    server.create_user("bob").unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &server.create_auth_key("alice", &[]).unwrap());
+    join(&server, &b, &server.create_auth_key("bob", &[]).unwrap());
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    // The login is the name; the display name and picture are the ones
+    // given, to the user's own client and to a peer's.
+    assert_eq!(
+        a.account().unwrap(),
+        ("alice".to_owned(), "Alice Example".to_owned())
+    );
+    let status = b.status().unwrap();
+    let users = status["User"].as_object().unwrap();
+    let alice = users.values().find(|u| u["LoginName"] == "alice").unwrap();
+    assert_eq!(alice["DisplayName"], "Alice Example");
+    assert_eq!(alice["ProfilePicURL"], picture);
+    // A user created with a name only is shown by it.
+    assert_eq!(b.account().unwrap(), ("bob".to_owned(), "bob".to_owned()));
+
+    let named = |filter: &[&str]| {
+        let mut args = vec!["users", "list"];
+        args.extend_from_slice(filter);
+        let users = server.admin(&args).unwrap();
+        let names = users.as_array().unwrap().iter().map(|u| u["name"].clone());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(named(&[]), ["alice", "bob"]);
+    assert_eq!(named(&["--name", "bob"]), ["bob"]);
+    assert_eq!(named(&["--identifier", "2"]), ["bob"]);
+    assert!(named(&["--name", "bob", "--identifier", "1"]).is_empty());
+    assert!(named(&["--email", "alice@example.com"]).is_empty());
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed() {
     require_docker!();
     let (net, _relay, server) = setup();
@@ -2075,6 +2128,105 @@ fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
     assert_eq!(log_uploads_after_joining(&net, &hs.login_server(), &key), 0);
 }
 
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn the_policy_approves_a_tagged_routers_subnet_without_an_administrator() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let lan = Network::create().unwrap();
+    let subnet = lan.subnet().unwrap();
+    let host = GreetingHost::start(&lan, 8080, "hello-from-the-lan").unwrap();
+    let host_ip = host.ip_on(&lan).unwrap();
+    let policy = |approvers: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:router": ["alice@"]}},
+                "acls": [{{"action": "accept", "src": ["*"], "dst": ["*:*"]}}],
+                "autoApprovers": {approvers},
+            }}"#
+        )
+    };
+    // Only the subnet at first, and only for routers.
+    server
+        .set_policy(&policy(&format!(
+            r#"{{"routes": {{"{subnet}": ["tag:router"]}}}}"#
+        )))
+        .unwrap();
+    let plain = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:router"])
+        .unwrap();
+
+    let router = TailscaleNode::start_on_networks(&[&net, &lan], "router").unwrap();
+    let impostor = TailscaleNode::start(&net, "impostor").unwrap();
+    let client = TailscaleNode::start(&net, "client").unwrap();
+    join(&server, &router, &tagged);
+    join(&server, &impostor, &plain);
+    join(&server, &client, &plain);
+    client.set(&["--accept-routes"]).unwrap();
+    client.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    let wait = Duration::from_secs(30);
+    let greeting = || client.read_greeting(&host_ip, host.port(), Duration::from_secs(5));
+    let routes = |hostname: &str, field: &str| {
+        let nodes = server.nodes().unwrap();
+        let node = nodes.iter().find(|n| n["hostname"] == hostname).unwrap();
+        node[field].clone()
+    };
+
+    // Both offer the subnet and to be an exit node. Nobody approves
+    // anything by hand.
+    let advertise = format!("--advertise-routes={subnet}");
+    for node in [&router, &impostor] {
+        node.set(&[&advertise, "--advertise-exit-node"]).unwrap();
+    }
+    eventually(&server, wait, || {
+        let advertised = routes("impostor", "advertised_routes");
+        (advertised.as_array().unwrap().len() == 3)
+            .then_some(())
+            .ok_or(format!("the impostor has not advertised: {advertised}"))
+    });
+
+    // The router's subnet is approved by the policy and carries traffic;
+    // the untagged node's same offer is not, nor is either exit node.
+    eventually(&server, wait, || {
+        greeting().map(drop).map_err(|e| e.to_string())
+    });
+    assert_eq!(
+        routes("router", "approved_routes"),
+        serde_json::json!([subnet])
+    );
+    assert_eq!(routes("impostor", "approved_routes"), serde_json::json!([]));
+    assert_eq!(
+        client.known_peer("router").unwrap()["PrimaryRoutes"],
+        serde_json::json!([subnet])
+    );
+    assert!(client.known_peer("impostor").unwrap()["PrimaryRoutes"].is_null());
+    assert_eq!(
+        client.known_peer("router").unwrap()["ExitNodeOption"],
+        false
+    );
+
+    // The policy changes to approve routers as exit nodes: the router
+    // already offering becomes one without reporting anything again.
+    server
+        .set_policy(&policy(&format!(
+            r#"{{"routes": {{"{subnet}": ["tag:router"]}}, "exitNode": ["tag:router"]}}"#
+        )))
+        .unwrap();
+    eventually(&server, wait, || {
+        let peer = client.known_peer("router").unwrap();
+        (peer["ExitNodeOption"] == true)
+            .then_some(())
+            .ok_or(format!("not offered as an exit node: {peer:#}"))
+    });
+    assert_eq!(
+        client.known_peer("impostor").unwrap()["ExitNodeOption"],
+        false
+    );
+    assert_eq!(routes("impostor", "approved_routes"), serde_json::json!([]));
+}
+
 /// Join a node with an ordinary pre-auth key and another with a tagged
 /// one, and say whether each client is told its key expires.
 fn key_expiry_by_kind_of_key(
@@ -2150,4 +2302,84 @@ fn nodes_joined_with_a_key_expire_unless_tagged_as_on_headscale() {
             "key of a tagged node expires": false,
         })
     );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_client_is_told_only_of_the_routes_the_policy_lets_it_use() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let lan = Network::create().unwrap();
+    let subnet = lan.subnet().unwrap();
+    let host = GreetingHost::start(&lan, 8080, "hello-from-the-lan").unwrap();
+    let host_ip = host.ip_on(&lan).unwrap();
+    // The router serves the LAN and a second subnet. Alice may use the
+    // LAN; Bob may reach the router itself; nobody may use the second.
+    server
+        .set_policy(&format!(
+            r#"{{
+                "tagOwners": {{"tag:router": ["alice@"]}},
+                "acls": [
+                    {{"action": "accept", "src": ["alice@"], "dst": ["{subnet}:*"]}},
+                    {{"action": "accept", "src": ["bob@"], "dst": ["tag:router:*"]}},
+                ],
+                "autoApprovers": {{"routes": {{"{subnet}": ["tag:router"], "10.99.0.0/16": ["tag:router"]}}}},
+            }}"#
+        ))
+        .unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:router"])
+        .unwrap();
+    let alices = server.create_auth_key("alice", &[]).unwrap();
+    let bobs = server.create_auth_key("bob", &[]).unwrap();
+
+    let router = TailscaleNode::start_on_networks(&[&net, &lan], "router").unwrap();
+    let alice = TailscaleNode::start(&net, "alice").unwrap();
+    let bob = TailscaleNode::start(&net, "bob").unwrap();
+    join(&server, &router, &tagged);
+    join(&server, &alice, &alices);
+    join(&server, &bob, &bobs);
+    for client in [&alice, &bob] {
+        client.set(&["--accept-routes"]).unwrap();
+    }
+    router
+        .set(&[&format!("--advertise-routes={subnet},10.99.0.0/16")])
+        .unwrap();
+    let wait = Duration::from_secs(30);
+
+    // Alice is told of the LAN alone, and reaches a host on it.
+    eventually(&server, wait, || {
+        alice
+            .read_greeting(&host_ip, host.port(), Duration::from_secs(5))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    assert_eq!(
+        alice.known_peer("router").unwrap()["PrimaryRoutes"],
+        serde_json::json!([subnet])
+    );
+
+    // Bob has the router as a peer, with no route through it, and does
+    // not reach the host.
+    bob.wait_for_peers(1, wait).unwrap();
+    let seen = bob.known_peer("router").unwrap();
+    assert!(seen["PrimaryRoutes"].is_null(), "{seen:#}");
+    let allowed = seen["AllowedIPs"].as_array().unwrap();
+    assert!(
+        allowed
+            .iter()
+            .all(|ip| ip.as_str().unwrap().ends_with("/32")
+                || ip.as_str().unwrap().ends_with("/128")),
+        "{seen:#}"
+    );
+    assert!(
+        bob.read_greeting(&host_ip, host.port(), Duration::from_secs(3))
+            .is_err()
+    );
+
+    // The router itself serves both.
+    let own = router.status().unwrap()["Self"].clone();
+    assert_eq!(own["PrimaryRoutes"].as_array().unwrap().len(), 2, "{own:#}");
 }

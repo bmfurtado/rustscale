@@ -11,12 +11,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use rustscale_types::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange};
 
 use crate::ipset::{IpSet, net_string};
-use crate::model::{Acl, Alias, AutoGroup, Grant, Policy};
+use crate::model::{Acl, Alias, AutoGroup, Grant, Owner, Policy};
 
 /// A user as the policy sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +200,44 @@ impl Policy {
         }
     }
 
+    /// Whether `owner` covers `node`: the user it belongs to, a group
+    /// that user is in, or a tag it carries. A tagged device belongs to
+    /// its tags, not to a user.
+    fn owns(&self, tailnet: Tailnet<'_>, owner: &Owner, node: &PolicyNode) -> bool {
+        let is_user =
+            |name: &String| node.owner().is_some() && node.owner() == self.user_id(tailnet, name);
+        match owner {
+            Owner::User(name) => is_user(name),
+            Owner::Group(group) => self.groups.get(group).into_iter().flatten().any(is_user),
+            Owner::Tag(tag) => node.tags.contains(tag),
+            Owner::AutoGroup(group) => match group.as_str() {
+                "autogroup:member" => !node.is_tagged(),
+                "autogroup:tagged" => node.is_tagged(),
+                // The groups by role: nobody has a role to be in one by.
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether `autoApprovers` approves `route` for `node` when it
+    /// advertises it.
+    ///
+    /// An exit route is approved by `exitNode` alone. Any other route is
+    /// approved by an entry of `routes` for the route itself or for a
+    /// prefix containing it; an entry for `0.0.0.0/0` so approves every
+    /// IPv4 subnet, but no exit node.
+    pub fn auto_approves(&self, tailnet: Tailnet<'_>, node: &PolicyNode, route: IpNet) -> bool {
+        let approvers = &self.auto_approvers;
+        let any = |owners: &[Owner]| owners.iter().any(|owner| self.owns(tailnet, owner, node));
+        if route.prefix_len() == 0 {
+            return any(&approvers.exit_node);
+        }
+        approvers
+            .routes
+            .iter()
+            .any(|(covering, owners)| covering.contains(&route) && any(owners))
+    }
+
     /// The addresses an alias stands for. `autogroup:self` depends on the
     /// device being compiled for and is handled by the caller; here it is
     /// empty.
@@ -313,9 +352,39 @@ impl Policy {
             .map(|node| (node.id, reduce(node, rules_for(&grants, node, &owners))))
             .collect();
 
+        // The rules as each device holds them when it asks which routes
+        // it may use: those every device is offered, kept once, and its
+        // own user's rules to themselves.
+        let matches = |rules: &mut dyn Iterator<Item = &Rule>| -> Arc<Vec<Match>> {
+            Arc::new(rules.map(Match::of).collect())
+        };
+        let offered = matches(&mut grants.iter().flat_map(|grant| &grant.rules));
+        let to_self: BTreeMap<u64, Arc<Vec<Match>>> = by_owner
+            .keys()
+            .map(|owner| {
+                let own = grants.iter().filter_map(|grant| grant.to_self.get(owner));
+                (*owner, matches(&mut own.flatten()))
+            })
+            .collect();
+        let viewers = tailnet
+            .nodes
+            .iter()
+            .map(|node| {
+                let viewer = Viewer {
+                    ips: node.ips.clone(),
+                    subnet_routes: node.subnet_routes().collect(),
+                    is_exit_node: node.is_exit_node(),
+                    offered: Arc::clone(&offered),
+                    to_self: node.owner().and_then(|owner| to_self.get(&owner).cloned()),
+                };
+                (node.id, viewer)
+            })
+            .collect();
+
         Evaluation {
             filters,
             peers: peers(tailnet, &grants, &by_owner, &owners),
+            viewers,
         }
     }
 
@@ -466,6 +535,40 @@ impl Policy {
 pub struct Evaluation {
     filters: BTreeMap<u64, Vec<FilterRule>>,
     peers: BTreeMap<u64, BTreeSet<u64>>,
+    /// Per device, what [`Evaluation::usable_routes`] judges by.
+    viewers: BTreeMap<u64, Viewer>,
+}
+
+/// A device as a user of other devices' routes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Viewer {
+    ips: Vec<IpAddr>,
+    subnet_routes: Vec<IpNet>,
+    is_exit_node: bool,
+    /// The rules every device is offered, before any is cut down to what
+    /// one device serves. Shared between all devices.
+    offered: Arc<Vec<Match>>,
+    /// Its user's `autogroup:self` rules, shared between their devices.
+    to_self: Option<Arc<Vec<Match>>>,
+}
+
+/// The addresses one rule lets send, and those it lets them send to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Match {
+    sources: IpSet,
+    destinations: IpSet,
+    /// Whether a destination lies outside every private range.
+    to_internet: bool,
+}
+
+impl Match {
+    fn of(rule: &Rule) -> Match {
+        Match {
+            sources: (*rule.sources).clone(),
+            destinations: (*rule.destinations).clone(),
+            to_internet: rule.to_internet,
+        }
+    }
 }
 
 impl Evaluation {
@@ -474,6 +577,59 @@ impl Evaluation {
     /// device that was not in the tailnet.
     pub fn filter(&self, node: u64) -> &[FilterRule] {
         self.filters.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// Which of `routes`, served by some peer, the device `viewer` is to
+    /// be told of.
+    ///
+    /// A subnet route is one a rule lets the device send to or be sent
+    /// to from, itself or on behalf of a subnet it routes, or one it
+    /// routes too, so that a router standing by knows who serves its
+    /// subnet. As a receiver an exit node also stands for the internet.
+    ///
+    /// The exit routes cover every address, so they go by another test:
+    /// a rule must let the device send to the internet.
+    pub fn usable_routes(&self, viewer: u64, routes: &[IpNet]) -> Vec<IpNet> {
+        let Some(viewer) = self.viewers.get(&viewer) else {
+            return Vec::new();
+        };
+        let stands_for = |set: &IpSet| {
+            viewer.ips.iter().any(|ip| set.contains(*ip))
+                || viewer
+                    .subnet_routes
+                    .iter()
+                    .any(|own| set.overlaps_net(*own))
+        };
+        // Per rule: the rule itself, whether the device sends under it,
+        // and whether it receives.
+        let rules: Vec<(&Match, bool, bool)> = viewer
+            .offered
+            .iter()
+            .chain(viewer.to_self.iter().flat_map(|own| own.iter()))
+            .map(|rule| {
+                let sends = stands_for(&rule.sources);
+                let receives =
+                    stands_for(&rule.destinations) || (viewer.is_exit_node && rule.to_internet);
+                (rule, sends, receives)
+            })
+            .collect();
+        let usable = |route: IpNet| {
+            if route.prefix_len() == 0 {
+                return rules
+                    .iter()
+                    .any(|(rule, sends, _)| *sends && rule.to_internet);
+            }
+            viewer.subnet_routes.contains(&route)
+                || rules.iter().any(|(rule, sends, receives)| {
+                    (*sends && rule.destinations.overlaps_net(route))
+                        || (*receives && rule.sources.overlaps_net(route))
+                })
+        };
+        routes
+            .iter()
+            .copied()
+            .filter(|route| usable(*route))
+            .collect()
     }
 
     /// The devices `node` is told about. Mostly that is mutual: the devices
@@ -1707,5 +1863,59 @@ mod tests {
         assert!(rules[0].ip_proto.is_empty());
         assert_eq!(rules[1].ip_proto, [17]);
         assert_eq!(rules[1].dst_ports.len(), 4);
+    }
+
+    #[test]
+    fn routes_are_approved_for_their_approvers_only() {
+        let policy = Policy::parse(
+            r#"{
+                "groups": {"group:net": ["alice@"]},
+                "tagOwners": {"tag:router": [], "tag:exit": []},
+                "autoApprovers": {
+                    "routes": {
+                        "10.0.0.0/8": ["tag:router"],
+                        "192.168.0.0/16": ["group:net", "bob@"],
+                        "0.0.0.0/0": ["autogroup:member"],
+                    },
+                    "exitNode": ["tag:exit"],
+                },
+            }"#,
+        )
+        .unwrap();
+        let users = [user(1, "alice"), user(2, "bob"), user(3, "carol")];
+        let nodes = [
+            node(1, 1, &[], &[]),
+            node(2, 2, &[], &[]),
+            node(3, 3, &[], &[]),
+            node(4, 1, &["tag:router"], &[]),
+            node(5, 1, &["tag:exit"], &[]),
+        ];
+        let tailnet = Tailnet {
+            users: &users,
+            nodes: &nodes,
+        };
+        let approves = |node: usize, route: &str| {
+            policy.auto_approves(tailnet, &nodes[node - 1], route.parse().unwrap())
+        };
+
+        // The route itself or one inside it, not one that merely overlaps.
+        assert!(approves(4, "10.0.0.0/8") && approves(4, "10.1.2.0/24"));
+        assert!(!approves(4, "8.0.0.0/6") && !approves(4, "11.0.0.0/8"));
+        // By tag, by group and by user. A tagged device is not its
+        // user's: alice's tagged router gets nothing as alice.
+        assert!(approves(1, "192.168.1.0/24") && approves(2, "192.168.1.0/24"));
+        assert!(!approves(4, "192.168.1.0/24") && !approves(5, "192.168.1.0/24"));
+        // An entry for everything approves any IPv4 subnet, for carol too,
+        // but neither an exit node nor an IPv6 route.
+        assert!(approves(3, "192.168.1.0/24") && approves(3, "172.16.0.0/12"));
+        assert!(!approves(3, "0.0.0.0/0") && !approves(3, "::/0"));
+        assert!(!approves(3, "fd00::/64"));
+        // Exit routes go by `exitNode` alone.
+        assert!(approves(5, "0.0.0.0/0") && approves(5, "::/0"));
+        assert!(!approves(4, "0.0.0.0/0") && !approves(5, "10.0.0.0/8"));
+
+        // No section, no approval.
+        let none = Policy::parse(r#"{"acls": []}"#).unwrap();
+        assert!(!none.auto_approves(tailnet, &nodes[3], "10.0.0.0/8".parse().unwrap()));
     }
 }

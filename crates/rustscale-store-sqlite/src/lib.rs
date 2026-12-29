@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rustscale_plugin_api::{
-    NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
 };
 use rustscale_types::{
     AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User,
@@ -673,6 +673,27 @@ impl Store for SqliteStore {
                     Err(PluginError::Conflict(format!("user {name:?} exists")))
                 }
                 Err(e) => Err(backend(e)),
+            }
+        })
+        .await
+    }
+
+    async fn set_user_profile(&self, id: UserId, profile: LocalProfile) -> PluginResult<User> {
+        self.with(move |conn| {
+            let updated = conn.query_row(
+                &format!(
+                    "UPDATE users SET display_name = ?2, profile_pic_url = ?3 \
+                     WHERE id = ?1 AND issuer IS NULL RETURNING {USER_COLUMNS}"
+                ),
+                params![id.0 as i64, profile.display_name, profile.profile_pic_url],
+                user_from,
+            );
+            match updated.optional().map_err(backend)? {
+                Some(user) => Ok(user),
+                None if user_exists(conn, id)? => Err(PluginError::Invalid(
+                    "a user from an identity provider is described by the provider".into(),
+                )),
+                None => Err(PluginError::NotFound(format!("user {}", id.0))),
             }
         })
         .await

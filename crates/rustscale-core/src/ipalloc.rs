@@ -65,12 +65,36 @@ pub enum IpAllocation {
     Random,
 }
 
+impl IpAllocation {
+    /// A free IPv4 address in `prefix` for a node joining `nodes`.
+    pub(crate) fn v4(self, prefix: Ipv4Net, nodes: &[Node]) -> Option<Ipv4Addr> {
+        match self {
+            Self::Sequential => next_v4(prefix, nodes),
+            Self::Random => random_v4(prefix, nodes, random_or_lowest),
+        }
+    }
+
+    /// A free IPv6 address in `prefix` for a node joining `nodes`.
+    pub(crate) fn v6(self, prefix: Ipv6Net, nodes: &[Node]) -> Option<Ipv6Addr> {
+        match self {
+            Self::Sequential => next_v6(prefix, nodes),
+            Self::Random => random_v6(prefix, nodes, random_or_lowest),
+        }
+    }
+}
+
+/// A random pick, or zero where the operating system gives no randomness:
+/// the lowest free address is then as good as any.
+fn random_or_lowest() -> u128 {
+    os_random().unwrap_or_default()
+}
+
 /// How many random picks are tried before taking the lowest free address
 /// instead. Picks only keep missing in a prefix that is nearly full.
 const RANDOM_PICKS: usize = 64;
 
 /// Random bits from the operating system.
-pub(crate) fn os_random() -> Result<u128, getrandom::Error> {
+fn os_random() -> Result<u128, getrandom::Error> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes)?;
     Ok(u128::from_be_bytes(bytes))
@@ -78,7 +102,7 @@ pub(crate) fn os_random() -> Result<u128, getrandom::Error> {
 
 /// A free IPv4 address in `prefix` picked with `random`, under the rules
 /// of [`next_v4`].
-pub(crate) fn random_v4(
+fn random_v4(
     prefix: Ipv4Net,
     nodes: &[Node],
     mut random: impl FnMut() -> u128,
@@ -102,7 +126,7 @@ pub(crate) fn random_v4(
 
 /// A free IPv6 address in `prefix` picked with `random`, under the rules
 /// of [`next_v6`].
-pub(crate) fn random_v6(
+fn random_v6(
     prefix: Ipv6Net,
     nodes: &[Node],
     mut random: impl FnMut() -> u128,

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use rustscale_plugin_api::{
-    NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
 };
 use rustscale_types::{
     AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User, UserId,
@@ -33,6 +33,7 @@ struct State {
 
 type Gate = tokio::sync::Mutex<()>;
 
+const PROVIDER_PROFILES: &str = "a user from an identity provider is described by the provider";
 const PROVIDER_NAMES: &str = "a user from an identity provider is named by the provider";
 
 #[derive(Debug, Default)]
@@ -207,6 +208,20 @@ impl Store for MemoryStore {
             return Err(PluginError::Conflict(format!("user {name:?} exists")));
         }
         name.clone_into(&mut user.name);
+        Ok(user.clone())
+    }
+
+    async fn set_user_profile(&self, id: UserId, profile: LocalProfile) -> PluginResult<User> {
+        let mut s = self.lock().await;
+        let user = s
+            .users
+            .get_mut(&id)
+            .ok_or_else(|| PluginError::NotFound(format!("user {}", id.0)))?;
+        if user.provider.is_some() {
+            return Err(PluginError::Invalid(PROVIDER_PROFILES.into()));
+        }
+        user.display_name = profile.display_name;
+        user.profile_pic_url = profile.profile_pic_url;
         Ok(user.clone())
     }
 
@@ -458,6 +473,11 @@ mod tests {
     #[tokio::test]
     async fn users_get_sequential_ids_and_unique_names() {
         suite::users_get_sequential_ids_and_unique_names(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn local_users_are_given_a_profile() {
+        suite::local_users_are_given_a_profile(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

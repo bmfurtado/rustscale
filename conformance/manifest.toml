@@ -154,6 +154,8 @@ source = "headscale"
 description = "Create a user"
 status = "partial"
 tests = [
+    "rustscale-server::clients_show_the_profile_a_user_was_created_with",
+    "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::admin_users_create_and_list",
 ]
@@ -178,6 +180,8 @@ source = "headscale"
 description = "List users"
 status = "partial"
 tests = [
+    "rustscale-server::clients_show_the_profile_a_user_was_created_with",
+    "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
     "rustscale-server::admin_users_create_and_list",
     "rustscale-server::admin_client_talks_to_the_socket",
 ]
@@ -213,7 +217,11 @@ id = "cli.nodes.backfillips"
 area = "nodes"
 source = "headscale"
 description = "Backfill missing node IPs"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-core::nodes_missing_an_address_are_given_the_next_free_one",
+    "rustscale-server::admin_nodes_list_by_user_and_backfill",
+]
 
 [[feature]]
 id = "cli.nodes.delete"
@@ -245,6 +253,7 @@ source = "headscale"
 description = "List nodes"
 status = "partial"
 tests = [
+    "rustscale-server::admin_nodes_list_by_user_and_backfill",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::admin_nodes_list_and_delete",
 ]
@@ -482,7 +491,14 @@ id = "policy.autoapprovers"
 area = "policy"
 source = "headscale"
 description = "Auto-approvers for routes and exit nodes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::the_policy_approves_a_tagged_routers_subnet_without_an_administrator",
+    "rustscale-policy::routes_are_auto_approved_as_by_tailscale",
+    "rustscale-policy::routes_are_approved_for_their_approvers_only",
+    "rustscale-policy::auto_approvers_approve_advertised_routes_of_the_policy_in_force",
+    "rustscale-core::the_policy_approves_routes_as_they_are_advertised_and_when_it_changes",
+]
 
 [[feature]]
 id = "dns.magicdns"
@@ -554,6 +570,11 @@ source = "headscale"
 description = "Subnet routers"
 status = "partial"
 tests = [
+    "rustscale-policy::route_packet_filters_match_tailscale",
+    "rustscale-policy::route_peer_visibility_matches_tailscale",
+    "rustscale-policy::devices_are_told_of_the_routes_tailscale_tells_them_of",
+    "rustscale-server::a_client_is_told_only_of_the_routes_the_policy_lets_it_use",
+    "rustscale-server::a_device_is_told_only_of_the_routes_the_policy_lets_it_use",
     "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
     "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
     "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
@@ -571,6 +592,8 @@ source = "headscale"
 description = "Exit nodes"
 status = "partial"
 tests = [
+    "rustscale-policy::route_packet_filters_match_tailscale",
+    "rustscale-policy::route_peer_visibility_matches_tailscale",
     "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
     "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
     "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
@@ -659,6 +682,7 @@ tests = [
     "rustscale-core::random_allocation_picks_inside_the_prefix_and_skips_what_is_not_free",
     "rustscale-core::random_allocation_falls_back_to_the_lowest_free_address",
     "rustscale-core::random_allocation_spreads_over_the_prefix",
+    "rustscale-core::new_and_missing_addresses_are_picked_at_random_when_configured",
     "rustscale-server::address_allocation_is_sequential_or_random",
 ]
 
