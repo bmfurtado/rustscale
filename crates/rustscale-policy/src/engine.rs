@@ -48,7 +48,8 @@ impl Snapshot {
                         .chain(node.ipv6.map(IpAddr::V6))
                         .collect(),
                     // TODO(#19): approved subnet and exit routes, once
-                    // nodes can advertise them.
+                    // nodes can advertise them. Until then a grant with
+                    // `via` finds no router and gives no access (#60).
                     approved_routes: Vec::new(),
                 })
                 .collect(),
@@ -74,7 +75,7 @@ pub enum DefaultPolicy {
     DenyAll,
 }
 
-/// Enforces a Tailscale policy file's `acls`.
+/// Enforces a Tailscale policy file's `acls` and `grants`.
 ///
 /// With no policy set, the [`DefaultPolicy`] applies. Once one is set,
 /// only what it accepts is allowed, whatever the default.
