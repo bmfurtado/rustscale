@@ -73,8 +73,9 @@ enum UsersCommand {
         user: String,
         role: String,
     },
-    /// Remove a user and their pre-auth keys. A user who still has nodes
-    /// is not removed: delete the nodes first.
+    /// Remove a user, their pre-auth keys, and the keys they created
+    /// for other users (`--as`), which stop registering nodes. A user
+    /// who still has nodes is not removed: delete the nodes first.
     #[command(visible_alias = "delete")]
     Destroy {
         #[command(flatten)]
@@ -420,10 +421,21 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
         }
         UsersCommand::Destroy { user, force } => {
             let user = user.find(client).await?;
-            let question = format!(
-                "Remove user {:?} (id {}) and their pre-auth keys?",
+            let keys: Vec<admin::PreAuthKey> = client.get("/v1/preauthkeys").await?;
+            let for_others = keys
+                .iter()
+                .filter(|k| k.created_by.as_ref() == Some(&user.login) && k.user != user.login)
+                .count();
+            let mut question = format!(
+                "Remove user {:?} (id {}) and their pre-auth keys",
                 user.name, user.id
             );
+            if for_others > 0 {
+                question.push_str(&format!(
+                    ", and {for_others} key(s) they created for other users"
+                ));
+            }
+            question.push('?');
             if !force && !confirmed(&question)? {
                 anyhow::bail!("not confirmed; nothing was removed (--force skips the question)");
             }

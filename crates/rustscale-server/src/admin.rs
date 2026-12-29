@@ -284,7 +284,8 @@ async fn rename_user(
     shown(&state, user).await
 }
 
-/// Remove a user who has no nodes, with their pre-auth keys.
+/// Remove a user who has no nodes, with their pre-auth keys and the
+/// keys they created for other users.
 async fn delete_user(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<u64>,
