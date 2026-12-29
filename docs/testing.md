@@ -58,6 +58,11 @@ scripted HTTP client that keeps cookies, follows redirects and submits
 forms as a person would. Clients are logged in with `tailscale up`
 without a key; the test reads the login URL from the client's status.
 
+Nameservers clients are told to use are real ones too:
+[CoreDNS](https://coredns.io) in a container (`Nameserver`, image from
+`RUSTSCALE_COREDNS_IMAGE`) answering a list of names the test chooses,
+so that the answer a client gets shows which nameserver it asked.
+
 Whether a client uploads its logs to Tailscale is tested with `LogSink`,
 which stands in for Tailscale's log server: a client started with
 `LogSink::client_env` sends its uploads there, and the test counts them.
