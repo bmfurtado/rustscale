@@ -1,0 +1,101 @@
+# 0009: User roles, and keys that remember who made them
+
+Status: proposed (2026-12-29)
+
+## Decision
+
+Tailscale decides who may tag a device by asking who is making the
+request and what role they hold. rustscale gives every user a role and
+every pre-auth key a creator, and checks tags against the creator.
+
+- **The seven roles of Tailscale, under Tailscale's names.** `owner`,
+  `admin`, `network-admin`, `it-admin`, `billing-admin`, `auditor` and
+  `member`, spelled as the API v2 spells them. A policy written for
+  Tailscale may name any of the role autogroups, and the API v2 (#8) and
+  the admin UI (#31) report a role per user, so a smaller set would have
+  to be mapped back and forth and would refuse policies Tailscale
+  accepts. `billing-admin` is carried although there is nothing to bill:
+  it can do what `auditor` can. A new user is a `member`.
+- **The admin socket is the root of authority, not a user.** Whoever can
+  open the socket can already replace the policy and the database, so the
+  socket acts with the rights of an Owner and is the only place roles are
+  changed until the API v2 exists: `rustscale users set-role <user>
+  <role>`, and `users list` shows the role.
+- **The first Owner is made on the socket; nobody becomes one by logging
+  in first.** Promoting the first provider login is convenient and is a
+  race anyone who can reach the login page may win. A server with no
+  Owner is complete: the socket is always there.
+- **Any number of Owners, including none.** Tailscale has exactly one and
+  a transfer procedure, because the Owner is the account holder and the
+  last resort. Here the socket is the last resort, so the rule would only
+  add a way to be stuck. To the API v2 an Owner is still an `owner`.
+- **Roles are kept by rustscale and not read from the identity
+  provider.** A login refreshes name, e-mail and picture and leaves the
+  role alone. Mapping a claim or a provider group to a role would make
+  the provider the authority over who administers the tailnet, re-decided
+  at every login and in conflict with `set-role`; it can be added later
+  as an explicit option without changing what is stored.
+- **Role autogroups name exactly the holders of that role.**
+  `autogroup:owner`, `autogroup:admin`, `autogroup:network-admin`,
+  `autogroup:it-admin`, `autogroup:billing-admin` and `autogroup:auditor`
+  resolve to the users with that role, as tag owners, as auto-approvers
+  and as sources and destinations of rules (their untagged devices).
+  `autogroup:admin` does not include Owners: Tailscale documents each as
+  "all members in the tailnet with the X role". `autogroup:member` stays
+  every user, whatever their role.
+- **A key records who created it**: the admin socket, or a user. This is
+  separate from the user its nodes will belong to. Keys that exist when
+  this arrives were all made on the socket and are recorded so.
+  `rustscale preauthkeys create --as <user>` makes a key on that user's
+  behalf, recorded and checked as theirs; it is how an administrator
+  hands out keys limited to what a user may tag, and how the check is
+  exercised by real clients before the API v2 has callers of its own.
+- **The creator must own every tag on the key.** A user owns a tag when
+  `tagOwners` lists them, a group they are in, a role autogroup they
+  hold, `autogroup:member`, or another tag they own (followed through
+  any number of tags; a cycle owns nothing by itself). Owners, Admins
+  and Network admins may apply any defined tag, which is what
+  `"tag:x": []` relies on. The socket may too. A tag still has to be
+  defined in `tagOwners`, for everyone. Without a policy nothing defines
+  tags and none is refused, as before.
+- **Checked again when the key is used.** If the creator has since lost
+  the tag, been demoted, or been removed, registration with the key is
+  refused with Tailscale's message, "requested tags [...] are invalid or
+  not permitted". As with an undefined tag, the refusal does not spend a
+  single-use key. Nodes that already carry the tag keep it.
+- **Keys go when their creator goes.** Removing a user deletes the keys
+  they created and the keys made for them. There is no command to remove
+  a user yet; the rule is implemented with it.
+
+## What a role allows besides tags
+
+Nothing yet: every administrative action goes through the socket. When
+the API v2 and the admin UI authorize callers, they follow Tailscale's
+table (policy and network settings: Owner, Admin, Network admin; users,
+roles and devices: Owner, Admin, IT admin; keys: those four; read-only:
+Billing admin and Auditor; Members administer nothing). That is where
+"who may create a key at all" is enforced; `--as` checks tags only.
+
+## Changes to the plugin traits
+
+- `User` gains `role`; `Store` gains `set_user_role`. Creating a user,
+  locally or at first login, gives `member`.
+- `AuthKey` and `NewAuthKey` gain `created_by`, a `KeyCreator`: `Admin`
+  or `User(id)`.
+- `PolicyEngine::check_tags` and `StateCtx::check_tags` take the users of
+  the tailnet and the `KeyCreator` asking. An engine without a notion of
+  ownership ignores them.
+- SQLite: one migration adding `users.role` (default `member`) and
+  `auth_keys.created_by` (null for the socket).
+
+## How it is checked
+
+Ownership through each kind of owner, the any-tag roles, loss of
+ownership and removal of the creator are tested on the policy crate and
+the pre-auth provider. With official clients in the harness: a key made
+`--as` a tag owner registers a tagged node; after the owner is taken out
+of `tagOwners`, or demoted from a role that carried the tag, the same
+key is refused and the client shows the reason. Role autogroups as rule
+sources are checked by which peers a client can reach. Headscale has no
+roles, so there is nothing to compare against there; Tailscale's own
+captures do not cover them either.
