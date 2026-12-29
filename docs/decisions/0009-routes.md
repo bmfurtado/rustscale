@@ -83,10 +83,12 @@ the places where it does not are listed under trade-offs.
   `ViaRoutesForPeer`, and it gives the routes Tailscale's service sent
   in all of the grant captures.
 
-  Two things differ from Headscale. A router that is not connected, or
-  whose key has run out, is nobody's way to a route here, steered or
-  not, where Headscale still hands a steered source the route on its
-  only named router while that router is away. And among several named
+  Two things differ from Headscale. A subnet router that is not
+  connected, or whose key has run out, is nobody's way to a subnet
+  here, steered or not, where Headscale still hands a steered source
+  the route on its only named router while that router is away. Exit
+  nodes are offered while disconnected, as before, since each client
+  picks its own and sees which are online. And among several named
   routers Headscale picks the one connected longest; the core keeps no
   such record, so the lowest id is picked unless one of them already
   serves the route. Whatever an engine answers, the core only passes
