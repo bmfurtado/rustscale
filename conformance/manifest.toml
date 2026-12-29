@@ -246,14 +246,24 @@ id = "cli.preauthkeys.delete"
 area = "auth-keys"
 source = "headscale"
 description = "Delete a pre-auth key"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::expired_and_deleted_keys_register_nothing_more",
+    "rustscale-server::admin_preauthkeys_expire_and_delete",
+    "rustscale-store-sqlite::auth_keys_are_expired_and_deleted",
+]
 
 [[feature]]
 id = "cli.preauthkeys.expire"
 area = "auth-keys"
 source = "headscale"
 description = "Expire a pre-auth key"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::expired_and_deleted_keys_register_nothing_more",
+    "rustscale-server::admin_preauthkeys_expire_and_delete",
+    "rustscale-store-sqlite::auth_keys_are_expired_and_deleted",
+]
 
 [[feature]]
 id = "cli.preauthkeys.list"
@@ -519,6 +529,17 @@ area = "server"
 source = "headscale"
 description = "Prometheus metrics"
 status = "planned"
+
+[[feature]]
+id = "server.logtail"
+area = "server"
+source = "headscale"
+description = "Clients upload no logs to Tailscale unless `logtail.enabled` is set"
+status = "implemented"
+tests = [
+    "rustscale-server::clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on",
+    "rustscale-server::every_map_tells_clients_to_upload_no_logs_unless_configured",
+]
 
 [[feature]]
 id = "server.taildrop"

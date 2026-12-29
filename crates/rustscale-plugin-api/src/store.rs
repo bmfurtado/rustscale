@@ -106,6 +106,15 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// Atomically mark a key used. Returns `false` if it was already used,
     /// so a single-use key can be spent only once even under concurrency.
     async fn mark_auth_key_used(&self, id: AuthKeyId) -> PluginResult<bool>;
+    /// Replace when a key stops being accepted. Returns whether there is
+    /// such a key.
+    async fn set_auth_key_expiry(
+        &self,
+        id: AuthKeyId,
+        expires_at: SystemTime,
+    ) -> PluginResult<bool>;
+    /// Returns whether a key was deleted. Nodes registered with it stay.
+    async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool>;
 
     /// The tailnet policy file as it was submitted, if one has been set.
     /// The store keeps the text verbatim, comments included, and does not

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
-    DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, User, UserId, UserProfile,
+    AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, User, UserId,
+    UserProfile,
 };
 
 use crate::{NewAuthKey, NewNode, PluginError, Store};
@@ -451,6 +452,50 @@ pub async fn auth_key_lifecycle(store: &dyn Store) {
     assert_eq!(store.list_auth_keys().await.unwrap(), vec![key, plain]);
 }
 
+pub async fn auth_keys_are_expired_and_deleted(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let kept = store
+        .create_auth_key(new_key(alice.id, "abc"))
+        .await
+        .unwrap();
+    let key = store
+        .create_auth_key(new_key(alice.id, "def"))
+        .await
+        .unwrap();
+    let node = store.create_node(new_node(alice.id, 1)).await.unwrap();
+
+    // A key that never expired gets an expiry; one that had one, another.
+    let at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 7);
+    assert!(store.set_auth_key_expiry(key.id, at).await.unwrap());
+    let expired = store.auth_key_by_prefix("def").await.unwrap().unwrap();
+    assert_eq!(
+        expired,
+        AuthKey {
+            expires_at: Some(at),
+            ..key.clone()
+        }
+    );
+    let earlier = at - Duration::from_secs(60);
+    assert!(store.set_auth_key_expiry(key.id, earlier).await.unwrap());
+    let expired = store.auth_key_by_prefix("def").await.unwrap().unwrap();
+    assert_eq!(expired.expires_at, Some(earlier));
+    assert!(!store.set_auth_key_expiry(AuthKeyId(99), at).await.unwrap());
+
+    assert!(store.delete_auth_key(key.id).await.unwrap());
+    assert!(!store.delete_auth_key(key.id).await.unwrap());
+    assert_eq!(store.auth_key_by_prefix("def").await.unwrap(), None);
+    assert!(!store.set_auth_key_expiry(key.id, at).await.unwrap());
+    // Only that key went: the other, the user and the node are as before.
+    assert_eq!(store.list_auth_keys().await.unwrap(), vec![kept]);
+    assert_eq!(store.list_nodes().await.unwrap(), vec![node]);
+    // Its id is not handed out again.
+    let next = store
+        .create_auth_key(new_key(alice.id, "ghi"))
+        .await
+        .unwrap();
+    assert!(next.id > key.id);
+}
+
 pub async fn auth_key_can_be_marked_used_only_once(store: &dyn Store) {
     let alice = store.create_user("alice").await.unwrap();
     let key = store
@@ -461,9 +506,7 @@ pub async fn auth_key_can_be_marked_used_only_once(store: &dyn Store) {
     assert!(!store.mark_auth_key_used(key.id).await.unwrap());
     assert!(store.auth_key_by_prefix("abc").await.unwrap().unwrap().used);
     assert!(matches!(
-        store
-            .mark_auth_key_used(rustscale_types::AuthKeyId(99))
-            .await,
+        store.mark_auth_key_used(AuthKeyId(99)).await,
         Err(PluginError::NotFound(_))
     ));
 }
