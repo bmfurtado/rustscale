@@ -75,12 +75,14 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
                 tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
                 plugins.interactive = Some(login);
             }
-            Err(error) if !oidc.only_start_if_oidc_is_available => tracing::warn!(
-                issuer = %oidc.issuer,
-                error = format!("{error:#}"),
-                "OIDC login is not available and stays off until the server is restarted; \
-                 nodes without a pre-auth key wait for `rustscale nodes register`"
-            ),
+            Err(error) if !oidc.only_start_if_oidc_is_available && provider_unreachable(&error) => {
+                tracing::warn!(
+                    issuer = %oidc.issuer,
+                    error = format!("{error:#}"),
+                    "OIDC login is not available and stays off until the server is restarted; \
+                     nodes without a pre-auth key wait for `rustscale nodes register`"
+                )
+            }
             Err(error) => return Err(error),
         }
     }
@@ -181,6 +183,21 @@ async fn oidc_discover(
     Ok(Arc::new(
         rustscale_auth_oidc::OidcLogin::discover(settings).await?,
     ))
+}
+
+/// Whether `error` is the provider not answering, as opposed to settings
+/// that can never work.
+#[cfg(feature = "oidc")]
+fn provider_unreachable(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(rustscale_auth_oidc::OidcError::Discovery { .. })
+    )
+}
+
+#[cfg(not(feature = "oidc"))]
+fn provider_unreachable(_: &anyhow::Error) -> bool {
+    false
 }
 
 /// Stands in for the provider settings in a build without OIDC, which
@@ -1125,6 +1142,24 @@ mod tests {
             format!("{error:#}").contains("/nonexistent/secret"),
             "{error:#}"
         );
+
+        // Nor are settings the provider would never be asked with.
+        for (issuer, client_id) in [
+            ("htps//127.0.0.1:9", "rustscale"),
+            ("http://127.0.0.1:9", ""),
+        ] {
+            let broken = Config::from_toml(&format!(
+                "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+                 [oidc]\nissuer = \"{issuer}\"\nclient_id = \"{client_id}\"\n\
+                 client_secret = \"s\"\nonly_start_if_oidc_is_available = false\n"
+            ))
+            .unwrap();
+            let error = build_tailnet(&broken).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("invalid OIDC configuration"),
+                "{issuer:?} {client_id:?}: {error:#}"
+            );
+        }
 
         let tailnet = build_tailnet(&config("only_start_if_oidc_is_available = false\n"))
             .await
