@@ -180,7 +180,11 @@ id = "cli.nodes.backfillips"
 area = "nodes"
 source = "headscale"
 description = "Backfill missing node IPs"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-core::nodes_missing_an_address_are_given_the_next_free_one",
+    "rustscale-server::admin_nodes_rename_tag_and_backfill",
+]
 
 [[feature]]
 id = "cli.nodes.delete"
@@ -207,6 +211,8 @@ source = "headscale"
 description = "List nodes"
 status = "partial"
 tests = [
+    "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
+    "rustscale-server::admin_nodes_rename_tag_and_backfill",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::admin_nodes_list_and_delete",
 ]
@@ -223,14 +229,25 @@ id = "cli.nodes.rename"
 area = "nodes"
 source = "headscale"
 description = "Rename a node"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_node_renamed_by_an_administrator_is_found_under_that_name",
+    "rustscale-server::admin_nodes_rename_tag_and_backfill",
+    "rustscale-core::a_name_an_administrator_gives_a_node_is_kept",
+    "rustscale-core::node_names_are_checked_not_corrected",
+]
 
 [[feature]]
 id = "cli.nodes.tag"
 area = "nodes"
 source = "headscale"
 description = "Set node tags"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
+    "rustscale-server::admin_nodes_rename_tag_and_backfill",
+    "rustscale-core::an_administrator_sets_the_tags_the_policy_defines",
+]
 
 [[feature]]
 id = "cli.preauthkeys.create"

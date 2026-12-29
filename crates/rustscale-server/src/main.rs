@@ -171,9 +171,40 @@ struct CreateKey {
 
 #[derive(Debug, Subcommand)]
 enum NodesCommand {
-    List,
+    List {
+        /// Only the nodes of this user, named as the USER column does.
+        #[arg(short, long)]
+        user: Option<String>,
+    },
     Delete {
         id: u64,
+    },
+    /// Give a node another name in MagicDNS. The name is used as given
+    /// and no longer follows the device's hostname.
+    Rename {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short, long)]
+        identifier: u64,
+        /// A DNS label: lower-case letters, digits and hyphens.
+        new_name: String,
+    },
+    /// Replace a node's tags. A tagged node belongs to its tags rather
+    /// than its user, and cannot be untagged.
+    #[command(visible_alias = "tags")]
+    Tag {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short, long)]
+        identifier: u64,
+        /// The tags the node is to have, e.g. `tag:server,tag:prod`.
+        #[arg(short, long, value_delimiter = ',', required = true)]
+        tags: Vec<String>,
+    },
+    /// Give nodes that lack an IPv4 or IPv6 address one.
+    Backfillips {
+        /// Accepted as on Headscale; nothing is asked, since no address
+        /// a node already has is changed.
+        #[arg(long)]
+        force: bool,
     },
     /// Approve a node waiting at its login URL and assign it to a user.
     Register {
@@ -320,6 +351,19 @@ fn print_table(header: &[&str], rows: &[Vec<String>]) {
     for row in rows {
         line(row.iter().map(String::as_str).collect());
     }
+}
+
+/// `text` as the value of a URL query parameter.
+fn query_value(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn yes_no(b: bool) -> String {
@@ -519,6 +563,45 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 println!("node {id} deleted");
             }
         }
+        NodesCommand::Rename {
+            identifier,
+            new_name,
+        } => {
+            let node: admin::Node = client
+                .post(
+                    &format!("/v1/nodes/{identifier}/rename"),
+                    &admin::RenameNode { new_name },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("node {} renamed to {}", node.id, node.name);
+        }
+        NodesCommand::Tag { identifier, tags } => {
+            let node: admin::Node = client
+                .post(
+                    &format!("/v1/nodes/{identifier}/tags"),
+                    &admin::TagNode { tags },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("node {} tagged {}", node.id, node.tags.join(","));
+        }
+        NodesCommand::Backfillips { force: _ } => {
+            let done: admin::Backfill = client.post("/v1/nodes/backfillips", &()).await?;
+            if output == Output::Json {
+                return print_json(&done);
+            }
+            if done.changes.is_empty() {
+                println!("no node lacks an address");
+            }
+            for change in done.changes {
+                println!("{change}");
+            }
+        }
         NodesCommand::Register { user, key } => {
             let node: admin::Node = client
                 .post("/v1/nodes/register", &admin::RegisterNode { user, key })
@@ -528,8 +611,12 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             }
             println!("node {} ({}) registered", node.id, node.hostname);
         }
-        NodesCommand::List => {
-            let nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
+        NodesCommand::List { user } => {
+            let path = match user {
+                Some(user) => format!("/v1/nodes?user={}", query_value(&user)),
+                None => "/v1/nodes".into(),
+            };
+            let nodes: Vec<admin::Node> = client.get(&path).await?;
             if output == Output::Json {
                 return print_json(&nodes);
             }
@@ -597,6 +684,15 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn query_values_are_escaped() {
+        assert_eq!(query_value("alice"), "alice");
+        assert_eq!(
+            query_value("https://idp.example#a b&c=d@é"),
+            "https%3A%2F%2Fidp.example%23a%20b%26c%3Dd%40%C3%A9"
+        );
     }
 
     #[test]

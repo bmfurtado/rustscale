@@ -228,6 +228,9 @@ mod tests {
             ("DELETE", "/v1/preauthkeys/1", None),
             ("POST", "/v1/users", Some(json!({"name": "alice"}))),
             ("DELETE", "/v1/users/1", None),
+            ("POST", "/v1/nodes/1/rename", Some(json!({"new_name": "a"}))),
+            ("POST", "/v1/nodes/1/tags", Some(json!({"tags": ["tag:a"]}))),
+            ("POST", "/v1/nodes/backfillips", Some(json!(null))),
             (
                 "POST",
                 "/v1/users/1/rename",
@@ -819,6 +822,99 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes, json!([]));
+    }
+
+    #[tokio::test]
+    async fn admin_nodes_rename_tag_and_backfill() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let opts = rustscale_auth_preauth::KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, opts)
+            .await
+            .unwrap();
+        for (machine, hostname) in [(1, "laptop"), (2, "phone")] {
+            let input = rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+                old_node_key: None,
+                hostname: hostname.into(),
+                hostinfo: None,
+                auth_key: Some(key.clone()),
+                expiry: None,
+                followup: None,
+            };
+            state.tailnet.register(input).await.unwrap();
+        }
+        let post = |path: &str, body: Value| {
+            let (app, path) = (app.clone(), path.to_owned());
+            async move { call(&app, "POST", &path, Some(body)).await }
+        };
+
+        let (status, node) = post("/v1/nodes/1/rename", json!({"new_name": "db"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&node["name"], &node["hostname"]),
+            (&json!("db"), &json!("laptop"))
+        );
+        assert_eq!(node["user"], "alice");
+        let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": "phone"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": "My DB"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, _) = post("/v1/nodes/9/rename", json!({"new_name": "ghost"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Tags are checked against the policy in force.
+        let policy = r#"{"tagOwners": {"tag:web": [], "tag:db": []}, "acls": []}"#;
+        state.tailnet.set_policy(policy).await.unwrap();
+        let (status, node) = post("/v1/nodes/1/tags", json!({"tags": ["tag:web", "tag:db"]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(node["tags"], json!(["tag:db", "tag:web"]));
+        for refused in [json!([]), json!(["web"]), json!(["tag:web", "tag:nope"])] {
+            let (status, body) = post("/v1/nodes/1/tags", json!({"tags": refused})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        }
+        let (status, _) = post("/v1/nodes/9/tags", json!({"tags": ["tag:web"]})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0]["name"], "db");
+        assert_eq!(nodes[0]["tags"], json!(["tag:db", "tag:web"]));
+        assert_eq!(nodes[1]["tags"], json!([]));
+
+        // A listing can be narrowed to one user's nodes.
+        store.create_user("bob & co").await.unwrap();
+        let (_, nodes) = call(&app, "GET", "/v1/nodes?user=alice", None).await;
+        assert_eq!(nodes.as_array().unwrap().len(), 2);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes?user=bob%20%26%20co", None).await;
+        assert_eq!(nodes, json!([]));
+        let (_, nodes) = call(&app, "GET", "/v1/nodes?user=nobody", None).await;
+        assert_eq!(nodes, json!([]));
+
+        // Nothing lacks an address, then one node does.
+        let (status, done) = post("/v1/nodes/backfillips", json!(null)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(done, json!({"changes": []}));
+        let mut phone = store
+            .get_node(rustscale_types::NodeId(2))
+            .await
+            .unwrap()
+            .unwrap();
+        phone.ipv6 = None;
+        store.update_node(phone).await.unwrap();
+        store.bump_generation().await.unwrap();
+        let (_, done) = post("/v1/nodes/backfillips", json!(null)).await;
+        assert_eq!(
+            done,
+            json!({"changes": ["assigned IPv6 fd7a:115c:a1e0::2 to node 2 (phone)"]})
+        );
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[1]["ipv6"], "fd7a:115c:a1e0::2");
+        assert_eq!(nodes[1]["ipv4"], "100.64.0.2");
     }
 
     #[tokio::test]

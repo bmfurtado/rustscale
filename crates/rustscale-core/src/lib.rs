@@ -915,6 +915,139 @@ impl Tailnet {
         Ok(true)
     }
 
+    /// Give a node the name an administrator chose, in place of the one
+    /// derived from its hostname. Returns `None` if there is no such
+    /// node.
+    ///
+    /// The name is taken exactly or refused: with
+    /// [`PluginError::Invalid`] if it is not a name the DNS can carry,
+    /// with [`PluginError::Conflict`] if another node has it. From then
+    /// on the name stays when the device changes its hostname.
+    pub async fn rename_node(&self, id: NodeId, name: &str) -> CoreResult<Option<Node>> {
+        dns::check_given_name(name, &self.inner.config.base_domain)
+            .map_err(PluginError::Invalid)?;
+        let renamed = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(id).await? else {
+                return Ok(None);
+            };
+            if node.given_name == name {
+                return Ok(Some((None, node)));
+            }
+            let taken = tx.list_nodes().await?;
+            if taken.iter().any(|n| n.id != id && n.given_name == name) {
+                return Err(
+                    PluginError::Conflict(format!("another node is named {name:?}")).into(),
+                );
+            }
+            name.clone_into(&mut node.given_name);
+            tx.update_node(node.clone()).await?;
+            Ok(Some((Some(tx), node)))
+        })
+        .await?;
+        let Some((tx, node)) = renamed else {
+            return Ok(None);
+        };
+        if let Some(tx) = tx {
+            commit_change(tx).await?;
+            tracing::info!(node = id.0, name = %node.given_name, "node renamed by an administrator");
+            self.notify_changed();
+        }
+        Ok(Some(node))
+    }
+
+    /// Replace a node's tags with `tags`, which makes it a tagged node:
+    /// one the policy treats as owned by its tags rather than its user.
+    /// Returns `None` if there is no such node.
+    ///
+    /// Fails with [`PluginError::Invalid`] if `tags` is empty, since a
+    /// tagged node cannot go back to being its user's, as on Headscale;
+    /// if one of them is not of the form `tag:name`; or if the policy in
+    /// force does not define one of them.
+    pub async fn set_node_tags(
+        &self,
+        id: NodeId,
+        tags: BTreeSet<String>,
+    ) -> CoreResult<Option<Node>> {
+        if tags.is_empty() {
+            return Err(PluginError::Invalid(
+                "a node's tags cannot all be removed: name at least one tag".into(),
+            )
+            .into());
+        }
+        if let Some(tag) = tags.iter().find(|tag| !is_tag(tag)) {
+            return Err(
+                PluginError::Invalid(format!("tag {tag:?} must look like tag:name")).into(),
+            );
+        }
+        let ctx = self.ctx();
+        let tagged = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(id).await? else {
+                return Ok(None);
+            };
+            // Judged by the policy the store holds now, in the
+            // transaction that writes the tags.
+            self.follow_stored_policy(&ctx, &*tx).await?;
+            self.check_tags_in(&ctx, &tags)?;
+            if node.tags == tags {
+                return Ok(Some((None, node)));
+            }
+            node.tags = tags;
+            tx.update_node(node.clone()).await?;
+            Ok(Some((Some(tx), node)))
+        })
+        .await?;
+        let Some((tx, node)) = tagged else {
+            return Ok(None);
+        };
+        if let Some(tx) = tx {
+            commit_change(tx).await?;
+            tracing::info!(node = id.0, tags = ?node.tags, "node tags set by an administrator");
+            self.notify_changed();
+        }
+        Ok(Some(node))
+    }
+
+    /// Give every node that lacks an IPv4 or an IPv6 address the next
+    /// free one, as a node gets when it registers. Addresses nodes
+    /// already have are left alone. Returns one line per address given.
+    pub async fn backfill_addresses(&self) -> CoreResult<Vec<String>> {
+        let config = &self.inner.config;
+        let (tx, changes) = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let mut nodes = tx.list_nodes().await?;
+            let mut changes = Vec::new();
+            for at in 0..nodes.len() {
+                let (id, hostname) = (nodes[at].id.0, nodes[at].hostname.clone());
+                let before = changes.len();
+                if nodes[at].ipv4.is_none() {
+                    let ip = ipalloc::next_v4(config.ipv4_prefix, &nodes)
+                        .ok_or(CoreError::AddressesExhausted)?;
+                    nodes[at].ipv4 = Some(ip);
+                    changes.push(format!("assigned IPv4 {ip} to node {id} ({hostname})"));
+                }
+                if nodes[at].ipv6.is_none() {
+                    let ip = ipalloc::next_v6(config.ipv6_prefix, &nodes)
+                        .ok_or(CoreError::AddressesExhausted)?;
+                    nodes[at].ipv6 = Some(ip);
+                    changes.push(format!("assigned IPv6 {ip} to node {id} ({hostname})"));
+                }
+                if changes.len() > before {
+                    tx.update_node(nodes[at].clone()).await?;
+                }
+            }
+            Ok((tx, changes))
+        })
+        .await?;
+        if !changes.is_empty() {
+            commit_change(tx).await?;
+            tracing::info!(addresses = changes.len(), "addresses backfilled");
+            self.notify_changed();
+        }
+        Ok(changes)
+    }
+
     /// Mark a node connected for as long as the returned guard lives.
     pub fn connect(&self, node: NodeId) -> Connection {
         *self
@@ -1186,6 +1319,12 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.tailnet.disconnect(self.node);
     }
+}
+
+/// Whether `tag` has the form of an ACL tag, `tag:name`.
+pub fn is_tag(tag: &str) -> bool {
+    tag.strip_prefix("tag:")
+        .is_some_and(|name| !name.is_empty())
 }
 
 /// Whether the node's key has expired, so that it has to log in again

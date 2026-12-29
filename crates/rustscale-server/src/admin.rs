@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -88,6 +88,23 @@ pub struct Node {
     pub key_expiry: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameNode {
+    pub new_name: String,
+}
+
+/// The tags a node is to carry from now on, in place of those it has.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TagNode {
+    pub tags: Vec<String>,
+}
+
+/// What `nodes backfillips` did: one line per address given to a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backfill {
+    pub changes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreatePreAuthKey {
     pub user: String,
@@ -163,7 +180,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/preauthkeys/{id}/expire", post(expire_key))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
+        .route("/v1/nodes/backfillips", post(backfill_ips))
         .route("/v1/nodes/{id}", delete(delete_node))
+        .route("/v1/nodes/{id}/rename", post(rename_node))
+        .route("/v1/nodes/{id}/tags", post(tag_node))
         .route("/v1/policy", get(get_policy).put(set_policy))
 }
 
@@ -310,10 +330,7 @@ async fn create_key(
     let user = local_user(&state, &req.user).await?;
     let mut tags = BTreeSet::new();
     for tag in req.tags {
-        if !tag
-            .strip_prefix("tag:")
-            .is_some_and(|name| !name.is_empty())
-        {
+        if !rustscale_core::is_tag(&tag) {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
                 format!("tag {tag:?} must look like tag:name"),
@@ -400,7 +417,17 @@ async fn delete_key(
     }
 }
 
-async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
+/// Which nodes a listing is to show.
+#[derive(Debug, Default, Deserialize)]
+struct NodeFilter {
+    /// Only the nodes of the user listings show under this name.
+    user: Option<String>,
+}
+
+async fn list_nodes(
+    State(state): State<AppState>,
+    Query(filter): Query<NodeFilter>,
+) -> ApiResult<Vec<Node>> {
     let name_of = user_names(&state).await?;
     let nodes = state.tailnet.plugins().store.list_nodes().await?;
     Ok(Json(
@@ -410,6 +437,7 @@ async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
                 let user = name_of(n.user);
                 node_view(&state, n, user)
             })
+            .filter(|n| filter.user.as_ref().is_none_or(|user| &n.user == user))
             .collect(),
     ))
 }
@@ -469,6 +497,52 @@ async fn delete_node(
         )),
         Err(e) => Err(core_error(e)),
     }
+}
+
+/// A node an operation changed, as listings show it, or 404 if the
+/// operation found no node `id`.
+async fn changed_node(
+    state: &AppState,
+    id: u64,
+    result: Result<Option<rustscale_types::Node>, CoreError>,
+) -> ApiResult<Node> {
+    let node = result
+        .map_err(core_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
+    let name_of = user_names(state).await?;
+    let owner = name_of(node.user);
+    Ok(Json(node_view(state, node, owner)))
+}
+
+/// Name a node in MagicDNS. The name is used as given or refused.
+async fn rename_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<RenameNode>,
+) -> ApiResult<Node> {
+    let result = state.tailnet.rename_node(NodeId(id), &req.new_name).await;
+    changed_node(&state, id, result).await
+}
+
+/// Replace a node's tags.
+async fn tag_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<TagNode>,
+) -> ApiResult<Node> {
+    let tags = req.tags.into_iter().collect();
+    let result = state.tailnet.set_node_tags(NodeId(id), tags).await;
+    changed_node(&state, id, result).await
+}
+
+/// Give nodes that lack an address one.
+async fn backfill_ips(State(state): State<AppState>) -> ApiResult<Backfill> {
+    let changes = state
+        .tailnet
+        .backfill_addresses()
+        .await
+        .map_err(core_error)?;
+    Ok(Json(Backfill { changes }))
 }
 
 /// Bind the admin socket, replacing a stale one, readable and writable by
