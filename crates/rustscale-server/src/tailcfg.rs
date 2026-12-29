@@ -308,6 +308,13 @@ pub fn format_time(t: SystemTime) -> String {
         .unwrap_or_else(|_| "0001-01-01T00:00:00Z".into())
 }
 
+/// Parse a time written in RFC 3339.
+pub fn parse_time(text: &str) -> Option<SystemTime> {
+    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(SystemTime::from)
+}
+
 /// Parse a Tailscale key string, treating empty and all-zero keys as absent.
 pub fn parse_key<K>(text: &str) -> Result<Option<K>, rustscale_types::KeyParseError>
 where

@@ -81,10 +81,10 @@ with `rustscale nodes register`.
 - Nodes registered with a pre-auth key never expire; Headscale applies
   `node.expiry` to every untagged node
   ([#27](https://github.com/bmfurtado/rustscale/issues/27)).
-- `tailscale up --force-reauth` on a node whose key has not expired
-  rotates the key without a new login, there is no `nodes expire`, and
-  logging out deletes the node
-  ([#25](https://github.com/bmfurtado/rustscale/issues/25)).
+- A node whose key expired, by itself, by `tailscale logout` or by
+  `rustscale nodes expire`, is no longer listed to its peers. Headscale
+  goes on listing it, marked expired, and leaves it to the peers not to
+  talk to it.
 - Logging in as another user on a machine that already has a node moves
   the node to that user instead of creating a second node
   ([#26](https://github.com/bmfurtado/rustscale/issues/26)).

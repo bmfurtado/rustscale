@@ -12,7 +12,9 @@ equivalent. Five layers check this.
    Headscale (`headscale_two_nodes_register_and_ping` proves the harness
    against it). `oidc_login_looks_the_same_to_a_client_as_on_headscale`
    logs the same Dex user in on both servers and compares what each client
-   reports. Planned: diff normalised netmaps from both servers (#5),
+   reports; `logout_and_nodes_expire_keep_the_node_as_headscale_does` and
+   `forcing_a_new_login_goes_through_the_login_page_as_on_headscale` run
+   one scenario on both and compare what was observed. Planned: diff normalised netmaps from both servers (#5),
    and fuzz the policy engine against Headscale's with `proptest` (#6).
 3. **API v2 contracts.** Tailscale's OpenAPI schema, the Kubernetes operator
    in kind, and the Terraform provider's acceptance tests. Planned (#8).

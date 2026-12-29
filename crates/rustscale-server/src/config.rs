@@ -82,7 +82,7 @@ pub struct Expiry(pub Option<Duration>);
 
 /// Longest expiry accepted. Anything longer is a typo or means "never",
 /// which is written `0`.
-const MAX_EXPIRY_SECS: u64 = 100 * 365 * 86_400;
+pub(crate) const MAX_EXPIRY_SECS: u64 = 100 * 365 * 86_400;
 
 impl<'de> Deserialize<'de> for Expiry {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

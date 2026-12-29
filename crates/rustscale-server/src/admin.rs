@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::tailcfg::format_time;
+use crate::tailcfg::{format_time, parse_time};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
@@ -60,6 +60,18 @@ pub struct RegisterNode {
     pub key: String,
 }
 
+/// When a node's key is to expire, for `/v1/nodes/{id}/expire`. With
+/// neither field set the key expires now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExpireNode {
+    /// The time the key expires, in RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<String>,
+    /// The key never expires.
+    #[serde(default)]
+    pub disable: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateUser {
     pub name: String,
@@ -81,6 +93,10 @@ pub struct Node {
     /// When the node has to log in again; absent if never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_expiry: Option<String>,
+    /// Whether that time has passed: the node is cut off until someone
+    /// logs in on it again.
+    #[serde(default)]
+    pub expired: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -154,6 +170,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/{id}", delete(delete_node))
+        .route("/v1/nodes/{id}/expire", post(expire_node))
         .route("/v1/policy", get(get_policy).put(set_policy))
 }
 
@@ -336,6 +353,7 @@ async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
 }
 
 fn node_view(state: &AppState, n: rustscale_types::Node, user: String) -> Node {
+    let expired = rustscale_core::key_expired(&n, SystemTime::now());
     Node {
         id: n.id.0,
         user,
@@ -345,6 +363,7 @@ fn node_view(state: &AppState, n: rustscale_types::Node, user: String) -> Node {
         ephemeral: n.ephemeral,
         online: state.tailnet.is_online(n.id),
         created_at: format_time(n.created_at),
+        expired,
         key_expiry: n.key_expiry.map(format_time),
         name: n.given_name,
         hostname: n.hostname,
@@ -390,6 +409,48 @@ async fn delete_node(
         )),
         Err(e) => Err(core_error(e)),
     }
+}
+
+async fn expire_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<ExpireNode>,
+) -> ApiResult<Node> {
+    let bad_request = |why: String| ApiError(StatusCode::BAD_REQUEST, why);
+    let now = SystemTime::now();
+    let expiry = match (req.disable, req.expiry) {
+        (true, Some(_)) => {
+            return Err(bad_request(
+                "give a time for the key to expire or disable its expiry, not both".into(),
+            ));
+        }
+        (true, None) => None,
+        (false, None) => Some(now),
+        (false, Some(text)) => {
+            let at = parse_time(&text).ok_or_else(|| {
+                bad_request(format!(
+                    "{text:?} is not a time in RFC 3339, such as 2030-01-31T10:00:00Z"
+                ))
+            })?;
+            // Within what every store can hold; a longer life is no expiry.
+            let latest = now + Duration::from_secs(crate::config::MAX_EXPIRY_SECS);
+            if at < SystemTime::UNIX_EPOCH || at > latest {
+                return Err(bad_request(format!(
+                    "{text:?} is too far away: use a time within 100 years, or disable expiry"
+                )));
+            }
+            Some(at)
+        }
+    };
+    let node = state
+        .tailnet
+        .set_node_expiry(NodeId(id), expiry)
+        .await
+        .map_err(core_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
+    let name_of = user_names(&state).await?;
+    let user = name_of(node.user);
+    Ok(Json(node_view(&state, node, user)))
 }
 
 /// Bind the admin socket, replacing a stale one, readable and writable by
