@@ -37,6 +37,9 @@ tailscale ping <name>                  # nodes reach each other by name
 # (or none does, with `default = "deny-all"` under `[policy]` in the config)
 rustscale policy check --file policy.hujson
 rustscale -c config.toml policy set --file policy.hujson
+
+# roles decide who is in `autogroup:admin` and the like, and who may tag
+rustscale -c config.toml users set-role alice admin
 ```
 
 The policy file is in [Tailscale's format](https://tailscale.com/kb/1337/policy-syntax).

@@ -150,6 +150,20 @@ tests = [
 ]
 
 [[feature]]
+id = "cli.users.set-role"
+area = "users"
+source = "tailscale-api"
+description = "Give a user a role (owner, admin, network-admin, it-admin, billing-admin, auditor, member)"
+status = "partial"
+tests = [
+    "rustscale-server::admin_users_set_role_and_list_it",
+    "rustscale-server::role_autogroups_follow_the_roles_users_hold",
+    "rustscale-core::changing_a_role_moves_the_generation_and_wakes_map_streams",
+    "rustscale-store-memory::roles_are_set_by_hand_and_survive_logins",
+    "rustscale-store-sqlite::roles_are_set_by_hand_and_survive_logins",
+]
+
+[[feature]]
 id = "cli.users.rename"
 area = "users"
 source = "headscale"
@@ -230,6 +244,8 @@ tests = [
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
     "rustscale-server::admin_preauthkeys_create_and_list",
+    "rustscale-server::a_key_carries_a_tag_only_while_its_creator_may_apply_it",
+    "rustscale-auth-preauth::the_policy_is_asked_about_the_keys_creator_not_its_user",
 ]
 
 [[feature]]
@@ -379,6 +395,25 @@ tests = [
     "rustscale-server::a_single_use_key_survives_a_refusal_over_its_tag",
     "rustscale-server::keys_for_tags_the_policy_does_not_define_register_nothing",
     "rustscale-server::the_policy_decides_who_reaches_what",
+    "rustscale-policy::a_tag_is_handed_out_only_by_its_owners",
+    "rustscale-policy::the_administrator_and_three_roles_apply_any_defined_tag",
+    "rustscale-policy::tags_are_checked_against_who_asks_and_their_role_today",
+    "rustscale-server::a_key_made_for_a_user_carries_only_tags_that_user_may_apply",
+    "rustscale-server::a_key_stops_working_when_its_creator_loses_the_tag",
+    "rustscale-server::a_key_carries_a_tag_only_while_its_creator_may_apply_it",
+]
+
+[[feature]]
+id = "policy.role-autogroups"
+area = "policy"
+source = "tailscale-api"
+description = "Role autogroups (`autogroup:admin`, `autogroup:owner`, ...) as tag owners and in rules"
+status = "partial"
+tests = [
+    "rustscale-policy::role_autogroups_are_the_untagged_devices_of_exactly_that_role",
+    "rustscale-policy::role_autogroups_are_destinations_and_reach_their_own_devices",
+    "rustscale-policy::a_tag_is_handed_out_only_by_its_owners",
+    "rustscale-server::role_autogroups_follow_the_roles_users_hold",
 ]
 
 [[feature]]
