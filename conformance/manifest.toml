@@ -430,6 +430,19 @@ tests = [
 ]
 
 [[feature]]
+id = "policy.tests"
+area = "policy"
+source = "headscale"
+description = "Policy file `tests` section: a policy that fails its own tests is refused"
+# `sshTests` is part of policy.ssh.
+status = "implemented"
+tests = [
+    "rustscale-policy::policy_tests_pass_and_fail_as_on_tailscale",
+    "rustscale-server::a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing",
+    "rustscale-server::policy_check_accepts_and_refuses_files_without_a_server",
+]
+
+[[feature]]
 id = "policy.tags"
 area = "policy"
 source = "headscale"
