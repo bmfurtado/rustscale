@@ -6,7 +6,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    DerpRelay, Headscale, LogSink, Network, RustscaleProcess, TailscaleNode, require_docker,
+    DerpRelay, Headscale, LogSink, Nameserver, Network, RustscaleProcess, TailscaleNode,
+    require_docker,
 };
 
 /// A network with a relay on it, and a rustscale server announcing that relay.
@@ -209,6 +210,97 @@ fn expired_and_deleted_keys_register_nothing_more() {
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let out = a.ping(&b.ipv4().unwrap()).unwrap();
     assert!(out.contains("pong"), "{out}");
+}
+
+/// The login names `node` shows for itself and for its peers, sorted.
+fn login_names(node: &TailscaleNode) -> Vec<String> {
+    let status = node.status().unwrap();
+    let users = status["User"].as_object().cloned().unwrap_or_default();
+    let mut names: Vec<String> = users
+        .values()
+        .filter_map(|user| user["LoginName"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &server.create_auth_key("alice", &[]).unwrap());
+    join(&server, &b, &server.create_auth_key("bob", &[]).unwrap());
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    assert_eq!(a.account().unwrap().0, "alice");
+    assert_eq!(login_names(&b), ["alice", "bob"]);
+
+    // Connected clients learn the new name, the user's own and its peers.
+    let renamed = server
+        .admin(&["users", "rename", "--name", "alice", "--new-name", "alicia"])
+        .unwrap();
+    assert_eq!(renamed["name"], "alicia");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.account().unwrap().0 != "alicia" || login_names(&b) != ["alicia", "bob"] {
+        assert!(
+            Instant::now() < deadline,
+            "clients still show the old name: {:?} and {:?}",
+            a.account().unwrap(),
+            login_names(&b)
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let nodes = server.nodes().unwrap();
+    let owners: Vec<_> = nodes.iter().map(|n| n["user"].clone()).collect();
+    assert_eq!(owners, ["alicia", "bob"], "{nodes:?}");
+    let out = a.ping(&b.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
+
+    // Not without a yes, and not while the user has a node.
+    server.create_auth_key("bob", &["--reusable"]).unwrap();
+    let unconfirmed = server
+        .admin(&["users", "destroy", "--name", "bob"])
+        .unwrap_err();
+    assert!(
+        unconfirmed.to_string().contains("not confirmed"),
+        "{unconfirmed}"
+    );
+    let refused = server
+        .admin(&["users", "destroy", "--name", "bob", "--force"])
+        .unwrap_err();
+    assert!(refused.to_string().contains("1 node"), "{refused}");
+    assert_eq!(server.users().unwrap().len(), 2);
+    assert_eq!(login_names(&a), ["alicia", "bob"]);
+
+    let node_b = nodes.iter().find(|n| n["hostname"] == "node-b").unwrap();
+    server
+        .admin(&["nodes", "delete", &node_b["id"].to_string()])
+        .unwrap();
+    server
+        .admin(&["users", "destroy", "--name", "bob", "--force"])
+        .unwrap();
+    let users = server.users().unwrap();
+    let names: Vec<_> = users.iter().map(|u| u["name"].clone()).collect();
+    assert_eq!(names, ["alicia"], "{users:?}");
+    // Bob's key went with bob.
+    let keys = server.admin(&["preauthkeys", "list"]).unwrap();
+    let key_owners: Vec<_> = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| &k["user"])
+        .collect();
+    assert_eq!(key_owners, ["alicia"], "{keys}");
+
+    // The node left over stays connected, alone.
+    a.wait_for_peer_names(&[], Duration::from_secs(30)).unwrap();
+    assert_eq!(a.backend_state().unwrap(), "Running");
+    assert_eq!(a.account().unwrap().0, "alicia");
 }
 
 #[test]
@@ -647,6 +739,201 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
             first.resolve(&second_name).unwrap(),
             [second.ipv4().unwrap().as_str()]
         );
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    // Two nameservers that disagree about one name, so that the answer
+    // shows which of them was asked.
+    let everything = Nameserver::start(
+        &net,
+        &[
+            ("www.example.test", "10.1.1.1"),
+            ("db.corp.test", "10.6.6.6"),
+        ],
+    )
+    .unwrap();
+    let corp = Nameserver::start(&net, &[("db.corp.test", "10.9.8.7")]).unwrap();
+    let dns = format!(
+        r#"
+        [dns]
+        search_domains = ["corp.test"]
+        extra_records = [
+            {{ name = "grafana.rustscale.internal", type = "A", value = "100.64.0.9" }},
+            {{ name = "wiki.elsewhere.test", value = "10.2.2.2" }},
+        ]
+        [dns.nameservers]
+        global = ["{}"]
+        [dns.nameservers.split]
+        "corp.test" = ["{}"]
+        "#,
+        everything.ip(),
+        corp.ip(),
+    );
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!("{dns}\n{}", relay.rustscale_config());
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &key);
+    join(&server, &web, &key);
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    // The client reports each setting as the server's.
+    let status = laptop.dns_status().unwrap();
+    assert_eq!(
+        status["Resolvers"],
+        serde_json::json!([{"Addr": everything.ip().to_string()}]),
+        "{status:#}"
+    );
+    assert_eq!(
+        status["SplitDNSRoutes"]["corp.test"],
+        serde_json::json!([{"Addr": corp.ip().to_string()}]),
+        "{status:#}"
+    );
+    // The report lists search domains in its own order.
+    let mut search: Vec<&str> = status["SearchDomains"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{status:#}"))
+        .iter()
+        .filter_map(|d| d.as_str())
+        .collect();
+    search.sort_unstable();
+    assert_eq!(search, ["corp.test", "rustscale.internal"], "{status:#}");
+
+    let resolve = |name: &str| {
+        laptop.resolve(name).unwrap_or_else(|e| {
+            panic!(
+                "{e}\nServer log:\n{}\nNameservers:\n{}\n{}",
+                server.logs(),
+                everything.logs(),
+                corp.logs()
+            )
+        })
+    };
+    // A name under the split domain is asked at that domain's
+    // nameserver, any other at the global one.
+    assert_eq!(resolve("db.corp.test"), ["10.9.8.7"]);
+    assert_eq!(resolve("www.example.test"), ["10.1.1.1"]);
+    // Extra records are answered by the client itself, under the base
+    // domain and outside it, and peers still resolve by name.
+    assert_eq!(resolve("grafana.rustscale.internal"), ["100.64.0.9"]);
+    assert_eq!(resolve("wiki.elsewhere.test"), ["10.2.2.2"]);
+    assert_eq!(
+        resolve("web.rustscale.internal"),
+        [web.ipv4().unwrap().as_str()]
+    );
+
+    // A device that calls itself what a record is called does not get
+    // the record's name, and so none of what is sent to it.
+    let impostor = TailscaleNode::start(&net, "grafana").unwrap();
+    join(&server, &impostor, &key);
+    laptop.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    assert_eq!(
+        impostor.status().unwrap()["Self"]["DNSName"],
+        "grafana-1.rustscale.internal."
+    );
+    assert_eq!(resolve("grafana.rustscale.internal"), ["100.64.0.9"]);
+    assert_eq!(
+        resolve("grafana-1.rustscale.internal"),
+        [impostor.ipv4().unwrap().as_str()]
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    // Once with nameservers that replace the device's own, once with
+    // nameservers that only stand in for missing ones.
+    for override_local_dns in [true, false] {
+        let ours = format!(
+            r#"
+            [dns]
+            base_domain = "ts.test"
+            override_local_dns = {override_local_dns}
+            search_domains = ["corp.test", "lab.test"]
+            extra_records = [
+                {{ name = "grafana.ts.test", type = "A", value = "100.64.0.9" }},
+                {{ name = "grafana.ts.test", type = "AAAA", value = "fd7a:115c:a1e0::9" }},
+                {{ name = "wiki.elsewhere.test", type = "A", value = "10.2.2.2" }},
+            ]
+            [dns.nameservers]
+            global = ["192.0.2.53", "2001:db8::53", "https://dns.example.test/dns-query"]
+            [dns.nameservers.split]
+            "corp.test" = ["192.0.2.54", "192.0.2.55"]
+            "lab.test" = ["https://dns.example.test/lab"]
+            "#
+        );
+        let theirs = format!(
+            r#"  override_local_dns: {override_local_dns}
+  nameservers:
+    global: [192.0.2.53, "2001:db8::53", "https://dns.example.test/dns-query"]
+    split:
+      corp.test: [192.0.2.54, 192.0.2.55]
+      lab.test: ["https://dns.example.test/lab"]
+  search_domains: [corp.test, lab.test]
+  extra_records:
+    - {{ name: grafana.ts.test, type: A, value: 100.64.0.9 }}
+    - {{ name: grafana.ts.test, type: AAAA, value: "fd7a:115c:a1e0::9" }}
+    - {{ name: wiki.elsewhere.test, type: A, value: 10.2.2.2 }}
+"#
+        );
+        let config = format!("{ours}\n{}", relay.rustscale_config());
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        let key = server.create_auth_key("alice", &[]).unwrap();
+        let headscale = Headscale::start_with_dns(&net, &theirs).unwrap();
+        let hs_user = headscale.create_user("alice").unwrap();
+        let hs_key = headscale.create_auth_key(hs_user).unwrap();
+
+        let our_node = TailscaleNode::start(&net, "box").unwrap();
+        let their_node = TailscaleNode::start(&net, "box").unwrap();
+        join(&server, &our_node, &key);
+        let up = their_node
+            .up(&headscale.login_server(), &hs_key, Duration::from_secs(60))
+            .unwrap();
+        assert!(up.success, "{}\n{}", up.output, headscale.logs());
+
+        let (our_dns, their_dns) = (
+            our_node.dns_status().unwrap(),
+            their_node.dns_status().unwrap(),
+        );
+        assert_eq!(
+            our_dns, their_dns,
+            "override_local_dns = {override_local_dns}"
+        );
+        // The comparison is of settings that arrived, not of two
+        // clients that were both told nothing.
+        let nameservers = if override_local_dns {
+            "Resolvers"
+        } else {
+            "FallbackResolvers"
+        };
+        assert_eq!(
+            our_dns[nameservers].as_array().map(Vec::len),
+            Some(3),
+            "{our_dns:#}"
+        );
+        assert_eq!(
+            our_dns["ExtraRecords"].as_array().map(Vec::len),
+            Some(3),
+            "{our_dns:#}"
+        );
+        for node in [&our_node, &their_node] {
+            assert_eq!(node.resolve("grafana.ts.test").unwrap(), ["100.64.0.9"]);
+            assert_eq!(node.resolve("wiki.elsewhere.test").unwrap(), ["10.2.2.2"]);
+        }
     }
 }
 

@@ -117,6 +117,8 @@ timed_store! {
     user_by_provider_identity(identity: &ProviderIdentity) -> Option<User>;
     upsert_provider_user(profile: UserProfile) -> User;
     list_users() -> Vec<User>;
+    rename_user(id: UserId, name: &str) -> User;
+    delete_user(id: UserId) -> bool;
     create_node(node: NewNode) -> Node;
     update_node(node: Node) -> ();
     get_node(id: NodeId) -> Option<Node>;
@@ -186,6 +188,7 @@ mod tests {
         suite::generation_only_goes_up(&*store().0).await;
         suite::versions_follow_their_transaction(&*store().0).await;
         suite::users_get_sequential_ids_and_unique_names(&*store().0).await;
+        suite::users_are_renamed_and_deleted(&*store().0).await;
         suite::provider_users_are_matched_only_by_issuer_and_subject(&*store().0).await;
         suite::provider_user_profile_is_refreshed_on_login(&*store().0).await;
         suite::names_shared_by_provider_users_are_ambiguous(&*store().0).await;

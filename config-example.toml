@@ -45,6 +45,28 @@ magic_dns = true
 # themselves, so it must not contain the name in `server_url` or anything
 # else nodes have to look up elsewhere.
 base_domain = "rustscale.internal"
+# Domains clients also try bare names under, after the base domain.
+# search_domains = ["corp.example.com"]
+# Address records clients answer themselves, wherever MagicDNS or the
+# nameservers below make the client the device's resolver. `type` is
+# "A" or "AAAA" and may be left out. A name may have several records.
+# A device that later calls itself `grafana` is named `grafana-1`; give
+# no record the name a node already has, or lookups get both addresses.
+# extra_records = [
+#     { name = "grafana.rustscale.internal", type = "A", value = "100.64.0.9" },
+# ]
+# Whether the global nameservers below replace the ones a device already
+# has (true, the default) or are used only by devices that have none.
+# override_local_dns = true
+
+# Nameservers clients are told to use: IP addresses, or https:// URLs of
+# DNS-over-HTTPS resolvers.
+# [dns.nameservers]
+# # For every name no other rule covers.
+# global = ["9.9.9.9", "2620:fe::fe"]
+# # For the names under one domain (split DNS).
+# [dns.nameservers.split]
+# "corp.example.com" = ["10.0.0.53"]
 
 [logtail]
 # Tailscale clients upload their own logs to Tailscale Inc.'s log server

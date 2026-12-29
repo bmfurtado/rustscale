@@ -60,8 +60,75 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum UsersCommand {
-    Create { name: String },
+    Create {
+        name: String,
+    },
     List,
+    /// Remove a user and their pre-auth keys. A user who still has nodes
+    /// is not removed: delete the nodes first.
+    #[command(visible_alias = "delete")]
+    Destroy {
+        #[command(flatten)]
+        user: WhichUser,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Rename a user created with `users create`.
+    Rename {
+        #[command(flatten)]
+        user: WhichUser,
+        #[arg(short = 'r', long)]
+        new_name: String,
+    },
+}
+
+/// The user a command is about, by id or by name.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+struct WhichUser {
+    /// The user's id, as `users list` shows it.
+    #[arg(short, long)]
+    identifier: Option<u64>,
+    /// The user's name. Use the id where several users share a name.
+    #[arg(short, long)]
+    name: Option<String>,
+}
+
+impl WhichUser {
+    async fn find(self, client: &admin::Client) -> anyhow::Result<admin::User> {
+        let users: Vec<admin::User> = client.get("/v1/users").await?;
+        let mut found = users
+            .into_iter()
+            .filter(|u| match (&self.identifier, &self.name) {
+                (Some(id), _) => u.id == *id,
+                (None, name) => Some(&u.name) == name.as_ref(),
+            });
+        match (found.next(), found.next(), self.identifier, self.name) {
+            (Some(user), None, ..) => Ok(user),
+            (Some(_), Some(_), _, name) => anyhow::bail!(
+                "several users are named {:?}; pick one with --identifier",
+                name.unwrap_or_default()
+            ),
+            (None, _, Some(id), _) => anyhow::bail!("no user with id {id}"),
+            (None, _, None, name) => {
+                anyhow::bail!("no user named {:?}", name.unwrap_or_default())
+            }
+        }
+    }
+}
+
+/// Ask a yes-or-no question on the terminal; anything but yes is no.
+fn confirmed(question: &str) -> anyhow::Result<bool> {
+    use std::io::Write;
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 #[derive(Debug, Subcommand)]
@@ -287,6 +354,34 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
             vec![user]
         }
         UsersCommand::List => client.get("/v1/users").await?,
+        UsersCommand::Destroy { user, force } => {
+            let user = user.find(client).await?;
+            let question = format!(
+                "Remove user {:?} (id {}) and their pre-auth keys?",
+                user.name, user.id
+            );
+            if !force && !confirmed(&question)? {
+                anyhow::bail!("not confirmed; nothing was removed (--force skips the question)");
+            }
+            client.delete(&format!("/v1/users/{}", user.id)).await?;
+            if output == Output::Table {
+                println!("user {} ({}) destroyed", user.name, user.id);
+            }
+            return Ok(());
+        }
+        UsersCommand::Rename { user, new_name } => {
+            let id = user.find(client).await?.id;
+            let user: admin::User = client
+                .post(
+                    &format!("/v1/users/{id}/rename"),
+                    &admin::RenameUser { new_name },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&user);
+            }
+            vec![user]
+        }
     };
     if output == Output::Json {
         return print_json(&users);

@@ -141,6 +141,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         base_domain: config.dns.base_domain.clone(),
         node_expiry: config.node.expiry.0,
         magic_dns: config.dns.magic_dns,
+        dns: config.dns.settings()?,
         client_log_upload: config.logtail.enabled,
         operation_timeout: config.operation_timeout,
     };
@@ -274,6 +275,12 @@ mod tests {
             ("POST", "/v1/preauthkeys/1/expire", None),
             ("DELETE", "/v1/preauthkeys/1", None),
             ("POST", "/v1/users", Some(json!({"name": "alice"}))),
+            ("DELETE", "/v1/users/1", None),
+            (
+                "POST",
+                "/v1/users/1/rename",
+                Some(json!({"new_name": "bob"})),
+            ),
         ] {
             let (status, body) = call(&app, method, path, body).await;
             assert_eq!(
@@ -462,6 +469,100 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (_, users) = call(&app, "GET", "/v1/users", None).await;
         assert_eq!(users, json!([{"id": 1, "name": "alice"}]));
+    }
+
+    #[tokio::test]
+    async fn admin_users_rename_and_destroy() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        for name in ["alice", "bob"] {
+            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+        }
+        let rename = |id: u64, name: &str| {
+            let body = json!({"new_name": name});
+            let path = format!("/v1/users/{id}/rename");
+            let app = app.clone();
+            async move { call(&app, "POST", &path, Some(body)).await }
+        };
+
+        let (status, user) = rename(1, " alicia ").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(user, json!({"id": 1, "name": "alicia"}));
+        let (status, _) = rename(1, "bob").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = rename(1, "  ").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = rename(9, "nobody").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A user who logs in through a provider keeps the provider's name.
+        let carol = state
+            .tailnet
+            .plugins()
+            .store
+            .upsert_provider_user(rustscale_types::UserProfile {
+                identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1"),
+                name: "carol".into(),
+                display_name: None,
+                email: None,
+                profile_pic_url: None,
+            })
+            .await
+            .unwrap();
+        let (status, body) = rename(carol.id.0, "caroline").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        let names: Vec<_> = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| &u["name"])
+            .collect();
+        assert_eq!(names, ["alicia", "bob", "carol"]);
+
+        // A user with a node stays, keys and all, until the node is gone.
+        let key = json!({"user": "alicia", "reusable": true});
+        let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
+        call(
+            &app,
+            "POST",
+            "/v1/preauthkeys",
+            Some(json!({"user": "bob"})),
+        )
+        .await;
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            old_node_key: None,
+            hostname: "laptop".into(),
+            hostinfo: None,
+            auth_key: Some(key["key"].as_str().unwrap().to_owned()),
+            expiry: None,
+            followup: None,
+        };
+        state.tailnet.register(input).await.unwrap();
+        let (status, body) = call(&app, "DELETE", "/v1/users/1", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body["error"].as_str().unwrap().contains("1 node"), "{body}");
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(keys.as_array().unwrap().len(), 2);
+
+        let (status, _) = call(&app, "DELETE", "/v1/nodes/1", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "DELETE", "/v1/users/1", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "DELETE", "/v1/users/1", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Only bob's key is left, and the name is free again.
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(keys.as_array().unwrap().len(), 1);
+        assert_eq!(keys[0]["user"], "bob");
+        let (status, user) = call(&app, "POST", "/v1/users", Some(json!({"name": "alicia"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(user["id"], carol.id.0 + 1);
+        // A provider user can be removed too.
+        let path = format!("/v1/users/{}", carol.id.0);
+        let (status, _) = call(&app, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
