@@ -171,9 +171,6 @@ async fn register(
     let Ok(Some(node_key)) = parse_key::<NodeKey>(&req.node_key) else {
         return bad_request("invalid NodeKey");
     };
-    let Ok(old_node_key) = parse_key::<NodeKey>(&req.old_node_key) else {
-        return bad_request("invalid OldNodeKey");
-    };
     let hostname = req
         .hostinfo
         .as_ref()
@@ -184,7 +181,6 @@ async fn register(
     let input = RegisterInput {
         machine_key: session.machine_key,
         node_key,
-        old_node_key,
         hostname,
         hostinfo: req.hostinfo,
         auth_key: req.auth.map(|a| a.auth_key).filter(|k| !k.is_empty()),

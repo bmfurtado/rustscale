@@ -1,0 +1,163 @@
+name: Package
+
+# Builds the container image and the release archives, and checks that the
+# image works. A version tag (`v1.2.3`) also publishes them: the archives
+# as a GitHub release, the image to this repository's container registry.
+# Nothing here names the repository or its owner, so a renamed or moved
+# repository publishes under its new name without changes.
+
+on:
+  # Every pull request: the image depends on the server's default paths
+  # and on how it starts and stops, which any change to the crates can move.
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: image and archive (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version
+        id: version
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          test -n "$version"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - name: Build the image
+        run: |
+          # Without provenance the result is one plain image per
+          # architecture, which is what the release joins into one tag.
+          docker build --provenance=false \
+            --build-arg RUST_VERSION=${{ steps.version.outputs.rust }} \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version=${{ steps.version.outputs.version }} \
+            --label org.opencontainers.image.licenses=BSD-3-Clause \
+            --tag rustscale:build .
+      - name: Check that the image works
+        run: packaging/smoke-test.sh rustscale:build
+      - name: Take the binary out of the same build
+        run: |
+          docker build \
+            --build-arg RUST_VERSION=${{ steps.version.outputs.rust }} \
+            --target binary --output type=local,dest=out .
+          file out/rustscale | tee /dev/stderr | grep -q 'static'
+          test "$(out/rustscale --version)" = "rustscale ${{ steps.version.outputs.version }}"
+      - name: Pack the archive
+        run: |
+          dir=rustscale-${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}
+          mkdir -p "dist/$dir"
+          cp out/rustscale LICENSE README.md config-example.toml docs/install.md \
+            packaging/systemd/rustscale.service "dist/$dir/"
+          tar -C dist -czf "dist/$dir.tar.gz" "$dir"
+          docker save rustscale:build | gzip > "dist/image-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.arch }}
+          path: dist/rustscale-*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-${{ matrix.arch }}
+          path: dist/image-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  push-image:
+    name: push the image (linux/${{ matrix.arch }})
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: image-${{ matrix.arch }}
+      - name: Push the image built and checked above
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}-${{ matrix.arch }}
+          echo "${{ github.token }}" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker load --input image-${{ matrix.arch }}.tar.gz
+          docker tag rustscale:build "$image"
+          docker push "$image"
+
+  publish:
+    name: publish the release
+    if: github.ref_type == 'tag'
+    needs: push-image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # create the release
+      packages: write      # tag the image
+      id-token: write      # sign the provenance attestation
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum rustscale-*.tar.gz | tee SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/rustscale-*.tar.gz
+      - name: Join the two images under the release's tags
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # A pre-release (`v1.2.3-rc.1`) gets its own tag only. A release
+          # also moves `1.2`, and `latest` unless a newer release exists:
+          # a fix for an older series must not take `latest` back to it.
+          tags=("$version")
+          case "$version" in
+            *-*) ;;
+            *)
+              tags+=("${version%.*}")
+              newest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' \
+                | sed 's|^refs/tags/v||' | grep -v -- - | sort -V | tail -n1)
+              if [ "$version" = "$newest" ]; then tags+=(latest); fi
+              ;;
+          esac
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create --tag "$image:$tag" \
+              "$image:$version-amd64" "$image:$version-arm64"
+          done
+      - name: Create the release
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes "${flags[@]}" \
+            dist/rustscale-*.tar.gz dist/SHA256SUMS
