@@ -48,7 +48,8 @@ enabled = false
 
 [taildrop]
 # Taildrop: a node can send files to the other nodes of its user
-# (`tailscale file cp`). Set this to false to turn it off for everyone.
+# (`tailscale file cp`). Tagged nodes belong to no user, and neither send
+# nor receive files. Set this to false to turn it off for everyone.
 enabled = true
 
 # Where users, nodes, keys and the policy are kept: a SQLite database file,

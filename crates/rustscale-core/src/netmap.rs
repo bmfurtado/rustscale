@@ -7,8 +7,7 @@ use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User, UserId};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
-/// Lets a node send files to, and receive them from, the other nodes of
-/// its user (Taildrop).
+/// Lets a node send files to the other nodes of its user (Taildrop).
 pub const CAP_FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
 
 /// A node's view of the tailnet at one moment.
@@ -103,7 +102,11 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
 
     let config = tailnet.config();
     let mut capabilities = BTreeMap::new();
-    if config.taildrop {
+    // Not for tagged nodes. Clients send files between nodes of one
+    // account, and all tagged nodes are shown under the same one, so with
+    // the capability every tagged node could send files to every other,
+    // whatever their tags.
+    if config.taildrop && node.tags.is_empty() {
         capabilities.insert(CAP_FILE_SHARING.to_owned(), Vec::new());
     }
     Ok(Some(NetMap {

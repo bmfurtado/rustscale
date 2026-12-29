@@ -579,6 +579,53 @@ async fn a_node_is_given_the_file_sharing_capability_unless_taildrop_is_off() {
 }
 
 #[tokio::test]
+async fn a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_files() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut b = server.connect(2).await;
+    let registered = b.register(2, "web", Some(&web_key)).await;
+    // Not the user whose key registered it.
+    let tagged_devices = 2_147_455_555u64;
+    assert_eq!(registered["User"]["ID"], tagged_devices);
+    assert_eq!(registered["Login"]["LoginName"], "tagged-devices");
+
+    let on_web = b.map_stream(2, "").await.next().await.unwrap();
+    assert_eq!(on_web["Node"]["User"], tagged_devices);
+    assert_eq!(on_web["Node"]["CapMap"], Value::Null);
+    let on_laptop = a
+        .map_stream(1, "")
+        .await
+        .until("peer", |m| m["Peers"][0].is_object())
+        .await;
+    assert_eq!(on_laptop["Peers"][0]["User"], tagged_devices);
+    assert_ne!(on_laptop["Node"]["User"], tagged_devices);
+    let logins: Vec<_> = on_laptop["UserProfiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["ID"].as_u64().unwrap(), p["LoginName"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        logins,
+        [
+            (on_laptop["Node"]["User"].as_u64().unwrap(), "alice"),
+            (tagged_devices, "tagged-devices")
+        ]
+    );
+}
+
+#[tokio::test]
 async fn map_requests_are_bound_to_the_sessions_machine() {
     let server = server().await;
     let opts = rustscale_auth_preauth::KeyOptions {

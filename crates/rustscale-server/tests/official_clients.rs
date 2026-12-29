@@ -762,19 +762,38 @@ fn a_node_sends_files_to_its_users_other_nodes_with_taildrop() {
     server.create_user("bob").unwrap();
     let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
     let bob = server.create_auth_key("bob", &[]).unwrap();
+    // No policy is set, so nothing has to define the tag.
+    let tagged = server
+        .create_auth_key("alice", &["--reusable", "--tag", "tag:web"])
+        .unwrap();
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
     let c = TailscaleNode::start(&net, "node-c").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    let web2 = TailscaleNode::start(&net, "web2").unwrap();
     join(&server, &a, &alice);
     join(&server, &b, &alice);
     join(&server, &c, &bob);
-    a.wait_for_peers(2, Duration::from_secs(30)).unwrap();
-    b.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    join(&server, &web, &tagged);
+    join(&server, &web2, &tagged);
+    for node in [&a, &b, &web, &web2] {
+        node.wait_for_peers(4, Duration::from_secs(30)).unwrap();
+    }
 
     // Files go to the same user's nodes only, as on Tailscale.
     assert_eq!(a.file_targets().unwrap(), ["node-b"]);
     assert_eq!(c.file_targets().unwrap(), [""; 0]);
+    // A tagged node is nobody's own: not the user's who registered it,
+    // and not another tagged node's.
+    let refused = web.file_targets().unwrap_err().to_string();
+    assert!(refused.contains("file sharing not enabled"), "{refused}");
+    let refused = a.send_file("hello.txt", "hello", "web").unwrap_err();
+    assert!(refused.to_string().contains("web"), "{refused}");
+    let refused = web.send_file("hello.txt", "hello", "node-a").unwrap_err();
+    assert!(refused.to_string().contains("node-a"), "{refused}");
+    let refused = web.send_file("hello.txt", "hello", "web2").unwrap_err();
+    assert!(refused.to_string().contains("web2"), "{refused}");
 
     a.send_file("hello.txt", "hello from node-a", "node-b")
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
