@@ -18,6 +18,15 @@ newer=${2:?usage: test-install.sh <package.deb> <newer-package.deb>}
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 [ -d /run/systemd/system ] || { echo "needs a running systemd" >&2; exit 1; }
 
+# The list is read whole before it is searched: a search that stops at the
+# first match closes the pipe on a command that is still writing, which
+# fails it.
+has_user() {
+    local users
+    users=$(rustscale --output json users list)
+    grep -q "\"$1\"" <<<"$users"
+}
+
 failed() {
     echo "FAILED; the server's log:" >&2
     journalctl -u rustscale --no-pager -n 50 >&2 || true
@@ -71,7 +80,7 @@ for _ in $(seq 1 50); do
     [ -S /var/run/rustscale/rustscale.sock ] && break
     sleep 0.2
 done
-rustscale --output json users list | grep -q '"smoke"'
+has_user smoke
 
 echo "== the server stops when asked and keeps its state"
 systemctl stop rustscale
@@ -81,7 +90,7 @@ for _ in $(seq 1 50); do
     [ -S /var/run/rustscale/rustscale.sock ] && break
     sleep 0.2
 done
-rustscale --output json users list | grep -q '"smoke"'
+has_user smoke
 
 echo "== removing the package stops the server; installing it again restores it"
 dpkg --remove rustscale
@@ -97,7 +106,7 @@ for _ in $(seq 1 50); do
     [ -S /var/run/rustscale/rustscale.sock ] && break
     sleep 0.2
 done
-rustscale --output json users list | grep -q '"smoke"'
+has_user smoke
 
 echo "== purging the package stops the server and keeps its state"
 dpkg --purge rustscale
