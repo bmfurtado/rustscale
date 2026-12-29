@@ -191,8 +191,15 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
         .with_context(|| format!("binding {}", config.listen_addr))?;
+    let addr = listener.local_addr()?;
+    // Before anything says the server is up: certificate files that cannot
+    // be used stop it here.
+    let listener = match config.tls() {
+        Some(files) => Public::Tls(TlsListener::new(listener, files, RELOAD_INTERVAL)?),
+        None => Public::Plain(listener),
+    };
     tracing::info!(
-        addr = %listener.local_addr()?,
+        %addr,
         server_url = %config.server_url,
         admin_socket = %config.admin_socket.display(),
         tls = config.tls().is_some(),
@@ -215,16 +222,13 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     .with_graceful_shutdown(stopped(shutdown_rx.clone()));
     let router = rustscale_server::router(state);
     let stop_public = stopped(shutdown_rx);
-    let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match config.tls() {
-        Some(files) => {
-            let listener = TlsListener::new(listener, files, RELOAD_INTERVAL)?;
-            Box::pin(async {
-                axum::serve(listener, router)
-                    .with_graceful_shutdown(stop_public)
-                    .await
-            })
-        }
-        None => Box::pin(async {
+    let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match listener {
+        Public::Tls(listener) => Box::pin(async {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(stop_public)
+                .await
+        }),
+        Public::Plain(listener) => Box::pin(async {
             axum::serve(listener, router)
                 .with_graceful_shutdown(stop_public)
                 .await
@@ -234,6 +238,13 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())
+}
+
+/// The listener clients reach: plain HTTP, or HTTPS.
+#[derive(Debug)]
+enum Public {
+    Plain(tokio::net::TcpListener),
+    Tls(TlsListener),
 }
 
 /// The admin socket to use: `--socket`, else the config file's, else the default.

@@ -125,10 +125,11 @@ impl RustscaleProcess {
     fn wait_healthy(&self) -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            // An HTTPS server is taken to be up once it accepts
-            // connections: it binds its port last.
+            // An HTTPS server is taken to be up once it has said so: it
+            // loads its certificate before that, and already holds the
+            // port.
             let up = match self.ca_file {
-                Some(_) => TcpStream::connect(("127.0.0.1", self.port)).is_ok(),
+                Some(_) => self.logs().contains("listening"),
                 None => http_get_status(self.port, "/health") == Some(200),
             };
             if up {
