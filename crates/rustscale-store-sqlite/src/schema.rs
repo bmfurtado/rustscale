@@ -96,6 +96,43 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // locking kept them apart.
     "CREATE UNIQUE INDEX nodes_by_ipv4 ON nodes(ipv4) WHERE ipv4 IS NOT NULL;
     CREATE UNIQUE INDEX nodes_by_ipv6 ON nodes(ipv6) WHERE ipv6 IS NOT NULL;",
+    // 7: a machine may hold several nodes, one for each user who logged
+    // in on it, so its key is no longer unique. SQLite cannot drop the
+    // UNIQUE on nodes.machine_key in place: the table is rebuilt, keeping
+    // every id and the AUTOINCREMENT counter, and its indexes with it.
+    "CREATE TABLE nodes_new (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id     INTEGER NOT NULL REFERENCES users(id),
+        hostname    TEXT NOT NULL,
+        machine_key BLOB NOT NULL CHECK (length(machine_key) = 32),
+        node_key    BLOB NOT NULL CHECK (length(node_key) = 32),
+        disco_key   BLOB CHECK (disco_key IS NULL OR length(disco_key) = 32),
+        ipv4        TEXT,
+        ipv6        TEXT,
+        tags        TEXT NOT NULL,
+        endpoints   TEXT NOT NULL,
+        hostinfo    TEXT,
+        ephemeral   INTEGER NOT NULL CHECK (ephemeral IN (0, 1)),
+        created_at  INTEGER NOT NULL,
+        key_expiry  INTEGER,
+        given_name  TEXT NOT NULL DEFAULT ''
+    ) STRICT;
+    INSERT INTO nodes_new (id, user_id, hostname, machine_key, node_key, disco_key, ipv4,
+                           ipv6, tags, endpoints, hostinfo, ephemeral, created_at,
+                           key_expiry, given_name)
+        SELECT id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, tags,
+               endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name
+        FROM nodes;
+    DELETE FROM sqlite_sequence WHERE name = 'nodes_new';
+    INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'nodes_new', seq FROM sqlite_sequence WHERE name = 'nodes';
+    DROP TABLE nodes;
+    ALTER TABLE nodes_new RENAME TO nodes;
+    CREATE INDEX nodes_by_node_key ON nodes(node_key);
+    CREATE INDEX nodes_by_machine_key ON nodes(machine_key);
+    CREATE UNIQUE INDEX nodes_by_given_name ON nodes(given_name);
+    CREATE UNIQUE INDEX nodes_by_ipv4 ON nodes(ipv4) WHERE ipv4 IS NOT NULL;
+    CREATE UNIQUE INDEX nodes_by_ipv6 ON nodes(ipv6) WHERE ipv6 IS NOT NULL;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -327,6 +364,80 @@ mod tests {
         insert(&conn, 5, Some("100.64.0.1")).unwrap_err();
         insert(&conn, 5, Some("100.64.0.3")).unwrap();
         insert(&conn, 6, None).unwrap();
+    }
+
+    #[test]
+    fn node_table_rebuild_keeps_rows_and_rules_and_lets_a_machine_hold_several() {
+        let insert = |conn: &Connection, name: &str, machine: u8, node: u8, ipv4: &str| {
+            conn.execute(
+                "INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, ipv4, \
+                 tags, endpoints, ephemeral, created_at, key_expiry) \
+                 VALUES (1, 'h', ?1, ?2, ?3, ?4, '[\"tag:a\"]', '[]', 1, 5, 6)",
+                rusqlite::params![name, [machine; 32], [node; 32], ipv4],
+            )
+        };
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..6]).unwrap();
+        conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
+            .unwrap();
+        insert(&conn, "one", 1, 1, "100.64.0.1").unwrap();
+        insert(&conn, "two", 2, 2, "100.64.0.2").unwrap();
+        insert(&conn, "three", 3, 3, "100.64.0.3").unwrap();
+        // One machine, one node, until now.
+        insert(&conn, "four", 1, 4, "100.64.0.4").unwrap_err();
+        // A node removed before the upgrade: its id stays retired.
+        conn.execute("DELETE FROM nodes WHERE given_name = 'three'", [])
+            .unwrap();
+        let rows = |conn: &Connection| -> Vec<String> {
+            conn.prepare(
+                "SELECT id || ' ' || user_id || ' ' || hostname || ' ' || given_name || ' ' \
+                 || hex(machine_key) || ' ' || hex(node_key) || ' ' || ipv4 || ' ' || tags \
+                 || ' ' || endpoints || ' ' || ephemeral || ' ' || created_at || ' ' \
+                 || key_expiry FROM nodes ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+        let before = rows(&conn);
+        assert_eq!(before.len(), 2);
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        assert_eq!(rows(&conn), before);
+        assert_eq!(
+            tables(&conn),
+            ["auth_keys", "counters", "nodes", "policy", "users"]
+        );
+
+        // The machine's second node is taken now, with the next id.
+        insert(&conn, "four", 1, 4, "100.64.0.4").unwrap();
+        assert_eq!(conn.last_insert_rowid(), 4);
+        // Names and addresses are still unique, users still have to exist.
+        insert(&conn, "one", 5, 5, "100.64.0.5").unwrap_err();
+        insert(&conn, "five", 5, 5, "100.64.0.1").unwrap_err();
+        let orphan = conn.execute(
+            "INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, tags, \
+             endpoints, ephemeral, created_at) \
+             VALUES (9, 'h', 'six', zeroblob(32), zeroblob(32), '[]', '[]', 0, 0)",
+            [],
+        );
+        assert!(orphan.is_err());
+        // Lookups by either key use an index.
+        for column in ["machine_key", "node_key"] {
+            let plan: String = conn
+                .query_row(
+                    &format!(
+                        "EXPLAIN QUERY PLAN SELECT id FROM nodes WHERE {column} = zeroblob(32)"
+                    ),
+                    [],
+                    |r| r.get(3),
+                )
+                .unwrap();
+            assert!(plan.contains(&format!("nodes_by_{column}")), "{plan}");
+        }
     }
 
     #[test]

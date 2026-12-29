@@ -191,23 +191,43 @@ impl TailscaleNode {
     /// `tailscale up` itself keeps waiting in the background until the
     /// login completes; follow up with [`wait_running`](Self::wait_running).
     pub fn start_login(&self, login_server: &str, timeout: Duration) -> anyhow::Result<String> {
+        self.login_url_from(&["up", "--force-reauth"], login_server, timeout)
+    }
+
+    /// `tailscale login`: log in as one more account beside those the
+    /// client has, as someone else using the machine does. Returns the
+    /// login URL, like [`start_login`](Self::start_login).
+    pub fn start_login_as_another_account(
+        &self,
+        login_server: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<String> {
+        self.login_url_from(&["login"], login_server, timeout)
+    }
+
+    /// `tailscale switch`: go back to an account the client is logged in
+    /// as, named as `tailscale switch --list` names it.
+    pub fn switch_account(&self, account: &str) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&["tailscale", "switch", account])
+            .map(drop)
+    }
+
+    fn login_url_from(
+        &self,
+        command: &[&str],
+        login_server: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<String> {
         // Any URL from an earlier login must not be mistaken for the new one.
         let before = self.status()?["AuthURL"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        crate::docker::docker([
-            "exec",
-            "-d",
-            self.container.name(),
-            "tailscale",
-            "up",
-            "--login-server",
-            login_server,
-            "--hostname",
-            &self.hostname,
-            "--force-reauth",
-        ])?;
+        let mut args = vec!["exec", "-d", self.container.name(), "tailscale"];
+        args.extend_from_slice(command);
+        args.extend_from_slice(&["--login-server", login_server, "--hostname", &self.hostname]);
+        crate::docker::docker(args)?;
         let deadline = Instant::now() + timeout;
         loop {
             let status = self.status()?;

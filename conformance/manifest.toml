@@ -71,6 +71,21 @@ tests = [
 ]
 
 [[feature]]
+id = "protocol.user-switching"
+area = "protocol"
+source = "headscale"
+description = "A node for each user who logs in on a machine (`tailscale login`, `tailscale switch`)"
+status = "partial"
+tests = [
+    "rustscale-server::another_user_on_the_same_machine_gets_a_second_node_as_on_headscale",
+    "rustscale-core::another_user_on_the_same_machine_gets_a_node_of_their_own",
+    "rustscale-core::a_node_key_cannot_be_claimed_for_another_node_of_the_machine",
+    "rustscale-core::a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which",
+    "rustscale-store-sqlite::a_machine_can_hold_several_nodes",
+    "rustscale-store-sqlite::node_table_rebuild_keeps_rows_and_rules_and_lets_a_machine_hold_several",
+]
+
+[[feature]]
 id = "protocol.map-stream"
 area = "protocol"
 source = "tailscale-client"
