@@ -592,7 +592,7 @@ async fn policy(
         // server runs.
         PolicyCommand::Check { file } => {
             AclPolicyEngine::new()
-                .check(&Ctx::start(RequestId(0)), &read_policy_file(&file)?)
+                .check(&Ctx::start(RequestId(0)), None, &read_policy_file(&file)?)
                 .with_context(|| format!("{} is not a valid policy", file.display()))?;
             if output != Output::Json {
                 println!("policy ok");

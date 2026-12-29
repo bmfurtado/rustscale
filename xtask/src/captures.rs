@@ -14,7 +14,11 @@ use serde_json::{Value, json};
 
 /// Capture directories in Headscale's testdata and the name of their
 /// reduced form under `crates/rustscale-policy/testdata/tailscale/`.
-const CATEGORIES: &[(&str, &str)] = &[("acl_results", "acl"), ("grant_results", "grant")];
+const CATEGORIES: &[(&str, &str)] = &[
+    ("acl_results", "acl"),
+    ("grant_results", "grant"),
+    ("policytest_results", "policytest"),
+];
 
 pub fn import(root: &Path, headscale_testdata: &Path) -> anyhow::Result<()> {
     let target = root.join("crates/rustscale-policy/testdata/tailscale");
@@ -110,7 +114,7 @@ fn reduce(text: &str) -> anyhow::Result<Value> {
         }
     }
 
-    Ok(json!({
+    let mut reduced = json!({
         "test_id": capture["test_id"],
         "captured_at": capture["captured_at"],
         "policy": policy,
@@ -119,7 +123,14 @@ fn reduce(text: &str) -> anyhow::Result<Value> {
         "users": capture["topology"]["users"],
         "nodes": nodes,
         "devices": devices,
-    }))
+    });
+    // For a policy refused over its `tests` section, which entries failed
+    // and what Tailscale said about each.
+    let failures = &input["api_response_body"]["data"];
+    if !failures.is_null() {
+        reduced["failures"] = failures.clone();
+    }
+    Ok(reduced)
 }
 
 /// The routes the control plane was serving for `name`: what it listed in
