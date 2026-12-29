@@ -353,18 +353,31 @@ impl<'p> CompiledSsh<'p> {
         let localparts = (!domains.is_empty()).then(|| {
             let mut localparts = BTreeMap::new();
             for user in tailnet.users {
-                let Some((local, domain)) = user
-                    .email
-                    .as_deref()
-                    .and_then(|email| email.rsplit_once('@'))
-                else {
+                let Some(email) = user.email.as_deref() else {
+                    continue;
+                };
+                let Some((local, domain)) = email.rsplit_once('@') else {
                     continue;
                 };
                 // An address must never be a way to root that the rule
                 // does not spell out: whoever hands out addresses at the
                 // identity provider would be handing out root.
-                let is_root = matches!(local, "root" | "0");
+                // A name made of digits counts as root too: a device may
+                // read it as a user id, and `00` is as much zero as `0`.
+                let is_root = local == "root" || local.bytes().all(|b| b.is_ascii_digit());
                 if is_root && !rule.users.iter().any(|user| user == local) {
+                    continue;
+                }
+                // As everywhere else in a policy, an address that two
+                // users hold names neither of them.
+                let shared = tailnet.users.iter().any(|other| {
+                    other.id != user.id
+                        && other
+                            .email
+                            .as_deref()
+                            .is_some_and(|theirs| theirs.eq_ignore_ascii_case(email))
+                });
+                if shared {
                     continue;
                 }
                 if domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
@@ -726,12 +739,19 @@ mod tests {
             user(1, "mallory", Some("root@example.com")),
             user(2, "trudy", Some("0@example.com")),
             user(3, "carol", Some("carol@example.com")),
+            user(5, "peggy", Some("00@example.com")),
+            // Two accounts that report one address: it names neither.
+            user(6, "dave", Some("dave@example.com")),
+            user(7, "dave-again", Some("Dave@example.com")),
         ];
         let nodes = [
             node(1, 1, &[]),
             node(2, 2, &[]),
             node(3, 3, &[]),
             node(4, 3, &["tag:web"]),
+            node(5, 5, &[]),
+            node(6, 6, &[]),
+            node(7, 7, &[]),
         ];
         // What each rule sent to the web server lets someone log in as.
         let logins = |users_json: &str| -> Vec<(String, String)> {
@@ -766,7 +786,11 @@ mod tests {
         let with_root = logins(r#"["localpart:*@example.com", "root"]"#);
         assert!(with_root.contains(&login("100.64.0.1", "root")));
         assert!(with_root.contains(&login("100.64.0.3", "root")));
-        assert!(!with_root.iter().any(|(_, local)| local == "0"));
+        assert!(
+            !with_root
+                .iter()
+                .any(|(_, local)| matches!(local.as_str(), "0" | "00" | "dave" | "Dave"))
+        );
     }
 
     #[test]
