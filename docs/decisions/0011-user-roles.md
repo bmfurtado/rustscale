@@ -1,4 +1,4 @@
-# 0009: User roles, and keys that remember who made them
+# 0011: User roles, and keys that remember who made them
 
 Status: proposed (2026-12-29)
 

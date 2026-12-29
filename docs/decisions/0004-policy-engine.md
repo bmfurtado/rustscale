@@ -60,7 +60,7 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   not use up a single-use key: it works again if the tag comes back. A
   registration is one transaction (see `0007-transactions.md`), so this
   holds whenever the refusal comes. Whoever creates the key must also
-  own the tag (see `0009-user-roles.md`). Without a policy nothing
+  own the tag (see `0011-user-roles.md`). Without a policy nothing
   defines tags and none is refused.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
