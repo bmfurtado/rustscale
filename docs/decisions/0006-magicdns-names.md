@@ -11,6 +11,15 @@ Status: proposed (2026-12-25).
   (`clients_report_the_same_dns_settings_as_under_headscale`). The server
   runs no DNS server, and a node cannot look up a peer the policy hides
   from it.
+- **Clients answer for the nodes' addresses too.** With MagicDNS on,
+  the `DNSConfig` routes the reverse-lookup zones of the address ranges
+  nodes are numbered from (`64.100.in-addr.arpa` to
+  `127.100.in-addr.arpa` and `0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa` by
+  default) to no resolver, which hands them to the client's own
+  resolver, as Headscale and Tailscale's service do. Resolvers an
+  administrator sets for such a zone under split DNS are kept. A range
+  that does not end on a whole octet (or hexadecimal digit, for IPv6) is
+  covered by the zones that together hold exactly its addresses.
 - **A node has a hostname and a given name.** The hostname is what the
   device reports, and may repeat. The given name is the DNS label, unique
   among all nodes: the hostname, or the hostname with the lowest free

@@ -400,10 +400,19 @@ async fn map_stream_sends_self_then_peer_updates() {
     assert_eq!(first["Node"]["HomeDERP"], 7);
     assert_eq!(first["Domain"], "rustscale.internal");
     // MagicDNS is on, and bare names are tried under the base domain.
-    assert_eq!(
-        first["DNSConfig"],
-        json!({"Proxied": true, "Domains": ["rustscale.internal"]})
-    );
+    assert_eq!(first["DNSConfig"]["Proxied"], true);
+    assert_eq!(first["DNSConfig"]["Domains"], json!(["rustscale.internal"]));
+    // The client answers lookups of the nodes' addresses itself: their
+    // reverse zones are routed to no resolver. Nothing else is set.
+    let dns = first["DNSConfig"].as_object().unwrap();
+    assert_eq!(dns.len(), 3, "{dns:?}");
+    let zones = dns["Routes"].as_object().unwrap();
+    assert_eq!(zones.len(), 65, "{zones:?}");
+    assert_eq!(zones["64.100.in-addr.arpa"], json!([]));
+    assert_eq!(zones["127.100.in-addr.arpa"], json!([]));
+    assert_eq!(zones["0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"], json!([]));
+    // A map says the node asking for it is connected.
+    assert_eq!(first["Node"]["Online"], true);
     assert_eq!(first["UserProfiles"][0]["LoginName"], "alice");
     // Without a policy every address may reach every address and port.
     assert_eq!(
@@ -540,7 +549,13 @@ async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records
     let key = server.auth_key("alice", Default::default()).await;
     let mut a = server.connect(1).await;
     a.register(1, "laptop", Some(&key)).await;
-    let first = a.map_stream(1, "").await.next().await.unwrap();
+    let mut first = a.map_stream(1, "").await.next().await.unwrap();
+    // Apart from the reverse zones of the nodes' addresses, which the
+    // client answers itself.
+    let routes = first["DNSConfig"]["Routes"].as_object_mut().unwrap();
+    let before = routes.len();
+    routes.retain(|zone, resolvers| !(zone.ends_with(".arpa") && resolvers == &json!([])));
+    assert_eq!(before - routes.len(), 65);
     assert_eq!(
         first["DNSConfig"],
         json!({

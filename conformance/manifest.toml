@@ -94,6 +94,7 @@ source = "tailscale-client"
 description = "Streaming network map updates"
 status = "partial"
 tests = [
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
     "rustscale-server::map_stream_sends_self_then_peer_updates",
@@ -525,8 +526,13 @@ source = "headscale"
 description = "MagicDNS names"
 # Unique names for nodes that share a hostname, and names that follow the
 # device's hostname. Renaming from the CLI is `cli.nodes.rename` (#14).
+# Clients are also told to answer reverse lookups of node addresses
+# themselves, as under Headscale.
 status = "partial"
 tests = [
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
+    "rustscale-core::reverse_zones_cover_exactly_the_prefix",
+    "rustscale-core::an_administrators_resolvers_for_a_reverse_zone_are_kept",
     "rustscale-server::clients_resolve_each_other_by_magic_dns_name",
     "rustscale-server::clients_report_the_same_dns_settings_as_under_headscale",
     "rustscale-server::without_magic_dns_clients_are_told_it_is_off",

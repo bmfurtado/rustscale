@@ -14,8 +14,10 @@ equivalent. Five layers check this.
    logs the same Dex user in on both servers and compares what each client
    reports; `logout_and_nodes_expire_keep_the_node_as_headscale_does` and
    `forcing_a_new_login_goes_through_the_login_page_as_on_headscale` run
-   one scenario on both and compare what was observed. Planned: diff normalised netmaps from both servers (#5),
-   and fuzz the policy engine against Headscale's with `proptest` (#6).
+   one scenario on both and compare what was observed.
+   `clients_hold_the_same_network_map_as_under_headscale` compares
+   everything at once: see below. Planned: fuzz the policy engine against
+   Headscale's with `proptest` (#6).
 3. **API v2 contracts.** Tailscale's OpenAPI schema, the Kubernetes operator
    in kind, and the Terraform provider's acceptance tests. Planned (#8).
 4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
@@ -34,6 +36,27 @@ message. A capture that does not match has to be listed in `KNOWN_GAPS`
 with the reason, and the test fails once a listed capture matches, so the
 list only ever shrinks. Behaviour the captures do not reach is unit-tested
 next to the code and says so.
+
+The network map a client holds (`tailscale debug netmap`) is everything
+its control server told it: itself, its peers, the packet filter, DNS
+settings, relays and user profiles.
+`clients_hold_the_same_network_map_as_under_headscale`
+(`crates/rustscale-server/tests/netmaps.rs`) builds the same tailnet on
+rustscale and on Headscale, with two users, tagged devices, a policy, a
+subnet router that is also an exit node, and DNS settings, and compares
+the map of every client on one with its twin's on the other: after
+joining, after routes are approved, after a device disconnects, after it
+returns and after it is deleted. `rustscale_harness::netmap` makes two
+maps comparable by replacing what differs between any two tailnets
+(keys, addresses, ids, times) with stand-ins that say whose they are.
+Every difference left has to be listed in the test's `KNOWN` with its
+reason, an issue or a decision note; an unlisted difference fails the
+test, and so does a listed one that no longer shows, so the list only
+shrinks. A change to what clients are sent that Headscale does not make
+shows up here first. To see every difference of a run, set
+`RUSTSCALE_SHOW_NETMAP_DIFFERENCES=1` and pass `--nocapture`: the test
+then runs to the end and prints them all before it fails for the
+unlisted ones.
 
 Plugins of the same kind are held to one behaviour by shared suites in
 `rustscale_plugin_api::testing`. Every `Store` backend calls each function
