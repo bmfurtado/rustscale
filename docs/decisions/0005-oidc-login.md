@@ -64,9 +64,11 @@ with `rustscale nodes register`.
   having it join under the victim's account when the victim, already
   signed in at the provider, merely opens the link. Headscale added the
   same step in 0.29.
-- **Nodes registered through a login expire after 180 days** by default
+- **Nodes that belong to a user expire after 180 days** by default
   (`[node] expiry`, `"0"` to disable), the default of Tailscale's own
-  service. `use_expiry_from_token` ties expiry to the ID token instead. An
+  service, whether they joined through a login or with a pre-auth key.
+  Tagged nodes do not expire, as in Headscale and Tailscale: a tag is
+  how a server says nobody will be there to log in again. `use_expiry_from_token` ties expiry to the ID token instead. An
   expired node cannot reattach or rotate its key without a new login, and
   it and its peers stop seeing each other until then. Headscale's
   `node.expiry` defaults to no expiry; ours is the safer default for
@@ -78,9 +80,6 @@ with `rustscale nodes register`.
 
 ## Differences from Headscale that remain
 
-- Nodes registered with a pre-auth key never expire; Headscale applies
-  `node.expiry` to every untagged node
-  ([#27](https://github.com/bmfurtado/rustscale/issues/27)).
 - A node whose key expired, by itself, by `tailscale logout` or by
   `rustscale nodes expire`, is no longer listed to its peers. Headscale
   goes on listing it, marked expired, and leaves it to the peers not to
