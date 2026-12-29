@@ -92,8 +92,15 @@ id = "protocol.map-stream"
 area = "protocol"
 source = "tailscale-client"
 description = "Streaming network map updates"
+# An open stream is sent only what changed: new and changed peers, patches
+# to single fields of a peer, removed peers, and the parts of the map that
+# differ. Clients older than capability version 36 get the whole map again.
 status = "partial"
 tests = [
+    "rustscale-server::an_open_stream_is_sent_only_what_changed",
+    "rustscale-server::a_change_a_patch_cannot_say_sends_the_peer_whole",
+    "rustscale-server::clients_too_old_for_changes_are_sent_the_whole_map_again",
+    "rustscale-server::a_patch_sets_fields_and_cannot_clear_them",
     "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
