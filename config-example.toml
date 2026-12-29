@@ -100,10 +100,11 @@ backend = "sqlite"
 path = "/var/lib/rustscale/db.sqlite"
 
 [node]
-# How long a node stays logged in after an interactive login (OIDC, or an
-# administrator's `rustscale nodes register`). When it runs out the node is
-# cut off until its user logs in again. "0" disables expiry. Nodes
-# registered with a pre-auth key never expire.
+# How long a node stays logged in after it joins: through a login (OIDC, or
+# an administrator's `rustscale nodes register`) or with a pre-auth key.
+# When it runs out the node is cut off until someone logs in on it again,
+# or it joins again with a key. "0" disables expiry. Tagged nodes never
+# expire: give servers a tagged pre-auth key.
 expiry = "180d"
 
 # Log in through an OpenID Connect provider. `tailscale up` without an auth
