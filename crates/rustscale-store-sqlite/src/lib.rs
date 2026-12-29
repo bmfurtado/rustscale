@@ -875,6 +875,31 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn set_auth_key_expiry(
+        &self,
+        id: AuthKeyId,
+        expires_at: SystemTime,
+    ) -> PluginResult<bool> {
+        self.with(move |conn| {
+            conn.execute(
+                "UPDATE auth_keys SET expires_at = ?2 WHERE id = ?1",
+                params![id.0 as i64, to_nanos(expires_at)?],
+            )
+            .map(|changed| changed > 0)
+            .map_err(backend)
+        })
+        .await
+    }
+
+    async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool> {
+        self.with(move |conn| {
+            conn.execute("DELETE FROM auth_keys WHERE id = ?1", [id.0 as i64])
+                .map(|deleted| deleted > 0)
+                .map_err(backend)
+        })
+        .await
+    }
+
     async fn policy(&self) -> PluginResult<Option<String>> {
         self.with(|conn| {
             conn.query_row("SELECT text FROM policy WHERE id = 1", [], |row| row.get(0))

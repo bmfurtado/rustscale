@@ -84,7 +84,7 @@ with `rustscale nodes register`.
 - A node whose key expired, by itself, by `tailscale logout` or by
   `rustscale nodes expire`, is no longer listed to its peers. Headscale
   goes on listing it, marked expired, and leaves it to the peers not to
-  talk to it.
+  talk to it ([#80](https://github.com/bmfurtado/rustscale/issues/80)).
 - Logging in as another user on a machine that already has a node moves
   the node to that user instead of creating a second node
   ([#26](https://github.com/bmfurtado/rustscale/issues/26)).

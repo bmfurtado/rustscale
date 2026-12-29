@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    DerpRelay, Headscale, Network, RustscaleProcess, TailscaleNode, require_docker,
+    DerpRelay, Headscale, LogSink, Network, RustscaleProcess, TailscaleNode, require_docker,
 };
 
 /// A network with a relay on it, and a rustscale server announcing that relay.
@@ -156,6 +156,59 @@ fn invalid_and_spent_keys_are_rejected() {
     let nodes = server.nodes().unwrap();
     assert_eq!(nodes.len(), 1, "{nodes:?}");
     assert_eq!(nodes[0]["hostname"], "node-a");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn expired_and_deleted_keys_register_nothing_more() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let to_expire = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let to_delete = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    let c = TailscaleNode::start(&net, "node-c").unwrap();
+    let d = TailscaleNode::start(&net, "node-d").unwrap();
+    join(&server, &a, &to_expire);
+    join(&server, &b, &to_delete);
+
+    let keys = server.admin(&["preauthkeys", "list"]).unwrap();
+    let id_of = |key: &str| {
+        let listed = keys.as_array().unwrap().iter();
+        let prefix = key.trim_start_matches("rskey-auth-").split('-').next();
+        let found = listed.clone().find(|k| k["prefix"].as_str() == prefix);
+        found.unwrap()["id"].to_string()
+    };
+    server
+        .admin(&["preauthkeys", "expire", "--id", &id_of(&to_expire)])
+        .unwrap();
+    server
+        .admin(&["preauthkeys", "delete", "--id", &id_of(&to_delete)])
+        .unwrap();
+
+    for (node, key) in [(&c, &to_expire), (&d, &to_delete)] {
+        let up = node
+            .up(&server.login_server(), key, Duration::from_secs(15))
+            .unwrap();
+        assert!(
+            !up.success,
+            "{} joined with a key that was withdrawn: {}",
+            node.hostname(),
+            up.output
+        );
+    }
+    let left = server.admin(&["preauthkeys", "list"]).unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
+
+    // The nodes the keys registered before are still on the tailnet.
+    let nodes = server.nodes().unwrap();
+    let names: Vec<_> = nodes.iter().map(|n| n["hostname"].clone()).collect();
+    assert_eq!(names, ["node-a", "node-b"], "{nodes:?}");
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = a.ping(&b.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
 }
 
 #[test]
@@ -859,6 +912,7 @@ fn logout_and_nodes_expire_keep_the_node_as_headscale_does() {
     // The one difference: Headscale goes on listing a node whose key
     // expired to its peers, marked expired, and leaves it to them not to
     // talk to it. rustscale stops telling them about it.
+    // TODO(#80): list it as Headscale does.
     for how in ["peer after logout", "peer after nodes expire"] {
         assert_eq!(ours[how].take(), "not listed", "{how}");
         assert_eq!(theirs[how].take(), "listed as expired", "{how}");
@@ -973,4 +1027,49 @@ fn forcing_a_new_login_goes_through_the_login_page_as_on_headscale() {
             "expired": [false, false, false],
         })
     );
+}
+
+/// How many batches of log lines a client that has joined
+/// `login_server` uploads to Tailscale's log server, here a stand-in,
+/// over half a minute in which it keeps doing things it logs.
+fn log_uploads_after_joining(net: &Network, login_server: &str, key: &str) -> usize {
+    let sink = LogSink::start().unwrap();
+    let node = TailscaleNode::start_with_env(net, "node-a", &[&sink.client_env()]).unwrap();
+    let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+    assert!(up.success, "{}", up.output);
+    // What the client logged before its first map may still be on its way.
+    std::thread::sleep(Duration::from_secs(10));
+    let before = sink.uploads();
+    for round in 0..15 {
+        node.set_hostname(&format!("node-a-{round}")).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    sink.uploads() - before
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let join_rustscale = |config: &str| {
+        let config = format!("{config}\n{}", relay.rustscale_config());
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        let key = server.create_auth_key("alice", &[]).unwrap();
+        log_uploads_after_joining(&net, &server.login_server(), &key)
+    };
+
+    // Left on, the client keeps uploading, which also shows that this
+    // test would see uploads if there were any.
+    assert!(join_rustscale("[logtail]\nenabled = true") > 0);
+    assert_eq!(join_rustscale(""), 0);
+
+    // Headscale's clients are as quiet by default.
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let key = hs.create_auth_key(user).unwrap();
+    assert_eq!(log_uploads_after_joining(&net, &hs.login_server(), &key), 0);
 }

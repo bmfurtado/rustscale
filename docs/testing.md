@@ -54,5 +54,9 @@ scripted HTTP client that keeps cookies, follows redirects and submits
 forms as a person would. Clients are logged in with `tailscale up`
 without a key; the test reads the login URL from the client's status.
 
+Whether a client uploads its logs to Tailscale is tested with `LogSink`,
+which stands in for Tailscale's log server: a client started with
+`LogSink::client_env` sends its uploads there, and the test counts them.
+
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

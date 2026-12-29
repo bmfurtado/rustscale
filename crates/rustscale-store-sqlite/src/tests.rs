@@ -69,6 +69,11 @@ async fn auth_key_lifecycle() {
 }
 
 #[tokio::test]
+async fn auth_keys_are_expired_and_deleted() {
+    suite::auth_keys_are_expired_and_deleted(&store()).await;
+}
+
+#[tokio::test]
 async fn auth_key_can_be_marked_used_only_once() {
     suite::auth_key_can_be_marked_used_only_once(&store()).await;
 }
