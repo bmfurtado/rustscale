@@ -139,7 +139,7 @@ fn oidc_login_registers_a_node_that_reaches_its_peers() {
     );
 
     // The server recorded the identity by issuer and subject, and gave
-    // the logged-in node an expiry; the key-registered one has none.
+    // both nodes an expiry.
     let users = s.server.users().unwrap();
     let alice = users
         .iter()
@@ -149,7 +149,7 @@ fn oidc_login_registers_a_node_that_reaches_its_peers() {
     assert!(alice["provider"]["subject"].is_string(), "{alice}");
     let nodes = s.server.nodes().unwrap();
     assert!(s.node(&nodes, "node-b")["key_expiry"].is_string());
-    assert!(s.node(&nodes, "node-a").get("key_expiry").is_none());
+    assert!(s.node(&nodes, "node-a")["key_expiry"].is_string());
     let self_expiry = b.status().unwrap()["Self"]["KeyExpiry"].clone();
     assert!(self_expiry.is_string(), "{self_expiry}");
 
@@ -224,7 +224,19 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
     // window.
     let s = setup("[node]\nexpiry = \"135s\"", "");
     s.server.create_user("ops").unwrap();
-    let key = s.server.create_auth_key("ops", &[]).unwrap();
+    // The other node is tagged, so that its key does not run out too.
+    s.server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:server": []},
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+            }"#,
+        )
+        .unwrap();
+    let key = s
+        .server
+        .create_auth_key("ops", &["--tag", "tag:server"])
+        .unwrap();
     let a = TailscaleNode::start(&s.net, "node-a").unwrap();
     let b = TailscaleNode::start(&s.net, "node-b").unwrap();
     let up = a
@@ -238,7 +250,7 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
     let first = s.node(&first, "node-b").clone();
 
     // The key runs out: the client notices by itself and asks to log in,
-    // and its peer stops listing it. The key-registered node stays up.
+    // and its peer stops listing it. The tagged node stays up.
     b.wait_for_state("NeedsLogin", Duration::from_secs(170))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
     let deadline = Instant::now() + Duration::from_secs(30);

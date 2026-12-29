@@ -67,9 +67,9 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
-    /// How long a node stays logged in after an interactive login, e.g.
-    /// `180d`; `0` means until it logs out. Nodes registered with a
-    /// pre-auth key never expire.
+    /// How long a node that belongs to a user stays logged in after it
+    /// joins, through a login or with a pre-auth key, e.g. `180d`; `0`
+    /// means until it logs out. Tagged nodes never expire.
     #[serde(default = "default_node_expiry")]
     pub expiry: Expiry,
 }
