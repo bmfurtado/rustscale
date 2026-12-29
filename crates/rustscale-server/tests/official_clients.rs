@@ -2505,17 +2505,29 @@ fn a_node_sends_files_to_its_users_other_nodes_with_taildrop() {
     let refused = web.file_targets().unwrap_err().to_string();
     assert!(refused.contains("file sharing not enabled"), "{refused}");
     let refused = a.send_file("hello.txt", "hello", "web").unwrap_err();
-    assert!(refused.to_string().contains("web"), "{refused}");
+    assert!(
+        refused.to_string().contains("can't send to web"),
+        "{refused}"
+    );
     let refused = web.send_file("hello.txt", "hello", "node-a").unwrap_err();
-    assert!(refused.to_string().contains("node-a"), "{refused}");
+    assert!(
+        refused.to_string().contains("can't send to node-a"),
+        "{refused}"
+    );
     let refused = web.send_file("hello.txt", "hello", "web2").unwrap_err();
-    assert!(refused.to_string().contains("web2"), "{refused}");
+    assert!(
+        refused.to_string().contains("can't send to web2"),
+        "{refused}"
+    );
 
     a.send_file("hello.txt", "hello from node-a", "node-b")
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     assert_eq!(b.receive_file("hello.txt").unwrap(), "hello from node-a");
     let refused = a.send_file("hello.txt", "hello", "node-c").unwrap_err();
-    assert!(refused.to_string().contains("node-c"), "{refused}");
+    assert!(
+        refused.to_string().contains("can't send to node-c"),
+        "{refused}"
+    );
 }
 
 #[test]
