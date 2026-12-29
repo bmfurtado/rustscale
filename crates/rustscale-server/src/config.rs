@@ -61,14 +61,42 @@ pub struct NodeConfig {
     /// pre-auth key never expire.
     #[serde(default = "default_node_expiry")]
     pub expiry: Expiry,
+    #[serde(default)]
+    pub ephemeral: EphemeralConfig,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
             expiry: default_node_expiry(),
+            ephemeral: EphemeralConfig::default(),
         }
     }
+}
+
+/// Nodes registered with an ephemeral pre-auth key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EphemeralConfig {
+    /// How long an ephemeral node may stay disconnected before it is
+    /// removed, e.g. `30m`.
+    #[serde(
+        default = "default_ephemeral_inactivity_timeout",
+        deserialize_with = "duration"
+    )]
+    pub inactivity_timeout: Duration,
+}
+
+impl Default for EphemeralConfig {
+    fn default() -> Self {
+        Self {
+            inactivity_timeout: default_ephemeral_inactivity_timeout(),
+        }
+    }
+}
+
+fn default_ephemeral_inactivity_timeout() -> Duration {
+    rustscale_core::CoreConfig::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT
 }
 
 fn default_node_expiry() -> Expiry {
@@ -528,8 +556,32 @@ mod tests {
         assert!(cfg.derp.regions.is_empty());
         assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
         assert_eq!(cfg.node.expiry.0, Some(Duration::from_secs(180 * 86_400)));
+        assert_eq!(
+            cfg.node.ephemeral.inactivity_timeout,
+            Duration::from_secs(30 * 60)
+        );
         assert_eq!(cfg.oidc, None);
         assert_eq!(cfg.operation_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn ephemeral_inactivity_timeout_is_a_duration() {
+        let with = |value: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://rs.example.com\"\n\
+                 [node.ephemeral]\ninactivity_timeout = {value}"
+            ))
+        };
+        assert_eq!(
+            with("\"2m\"").unwrap().node.ephemeral.inactivity_timeout,
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            with("\"0s\"").unwrap().node.ephemeral.inactivity_timeout,
+            Duration::ZERO
+        );
+        assert!(with("\"soon\"").is_err());
+        assert!(with("30").is_err());
     }
 
     #[test]

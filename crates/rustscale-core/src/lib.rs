@@ -79,6 +79,10 @@ pub struct CoreConfig {
     /// it wrote, so that a stuck operation cannot keep the store's
     /// transaction open and stall every other.
     pub operation_timeout: Duration,
+    /// How long an ephemeral node may stay without a map stream before
+    /// it is removed. A node that reconnects in that time is kept, with
+    /// its addresses.
+    pub ephemeral_inactivity_timeout: Duration,
 }
 
 impl CoreConfig {
@@ -86,6 +90,8 @@ impl CoreConfig {
     /// defaults to no expiry.
     pub const DEFAULT_NODE_EXPIRY: Duration = Duration::from_secs(180 * 24 * 60 * 60);
     pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+    /// What Headscale's example configuration sets.
+    pub const DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 }
 
 impl Default for CoreConfig {
@@ -97,6 +103,7 @@ impl Default for CoreConfig {
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
             magic_dns: true,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
+            ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
         }
     }
 }
@@ -239,7 +246,18 @@ struct Inner {
     requests: AtomicU64,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
+    /// Nodes without a map stream whose inactivity timeout is running.
+    inactive: Mutex<Inactive>,
     pending: Pending,
+}
+
+/// The running inactivity timeouts, one per node at most.
+#[derive(Debug, Default)]
+struct Inactive {
+    /// Numbers the timeouts, so that one that has run out can tell
+    /// whether it is still the node's current one.
+    started: u64,
+    timeouts: HashMap<NodeId, (u64, tokio::task::AbortHandle)>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +282,7 @@ impl Tailnet {
                 changes,
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
+                inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
             }),
         }
@@ -394,6 +413,11 @@ impl Tailnet {
                 reattached,
             } => {
                 commit_change(tx).await?;
+                if node.ephemeral {
+                    // Counted from now, for a node that never opens a
+                    // map stream.
+                    self.start_inactivity_timeout(node.id);
+                }
                 if reattached {
                     self.notify_changed();
                 } else {
@@ -813,6 +837,7 @@ impl Tailnet {
             .unwrap_or_else(|e| e.into_inner())
             .entry(node)
             .or_default() += 1;
+        self.stop_inactivity_timeout(node);
         self.notify_changed();
         Connection {
             tailnet: self.clone(),
@@ -845,37 +870,121 @@ impl Tailnet {
             offline
         };
         if now_offline {
-            let tailnet = self.clone();
-            tokio::spawn(async move {
-                // Nothing else would remove the node later, so an attempt
-                // abandoned for taking too long is made again.
-                loop {
-                    match tailnet.remove_if_ephemeral(node).await {
-                        Err(CoreError::TimedOut) => {}
-                        Err(e) => {
-                            tracing::warn!(node = node.0, error = %e, "removing ephemeral node");
-                            break;
+            self.start_inactivity_timeout(node);
+        }
+        self.notify_changed();
+    }
+
+    /// Start the inactivity timeout of every stored ephemeral node that
+    /// has no map stream. Called once at startup: a node that was
+    /// connected when the server stopped and never comes back would
+    /// otherwise be kept for ever.
+    pub async fn remove_inactive_ephemeral_nodes(&self) -> CoreResult<()> {
+        for node in self.store().list_nodes().await? {
+            if node.ephemeral && !self.is_online(node.id) {
+                self.start_inactivity_timeout(node.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove `node` once the inactivity timeout has passed, if it is
+    /// ephemeral and has not opened a map stream by then. Replaces a
+    /// timeout already running for the node.
+    fn start_inactivity_timeout(&self, node: NodeId) {
+        let mut inactive = self
+            .inner
+            .inactive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Checked under the lock `connect` stops the timeout under, so a
+        // node that connected in the meantime is left without one.
+        if self.is_online(node) {
+            return;
+        }
+        inactive.started += 1;
+        let number = inactive.started;
+        let tailnet = self.clone();
+        let task = tokio::spawn(async move {
+            // Most nodes are not ephemeral, and those need no timer.
+            match tailnet.store().get_node(node).await {
+                Ok(Some(n)) if n.ephemeral => {
+                    tokio::time::sleep(tailnet.inner.config.ephemeral_inactivity_timeout).await;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(node = node.0, error = %e, "reading a disconnected node");
+                }
+            }
+            // From here on the removal is no longer stopped halfway by a
+            // new map stream; it decides for itself whether to go ahead.
+            if !tailnet.inactivity_timeout_ended(node, number) {
+                return;
+            }
+            // Nothing else would remove the node later, so an attempt
+            // abandoned for taking too long is made again.
+            loop {
+                match tailnet.remove_if_ephemeral(node).await {
+                    Err(CoreError::TimedOut) => {}
+                    Err(e) => {
+                        tracing::warn!(node = node.0, error = %e, "removing ephemeral node");
+                        break;
+                    }
+                    Ok(removed) => {
+                        if removed {
+                            tailnet.notify_changed();
                         }
-                        Ok(()) => break,
+                        break;
                     }
                 }
-                tailnet.notify_changed();
-            });
-        } else {
-            self.notify_changed();
+            }
+        });
+        if let Some((_, replaced)) = inactive
+            .timeouts
+            .insert(node, (number, task.abort_handle()))
+        {
+            replaced.abort();
         }
     }
 
-    // TODO(#11): Headscale waits for an inactivity timeout before removing
-    // ephemeral nodes; this removes them as soon as their last stream ends.
-    async fn remove_if_ephemeral(&self, node: NodeId) -> CoreResult<()> {
-        if self.is_online(node) {
-            return Ok(());
+    fn stop_inactivity_timeout(&self, node: NodeId) {
+        let stopped = self
+            .inner
+            .inactive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timeouts
+            .remove(&node);
+        if let Some((_, task)) = stopped {
+            task.abort();
         }
+    }
+
+    /// Forget the timeout numbered `number`, which has run out. Returns
+    /// whether it was still the node's current one.
+    fn inactivity_timeout_ended(&self, node: NodeId, number: u64) -> bool {
+        let mut inactive = self
+            .inner
+            .inactive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match inactive.timeouts.get(&node) {
+            Some((current, _)) if *current == number => {
+                inactive.timeouts.remove(&node);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Remove `node` if it is ephemeral and has no map stream. Returns
+    /// whether it was removed.
+    async fn remove_if_ephemeral(&self, node: NodeId) -> CoreResult<bool> {
         let removed = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             if let Some(n) = tx.get_node(node).await?
                 && n.ephemeral
+                && !self.is_online(node)
             {
                 tx.delete_node(node).await?;
                 return Ok(Some(tx));
@@ -883,11 +992,15 @@ impl Tailnet {
             Ok(None)
         })
         .await?;
-        if let Some(tx) = removed {
-            commit_change(tx).await?;
-            tracing::info!(node = node.0, "ephemeral node removed");
-        }
-        Ok(())
+        let Some(tx) = removed else {
+            return Ok(false);
+        };
+        commit_change(tx).await?;
+        tracing::info!(
+            node = node.0,
+            "ephemeral node removed after its inactivity timeout"
+        );
+        Ok(true)
     }
 
     /// The DERP map sent to clients, merged from all configured sources.

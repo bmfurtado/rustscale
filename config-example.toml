@@ -54,6 +54,13 @@ path = "/var/lib/rustscale/db.sqlite"
 # registered with a pre-auth key never expire.
 expiry = "180d"
 
+[node.ephemeral]
+# How long a node registered with an ephemeral pre-auth key may stay
+# disconnected before it is removed: a whole number and s, m, h, d or w.
+# A node that reconnects in that time keeps its name and addresses. After
+# a restart of the server the time counts from the restart.
+inactivity_timeout = "30m"
+
 # Log in through an OpenID Connect provider. `tailscale up` without an auth
 # key then prints a URL where the user signs in. Register
 # <server_url>/oidc/callback as the redirect URI at the provider. Without
