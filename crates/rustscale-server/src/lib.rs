@@ -45,13 +45,35 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(tailnet: Tailnet, control_key: Arc<ControlKey>, server_url: &str) -> Self {
+        Self::with_metrics(tailnet, control_key, server_url, Arc::default())
+    }
+
+    fn with_metrics(
+        tailnet: Tailnet,
+        control_key: Arc<ControlKey>,
+        server_url: &str,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             tailnet,
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
-            metrics: Arc::default(),
+            metrics,
             logins: Arc::default(),
         }
+    }
+
+    /// The state of a server run from `config`: [`build_tailnet`], with
+    /// the store's calls timed in the state's metrics.
+    pub async fn build(config: &Config, control_key: Arc<ControlKey>) -> anyhow::Result<Self> {
+        let metrics = Arc::new(Metrics::new());
+        let tailnet = tailnet_from(config, Some(&metrics)).await?;
+        Ok(Self::with_metrics(
+            tailnet,
+            control_key,
+            &config.server_url,
+            metrics,
+        ))
     }
 }
 
@@ -59,6 +81,10 @@ impl AppState {
 /// and put the stored policy in force. With OIDC configured this contacts
 /// the provider, and fails if it cannot be reached.
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
+    tailnet_from(config, None).await
+}
+
+async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow::Result<Tailnet> {
     let store: Arc<dyn Store> = match &config.store {
         StoreConfig::Sqlite { path } => Arc::new(
             SqliteStore::open(path)
@@ -68,6 +94,10 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
             tracing::warn!("using the in-memory store: all state is lost on restart");
             Arc::new(MemoryStore::new())
         }
+    };
+    let store = match metrics {
+        Some(metrics) => metrics.timed_store(store),
+        None => store,
     };
     let mut plugins = Plugins::with_store(store.clone());
     if let Some(oidc) = &config.oidc {
@@ -391,6 +421,33 @@ mod tests {
         assert_eq!(slowest_bucket, Some(3.0), "{scrape}");
         // Scrapes are not requests from clients.
         assert!(!scrape.contains("/metrics"), "{scrape}");
+    }
+
+    /// A server run from a config times what its operations do in the
+    /// store.
+    #[tokio::test]
+    async fn metrics_time_the_store_calls_of_a_running_server() {
+        let cfg =
+            Config::from_toml(&format!("{NO_FETCHING}[store]\nbackend = \"memory\"")).unwrap();
+        let key = Arc::new(ControlKey::generate().unwrap());
+        let state = AppState::build(&cfg, key).await.unwrap();
+        let app = admin_router(state.clone());
+        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let scrape = metrics::scrape(&state).await;
+        let timed = |operation: &str| {
+            let name = "rustscale_store_operation_duration_seconds_count";
+            metrics::sample(&scrape, &format!("{name}{{operation=\"{operation}\"}}"))
+        };
+        // Both attempts ran in a transaction of their own; one was kept.
+        assert_eq!(timed("create_user"), Some(2.0), "{scrape}");
+        assert_eq!(timed("commit"), Some(1.0), "{scrape}");
+        assert!(timed("begin") >= Some(2.0), "{scrape}");
+        assert_eq!(timed("delete_node"), None);
+        assert!(!scrape.contains("alice"), "{scrape}");
     }
 
     #[tokio::test]

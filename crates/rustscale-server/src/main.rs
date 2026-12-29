@@ -165,11 +165,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let key_path = &config.noise_private_key_path;
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
-    let state = AppState::new(
-        rustscale_server::build_tailnet(&config).await?,
-        Arc::new(control_key),
-        &config.server_url,
-    );
+    let state = AppState::build(&config, Arc::new(control_key)).await?;
 
     if state.tailnet.derp_map().await?.regions.is_empty() {
         if config.derp.urls.is_empty() {

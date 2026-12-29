@@ -518,9 +518,13 @@ status = "planned"
 id = "server.metrics"
 area = "server"
 source = "headscale"
-description = "Prometheus metrics on a listener of their own (`metrics_listen_addr`); no store timings yet"
-status = "partial"
+description = "Prometheus metrics on a listener of their own (`metrics_listen_addr`)"
+status = "implemented"
 tests = [
+    "rustscale-server::metrics_time_the_store_calls_of_a_running_server",
+    "rustscale-server::calls_are_timed_under_their_own_names_in_and_out_of_transactions",
+    "rustscale-server::a_timed_store_behaves_like_the_store_it_wraps",
+    "rustscale-server::a_timed_store_behaves_like_the_store_it_wraps_under_concurrency",
     "rustscale-server::metrics_show_what_official_clients_did",
     "rustscale-server::metrics_are_served_by_the_metrics_router_only",
     "rustscale-server::metrics_count_and_time_requests_by_route_and_status",

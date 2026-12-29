@@ -846,6 +846,15 @@ fn metrics_show_what_official_clients_did() {
             "{route}:\n{body}"
         );
     }
+    // What the store was asked to do was timed: a node created for each
+    // client that got in, in a transaction that was committed.
+    let timed = |operation: &str| {
+        let name = "rustscale_store_operation_duration_seconds_count";
+        count(&format!("{name}{{operation=\"{operation}\"}}"))
+    };
+    assert_eq!(timed("create_node"), 2.0, "{body}");
+    assert!(timed("commit") >= 2.0, "{body}");
+    assert!(timed("list_nodes") >= 1.0, "{body}");
     // No node's name, address or key is in what is served.
     for secret in ["node-a", "100.64.0.", "nodekey:", "mkey:", "rskey", &key] {
         assert!(!body.contains(secret), "{secret} in:\n{body}");

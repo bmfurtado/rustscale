@@ -5,6 +5,8 @@
 //! table, never from what a client sent, so a client cannot make the
 //! number of time series grow.
 
+mod store;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,6 +20,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::{Registry, Unit};
+use rustscale_plugin_api::Store;
 
 use crate::AppState;
 
@@ -93,6 +96,7 @@ pub struct Metrics {
     map_responses: Family<KindLabels, Counter>,
     http_requests: Family<RequestLabels, Counter>,
     http_duration: Family<RouteLabels, Histogram>,
+    store_duration: store::Timings,
 }
 
 impl Default for Metrics {
@@ -138,6 +142,14 @@ impl Metrics {
             Unit::Seconds,
             http_duration.clone(),
         );
+        let store_duration = store::timings();
+        registry.register_with_unit(
+            "store_operation_duration",
+            "Time each call on the store took, by the call; `begin` includes the wait \
+             for another transaction to end",
+            Unit::Seconds,
+            store_duration.clone(),
+        );
         Self {
             registry,
             nodes_connected,
@@ -145,7 +157,13 @@ impl Metrics {
             map_responses,
             http_requests,
             http_duration,
+            store_duration,
         }
+    }
+
+    /// `store`, with every call on it timed in these metrics.
+    pub fn timed_store(&self, store: Arc<dyn Store>) -> Arc<dyn Store> {
+        store::timed(store, self.store_duration.clone())
     }
 
     pub(crate) fn registration(&self, outcome: Registration) {
