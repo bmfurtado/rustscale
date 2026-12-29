@@ -67,8 +67,14 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     };
     let mut plugins = Plugins::with_store(store.clone());
     if let Some(oidc) = &config.oidc {
-        match oidc_login(config, oidc).await {
-            Ok(login) => plugins.interactive = Some(login),
+        // Mistakes in the config stop startup whatever the option says;
+        // only a provider that does not answer may be started without.
+        let settings = oidc_settings(config, oidc)?;
+        match oidc_discover(settings).await {
+            Ok(login) => {
+                tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
+                plugins.interactive = Some(login);
+            }
             Err(error) if !oidc.only_start_if_oidc_is_available => tracing::warn!(
                 issuer = %oidc.issuer,
                 error = format!("{error:#}"),
@@ -142,12 +148,13 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     Ok(tailnet)
 }
 
+/// The provider settings the config describes.
 #[cfg(feature = "oidc")]
-async fn oidc_login(
+fn oidc_settings(
     config: &Config,
     oidc: &config::OidcConfig,
-) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
-    let settings = rustscale_auth_oidc::OidcConfig {
+) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
+    Ok(rustscale_auth_oidc::OidcConfig {
         issuer: oidc.issuer.clone(),
         client_id: oidc.client_id.clone(),
         client_secret: oidc.read_client_secret()?,
@@ -163,18 +170,34 @@ async fn oidc_login(
         allowed_groups: oidc.allowed_groups.clone(),
         require_verified_email: oidc.require_verified_email,
         use_expiry_from_token: oidc.use_expiry_from_token,
-    };
-    let login = rustscale_auth_oidc::OidcLogin::discover(settings).await?;
-    tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
-    Ok(Arc::new(login))
+    })
+}
+
+/// Ask the provider how to log in through it.
+#[cfg(feature = "oidc")]
+async fn oidc_discover(
+    settings: rustscale_auth_oidc::OidcConfig,
+) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+    Ok(Arc::new(
+        rustscale_auth_oidc::OidcLogin::discover(settings).await?,
+    ))
+}
+
+/// Stands in for the provider settings in a build without OIDC, which
+/// never has any.
+#[cfg(not(feature = "oidc"))]
+enum NoOidc {}
+
+#[cfg(not(feature = "oidc"))]
+fn oidc_settings(_: &Config, _: &config::OidcConfig) -> anyhow::Result<NoOidc> {
+    anyhow::bail!("the config has an [oidc] section, but this rustscale was built without OIDC")
 }
 
 #[cfg(not(feature = "oidc"))]
-async fn oidc_login(
-    _: &Config,
-    _: &config::OidcConfig,
+async fn oidc_discover(
+    settings: NoOidc,
 ) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
-    anyhow::bail!("the config has an [oidc] section, but this rustscale was built without OIDC")
+    match settings {}
 }
 
 /// The public router: everything Tailscale clients reach.
@@ -1086,6 +1109,21 @@ mod tests {
             build_tailnet(&config("only_start_if_oidc_is_available = true\n"))
                 .await
                 .is_err()
+        );
+
+        // A mistake in the config is not an unreachable provider: the
+        // secret's file does not exist.
+        let broken = Config::from_toml(&format!(
+            "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+             [oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
+             client_secret_path = \"/nonexistent/secret\"\n\
+             only_start_if_oidc_is_available = false\n"
+        ))
+        .unwrap();
+        let error = build_tailnet(&broken).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("/nonexistent/secret"),
+            "{error:#}"
         );
 
         let tailnet = build_tailnet(&config("only_start_if_oidc_is_available = false\n"))
