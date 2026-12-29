@@ -1782,3 +1782,80 @@ fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
     let key = hs.create_auth_key(user).unwrap();
     assert_eq!(log_uploads_after_joining(&net, &hs.login_server(), &key), 0);
 }
+
+/// Join a node with an ordinary pre-auth key and another with a tagged
+/// one, and say whether each client is told its key expires.
+fn key_expiry_by_kind_of_key(
+    net: &Network,
+    login_server: &str,
+    key: &str,
+    tagged_key: &str,
+    logs: &dyn Fn() -> String,
+) -> serde_json::Value {
+    let expires = |hostname: &str, key: &str| {
+        let node = TailscaleNode::start(net, hostname).unwrap();
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}\nServer log:\n{}", up.output, logs());
+        let status = node.status().unwrap();
+        // Clients report no expiry as none at all or as the year 1.
+        let expiry = status["Self"]["KeyExpiry"].as_str().unwrap_or_default();
+        !expiry.is_empty() && !expiry.starts_with("0001-")
+    };
+    serde_json::json!({
+        "key of a user's node expires": expires("laptop", key),
+        "key of a tagged node expires": expires("server", tagged_key),
+    })
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn nodes_joined_with_a_key_expire_unless_tagged_as_on_headscale() {
+    require_docker!();
+    const POLICY: &str = r#"{
+        "tagOwners": {"tag:server": []},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+    }"#;
+
+    // rustscale with its default expiry of 180 days.
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.set_policy(POLICY).unwrap();
+    let ours = key_expiry_by_kind_of_key(
+        &net,
+        &server.login_server(),
+        &server.create_auth_key("alice", &[]).unwrap(),
+        &server
+            .create_auth_key("alice", &["--tag", "tag:server"])
+            .unwrap(),
+        &|| server.logs(),
+    );
+    let nodes = server.nodes().unwrap();
+    let listed = |hostname: &str| {
+        let node = nodes.iter().find(|n| n["hostname"] == hostname);
+        node.unwrap_or_else(|| panic!("no {hostname} in {nodes:?}"))
+            .clone()
+    };
+    assert!(listed("laptop")["key_expiry"].is_string(), "{nodes:?}");
+    assert!(listed("server").get("key_expiry").is_none(), "{nodes:?}");
+
+    // Headscale told to expire keys after as long.
+    let net = Network::create().unwrap();
+    let hs = Headscale::start_with_node_expiry(&net, "180d").unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let theirs = key_expiry_by_kind_of_key(
+        &net,
+        &hs.login_server(),
+        &hs.create_auth_key(user).unwrap(),
+        &hs.create_tagged_auth_key(user, &["tag:server"]).unwrap(),
+        &|| hs.logs(),
+    );
+
+    assert_eq!(ours, theirs);
+    assert_eq!(
+        ours,
+        serde_json::json!({
+            "key of a user's node expires": true,
+            "key of a tagged node expires": false,
+        })
+    );
+}

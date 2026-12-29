@@ -112,6 +112,18 @@ impl Headscale {
         Self::run_with_files(net, 8080, PLAIN_DNS, "", &[], Some(policy))
     }
 
+    /// Like [`start`](Self::start), with Headscale's `node.expiry` set to
+    /// `expiry`, e.g. `180d`: how long a node's key lasts.
+    pub fn start_with_node_expiry(net: &Network, expiry: &str) -> anyhow::Result<Self> {
+        Self::run(
+            net,
+            8080,
+            PLAIN_DNS,
+            &format!("node:\n  expiry: {expiry}\n"),
+            &[],
+        )
+    }
+
     /// Start a Headscale that logs users in through `dex`, which must
     /// have been started with [`Dex::ALIAS`](crate::Dex::ALIAS) as its
     /// issuer host and [`oidc_callback`](Self::oidc_callback) of `port`
@@ -237,11 +249,12 @@ impl Headscale {
         self.create_tagged_auth_key(user_id, &[])
     }
 
-    /// Create a reusable pre-auth key for `user_id` whose nodes get `tags`.
+    /// Create a reusable pre-auth key for `user_id` whose nodes get
+    /// `tags`, e.g. `tag:server`.
     pub fn create_tagged_auth_key(&self, user_id: u64, tags: &[&str]) -> anyhow::Result<String> {
         let user = user_id.to_string();
         let tags = tags.join(",");
-        let mut command = vec![
+        let mut args = vec![
             "headscale",
             "preauthkeys",
             "create",
@@ -252,9 +265,9 @@ impl Headscale {
             "1h",
         ];
         if !tags.is_empty() {
-            command.extend_from_slice(&["--tags", &tags]);
+            args.extend_from_slice(&["--tags", &tags]);
         }
-        let out = self.container.exec_ok(&command)?;
+        let out = self.container.exec_ok(&args)?;
         out.lines()
             .last()
             .map(|l| l.trim().to_owned())

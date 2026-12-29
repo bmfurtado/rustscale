@@ -326,7 +326,7 @@ async fn logout_expires_the_callers_own_node_and_keeps_it() {
     );
     assert_eq!(
         Node {
-            key_expiry: None,
+            key_expiry: node.key_expiry,
             ..logged_out
         },
         node
@@ -355,7 +355,7 @@ async fn logout_expires_the_callers_own_node_and_keeps_it() {
         (back.id, back.ipv4, back.ipv6, &back.given_name),
         (node.id, node.ipv4, node.ipv6, &node.given_name)
     );
-    assert_eq!(back.key_expiry, None);
+    assert!(back.key_expiry > Some(SystemTime::now()));
     assert_eq!(net.netmap(peer.id).await.unwrap().unwrap().peers.len(), 1);
 }
 
@@ -946,20 +946,36 @@ async fn an_administrator_can_approve_a_pending_registration() {
 }
 
 #[tokio::test]
-async fn interactive_logins_expire_and_pre_auth_keys_do_not() {
-    let (net, _) = tailnet_with_user(Grant::user).await;
-    let by_key = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    assert_eq!(by_key.key_expiry, None);
+async fn nodes_of_users_expire_and_tagged_nodes_do_not() {
+    let default = CoreConfig::DEFAULT_NODE_EXPIRY;
+    let expires_by_default = |node: &Node, before: SystemTime| {
+        let expiry = node.key_expiry.unwrap();
+        assert!(expiry >= before + default && expiry <= SystemTime::now() + default);
+    };
 
+    // However the node joined: with a pre-auth key,
+    let (net, alice) = tailnet_with_user(Grant::user).await;
+    let before = SystemTime::now();
+    let by_key = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    expires_by_default(&by_key, before);
+
+    // through a login,
     let before = SystemTime::now();
     let id = pending(net.register(input(2, 2, None)).await.unwrap());
     let (by_login, _) = net
         .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
         .await
         .unwrap();
-    let expiry = by_login.key_expiry.unwrap();
-    let default = CoreConfig::DEFAULT_NODE_EXPIRY;
-    assert!(expiry >= before + default && expiry <= SystemTime::now() + default);
+    expires_by_default(&by_login, before);
+
+    // or by an administrator's approval.
+    let before = SystemTime::now();
+    let id = pending(net.register(input(4, 4, None)).await.unwrap());
+    let (by_admin, _) = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    expires_by_default(&by_admin, before);
 
     // The provider can set the expiry itself.
     let at = SystemTime::now() + Duration::from_secs(600);
@@ -972,14 +988,44 @@ async fn interactive_logins_expire_and_pre_auth_keys_do_not() {
         .unwrap();
     assert_eq!(node.key_expiry, Some(at));
 
-    // With expiry disabled, logins do not expire either.
+    // Joining again starts the lifetime anew.
+    let before = SystemTime::now();
+    let again = authorized(net.register(input(1, 6, Some("good"))).await.unwrap());
+    assert_eq!(again.id, by_key.id);
+    expires_by_default(&again, before);
+    assert!(again.key_expiry > by_key.key_expiry);
+
+    // A tagged node belongs to no person who could log in again: its
+    // key does not expire, even on a machine whose node had an expiry.
+    let (net, _) = tailnet_with_user(|user| Grant {
+        tags: ["tag:server".to_owned()].into(),
+        ..Grant::user(user)
+    })
+    .await;
+    let tagged = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert_eq!(tagged.key_expiry, None);
+    let mut expired = tagged.clone();
+    expired.key_expiry = Some(SystemTime::now() - Duration::from_secs(1));
+    net.plugins().store.update_node(expired).await.unwrap();
+    let back = authorized(net.register(input(1, 2, Some("good"))).await.unwrap());
+    assert_eq!((back.id, back.key_expiry), (tagged.id, None));
+
+    // With expiry disabled, nothing expires.
     let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
     let config = CoreConfig {
         node_expiry: None,
         ..CoreConfig::default()
     };
-    let net = Tailnet::with_config(Plugins::with_store(store), config);
-    let id = pending(net.register(input(1, 1, None)).await.unwrap());
+    let net = Tailnet::with_config(plugins, config);
+    let by_key = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert_eq!(by_key.key_expiry, None);
+    let id = pending(net.register(input(2, 2, None)).await.unwrap());
     let (node, _) = net
         .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
         .await
