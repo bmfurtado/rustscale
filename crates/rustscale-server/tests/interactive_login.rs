@@ -305,6 +305,53 @@ fn without_a_provider_an_administrator_approves_the_login() {
     assert!(server.register_node("alice", &url).is_err());
 }
 
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    // Nobody listens at the issuer.
+    let oidc = |extra: &str| {
+        format!(
+            "{}\n[oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
+             client_secret = \"s\"\n{extra}",
+            relay.rustscale_config()
+        )
+    };
+    let refused = RustscaleProcess::start(bin, &oidc("")).unwrap_err();
+    assert!(!format!("{refused:#}").contains("listening"), "{refused:#}");
+
+    let server =
+        RustscaleProcess::start(bin, &oidc("only_start_if_oidc_is_available = false\n")).unwrap();
+    assert!(
+        server.logs().contains("OIDC login is not available"),
+        "{}",
+        server.logs()
+    );
+    server.create_user("alice").unwrap();
+
+    // A login goes the way it does on a server without `[oidc]`: to a
+    // page that waits for the administrator, not to the provider.
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let url = a
+        .start_login(&server.login_server(), Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let page = browser().get(&url).unwrap();
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(
+        page.body.contains("rustscale nodes register"),
+        "{}",
+        page.body
+    );
+    let node = server.register_node("alice", &url).unwrap();
+    assert_eq!(node["hostname"], "node-a");
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(a.account().unwrap().0, "alice");
+}
+
 /// What a client reports about itself after an OIDC login, in a form
 /// that can be compared between control servers.
 fn observed(node: &TailscaleNode) -> serde_json::Value {

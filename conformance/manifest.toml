@@ -621,6 +621,7 @@ source = "headscale"
 description = "Start without OIDC login when the provider cannot be reached (`oidc.only_start_if_oidc_is_available`)"
 status = "implemented"
 tests = [
+    "rustscale-server::a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins",
     "rustscale-server::an_unreachable_oidc_provider_stops_startup_unless_told_otherwise",
 ]
 
