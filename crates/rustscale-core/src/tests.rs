@@ -868,10 +868,11 @@ async fn nodes_that_are_not_ephemeral_are_kept_when_disconnected() {
 }
 
 /// A disconnected node the store fails to read is not taken for one
-/// that needs no timeout: it waits like an ephemeral one, and whether
-/// it is ephemeral is settled when it is removed.
+/// that needs no timeout: it is handled like an ephemeral one, whose
+/// wait the tests above check, and whether it is ephemeral is settled
+/// when it is removed.
 #[tokio::test]
-async fn a_disconnected_node_that_cannot_be_read_waits_out_the_timeout() {
+async fn a_node_that_cannot_be_read_is_treated_as_possibly_ephemeral() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let lasting = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let ephemeral = Node {

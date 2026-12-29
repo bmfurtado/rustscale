@@ -1114,8 +1114,12 @@ impl Tailnet {
             if ephemeral {
                 tokio::time::sleep(timeout).await;
             }
-            // From here on the removal is no longer stopped halfway by a
-            // new map stream; it decides for itself whether to go ahead.
+            // From here on a new map stream no longer stops this task
+            // halfway. The removal looks once more whether the node has
+            // a stream, but a stream that opens after that look still
+            // loses the node, and is told so like any stream of a
+            // deleted node: to that client the timeout ended just before
+            // it came back.
             if !tailnet.inactivity_timeout_ended(node, number) || !ephemeral {
                 return;
             }
