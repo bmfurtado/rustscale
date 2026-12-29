@@ -9,15 +9,17 @@
 pub mod hujson;
 pub mod ipset;
 
+mod checks;
 mod compile;
 mod engine;
 mod model;
 mod ssh;
 
+pub use checks::{FailedTest, TestsFailed};
 pub use compile::{Evaluation, PolicyNode, PolicyUser, Tailnet};
 pub use engine::{AclPolicyEngine, DefaultPolicy};
 pub use model::{
     Acl, Alias, AutoApprovers, AutoGroup, Destination, Grant, Owner, Policy, PolicyError,
-    ProtocolPorts,
+    PolicyTest, ProtocolPorts,
 };
 pub use ssh::{CheckPeriod, Ssh};

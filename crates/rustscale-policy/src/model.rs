@@ -236,12 +236,29 @@ pub struct Policy {
     /// Tailscale SSH rules, in the order written.
     pub ssh: Vec<Ssh>,
     pub auto_approvers: AutoApprovers,
+    /// What the policy's author expects it to allow and refuse. See
+    /// [`Policy::run_tests`].
+    pub tests: Vec<PolicyTest>,
+}
+
+/// One entry of the `tests` section: connections from `src` that the
+/// policy must allow (`accept`) or must not allow (`deny`).
+///
+/// Kept as written. An entry that makes no sense is reported when the
+/// tests run, next to the ones that fail, as Tailscale does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicyTest {
+    pub src: String,
+    /// The protocol the connections use; TCP when not set.
+    pub proto: Option<String>,
+    /// Destinations as `host:port`.
+    pub accept: Vec<String>,
+    pub deny: Vec<String>,
 }
 
 /// Sections of a Tailscale policy file this engine does not act on.
 const UNSUPPORTED_SECTIONS: &[&str] = &[
     "nodeAttrs",
-    "tests",
     "sshTests",
     "postures",
     "ipsets",
@@ -288,6 +305,7 @@ impl Policy {
                 "autoApprovers" => {
                     policy.auto_approvers = parse_auto_approvers(value, tolerated)?;
                 }
+                "tests" => policy.tests = parse_tests(value)?,
                 // Parsed after the loop: rules refer to the other sections.
                 "acls" => acls = Some(value),
                 "grants" => grants = Some(value),
@@ -771,6 +789,45 @@ fn parse_auto_approvers(
     Ok(approvers)
 }
 
+fn parse_tests(value: &Value) -> Result<Vec<PolicyTest>, PolicyError> {
+    let strings = |value: Option<&Value>, what: &str| match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => array(value, what)?
+            .iter()
+            .map(|entry| string(entry, what).map(str::to_owned))
+            .collect(),
+    };
+    let text = |value: Option<&Value>, what: &str| match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => string(value, what).map(|text| Some(text.to_owned())),
+    };
+    array(value, "tests")?
+        .iter()
+        .map(|entry| {
+            let Some(entry) = object(entry, "tests entry")? else {
+                return Ok(PolicyTest::default());
+            };
+            // A field that is not read would be an expectation nobody
+            // checks.
+            for field in entry.keys() {
+                match field.as_str() {
+                    "src" | "proto" | "accept" | "deny" => {}
+                    "srcPostureAttrs" => {
+                        return Err(PolicyError::Unsupported("tests.srcPostureAttrs".to_owned()));
+                    }
+                    other => return invalid(format!("unknown tests field {other:?}")),
+                }
+            }
+            Ok(PolicyTest {
+                src: text(entry.get("src"), "tests src")?.unwrap_or_default(),
+                proto: text(entry.get("proto"), "tests proto")?.filter(|proto| !proto.is_empty()),
+                accept: strings(entry.get("accept"), "tests accept")?,
+                deny: strings(entry.get("deny"), "tests deny")?,
+            })
+        })
+        .collect()
+}
+
 fn parse_acl(value: &Value, tolerated: &mut Tolerated) -> Result<Acl, PolicyError> {
     let Value::Object(fields) = value else {
         return syntax("an acls entry must be an object");
@@ -991,7 +1048,7 @@ fn parse_ports(text: &str) -> Result<Vec<PortRange>, &'static str> {
 }
 
 /// A protocol name or IANA number. An empty string means "not set".
-fn parse_proto(text: &str) -> Result<Option<u8>, PolicyError> {
+pub(crate) fn parse_proto(text: &str) -> Result<Option<u8>, PolicyError> {
     let lower = text.to_ascii_lowercase();
     let number = match lower.as_str() {
         "" => return Ok(None),
@@ -1294,7 +1351,7 @@ mod tests {
 
     #[test]
     fn sections_that_are_not_enforced_are_refused_unless_empty() {
-        for section in ["nodeAttrs", "tests", "sshTests", "postures"] {
+        for section in ["nodeAttrs", "sshTests", "postures"] {
             let text = format!(r#"{{"{section}": [{{"x": 1}}]}}"#);
             assert_eq!(
                 Policy::parse(&text),
@@ -1587,6 +1644,44 @@ mod tests {
         // without such forms has nothing noted.
         assert!(Policy::parse_stored(r#"{"ssh": [{"action": "accept"}]}"#).is_err());
         assert_eq!(Policy::parse_stored(r#"{"acls": []}"#).unwrap().1, [""; 0]);
+    }
+
+    #[test]
+    fn a_tests_entry_is_read_in_full_or_refused() {
+        let policy = Policy::parse(
+            r#"{"tests": [
+                {"src": "alice@", "proto": "udp", "accept": ["a:1"], "deny": ["b:2", "c:3"]},
+                {"proto": ""},
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            policy.tests,
+            [
+                PolicyTest {
+                    src: "alice@".to_owned(),
+                    proto: Some("udp".to_owned()),
+                    accept: vec!["a:1".to_owned()],
+                    deny: vec!["b:2".to_owned(), "c:3".to_owned()],
+                },
+                PolicyTest::default(),
+            ]
+        );
+        // A misspelt field would be an expectation nobody checks.
+        assert_eq!(
+            Policy::parse(r#"{"tests": [{"src": "alice@", "dney": ["b:2"]}]}"#)
+                .unwrap_err()
+                .to_string(),
+            "unknown tests field \"dney\""
+        );
+        assert_eq!(
+            Policy::parse(r#"{"tests": [{"src": "alice@", "srcPostureAttrs": {}}]}"#),
+            Err(PolicyError::Unsupported("tests.srcPostureAttrs".to_owned()))
+        );
+        assert!(matches!(
+            Policy::parse(r#"{"tests": [{"src": "alice@", "accept": "a:1"}]}"#),
+            Err(PolicyError::Syntax(_))
+        ));
     }
 
     #[test]

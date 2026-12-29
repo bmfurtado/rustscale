@@ -70,6 +70,8 @@ docker rm "$name" >/dev/null
 
 echo "== its state survives a restart"
 start
-docker exec "$name" rustscale --output json users list | grep -q '"smoke"'
+# Not `grep -q`: it stops reading at the first match, and under pipefail
+# the listing then fails the script when it is still writing.
+docker exec "$name" rustscale --output json users list | grep '"smoke"' >/dev/null
 
 echo "ok"

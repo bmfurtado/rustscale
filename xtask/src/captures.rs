@@ -27,6 +27,7 @@ enum Keep {
 const CATEGORIES: &[(&str, &str, Keep)] = &[
     ("acl_results", "acl", Keep::Filters),
     ("grant_results", "grant", Keep::Filters),
+    ("policytest_results", "policytest", Keep::Filters),
     ("ssh_results", "ssh", Keep::SshRules),
     ("ssh_results/forwarding", "ssh-forwarding", Keep::SshRules),
 ];
@@ -134,7 +135,7 @@ fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
         }
     }
 
-    Ok(json!({
+    let mut reduced = json!({
         "test_id": capture["test_id"],
         "captured_at": capture["captured_at"],
         "policy": policy,
@@ -143,7 +144,14 @@ fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
         "users": capture["topology"]["users"],
         "nodes": nodes,
         "devices": devices,
-    }))
+    });
+    // For a policy refused over its `tests` section, which entries failed
+    // and what Tailscale said about each.
+    let failures = &input["api_response_body"]["data"];
+    if !failures.is_null() {
+        reduced["failures"] = failures.clone();
+    }
+    Ok(reduced)
 }
 
 /// The routes the control plane was serving for `name`: what it listed in

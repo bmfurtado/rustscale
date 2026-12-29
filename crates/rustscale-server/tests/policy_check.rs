@@ -29,6 +29,7 @@ fn policy_check_accepts_and_refuses_files_without_a_server() {
             // comments and trailing commas are fine
             "tagOwners": {"tag:web": ["alice@"]},
             "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:443"]}],
+            "tests": [{"src": "alice@", "accept": ["tag:web:443"], "deny": ["tag:web:22"]}],
         }"#,
     );
     assert!(good.status.success(), "{good:?}");
@@ -44,6 +45,16 @@ fn policy_check_accepts_and_refuses_files_without_a_server() {
             "\"postures\" is not supported yet",
         ),
         (r#"{"acls": ["#, "policy syntax"),
+        // Without a server the policy's tests run with one device for
+        // every user and tag it names.
+        (
+            r#"{
+                "tagOwners": {"tag:web": ["alice@"]},
+                "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:443"]}],
+                "tests": [{"src": "alice@", "accept": ["tag:web:443"], "deny": ["tag:web:443"]}],
+            }"#,
+            "alice@: address \"tag:web:443\" (protocol \"tcp\"): want: Drop, got: Accept",
+        ),
     ];
     for (text, reason) in cases {
         let bad = check(dir.path(), "bad.hujson", text);

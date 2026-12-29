@@ -238,6 +238,29 @@ impl TailscaleNode {
         })
     }
 
+    /// `tailscale down`: the client stays logged in but disconnects from
+    /// the tailnet and closes its map stream.
+    pub fn down(&self) -> anyhow::Result<()> {
+        self.container.exec_ok(&["tailscale", "down"]).map(drop)
+    }
+
+    /// `tailscale up` after [`down`](Self::down): the client connects
+    /// again as the node it is logged in as.
+    pub fn reconnect(&self, login_server: &str) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&[
+                "tailscale",
+                "up",
+                "--login-server",
+                login_server,
+                "--hostname",
+                &self.hostname,
+                "--timeout",
+                "30s",
+            ])
+            .map(drop)
+    }
+
     /// `tailscale up --force-reauth` with a key: log in anew on a client
     /// that may be logged in already.
     pub fn up_again(

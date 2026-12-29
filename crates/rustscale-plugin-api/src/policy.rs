@@ -23,7 +23,12 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
     /// applying it. A policy that is refused gives
     /// [`PluginError::Invalid`](crate::PluginError::Invalid) with a message
     /// for the person who wrote it.
-    fn check(&self, ctx: &Ctx, text: &str) -> PluginResult<()>;
+    ///
+    /// `view` is the tailnet the policy would apply to, for what can only
+    /// be judged against real users and devices, such as the policy's own
+    /// `tests`. It is `None` when a file is checked away from a running
+    /// server; the engine then judges the policy as far as it can.
+    fn check(&self, ctx: &Ctx, view: Option<TailnetView<'_>>, text: &str) -> PluginResult<()>;
 
     /// Replaces the policy in force. `None` means no policy has been set,
     /// in which case the engine applies its own default, which may allow

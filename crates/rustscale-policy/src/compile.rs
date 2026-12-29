@@ -69,7 +69,7 @@ impl PolicyNode {
             .any(|route| route.prefix_len() == 0)
     }
 
-    fn add_ips_to(&self, set: &mut IpSet) {
+    pub(crate) fn add_ips_to(&self, set: &mut IpSet) {
         for ip in &self.ips {
             set.add_addr(*ip);
         }
@@ -120,6 +120,17 @@ fn internet() -> IpSet {
         set.remove_net(net(private));
     }
     set
+}
+
+/// Untagged devices by owner, for `autogroup:self`.
+fn by_owner<'a>(tailnet: Tailnet<'a>) -> BTreeMap<u64, Vec<&'a PolicyNode>> {
+    let mut by_owner: BTreeMap<u64, Vec<&PolicyNode>> = BTreeMap::new();
+    for node in tailnet.nodes {
+        if let Some(owner) = node.owner() {
+            by_owner.entry(owner).or_default().push(node);
+        }
+    }
+    by_owner
 }
 
 /// What an alias stands for.
@@ -257,16 +268,13 @@ impl Policy {
         Resolved::devices(set)
     }
 
-    /// Works out what every device of `tailnet` is told under this policy.
-    pub fn evaluate(&self, tailnet: Tailnet<'_>) -> Evaluation {
-        // Untagged devices by owner, for autogroup:self.
-        let mut by_owner: BTreeMap<u64, Vec<&PolicyNode>> = BTreeMap::new();
-        for node in tailnet.nodes {
-            if let Some(owner) = node.owner() {
-                by_owner.entry(owner).or_default().push(node);
-            }
-        }
-
+    /// Every access the policy gives, with its aliases resolved against
+    /// `tailnet`.
+    fn compiled(
+        &self,
+        tailnet: Tailnet<'_>,
+        by_owner: &BTreeMap<u64, Vec<&PolicyNode>>,
+    ) -> Vec<Compiled> {
         // Grants come before ACLs, whatever order the file has them in.
         let from_grants = self.grants.iter().flat_map(|grant| {
             let sources = Rc::new(Sources::resolve(self, tailnet, &grant.sources));
@@ -276,10 +284,27 @@ impl Policy {
             let sources = Rc::new(Sources::resolve(self, tailnet, &acl.sources));
             accesses_of(acl, sources)
         });
-        let grants: Vec<Compiled> = from_grants
+        from_grants
             .chain(from_acls)
-            .map(|access| self.compile(tailnet, &access, &by_owner))
-            .collect();
+            .map(|access| self.compile(tailnet, &access, by_owner))
+            .collect()
+    }
+
+    /// The rules every device is offered, before each is cut down to what
+    /// concerns one device. Leaves out what depends on the receiving
+    /// device: `autogroup:self` destinations and access through routers.
+    pub(crate) fn shared_rules(&self, tailnet: Tailnet<'_>) -> Vec<FilterRule> {
+        self.compiled(tailnet, &by_owner(tailnet))
+            .into_iter()
+            .flat_map(|compiled| compiled.rules)
+            .map(|rule| rule.rule)
+            .collect()
+    }
+
+    /// Works out what every device of `tailnet` is told under this policy.
+    pub fn evaluate(&self, tailnet: Tailnet<'_>) -> Evaluation {
+        let by_owner = by_owner(tailnet);
+        let grants = self.compiled(tailnet, &by_owner);
 
         let owners = Owners::new(&by_owner);
         let filters = tailnet
