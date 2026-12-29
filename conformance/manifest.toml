@@ -104,7 +104,16 @@ description = "Ephemeral nodes removed after inactivity"
 status = "partial"
 tests = [
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
-    "rustscale-core::ephemeral_nodes_are_removed_when_their_stream_ends",
+    "rustscale-server::an_ephemeral_node_that_reconnects_in_time_keeps_its_node",
+    "rustscale-core::ephemeral_nodes_are_removed_after_the_inactivity_timeout",
+    "rustscale-core::an_ephemeral_node_that_reconnects_in_time_is_kept",
+    "rustscale-core::an_ephemeral_node_is_kept_while_any_of_its_streams_is_open",
+    "rustscale-core::an_ephemeral_node_that_never_connects_is_removed_after_the_timeout",
+    "rustscale-core::the_inactivity_timeout_is_the_configured_one",
+    "rustscale-core::a_short_timeout_still_lets_an_ephemeral_node_connect_first",
+    "rustscale-core::a_node_that_cannot_be_read_is_treated_as_possibly_ephemeral",
+    "rustscale-core::ephemeral_nodes_left_from_before_a_restart_are_removed_unless_they_return",
+    "rustscale-server::ephemeral_inactivity_timeout_is_a_duration",
 ]
 
 [[feature]]
@@ -117,7 +126,8 @@ tests = [
     "rustscale-server::an_expired_node_is_cut_off_until_its_user_logs_in_again",
     "rustscale-server::a_node_whose_key_expires_is_cut_off_while_connected",
     "rustscale-core::an_expired_node_must_log_in_again_and_is_cut_off_meanwhile",
-    "rustscale-core::interactive_logins_expire_and_pre_auth_keys_do_not",
+    "rustscale-core::nodes_of_users_expire_and_tagged_nodes_do_not",
+    "rustscale-server::nodes_joined_with_a_key_expire_unless_tagged_as_on_headscale",
     "rustscale-server::forcing_a_new_login_goes_through_the_login_page_as_on_headscale",
     "rustscale-server::a_new_node_key_without_a_credential_is_sent_to_log_in",
     "rustscale-core::a_new_node_key_takes_a_new_login_even_on_a_known_machine",
@@ -433,6 +443,19 @@ tests = [
     "rustscale-policy::grant_policies_tailscale_rejects_are_rejected_with_its_message",
     "rustscale-server::a_rule_granting_capabilities_is_written_as_tailscale_writes_it",
     "rustscale-server::grants_open_ports_and_hand_out_capabilities",
+]
+
+[[feature]]
+id = "policy.tests"
+area = "policy"
+source = "headscale"
+description = "Policy file `tests` section: a policy that fails its own tests is refused"
+# `sshTests` is part of policy.ssh.
+status = "implemented"
+tests = [
+    "rustscale-policy::policy_tests_pass_and_fail_as_on_tailscale",
+    "rustscale-server::a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing",
+    "rustscale-server::policy_check_accepts_and_refuses_files_without_a_server",
 ]
 
 [[feature]]

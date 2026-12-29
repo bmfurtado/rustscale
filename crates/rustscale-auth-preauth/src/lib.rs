@@ -146,7 +146,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
+    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, TailnetView};
     use rustscale_store_memory::MemoryStore;
     use rustscale_types::{MachineKey, NodeKey};
 
@@ -243,7 +243,7 @@ mod tests {
         fn name(&self) -> &'static str {
             "test-gate"
         }
-        fn check(&self, _: &Ctx, _: &str) -> PluginResult<()> {
+        fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
             Ok(())
         }
         fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {

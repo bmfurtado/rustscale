@@ -26,6 +26,15 @@ struct Capture {
     users: Vec<CapturedUser>,
     nodes: BTreeMap<String, CapturedNode>,
     devices: BTreeMap<String, CapturedDevice>,
+    /// The `tests` entries Tailscale found failing.
+    #[serde(default)]
+    failures: Vec<CapturedFailure>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CapturedFailure {
+    user: String,
+    errors: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,6 +419,77 @@ fn grant_peer_visibility_matches_tailscale() {
 #[test]
 fn grant_policies_tailscale_rejects_are_rejected_with_its_message() {
     check_against_known_gaps(refusal_failures("grant", 40), &[]);
+}
+
+/// Policy-test captures the engine is known to answer differently.
+const POLICY_TEST_GAPS: &[(&str, &str)] = &[(
+    "policytest-report-both-blocks",
+    "the ssh and sshTests sections are refused as unsupported",
+)];
+
+/// Every policy with a `tests` section must be accepted exactly when
+/// Tailscale accepted it, and a refusal must name the same entries with
+/// the same words.
+#[test]
+fn policy_tests_pass_and_fail_as_on_tailscale() {
+    let captures = load("policytest");
+    assert!(captures.len() >= 72);
+    let mut failures = BTreeMap::new();
+    for capture in &captures {
+        let want: Vec<(String, Vec<String>)> = capture
+            .failures
+            .iter()
+            .map(|failure| {
+                let errors = failure
+                    .errors
+                    .iter()
+                    .map(|error| {
+                        error
+                            .strip_prefix("[acl test error]: ")
+                            .unwrap_or(error)
+                            .to_owned()
+                    })
+                    .collect();
+                (failure.user.clone(), errors)
+            })
+            .collect();
+        assert_eq!(
+            capture.accepted,
+            want.is_empty(),
+            "{}: a refusal lists what failed",
+            capture.test_id
+        );
+        let policy = match Policy::parse(&capture.policy) {
+            Ok(policy) => policy,
+            Err(e) => {
+                failures.insert(capture.test_id.clone(), format!("rejected: {e}"));
+                continue;
+            }
+        };
+        let (users, nodes, _) = tailnet(capture);
+        let got = match policy.run_tests(Tailnet {
+            users: &users,
+            nodes: &nodes,
+        }) {
+            Ok(()) => Vec::new(),
+            Err(failed) => {
+                assert!(failed.to_string().starts_with("test(s) failed"));
+                assert_eq!(capture.error.as_deref(), Some("test(s) failed"));
+                failed
+                    .0
+                    .into_iter()
+                    .map(|test| (test.src, test.errors))
+                    .collect()
+            }
+        };
+        if got != want {
+            failures.insert(
+                capture.test_id.clone(),
+                format!("\n  tailscale: {want:?}\n  engine:    {got:?}"),
+            );
+        }
+    }
+    check_against_known_gaps(failures, POLICY_TEST_GAPS);
 }
 
 fn check_against_known_gaps(mut failures: BTreeMap<String, String>, gaps: &[(&str, &str)]) {

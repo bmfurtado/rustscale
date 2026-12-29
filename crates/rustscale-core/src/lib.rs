@@ -20,7 +20,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
-    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, Transaction,
+    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, TailnetView, Transaction,
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
@@ -70,9 +70,11 @@ pub struct CoreConfig {
     pub ipv6_prefix: Ipv6Net,
     /// Domain under which node names live, e.g. `ts.example.com`.
     pub base_domain: String,
-    /// How long the key of a node admitted by an interactive login stays
-    /// valid, unless the login itself says. `None` means it never
-    /// expires. Nodes admitted by a pre-auth key do not expire.
+    /// How long the key of a node that belongs to a user stays valid
+    /// from the moment someone logs in on it or it joins with a pre-auth
+    /// key, unless the login itself says. `None` means it never expires.
+    /// A tagged node belongs to its tags, not to a person who could log
+    /// in again, and its key does not expire.
     pub node_expiry: Option<Duration>,
     /// Whether clients are told to resolve node names themselves (MagicDNS).
     pub magic_dns: bool,
@@ -86,6 +88,10 @@ pub struct CoreConfig {
     /// it wrote, so that a stuck operation cannot keep the store's
     /// transaction open and stall every other.
     pub operation_timeout: Duration,
+    /// How long an ephemeral node may stay without a map stream before
+    /// it is removed. A node that reconnects in that time is kept, with
+    /// its addresses.
+    pub ephemeral_inactivity_timeout: Duration,
 }
 
 impl CoreConfig {
@@ -93,6 +99,13 @@ impl CoreConfig {
     /// defaults to no expiry.
     pub const DEFAULT_NODE_EXPIRY: Duration = Duration::from_secs(180 * 24 * 60 * 60);
     pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+    /// The least time an ephemeral node has to open its first map
+    /// stream after it registers, however short the inactivity timeout:
+    /// a client asks for its map in a request of its own, after the one
+    /// that registered it.
+    pub const EPHEMERAL_FIRST_CONNECTION_GRACE: Duration = Duration::from_secs(60);
+    /// What Headscale's example configuration sets.
+    pub const DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 }
 
 impl Default for CoreConfig {
@@ -106,6 +119,7 @@ impl Default for CoreConfig {
             dns: DnsSettings::default(),
             client_log_upload: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
+            ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
         }
     }
 }
@@ -159,6 +173,19 @@ async fn within<T>(ctx: &Ctx, work: impl Future<Output = CoreResult<T>>) -> Core
             .await
             .unwrap_or(Err(CoreError::TimedOut)),
         None => work.await,
+    }
+}
+
+/// Whether a node that has lost its last map stream needs an inactivity
+/// timeout, going by what the store said of it. A node that could not
+/// be read might be ephemeral, so it gets one.
+fn may_be_ephemeral(node: NodeId, read: PluginResult<Option<Node>>) -> bool {
+    match read {
+        Ok(found) => found.is_some_and(|n| n.ephemeral),
+        Err(e) => {
+            tracing::warn!(node = node.0, error = %e, "reading a disconnected node");
+            true
+        }
     }
 }
 
@@ -247,7 +274,18 @@ struct Inner {
     requests: AtomicU64,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
+    /// Nodes without a map stream whose inactivity timeout is running.
+    inactive: Mutex<Inactive>,
     pending: Pending,
+}
+
+/// The running inactivity timeouts, one per node at most.
+#[derive(Debug, Default)]
+struct Inactive {
+    /// Numbers the timeouts, so that one that has run out can tell
+    /// whether it is still the node's current one.
+    started: u64,
+    timeouts: HashMap<NodeId, (u64, tokio::task::AbortHandle)>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +310,7 @@ impl Tailnet {
                 changes,
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
+                inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
             }),
         }
@@ -408,6 +447,15 @@ impl Tailnet {
                 reattached,
             } => {
                 commit_change(tx).await?;
+                if node.ephemeral {
+                    // Counted from now, for a node that never opens a
+                    // map stream.
+                    let timeout = self.inner.config.ephemeral_inactivity_timeout;
+                    self.start_inactivity_timeout(
+                        node.id,
+                        timeout.max(CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE),
+                    );
+                }
                 if reattached {
                     self.notify_changed();
                 } else {
@@ -498,8 +546,6 @@ impl Tailnet {
             Err(e) => return Err(e.into()),
         }
 
-        // Nodes admitted by a credential do not expire: a pre-auth key is
-        // for machines nobody is there to log in again.
         let node = self
             .admit(
                 ctx,
@@ -566,23 +612,16 @@ impl Tailnet {
                 .pending
                 .take(id)
                 .ok_or(CoreError::NoSuchRegistration)?;
-            let now = ctx.now();
-            // A lifetime too long to be a point in time is no expiry.
-            let default_expiry = self
-                .inner
-                .config
-                .node_expiry
-                .and_then(|d| now.checked_add(d));
             let (user, key_expiry) = match approval {
                 Approval::Login(identity) => {
                     let user = state.upsert_provider_user(identity.profile).await?;
-                    (user.id, identity.key_expiry.or(default_expiry))
+                    (user.id, identity.key_expiry)
                 }
                 Approval::Admin(user) => {
                     if state.get_user(user).await?.is_none() {
                         return Err(PluginError::NotFound(format!("user {}", user.0)).into());
                     }
-                    (user, default_expiry)
+                    (user, None)
                 }
             };
             let node = self
@@ -619,6 +658,11 @@ impl Tailnet {
     /// Create the node for a machine, or hand an existing machine's node
     /// to the granted user, keeping its id and addresses. `store` is the
     /// caller's transaction.
+    ///
+    /// `key_expiry` is when whoever vouched for the node wants its key
+    /// to expire, if they said; otherwise the configured lifetime
+    /// applies. Either way only to a node that belongs to a user: the
+    /// key of a tagged node does not expire.
     #[allow(clippy::too_many_arguments)]
     async fn admit(
         &self,
@@ -636,6 +680,13 @@ impl Tailnet {
         if node_key_in_use(store, &node_key, &machine_key).await? {
             return Err(CoreError::NodeKeyInUse);
         }
+        let key_expiry = if grant.tags.is_empty() {
+            // A lifetime too long to be a point in time is no expiry.
+            let lifetime = self.inner.config.node_expiry;
+            key_expiry.or_else(|| lifetime.and_then(|d| ctx.now().checked_add(d)))
+        } else {
+            None
+        };
         let hostname = dns::sanitize_hostname(hostname);
         let taken = store.list_nodes().await?;
         let node = match store.node_by_machine_key(&machine_key).await? {
@@ -1000,6 +1051,7 @@ impl Tailnet {
             .unwrap_or_else(|e| e.into_inner())
             .entry(node)
             .or_default() += 1;
+        self.stop_inactivity_timeout(node);
         self.notify_changed();
         Connection {
             tailnet: self.clone(),
@@ -1032,37 +1084,130 @@ impl Tailnet {
             offline
         };
         if now_offline {
-            let tailnet = self.clone();
-            tokio::spawn(async move {
-                // Nothing else would remove the node later, so an attempt
-                // abandoned for taking too long is made again.
-                loop {
-                    match tailnet.remove_if_ephemeral(node).await {
-                        Err(CoreError::TimedOut) => {}
-                        Err(e) => {
-                            tracing::warn!(node = node.0, error = %e, "removing ephemeral node");
-                            break;
+            self.start_inactivity_timeout(node, self.inner.config.ephemeral_inactivity_timeout);
+        }
+        self.notify_changed();
+    }
+
+    /// Start the inactivity timeout of every stored ephemeral node that
+    /// has no map stream. Called once at startup: a node that was
+    /// connected when the server stopped and never comes back would
+    /// otherwise be kept for ever.
+    pub async fn remove_inactive_ephemeral_nodes(&self) -> CoreResult<()> {
+        // A client that was connected needs a moment to notice and dial
+        // again, as one that has just registered does to connect.
+        let timeout = self
+            .inner
+            .config
+            .ephemeral_inactivity_timeout
+            .max(CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE);
+        for node in self.store().list_nodes().await? {
+            if node.ephemeral && !self.is_online(node.id) {
+                self.start_inactivity_timeout(node.id, timeout);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove `node` once `timeout` has passed, if it is ephemeral and
+    /// has not opened a map stream by then. Replaces a timeout already
+    /// running for the node.
+    fn start_inactivity_timeout(&self, node: NodeId, timeout: Duration) {
+        let mut inactive = self
+            .inner
+            .inactive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Checked under the lock `connect` stops the timeout under, so a
+        // node that connected in the meantime is left without one.
+        if self.is_online(node) {
+            return;
+        }
+        inactive.started += 1;
+        let number = inactive.started;
+        let tailnet = self.clone();
+        let task = tokio::spawn(async move {
+            // Most nodes are not ephemeral, and those need no timer. A
+            // node that could not be read is given the whole timeout:
+            // whether it is ephemeral is looked at again before it is
+            // removed.
+            let ephemeral = may_be_ephemeral(node, tailnet.store().get_node(node).await);
+            if ephemeral {
+                tokio::time::sleep(timeout).await;
+            }
+            // From here on a new map stream no longer stops this task
+            // halfway. The removal looks once more whether the node has
+            // a stream, but a stream that opens after that look still
+            // loses the node, and is told so like any stream of a
+            // deleted node: to that client the timeout ended just before
+            // it came back.
+            if !tailnet.inactivity_timeout_ended(node, number) || !ephemeral {
+                return;
+            }
+            // Nothing else would remove the node later, so an attempt
+            // abandoned for taking too long is made again.
+            loop {
+                match tailnet.remove_if_ephemeral(node).await {
+                    Err(CoreError::TimedOut) => {}
+                    Err(e) => {
+                        tracing::warn!(node = node.0, error = %e, "removing ephemeral node");
+                        break;
+                    }
+                    Ok(removed) => {
+                        if removed {
+                            tailnet.notify_changed();
                         }
-                        Ok(()) => break,
+                        break;
                     }
                 }
-                tailnet.notify_changed();
-            });
-        } else {
-            self.notify_changed();
+            }
+        });
+        if let Some((_, replaced)) = inactive
+            .timeouts
+            .insert(node, (number, task.abort_handle()))
+        {
+            replaced.abort();
         }
     }
 
-    // TODO(#11): Headscale waits for an inactivity timeout before removing
-    // ephemeral nodes; this removes them as soon as their last stream ends.
-    async fn remove_if_ephemeral(&self, node: NodeId) -> CoreResult<()> {
-        if self.is_online(node) {
-            return Ok(());
+    fn stop_inactivity_timeout(&self, node: NodeId) {
+        let stopped = self
+            .inner
+            .inactive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timeouts
+            .remove(&node);
+        if let Some((_, task)) = stopped {
+            task.abort();
         }
+    }
+
+    /// Forget the timeout numbered `number`, which has run out. Returns
+    /// whether it was still the node's current one.
+    fn inactivity_timeout_ended(&self, node: NodeId, number: u64) -> bool {
+        let mut inactive = self
+            .inner
+            .inactive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match inactive.timeouts.get(&node) {
+            Some((current, _)) if *current == number => {
+                inactive.timeouts.remove(&node);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Remove `node` if it is ephemeral and has no map stream. Returns
+    /// whether it was removed.
+    async fn remove_if_ephemeral(&self, node: NodeId) -> CoreResult<bool> {
         let removed = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             if let Some(n) = tx.get_node(node).await?
                 && n.ephemeral
+                && !self.is_online(node)
             {
                 tx.delete_node(node).await?;
                 return Ok(Some(tx));
@@ -1070,11 +1215,15 @@ impl Tailnet {
             Ok(None)
         })
         .await?;
-        if let Some(tx) = removed {
-            commit_change(tx).await?;
-            tracing::info!(node = node.0, "ephemeral node removed");
-        }
-        Ok(())
+        let Some(tx) = removed else {
+            return Ok(false);
+        };
+        commit_change(tx).await?;
+        tracing::info!(
+            node = node.0,
+            "ephemeral node removed after its inactivity timeout"
+        );
+        Ok(true)
     }
 
     /// The DERP map sent to clients, merged from all configured sources.
@@ -1165,8 +1314,14 @@ impl Tailnet {
     }
 
     /// Whether `text` would be accepted by [`Tailnet::set_policy`].
-    pub fn check_policy(&self, text: &str) -> CoreResult<()> {
-        Ok(self.policy_engine()?.check(&self.ctx(), text)?)
+    pub async fn check_policy(&self, text: &str) -> CoreResult<()> {
+        let engine = self.policy_engine()?;
+        let snapshot = self.snapshot().await?;
+        let view = TailnetView {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        };
+        Ok(engine.check(&self.ctx(), Some(view), text)?)
     }
 
     /// Whether the policy in force lets `by` give a node `tags`. Without
@@ -1183,7 +1338,15 @@ impl Tailnet {
     pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
         let engine = self.policy_engine()?;
         let ctx = self.ctx();
-        engine.check(&ctx, text)?;
+        // Judged against the tailnet as it is now. A device that joins
+        // while the policy is being stored is not part of the judgement,
+        // which is the case for every device that joins afterwards too.
+        let snapshot = self.snapshot().await?;
+        let view = TailnetView {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        };
+        engine.check(&ctx, Some(view), text)?;
         // Stored first: if that fails the engine keeps enforcing what the
         // store still holds. Of two changes at once, the engine ends up
         // with the one the store kept, whichever reaches it last.
