@@ -3,13 +3,14 @@
 //! [`router`] serves what Tailscale clients talk to: `/key`, and `/ts2021`,
 //! which upgrades to the Noise channel carrying registration and map
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
-//! on a Unix socket.
+//! on a Unix socket. [`tls`] serves the public router over HTTPS.
 
 pub mod admin;
 pub mod config;
 mod control;
 mod login;
 pub mod tailcfg;
+pub mod tls;
 
 use std::sync::Arc;
 
@@ -367,7 +368,6 @@ mod tests {
         let input = rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
-            old_node_key: None,
             hostname: "laptop".into(),
             hostinfo: None,
             auth_key: Some(key["key"].as_str().unwrap().to_owned()),
