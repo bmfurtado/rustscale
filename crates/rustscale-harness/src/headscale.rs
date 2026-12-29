@@ -52,6 +52,9 @@ policy:
 /// nameservers, search domains or records.
 const PLAIN_DNS: &str = "  override_local_dns: false\n  nameservers:\n    global: []";
 
+/// The extra records file's name in Headscale's config directory.
+const EXTRA_RECORDS_FILE: &str = "extra-records.json";
+
 /// Headscale config with `host` as its network alias. `verify_clients`
 /// limits the embedded relay to nodes registered with this Headscale.
 pub(crate) fn config(host: &str, verify_clients: bool) -> String {
@@ -97,14 +100,24 @@ impl Headscale {
     /// Start Headscale on `net`, reachable by other containers as
     /// `http://headscale:8080`.
     pub fn start(net: &Network) -> anyhow::Result<Self> {
-        Self::run(net, 8080, PLAIN_DNS, "", &[])
+        Self::run(net, 8080, PLAIN_DNS, "", &[], None)
     }
 
     /// Start a Headscale whose `dns` section, after `magic_dns: true`
     /// and `base_domain: ts.test`, is `dns`: YAML indented by two
     /// spaces, such as `"  search_domains: [corp.test]"`.
     pub fn start_with_dns(net: &Network, dns: &str) -> anyhow::Result<Self> {
-        Self::run(net, 8080, dns, "", &[])
+        Self::run(net, 8080, dns, "", &[], None)
+    }
+
+    /// Start a Headscale that reads its extra DNS records from a file
+    /// holding `records`, a JSON array.
+    pub fn start_with_extra_records_file(net: &Network, records: &str) -> anyhow::Result<Self> {
+        let dns = format!(
+            "  override_local_dns: false\n  nameservers:\n    global: []\n  \
+             extra_records_path: /etc/headscale/{EXTRA_RECORDS_FILE}"
+        );
+        Self::run(net, 8080, &dns, "", &[], Some(records))
     }
 
     /// Like [`start`](Self::start), with Headscale's `node.expiry` set to
@@ -116,6 +129,7 @@ impl Headscale {
             PLAIN_DNS,
             &format!("node:\n  expiry: {expiry}\n"),
             &[],
+            None,
         )
     }
 
@@ -135,7 +149,7 @@ impl Headscale {
             crate::Dex::CLIENT_SECRET,
         );
         let publish = format!("127.0.0.1:{port}:{port}");
-        Self::run(net, port, PLAIN_DNS, &oidc, &["-p", &publish])
+        Self::run(net, port, PLAIN_DNS, &oidc, &["-p", &publish], None)
     }
 
     /// The redirect URI of a Headscale started on `port`.
@@ -149,6 +163,7 @@ impl Headscale {
         dns: &str,
         extra_config: &str,
         docker_args: &[&str],
+        extra_records: Option<&str>,
     ) -> anyhow::Result<Self> {
         let image =
             std::env::var("RUSTSCALE_HEADSCALE_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
@@ -157,6 +172,9 @@ impl Headscale {
             config_dir.path().join("config.yaml"),
             format!("{}{extra_config}", config_on(Self::ALIAS, port, true, dns)),
         )?;
+        if let Some(records) = extra_records {
+            std::fs::write(config_dir.path().join(EXTRA_RECORDS_FILE), records)?;
+        }
         let mount = format!("{}:/etc/headscale:ro", config_dir.path().display());
         let mut args = vec!["--network", net.name(), "--network-alias", Self::ALIAS];
         args.extend_from_slice(docker_args);

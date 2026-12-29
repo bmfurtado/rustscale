@@ -20,6 +20,7 @@ status = "partial"
 tests = [
     "rustscale-server::minimal_config_uses_defaults",
     "rustscale-server::unknown_keys_are_rejected",
+    "rustscale-server::configtest_refuses_an_extra_records_file_the_server_could_not_start_with",
 ]
 
 [[feature]]
@@ -535,10 +536,16 @@ id = "dns.extra-records"
 area = "dns"
 source = "headscale"
 description = "Extra DNS records"
-# Records listed in the config. Not done: records read from a file that
-# is watched for changes, Headscale's `extra_records_path` (#47).
+# Records listed in the config, or read from a file whose changes
+# reach clients without a restart (`extra_records_path`).
 status = "partial"
 tests = [
+    "rustscale-server::clients_answer_records_from_a_file_and_follow_its_changes",
+    "rustscale-server::clients_report_the_same_records_from_a_file_as_under_headscale",
+    "rustscale-server::clients_follow_an_extra_records_file_as_it_changes",
+    "rustscale-server::an_extra_records_file_that_cannot_be_used_stops_the_start",
+    "rustscale-server::an_extra_records_file_holds_headscales_json",
+    "rustscale-core::replaced_extra_records_reach_netmaps_and_wake_streams",
     "rustscale-server::clients_ask_the_configured_nameservers_and_answer_extra_records",
     "rustscale-server::clients_report_the_same_nameservers_and_records_as_under_headscale",
     "rustscale-server::clients_are_sent_nameservers_split_dns_search_domains_and_extra_records",

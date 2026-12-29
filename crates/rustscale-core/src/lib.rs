@@ -282,6 +282,8 @@ struct Inner {
     /// Nodes without a map stream whose inactivity timeout is running.
     inactive: Mutex<Inactive>,
     pending: Pending,
+    /// The extra DNS records clients are sent now.
+    extra_records: std::sync::RwLock<Vec<DnsRecord>>,
 }
 
 /// The running inactivity timeouts, one per node at most.
@@ -306,6 +308,7 @@ impl Tailnet {
 
     pub fn with_config(plugins: Plugins, config: CoreConfig) -> Self {
         let (changes, _) = watch::channel(0);
+        let extra_records = std::sync::RwLock::new(config.dns.extra_records.clone());
         Self {
             plugins,
             inner: Arc::new(Inner {
@@ -318,6 +321,7 @@ impl Tailnet {
                 primaries: Mutex::new(BTreeMap::new()),
                 inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
+                extra_records,
             }),
         }
     }
@@ -351,8 +355,30 @@ impl Tailnet {
 
     /// Names no node is given, because an extra DNS record has them.
     fn reserved_names(&self) -> Vec<String> {
-        let config = &self.inner.config;
-        dns::reserved_names(&config.dns.extra_records, &config.base_domain)
+        dns::reserved_names(&self.extra_records(), &self.inner.config.base_domain)
+    }
+
+    /// The extra DNS records clients are sent now.
+    pub fn extra_records(&self) -> Vec<DnsRecord> {
+        let records = self.inner.extra_records.read();
+        records.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replace the extra DNS records, and send connected clients the new
+    /// ones. They are kept in memory: after a restart the tailnet has
+    /// those of its configuration again. Returns whether they differ
+    /// from the ones before.
+    pub fn set_extra_records(&self, records: Vec<DnsRecord>) -> bool {
+        {
+            let current = self.inner.extra_records.write();
+            let mut current = current.unwrap_or_else(|e| e.into_inner());
+            if *current == records {
+                return false;
+            }
+            *current = records;
+        }
+        self.notify_changed();
+        true
     }
 
     /// Wake every map stream so it recomputes its netmap.
