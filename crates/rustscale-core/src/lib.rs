@@ -174,6 +174,19 @@ async fn within<T>(ctx: &Ctx, work: impl Future<Output = CoreResult<T>>) -> Core
     }
 }
 
+/// Whether a node that has lost its last map stream needs an inactivity
+/// timeout, going by what the store said of it. A node that could not
+/// be read might be ephemeral, so it gets one.
+fn may_be_ephemeral(node: NodeId, read: PluginResult<Option<Node>>) -> bool {
+    match read {
+        Ok(found) => found.is_some_and(|n| n.ephemeral),
+        Err(e) => {
+            tracing::warn!(node = node.0, error = %e, "reading a disconnected node");
+            true
+        }
+    }
+}
+
 /// Commit a transaction that changed something clients can see, having
 /// moved the tailnet to its next generation in it.
 async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
@@ -1053,13 +1066,7 @@ impl Tailnet {
             // node that could not be read is given the whole timeout:
             // whether it is ephemeral is looked at again before it is
             // removed.
-            let ephemeral = match tailnet.store().get_node(node).await {
-                Ok(found) => found.is_some_and(|n| n.ephemeral),
-                Err(e) => {
-                    tracing::warn!(node = node.0, error = %e, "reading a disconnected node");
-                    true
-                }
-            };
+            let ephemeral = may_be_ephemeral(node, tailnet.store().get_node(node).await);
             if ephemeral {
                 tokio::time::sleep(timeout).await;
             }

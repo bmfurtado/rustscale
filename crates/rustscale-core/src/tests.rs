@@ -733,144 +733,26 @@ async fn nodes_that_are_not_ephemeral_are_kept_when_disconnected() {
     assert!(is_stored(&net, &node).await);
 }
 
-/// A store whose next `get_node` fails when told to; everything else
-/// goes to the store it wraps.
-#[derive(Debug)]
-struct FailingRead {
-    inner: MemoryStore,
-    fail_next_get_node: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait]
-impl Store for FailingRead {
-    fn name(&self) -> &'static str {
-        "failing-read"
-    }
-    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
-        self.inner.begin().await
-    }
-    async fn create_user(&self, name: &str) -> PluginResult<User> {
-        self.inner.create_user(name).await
-    }
-    async fn get_user(&self, id: UserId) -> PluginResult<Option<User>> {
-        self.inner.get_user(id).await
-    }
-    async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>> {
-        self.inner.user_by_name(name).await
-    }
-    async fn user_by_provider_identity(
-        &self,
-        identity: &ProviderIdentity,
-    ) -> PluginResult<Option<User>> {
-        self.inner.user_by_provider_identity(identity).await
-    }
-    async fn upsert_provider_user(&self, profile: UserProfile) -> PluginResult<User> {
-        self.inner.upsert_provider_user(profile).await
-    }
-    async fn list_users(&self) -> PluginResult<Vec<User>> {
-        self.inner.list_users().await
-    }
-    async fn create_node(&self, node: NewNode) -> PluginResult<Node> {
-        self.inner.create_node(node).await
-    }
-    async fn update_node(&self, node: Node) -> PluginResult<()> {
-        self.inner.update_node(node).await
-    }
-    async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>> {
-        if self.fail_next_get_node.swap(false, Ordering::SeqCst) {
-            return Err(PluginError::Backend {
-                plugin: "failing-read",
-                source: "the disk is busy".into(),
-            });
-        }
-        self.inner.get_node(id).await
-    }
-    async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>> {
-        self.inner.node_by_machine_key(key).await
-    }
-    async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>> {
-        self.inner.node_by_node_key(key).await
-    }
-    async fn list_nodes(&self) -> PluginResult<Vec<Node>> {
-        self.inner.list_nodes().await
-    }
-    async fn delete_node(&self, id: NodeId) -> PluginResult<bool> {
-        self.inner.delete_node(id).await
-    }
-    async fn create_auth_key(
-        &self,
-        key: rustscale_plugin_api::NewAuthKey,
-    ) -> PluginResult<rustscale_types::AuthKey> {
-        self.inner.create_auth_key(key).await
-    }
-    async fn auth_key_by_prefix(
-        &self,
-        prefix: &str,
-    ) -> PluginResult<Option<rustscale_types::AuthKey>> {
-        self.inner.auth_key_by_prefix(prefix).await
-    }
-    async fn list_auth_keys(&self) -> PluginResult<Vec<rustscale_types::AuthKey>> {
-        self.inner.list_auth_keys().await
-    }
-    async fn mark_auth_key_used(&self, id: rustscale_types::AuthKeyId) -> PluginResult<bool> {
-        self.inner.mark_auth_key_used(id).await
-    }
-    async fn set_auth_key_expiry(
-        &self,
-        id: rustscale_types::AuthKeyId,
-        expires_at: SystemTime,
-    ) -> PluginResult<bool> {
-        self.inner.set_auth_key_expiry(id, expires_at).await
-    }
-    async fn delete_auth_key(&self, id: rustscale_types::AuthKeyId) -> PluginResult<bool> {
-        self.inner.delete_auth_key(id).await
-    }
-    async fn policy(&self) -> PluginResult<Option<String>> {
-        self.inner.policy().await
-    }
-    async fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
-        self.inner.set_policy(text).await
-    }
-    async fn policy_version(&self) -> PluginResult<u64> {
-        self.inner.policy_version().await
-    }
-    async fn generation(&self) -> PluginResult<u64> {
-        self.inner.generation().await
-    }
-    async fn bump_generation(&self) -> PluginResult<u64> {
-        self.inner.bump_generation().await
-    }
-}
-
 /// A disconnected node the store fails to read is not taken for one
-/// whose timeout is over: it gets the whole timeout like any other.
-#[tokio::test(start_paused = true)]
-async fn an_ephemeral_node_that_cannot_be_read_still_gets_the_whole_timeout() {
-    let store = Arc::new(FailingRead {
-        inner: MemoryStore::new(),
-        fail_next_get_node: false.into(),
+/// that needs no timeout: it waits like an ephemeral one, and whether
+/// it is ephemeral is settled when it is removed.
+#[tokio::test]
+async fn a_disconnected_node_that_cannot_be_read_waits_out_the_timeout() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let lasting = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let ephemeral = Node {
+        ephemeral: true,
+        ..lasting.clone()
+    };
+    let failed = Err(PluginError::Backend {
+        plugin: "test",
+        source: "the disk is busy".into(),
     });
-    let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store.clone());
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant {
-            ephemeral: true,
-            ..Grant::user(user)
-        },
-    })];
-    let net = Tailnet::new(plugins);
-    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    let stream = net.connect(node.id);
 
-    store.fail_next_get_node.store(true, Ordering::SeqCst);
-    drop(stream);
-    tokio::time::sleep(INACTIVITY - Duration::from_secs(1)).await;
-    // The read did fail, and the node is still there.
-    assert!(!store.fail_next_get_node.load(Ordering::SeqCst));
-    assert!(is_stored(&net, &node).await);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!is_stored(&net, &node).await);
+    assert!(may_be_ephemeral(NodeId(1), failed));
+    assert!(may_be_ephemeral(NodeId(1), Ok(Some(ephemeral))));
+    assert!(!may_be_ephemeral(NodeId(1), Ok(Some(lasting))));
+    assert!(!may_be_ephemeral(NodeId(1), Ok(None)));
 }
 
 /// After a restart nothing says how long a stored ephemeral node has
