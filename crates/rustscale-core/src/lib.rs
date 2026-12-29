@@ -21,8 +21,8 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
-    PostureProvider, RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, TailnetView,
-    Transaction,
+    PostureProvider, RegistrationId, RegistrationRequest, RequestId, RouterRoutes, StateCtx, Store,
+    TailnetView, Transaction,
 };
 use rustscale_types::{
     AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
@@ -1171,6 +1171,16 @@ impl Tailnet {
     }
 
     pub(crate) fn serving(&self, nodes: &[Node], now: SystemTime) -> BTreeMap<NodeId, Vec<IpNet>> {
+        self.routers(nodes, now)
+            .into_iter()
+            .filter(|router| !router.serving.is_empty())
+            .map(|router| (router.node, router.serving))
+            .collect()
+    }
+
+    /// What each router can hand to its peers now: the routes it serves
+    /// and those it stands by for. Nodes with neither are left out.
+    pub(crate) fn routers(&self, nodes: &[Node], now: SystemTime) -> Vec<RouterRoutes> {
         let config = &self.inner.config;
         let able: Vec<&Node> = nodes
             .iter()
@@ -1196,7 +1206,17 @@ impl Tailnet {
         // A node whose key has run out is nobody's peer: it is offered
         // as an exit node to no one.
         let current = nodes.iter().filter(|n| !key_expired(n, now));
-        routes::serving(current, &primaries)
+        let mut serving = routes::serving(current, &primaries);
+        let mut standby = routes::standby(&able, &primaries);
+        let routers: BTreeSet<NodeId> = serving.keys().chain(standby.keys()).copied().collect();
+        routers
+            .into_iter()
+            .map(|node| RouterRoutes {
+                node,
+                serving: serving.remove(&node).unwrap_or_default(),
+                standby: standby.remove(&node).unwrap_or_default(),
+            })
+            .collect()
     }
 
     /// Remove a node. Its open map stream, if any, is told the node is

@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use ipnet::IpNet;
-use rustscale_policy::{Policy, PolicyNode, PolicyUser, Tailnet};
+use rustscale_policy::{Policy, PolicyNode, PolicyUser, Router, Tailnet};
 use rustscale_types::{CapMap, FilterRule};
 use serde::Deserialize;
 
@@ -634,56 +634,120 @@ fn routes_are_auto_approved_as_by_tailscale() {
 /// for it, those the policy lets the device use.
 #[test]
 fn devices_are_told_of_the_routes_tailscale_tells_them_of() {
+    let (failures, told, withheld) = told_routes("routes");
+    assert!(
+        told >= 1000 && withheld >= 100,
+        "only {told} routes told and {withheld} withheld"
+    );
+    check_against_known_gaps(failures, ROUTE_GAPS);
+    let (failures, told, withheld) = told_routes("acl");
+    assert!(
+        told >= 200 && withheld >= 10,
+        "only {told} routes told and {withheld} withheld"
+    );
+    check_against_known_gaps(failures, &[]);
+}
+
+/// Compares, for every accepted capture of `category`, the routes each
+/// device is told each peer carries with those in the peer's
+/// `AllowedIPs` as Tailscale sent it. Gives the first difference of
+/// each capture that has one, and how many routes were told and how
+/// many a router had that a device was not told of.
+fn told_routes(category: &str) -> (BTreeMap<String, String>, usize, usize) {
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
     let (mut told, mut withheld) = (0, 0);
-    for capture in load("routes").iter().filter(|c| c.accepted) {
+    for capture in load(category).iter().filter(|c| c.accepted) {
         let policy = Policy::parse(&capture.policy).expect("an accepted policy");
         let (users, nodes, ids) = tailnet(capture);
         let evaluation = policy.evaluate(Tailnet {
             users: &users,
             nodes: &nodes,
         });
-        // The subnet routes each device was serving: what any device was
-        // told it serves. One that every device is to be kept from is
-        // missed here, which the count of withheld routes guards.
-        let mut serving: BTreeMap<&String, BTreeSet<IpNet>> = BTreeMap::new();
-        for device in capture.devices.values() {
+        // The router each subnet route was served by: the one some
+        // device was told serves it. One that every device is to be kept
+        // from is missed here, which the count of withheld routes
+        // guards. A grant with `via` shows its sources a router of its
+        // own choosing as the one serving a route, so where devices were
+        // told of several, the one serving it for everyone is the one a
+        // router standing by for the route was told of.
+        let mut seen_by: BTreeMap<IpNet, BTreeMap<&String, Vec<&String>>> = BTreeMap::new();
+        for (viewer, device) in &capture.devices {
             for (peer, routes) in &device.peer_routes {
-                serving.entry(peer).or_default().extend(&routes.primary);
+                for route in &routes.primary {
+                    seen_by
+                        .entry(*route)
+                        .or_default()
+                        .entry(peer)
+                        .or_default()
+                        .push(viewer);
+                }
             }
         }
+        let mut serving: BTreeMap<&String, BTreeSet<IpNet>> = BTreeMap::new();
+        for (route, routers) in seen_by {
+            let routes_it = |name: &String| {
+                nodes[ids[name] as usize - 1]
+                    .approved_routes
+                    .contains(&route)
+            };
+            let by_router = routers
+                .iter()
+                .find(|(_, viewers)| viewers.iter().any(|viewer| routes_it(viewer)));
+            let (router, _) = match by_router {
+                Some(found) if routers.len() > 1 => found,
+                _ => routers.iter().next().expect("seen by someone"),
+            };
+            serving.entry(*router).or_default().insert(route);
+        }
+        let routers: Vec<Router> = ids
+            .iter()
+            .map(|(name, id)| {
+                let node = &nodes[*id as usize - 1];
+                let primary = serving.remove(name).unwrap_or_default();
+                // An exit node is offered as one for both families or
+                // not at all.
+                let exit: Vec<IpNet> = node
+                    .approved_routes
+                    .iter()
+                    .filter(|route| route.prefix_len() == 0)
+                    .copied()
+                    .collect();
+                let exit = exit.iter().filter(|_| exit.len() == 2).copied();
+                Router {
+                    id: *id,
+                    standby: node
+                        .approved_routes
+                        .iter()
+                        .filter(|route| route.prefix_len() != 0 && !primary.contains(route))
+                        .copied()
+                        .collect(),
+                    serving: primary.into_iter().chain(exit).collect(),
+                }
+            })
+            .collect();
         for (name, device) in &capture.devices {
             if PEERS_NOT_COMPARED.contains(&(capture.test_id.as_str(), name.as_str())) {
                 continue;
             }
+            let routes = evaluation.peer_routes(ids[name], &routers);
             for peer in &device.peers {
                 let none = CapturedRoutes {
                     allowed: BTreeSet::new(),
                     primary: BTreeSet::new(),
                 };
                 let seen = device.peer_routes.get(peer).unwrap_or(&none);
-                // An exit node is offered as one for both families or
-                // not at all.
-                let exit: Vec<IpNet> = nodes[ids[peer] as usize - 1]
-                    .approved_routes
-                    .iter()
-                    .filter(|route| route.prefix_len() == 0)
-                    .copied()
-                    .collect();
-                let exit = exit.iter().filter(|_| exit.len() == 2);
-                let served: Vec<IpNet> = serving
-                    .get(peer)
+                let got: BTreeSet<IpNet> = routes
+                    .get(&ids[peer])
                     .into_iter()
                     .flatten()
-                    .chain(exit)
                     .copied()
                     .collect();
-                let got: BTreeSet<IpNet> = evaluation
-                    .usable_routes(ids[name], &served)
-                    .into_iter()
-                    .collect();
+                let served = routers
+                    .iter()
+                    .find(|router| router.id == ids[peer])
+                    .map_or(0, |router| router.serving.len());
                 told += got.len();
-                withheld += served.len() - got.len();
+                withheld += served.saturating_sub(got.len());
                 if got != seen.allowed {
                     failures.entry(capture.test_id.clone()).or_insert_with(|| {
                         format!(
@@ -695,11 +759,19 @@ fn devices_are_told_of_the_routes_tailscale_tells_them_of() {
             }
         }
     }
+    (failures, told, withheld)
+}
+
+/// A grant with `via` gives its sources their routes on the routers it
+/// names, as Tailscale does.
+#[test]
+fn grants_steer_routes_to_the_routers_tailscale_steers_them_to() {
+    let (failures, told, withheld) = told_routes("grant");
     assert!(
-        told >= 1000 && withheld >= 100,
+        told >= 1000 && withheld >= 200,
         "only {told} routes told and {withheld} withheld"
     );
-    check_against_known_gaps(failures, ROUTE_GAPS);
+    check_against_known_gaps(failures, &[]);
 }
 
 fn check_against_known_gaps(mut failures: BTreeMap<String, String>, gaps: &[(&str, &str)]) {

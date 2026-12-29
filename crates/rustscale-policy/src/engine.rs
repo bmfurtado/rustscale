@@ -1,13 +1,15 @@
 //! The policy engine as a rustscale plugin.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
-use rustscale_plugin_api::{Ctx, PluginError, PluginResult, PolicyEngine, TailnetView};
+use rustscale_plugin_api::{
+    Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TailnetView,
+};
 use rustscale_types::{FilterRule, IpNet, NodeId};
 
-use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Tailnet};
+use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Router, Tailnet};
 
 /// The tailnet an [`Evaluation`] was computed for.
 #[derive(Debug, PartialEq, Eq)]
@@ -268,18 +270,36 @@ impl PolicyEngine for AclPolicyEngine {
             .collect())
     }
 
-    fn usable_routes(
+    fn peer_routes(
         &self,
         _ctx: &Ctx,
         view: TailnetView<'_>,
         node: NodeId,
-        routes: &[IpNet],
-    ) -> PluginResult<Vec<IpNet>> {
+        routers: &[RouterRoutes],
+    ) -> PluginResult<BTreeMap<NodeId, Vec<IpNet>>> {
         Ok(match self.evaluation(view) {
-            Some(evaluation) => evaluation.usable_routes(node.0, routes),
+            Some(evaluation) => {
+                let routers: Vec<Router> = routers
+                    .iter()
+                    .map(|router| Router {
+                        id: router.node.0,
+                        serving: router.serving.clone(),
+                        standby: router.standby.clone(),
+                    })
+                    .collect();
+                evaluation
+                    .peer_routes(node.0, &routers)
+                    .into_iter()
+                    .map(|(peer, routes)| (NodeId(peer), routes))
+                    .collect()
+            }
             None => match self.default {
-                DefaultPolicy::AllowAll => routes.to_vec(),
-                DefaultPolicy::DenyAll => Vec::new(),
+                DefaultPolicy::AllowAll => routers
+                    .iter()
+                    .filter(|router| router.node != node && !router.serving.is_empty())
+                    .map(|router| (router.node, router.serving.clone()))
+                    .collect(),
+                DefaultPolicy::DenyAll => BTreeMap::new(),
             },
         })
     }

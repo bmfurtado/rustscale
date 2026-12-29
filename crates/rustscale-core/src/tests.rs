@@ -2897,3 +2897,123 @@ async fn the_policy_approves_routes_as_they_are_advertised_and_when_it_changes()
         assert!(approved(plain.id).await.is_empty());
     }
 }
+
+/// Sends every node to the router named in its policy text for all that
+/// router can carry, and to no other. It also claims, on every router, a
+/// route none of them has.
+#[derive(Debug, Default)]
+struct Steerer {
+    through: Mutex<Option<u64>>,
+}
+
+impl PolicyEngine for Steerer {
+    fn name(&self) -> &'static str {
+        "test-steerer"
+    }
+    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
+        Ok(())
+    }
+    fn set_policy(&self, _: &Ctx, text: Option<&str>) -> PluginResult<()> {
+        *self.through.lock().unwrap() = text.map(|id| id.parse().unwrap());
+        Ok(())
+    }
+    fn check_tags(&self, _: &Ctx, _: &BTreeSet<String>) -> PluginResult<()> {
+        Ok(())
+    }
+    fn filter_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+        Ok(Vec::new())
+    }
+    fn visible_peers(
+        &self,
+        _: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<NodeId>> {
+        Ok(view
+            .nodes
+            .iter()
+            .map(|n| n.id)
+            .filter(|n| *n != node)
+            .collect())
+    }
+    fn peer_routes(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+        routers: &[RouterRoutes],
+    ) -> PluginResult<BTreeMap<NodeId, Vec<IpNet>>> {
+        let through = self.through.lock().unwrap().map(NodeId);
+        Ok(routers
+            .iter()
+            .map(|router| {
+                let mut routes = nets(&["10.9.0.0/16"]);
+                if Some(router.node) == through {
+                    routes.extend(router.serving.iter().chain(&router.standby));
+                }
+                (router.node, routes)
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn the_policy_can_send_a_node_to_a_router_standing_by() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        }));
+        plugins.policy = Some(Arc::new(Steerer::default()));
+        let net = Tailnet::new(plugins);
+        let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+        let client = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+        let subnet = nets(&["10.2.0.0/16"]);
+        for router in [first.id, second.id] {
+            advertise(&net, router, &["10.2.0.0/16"]).await;
+            net.set_approved_routes(router, &subnet).await.unwrap();
+        }
+        let seen = async || {
+            (
+                routes_seen(&net, client.id, first.id).await,
+                routes_seen(&net, client.id, second.id).await,
+            )
+        };
+        let first_online = net.connect(first.id);
+        let second_online = net.connect(second.id);
+
+        // The first router serves the subnet and the second stands by.
+        // The policy sends the client to either, and the route it makes
+        // up for both is on neither.
+        net.set_policy(&first.id.0.to_string()).await.unwrap();
+        assert_eq!(seen().await, (subnet.clone(), vec![]));
+        net.set_policy(&second.id.0.to_string()).await.unwrap();
+        assert_eq!(seen().await, (vec![], subnet.clone()));
+
+        // Each router is still told what it serves itself, whatever the
+        // policy says of it to others.
+        assert_eq!(routes_seen(&net, first.id, first.id).await, subnet);
+        assert!(routes_seen(&net, second.id, second.id).await.is_empty());
+
+        // A router that cannot carry the subnet now is nobody's way to
+        // it: the client is not sent to one that disconnected, nor to
+        // one whose key ran out.
+        drop(second_online);
+        assert_eq!(seen().await, (vec![], vec![]));
+        let _second_online = net.connect(second.id);
+        assert_eq!(seen().await, (vec![], subnet.clone()));
+        net.set_node_expiry(second.id, Some(SystemTime::now() - Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(seen().await, (vec![], vec![]));
+        drop(first_online);
+    }
+}
