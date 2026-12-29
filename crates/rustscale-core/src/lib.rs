@@ -76,6 +76,9 @@ pub struct CoreConfig {
     pub node_expiry: Option<Duration>,
     /// Whether clients are told to resolve node names themselves (MagicDNS).
     pub magic_dns: bool,
+    /// Whether clients may upload their logs to Tailscale's log server.
+    /// Clients do so unless the control server tells them not to.
+    pub client_log_upload: bool,
     /// How long an operation may take from its start to the point where
     /// it commits. One that takes longer is abandoned, which undoes what
     /// it wrote, so that a stuck operation cannot keep the store's
@@ -98,6 +101,7 @@ impl Default for CoreConfig {
             base_domain: "rustscale.internal".into(),
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
             magic_dns: true,
+            client_log_upload: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
         }
     }
