@@ -145,7 +145,13 @@ id = "cli.users.destroy"
 area = "users"
 source = "headscale"
 description = "Delete a user"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::admin_users_rename_and_destroy",
+    "rustscale-core::a_user_is_deleted_with_their_keys_once_their_nodes_are_gone",
+    "rustscale-store-sqlite::users_are_renamed_and_deleted",
+]
 
 [[feature]]
 id = "cli.users.list"
@@ -163,7 +169,13 @@ id = "cli.users.rename"
 area = "users"
 source = "headscale"
 description = "Rename a user"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::admin_users_rename_and_destroy",
+    "rustscale-core::renaming_a_user_renames_them_to_their_peers",
+    "rustscale-store-sqlite::users_are_renamed_and_deleted",
+]
 
 [[feature]]
 id = "cli.nodes.approve-routes"
@@ -441,14 +453,35 @@ id = "dns.nameservers"
 area = "dns"
 source = "headscale"
 description = "Global and split nameservers"
-status = "planned"
+# Also `override_local_dns` and extra search domains. Not done: device
+# details appended to NextDNS URLs (#48).
+status = "partial"
+tests = [
+    "rustscale-server::clients_ask_the_configured_nameservers_and_answer_extra_records",
+    "rustscale-server::clients_report_the_same_nameservers_and_records_as_under_headscale",
+    "rustscale-server::clients_are_sent_nameservers_split_dns_search_domains_and_extra_records",
+    "rustscale-server::nameservers_that_do_not_override_are_sent_as_fallbacks",
+    "rustscale-server::nameservers_search_domains_and_records_are_read",
+    "rustscale-server::dns_settings_clients_could_not_use_are_refused",
+    "rustscale-core::nameservers_override_local_dns_or_stand_in_for_it",
+]
 
 [[feature]]
 id = "dns.extra-records"
 area = "dns"
 source = "headscale"
 description = "Extra DNS records"
-status = "planned"
+# Records listed in the config. Not done: records read from a file that
+# is watched for changes, Headscale's `extra_records_path` (#47).
+status = "partial"
+tests = [
+    "rustscale-server::clients_ask_the_configured_nameservers_and_answer_extra_records",
+    "rustscale-server::clients_report_the_same_nameservers_and_records_as_under_headscale",
+    "rustscale-server::clients_are_sent_nameservers_split_dns_search_domains_and_extra_records",
+    "rustscale-server::dns_settings_clients_could_not_use_are_refused",
+    "rustscale-core::a_node_is_not_given_the_name_of_an_extra_record",
+    "rustscale-core::records_directly_under_the_base_domain_reserve_their_label",
+]
 
 [[feature]]
 id = "routes.subnet"

@@ -12,7 +12,8 @@ device posture checks.
 > each other and connect, the server keeps its state in SQLite across
 > restarts, a Tailscale policy file (`acls`, `groups`, `hosts`,
 > `tagOwners`) decides who may reach what, and nodes resolve each other by
-> name (MagicDNS). Nodes relay through Tailscale's public DERP relays
+> name (MagicDNS) and can be given nameservers, split DNS and extra
+> records. Nodes relay through Tailscale's public DERP relays
 > unless you configure your own. Grants, SSH rules and subnet routes are
 > not there yet. Not ready for real use; see
 > [`conformance/manifest.toml`](conformance/manifest.toml) for what works.

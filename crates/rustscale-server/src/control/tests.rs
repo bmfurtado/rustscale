@@ -522,6 +522,56 @@ async fn without_magic_dns_clients_are_sent_empty_dns_settings() {
 }
 
 #[tokio::test]
+async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records() {
+    let dns = r#"
+        [dns]
+        base_domain = "ts.example.com"
+        search_domains = ["corp.example.com"]
+        extra_records = [
+            { name = "grafana.ts.example.com", type = "A", value = "100.64.0.9" },
+            { name = "grafana.ts.example.com", value = "fd7a:115c:a1e0::9" },
+        ]
+        [dns.nameservers]
+        global = ["9.9.9.9", "https://dns.nextdns.io/abc123"]
+        [dns.nameservers.split]
+        "corp.example.com" = ["10.0.0.53", "fd00::53"]
+    "#;
+    let server = server_with(dns).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let first = a.map_stream(1, "").await.next().await.unwrap();
+    assert_eq!(
+        first["DNSConfig"],
+        json!({
+            "Proxied": true,
+            "Domains": ["ts.example.com", "corp.example.com"],
+            "Resolvers": [{"Addr": "9.9.9.9"}, {"Addr": "https://dns.nextdns.io/abc123"}],
+            "Routes": {"corp.example.com": [{"Addr": "10.0.0.53"}, {"Addr": "fd00::53"}]},
+            "ExtraRecords": [
+                {"Name": "grafana.ts.example.com", "Type": "A", "Value": "100.64.0.9"},
+                {"Name": "grafana.ts.example.com", "Type": "AAAA", "Value": "fd7a:115c:a1e0::9"},
+            ],
+        })
+    );
+}
+
+#[tokio::test]
+async fn nameservers_that_do_not_override_are_sent_as_fallbacks() {
+    let dns = "[dns]\nmagic_dns = false\noverride_local_dns = false\n\
+               [dns.nameservers]\nglobal = [\"9.9.9.9\"]";
+    let server = server_with(dns).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let first = a.map_stream(1, "").await.next().await.unwrap();
+    assert_eq!(
+        first["DNSConfig"],
+        json!({"FallbackResolvers": [{"Addr": "9.9.9.9"}]})
+    );
+}
+
+#[tokio::test]
 async fn every_map_tells_clients_to_upload_no_logs_unless_configured() {
     for (config, debug) in [
         ("", json!({"DisableLogTail": true})),

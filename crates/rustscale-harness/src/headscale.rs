@@ -40,9 +40,7 @@ database:
 dns:
   magic_dns: true
   base_domain: ts.test
-  override_local_dns: false
-  nameservers:
-    global: []
+@DNS@
 unix_socket: /var/run/headscale/headscale.sock
 unix_socket_permission: "0770"
 policy:
@@ -50,17 +48,24 @@ policy:
   path: ""
 "#;
 
+/// The rest of the `dns` section when a test asks for nothing else: no
+/// nameservers, search domains or records.
+const PLAIN_DNS: &str = "  override_local_dns: false\n  nameservers:\n    global: []";
+
 /// Headscale config with `host` as its network alias. `verify_clients`
 /// limits the embedded relay to nodes registered with this Headscale.
 pub(crate) fn config(host: &str, verify_clients: bool) -> String {
-    config_on(host, 8080, verify_clients)
+    config_on(host, 8080, verify_clients, PLAIN_DNS)
 }
 
-fn config_on(host: &str, port: u16, verify_clients: bool) -> String {
+/// `dns` is YAML for the `dns` section after `magic_dns` and
+/// `base_domain`, indented by two spaces.
+fn config_on(host: &str, port: u16, verify_clients: bool, dns: &str) -> String {
     CONFIG
         .replace("@HOST@", host)
         .replace("@PORT@", &port.to_string())
         .replace("@VERIFY@", &verify_clients.to_string())
+        .replace("@DNS@", dns.trim_end_matches('\n'))
 }
 
 pub(crate) fn wait_ready(container: &Container) -> anyhow::Result<()> {
@@ -92,7 +97,14 @@ impl Headscale {
     /// Start Headscale on `net`, reachable by other containers as
     /// `http://headscale:8080`.
     pub fn start(net: &Network) -> anyhow::Result<Self> {
-        Self::run(net, 8080, "", &[])
+        Self::run(net, 8080, PLAIN_DNS, "", &[])
+    }
+
+    /// Start a Headscale whose `dns` section, after `magic_dns: true`
+    /// and `base_domain: ts.test`, is `dns`: YAML indented by two
+    /// spaces, such as `"  search_domains: [corp.test]"`.
+    pub fn start_with_dns(net: &Network, dns: &str) -> anyhow::Result<Self> {
+        Self::run(net, 8080, dns, "", &[])
     }
 
     /// Start a Headscale that logs users in through `dex`, which must
@@ -111,7 +123,7 @@ impl Headscale {
             crate::Dex::CLIENT_SECRET,
         );
         let publish = format!("127.0.0.1:{port}:{port}");
-        Self::run(net, port, &oidc, &["-p", &publish])
+        Self::run(net, port, PLAIN_DNS, &oidc, &["-p", &publish])
     }
 
     /// The redirect URI of a Headscale started on `port`.
@@ -122,6 +134,7 @@ impl Headscale {
     fn run(
         net: &Network,
         port: u16,
+        dns: &str,
         extra_config: &str,
         docker_args: &[&str],
     ) -> anyhow::Result<Self> {
@@ -130,7 +143,7 @@ impl Headscale {
         let config_dir = tempfile::tempdir()?;
         std::fs::write(
             config_dir.path().join("config.yaml"),
-            format!("{}{extra_config}", config_on(Self::ALIAS, port, true)),
+            format!("{}{extra_config}", config_on(Self::ALIAS, port, true, dns)),
         )?;
         let mount = format!("{}:/etc/headscale:ro", config_dir.path().display());
         let mut args = vec!["--network", net.name(), "--network-alias", Self::ALIAS];
