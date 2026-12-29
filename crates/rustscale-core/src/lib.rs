@@ -9,14 +9,15 @@ pub mod dns;
 mod ipalloc;
 mod netmap;
 mod pending;
+mod routes;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
@@ -275,6 +276,10 @@ struct Inner {
     requests: AtomicU64,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
+    /// Which node serves each subnet route; see [`routes::elect`]. Kept
+    /// so that a route stays with the node serving it for as long as
+    /// that node can.
+    primaries: Mutex<BTreeMap<IpNet, NodeId>>,
     /// Nodes without a map stream whose inactivity timeout is running.
     inactive: Mutex<Inactive>,
     pending: Pending,
@@ -311,6 +316,7 @@ impl Tailnet {
                 changes,
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
+                primaries: Mutex::new(BTreeMap::new()),
                 inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
             }),
@@ -695,6 +701,11 @@ impl Tailnet {
                 // login is for a different user than the node's owner.
                 node.given_name =
                     dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
+                // Routes were approved for the node as it was: under
+                // another user or other tags it starts with none.
+                if node.user != grant.user || node.tags != grant.tags {
+                    node.approved_routes.clear();
+                }
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
@@ -733,6 +744,7 @@ impl Tailnet {
                         ephemeral: grant.ephemeral,
                         created_at: ctx.now(),
                         key_expiry,
+                        approved_routes: Vec::new(),
                     })
                     .await?
             }
@@ -1012,6 +1024,69 @@ impl Tailnet {
             self.notify_changed();
         }
         Ok(())
+    }
+
+    /// Replace the routes `node` is approved to serve, and return the
+    /// node as stored. A route takes effect once the node advertises it;
+    /// approving one it does not advertise yet is allowed, and approvals
+    /// of routes it stops advertising are kept. Approving either exit
+    /// route approves both, because clients only treat a node as an exit
+    /// node when it has both.
+    pub async fn set_approved_routes(&self, node: NodeId, routes: &[IpNet]) -> CoreResult<Node> {
+        let approved = routes::normalize(routes);
+        let (changed, stored) = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let Some(mut current) = tx.get_node(node).await? else {
+                return Err(PluginError::NotFound(format!("node {}", node.0)).into());
+            };
+            if current.approved_routes == approved {
+                return Ok((None, current));
+            }
+            current.approved_routes = approved;
+            tx.update_node(current.clone()).await?;
+            Ok((Some(tx), current))
+        })
+        .await?;
+        if let Some(tx) = changed {
+            commit_change(tx).await?;
+            tracing::info!(node = node.0, routes = ?stored.approved_routes, "approved routes set");
+            self.notify_changed();
+        }
+        Ok(stored)
+    }
+
+    /// The routes each node is serving now: the subnet routes it was
+    /// chosen for among the nodes that could serve them, and its exit
+    /// routes. Nodes serving none are left out.
+    pub async fn serving_routes(&self) -> CoreResult<BTreeMap<NodeId, Vec<IpNet>>> {
+        let snapshot = self.snapshot().await?;
+        Ok(self.serving(&snapshot.nodes, self.ctx().now()))
+    }
+
+    pub(crate) fn serving(&self, nodes: &[Node], now: SystemTime) -> BTreeMap<NodeId, Vec<IpNet>> {
+        let config = &self.inner.config;
+        let able: Vec<&Node> = nodes
+            .iter()
+            .filter(|n| self.is_online(n.id) && !key_expired(n, now))
+            .collect();
+        let mut primaries = self
+            .inner
+            .primaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let elected = routes::elect(&able, &primaries, |route| {
+            routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix)
+        });
+        if elected != *primaries {
+            *primaries = elected;
+            // The election runs in whichever netmap build gets here
+            // first, and not every cause of a change wakes every stream
+            // (a router's key running out wakes only the streams that
+            // have it as a peer). The other streams elect the same
+            // again and find they have nothing new to send.
+            self.notify_changed();
+        }
+        routes::serving(nodes, &primaries)
     }
 
     /// Remove a node. Its open map stream, if any, is told the node is
@@ -1417,9 +1492,20 @@ impl Tailnet {
         // Not committed: the transaction is only there so that the
         // generation, the nodes and the users are of one moment.
         let tx = store.begin().await?;
+        let mut nodes = tx.list_nodes().await?;
+        // An approved route that is never served (see `routes::is_served`)
+        // is no route of the node's to anything built from the snapshot:
+        // the policy engine must not count it either, or the node would
+        // be sent peers and filter rules for an address that is another
+        // node's.
+        let config = &self.inner.config;
+        for node in &mut nodes {
+            node.approved_routes
+                .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
+        }
         let snapshot = Arc::new(Snapshot {
             generation: tx.generation().await?,
-            nodes: tx.list_nodes().await?,
+            nodes,
             users: tx.list_users().await?,
         });
         drop(tx);
@@ -1434,7 +1520,8 @@ impl Tailnet {
     }
 }
 
-/// The users and nodes of the tailnet as of one generation.
+/// The users and nodes of the tailnet as of one generation. A node's
+/// approved routes here are only those that can be served.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) generation: u64,

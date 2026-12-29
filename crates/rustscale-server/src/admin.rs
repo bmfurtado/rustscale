@@ -4,7 +4,7 @@
 //! controlled by the socket's file permissions. The `rustscale` CLI
 //! subcommands are thin clients of this API.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -13,14 +13,14 @@ use anyhow::Context;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
 use rustscale_core::{Approval, CoreError};
 use rustscale_plugin_api::{LocalProfile, PluginError, RegistrationId};
-use rustscale_types::{AuthKeyId, NodeId};
+use rustscale_types::{AuthKeyId, IpNet, NodeId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +111,22 @@ pub struct Node {
     /// logs in on it again.
     #[serde(default)]
     pub expired: bool,
+    /// Routes the device offers to serve.
+    #[serde(default)]
+    pub advertised_routes: Vec<String>,
+    /// Routes the node is approved to serve, advertised or not.
+    #[serde(default)]
+    pub approved_routes: Vec<String>,
+    /// Routes peers are sending to this node now: approved, advertised,
+    /// and, for a subnet several nodes share, with this node chosen.
+    #[serde(default)]
+    pub serving_routes: Vec<String>,
+}
+
+/// The routes a node is to be approved for, replacing the ones it has.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproveRoutes {
+    pub routes: Vec<String>,
 }
 
 /// What `nodes backfillips` did: one line per address given to a node.
@@ -196,6 +212,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/backfillips", post(backfill_ips))
         .route("/v1/nodes/{id}", delete(delete_node))
+        .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
         .route("/v1/policy", get(get_policy).put(set_policy))
 }
@@ -492,21 +509,37 @@ async fn list_nodes(
 ) -> ApiResult<Vec<Node>> {
     let name_of = user_names(&state).await?;
     let nodes = state.tailnet.plugins().store.list_nodes().await?;
+    let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
     Ok(Json(
         nodes
             .into_iter()
             .map(|n| {
                 let user = name_of(n.user);
-                node_view(&state, n, user)
+                node_view(&state, &serving, n, user)
             })
             .filter(|n| filter.user.as_ref().is_none_or(|user| &n.user == user))
             .collect(),
     ))
 }
 
-fn node_view(state: &AppState, n: rustscale_types::Node, user: String) -> Node {
+fn route_strings(routes: &[IpNet]) -> Vec<String> {
+    routes.iter().map(IpNet::to_string).collect()
+}
+
+fn node_view(
+    state: &AppState,
+    serving: &BTreeMap<NodeId, Vec<IpNet>>,
+    n: rustscale_types::Node,
+    user: String,
+) -> Node {
     let expired = rustscale_core::key_expired(&n, SystemTime::now());
     Node {
+        advertised_routes: route_strings(&n.advertised_routes()),
+        approved_routes: route_strings(&n.approved_routes),
+        serving_routes: serving
+            .get(&n.id)
+            .map(|routes| route_strings(routes))
+            .unwrap_or_default(),
         id: n.id.0,
         user,
         ipv4: n.ipv4.map(|a| a.to_string()),
@@ -541,7 +574,8 @@ async fn register_node(
     {
         Ok((node, user)) => {
             let owner = state.tailnet.login_name(&user).await.map_err(core_error)?;
-            Ok(Json(node_view(&state, node, owner)))
+            let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
+            Ok(Json(node_view(&state, &serving, node, owner)))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
         Err(e @ CoreError::NodeKeyInUse) => Err(ApiError(StatusCode::CONFLICT, e.to_string())),
@@ -571,6 +605,37 @@ async fn backfill_ips(State(state): State<AppState>) -> ApiResult<Backfill> {
         .await
         .map_err(core_error)?;
     Ok(Json(Backfill { changes }))
+}
+
+async fn approve_routes(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<ApproveRoutes>,
+) -> ApiResult<Node> {
+    let mut routes = Vec::with_capacity(req.routes.len());
+    for route in &req.routes {
+        let Ok(net) = route.trim().parse::<IpNet>() else {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("route {route:?} must be a prefix such as 10.0.0.0/24"),
+            ));
+        };
+        routes.push(net);
+    }
+    let tailnet = &state.tailnet;
+    let node = match tailnet.set_approved_routes(NodeId(id), &routes).await {
+        Ok(node) => node,
+        Err(CoreError::Plugin(PluginError::NotFound(_))) => {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no node with id {id}"),
+            ));
+        }
+        Err(e) => return Err(core_error(e)),
+    };
+    let owner = user_names(&state).await?(node.user);
+    let serving = tailnet.serving_routes().await.map_err(core_error)?;
+    Ok(Json(node_view(&state, &serving, node, owner)))
 }
 
 async fn expire_node(
@@ -612,7 +677,8 @@ async fn expire_node(
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
     let name_of = user_names(&state).await?;
     let user = name_of(node.user);
-    Ok(Json(node_view(&state, node, user)))
+    let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
+    Ok(Json(node_view(&state, &serving, node, user)))
 }
 
 /// Bind the admin socket, replacing a stale one, readable and writable by
@@ -660,6 +726,18 @@ impl Client {
     ) -> anyhow::Result<T> {
         let body = self
             .send("POST", path, Some(serde_json::to_vec(body)?))
+            .await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// A PUT whose response is the changed resource.
+    pub async fn put_for<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> anyhow::Result<T> {
+        let body = self
+            .send("PUT", path, Some(serde_json::to_vec(body)?))
             .await?;
         Ok(serde_json::from_slice(&body)?)
     }

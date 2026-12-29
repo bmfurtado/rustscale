@@ -42,6 +42,11 @@ tailscale ping <name>                  # nodes reach each other by name
 # (or none does, with `default = "deny-all"` under `[policy]` in the config)
 rustscale policy check --file policy.hujson
 rustscale -c config.toml policy set --file policy.hujson
+
+# let a node route a subnet, or be an exit node, once it offers to
+tailscale set --advertise-routes=10.0.0.0/24 --advertise-exit-node
+rustscale -c config.toml nodes list-routes
+rustscale -c config.toml nodes approve-routes --identifier 1 --routes 10.0.0.0/24,0.0.0.0/0
 ```
 
 The policy file is in [Tailscale's format](https://tailscale.com/kb/1337/policy-syntax).
