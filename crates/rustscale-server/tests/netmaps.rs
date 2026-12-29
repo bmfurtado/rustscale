@@ -227,8 +227,9 @@ fn compare_once_settled(
         if both_arrived && unexplained.is_empty() {
             return found;
         }
-        // For finding out what differs: report everything at the end
-        // instead of stopping at the first surprise.
+        // For finding out what differs: go on to the end, which prints
+        // everything and then fails for what is not listed, instead of
+        // stopping at the first surprise.
         if both_arrived && show_all() && Instant::now() + Duration::from_secs(50) > deadline {
             return found;
         }
@@ -454,6 +455,16 @@ fn clients_hold_the_same_network_map_as_under_headscale() {
         lines.dedup();
         eprintln!("{}", lines.join("\n"));
     }
+    let unexplained: Vec<String> = seen
+        .iter()
+        .filter(|seen| explanation(seen).is_none())
+        .map(|seen| format!("{}, {}'s map, {}", seen.step, seen.viewer, seen.difference))
+        .collect();
+    assert!(
+        unexplained.is_empty(),
+        "unexplained differences:\n{}",
+        unexplained.join("\n")
+    );
     // Every listed difference still shows; one that no longer does has
     // to be taken off the list.
     let used: BTreeSet<usize> = seen.iter().filter_map(explanation).collect();

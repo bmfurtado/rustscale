@@ -54,7 +54,9 @@ reason, an issue or a decision note; an unlisted difference fails the
 test, and so does a listed one that no longer shows, so the list only
 shrinks. A change to what clients are sent that Headscale does not make
 shows up here first. To see every difference of a run, set
-`RUSTSCALE_SHOW_NETMAP_DIFFERENCES=1` and pass `--nocapture`.
+`RUSTSCALE_SHOW_NETMAP_DIFFERENCES=1` and pass `--nocapture`: the test
+then runs to the end and prints them all before it fails for the
+unlisted ones.
 
 Plugins of the same kind are held to one behaviour by shared suites in
 `rustscale_plugin_api::testing`. Every `Store` backend calls each function
