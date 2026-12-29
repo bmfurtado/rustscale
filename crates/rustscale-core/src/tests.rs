@@ -625,6 +625,34 @@ async fn tags_an_administrator_set_last_until_the_node_logs_in_anew() {
 }
 
 #[tokio::test]
+async fn a_login_for_another_user_does_not_inherit_a_nodes_tags() {
+    let store = Arc::new(MemoryStore::new());
+    let alice = store.create_user("alice").await.unwrap().id;
+    let bob = store.create_user("bob").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "alice",
+            grant: Grant::user(alice),
+        }),
+        Arc::new(KeyAuth {
+            key: "bob",
+            grant: Grant::user(bob),
+        }),
+    ];
+    let net = Tailnet::new(plugins);
+    let prod: BTreeSet<String> = ["tag:prod".to_owned()].into();
+
+    // Another user's untagged key, under the node key the node has,
+    // takes the node without its tags.
+    let a = authorized(net.register(input(1, 1, Some("alice"))).await.unwrap());
+    net.set_node_tags(a.id, prod.clone()).await.unwrap();
+    let taken = authorized(net.register(input(1, 1, Some("bob"))).await.unwrap());
+    assert_eq!((taken.id, taken.user), (a.id, bob));
+    assert!(taken.tags.is_empty(), "{:?}", taken.tags);
+}
+
+#[tokio::test]
 async fn a_login_with_tags_replaces_the_tags_a_node_has() {
     let (net, _) = tailnet_with_user(|user| Grant {
         user,

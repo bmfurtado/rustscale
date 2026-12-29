@@ -645,15 +645,17 @@ impl Tailnet {
                 // login is for a different user than the node's owner.
                 node.given_name =
                     dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
+                // A login that brings no tags, for the user the node
+                // has and under the node key it has, is the same device
+                // coming back (a container restarting with its key,
+                // say): tags it was given since, by an administrator
+                // for one, stay. With a new node key it is a fresh
+                // login, and an untagged one makes the node its user's
+                // again, as on Headscale and on Tailscale's own service.
+                // A login for another user never inherits the tags.
+                let same_device_again =
+                    grant.tags.is_empty() && node.node_key == node_key && node.user == grant.user;
                 node.user = grant.user;
-                // A login that brings no tags, under the node key the
-                // node already has, is the same device coming back (a
-                // container restarting with its key, say): tags it was
-                // given since, by an administrator for one, stay. With a
-                // new node key it is a fresh login, and an untagged one
-                // makes the node its user's again, as on Headscale and
-                // on Tailscale's own service.
-                let same_device_again = grant.tags.is_empty() && node.node_key == node_key;
                 if !same_device_again {
                     node.tags = grant.tags;
                 }
