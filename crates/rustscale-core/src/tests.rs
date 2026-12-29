@@ -1910,6 +1910,56 @@ async fn a_shared_subnet_is_served_by_one_connected_router_at_a_time() {
 }
 
 #[tokio::test]
+async fn every_stream_is_woken_when_a_subnet_moves_to_another_router() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let mut first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let client = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    let subnet = nets(&["10.2.0.0/16"]);
+    for router in [first.id, second.id] {
+        advertise(&net, router, &["10.2.0.0/16"]).await;
+        net.set_approved_routes(router, &subnet).await.unwrap();
+    }
+    let _first_online = net.connect(first.id);
+    assert_eq!(routes_seen(&net, client.id, first.id).await, subnet);
+    let _second_online = net.connect(second.id);
+    assert_eq!(routes_seen(&net, client.id, first.id).await, subnet);
+
+    // Building a netmap that changes nothing wakes nobody.
+    let mut changes = net.subscribe();
+    changes.borrow_and_update();
+    net.netmap(second.id).await.unwrap().unwrap();
+    assert!(!changes.has_changed().unwrap());
+
+    // The serving router's key runs out. Nothing announces that: the
+    // first netmap built afterwards finds it, moves the subnet, and
+    // wakes the streams that were not building one.
+    first = net
+        .plugins()
+        .store
+        .get_node(first.id)
+        .await
+        .unwrap()
+        .unwrap();
+    first.key_expiry = Some(SystemTime::now() - Duration::from_secs(1));
+    net.plugins()
+        .store
+        .update_node(first.clone())
+        .await
+        .unwrap();
+    net.plugins().store.bump_generation().await.unwrap();
+    assert!(!changes.has_changed().unwrap());
+    let own = net.netmap(second.id).await.unwrap().unwrap();
+    assert_eq!(own.routes.get(&second.id), Some(&subnet));
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+
+    // A woken stream elects the same again and wakes nobody.
+    assert_eq!(routes_seen(&net, client.id, second.id).await, subnet);
+    assert!(!changes.has_changed().unwrap());
+}
+
+#[tokio::test]
 async fn a_route_naming_another_nodes_address_is_never_served() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let router = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());

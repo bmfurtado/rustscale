@@ -893,9 +893,18 @@ impl Tailnet {
             .primaries
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *primaries = routes::elect(&able, &primaries, |route| {
+        let elected = routes::elect(&able, &primaries, |route| {
             routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix)
         });
+        if elected != *primaries {
+            *primaries = elected;
+            // The election runs in whichever netmap build gets here
+            // first, and not every cause of a change wakes every stream
+            // (a router's key running out wakes only the streams that
+            // have it as a peer). The other streams elect the same
+            // again and find they have nothing new to send.
+            self.notify_changed();
+        }
         routes::serving(nodes, &primaries)
     }
 
