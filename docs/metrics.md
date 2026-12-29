@@ -23,7 +23,7 @@ served.
 | Metric | Type | Labels | What it counts |
 | --- | --- | --- | --- |
 | `rustscale_nodes_connected` | gauge | | Nodes with a map stream open, which is what `nodes list` shows as online |
-| `rustscale_registrations_total` | counter | `outcome` | Registration requests from clients: `authorized`, `login_required` (sent to a login page, or still waiting at one), `logged_out`, `denied`, `error` |
+| `rustscale_registrations_total` | counter | `outcome` | Registration requests from clients that could be read (a malformed one is only an HTTP 400 on `/machine/register`): `authorized`, `login_required` (sent to a login page, or still waiting at one), `logged_out`, `denied`, `error` |
 | `rustscale_map_responses_sent_total` | counter | `kind` | Map responses sent: `full` (a node's whole map), `keepalive`, `node_gone` (the node was deleted) |
 | `rustscale_http_requests_total` | counter | `method`, `path`, `code` | HTTP requests from clients, on the public listener and inside Noise sessions (`/machine/register`, `/machine/map`) |
 | `rustscale_http_request_duration_seconds` | histogram | `method`, `path` | Time from a request to the start of its response. A map stream stays open long after that |

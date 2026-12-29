@@ -117,7 +117,7 @@ impl Metrics {
         let registrations = Family::<OutcomeLabels, Counter>::default();
         registry.register(
             "registrations",
-            "Registration requests from clients, by how they ended",
+            "Well-formed registration requests from clients, by how they ended",
             registrations.clone(),
         );
         let map_responses = Family::<KindLabels, Counter>::default();
