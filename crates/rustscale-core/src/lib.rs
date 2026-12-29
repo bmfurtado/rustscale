@@ -906,19 +906,23 @@ impl Tailnet {
         let number = inactive.started;
         let tailnet = self.clone();
         let task = tokio::spawn(async move {
-            // Most nodes are not ephemeral, and those need no timer.
-            match tailnet.store().get_node(node).await {
-                Ok(Some(n)) if n.ephemeral => {
-                    tokio::time::sleep(tailnet.inner.config.ephemeral_inactivity_timeout).await;
-                }
-                Ok(_) => {}
+            // Most nodes are not ephemeral, and those need no timer. A
+            // node that could not be read is given the whole timeout:
+            // whether it is ephemeral is looked at again before it is
+            // removed.
+            let ephemeral = match tailnet.store().get_node(node).await {
+                Ok(found) => found.is_some_and(|n| n.ephemeral),
                 Err(e) => {
                     tracing::warn!(node = node.0, error = %e, "reading a disconnected node");
+                    true
                 }
+            };
+            if ephemeral {
+                tokio::time::sleep(tailnet.inner.config.ephemeral_inactivity_timeout).await;
             }
             // From here on the removal is no longer stopped halfway by a
             // new map stream; it decides for itself whether to go ahead.
-            if !tailnet.inactivity_timeout_ended(node, number) {
+            if !tailnet.inactivity_timeout_ended(node, number) || !ephemeral {
                 return;
             }
             // Nothing else would remove the node later, so an attempt
