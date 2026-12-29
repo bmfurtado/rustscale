@@ -528,6 +528,55 @@ async fn a_node_is_not_given_the_name_of_an_extra_record() {
 }
 
 #[tokio::test]
+async fn replaced_extra_records_reach_netmaps_and_wake_streams() {
+    let record = |name: &str, addr: &str| crate::DnsRecord {
+        name: name.into(),
+        addr: addr.parse().unwrap(),
+    };
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
+    let configured = vec![record("grafana.example.com", "100.64.0.9")];
+    let mut config = CoreConfig::default();
+    config.dns.extra_records = configured.clone();
+    let net = Tailnet::with_config(plugins, config);
+    let node = authorized(net.register(named(1, "laptop")).await.unwrap());
+    let sent = |net: &Tailnet| {
+        let net = net.clone();
+        async move {
+            net.netmap(node.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .dns
+                .extra_records
+        }
+    };
+    assert_eq!(sent(&net).await, configured);
+
+    let mut rx = net.subscribe();
+    rx.mark_unchanged();
+    // The same records again change nothing and wake nobody.
+    assert!(!net.set_extra_records(configured.clone()));
+    assert!(!rx.has_changed().unwrap());
+
+    let replaced = vec![
+        record("grafana.example.com", "100.64.0.10"),
+        record("wiki.example.com", "fd7a:115c:a1e0::9"),
+    ];
+    assert!(net.set_extra_records(replaced.clone()));
+    assert!(rx.has_changed().unwrap());
+    assert_eq!(sent(&net).await, replaced);
+
+    assert!(net.set_extra_records(Vec::new()));
+    assert_eq!(sent(&net).await, []);
+}
+
+#[tokio::test]
 async fn changes_wake_subscribers() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let mut rx = net.subscribe();

@@ -295,6 +295,10 @@ pub struct Dns {
     /// Address records clients answer themselves.
     #[serde(default)]
     pub extra_records: Vec<ExtraRecord>,
+    /// A JSON file of such records, read again whenever it changes.
+    /// Used instead of `extra_records`, not together with it.
+    #[serde(default)]
+    pub extra_records_path: Option<PathBuf>,
 }
 
 /// Resolvers clients are told to use: IP addresses for plain DNS, or
@@ -329,6 +333,7 @@ impl Default for Dns {
             override_local_dns: None,
             search_domains: Vec::new(),
             extra_records: Vec::new(),
+            extra_records_path: None,
         }
     }
 }
@@ -366,6 +371,44 @@ fn parse_resolver(setting: &str, text: &str) -> anyhow::Result<Resolver> {
          DNS-over-HTTPS resolver"
     );
     Ok(Resolver::Https(text.to_owned()))
+}
+
+/// The records of `list`, or what is wrong with one of them. `source`
+/// names where they were read from.
+fn dns_records(source: &str, list: &[ExtraRecord]) -> anyhow::Result<Vec<DnsRecord>> {
+    let mut records = Vec::with_capacity(list.len());
+    for record in list {
+        let ExtraRecord { name, kind, value } = record;
+        anyhow::ensure!(
+            is_domain(name),
+            "{source} has the name {name:?}, which is not a domain name: {DOMAIN_RULES}"
+        );
+        let expected = if value.is_ipv4() { "A" } else { "AAAA" };
+        if let Some(kind) = kind {
+            anyhow::ensure!(
+                kind == "A" || kind == "AAAA",
+                "{source} has a record of type {kind:?} for {name}: clients only answer A \
+                 and AAAA records"
+            );
+            anyhow::ensure!(
+                kind == expected,
+                "{source} gives {name} the address {value} in a record of type {kind}: that \
+                 address needs type {expected}"
+            );
+        }
+        records.push(DnsRecord {
+            name: name.clone(),
+            addr: *value,
+        });
+    }
+    Ok(records)
+}
+
+/// The records in the text of an extra records file: a JSON array of
+/// `{"name": ..., "type": ..., "value": ...}`, the form Headscale reads.
+pub fn extra_records_from_json(text: &str) -> anyhow::Result<Vec<DnsRecord>> {
+    let list: Vec<ExtraRecord> = serde_json::from_str(text)?;
+    dns_records("the file", &list)
 }
 
 impl Dns {
@@ -450,32 +493,12 @@ impl Dns {
             );
         }
 
-        let mut extra_records = Vec::new();
-        for record in &self.extra_records {
-            let ExtraRecord { name, kind, value } = record;
-            anyhow::ensure!(
-                is_domain(name),
-                "dns.extra_records has the name {name:?}, which is not a domain name: \
-                 {DOMAIN_RULES}"
-            );
-            let expected = if value.is_ipv4() { "A" } else { "AAAA" };
-            if let Some(kind) = kind {
-                anyhow::ensure!(
-                    kind == "A" || kind == "AAAA",
-                    "dns.extra_records has a record of type {kind:?} for {name}: clients \
-                     only answer A and AAAA records"
-                );
-                anyhow::ensure!(
-                    kind == expected,
-                    "dns.extra_records gives {name} the address {value} in a record of type \
-                     {kind}: that address needs type {expected}"
-                );
-            }
-            extra_records.push(DnsRecord {
-                name: name.clone(),
-                addr: *value,
-            });
-        }
+        anyhow::ensure!(
+            self.extra_records.is_empty() || self.extra_records_path.is_none(),
+            "dns.extra_records and dns.extra_records_path are both set: list the records in \
+             the config or in the file, not in both"
+        );
+        let extra_records = dns_records("dns.extra_records", &self.extra_records)?;
 
         Ok(DnsSettings {
             nameservers,
@@ -1042,6 +1065,70 @@ mod tests {
              [dns.nameservers.split]\n\"rustscale.internal\" = [\"10.0.0.53\"]",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn an_extra_records_file_holds_headscales_json() {
+        let records = extra_records_from_json(
+            r#"[
+                {"name": "grafana.ts.example.com", "type": "A", "value": "100.64.0.9"},
+                {"name": "grafana.ts.example.com", "type": "AAAA", "value": "fd7a:115c:a1e0::9"},
+                {"name": "wiki.example.com", "value": "10.2.2.2"}
+            ]"#,
+        )
+        .unwrap();
+        let names: Vec<_> = records
+            .iter()
+            .map(|r| format!("{} {}", r.name, r.addr))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "grafana.ts.example.com 100.64.0.9",
+                "grafana.ts.example.com fd7a:115c:a1e0::9",
+                "wiki.example.com 10.2.2.2"
+            ]
+        );
+        assert_eq!(extra_records_from_json("[]").unwrap(), []);
+
+        // Held to the same rules as records in the config, and a file
+        // caught half-written is not an empty list.
+        for (bad, why) in [
+            ("", "EOF"),
+            (
+                r#"[{"name": "a.example.com", "value": "100.64.0.9"}"#,
+                "EOF",
+            ),
+            (r#"{"a.example.com": "100.64.0.9"}"#, "invalid type"),
+            (
+                r#"[{"name": "A.example.com", "value": "100.64.0.9"}]"#,
+                "not a domain name",
+            ),
+            (
+                r#"[{"name": "a.example.com", "type": "TXT", "value": "100.64.0.9"}]"#,
+                "only answer A and AAAA",
+            ),
+            (
+                r#"[{"name": "a.example.com", "type": "A", "value": "fd7a::9"}]"#,
+                "needs type AAAA",
+            ),
+            (
+                r#"[{"name": "a.example.com", "value": "b.example.com"}]"#,
+                "invalid IP address",
+            ),
+        ] {
+            let err = extra_records_from_json(bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+
+        // The config names the file or lists records, not both.
+        let err = Config::from_toml(
+            "server_url = \"https://rs.example.com\"\n[dns]\n\
+             extra_records_path = \"/etc/rustscale/records.json\"\n\
+             extra_records = [{ name = \"a.example.com\", value = \"100.64.0.9\" }]",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not in both"), "{err}");
     }
 
     #[test]

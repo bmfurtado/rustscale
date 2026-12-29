@@ -849,6 +849,50 @@ fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn clients_answer_records_from_a_file_and_follow_its_changes() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.json");
+    let write = |addr: &str| {
+        let records = serde_json::json!([
+            {"name": "grafana.rustscale.internal", "type": "A", "value": addr},
+        ]);
+        std::fs::write(&path, records.to_string()).unwrap();
+    };
+    write("100.64.0.9");
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "[dns]\nextra_records_path = {path:?}\n{}",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &[]).unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    join(&server, &laptop, &key);
+    assert_eq!(
+        laptop.resolve("grafana.rustscale.internal").unwrap(),
+        ["100.64.0.9"]
+    );
+
+    // The file changes while the server runs and the client is
+    // connected: the client answers with the new address.
+    write("100.64.0.10");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while laptop.resolve("grafana.rustscale.internal").unwrap() != ["100.64.0.10"] {
+        assert!(
+            Instant::now() < deadline,
+            "laptop never learned the new record\nServer log:\n{}",
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
