@@ -68,7 +68,11 @@ jobs:
           packaging/deb/build.sh out/rustscale \
             ${{ steps.version.outputs.version }} ${{ matrix.arch }} dist
       - name: Check that the package works under systemd
-        run: sudo packaging/deb/test-install.sh dist/rustscale_*.deb
+        run: |
+          # The same build under a higher version, to upgrade to.
+          packaging/deb/build.sh out/rustscale \
+            ${{ steps.version.outputs.version }}+upgrade ${{ matrix.arch }} upgrade
+          sudo packaging/deb/test-install.sh dist/rustscale_*.deb upgrade/rustscale_*.deb
       - name: Pack the archive
         run: |
           dir=rustscale-${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}

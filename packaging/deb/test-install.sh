@@ -2,16 +2,19 @@
 # Installs a built package on this machine and checks that it works the way
 # docs/install.md says: the server is enabled but waits for its config,
 # starts under systemd with the unit's confinement, takes admin commands,
-# stops cleanly, keeps its state, comes back after a removal, and is purged
-# without losing its state.
+# is restarted by an upgrade, stops cleanly, keeps its state, comes back
+# after a removal, and is purged without losing its state.
 #
 # Changes the machine it runs on: meant for a throwaway one, such as a CI
 # runner. Needs root and a running systemd.
 #
-#   sudo packaging/deb/test-install.sh <package.deb>
+# The second package is the same build under a higher version, to upgrade to.
+#
+#   sudo packaging/deb/test-install.sh <package.deb> <newer-package.deb>
 set -euo pipefail
 
-deb=${1:?usage: test-install.sh <package.deb>}
+deb=${1:?usage: test-install.sh <package.deb> <newer-package.deb>}
+newer=${2:?usage: test-install.sh <package.deb> <newer-package.deb>}
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 [ -d /run/systemd/system ] || { echo "needs a running systemd" >&2; exit 1; }
 
@@ -52,6 +55,24 @@ echo "== admin commands work"
 rustscale users create smoke
 rustscale preauthkeys create --user smoke >/dev/null
 
+echo "== an upgrade restarts the running server and keeps its config"
+before=$(systemctl show rustscale --property=MainPID --value)
+dpkg -i "$newer"
+systemctl is-active --quiet rustscale
+after=$(systemctl show rustscale --property=MainPID --value)
+if [ "$after" = "$before" ]; then
+    echo "the server was not restarted by the upgrade" >&2
+    false
+fi
+test "$(systemctl is-enabled rustscale)" = enabled
+grep -q '^server_url = "http://127.0.0.1:8080"$' /etc/rustscale/config.toml
+test "$(stat -c '%U:%G %a' /etc/rustscale/config.toml)" = "root:rustscale 640"
+for _ in $(seq 1 50); do
+    [ -S /var/run/rustscale/rustscale.sock ] && break
+    sleep 0.2
+done
+rustscale --output json users list | grep -q '"smoke"'
+
 echo "== the server stops when asked and keeps its state"
 systemctl stop rustscale
 test "$(systemctl show rustscale --property=Result --value)" = success
@@ -68,7 +89,7 @@ if systemctl is-active --quiet rustscale; then
     echo "the server still runs after the package was removed" >&2
     false
 fi
-dpkg -i "$deb"
+dpkg -i "$newer"
 test "$(systemctl is-enabled rustscale)" = enabled
 grep -q '^server_url = "http://127.0.0.1:8080"$' /etc/rustscale/config.toml
 systemctl start rustscale
