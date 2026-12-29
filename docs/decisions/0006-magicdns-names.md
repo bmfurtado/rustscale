@@ -49,7 +49,6 @@ rustscale is stricter than Headscale:
   be announced (below), so the config does not get to say it by
   accident.
 
-<<<<<<< HEAD
 - **A record's name is not given to a node.** Clients answer a name
   that a record and a node share with the addresses of both, and users
   choose their devices' hostnames, so a device named after a record
@@ -59,7 +58,7 @@ rustscale is stricter than Headscale:
   not do this. A node that had the name before the record keeps it,
   since names do not move on their own; the administrator who adds
   such a record renames the device or picks another name.
-=======
+
 Extra records may instead come from a JSON file in Headscale's format
 (`extra_records_path`), whose changes reach clients without a restart.
 The server reads the file again every two seconds rather than asking
@@ -71,7 +70,6 @@ that the API and zones can change them the same way. A file that is
 missing or cannot be used keeps the last records in force, since it may
 be halfway through being replaced; at start it stops the server like
 any other bad setting.
->>>>>>> 917ab10 (Read extra DNS records from a file and follow its changes)
 
 The global nameservers replace a device's own unless
 `override_local_dns = false`, as in Headscale. The base domain stays the
