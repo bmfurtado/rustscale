@@ -145,7 +145,6 @@ status = "partial"
 tests = [
     "rustscale-server::clients_show_the_profile_a_user_was_created_with",
     "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
-    "rustscale-policy::an_address_noted_on_a_local_user_does_not_name_them",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::admin_users_create_and_list",
 ]

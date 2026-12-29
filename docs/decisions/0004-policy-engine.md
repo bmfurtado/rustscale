@@ -77,11 +77,7 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no
   devices. An e-mail address is looked at only when no user has the alias
-  as their name, and only an address an identity provider gave: one an
-  administrator notes on a local user with `users create --email` is for
-  people to read and names nobody. This keeps what was true before that
-  option existed, that a local user is named by their name alone, and is
-  stricter than Headscale, which also matches such an address.
+  as their name.
 - **Ported where Tailscale's behaviour had to be discovered.** The engine
   is written against the captures, but the order rules are emitted in, how
   sources are written, what subnet routers and exit nodes receive and who

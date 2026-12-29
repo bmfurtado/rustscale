@@ -31,10 +31,7 @@ impl Snapshot {
                         Some(identity) => identity.to_string(),
                         None => user.name.clone(),
                     },
-                    // Only an address an identity provider vouched for
-                    // names a user. One an administrator noted on a
-                    // local user is for people to read.
-                    email: user.provider.as_ref().and(user.email.clone()),
+                    email: user.email.clone(),
                 })
                 .collect(),
             nodes: view
@@ -422,42 +419,6 @@ mod tests {
         engine.set_policy(&ctx(), Some(POLICY)).unwrap();
         assert_eq!(peers(&engine, view, 3), [2]);
         assert!(peers(&engine, view, 1).is_empty());
-    }
-
-    #[test]
-    fn an_address_noted_on_a_local_user_does_not_name_them() {
-        // The policy gives rights to bob@example.com. An administrator
-        // wrote that address on a local user; the provider says it of
-        // another.
-        let mut local = User::local(UserId(1), "robert");
-        local.email = Some("bob@example.com".into());
-        let mut bob = User::local(UserId(2), "bob");
-        bob.provider = Some(rustscale_types::ProviderIdentity::new(
-            "https://idp.example",
-            "sub-2",
-        ));
-        bob.email = Some("bob@example.com".into());
-        let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
-        let engine = AclPolicyEngine::new();
-        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
-
-        // The provider's user is still the one named, unambiguously.
-        let users = [local.clone(), bob];
-        let view = TailnetView {
-            users: &users,
-            nodes: &nodes,
-        };
-        assert_eq!(peers(&engine, view, 3), [2]);
-        assert!(peers(&engine, view, 1).is_empty());
-        // Alone, the local user is not named by the address at all.
-        let users = [local];
-        let nodes = [node(1, 1, &[]), node(3, 1, &["tag:web"])];
-        let view = TailnetView {
-            users: &users,
-            nodes: &nodes,
-        };
-        assert!(peers(&engine, view, 3).is_empty());
-        assert!(sources(&engine, view, 3).is_empty());
     }
 
     #[test]

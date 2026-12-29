@@ -81,9 +81,6 @@ pub struct CreateUser {
     /// How the user is shown to people, in place of the name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// For people to read. It does not name the user in a policy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub email: Option<String>,
     /// Where clients fetch the user's picture; an `http(s)` URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture_url: Option<String>,
@@ -251,7 +248,6 @@ async fn create_user(
     };
     let profile = LocalProfile {
         display_name: given("display name", req.display_name)?,
-        email: given("email", req.email)?,
         profile_pic_url: given("picture URL", req.picture_url)?,
     };
     // Clients fetch the picture: nothing but a web address is passed on.

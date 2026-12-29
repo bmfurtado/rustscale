@@ -309,11 +309,11 @@ mod tests {
 
     #[tokio::test]
     async fn admin_users_create_with_a_profile_and_list_filtered() {
-        let app = admin_router(state().await);
+        let state = state().await;
+        let app = admin_router(state.clone());
         let full = json!({
             "name": "alice",
             "display_name": " Alice Example ",
-            "email": "alice@example.com",
             "picture_url": "https://example.com/alice.png",
         });
         let (status, alice) = call(&app, "POST", "/v1/users", Some(full)).await;
@@ -324,44 +324,52 @@ mod tests {
                 "id": 1,
                 "name": "alice",
                 "display_name": "Alice Example",
-                "email": "alice@example.com",
                 "picture_url": "https://example.com/alice.png",
             })
         );
-        let (_, bob) = call(
-            &app,
-            "POST",
-            "/v1/users",
-            Some(json!({"name": "bob", "email": "bob@example.com"})),
-        )
-        .await;
-        assert_eq!(
-            bob,
-            json!({"id": 2, "name": "bob", "email": "bob@example.com"})
-        );
+        let (_, bob) = call(&app, "POST", "/v1/users", Some(json!({"name": "bob"}))).await;
+        assert_eq!(bob, json!({"id": 2, "name": "bob"}));
         // Refused, and no user is left behind.
         for bad in [
-            json!({"name": "carol", "email": " "}),
             json!({"name": "carol", "display_name": ""}),
+            json!({"name": "carol", "picture_url": " "}),
             json!({"name": "carol", "picture_url": "javascript:alert(1)"}),
             json!({"name": "carol", "picture_url": "example.com/carol.png"}),
         ] {
             let (status, body) = call(&app, "POST", "/v1/users", Some(bad.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
         }
+        // A user from an identity provider, who has an address.
+        let dave = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1"),
+            name: "dave".into(),
+            display_name: None,
+            email: Some("dave@example.com".into()),
+            profile_pic_url: None,
+        };
+        let store = &state.tailnet.plugins().store;
+        store.upsert_provider_user(dave).await.unwrap();
 
         let list = |query: &str| {
             let (app, path) = (app.clone(), format!("/v1/users{query}"));
-            async move { call(&app, "GET", &path, None).await.1 }
+            async move {
+                let (_, users) = call(&app, "GET", &path, None).await;
+                let ids = users.as_array().unwrap().iter().map(|u| u["id"].clone());
+                ids.collect::<Vec<_>>()
+            }
         };
-        assert_eq!(list("").await, json!([alice, bob]));
-        assert_eq!(list("?").await, json!([alice, bob]));
-        assert_eq!(list("?id=2").await, json!([bob]));
-        assert_eq!(list("?name=alice").await, json!([alice]));
-        assert_eq!(list("?email=bob%40example.com").await, json!([bob]));
-        assert_eq!(list("?name=alice&email=bob%40example.com").await, json!([]));
-        assert_eq!(list("?name=carol").await, json!([]));
-        assert_eq!(list("?email=alice").await, json!([]));
+        assert_eq!(list("").await, [1, 2, 3]);
+        assert_eq!(list("?").await, [1, 2, 3]);
+        assert_eq!(list("?id=2").await, [2]);
+        assert_eq!(list("?name=alice").await, [1]);
+        assert_eq!(list("?email=dave%40example.com").await, [3]);
+        assert!(
+            list("?name=alice&email=dave%40example.com")
+                .await
+                .is_empty()
+        );
+        assert!(list("?name=carol").await.is_empty());
+        assert!(list("?email=dave").await.is_empty());
     }
 
     #[tokio::test]
@@ -1198,7 +1206,6 @@ mod tests {
                 &admin::CreateUser {
                     name: "alice".into(),
                     display_name: Some("Alice".into()),
-                    email: None,
                     picture_url: None,
                 },
             )
