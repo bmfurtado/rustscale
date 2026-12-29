@@ -409,16 +409,26 @@ fn dns_records(source: &str, list: &[ExtraRecord]) -> anyhow::Result<Vec<DnsReco
 /// it. Headscale decodes the file with Go's JSON decoder, which matches
 /// a key whatever its case and skips keys it does not know, so a file
 /// written by a Go program as `{"Name": ..., "Type": ..., "Value": ...}`
-/// is the same records, and so it is here.
+/// is the same records, and so it is here. One record giving a key
+/// twice in different case is refused, where Headscale uses the last.
 pub fn extra_records_from_json(text: &str) -> anyhow::Result<Vec<DnsRecord>> {
     let objects: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(text)?;
     let mut list = Vec::with_capacity(objects.len());
     for object in objects {
-        let known: serde_json::Map<_, _> = object
-            .into_iter()
-            .map(|(key, value)| (key.to_ascii_lowercase(), value))
-            .filter(|(key, _)| matches!(key.as_str(), "name" | "type" | "value"))
-            .collect();
+        let mut known = serde_json::Map::new();
+        for (key, value) in object {
+            let lower = key.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "name" | "type" | "value") {
+                continue;
+            }
+            // Headscale takes whichever spelling comes last in the
+            // file. A record that says one thing twice is more likely a
+            // mistake than a choice, so it is refused instead.
+            anyhow::ensure!(
+                known.insert(lower.clone(), value).is_none(),
+                "the file has a record with {lower:?} more than once, in different case"
+            );
+        }
         list.push(serde_json::from_value::<ExtraRecord>(known.into())?);
     }
     dns_records("the file", &list)
@@ -1141,6 +1151,10 @@ mod tests {
             ),
             (r#"{"a.example.com": "100.64.0.9"}"#, "invalid type"),
             (r#"[{"name": "a.example.com"}]"#, "missing field `value`"),
+            (
+                r#"[{"name": "a.example.com", "value": "10.0.0.1", "Value": "10.0.0.2"}]"#,
+                "\"value\" more than once",
+            ),
             (r#"[{"Value": "100.64.0.9"}]"#, "missing field `name`"),
             (
                 r#"[{"name": "A.example.com", "value": "100.64.0.9"}]"#,
