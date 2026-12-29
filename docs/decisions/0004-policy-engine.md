@@ -52,14 +52,15 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   exception: it is validated and stored but approves nothing until nodes
   can advertise routes (#19), which cannot widen access.
 - **Fail closed at startup.** If the stored policy is not one this version
-  accepts, the server does not start. This includes a policy an earlier
-  version accepted: when the engine starts refusing something Tailscale
-  refuses (`0.0.0.0/0` as a destination, an `autoApprovers` route with
-  host bits set, `user:*@domain` as a group member), a server holding
-  such a policy stops at startup with the message naming the entry.
-  `rustscale policy check` tests a file against the new version before
-  the upgrade. There is no command yet to replace the policy of a server
-  that no longer starts (#62). It never falls back to the default,
+  can enforce, the server does not start. Upgrading must not turn a
+  working policy into such a one: forms an earlier version accepted and
+  this one refuses only because Tailscale does (`0.0.0.0/0` as a
+  destination, an `autoApprovers` route with host bits set,
+  `user:*@domain` as a group member) are still read from the stored
+  policy, with the meaning they had and a warning in the log, and are
+  refused by `policy set` and `policy check`. There is no command yet to
+  replace the policy of a server that does not start (#62). It never
+  falls back to the default,
   not even a `deny-all` one: the operator set rules, and starting with
   different ones would hide that they are gone.
 - **A tag has to be defined to be handed out.** With a policy in force,

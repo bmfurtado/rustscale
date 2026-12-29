@@ -426,8 +426,8 @@ mod tests {
             "{err:#}"
         );
 
-        // The same goes for a policy an earlier version accepted and this
-        // one refuses, as Tailscale does. The error names the entry.
+        // A policy an earlier version accepted keeps working where this
+        // one would refuse it as a new policy, as Tailscale does.
         let store = SqliteStore::open(&dir.path().join("db.sqlite")).unwrap();
         store
             .set_policy(Some(
@@ -436,10 +436,15 @@ mod tests {
             .await
             .unwrap();
         drop(store);
-        let err = build_tailnet(&config).await.unwrap_err();
+        let third = build_tailnet(&config).await.unwrap();
+        assert_eq!(third.netmap(id).await.unwrap().unwrap().filter.len(), 1);
+        let stored = third.policy().await.unwrap().unwrap();
+        let refused = third.set_policy(&stored).await.unwrap_err();
         assert!(
-            format!("{err:#}").contains("dst=\"0.0.0.0/0:*\": to allow all IP addresses"),
-            "{err:#}"
+            refused
+                .to_string()
+                .contains("dst=\"0.0.0.0/0:*\": to allow all IP addresses"),
+            "{refused}"
         );
     }
 
