@@ -56,3 +56,19 @@ fn the_admin_socket_gets_the_configured_permission() {
     server.create_user("alice").unwrap();
     assert_eq!(server.users().unwrap().len(), 1);
 }
+
+#[test]
+fn version_command_prints_the_version_without_a_server_or_config() {
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(bin())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(run(&["version"]), format!("rustscale version {version}\n"));
+    let json: serde_json::Value = serde_json::from_str(&run(&["version", "-o", "json"])).unwrap();
+    assert_eq!(json, serde_json::json!({ "version": version }));
+}

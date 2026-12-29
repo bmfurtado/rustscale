@@ -12,6 +12,22 @@ status = "partial"
 tests = ["rustscale-server::health_returns_ok"]
 
 [[feature]]
+id = "server.version"
+area = "server"
+source = "headscale"
+description = "Version endpoint (`/version`)"
+status = "implemented"
+tests = ["rustscale-server::version_endpoint_reports_the_build"]
+
+[[feature]]
+id = "cli.version"
+area = "cli"
+source = "headscale"
+description = "Print the version (`version`)"
+status = "implemented"
+tests = ["rustscale-server::version_command_prints_the_version_without_a_server_or_config"]
+
+[[feature]]
 id = "cli.configtest"
 area = "cli"
 source = "headscale"

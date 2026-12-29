@@ -9,7 +9,7 @@ use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
 use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, Log, LogFormat, parse_duration_secs};
 use rustscale_server::tls::{RELOAD_INTERVAL, TlsListener};
-use rustscale_server::{AppState, admin};
+use rustscale_server::{AppState, VersionInfo, admin};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_CONFIG: &str = "/etc/rustscale/config.toml";
@@ -46,6 +46,8 @@ enum Command {
     Serve,
     /// Check a config file and exit.
     Configtest,
+    /// Print the version of this program.
+    Version,
     /// Manage users.
     #[command(subcommand)]
     Users(UsersCommand),
@@ -270,6 +272,16 @@ async fn main() -> anyhow::Result<()> {
             Config::load(&cli.config)?.read_extra_records()?;
             println!("config ok");
             Ok(())
+        }
+        Command::Version => {
+            let info = VersionInfo::current();
+            match cli.output {
+                Output::Json => print_json(&info),
+                Output::Table => {
+                    println!("rustscale version {}", info.version);
+                    Ok(())
+                }
+            }
         }
         Command::Serve => serve(Config::load(&cli.config)?).await,
         Command::Users(cmd) => users(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
