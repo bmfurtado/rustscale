@@ -160,6 +160,59 @@ fn invalid_and_spent_keys_are_rejected() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn expired_and_deleted_keys_register_nothing_more() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let to_expire = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let to_delete = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    let c = TailscaleNode::start(&net, "node-c").unwrap();
+    let d = TailscaleNode::start(&net, "node-d").unwrap();
+    join(&server, &a, &to_expire);
+    join(&server, &b, &to_delete);
+
+    let keys = server.admin(&["preauthkeys", "list"]).unwrap();
+    let id_of = |key: &str| {
+        let listed = keys.as_array().unwrap().iter();
+        let prefix = key.trim_start_matches("rskey-auth-").split('-').next();
+        let found = listed.clone().find(|k| k["prefix"].as_str() == prefix);
+        found.unwrap()["id"].to_string()
+    };
+    server
+        .admin(&["preauthkeys", "expire", "--id", &id_of(&to_expire)])
+        .unwrap();
+    server
+        .admin(&["preauthkeys", "delete", "--id", &id_of(&to_delete)])
+        .unwrap();
+
+    for (node, key) in [(&c, &to_expire), (&d, &to_delete)] {
+        let up = node
+            .up(&server.login_server(), key, Duration::from_secs(15))
+            .unwrap();
+        assert!(
+            !up.success,
+            "{} joined with a key that was withdrawn: {}",
+            node.hostname(),
+            up.output
+        );
+    }
+    let left = server.admin(&["preauthkeys", "list"]).unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
+
+    // The nodes the keys registered before are still on the tailnet.
+    let nodes = server.nodes().unwrap();
+    let names: Vec<_> = nodes.iter().map(|n| n["hostname"].clone()).collect();
+    assert_eq!(names, ["node-a", "node-b"], "{nodes:?}");
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = a.ping(&b.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn peer_goes_offline_and_ephemeral_node_is_removed() {
     require_docker!();
     let (net, _relay, server) = setup();

@@ -6,7 +6,7 @@ use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
 use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User, UserId};
 
-use crate::{CoreResult, DnsConfig, Tailnet, dns, routes};
+use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
 /// A node's view of the tailnet at one moment.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,8 +85,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .retain(|served_by, _| *served_by == id || peers.iter().any(|(n, _)| n.id == *served_by));
 
     let config = tailnet.config();
-    let mut own_routes = node.routes();
-    own_routes.retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
+    let own_routes = node.routes();
 
     let mut user_ids: Vec<_> = peers
         .iter()

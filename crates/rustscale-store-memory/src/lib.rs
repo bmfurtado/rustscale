@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use rustscale_plugin_api::{
     NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
@@ -329,6 +330,20 @@ impl Store for MemoryStore {
         Ok(!std::mem::replace(&mut key.used, true))
     }
 
+    async fn set_auth_key_expiry(
+        &self,
+        id: AuthKeyId,
+        expires_at: SystemTime,
+    ) -> PluginResult<bool> {
+        let mut s = self.lock().await;
+        let key = s.auth_keys.get_mut(&id);
+        Ok(key.map(|key| key.expires_at = Some(expires_at)).is_some())
+    }
+
+    async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool> {
+        Ok(self.lock().await.auth_keys.remove(&id).is_some())
+    }
+
     async fn policy(&self) -> PluginResult<Option<String>> {
         Ok(self.lock().await.policy.clone())
     }
@@ -465,6 +480,11 @@ mod tests {
     #[tokio::test]
     async fn auth_key_lifecycle() {
         suite::auth_key_lifecycle(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn auth_keys_are_expired_and_deleted() {
+        suite::auth_keys_are_expired_and_deleted(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

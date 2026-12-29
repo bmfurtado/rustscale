@@ -248,14 +248,24 @@ id = "cli.preauthkeys.delete"
 area = "auth-keys"
 source = "headscale"
 description = "Delete a pre-auth key"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::expired_and_deleted_keys_register_nothing_more",
+    "rustscale-server::admin_preauthkeys_expire_and_delete",
+    "rustscale-store-sqlite::auth_keys_are_expired_and_deleted",
+]
 
 [[feature]]
 id = "cli.preauthkeys.expire"
 area = "auth-keys"
 source = "headscale"
 description = "Expire a pre-auth key"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::expired_and_deleted_keys_register_nothing_more",
+    "rustscale-server::admin_preauthkeys_expire_and_delete",
+    "rustscale-store-sqlite::auth_keys_are_expired_and_deleted",
+]
 
 [[feature]]
 id = "cli.preauthkeys.list"
@@ -454,7 +464,8 @@ tests = [
     "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
     "rustscale-core::a_route_is_served_only_once_advertised_and_approved",
     "rustscale-core::a_route_naming_another_nodes_address_is_never_served",
-    "rustscale-core::the_policy_engine_is_told_only_routes_both_advertised_and_approved",
+    "rustscale-server::the_policy_counts_a_route_only_once_advertised_and_approved",
+    "rustscale-server::a_route_naming_another_nodes_address_gives_its_router_nothing",
 ]
 
 [[feature]]

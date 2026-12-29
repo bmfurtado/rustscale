@@ -23,7 +23,9 @@ use rustscale_plugin_api::{
     InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
     RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, Transaction,
 };
-use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId};
+use rustscale_types::{
+    AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
+};
 use tokio::sync::watch;
 
 pub use dns::DnsConfig;
@@ -716,6 +718,51 @@ impl Tailnet {
         Ok(user)
     }
 
+    /// Stop a pre-auth key from registering nodes, from now on. The key
+    /// stays, and so do the nodes it registered. A key that expired
+    /// earlier keeps that time. Returns whether there is such a key.
+    pub async fn expire_auth_key(&self, id: AuthKeyId) -> CoreResult<bool> {
+        let ctx = self.ctx();
+        let expired = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            let keys = tx.list_auth_keys().await?;
+            let Some(key) = keys.iter().find(|key| key.id == id) else {
+                return Ok(None);
+            };
+            if key.expires_at.is_some_and(|at| at <= ctx.now()) {
+                return Ok(Some(None));
+            }
+            tx.set_auth_key_expiry(id, ctx.now()).await?;
+            Ok(Some(Some(tx)))
+        })
+        .await?;
+        let Some(expired) = expired else {
+            return Ok(false);
+        };
+        if let Some(tx) = expired {
+            // Nothing a client can see: the generation stays.
+            tx.commit().await?;
+            tracing::info!(key = id.0, "pre-auth key expired by an administrator");
+        }
+        Ok(true)
+    }
+
+    /// Remove a pre-auth key. The nodes it registered stay. Returns
+    /// whether the key existed.
+    pub async fn delete_auth_key(&self, id: AuthKeyId) -> CoreResult<bool> {
+        let deleted = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            Ok(tx.delete_auth_key(id).await?.then_some(tx))
+        })
+        .await?;
+        let Some(tx) = deleted else {
+            return Ok(false);
+        };
+        tx.commit().await?;
+        tracing::info!(key = id.0, "pre-auth key deleted");
+        Ok(true)
+    }
+
     /// What `user` is known by to peers and in listings; see
     /// [`User::login_name`].
     pub async fn login_name(&self, user: &User) -> CoreResult<String> {
@@ -1100,9 +1147,20 @@ impl Tailnet {
         // Not committed: the transaction is only there so that the
         // generation, the nodes and the users are of one moment.
         let tx = store.begin().await?;
+        let mut nodes = tx.list_nodes().await?;
+        // An approved route that is never served (see `routes::is_served`)
+        // is no route of the node's to anything built from the snapshot:
+        // the policy engine must not count it either, or the node would
+        // be sent peers and filter rules for an address that is another
+        // node's.
+        let config = &self.inner.config;
+        for node in &mut nodes {
+            node.approved_routes
+                .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
+        }
         let snapshot = Arc::new(Snapshot {
             generation: tx.generation().await?,
-            nodes: tx.list_nodes().await?,
+            nodes,
             users: tx.list_users().await?,
         });
         drop(tx);
@@ -1117,7 +1175,8 @@ impl Tailnet {
     }
 }
 
-/// The users and nodes of the tailnet as of one generation.
+/// The users and nodes of the tailnet as of one generation. A node's
+/// approved routes here are only those that can be served.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) generation: u64,

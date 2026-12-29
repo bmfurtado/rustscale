@@ -29,7 +29,9 @@ the places where it does not are listed under trade-offs.
 - **A node's own address is not a route.** A single address inside the
   ranges nodes are numbered from stays approved if someone approves it
   but is never sent to clients, where it would take another node's
-  traffic.
+  traffic, and never counts as a route of the node's to the policy
+  engine, where it would give the node peers and filter rules.
+  Tailscale's service does count it there.
 - **The policy engine sees served routes only.** It is handed the routes
   a node both advertises and is approved for, and compiles the filters
   for subnet routers and exit nodes from those.
