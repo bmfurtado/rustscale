@@ -279,7 +279,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
     let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
@@ -297,6 +297,23 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())
+}
+
+/// Waits until the server is asked to stop: Ctrl-C in a terminal, or the
+/// SIGTERM that `docker stop` and systemd send. The server runs as the first
+/// process of its container, where a SIGTERM nobody listens for does nothing.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let interrupt = tokio::signal::ctrl_c();
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => tokio::select! {
+            _ = interrupt => {}
+            _ = terminate.recv() => {}
+        },
+        Err(_) => {
+            let _ = interrupt.await;
+        }
+    }
 }
 
 /// The admin socket to use: `--socket`, else the config file's, else the default.
