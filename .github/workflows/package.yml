@@ -7,18 +7,9 @@ name: Package
 # repository publishes under its new name without changes.
 
 on:
+  # Every pull request: the image depends on the server's default paths
+  # and on how it starts and stops, which any change to the crates can move.
   pull_request:
-    paths:
-      - Dockerfile
-      - .dockerignore
-      - packaging/**
-      - .github/workflows/package.yml
-      - config-example.toml
-      - rust-toolchain.toml
-      - Cargo.toml
-      - Cargo.lock
-      - crates/*/Cargo.toml
-      - crates/rustscale-server/src/main.rs
   push:
     branches: [main]
     tags: ["v*"]
