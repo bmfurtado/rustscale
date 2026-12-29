@@ -696,9 +696,11 @@ pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixLis
     let dir = dir.unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 
-    // A short name: socket paths are limited to about a hundred bytes.
-    let private = dir.join(format!(".rs{}", std::process::id()));
-    // Left behind by a process of the same id that was killed mid-way.
+    // Socket paths are limited to about a hundred bytes, so the socket's
+    // first path is kept as short as a file name of four letters. One
+    // name will do: only one server can have this socket anyway.
+    let private = dir.join(".s");
+    // Left behind by a server that was killed mid-way.
     let _ = std::fs::remove_dir_all(&private);
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -706,8 +708,13 @@ pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixLis
         .with_context(|| format!("creating {}", private.display()))?;
     let made = (|| {
         let staged = private.join("s");
-        let listener = tokio::net::UnixListener::bind(&staged)
-            .with_context(|| format!("binding admin socket {}", path.display()))?;
+        let listener = tokio::net::UnixListener::bind(&staged).with_context(|| {
+            format!(
+                "binding admin socket {} (made at {} first)",
+                path.display(),
+                staged.display()
+            )
+        })?;
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode.0))
             .with_context(|| format!("setting permissions on {}", path.display()))?;
         // Replaces a stale socket in one step.

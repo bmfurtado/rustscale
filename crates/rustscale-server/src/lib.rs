@@ -1650,6 +1650,13 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left, ["admin.sock"]);
+
+        // A path at the limit for sockets still works: the socket's first
+        // path is no longer than its final one.
+        let room = 107 - dir.path().as_os_str().len() - "/".len();
+        let longest = dir.path().join("s".repeat(room));
+        let _at_the_limit = admin::bind(&longest, config::SocketMode::default()).unwrap();
+        assert_eq!(mode_of(&longest), 0o660);
         assert_eq!(mode_of(&path), 0o660, "socket must not be world-accessible");
         tokio::spawn(async move {
             axum::serve(listener, admin_router(state().await))
