@@ -62,6 +62,18 @@ impl Network {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// The network's IPv4 subnet, such as `172.18.0.0/16`.
+    pub fn subnet(&self) -> anyhow::Result<String> {
+        let out = docker([
+            "network",
+            "inspect",
+            "-f",
+            "{{(index .IPAM.Config 0).Subnet}}",
+            &self.name,
+        ])?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
 }
 
 impl Drop for Network {
@@ -109,6 +121,20 @@ impl Container {
             );
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The container's IPv4 address on `net`.
+    pub fn ip_on(&self, net: &Network) -> anyhow::Result<String> {
+        let format = format!(
+            "{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}",
+            net.name()
+        );
+        let out = docker(["inspect", "-f", &format, &self.name])?;
+        let ip = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if ip.is_empty() {
+            bail!("{} has no address on {}", self.name, net.name());
+        }
+        Ok(ip)
     }
 
     /// Freeze every process in the container until [`Self::unpause`].

@@ -253,6 +253,36 @@ impl Headscale {
             .context("no key printed")
     }
 
+    /// The id of the node whose device is called `hostname`.
+    pub fn node_id(&self, hostname: &str) -> anyhow::Result<u64> {
+        let out = self
+            .container
+            .exec_ok(&["headscale", "nodes", "list", "-o", "json"])?;
+        let nodes: serde_json::Value = serde_json::from_str(&out)?;
+        nodes
+            .as_array()
+            .and_then(|nodes| nodes.iter().find(|n| n["name"] == hostname))
+            .and_then(|n| n["id"].as_u64())
+            .with_context(|| format!("headscale lists no node {hostname}: {nodes}"))
+    }
+
+    /// Set the routes node `id` is approved to serve, through `headscale
+    /// nodes approve-routes`.
+    pub fn approve_routes(&self, id: u64, routes: &[&str]) -> anyhow::Result<()> {
+        let (id, routes) = (id.to_string(), routes.join(","));
+        self.container
+            .exec_ok(&[
+                "headscale",
+                "nodes",
+                "approve-routes",
+                "--identifier",
+                &id,
+                "--routes",
+                &routes,
+            ])
+            .map(drop)
+    }
+
     /// Approve the node waiting at `login_url` and give it to the user
     /// named `user`, as an administrator does without a provider.
     pub fn register_node(&self, user: &str, login_url: &str) -> anyhow::Result<()> {

@@ -199,7 +199,13 @@ id = "cli.nodes.approve-routes"
 area = "nodes"
 source = "headscale"
 description = "Approve advertised routes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
+    "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
+    "rustscale-server::admin_routes_are_approved_and_listed",
+    "rustscale-core::approving_one_exit_route_approves_both_and_needs_no_connection",
+]
 
 [[feature]]
 id = "cli.nodes.backfillips"
@@ -247,7 +253,12 @@ id = "cli.nodes.list-routes"
 area = "nodes"
 source = "headscale"
 description = "List advertised and approved routes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
+    "rustscale-server::a_subnet_two_routers_share_fails_over_when_one_disconnects",
+    "rustscale-server::admin_routes_are_approved_and_listed",
+]
 
 [[feature]]
 id = "cli.nodes.rename"
@@ -418,8 +429,8 @@ source = "headscale"
 description = "Grants syntax"
 # `ip` and `app` grants are enforced, including the paired capabilities
 # for Taildrive and peer relays. `via` is compiled and checked against
-# Tailscale's captures but gives no access until nodes have routes (#19,
-# #60).
+# Tailscale's captures; sources are not yet steered to the routers a
+# grant names (#60).
 status = "partial"
 tests = [
     "rustscale-policy::grant_packet_filters_match_tailscale",
@@ -534,21 +545,41 @@ id = "routes.subnet"
 area = "routes"
 source = "headscale"
 description = "Subnet routers"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
+    "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
+    "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
+    "rustscale-core::a_route_is_served_only_once_advertised_and_approved",
+    "rustscale-core::a_route_naming_another_nodes_address_is_never_served",
+    "rustscale-core::approvals_do_not_follow_a_machine_to_another_user_or_other_tags",
+    "rustscale-server::the_policy_counts_a_route_only_once_advertised_and_approved",
+    "rustscale-server::a_route_naming_another_nodes_address_gives_its_router_nothing",
+]
 
 [[feature]]
 id = "routes.exit-node"
 area = "routes"
 source = "headscale"
 description = "Exit nodes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
+    "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
+    "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
+    "rustscale-core::approving_one_exit_route_approves_both_and_needs_no_connection",
+]
 
 [[feature]]
 id = "routes.ha"
 area = "routes"
 source = "headscale"
 description = "High-availability subnet routes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_subnet_two_routers_share_fails_over_when_one_disconnects",
+    "rustscale-core::a_shared_subnet_is_served_by_one_connected_router_at_a_time",
+]
 
 [[feature]]
 id = "derp.embedded"
