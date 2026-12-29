@@ -394,11 +394,9 @@ mod tests {
 
         let first = build_tailnet(&config).await.unwrap();
         let store = &first.plugins().store;
-        // Two users, because a user's own devices see each other under
-        // any policy.
-        for (byte, name) in [(1, "alice"), (2, "bob")] {
-            let user = store.create_user(name).await.unwrap();
-            let mut node = rustscale_plugin_api::testing::store::new_node(user.id, byte);
+        let alice = store.create_user("alice").await.unwrap();
+        for byte in [1, 2] {
+            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
             node.ipv4 = Some([100, 64, 0, byte].into());
             store.create_node(node).await.unwrap();
         }
@@ -427,6 +425,22 @@ mod tests {
             format!("{err:#}").contains("\"ssh\" is not supported"),
             "{err:#}"
         );
+
+        // The same goes for a policy an earlier version accepted and this
+        // one refuses, as Tailscale does. The error names the entry.
+        let store = SqliteStore::open(&dir.path().join("db.sqlite")).unwrap();
+        store
+            .set_policy(Some(
+                r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["0.0.0.0/0:*"]}]}"#,
+            ))
+            .await
+            .unwrap();
+        drop(store);
+        let err = build_tailnet(&config).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("dst=\"0.0.0.0/0:*\": to allow all IP addresses"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
@@ -448,11 +462,9 @@ mod tests {
 
         let tailnet = build_tailnet(&config("deny-all")).await.unwrap();
         let store = &tailnet.plugins().store;
-        // Two users, because a user's own devices see each other under
-        // any policy.
-        for (byte, name) in [(1, "alice"), (2, "bob")] {
-            let user = store.create_user(name).await.unwrap();
-            let mut node = rustscale_plugin_api::testing::store::new_node(user.id, byte);
+        let alice = store.create_user("alice").await.unwrap();
+        for byte in [1, 2] {
+            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
             node.ipv4 = Some([100, 64, 0, byte].into());
             store.create_node(node).await.unwrap();
         }

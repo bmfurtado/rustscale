@@ -52,7 +52,14 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   exception: it is validated and stored but approves nothing until nodes
   can advertise routes (#19), which cannot widen access.
 - **Fail closed at startup.** If the stored policy is not one this version
-  accepts, the server does not start. It never falls back to the default,
+  accepts, the server does not start. This includes a policy an earlier
+  version accepted: when the engine starts refusing something Tailscale
+  refuses (`0.0.0.0/0` as a destination, an `autoApprovers` route with
+  host bits set, `user:*@domain` as a group member), a server holding
+  such a policy stops at startup with the message naming the entry.
+  `rustscale policy check` tests a file against the new version before
+  the upgrade. There is no command yet to replace the policy of a server
+  that no longer starts (#62). It never falls back to the default,
   not even a `deny-all` one: the operator set rules, and starting with
   different ones would hide that they are gone.
 - **A tag has to be defined to be handed out.** With a policy in force,
@@ -75,11 +82,12 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   sources are written, what subnet routers and exit nodes receive and who
   is told about whom follow Headscale's `hscontrol/policy/v2`, which
   worked them out. The files that do say so in their header.
-- **A user's own devices always see each other.** Tailscale lists them as
-  peers whatever the rules say, because a client needs the peer to send a
-  file to the user's other device. Seeing a device grants nothing: the
-  packet filter still decides what can connect. Tagged devices belong to
-  no user and are not part of this.
+- **A user's own devices see each other only where a rule links them.**
+  Tailscale lists them as peers whatever the rules say, so that a client
+  can send a file to the user's other device. rustscale does not, because
+  the note above promises that only what a policy accepts is allowed, and
+  an operator may keep the devices of a shared account apart. Whether to
+  follow Tailscale here is open with the maintainer.
 - **Peer lists are not always mutual.** Normally two devices see each
   other when either may send to the other. Tailscale also tells a device
   about some that are not told about it, for example the devices of a

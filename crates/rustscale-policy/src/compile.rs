@@ -691,9 +691,11 @@ fn reduce(node: &PolicyNode, rules: Vec<FilterRule>) -> Vec<FilterRule> {
 ///
 /// Two devices see each other when a rule lets either send to the other,
 /// where a subnet router also stands for the addresses behind it and an
-/// exit node for the internet. A user's own devices always see each other,
-/// whatever the rules say: clients need the peer to send a file to their
-/// own device, and the packet filter still decides what can connect.
+/// exit node for the internet.
+///
+/// Tailscale also lists a user's own devices to each other whatever the
+/// rules say. That is not done here: a policy that keeps one user's
+/// devices apart keeps them from learning of each other too.
 fn peers(
     tailnet: Tailnet<'_>,
     grants: &[Compiled],
@@ -761,14 +763,6 @@ fn peers(
                 if owner.is_none() || from.owner() == owner || to.owner() == owner {
                     link(from.id, to.id);
                 }
-            }
-        }
-    }
-
-    for devices in by_owner.values() {
-        for (index, a) in devices.iter().enumerate() {
-            for b in &devices[index + 1..] {
-                link(a.id, b.id);
             }
         }
     }
@@ -865,17 +859,11 @@ mod tests {
 
     #[test]
     fn a_policy_without_rules_denies_everything() {
-        let users = [user(1, "alice"), user(2, "bob")];
-        let nodes = [
-            node(1, 1, &[], &[]),
-            node(2, 2, &[], &[]),
-            node(3, 1, &["tag:web"], &[]),
-        ];
+        let users = [user(1, "alice")];
+        let nodes = [node(1, 1, &[], &[]), node(2, 1, &[], &[])];
         let evaluation = evaluate("", &users, &nodes);
-        for id in 1..=3 {
-            assert!(evaluation.filter(id).is_empty());
-            assert!(peers(&evaluation, id).is_empty());
-        }
+        assert!(evaluation.filter(1).is_empty());
+        assert!(peers(&evaluation, 1).is_empty());
         // A device outside the tailnet has nothing either.
         assert!(evaluation.filter(99).is_empty());
         assert!(peers(&evaluation, 99).is_empty());
@@ -1075,25 +1063,6 @@ mod tests {
     }
 
     #[test]
-    fn a_users_own_devices_see_each_other_without_a_rule() {
-        let users = [user(1, "alice"), user(2, "bob")];
-        let nodes = [
-            node(1, 1, &[], &[]),
-            node(2, 1, &[], &[]),
-            node(3, 2, &[], &[]),
-            node(4, 1, &["tag:web"], &[]),
-        ];
-        let evaluation = evaluate("", &users, &nodes);
-        // Seeing a device grants nothing: no filter lets traffic in.
-        assert_eq!(peers(&evaluation, 1), [2]);
-        assert_eq!(peers(&evaluation, 2), [1]);
-        assert!(evaluation.filter(1).is_empty() && evaluation.filter(2).is_empty());
-        // Another user's device and a tagged device stay out of it.
-        assert!(peers(&evaluation, 3).is_empty());
-        assert!(peers(&evaluation, 4).is_empty());
-    }
-
-    #[test]
     fn a_destination_an_acl_repeats_is_sent_once() {
         let users = [user(1, "alice")];
         let nodes = [node(1, 1, &[], &[]), node(2, 1, &["tag:web"], &[])];
@@ -1141,7 +1110,8 @@ mod tests {
         );
         assert_eq!(destinations(&evaluation.filter(2)[0]), ["100.64.0.1"]);
         // The router and the routed device see each other. Bob's other
-        // device is told about alice's, which is not told about it.
+        // device is told about alice's, which is not told about it. Bob's
+        // two devices see each other through his own rule.
         assert_eq!(peers(&evaluation, 1), [2]);
         assert_eq!(peers(&evaluation, 2), [1, 3]);
         assert_eq!(peers(&evaluation, 3), [1, 2]);
