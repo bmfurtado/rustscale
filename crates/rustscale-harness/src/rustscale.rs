@@ -219,6 +219,13 @@ impl RustscaleProcess {
         }
     }
 
+    /// Set the routes node `id` is approved to serve, through `rustscale
+    /// nodes approve-routes`, and return the node as listed afterwards.
+    pub fn approve_routes(&self, id: u64, routes: &[&str]) -> anyhow::Result<serde_json::Value> {
+        let (id, routes) = (id.to_string(), routes.join(","));
+        self.admin(&["nodes", "approve-routes", "--id", &id, "--routes", &routes])
+    }
+
     /// `rustscale nodes expire`: end the login of node `id` now.
     pub fn expire_node(&self, id: u64) -> anyhow::Result<serde_json::Value> {
         self.admin(&["nodes", "expire", &id.to_string()])

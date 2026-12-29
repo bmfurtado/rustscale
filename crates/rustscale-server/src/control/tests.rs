@@ -557,6 +557,81 @@ async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records
 }
 
 #[tokio::test]
+async fn clients_follow_an_extra_records_file_as_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.json");
+    let record = |addr: &str| json!([{"name": "grafana.example.com", "type": "A", "value": addr}]);
+    std::fs::write(&path, record("100.64.0.9").to_string()).unwrap();
+    let server = server_with(&format!("[dns]\nextra_records_path = {path:?}")).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut stream = a.map_stream(1, "").await;
+    let sent = |addr: &str| json!([{"Name": "grafana.example.com", "Type": "A", "Value": addr}]);
+    let first = stream.next().await.unwrap();
+    assert_eq!(first["DNSConfig"]["ExtraRecords"], sent("100.64.0.9"));
+
+    // The file is rewritten: the open stream gets the new record.
+    std::fs::write(&path, record("100.64.0.10").to_string()).unwrap();
+    stream
+        .until("the changed record", |m| {
+            m["DNSConfig"]["ExtraRecords"] == sent("100.64.0.10")
+        })
+        .await;
+
+    // A file that cannot be used, or is gone, takes no record away.
+    let records = || server.state.tailnet.extra_records();
+    let kept = records();
+    for unusable in [Some("[{\"name\": \"grafana.exam"), Some(""), None] {
+        match unusable {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        tokio::time::sleep(crate::EXTRA_RECORDS_INTERVAL * 6).await;
+        assert_eq!(records(), kept, "{unusable:?}");
+    }
+
+    // Once it can be read again its records are used, an empty list too.
+    std::fs::write(&path, "[]").unwrap();
+    stream
+        .until("no records", |m| {
+            m["DNSConfig"].get("ExtraRecords").is_none()
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_extra_records_file_that_cannot_be_used_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.json");
+    let start = || async {
+        let config = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[dns]\nextra_records_path = {path:?}\n\
+             [derp]\nurls = []\n[store]\nbackend = \"memory\""
+        ))
+        .unwrap();
+        build_tailnet(&config).await.map(drop)
+    };
+    let err = start().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("reading dns.extra_records_path"),
+        "{err:#}"
+    );
+    std::fs::write(
+        &path,
+        r#"[{"name": "a.example.com", "type": "TXT", "value": "100.64.0.9"}]"#,
+    )
+    .unwrap();
+    let err = start().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("only answer A and AAAA"),
+        "{err:#}"
+    );
+    std::fs::write(&path, "[]").unwrap();
+    start().await.unwrap();
+}
+
+#[tokio::test]
 async fn nameservers_that_do_not_override_are_sent_as_fallbacks() {
     let dns = "[dns]\nmagic_dns = false\noverride_local_dns = false\n\
                [dns.nameservers]\nglobal = [\"9.9.9.9\"]";
@@ -990,6 +1065,52 @@ fn a_provider_users_chosen_name_is_never_their_login_name() {
 }
 
 #[tokio::test]
+async fn a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut b = server.connect(2).await;
+    b.register(2, "web", Some(&web_key)).await;
+
+    let policy = |tests: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:web": ["alice@"]}},
+                "acls": [{{"action": "accept", "src": ["alice@"], "dst": ["tag:web:443"]}}],
+                "tests": {tests},
+            }}"#
+        )
+    };
+    let tailnet = &server.state.tailnet;
+    let holds = policy(r#"[{"src": "alice@", "accept": ["tag:web:443"], "deny": ["tag:web:22"]}]"#);
+    tailnet.set_policy(&holds).await.unwrap();
+
+    // The tests are decided against the devices registered above.
+    let fails = policy(r#"[{"src": "alice@", "accept": ["tag:web:22"]}]"#);
+    for refused in [
+        tailnet.check_policy(&fails).await.unwrap_err(),
+        tailnet.set_policy(&fails).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            refused.to_string(),
+            "invalid input: test(s) failed\nalice@: address \"tag:web:22\" (protocol \"tcp\"): want: Accept, \
+             got: Drop"
+        );
+    }
+    assert_eq!(tailnet.policy().await.unwrap(), Some(holds));
+}
+
+#[tokio::test]
 async fn a_policy_change_reaches_open_map_streams() {
     let server = server().await;
     let key = server.auth_key("alice", Default::default()).await;
@@ -1169,6 +1290,116 @@ async fn the_server_starts_when_a_derp_map_cannot_be_fetched() {
     client.register(1, "node-a", Some(&key)).await;
     let first = client.map_stream(1, "").await.next().await.unwrap();
     assert_eq!(first["DERPMap"]["Regions"], json!({}));
+}
+
+/// Tell the server, in a map request of its own, which routes `node`
+/// offers.
+async fn advertise(client: &mut NoiseClient, node: u8, routes: &[&str]) {
+    let res = client
+        .post(
+            "/machine/map",
+            json!({
+                "NodeKey": node_key(node),
+                "OmitPeers": true,
+                "Endpoints": [format!("192.0.2.{node}:41641")],
+                "Hostinfo": {"Hostname": format!("node-{node}"), "RoutableIPs": routes},
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+}
+
+#[tokio::test]
+async fn approved_routes_are_sent_as_allowed_ips_and_primary_routes() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let tailnet = &server.state.tailnet;
+
+    let mut router = server.connect(1).await;
+    router.register(1, "node-1", Some(&key)).await;
+    let mut router_stream = router.map_stream(1, "").await;
+    let mut client = server.connect(2).await;
+    client.register(2, "node-2", Some(&key)).await;
+    let mut client_stream = client.map_stream(2, "").await;
+
+    // Advertising alone changes what peers see of the Hostinfo, not
+    // where they send traffic.
+    advertise(&mut router, 1, &["10.1.0.0/16", "0.0.0.0/0", "::/0"]).await;
+    let seen = client_stream
+        .until("the advertisement", |m| {
+            m["Peers"][0]["Hostinfo"]["RoutableIPs"].is_array()
+        })
+        .await;
+    let addresses = json!(["100.64.0.1/32", "fd7a:115c:a1e0::1/128"]);
+    assert_eq!(seen["Peers"][0]["AllowedIPs"], addresses);
+    assert!(seen["Peers"][0].get("PrimaryRoutes").is_none());
+
+    // The subnet is approved: the peer and the router itself are told.
+    let subnet = ["10.1.0.0/16".parse().unwrap()];
+    tailnet
+        .set_approved_routes(NodeId(1), &subnet)
+        .await
+        .unwrap();
+    let with_subnet = json!(["100.64.0.1/32", "fd7a:115c:a1e0::1/128", "10.1.0.0/16"]);
+    let seen = client_stream
+        .until("the subnet route", |m| {
+            m["Peers"][0]["PrimaryRoutes"] == json!(["10.1.0.0/16"])
+        })
+        .await;
+    assert_eq!(seen["Peers"][0]["AllowedIPs"], with_subnet);
+    let own = router_stream
+        .until("its own subnet route", |m| {
+            m["Node"]["PrimaryRoutes"] == json!(["10.1.0.0/16"])
+        })
+        .await;
+    assert_eq!(own["Node"]["AllowedIPs"], with_subnet);
+    // Its addresses stay its own two.
+    assert_eq!(own["Node"]["Addresses"], addresses);
+
+    // Approved as an exit node too: the exit routes are allowed, and are
+    // never primary routes.
+    let all = ["10.1.0.0/16".parse().unwrap(), "0.0.0.0/0".parse().unwrap()];
+    tailnet.set_approved_routes(NodeId(1), &all).await.unwrap();
+    let seen = client_stream
+        .until("the exit routes", |m| {
+            m["Peers"][0]["AllowedIPs"]
+                .as_array()
+                .is_some_and(|ips| ips.len() == 5)
+        })
+        .await;
+    assert_eq!(
+        seen["Peers"][0]["AllowedIPs"],
+        json!([
+            "100.64.0.1/32",
+            "fd7a:115c:a1e0::1/128",
+            "0.0.0.0/0",
+            "10.1.0.0/16",
+            "::/0"
+        ])
+    );
+    assert_eq!(seen["Peers"][0]["PrimaryRoutes"], json!(["10.1.0.0/16"]));
+
+    // The router disconnects: nobody serves the subnet, but the exit
+    // node is still offered.
+    drop(router_stream);
+    drop(router);
+    let seen = client_stream
+        .until("the router offline", |m| m["Peers"][0]["Online"] == false)
+        .await;
+    assert_eq!(
+        seen["Peers"][0]["AllowedIPs"],
+        json!([
+            "100.64.0.1/32",
+            "fd7a:115c:a1e0::1/128",
+            "0.0.0.0/0",
+            "::/0"
+        ])
+    );
+    assert!(seen["Peers"][0].get("PrimaryRoutes").is_none());
 }
 
 #[test]

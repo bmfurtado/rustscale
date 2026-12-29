@@ -144,6 +144,7 @@ mod tests {
             ephemeral: false,
             created_at: SystemTime::UNIX_EPOCH,
             key_expiry: None,
+            approved_routes: Vec::new(),
         }
     }
 

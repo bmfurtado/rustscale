@@ -9,18 +9,19 @@ pub mod dns;
 mod ipalloc;
 mod netmap;
 mod pending;
+mod routes;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
-    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, Transaction,
+    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, TailnetView, Transaction,
 };
 use rustscale_types::{
     AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
@@ -91,6 +92,10 @@ pub struct CoreConfig {
     /// it wrote, so that a stuck operation cannot keep the store's
     /// transaction open and stall every other.
     pub operation_timeout: Duration,
+    /// How long an ephemeral node may stay without a map stream before
+    /// it is removed. A node that reconnects in that time is kept, with
+    /// its addresses.
+    pub ephemeral_inactivity_timeout: Duration,
 }
 
 impl CoreConfig {
@@ -98,6 +103,13 @@ impl CoreConfig {
     /// defaults to no expiry.
     pub const DEFAULT_NODE_EXPIRY: Duration = Duration::from_secs(180 * 24 * 60 * 60);
     pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+    /// The least time an ephemeral node has to open its first map
+    /// stream after it registers, however short the inactivity timeout:
+    /// a client asks for its map in a request of its own, after the one
+    /// that registered it.
+    pub const EPHEMERAL_FIRST_CONNECTION_GRACE: Duration = Duration::from_secs(60);
+    /// What Headscale's example configuration sets.
+    pub const DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 }
 
 impl Default for CoreConfig {
@@ -112,6 +124,7 @@ impl Default for CoreConfig {
             dns: DnsSettings::default(),
             client_log_upload: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
+            ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
         }
     }
 }
@@ -165,6 +178,19 @@ async fn within<T>(ctx: &Ctx, work: impl Future<Output = CoreResult<T>>) -> Core
             .await
             .unwrap_or(Err(CoreError::TimedOut)),
         None => work.await,
+    }
+}
+
+/// Whether a node that has lost its last map stream needs an inactivity
+/// timeout, going by what the store said of it. A node that could not
+/// be read might be ephemeral, so it gets one.
+fn may_be_ephemeral(node: NodeId, read: PluginResult<Option<Node>>) -> bool {
+    match read {
+        Ok(found) => found.is_some_and(|n| n.ephemeral),
+        Err(e) => {
+            tracing::warn!(node = node.0, error = %e, "reading a disconnected node");
+            true
+        }
     }
 }
 
@@ -253,7 +279,24 @@ struct Inner {
     requests: AtomicU64,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
+    /// Which node serves each subnet route; see [`routes::elect`]. Kept
+    /// so that a route stays with the node serving it for as long as
+    /// that node can.
+    primaries: Mutex<BTreeMap<IpNet, NodeId>>,
+    /// Nodes without a map stream whose inactivity timeout is running.
+    inactive: Mutex<Inactive>,
     pending: Pending,
+    /// The extra DNS records clients are sent now.
+    extra_records: std::sync::RwLock<Vec<DnsRecord>>,
+}
+
+/// The running inactivity timeouts, one per node at most.
+#[derive(Debug, Default)]
+struct Inactive {
+    /// Numbers the timeouts, so that one that has run out can tell
+    /// whether it is still the node's current one.
+    started: u64,
+    timeouts: HashMap<NodeId, (u64, tokio::task::AbortHandle)>,
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +312,7 @@ impl Tailnet {
 
     pub fn with_config(plugins: Plugins, config: CoreConfig) -> Self {
         let (changes, _) = watch::channel(0);
+        let extra_records = std::sync::RwLock::new(config.dns.extra_records.clone());
         Self {
             plugins,
             inner: Arc::new(Inner {
@@ -278,7 +322,10 @@ impl Tailnet {
                 changes,
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
+                primaries: Mutex::new(BTreeMap::new()),
+                inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
+                extra_records,
             }),
         }
     }
@@ -312,8 +359,30 @@ impl Tailnet {
 
     /// Names no node is given, because an extra DNS record has them.
     fn reserved_names(&self) -> Vec<String> {
-        let config = &self.inner.config;
-        dns::reserved_names(&config.dns.extra_records, &config.base_domain)
+        dns::reserved_names(&self.extra_records(), &self.inner.config.base_domain)
+    }
+
+    /// The extra DNS records clients are sent now.
+    pub fn extra_records(&self) -> Vec<DnsRecord> {
+        let records = self.inner.extra_records.read();
+        records.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replace the extra DNS records, and send connected clients the new
+    /// ones. They are kept in memory: after a restart the tailnet has
+    /// those of its configuration again. Returns whether they differ
+    /// from the ones before.
+    pub fn set_extra_records(&self, records: Vec<DnsRecord>) -> bool {
+        {
+            let current = self.inner.extra_records.write();
+            let mut current = current.unwrap_or_else(|e| e.into_inner());
+            if *current == records {
+                return false;
+            }
+            *current = records;
+        }
+        self.notify_changed();
+        true
     }
 
     /// Wake every map stream so it recomputes its netmap.
@@ -414,6 +483,15 @@ impl Tailnet {
                 reattached,
             } => {
                 commit_change(tx).await?;
+                if node.ephemeral {
+                    // Counted from now, for a node that never opens a
+                    // map stream.
+                    let timeout = self.inner.config.ephemeral_inactivity_timeout;
+                    self.start_inactivity_timeout(
+                        node.id,
+                        timeout.max(CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE),
+                    );
+                }
                 if reattached {
                     self.notify_changed();
                 } else {
@@ -652,6 +730,11 @@ impl Tailnet {
                 // login is for a different user than the node's owner.
                 node.given_name =
                     dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
+                // Routes were approved for the node as it was: under
+                // another user or other tags it starts with none.
+                if node.user != grant.user || node.tags != grant.tags {
+                    node.approved_routes.clear();
+                }
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
@@ -704,6 +787,7 @@ impl Tailnet {
                         ephemeral: grant.ephemeral,
                         created_at: ctx.now(),
                         key_expiry,
+                        approved_routes: Vec::new(),
                     })
                     .await?
             }
@@ -981,6 +1065,69 @@ impl Tailnet {
         Ok(())
     }
 
+    /// Replace the routes `node` is approved to serve, and return the
+    /// node as stored. A route takes effect once the node advertises it;
+    /// approving one it does not advertise yet is allowed, and approvals
+    /// of routes it stops advertising are kept. Approving either exit
+    /// route approves both, because clients only treat a node as an exit
+    /// node when it has both.
+    pub async fn set_approved_routes(&self, node: NodeId, routes: &[IpNet]) -> CoreResult<Node> {
+        let approved = routes::normalize(routes);
+        let (changed, stored) = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let Some(mut current) = tx.get_node(node).await? else {
+                return Err(PluginError::NotFound(format!("node {}", node.0)).into());
+            };
+            if current.approved_routes == approved {
+                return Ok((None, current));
+            }
+            current.approved_routes = approved;
+            tx.update_node(current.clone()).await?;
+            Ok((Some(tx), current))
+        })
+        .await?;
+        if let Some(tx) = changed {
+            commit_change(tx).await?;
+            tracing::info!(node = node.0, routes = ?stored.approved_routes, "approved routes set");
+            self.notify_changed();
+        }
+        Ok(stored)
+    }
+
+    /// The routes each node is serving now: the subnet routes it was
+    /// chosen for among the nodes that could serve them, and its exit
+    /// routes. Nodes serving none are left out.
+    pub async fn serving_routes(&self) -> CoreResult<BTreeMap<NodeId, Vec<IpNet>>> {
+        let snapshot = self.snapshot().await?;
+        Ok(self.serving(&snapshot.nodes, self.ctx().now()))
+    }
+
+    pub(crate) fn serving(&self, nodes: &[Node], now: SystemTime) -> BTreeMap<NodeId, Vec<IpNet>> {
+        let config = &self.inner.config;
+        let able: Vec<&Node> = nodes
+            .iter()
+            .filter(|n| self.is_online(n.id) && !key_expired(n, now))
+            .collect();
+        let mut primaries = self
+            .inner
+            .primaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let elected = routes::elect(&able, &primaries, |route| {
+            routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix)
+        });
+        if elected != *primaries {
+            *primaries = elected;
+            // The election runs in whichever netmap build gets here
+            // first, and not every cause of a change wakes every stream
+            // (a router's key running out wakes only the streams that
+            // have it as a peer). The other streams elect the same
+            // again and find they have nothing new to send.
+            self.notify_changed();
+        }
+        routes::serving(nodes, &primaries)
+    }
+
     /// Remove a node. Its open map stream, if any, is told the node is
     /// gone. Returns whether the node existed.
     pub async fn delete_node(&self, node: NodeId) -> CoreResult<bool> {
@@ -1007,6 +1154,7 @@ impl Tailnet {
             .unwrap_or_else(|e| e.into_inner())
             .entry(node)
             .or_default() += 1;
+        self.stop_inactivity_timeout(node);
         self.notify_changed();
         Connection {
             tailnet: self.clone(),
@@ -1039,37 +1187,130 @@ impl Tailnet {
             offline
         };
         if now_offline {
-            let tailnet = self.clone();
-            tokio::spawn(async move {
-                // Nothing else would remove the node later, so an attempt
-                // abandoned for taking too long is made again.
-                loop {
-                    match tailnet.remove_if_ephemeral(node).await {
-                        Err(CoreError::TimedOut) => {}
-                        Err(e) => {
-                            tracing::warn!(node = node.0, error = %e, "removing ephemeral node");
-                            break;
+            self.start_inactivity_timeout(node, self.inner.config.ephemeral_inactivity_timeout);
+        }
+        self.notify_changed();
+    }
+
+    /// Start the inactivity timeout of every stored ephemeral node that
+    /// has no map stream. Called once at startup: a node that was
+    /// connected when the server stopped and never comes back would
+    /// otherwise be kept for ever.
+    pub async fn remove_inactive_ephemeral_nodes(&self) -> CoreResult<()> {
+        // A client that was connected needs a moment to notice and dial
+        // again, as one that has just registered does to connect.
+        let timeout = self
+            .inner
+            .config
+            .ephemeral_inactivity_timeout
+            .max(CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE);
+        for node in self.store().list_nodes().await? {
+            if node.ephemeral && !self.is_online(node.id) {
+                self.start_inactivity_timeout(node.id, timeout);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove `node` once `timeout` has passed, if it is ephemeral and
+    /// has not opened a map stream by then. Replaces a timeout already
+    /// running for the node.
+    fn start_inactivity_timeout(&self, node: NodeId, timeout: Duration) {
+        let mut inactive = self
+            .inner
+            .inactive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Checked under the lock `connect` stops the timeout under, so a
+        // node that connected in the meantime is left without one.
+        if self.is_online(node) {
+            return;
+        }
+        inactive.started += 1;
+        let number = inactive.started;
+        let tailnet = self.clone();
+        let task = tokio::spawn(async move {
+            // Most nodes are not ephemeral, and those need no timer. A
+            // node that could not be read is given the whole timeout:
+            // whether it is ephemeral is looked at again before it is
+            // removed.
+            let ephemeral = may_be_ephemeral(node, tailnet.store().get_node(node).await);
+            if ephemeral {
+                tokio::time::sleep(timeout).await;
+            }
+            // From here on a new map stream no longer stops this task
+            // halfway. The removal looks once more whether the node has
+            // a stream, but a stream that opens after that look still
+            // loses the node, and is told so like any stream of a
+            // deleted node: to that client the timeout ended just before
+            // it came back.
+            if !tailnet.inactivity_timeout_ended(node, number) || !ephemeral {
+                return;
+            }
+            // Nothing else would remove the node later, so an attempt
+            // abandoned for taking too long is made again.
+            loop {
+                match tailnet.remove_if_ephemeral(node).await {
+                    Err(CoreError::TimedOut) => {}
+                    Err(e) => {
+                        tracing::warn!(node = node.0, error = %e, "removing ephemeral node");
+                        break;
+                    }
+                    Ok(removed) => {
+                        if removed {
+                            tailnet.notify_changed();
                         }
-                        Ok(()) => break,
+                        break;
                     }
                 }
-                tailnet.notify_changed();
-            });
-        } else {
-            self.notify_changed();
+            }
+        });
+        if let Some((_, replaced)) = inactive
+            .timeouts
+            .insert(node, (number, task.abort_handle()))
+        {
+            replaced.abort();
         }
     }
 
-    // TODO(#11): Headscale waits for an inactivity timeout before removing
-    // ephemeral nodes; this removes them as soon as their last stream ends.
-    async fn remove_if_ephemeral(&self, node: NodeId) -> CoreResult<()> {
-        if self.is_online(node) {
-            return Ok(());
+    fn stop_inactivity_timeout(&self, node: NodeId) {
+        let stopped = self
+            .inner
+            .inactive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timeouts
+            .remove(&node);
+        if let Some((_, task)) = stopped {
+            task.abort();
         }
+    }
+
+    /// Forget the timeout numbered `number`, which has run out. Returns
+    /// whether it was still the node's current one.
+    fn inactivity_timeout_ended(&self, node: NodeId, number: u64) -> bool {
+        let mut inactive = self
+            .inner
+            .inactive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match inactive.timeouts.get(&node) {
+            Some((current, _)) if *current == number => {
+                inactive.timeouts.remove(&node);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Remove `node` if it is ephemeral and has no map stream. Returns
+    /// whether it was removed.
+    async fn remove_if_ephemeral(&self, node: NodeId) -> CoreResult<bool> {
         let removed = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             if let Some(n) = tx.get_node(node).await?
                 && n.ephemeral
+                && !self.is_online(node)
             {
                 tx.delete_node(node).await?;
                 return Ok(Some(tx));
@@ -1077,11 +1318,15 @@ impl Tailnet {
             Ok(None)
         })
         .await?;
-        if let Some(tx) = removed {
-            commit_change(tx).await?;
-            tracing::info!(node = node.0, "ephemeral node removed");
-        }
-        Ok(())
+        let Some(tx) = removed else {
+            return Ok(false);
+        };
+        commit_change(tx).await?;
+        tracing::info!(
+            node = node.0,
+            "ephemeral node removed after its inactivity timeout"
+        );
+        Ok(true)
     }
 
     /// The DERP map sent to clients, merged from all configured sources.
@@ -1172,8 +1417,14 @@ impl Tailnet {
     }
 
     /// Whether `text` would be accepted by [`Tailnet::set_policy`].
-    pub fn check_policy(&self, text: &str) -> CoreResult<()> {
-        Ok(self.policy_engine()?.check(&self.ctx(), text)?)
+    pub async fn check_policy(&self, text: &str) -> CoreResult<()> {
+        let engine = self.policy_engine()?;
+        let snapshot = self.snapshot().await?;
+        let view = TailnetView {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        };
+        Ok(engine.check(&self.ctx(), Some(view), text)?)
     }
 
     /// Whether the policy in force lets a node carry `tags`. Without a
@@ -1194,7 +1445,15 @@ impl Tailnet {
     pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
         let engine = self.policy_engine()?;
         let ctx = self.ctx();
-        engine.check(&ctx, text)?;
+        // Judged against the tailnet as it is now. A device that joins
+        // while the policy is being stored is not part of the judgement,
+        // which is the case for every device that joins afterwards too.
+        let snapshot = self.snapshot().await?;
+        let view = TailnetView {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        };
+        engine.check(&ctx, Some(view), text)?;
         // Stored first: if that fails the engine keeps enforcing what the
         // store still holds. Of two changes at once, the engine ends up
         // with the one the store kept, whichever reaches it last.
@@ -1233,9 +1492,20 @@ impl Tailnet {
         // Not committed: the transaction is only there so that the
         // generation, the nodes and the users are of one moment.
         let tx = store.begin().await?;
+        let mut nodes = tx.list_nodes().await?;
+        // An approved route that is never served (see `routes::is_served`)
+        // is no route of the node's to anything built from the snapshot:
+        // the policy engine must not count it either, or the node would
+        // be sent peers and filter rules for an address that is another
+        // node's.
+        let config = &self.inner.config;
+        for node in &mut nodes {
+            node.approved_routes
+                .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
+        }
         let snapshot = Arc::new(Snapshot {
             generation: tx.generation().await?,
-            nodes: tx.list_nodes().await?,
+            nodes,
             users: tx.list_users().await?,
         });
         drop(tx);
@@ -1250,7 +1520,8 @@ impl Tailnet {
     }
 }
 
-/// The users and nodes of the tailnet as of one generation.
+/// The users and nodes of the tailnet as of one generation. A node's
+/// approved routes here are only those that can be served.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) generation: u64,

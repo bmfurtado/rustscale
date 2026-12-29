@@ -34,7 +34,17 @@ impl TailscaleNode {
     /// Like [`start`](Self::start), with extra `NAME=value` environment
     /// variables for `tailscaled`.
     pub fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
-        Self::run(net, hostname, env, &[])
+        Self::run(&[net], hostname, env, &[])
+    }
+
+    /// Like [`start`](Self::start), on every network of `nets` from the
+    /// moment `tailscaled` starts. A network joined later would change
+    /// the client's default route under it; the client then drops its
+    /// connection to the control server and, having just used the Noise
+    /// port, redials on port 443 only, where a test server does not
+    /// listen.
+    pub fn start_on_networks(nets: &[&Network], hostname: &str) -> anyhow::Result<Self> {
+        Self::run(nets, hostname, &[], &[])
     }
 
     /// Like [`start`](Self::start), trusting only the certificate
@@ -44,18 +54,25 @@ impl TailscaleNode {
         let ca_file = ca_file.to_str().context("CA path is not UTF-8")?;
         let mount = format!("{ca_file}:/test-ca.pem:ro");
         Self::run(
-            net,
+            &[net],
             hostname,
             &["SSL_CERT_FILE=/test-ca.pem"],
             &["--volume", &mount],
         )
     }
 
-    fn run(net: &Network, hostname: &str, env: &[&str], docker: &[&str]) -> anyhow::Result<Self> {
+    fn run(
+        nets: &[&Network],
+        hostname: &str,
+        env: &[&str],
+        docker: &[&str],
+    ) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
-        let mut args = vec![
-            "--network",
-            net.name(),
+        let mut args = Vec::new();
+        for net in nets {
+            args.extend_from_slice(&["--network", net.name()]);
+        }
+        args.extend_from_slice(&[
             "--hostname",
             hostname,
             // Lets the client reach a control server running on the host.
@@ -63,7 +80,7 @@ impl TailscaleNode {
             // Test relays speak DERP over plain HTTP.
             "--env",
             "TS_DEBUG_USE_DERP_HTTP=true",
-        ];
+        ]);
         for var in env {
             args.extend_from_slice(&["--env", var]);
         }
@@ -136,6 +153,29 @@ impl TailscaleNode {
                 String::from_utf8_lossy(&out.stderr)
             ),
         })
+    }
+
+    /// `tailscale down`: the client stays logged in but disconnects from
+    /// the tailnet and closes its map stream.
+    pub fn down(&self) -> anyhow::Result<()> {
+        self.container.exec_ok(&["tailscale", "down"]).map(drop)
+    }
+
+    /// `tailscale up` after [`down`](Self::down): the client connects
+    /// again as the node it is logged in as.
+    pub fn reconnect(&self, login_server: &str) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&[
+                "tailscale",
+                "up",
+                "--login-server",
+                login_server,
+                "--hostname",
+                &self.hostname,
+                "--timeout",
+                "30s",
+            ])
+            .map(drop)
     }
 
     /// `tailscale up --force-reauth` with a key: log in anew on a client
@@ -260,6 +300,25 @@ impl TailscaleNode {
         let user = &status["User"][status["Self"]["UserID"].to_string()];
         let text = |field: &str| user[field].as_str().unwrap_or_default().to_owned();
         Ok((text("LoginName"), text("DisplayName")))
+    }
+
+    /// `tailscale set <args>`: change this client's preferences, such as
+    /// `--advertise-routes=10.0.0.0/24` or `--exit-node=100.64.0.1`.
+    pub fn set(&self, args: &[&str]) -> anyhow::Result<()> {
+        let mut cmd = vec!["tailscale", "set"];
+        cmd.extend_from_slice(args);
+        self.container.exec_ok(&cmd).map(drop)
+    }
+
+    /// What `tailscale status --json` says about the peer whose device
+    /// is called `hostname`, which it must list.
+    pub fn known_peer(&self, hostname: &str) -> anyhow::Result<serde_json::Value> {
+        let status = self.status()?;
+        status["Peer"]
+            .as_object()
+            .and_then(|peers| peers.values().find(|p| p["HostName"] == hostname))
+            .cloned()
+            .with_context(|| format!("{} has no peer {hostname}: {status:#}", self.hostname))
     }
 
     /// `tailscale status --json`, parsed.
@@ -410,5 +469,44 @@ impl TailscaleNode {
     pub fn ping(&self, target: &str) -> anyhow::Result<String> {
         self.container
             .exec_ok(&["tailscale", "ping", "-c", "5", target])
+    }
+}
+
+/// A machine that is not on the tailnet: it answers every TCP connection
+/// to one port with a greeting. Tests put it on a network of its own to
+/// stand for a device behind a subnet router.
+#[derive(Debug)]
+pub struct GreetingHost {
+    container: Container,
+    port: u16,
+}
+
+impl GreetingHost {
+    pub fn start(net: &Network, port: u16, greeting: &str) -> anyhow::Result<Self> {
+        // The Tailscale image is already there and has `nc`.
+        let image = format!("tailscale/tailscale:{}", tailscale_version());
+        let script = format!("while true; do echo {greeting} | nc -l -p {port}; done");
+        let container = Container::run(
+            unique_name("host"),
+            &[
+                "--network",
+                net.name(),
+                "--entrypoint",
+                "sh",
+                &image,
+                "-c",
+                &script,
+            ],
+        )?;
+        Ok(Self { container, port })
+    }
+
+    /// The host's address on `net`, which it was started on.
+    pub fn ip_on(&self, net: &Network) -> anyhow::Result<String> {
+        self.container.ip_on(net)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 }

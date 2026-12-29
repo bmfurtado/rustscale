@@ -26,6 +26,7 @@ pub struct NewNode {
     pub ephemeral: bool,
     pub created_at: SystemTime,
     pub key_expiry: Option<SystemTime>,
+    pub approved_routes: Vec<rustscale_types::IpNet>,
 }
 
 /// Fields needed to create a pre-auth key; the store assigns the id.

@@ -47,10 +47,9 @@ impl Snapshot {
                         .into_iter()
                         .chain(node.ipv6.map(IpAddr::V6))
                         .collect(),
-                    // TODO(#19): approved subnet and exit routes, once
-                    // nodes can advertise them. Until then a grant with
-                    // `via` finds no router and gives no access (#60).
-                    approved_routes: Vec::new(),
+                    // Only what the node both advertises and is approved
+                    // for: an approval alone forwards nothing.
+                    approved_routes: node.routes(),
                 })
                 .collect(),
         }
@@ -145,8 +144,31 @@ impl PolicyEngine for AclPolicyEngine {
         "acl"
     }
 
-    fn check(&self, _ctx: &Ctx, text: &str) -> PluginResult<()> {
-        parse(text).map(drop)
+    fn check(&self, _ctx: &Ctx, view: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
+        let policy = parse(text)?;
+        let failed = |e: crate::TestsFailed| PluginError::Invalid(e.to_string());
+        match view {
+            Some(view) => {
+                let snapshot = Snapshot::of(view);
+                policy
+                    .run_tests(Tailnet {
+                        users: &snapshot.users,
+                        nodes: &snapshot.nodes,
+                    })
+                    .map_err(failed)
+            }
+            // Away from a server the tests run in a tailnet made up from
+            // the policy itself.
+            None => {
+                let (users, nodes) = policy.stand_in_tailnet();
+                policy
+                    .run_tests(Tailnet {
+                        users: &users,
+                        nodes: &nodes,
+                    })
+                    .map_err(failed)
+            }
+        }
     }
 
     fn set_policy(&self, _ctx: &Ctx, text: Option<&str>) -> PluginResult<()> {
@@ -257,6 +279,7 @@ mod tests {
             ephemeral: false,
             created_at: SystemTime::UNIX_EPOCH,
             key_expiry: None,
+            approved_routes: Vec::new(),
         }
     }
 
@@ -516,7 +539,7 @@ mod tests {
             r#"{"grants": [{}]}"#,
         ] {
             assert!(matches!(
-                engine.check(&ctx(), bad),
+                engine.check(&ctx(), None, bad),
                 Err(PluginError::Invalid(_))
             ));
             assert!(matches!(
@@ -525,6 +548,6 @@ mod tests {
             ));
             assert_eq!(peers(&engine, view, 3), [1], "{bad}");
         }
-        assert!(engine.check(&ctx(), POLICY).is_ok());
+        assert!(engine.check(&ctx(), None, POLICY).is_ok());
     }
 }

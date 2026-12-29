@@ -45,8 +45,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   Once a policy is set, only what it accepts is allowed, whatever the
   option says; a policy without `acls` allows nothing.
 - **A policy that cannot be enforced in full is refused.** The engine
-  handles `acls`, `grants`, `groups`, `hosts` and `tagOwners`. A policy
-  with a non-empty `ssh`, `tests`, `nodeAttrs`, `postures` or similar
+  handles `acls`, `grants`, `groups`, `hosts`, `tagOwners` and `tests`. A
+  policy with a non-empty `ssh`, `nodeAttrs`, `postures` or similar
   section is rejected by name, because ignoring a section would leave the
   operator with rules that silently do nothing. `autoApprovers` is the
   exception: it is validated and stored but approves nothing until nodes
@@ -115,15 +115,40 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   `tailscale.com/` are refused except the ones Tailscale lets a policy
   hand out. Everything else under that domain is the control plane's to
   give.
-- **`via` is compiled, not yet served.** The routers a grant names get
-  the rules for the destinations their routes cover and see the grant's
-  sources. On a running server no node has routes yet (#19), so such a
-  grant gives no access for now; it is accepted rather than refused
-  because it cannot widen access. Steering the sources to the named
-  routers' routes is #60.
+- **`via` is compiled, not yet steered.** The routers a grant names get
+  the rules for the destinations their approved routes cover and see
+  the grant's sources. A source is not yet steered to the named router:
+  where another router serves the same subnet and was chosen for it,
+  the source's traffic goes there and is dropped, so such a grant can
+  fall short of the access it gives but cannot widen it. Steering the
+  sources to the named routers' routes is #60.
 - **`user:*@domain`** names every user whose e-mail address is in that
   domain, as a source or destination. It is refused as a group member,
   as on Tailscale.
+
+## The policy's own tests
+
+- **A policy that fails its `tests` is refused**, by `policy set` and
+  `policy check`, with one line for every expectation that does not hold,
+  in Tailscale's words. All 72 of Headscale's captures of Tailscale's
+  answers are replayed; the one that also has `sshTests` waits for SSH.
+- **Decided as Headscale decides them**: on the rules every device is
+  offered, so `autogroup:self` and `via` access cannot be tested. An
+  `accept` needs every source device to reach every destination device.
+  A `deny` holds unless the whole source gets through. One departure: a
+  test without `proto` is about TCP only, the protocol Tailscale names in
+  its answer, where Headscale lets UDP or ICMP access satisfy it too.
+- **Run when a policy is submitted, not afterwards.** The tests are
+  judged against the users and devices of that moment. A stored policy is
+  not tested again at startup or when devices come and go: a server that
+  stopped enforcing or starting because a device was removed would be
+  worse than a stale test.
+- **`policy check` needs no server**, so there it runs the tests in a
+  made-up tailnet with one device for every user and tag the policy
+  names, as Headscale does. It can pass a test that the real tailnet
+  fails; `policy set` is the judgement that counts.
+- `PolicyEngine::check` takes the tailnet (`Option<TailnetView>`, `None`
+  away from a server) for this.
 
 ## Changes to the plugin traits
 
