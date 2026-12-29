@@ -405,9 +405,22 @@ fn dns_records(source: &str, list: &[ExtraRecord]) -> anyhow::Result<Vec<DnsReco
 }
 
 /// The records in the text of an extra records file: a JSON array of
-/// `{"name": ..., "type": ..., "value": ...}`, the form Headscale reads.
+/// `{"name": ..., "type": ..., "value": ...}`, read as Headscale reads
+/// it. Headscale decodes the file with Go's JSON decoder, which matches
+/// a key whatever its case and skips keys it does not know, so a file
+/// written by a Go program as `{"Name": ..., "Type": ..., "Value": ...}`
+/// is the same records, and so it is here.
 pub fn extra_records_from_json(text: &str) -> anyhow::Result<Vec<DnsRecord>> {
-    let list: Vec<ExtraRecord> = serde_json::from_str(text)?;
+    let objects: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(text)?;
+    let mut list = Vec::with_capacity(objects.len());
+    for object in objects {
+        let known: serde_json::Map<_, _> = object
+            .into_iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), value))
+            .filter(|(key, _)| matches!(key.as_str(), "name" | "type" | "value"))
+            .collect();
+        list.push(serde_json::from_value::<ExtraRecord>(known.into())?);
+    }
     dns_records("the file", &list)
 }
 
@@ -1091,6 +1104,18 @@ mod tests {
         );
         assert_eq!(extra_records_from_json("[]").unwrap(), []);
 
+        // Keys as a Go program writes them, and keys Headscale's decoder
+        // would skip, give the same records.
+        let from_go = extra_records_from_json(
+            r#"[
+                {"Name": "grafana.ts.example.com", "Type": "A", "Value": "100.64.0.9"},
+                {"NAME": "grafana.ts.example.com", "TYPE": "AAAA", "value": "fd7a:115c:a1e0::9"},
+                {"name": "wiki.example.com", "value": "10.2.2.2", "comment": "the wiki"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(from_go, records);
+
         // Held to the same rules as records in the config, and a file
         // caught half-written is not an empty list.
         for (bad, why) in [
@@ -1100,6 +1125,8 @@ mod tests {
                 "EOF",
             ),
             (r#"{"a.example.com": "100.64.0.9"}"#, "invalid type"),
+            (r#"[{"name": "a.example.com"}]"#, "missing field `value`"),
+            (r#"[{"Value": "100.64.0.9"}]"#, "missing field `name`"),
             (
                 r#"[{"name": "A.example.com", "value": "100.64.0.9"}]"#,
                 "not a domain name",

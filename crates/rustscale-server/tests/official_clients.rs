@@ -893,6 +893,67 @@ fn clients_answer_records_from_a_file_and_follow_its_changes() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn clients_report_the_same_records_from_a_file_as_under_headscale() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    // One file for both servers, with keys in the case Headscale's
+    // documentation uses, in the case a Go program writes, and with a
+    // key neither server knows.
+    let records = r#"[
+        {"name": "grafana.ts.test", "type": "A", "value": "100.64.0.9"},
+        {"Name": "grafana.ts.test", "Type": "AAAA", "Value": "fd7a:115c:a1e0::9"},
+        {"name": "wiki.elsewhere.test", "type": "A", "value": "10.2.2.2", "note": "wiki"}
+    ]"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.json");
+    std::fs::write(&path, records).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "[dns]\nbase_domain = \"ts.test\"\nextra_records_path = {path:?}\n{}",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &[]).unwrap();
+    let headscale = Headscale::start_with_extra_records_file(&net, records).unwrap();
+    let hs_user = headscale.create_user("alice").unwrap();
+    let hs_key = headscale.create_auth_key(hs_user).unwrap();
+
+    let our_node = TailscaleNode::start(&net, "box").unwrap();
+    let their_node = TailscaleNode::start(&net, "box").unwrap();
+    join(&server, &our_node, &key);
+    let up = their_node
+        .up(&headscale.login_server(), &hs_key, Duration::from_secs(60))
+        .unwrap();
+    assert!(up.success, "{}\n{}", up.output, headscale.logs());
+
+    // Headscale keeps a file's records as a set and sends them in no
+    // particular order; rustscale sends them in the file's order. The
+    // records are compared whatever their order.
+    let dns_status = |node: &TailscaleNode| {
+        let mut status = node.dns_status().unwrap();
+        if let Some(records) = status["ExtraRecords"].as_array_mut() {
+            records.sort_by_key(|record| record.to_string());
+        }
+        status
+    };
+    let (our_dns, their_dns) = (dns_status(&our_node), dns_status(&their_node));
+    assert_eq!(our_dns, their_dns);
+    // All three records arrived, rather than neither client having any.
+    assert_eq!(
+        our_dns["ExtraRecords"].as_array().map(Vec::len),
+        Some(3),
+        "{our_dns:#}"
+    );
+    for node in [&our_node, &their_node] {
+        assert_eq!(node.resolve("grafana.ts.test").unwrap(), ["100.64.0.9"]);
+        assert_eq!(node.resolve("wiki.elsewhere.test").unwrap(), ["10.2.2.2"]);
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();

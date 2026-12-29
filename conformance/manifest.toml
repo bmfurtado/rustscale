@@ -467,6 +467,7 @@ description = "Extra DNS records"
 status = "partial"
 tests = [
     "rustscale-server::clients_answer_records_from_a_file_and_follow_its_changes",
+    "rustscale-server::clients_report_the_same_records_from_a_file_as_under_headscale",
     "rustscale-server::clients_follow_an_extra_records_file_as_it_changes",
     "rustscale-server::an_extra_records_file_that_cannot_be_used_stops_the_start",
     "rustscale-server::an_extra_records_file_holds_headscales_json",
