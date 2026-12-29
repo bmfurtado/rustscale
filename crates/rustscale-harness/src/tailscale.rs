@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,7 @@ impl TailscaleNode {
     /// Like [`start`](Self::start), with extra `NAME=value` environment
     /// variables for `tailscaled`.
     pub fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
-        Self::start_on(&[net], hostname, env)
+        Self::run(&[net], hostname, env, &[])
     }
 
     /// Like [`start`](Self::start), on every network of `nets` from the
@@ -43,10 +44,29 @@ impl TailscaleNode {
     /// port, redials on port 443 only, where a test server does not
     /// listen.
     pub fn start_on_networks(nets: &[&Network], hostname: &str) -> anyhow::Result<Self> {
-        Self::start_on(nets, hostname, &[])
+        Self::run(nets, hostname, &[], &[])
     }
 
-    fn start_on(nets: &[&Network], hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
+    /// Like [`start`](Self::start), trusting only the certificate
+    /// authorities in the PEM file `ca_file` for HTTPS, as a machine with
+    /// that file as its system roots would.
+    pub fn start_trusting(net: &Network, hostname: &str, ca_file: &Path) -> anyhow::Result<Self> {
+        let ca_file = ca_file.to_str().context("CA path is not UTF-8")?;
+        let mount = format!("{ca_file}:/test-ca.pem:ro");
+        Self::run(
+            &[net],
+            hostname,
+            &["SSL_CERT_FILE=/test-ca.pem"],
+            &["--volume", &mount],
+        )
+    }
+
+    fn run(
+        nets: &[&Network],
+        hostname: &str,
+        env: &[&str],
+        docker: &[&str],
+    ) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
         let mut args = Vec::new();
         for net in nets {
@@ -64,6 +84,7 @@ impl TailscaleNode {
         for var in env {
             args.extend_from_slice(&["--env", var]);
         }
+        args.extend_from_slice(docker);
         args.extend_from_slice(&[
             "--entrypoint",
             "tailscaled",

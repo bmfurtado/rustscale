@@ -156,9 +156,8 @@ pub struct Node {
     pub created_at: SystemTime,
     /// When the node key expires; `None` means it never does.
     pub key_expiry: Option<SystemTime>,
-    /// Routes this node has been approved to serve, by an administrator
-    /// or by the policy's `autoApprovers`, whether or not it advertises
-    /// them now. Sorted, without duplicates. An approval only has an
+    /// Routes an administrator has approved this node to serve, whether
+    /// or not it advertises them now. Sorted, without duplicates. An approval only has an
     /// effect while the node advertises the route; see [`Node::routes`].
     #[serde(default)]
     pub approved_routes: Vec<IpNet>,
