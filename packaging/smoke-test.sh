@@ -70,10 +70,8 @@ docker rm "$name" >/dev/null
 
 echo "== its state survives a restart"
 start
-# Read to the end before searching: a search that stops at the first match
-# closes the pipe while the listing is still being written, which fails
-# the pipeline now and then.
-users=$(docker exec "$name" rustscale --output json users list)
-grep -q '"smoke"' <<<"$users"
+# Not `grep -q`: it stops reading at the first match, and under pipefail
+# the listing then fails the script when it is still writing.
+docker exec "$name" rustscale --output json users list | grep '"smoke"' >/dev/null
 
 echo "ok"

@@ -110,6 +110,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         dns: config.dns.settings()?,
         client_log_upload: config.logtail.enabled,
         operation_timeout: config.operation_timeout,
+        ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -118,6 +119,12 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         "loading the stored policy (replace it with `rustscale policy set` \
          using a version of rustscale that accepts it)",
     )?;
+    // Ephemeral nodes left over from before the restart get the same
+    // time to come back as ones that disconnect now.
+    tailnet
+        .remove_inactive_ephemeral_nodes()
+        .await
+        .context("reading the stored nodes")?;
     #[cfg(feature = "derp-url")]
     if let Some(source) = fetched {
         let tailnet = tailnet.clone();
