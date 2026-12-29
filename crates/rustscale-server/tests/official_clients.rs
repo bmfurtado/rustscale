@@ -6,7 +6,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    DerpRelay, Headscale, Network, RustscaleProcess, TailscaleNode, require_docker,
+    DerpRelay, Headscale, LogSink, Nameserver, Network, RustscaleProcess, TailscaleNode,
+    require_docker,
 };
 
 /// A network with a relay on it, and a rustscale server announcing that relay.
@@ -75,6 +76,43 @@ fn two_nodes_register_with_preauth_key_and_ping() {
     assert_eq!(names, ["node-a", "node-b"]);
     assert!(nodes.iter().all(|n| n["online"] == true), "{nodes:?}");
     assert!(nodes.iter().all(|n| n["user"] == "alice"), "{nodes:?}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_register_and_ping_through_a_server_serving_https_itself() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    assert!(server.login_server().starts_with("https://"));
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    // A client that does not know the server's certificate authority
+    // refuses to talk to it, so the ones below do check the certificate.
+    let stranger = TailscaleNode::start(&net, "stranger").unwrap();
+    let up = stranger
+        .up(&server.login_server(), &key, Duration::from_secs(20))
+        .unwrap();
+    assert!(!up.success, "{}", up.output);
+    assert!(server.nodes().unwrap().is_empty());
+
+    let ca = server.ca_file().unwrap();
+    let a = TailscaleNode::start_trusting(&net, "node-a", ca).unwrap();
+    let b = TailscaleNode::start_trusting(&net, "node-b", ca).unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let out = a
+        .ping(&b.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 2, "{nodes:?}");
+    assert!(nodes.iter().all(|n| n["online"] == true), "{nodes:?}");
 }
 
 #[test]
@@ -156,6 +194,150 @@ fn invalid_and_spent_keys_are_rejected() {
     let nodes = server.nodes().unwrap();
     assert_eq!(nodes.len(), 1, "{nodes:?}");
     assert_eq!(nodes[0]["hostname"], "node-a");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn expired_and_deleted_keys_register_nothing_more() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let to_expire = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let to_delete = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    let c = TailscaleNode::start(&net, "node-c").unwrap();
+    let d = TailscaleNode::start(&net, "node-d").unwrap();
+    join(&server, &a, &to_expire);
+    join(&server, &b, &to_delete);
+
+    let keys = server.admin(&["preauthkeys", "list"]).unwrap();
+    let id_of = |key: &str| {
+        let listed = keys.as_array().unwrap().iter();
+        let prefix = key.trim_start_matches("rskey-auth-").split('-').next();
+        let found = listed.clone().find(|k| k["prefix"].as_str() == prefix);
+        found.unwrap()["id"].to_string()
+    };
+    server
+        .admin(&["preauthkeys", "expire", "--id", &id_of(&to_expire)])
+        .unwrap();
+    server
+        .admin(&["preauthkeys", "delete", "--id", &id_of(&to_delete)])
+        .unwrap();
+
+    for (node, key) in [(&c, &to_expire), (&d, &to_delete)] {
+        let up = node
+            .up(&server.login_server(), key, Duration::from_secs(15))
+            .unwrap();
+        assert!(
+            !up.success,
+            "{} joined with a key that was withdrawn: {}",
+            node.hostname(),
+            up.output
+        );
+    }
+    let left = server.admin(&["preauthkeys", "list"]).unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
+
+    // The nodes the keys registered before are still on the tailnet.
+    let nodes = server.nodes().unwrap();
+    let names: Vec<_> = nodes.iter().map(|n| n["hostname"].clone()).collect();
+    assert_eq!(names, ["node-a", "node-b"], "{nodes:?}");
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = a.ping(&b.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
+}
+
+/// The login names `node` shows for itself and for its peers, sorted.
+fn login_names(node: &TailscaleNode) -> Vec<String> {
+    let status = node.status().unwrap();
+    let users = status["User"].as_object().cloned().unwrap_or_default();
+    let mut names: Vec<String> = users
+        .values()
+        .filter_map(|user| user["LoginName"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &server.create_auth_key("alice", &[]).unwrap());
+    join(&server, &b, &server.create_auth_key("bob", &[]).unwrap());
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    assert_eq!(a.account().unwrap().0, "alice");
+    assert_eq!(login_names(&b), ["alice", "bob"]);
+
+    // Connected clients learn the new name, the user's own and its peers.
+    let renamed = server
+        .admin(&["users", "rename", "--name", "alice", "--new-name", "alicia"])
+        .unwrap();
+    assert_eq!(renamed["name"], "alicia");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.account().unwrap().0 != "alicia" || login_names(&b) != ["alicia", "bob"] {
+        assert!(
+            Instant::now() < deadline,
+            "clients still show the old name: {:?} and {:?}",
+            a.account().unwrap(),
+            login_names(&b)
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let nodes = server.nodes().unwrap();
+    let owners: Vec<_> = nodes.iter().map(|n| n["user"].clone()).collect();
+    assert_eq!(owners, ["alicia", "bob"], "{nodes:?}");
+    let out = a.ping(&b.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
+
+    // Not without a yes, and not while the user has a node.
+    server.create_auth_key("bob", &["--reusable"]).unwrap();
+    let unconfirmed = server
+        .admin(&["users", "destroy", "--name", "bob"])
+        .unwrap_err();
+    assert!(
+        unconfirmed.to_string().contains("not confirmed"),
+        "{unconfirmed}"
+    );
+    let refused = server
+        .admin(&["users", "destroy", "--name", "bob", "--force"])
+        .unwrap_err();
+    assert!(refused.to_string().contains("1 node"), "{refused}");
+    assert_eq!(server.users().unwrap().len(), 2);
+    assert_eq!(login_names(&a), ["alicia", "bob"]);
+
+    let node_b = nodes.iter().find(|n| n["hostname"] == "node-b").unwrap();
+    server
+        .admin(&["nodes", "delete", &node_b["id"].to_string()])
+        .unwrap();
+    server
+        .admin(&["users", "destroy", "--name", "bob", "--force"])
+        .unwrap();
+    let users = server.users().unwrap();
+    let names: Vec<_> = users.iter().map(|u| u["name"].clone()).collect();
+    assert_eq!(names, ["alicia"], "{users:?}");
+    // Bob's key went with bob.
+    let keys = server.admin(&["preauthkeys", "list"]).unwrap();
+    let key_owners: Vec<_> = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| &k["user"])
+        .collect();
+    assert_eq!(key_owners, ["alicia"], "{keys}");
+
+    // The node left over stays connected, alone.
+    a.wait_for_peer_names(&[], Duration::from_secs(30)).unwrap();
+    assert_eq!(a.backend_state().unwrap(), "Running");
+    assert_eq!(a.account().unwrap().0, "alicia");
 }
 
 #[test]
@@ -364,6 +546,109 @@ fn the_policy_decides_who_reaches_what() {
         .set_policy(r#"{"tagOwners": {"tag:web": ["alice@"]}, "acls": []}"#)
         .unwrap();
     laptop.wait_for_peer_names(&[], wait).unwrap();
+    web.wait_for_peer_names(&[], wait).unwrap();
+    assert!(reach(&laptop, 8080).is_err());
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn grants_open_ports_and_hand_out_capabilities() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let phone = TailscaleNode::start(&net, "phone").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &phone, &bob);
+    join(&server, &web, &tagged);
+    let web_ip = web.ipv4().unwrap();
+    let laptop_ip = laptop.ipv4().unwrap();
+    let phone_ip = phone.ipv4().unwrap();
+    web.serve_greeting(8080, "open").unwrap();
+    web.serve_greeting(9090, "closed").unwrap();
+    let wait = Duration::from_secs(30);
+    let reach = |from: &TailscaleNode, port: u16| {
+        from.read_greeting(&web_ip, port, Duration::from_secs(10))
+    };
+    let context = || {
+        format!(
+            "Server log:\n{}\nweb log:\n{}",
+            server.logs(),
+            web.container().logs()
+        )
+    };
+
+    // Alice may use one port of the web server and is a reader of the
+    // application on it. Bob holds a capability there but may not connect.
+    server
+        .set_policy(
+            r#"{
+            "tagOwners": {"tag:web": ["alice@"]},
+            "grants": [
+                {"src": ["alice@"], "dst": ["tag:web"], "ip": ["tcp:8080"],
+                 "app": {"example.com/cap/notes": [{"role": "reader"}]}},
+                {"src": ["bob@"], "dst": ["tag:web"],
+                 "app": {"example.com/cap/audit": [{}]}},
+            ],
+        }"#,
+        )
+        .unwrap();
+
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    phone.wait_for_peer_names(&["web"], wait).unwrap();
+    web.wait_for_peer_names(&["laptop", "phone"], wait)
+        .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+
+    assert_eq!(
+        reach(&laptop, 8080).unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        "open"
+    );
+    let other_port = reach(&laptop, 9090);
+    assert!(other_port.is_err(), "laptop reached 9090: {other_port:?}");
+    let no_ports = reach(&phone, 8080);
+    assert!(no_ports.is_err(), "phone reached 8080: {no_ports:?}");
+
+    // The web server's own client reports who holds what, which is how an
+    // application on it finds out.
+    let caps = |ip: &str| web.whois(ip).unwrap()["CapMap"].clone();
+    assert_eq!(
+        caps(&laptop_ip)["example.com/cap/notes"],
+        serde_json::json!([{"role": "reader"}]),
+        "{}",
+        caps(&laptop_ip)
+    );
+    assert!(caps(&laptop_ip).get("example.com/cap/audit").is_none());
+    assert_eq!(
+        caps(&phone_ip)["example.com/cap/audit"],
+        serde_json::json!([{}]),
+        "{}",
+        caps(&phone_ip)
+    );
+    assert!(caps(&phone_ip).get("example.com/cap/notes").is_none());
+
+    // A grant that cannot be enforced as written is refused, and the
+    // policy in force stays.
+    let err = server
+        .set_policy(r#"{"grants": [{"src": ["*"], "dst": ["*"]}]}"#)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ip and app can not both be empty"),
+        "{err}"
+    );
+    assert_eq!(reach(&laptop, 8080).unwrap(), "open");
+
+    // Taking the grants away takes the access and the capabilities.
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": ["alice@"]}, "grants": []}"#)
+        .unwrap();
     web.wait_for_peer_names(&[], wait).unwrap();
     assert!(reach(&laptop, 8080).is_err());
 }
@@ -599,6 +884,201 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    // Two nameservers that disagree about one name, so that the answer
+    // shows which of them was asked.
+    let everything = Nameserver::start(
+        &net,
+        &[
+            ("www.example.test", "10.1.1.1"),
+            ("db.corp.test", "10.6.6.6"),
+        ],
+    )
+    .unwrap();
+    let corp = Nameserver::start(&net, &[("db.corp.test", "10.9.8.7")]).unwrap();
+    let dns = format!(
+        r#"
+        [dns]
+        search_domains = ["corp.test"]
+        extra_records = [
+            {{ name = "grafana.rustscale.internal", type = "A", value = "100.64.0.9" }},
+            {{ name = "wiki.elsewhere.test", value = "10.2.2.2" }},
+        ]
+        [dns.nameservers]
+        global = ["{}"]
+        [dns.nameservers.split]
+        "corp.test" = ["{}"]
+        "#,
+        everything.ip(),
+        corp.ip(),
+    );
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!("{dns}\n{}", relay.rustscale_config());
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &key);
+    join(&server, &web, &key);
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    // The client reports each setting as the server's.
+    let status = laptop.dns_status().unwrap();
+    assert_eq!(
+        status["Resolvers"],
+        serde_json::json!([{"Addr": everything.ip().to_string()}]),
+        "{status:#}"
+    );
+    assert_eq!(
+        status["SplitDNSRoutes"]["corp.test"],
+        serde_json::json!([{"Addr": corp.ip().to_string()}]),
+        "{status:#}"
+    );
+    // The report lists search domains in its own order.
+    let mut search: Vec<&str> = status["SearchDomains"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{status:#}"))
+        .iter()
+        .filter_map(|d| d.as_str())
+        .collect();
+    search.sort_unstable();
+    assert_eq!(search, ["corp.test", "rustscale.internal"], "{status:#}");
+
+    let resolve = |name: &str| {
+        laptop.resolve(name).unwrap_or_else(|e| {
+            panic!(
+                "{e}\nServer log:\n{}\nNameservers:\n{}\n{}",
+                server.logs(),
+                everything.logs(),
+                corp.logs()
+            )
+        })
+    };
+    // A name under the split domain is asked at that domain's
+    // nameserver, any other at the global one.
+    assert_eq!(resolve("db.corp.test"), ["10.9.8.7"]);
+    assert_eq!(resolve("www.example.test"), ["10.1.1.1"]);
+    // Extra records are answered by the client itself, under the base
+    // domain and outside it, and peers still resolve by name.
+    assert_eq!(resolve("grafana.rustscale.internal"), ["100.64.0.9"]);
+    assert_eq!(resolve("wiki.elsewhere.test"), ["10.2.2.2"]);
+    assert_eq!(
+        resolve("web.rustscale.internal"),
+        [web.ipv4().unwrap().as_str()]
+    );
+
+    // A device that calls itself what a record is called does not get
+    // the record's name, and so none of what is sent to it.
+    let impostor = TailscaleNode::start(&net, "grafana").unwrap();
+    join(&server, &impostor, &key);
+    laptop.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    assert_eq!(
+        impostor.status().unwrap()["Self"]["DNSName"],
+        "grafana-1.rustscale.internal."
+    );
+    assert_eq!(resolve("grafana.rustscale.internal"), ["100.64.0.9"]);
+    assert_eq!(
+        resolve("grafana-1.rustscale.internal"),
+        [impostor.ipv4().unwrap().as_str()]
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    // Once with nameservers that replace the device's own, once with
+    // nameservers that only stand in for missing ones.
+    for override_local_dns in [true, false] {
+        let ours = format!(
+            r#"
+            [dns]
+            base_domain = "ts.test"
+            override_local_dns = {override_local_dns}
+            search_domains = ["corp.test", "lab.test"]
+            extra_records = [
+                {{ name = "grafana.ts.test", type = "A", value = "100.64.0.9" }},
+                {{ name = "grafana.ts.test", type = "AAAA", value = "fd7a:115c:a1e0::9" }},
+                {{ name = "wiki.elsewhere.test", type = "A", value = "10.2.2.2" }},
+            ]
+            [dns.nameservers]
+            global = ["192.0.2.53", "2001:db8::53", "https://dns.example.test/dns-query"]
+            [dns.nameservers.split]
+            "corp.test" = ["192.0.2.54", "192.0.2.55"]
+            "lab.test" = ["https://dns.example.test/lab"]
+            "#
+        );
+        let theirs = format!(
+            r#"  override_local_dns: {override_local_dns}
+  nameservers:
+    global: [192.0.2.53, "2001:db8::53", "https://dns.example.test/dns-query"]
+    split:
+      corp.test: [192.0.2.54, 192.0.2.55]
+      lab.test: ["https://dns.example.test/lab"]
+  search_domains: [corp.test, lab.test]
+  extra_records:
+    - {{ name: grafana.ts.test, type: A, value: 100.64.0.9 }}
+    - {{ name: grafana.ts.test, type: AAAA, value: "fd7a:115c:a1e0::9" }}
+    - {{ name: wiki.elsewhere.test, type: A, value: 10.2.2.2 }}
+"#
+        );
+        let config = format!("{ours}\n{}", relay.rustscale_config());
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        let key = server.create_auth_key("alice", &[]).unwrap();
+        let headscale = Headscale::start_with_dns(&net, &theirs).unwrap();
+        let hs_user = headscale.create_user("alice").unwrap();
+        let hs_key = headscale.create_auth_key(hs_user).unwrap();
+
+        let our_node = TailscaleNode::start(&net, "box").unwrap();
+        let their_node = TailscaleNode::start(&net, "box").unwrap();
+        join(&server, &our_node, &key);
+        let up = their_node
+            .up(&headscale.login_server(), &hs_key, Duration::from_secs(60))
+            .unwrap();
+        assert!(up.success, "{}\n{}", up.output, headscale.logs());
+
+        let (our_dns, their_dns) = (
+            our_node.dns_status().unwrap(),
+            their_node.dns_status().unwrap(),
+        );
+        assert_eq!(
+            our_dns, their_dns,
+            "override_local_dns = {override_local_dns}"
+        );
+        // The comparison is of settings that arrived, not of two
+        // clients that were both told nothing.
+        let nameservers = if override_local_dns {
+            "Resolvers"
+        } else {
+            "FallbackResolvers"
+        };
+        assert_eq!(
+            our_dns[nameservers].as_array().map(Vec::len),
+            Some(3),
+            "{our_dns:#}"
+        );
+        assert_eq!(
+            our_dns["ExtraRecords"].as_array().map(Vec::len),
+            Some(3),
+            "{our_dns:#}"
+        );
+        for node in [&our_node, &their_node] {
+            assert_eq!(node.resolve("grafana.ts.test").unwrap(), ["100.64.0.9"]);
+            assert_eq!(node.resolve("wiki.elsewhere.test").unwrap(), ["10.2.2.2"]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn keys_for_tags_the_policy_does_not_define_register_nothing() {
     require_docker!();
     let (net, _relay, server) = setup();
@@ -737,6 +1217,175 @@ fn a_key_carries_a_tag_only_while_its_creator_may_apply_it() {
     assert_eq!(registered, [("first", web.clone()), ("third", web)]);
 }
 
+/// A node as a control server's administrator sees it listed.
+#[derive(Debug, Clone)]
+struct Listed {
+    hostname: String,
+    id: u64,
+    ipv4: String,
+    /// Its key has expired.
+    expired: bool,
+}
+
+/// A control server as the scenario below drives it: rustscale or the
+/// reference Headscale.
+struct Control<'a> {
+    login_server: String,
+    /// A reusable pre-auth key.
+    key: String,
+    nodes: Box<dyn Fn() -> Vec<Listed> + 'a>,
+    /// The administrator's `nodes expire`.
+    expire: Box<dyn Fn(u64) + 'a>,
+    logs: Box<dyn Fn() -> String + 'a>,
+}
+
+impl Control<'_> {
+    fn node(&self, hostname: &str) -> Listed {
+        let nodes = (self.nodes)();
+        let found = nodes.iter().find(|node| node.hostname == hostname);
+        found
+            .unwrap_or_else(|| panic!("no {hostname} in {nodes:?}"))
+            .clone()
+    }
+
+    fn join(&self, node: &TailscaleNode) {
+        let up = node
+            .up(&self.login_server, &self.key, Duration::from_secs(60))
+            .unwrap();
+        assert!(up.success, "{}\nServer log:\n{}", up.output, (self.logs)());
+    }
+}
+
+fn rustscale_nodes(server: &RustscaleProcess) -> Vec<Listed> {
+    let listed = |node: &serde_json::Value| {
+        Some(Listed {
+            hostname: node["hostname"].as_str()?.to_owned(),
+            id: node["id"].as_u64()?,
+            ipv4: node["ipv4"].as_str()?.to_owned(),
+            expired: node["expired"].as_bool()?,
+        })
+    };
+    let nodes = server.nodes().unwrap();
+    nodes
+        .iter()
+        .map(|node| listed(node).unwrap_or_else(|| panic!("{node:#}")))
+        .collect()
+}
+
+fn headscale_nodes(hs: &Headscale) -> Vec<Listed> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let listed = |node: &serde_json::Value| {
+        // A node that never expires has no expiry, or the year 1.
+        let expiry = node["expiry"]["seconds"].as_i64();
+        Some(Listed {
+            hostname: node["name"].as_str()?.to_owned(),
+            id: node["id"].as_u64()?,
+            ipv4: node["ip_addresses"][0].as_str()?.to_owned(),
+            expired: expiry.is_some_and(|at| at > 0 && at.unsigned_abs() <= now),
+        })
+    };
+    let nodes = hs.nodes().unwrap();
+    nodes
+        .iter()
+        .map(|node| listed(node).unwrap_or_else(|| panic!("{node:#}")))
+        .collect()
+}
+
+/// Wait until `observer` no longer lists `hostname` as a peer it can
+/// use: gone from its list, or listed as expired. Says which.
+fn wait_cut_off(observer: &TailscaleNode, hostname: &str, logs: &dyn Fn() -> String) -> String {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        match observer.peer(hostname).unwrap() {
+            None => return "not listed".into(),
+            Some(peer) if peer["Expired"] == true => return "listed as expired".into(),
+            Some(peer) => assert!(
+                Instant::now() < deadline,
+                "{} still lists {hostname}: {peer:#}\nServer log:\n{}",
+                observer.hostname(),
+                logs()
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// A user logs a node out, an administrator expires another, and both
+/// log in again. Returns what could be observed, for comparing servers.
+fn log_out_expire_and_return(net: &Network, control: &Control<'_>) -> serde_json::Value {
+    let logs = &control.logs;
+    let a = TailscaleNode::start(net, "node-a").unwrap();
+    let b = TailscaleNode::start(net, "node-b").unwrap();
+    let c = TailscaleNode::start(net, "node-c").unwrap();
+    for node in [&a, &b, &c] {
+        control.join(node);
+    }
+    let joined = Instant::now();
+    c.wait_for_peers(2, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let (a_first, b_first) = (control.node("node-a"), control.node("node-b"));
+    assert!(
+        !a_first.expired && !b_first.expired,
+        "{a_first:?} {b_first:?}"
+    );
+
+    // The user of node-b logs out. The node stays, expired, and the
+    // others are cut off from it.
+    b.logout().unwrap();
+    b.wait_for_state("NeedsLogin", Duration::from_secs(30))
+        .unwrap();
+    let after_logout = wait_cut_off(&c, "node-b", logs);
+    let b_logged_out = control.node("node-b");
+
+    // An administrator expires node-a: its client is told at once and
+    // asks to log in.
+    (control.expire)(a_first.id);
+    a.wait_for_state("NeedsLogin", Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let after_expire = wait_cut_off(&c, "node-a", logs);
+    let a_expired = control.node("node-a");
+    assert_eq!(c.backend_state().unwrap(), "Running");
+    let listed_while_out = (control.nodes)().len();
+
+    // A client that redials within two minutes of its last dial insists
+    // on HTTPS on port 443, which the test servers do not offer.
+    std::thread::sleep(Duration::from_secs(125).saturating_sub(joined.elapsed()));
+
+    // Both log in again and are the nodes they were.
+    for node in [&a, &b] {
+        let up = node
+            .up_again(&control.login_server, &control.key, Duration::from_secs(60))
+            .unwrap();
+        assert!(up.success, "{}\nServer log:\n{}", up.output, logs());
+    }
+    c.wait_for_peers(2, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let (a_back, b_back) = (control.node("node-a"), control.node("node-b"));
+    let out = c
+        .ping(&b.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    assert!(out.contains("pong"), "{out}");
+
+    serde_json::json!({
+        "peer after logout": after_logout,
+        "peer after nodes expire": after_expire,
+        "logged-out node kept": b_logged_out.id == b_first.id,
+        "logged-out node expired": b_logged_out.expired,
+        "expired node expired": a_expired.expired,
+        "nodes while both are out": listed_while_out,
+        "nodes after both returned": (control.nodes)().len(),
+        "same nodes after logging in again": (a_back.id, b_back.id) == (a_first.id, b_first.id),
+        "same addresses after logging in again":
+            (&a_back.ipv4, &b_back.ipv4) == (&a_first.ipv4, &b_first.ipv4)
+            && a.ipv4().unwrap() == a_first.ipv4
+            && b.ipv4().unwrap() == b_first.ipv4,
+        "expired after logging in again": a_back.expired || b_back.expired,
+    })
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn role_autogroups_follow_the_roles_users_hold() {
@@ -812,4 +1461,201 @@ fn role_autogroups_follow_the_roles_users_hold() {
     let users = server.users().unwrap();
     let roles: Vec<_> = users.iter().map(|u| u["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["owner", "admin"]);
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn logout_and_nodes_expire_keep_the_node_as_headscale_does() {
+    require_docker!();
+    let ours = std::thread::spawn(|| {
+        let (net, _relay, server) = setup();
+        server.create_user("alice").unwrap();
+        let control = Control {
+            login_server: server.login_server(),
+            key: server.create_auth_key("alice", &["--reusable"]).unwrap(),
+            nodes: Box::new(|| rustscale_nodes(&server)),
+            expire: Box::new(|id| {
+                server.expire_node(id).unwrap();
+            }),
+            logs: Box::new(|| server.logs()),
+        };
+        log_out_expire_and_return(&net, &control)
+    });
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let control = Control {
+        login_server: hs.login_server(),
+        key: hs.create_auth_key(user).unwrap(),
+        nodes: Box::new(|| headscale_nodes(&hs)),
+        expire: Box::new(|id| hs.expire_node(id).unwrap()),
+        logs: Box::new(|| hs.logs()),
+    };
+    let mut theirs = log_out_expire_and_return(&net, &control);
+    let mut ours = ours.join().unwrap();
+
+    // The one difference: Headscale goes on listing a node whose key
+    // expired to its peers, marked expired, and leaves it to them not to
+    // talk to it. rustscale stops telling them about it.
+    // TODO(#80): list it as Headscale does.
+    for how in ["peer after logout", "peer after nodes expire"] {
+        assert_eq!(ours[how].take(), "not listed", "{how}");
+        assert_eq!(theirs[how].take(), "listed as expired", "{how}");
+    }
+    assert_eq!(ours, theirs);
+    assert_eq!(
+        ours,
+        serde_json::json!({
+            "peer after logout": null,
+            "peer after nodes expire": null,
+            "logged-out node kept": true,
+            "logged-out node expired": true,
+            "expired node expired": true,
+            "nodes while both are out": 3,
+            "nodes after both returned": 3,
+            "same nodes after logging in again": true,
+            "same addresses after logging in again": true,
+            "expired after logging in again": false,
+        })
+    );
+}
+
+/// `tailscale up --force-reauth` on a node that is logged in, with
+/// nobody there to approve it at first. Returns what could be observed.
+fn force_a_new_login(
+    net: &Network,
+    login_server: &str,
+    approve: &dyn Fn(&str),
+    nodes: &dyn Fn() -> Vec<Listed>,
+    logs: &dyn Fn() -> String,
+) -> serde_json::Value {
+    let a = TailscaleNode::start(net, "node-a").unwrap();
+    let login = || {
+        a.start_login(login_server, Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()))
+    };
+    let first_url = login();
+    approve(&first_url);
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let joined = Instant::now();
+    let first = nodes();
+    let address = a.ipv4().unwrap();
+
+    // A client that redials within two minutes of its last dial insists
+    // on HTTPS on port 443, which the test servers do not offer.
+    std::thread::sleep(Duration::from_secs(125).saturating_sub(joined.elapsed()));
+
+    // Asked to log in again, the client is given a new login URL
+    // rather than being let through on the strength of its old key.
+    let second_url = login();
+    assert_ne!(second_url, first_url);
+    let state_while_waiting = a.backend_state().unwrap();
+    let nodes_while_waiting = nodes();
+
+    approve(&second_url);
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let after = nodes();
+    serde_json::json!({
+        "state while waiting for the new login": state_while_waiting,
+        "nodes before, while waiting, after":
+            (first.len(), nodes_while_waiting.len(), after.len()),
+        "same node": first[0].id == after[0].id,
+        "same address": first[0].ipv4 == after[0].ipv4 && a.ipv4().unwrap() == address,
+        "expired": (first[0].expired, nodes_while_waiting[0].expired, after[0].expired),
+    })
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn forcing_a_new_login_goes_through_the_login_page_as_on_headscale() {
+    require_docker!();
+    let ours = std::thread::spawn(|| {
+        // No expiry, as Headscale has by default.
+        let net = Network::create().unwrap();
+        let relay = DerpRelay::start(&net).unwrap();
+        let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+        let config = format!("[node]\nexpiry = \"0\"\n{}", relay.rustscale_config());
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        force_a_new_login(
+            &net,
+            &server.login_server(),
+            &|url| {
+                server.register_node("alice", url).unwrap();
+            },
+            &|| rustscale_nodes(&server),
+            &|| server.logs(),
+        )
+    });
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    hs.create_user("alice").unwrap();
+    let theirs = force_a_new_login(
+        &net,
+        &hs.login_server(),
+        &|url| hs.register_node("alice", url).unwrap(),
+        &|| headscale_nodes(&hs),
+        &|| hs.logs(),
+    );
+    let ours = ours.join().unwrap();
+    assert_eq!(ours, theirs);
+    assert_eq!(
+        ours,
+        serde_json::json!({
+            "state while waiting for the new login": "Running",
+            "nodes before, while waiting, after": [1, 1, 1],
+            "same node": true,
+            "same address": true,
+            "expired": [false, false, false],
+        })
+    );
+}
+
+/// How many batches of log lines a client that has joined
+/// `login_server` uploads to Tailscale's log server, here a stand-in,
+/// over half a minute in which it keeps doing things it logs.
+fn log_uploads_after_joining(net: &Network, login_server: &str, key: &str) -> usize {
+    let sink = LogSink::start().unwrap();
+    let node = TailscaleNode::start_with_env(net, "node-a", &[&sink.client_env()]).unwrap();
+    let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+    assert!(up.success, "{}", up.output);
+    // What the client logged before its first map may still be on its way.
+    std::thread::sleep(Duration::from_secs(10));
+    let before = sink.uploads();
+    for round in 0..15 {
+        node.set_hostname(&format!("node-a-{round}")).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    sink.uploads() - before
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let join_rustscale = |config: &str| {
+        let config = format!("{config}\n{}", relay.rustscale_config());
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        let key = server.create_auth_key("alice", &[]).unwrap();
+        log_uploads_after_joining(&net, &server.login_server(), &key)
+    };
+
+    // Left on, the client keeps uploading, which also shows that this
+    // test would see uploads if there were any.
+    assert!(join_rustscale("[logtail]\nenabled = true") > 0);
+    assert_eq!(join_rustscale(""), 0);
+
+    // Headscale's clients are as quiet by default.
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let key = hs.create_auth_key(user).unwrap();
+    assert_eq!(log_uploads_after_joining(&net, &hs.login_server(), &key), 0);
 }

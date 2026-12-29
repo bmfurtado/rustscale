@@ -1,0 +1,256 @@
+# Installing rustscale
+
+rustscale is one program, `rustscale`. It runs the control server
+(`rustscale serve`) and is also the admin tool that talks to a running
+server. It needs a config file, a directory to keep its state in, and
+either a TLS certificate of its own or a reverse proxy that terminates TLS
+in front of it.
+
+There are three ways to get it:
+
+- [a container image](#container-image),
+- [a release archive](#release-archive-with-systemd) with a statically
+  linked Linux binary and a systemd unit,
+- [building from source](#from-source).
+
+> **No release has been published yet.** Until the first one, the image
+> and the archives below do not exist: build the image yourself with
+> `docker build -t rustscale .` in a checkout, or build from source.
+> rustscale is pre-alpha; see the [README](../README.md) for what works.
+
+## Configuration
+
+Copy [`config-example.toml`](../config-example.toml), which shows every
+key with its default, and set `server_url` to the `https://` address
+clients will use. The defaults for everything else fit both the image and
+the systemd unit:
+
+| What | Default |
+| --- | --- |
+| Config file | `/etc/rustscale/config.toml` (`-c` to change) |
+| Database and Noise key | `/var/lib/rustscale/` |
+| Admin socket | `/var/run/rustscale/rustscale.sock` |
+| Listens on | `0.0.0.0:8080`, plain HTTP |
+
+`rustscale configtest` checks a config file without starting anything.
+
+Back up `/var/lib/rustscale`. It holds the database and the server's
+Noise key; without the key every node has to log in again.
+
+## Container image
+
+Images are published for `linux/amd64` and `linux/arm64`:
+
+```sh
+docker pull ghcr.io/bmfurtado/rustscale:latest
+```
+
+Tags are `latest`, the version (`1.2.3`) and its minor series (`1.2`).
+The image holds the binary, CA certificates and nothing else: no shell.
+It runs as an unprivileged user (uid and gid 65532).
+
+```sh
+docker run -d --name rustscale --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v ./config.toml:/etc/rustscale/config.toml:ro \
+  -v rustscale-data:/var/lib/rustscale \
+  ghcr.io/bmfurtado/rustscale:latest
+```
+
+Or with Compose:
+
+```yaml
+services:
+  rustscale:
+    image: ghcr.io/bmfurtado/rustscale:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./config.toml:/etc/rustscale/config.toml:ro
+      - rustscale-data:/var/lib/rustscale
+
+volumes:
+  rustscale-data:
+```
+
+The port is bound to this machine only, for a reverse proxy on the same
+host. If the proxy runs in another container, put both on one network and
+leave `ports` out.
+
+A named volume, as above, is writable by the image's user from the start.
+A directory of the host mounted on `/var/lib/rustscale` must be owned by
+uid 65532 (`chown 65532:65532 <dir>`).
+
+The config file must be readable by that user too. If it holds a secret,
+such as an inline OIDC client secret, give it to that user alone instead
+of making it readable by everyone: `chown 65532 config.toml && chmod 0600
+config.toml`.
+
+Admin commands run inside the container, where the admin socket is:
+
+```sh
+docker exec rustscale rustscale users create alice
+docker exec rustscale rustscale preauthkeys create --user alice
+```
+
+A command that reads a file, such as `policy set --file`, needs the file
+inside the container: mount it, or copy it in with `docker cp`.
+
+## Release archive with systemd
+
+Each release has an archive per architecture,
+`rustscale-<version>-linux-amd64.tar.gz` and `…-linux-arm64.tar.gz`, on
+the [releases page](https://github.com/bmfurtado/rustscale/releases). The
+binary in it is statically linked, so it runs on any Linux distribution.
+The archive also holds the example config and the systemd unit.
+
+Check the download against `SHA256SUMS` from the same release:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+The archives also carry a build provenance attestation, which shows they
+were built by this repository's release workflow:
+
+```sh
+gh attestation verify rustscale-<version>-linux-amd64.tar.gz --repo bmfurtado/rustscale
+```
+
+Install as root:
+
+```sh
+tar -xzf rustscale-<version>-linux-amd64.tar.gz
+cd rustscale-<version>-linux-amd64
+
+install -m 0755 rustscale /usr/local/bin/rustscale
+useradd --system --user-group --home-dir /var/lib/rustscale --shell /usr/sbin/nologin rustscale
+install -d /etc/rustscale
+install -m 0640 -g rustscale config-example.toml /etc/rustscale/config.toml
+install -m 0644 rustscale.service /etc/systemd/system/rustscale.service
+
+$EDITOR /etc/rustscale/config.toml      # set server_url
+rustscale configtest
+
+systemctl daemon-reload
+systemctl enable --now rustscale
+```
+
+systemd creates `/var/lib/rustscale` and the directory of the admin
+socket, owned by the `rustscale` user. The unit confines the server to
+those two directories and the network. To listen on a port below 1024,
+see the comment in the unit.
+
+Admin commands need access to the admin socket: run them as root, or add
+your user to the `rustscale` group.
+
+Members of that group can read the config file, which the admin tool
+needs for the socket's path. Keep secrets out of it: put the OIDC client
+secret in a file only the server reads and name it with
+`client_secret_path` instead of writing `client_secret` in the config.
+
+```sh
+install -m 0600 -o rustscale secret.txt /etc/rustscale/oidc_client_secret
+```
+
+```sh
+rustscale users create alice
+journalctl -u rustscale -f              # the server's log
+```
+
+To upgrade, replace `/usr/local/bin/rustscale` and run
+`systemctl restart rustscale`.
+
+## From source
+
+With the Rust toolchain named in `rust-toolchain.toml` (rustup installs
+it on its own) and a C compiler, for the bundled SQLite:
+
+```sh
+cargo build --release --locked
+./target/release/rustscale --version
+```
+
+The result links against the system's C library. For the same static
+binary the releases carry, build it in Docker:
+
+```sh
+docker build --target binary --output type=local,dest=out .
+```
+
+## HTTPS
+
+Clients need to reach the server over HTTPS with a certificate their
+devices trust. rustscale can serve it itself from a certificate and key
+on disk:
+
+```toml
+listen_addr = "0.0.0.0:443"
+tls_cert_path = "/etc/rustscale/tls/fullchain.pem"
+tls_key_path = "/etc/rustscale/tls/privkey.pem"
+```
+
+The files are read again every 10 seconds, so whatever renews the
+certificate only has to replace them. rustscale does not get certificates
+by itself.
+
+## Reverse proxy
+
+Without those two options rustscale serves plain HTTP and expects a
+reverse proxy to terminate TLS. The proxy must pass HTTP `Upgrade` requests through unchanged
+(clients upgrade `/ts2021` to Tailscale's own protocol, not to WebSocket)
+and must not cut connections that stay open for a long time.
+
+[Caddy](https://caddyserver.com) does both by default and gets the
+certificate by itself:
+
+```
+rustscale.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+nginx needs to be told:
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name rustscale.example.com;
+    ssl_certificate     /etc/ssl/rustscale.example.com/fullchain.pem;
+    ssl_certificate_key /etc/ssl/rustscale.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_buffering off;
+        proxy_read_timeout 1d;
+    }
+}
+```
+
+Proxies and tunnels that only pass WebSocket upgrades, Cloudflare's among
+them, do not work.
+
+`GET /health` answers `ok` while the server runs, for a proxy's or an
+orchestrator's health check.
+
+## First node
+
+```sh
+rustscale users create alice
+rustscale preauthkeys create --user alice
+tailscale up --login-server https://rustscale.example.com --authkey <key>
+rustscale nodes list
+```
+
+The [README](../README.md#trying-it) goes on from here: policies and
+logging in through an OpenID Connect provider.

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
-    Actor, DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, Role, User, UserId, UserProfile,
+    Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, Role, User,
+    UserId, UserProfile,
 };
 
 use crate::{NewAuthKey, NewNode, PluginError, Store};
@@ -59,6 +60,99 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     assert_eq!(store.get_user(alice.id).await.unwrap(), Some(alice.clone()));
     assert_eq!(store.get_user(UserId(99)).await.unwrap(), None);
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
+}
+
+pub async fn users_are_renamed_and_deleted(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let carol = store
+        .upsert_provider_user(profile("sub-1", "carol"))
+        .await
+        .unwrap();
+
+    let renamed = store.rename_user(alice.id, "alicia").await.unwrap();
+    assert_eq!(
+        renamed,
+        User {
+            name: "alicia".into(),
+            ..alice.clone()
+        }
+    );
+    assert_eq!(
+        store.get_user(alice.id).await.unwrap(),
+        Some(renamed.clone())
+    );
+    assert_eq!(store.user_by_name("alice").await.unwrap(), None);
+    assert_eq!(
+        store.user_by_name("alicia").await.unwrap(),
+        Some(renamed.clone())
+    );
+    // To its own name, to a provider user's name: fine. To another local
+    // user's: not.
+    assert_eq!(
+        store.rename_user(alice.id, "alicia").await.unwrap(),
+        renamed
+    );
+    let shared = store.rename_user(alice.id, "carol").await.unwrap();
+    assert_eq!(shared.name, "carol");
+    assert!(matches!(
+        store.rename_user(alice.id, "bob").await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.rename_user(carol.id, "caroline").await,
+        Err(PluginError::Invalid(_))
+    ));
+    assert!(matches!(
+        store.rename_user(UserId(99), "nobody").await,
+        Err(PluginError::NotFound(_))
+    ));
+    assert_eq!(store.get_user(carol.id).await.unwrap(), Some(carol.clone()));
+    assert_eq!(store.get_user(bob.id).await.unwrap(), Some(bob.clone()));
+
+    // A user with a node or a key is not deleted, and loses nothing.
+    let node = store.create_node(new_node(bob.id, 1)).await.unwrap();
+    assert!(matches!(
+        store.delete_user(bob.id).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(store.delete_node(node.id).await.unwrap());
+    let key = store.create_auth_key(new_key(bob.id, "abc")).await.unwrap();
+    assert!(matches!(
+        store.delete_user(bob.id).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert_eq!(store.get_user(bob.id).await.unwrap(), Some(bob.clone()));
+    assert_eq!(store.list_auth_keys().await.unwrap(), vec![key.clone()]);
+    assert!(store.delete_auth_key(key.id).await.unwrap());
+    // Nor is the creator of a key that is for someone else.
+    let made = NewAuthKey {
+        created_by: Actor::User(bob.id),
+        ..new_key(alice.id, "made")
+    };
+    let made = store.create_auth_key(made).await.unwrap();
+    assert!(matches!(
+        store.delete_user(bob.id).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(store.delete_auth_key(made.id).await.unwrap());
+
+    assert!(store.delete_user(bob.id).await.unwrap());
+    assert!(!store.delete_user(bob.id).await.unwrap());
+    assert!(!store.delete_user(UserId(99)).await.unwrap());
+    assert_eq!(store.get_user(bob.id).await.unwrap(), None);
+    assert!(store.delete_user(carol.id).await.unwrap());
+    assert_eq!(
+        store
+            .user_by_provider_identity(&identity("sub-1"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.list_users().await.unwrap(), vec![shared]);
+    // The name is free again, the id is not.
+    let again = store.create_user("bob").await.unwrap();
+    assert!(again.id > carol.id);
 }
 
 /// Subject `sub` at the test provider.
@@ -536,6 +630,50 @@ pub async fn auth_key_lifecycle(store: &dyn Store) {
     assert_eq!(store.list_auth_keys().await.unwrap(), vec![key, plain]);
 }
 
+pub async fn auth_keys_are_expired_and_deleted(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let kept = store
+        .create_auth_key(new_key(alice.id, "abc"))
+        .await
+        .unwrap();
+    let key = store
+        .create_auth_key(new_key(alice.id, "def"))
+        .await
+        .unwrap();
+    let node = store.create_node(new_node(alice.id, 1)).await.unwrap();
+
+    // A key that never expired gets an expiry; one that had one, another.
+    let at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 7);
+    assert!(store.set_auth_key_expiry(key.id, at).await.unwrap());
+    let expired = store.auth_key_by_prefix("def").await.unwrap().unwrap();
+    assert_eq!(
+        expired,
+        AuthKey {
+            expires_at: Some(at),
+            ..key.clone()
+        }
+    );
+    let earlier = at - Duration::from_secs(60);
+    assert!(store.set_auth_key_expiry(key.id, earlier).await.unwrap());
+    let expired = store.auth_key_by_prefix("def").await.unwrap().unwrap();
+    assert_eq!(expired.expires_at, Some(earlier));
+    assert!(!store.set_auth_key_expiry(AuthKeyId(99), at).await.unwrap());
+
+    assert!(store.delete_auth_key(key.id).await.unwrap());
+    assert!(!store.delete_auth_key(key.id).await.unwrap());
+    assert_eq!(store.auth_key_by_prefix("def").await.unwrap(), None);
+    assert!(!store.set_auth_key_expiry(key.id, at).await.unwrap());
+    // Only that key went: the other, the user and the node are as before.
+    assert_eq!(store.list_auth_keys().await.unwrap(), vec![kept]);
+    assert_eq!(store.list_nodes().await.unwrap(), vec![node]);
+    // Its id is not handed out again.
+    let next = store
+        .create_auth_key(new_key(alice.id, "ghi"))
+        .await
+        .unwrap();
+    assert!(next.id > key.id);
+}
+
 pub async fn auth_key_can_be_marked_used_only_once(store: &dyn Store) {
     let alice = store.create_user("alice").await.unwrap();
     let key = store
@@ -546,9 +684,7 @@ pub async fn auth_key_can_be_marked_used_only_once(store: &dyn Store) {
     assert!(!store.mark_auth_key_used(key.id).await.unwrap());
     assert!(store.auth_key_by_prefix("abc").await.unwrap().unwrap().used);
     assert!(matches!(
-        store
-            .mark_auth_key_used(rustscale_types::AuthKeyId(99))
-            .await,
+        store.mark_auth_key_used(AuthKeyId(99)).await,
         Err(PluginError::NotFound(_))
     ));
 }

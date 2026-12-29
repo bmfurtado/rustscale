@@ -14,6 +14,11 @@ async fn users_get_sequential_ids_and_unique_names() {
 }
 
 #[tokio::test]
+async fn users_are_renamed_and_deleted() {
+    suite::users_are_renamed_and_deleted(&store()).await;
+}
+
+#[tokio::test]
 async fn provider_users_are_matched_only_by_issuer_and_subject() {
     suite::provider_users_are_matched_only_by_issuer_and_subject(&store()).await;
 }
@@ -76,6 +81,11 @@ async fn node_ids_are_never_reused() {
 #[tokio::test]
 async fn auth_key_lifecycle() {
     suite::auth_key_lifecycle(&store()).await;
+}
+
+#[tokio::test]
+async fn auth_keys_are_expired_and_deleted() {
+    suite::auth_keys_are_expired_and_deleted(&store()).await;
 }
 
 #[tokio::test]

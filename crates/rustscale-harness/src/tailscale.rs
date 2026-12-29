@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -27,26 +28,54 @@ pub struct UpOutcome {
 
 impl TailscaleNode {
     pub fn start(net: &Network, hostname: &str) -> anyhow::Result<Self> {
+        Self::start_with_env(net, hostname, &[])
+    }
+
+    /// Like [`start`](Self::start), with extra `NAME=value` environment
+    /// variables for `tailscaled`.
+    pub fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
+        Self::run(net, hostname, env, &[])
+    }
+
+    /// Like [`start`](Self::start), trusting only the certificate
+    /// authorities in the PEM file `ca_file` for HTTPS, as a machine with
+    /// that file as its system roots would.
+    pub fn start_trusting(net: &Network, hostname: &str, ca_file: &Path) -> anyhow::Result<Self> {
+        let ca_file = ca_file.to_str().context("CA path is not UTF-8")?;
+        let mount = format!("{ca_file}:/test-ca.pem:ro");
+        Self::run(
+            net,
+            hostname,
+            &["SSL_CERT_FILE=/test-ca.pem"],
+            &["--volume", &mount],
+        )
+    }
+
+    fn run(net: &Network, hostname: &str, env: &[&str], docker: &[&str]) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
-        let container = Container::run(
-            unique_name(hostname),
-            &[
-                "--network",
-                net.name(),
-                "--hostname",
-                hostname,
-                // Lets the client reach a control server running on the host.
-                "--add-host=host.docker.internal:host-gateway",
-                // Test relays speak DERP over plain HTTP.
-                "--env",
-                "TS_DEBUG_USE_DERP_HTTP=true",
-                "--entrypoint",
-                "tailscaled",
-                &image,
-                "--tun=userspace-networking",
-                "--state=mem:",
-            ],
-        )?;
+        let mut args = vec![
+            "--network",
+            net.name(),
+            "--hostname",
+            hostname,
+            // Lets the client reach a control server running on the host.
+            "--add-host=host.docker.internal:host-gateway",
+            // Test relays speak DERP over plain HTTP.
+            "--env",
+            "TS_DEBUG_USE_DERP_HTTP=true",
+        ];
+        for var in env {
+            args.extend_from_slice(&["--env", var]);
+        }
+        args.extend_from_slice(docker);
+        args.extend_from_slice(&[
+            "--entrypoint",
+            "tailscaled",
+            &image,
+            "--tun=userspace-networking",
+            "--state=mem:",
+        ]);
+        let container = Container::run(unique_name(hostname), &args)?;
         let node = Self {
             container,
             hostname: hostname.to_owned(),
@@ -107,6 +136,54 @@ impl TailscaleNode {
                 String::from_utf8_lossy(&out.stderr)
             ),
         })
+    }
+
+    /// `tailscale up --force-reauth` with a key: log in anew on a client
+    /// that may be logged in already.
+    pub fn up_again(
+        &self,
+        login_server: &str,
+        auth_key: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<UpOutcome> {
+        let timeout = format!("{}s", timeout.as_secs());
+        let out = self.container.exec(&[
+            "tailscale",
+            "up",
+            "--login-server",
+            login_server,
+            "--authkey",
+            auth_key,
+            "--hostname",
+            &self.hostname,
+            "--timeout",
+            &timeout,
+            "--force-reauth",
+        ])?;
+        Ok(UpOutcome {
+            success: out.status.success(),
+            output: format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        })
+    }
+
+    /// `tailscale logout`.
+    pub fn logout(&self) -> anyhow::Result<()> {
+        self.container.exec_ok(&["tailscale", "logout"]).map(drop)
+    }
+
+    /// How this client lists the peer named `hostname`, if it does.
+    pub fn peer(&self, hostname: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        let status = self.status()?;
+        Ok(status["Peer"]
+            .as_object()
+            .into_iter()
+            .flat_map(|peers| peers.values())
+            .find(|peer| peer["HostName"] == hostname)
+            .cloned())
     }
 
     /// `tailscale up --login-server <url>` with no key: the client asks
@@ -189,6 +266,16 @@ impl TailscaleNode {
     pub fn status(&self) -> anyhow::Result<serde_json::Value> {
         let text = self.container.exec_ok(&["tailscale", "status", "--json"])?;
         serde_json::from_str(&text).context("parsing tailscale status --json")
+    }
+
+    /// `tailscale whois --json <ip>`: what this node knows about the peer
+    /// with that address, including the capabilities the peer holds
+    /// towards this node (`CapMap`).
+    pub fn whois(&self, ip: &str) -> anyhow::Result<serde_json::Value> {
+        let text = self
+            .container
+            .exec_ok(&["tailscale", "whois", "--json", ip])?;
+        serde_json::from_str(&text).context("parsing tailscale whois --json")
     }
 
     /// `tailscale dns status --json`: the DNS settings the client took

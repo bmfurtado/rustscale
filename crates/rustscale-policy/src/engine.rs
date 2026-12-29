@@ -34,7 +34,8 @@ impl Snapshot {
                         .chain(node.ipv6.map(IpAddr::V6))
                         .collect(),
                     // TODO(#19): approved subnet and exit routes, once
-                    // nodes can advertise them.
+                    // nodes can advertise them. Until then a grant with
+                    // `via` finds no router and gives no access (#60).
                     approved_routes: Vec::new(),
                 })
                 .collect(),
@@ -78,7 +79,7 @@ pub enum DefaultPolicy {
     DenyAll,
 }
 
-/// Enforces a Tailscale policy file's `acls`.
+/// Enforces a Tailscale policy file's `acls` and `grants`.
 ///
 /// With no policy set, the [`DefaultPolicy`] applies. Once one is set,
 /// only what it accepts is allowed, whatever the default.
@@ -153,7 +154,23 @@ impl PolicyEngine for AclPolicyEngine {
     }
 
     fn set_policy(&self, _ctx: &Ctx, text: Option<&str>) -> PluginResult<()> {
-        let policy = text.map(parse).transpose()?.map(Arc::new);
+        // What `check` refuses never gets here as a new policy. A policy
+        // stored by a version that knew fewer of Tailscale's refusals
+        // does, and keeps working, or upgrading would stop the server.
+        let policy = match text {
+            Some(text) => {
+                let (policy, notes) =
+                    Policy::parse_stored(text).map_err(|e| PluginError::Invalid(e.to_string()))?;
+                for note in notes {
+                    tracing::warn!(
+                        "the policy in force has an entry that is refused in a new policy; \
+                         correct it with `rustscale policy set`: {note}"
+                    );
+                }
+                Some(Arc::new(policy))
+            }
+            None => None,
+        };
         *self.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
         Ok(())
     }

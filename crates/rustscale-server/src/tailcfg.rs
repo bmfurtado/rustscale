@@ -126,6 +126,19 @@ pub struct MapResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub control_time: Option<SystemTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug: Option<Debug>,
+}
+
+/// The fields of `tailcfg.Debug` this server sets.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Debug {
+    /// Tells the client to stop uploading its logs to Tailscale's log
+    /// server. It holds until the client process restarts, and cannot be
+    /// taken back by a later map.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disable_log_tail: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -181,6 +194,39 @@ pub struct DnsConfig {
     /// Turns MagicDNS on, despite the name.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub proxied: bool,
+    /// Resolvers used instead of the device's own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resolvers: Vec<Resolver>,
+    /// Resolvers used only where the device has none of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fallback_resolvers: Vec<Resolver>,
+    /// Resolvers per domain suffix, without trailing dots (split DNS).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<String, Vec<Resolver>>,
+    /// Records the client answers itself.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_records: Vec<DnsRecord>,
+}
+
+/// `dnstype.Resolver`: an IP address for plain DNS, or an `https://` URL
+/// for DNS over HTTPS.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Resolver {
+    pub addr: String,
+}
+
+/// `tailcfg.DNSRecord`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DnsRecord {
+    /// The full name, without a trailing dot.
+    pub name: String,
+    /// `A` or `AAAA`.
+    #[serde(rename = "Type")]
+    pub kind: &'static str,
+    /// The address, as text.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -245,9 +291,21 @@ pub struct DerpNode {
 pub struct FilterRule {
     #[serde(rename = "SrcIPs")]
     pub src_ips: Vec<String>,
+    /// Left out of a rule that grants capabilities, as Tailscale does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dst_ports: Vec<NetPortRange>,
     #[serde(rename = "IPProto", skip_serializing_if = "Vec::is_empty")]
     pub ip_proto: Vec<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cap_grant: Vec<CapGrant>,
+}
+
+/// Application capabilities the sources of a rule hold on `dsts`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CapGrant {
+    pub dsts: Vec<String>,
+    pub cap_map: rustscale_types::CapMap,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -306,6 +364,13 @@ pub fn format_time(t: SystemTime) -> String {
     time::OffsetDateTime::from(t)
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "0001-01-01T00:00:00Z".into())
+}
+
+/// Parse a time written in RFC 3339.
+pub fn parse_time(text: &str) -> Option<SystemTime> {
+    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(SystemTime::from)
 }
 
 /// Parse a Tailscale key string, treating empty and all-zero keys as absent.

@@ -73,8 +73,7 @@ every pre-auth key a creator, and checks tags against the creator.
   not permitted". As with an undefined tag, the refusal does not spend a
   single-use key. Nodes that already carry the tag keep it.
 - **Keys go when their creator goes.** Removing a user deletes the keys
-  they created and the keys made for them. There is no command to remove
-  a user yet; the rule is implemented with it.
+  they created and the keys made for them: `users destroy` does both.
 
 ## What a role allows besides tags
 

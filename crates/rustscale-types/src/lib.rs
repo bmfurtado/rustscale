@@ -16,4 +16,4 @@ pub use node::{
     Actor, AuthKey, AuthKeyId, Node, NodeId, ProviderIdentity, Role, UnknownRole, User, UserId,
     UserProfile,
 };
-pub use policy::{FilterRule, NetPortRange, PortRange};
+pub use policy::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange};

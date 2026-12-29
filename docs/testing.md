@@ -12,7 +12,9 @@ equivalent. Five layers check this.
    Headscale (`headscale_two_nodes_register_and_ping` proves the harness
    against it). `oidc_login_looks_the_same_to_a_client_as_on_headscale`
    logs the same Dex user in on both servers and compares what each client
-   reports. Planned: diff normalised netmaps from both servers (#5),
+   reports; `logout_and_nodes_expire_keep_the_node_as_headscale_does` and
+   `forcing_a_new_login_goes_through_the_login_page_as_on_headscale` run
+   one scenario on both and compare what was observed. Planned: diff normalised netmaps from both servers (#5),
    and fuzz the policy engine against Headscale's with `proptest` (#6).
 3. **API v2 contracts.** Tailscale's OpenAPI schema, the Kubernetes operator
    in kind, and the Terraform provider's acceptance tests. Planned (#8).
@@ -51,6 +53,21 @@ Browser logins are tested against a real identity provider:
 scripted HTTP client that keeps cookies, follows redirects and submits
 forms as a person would. Clients are logged in with `tailscale up`
 without a key; the test reads the login URL from the client's status.
+
+Nameservers clients are told to use are real ones too:
+[CoreDNS](https://coredns.io) in a container (`Nameserver`, image from
+`RUSTSCALE_COREDNS_IMAGE`) answering a list of names the test chooses,
+so that the answer a client gets shows which nameserver it asked.
+
+Whether a client uploads its logs to Tailscale is tested with `LogSink`,
+which stands in for Tailscale's log server: a client started with
+`LogSink::client_env` sends its uploads there, and the test counts them.
+
+HTTPS is tested with a certificate authority made for the test
+(`TestCa`). `RustscaleProcess::start_with_tls` serves a certificate from
+it, and clients started with `TailscaleNode::start_trusting` have that
+authority as their only root, so they check the certificate as they would
+a public one.
 
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

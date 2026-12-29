@@ -89,6 +89,16 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// never changes the role. Fails with
     /// [`crate::PluginError::NotFound`] if there is no such user.
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()>;
+    /// Give a local user another name. Fails with
+    /// [`crate::PluginError::NotFound`] if there is no such user, with
+    /// [`crate::PluginError::Conflict`] if another local user has the
+    /// name, and with [`crate::PluginError::Invalid`] for a user from an
+    /// identity provider, whose name is the provider's to say.
+    async fn rename_user(&self, id: UserId, name: &str) -> PluginResult<User>;
+    /// Returns whether a user was deleted. Fails with
+    /// [`crate::PluginError::Conflict`] while a node or a pre-auth key
+    /// belongs to the user, or a pre-auth key was created by them.
+    async fn delete_user(&self, id: UserId) -> PluginResult<bool>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the machine key is
     /// already registered, or another node has the given name or one of
@@ -111,6 +121,15 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// Atomically mark a key used. Returns `false` if it was already used,
     /// so a single-use key can be spent only once even under concurrency.
     async fn mark_auth_key_used(&self, id: AuthKeyId) -> PluginResult<bool>;
+    /// Replace when a key stops being accepted. Returns whether there is
+    /// such a key.
+    async fn set_auth_key_expiry(
+        &self,
+        id: AuthKeyId,
+        expires_at: SystemTime,
+    ) -> PluginResult<bool>;
+    /// Returns whether a key was deleted. Nodes registered with it stay.
+    async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool>;
 
     /// The tailnet policy file as it was submitted, if one has been set.
     /// The store keeps the text verbatim, comments included, and does not

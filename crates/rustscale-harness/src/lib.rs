@@ -13,20 +13,27 @@
 //! - `RUSTSCALE_TS_VERSION`: Tailscale image tag (default `stable`).
 //! - `RUSTSCALE_HEADSCALE_IMAGE`: reference Headscale image.
 //! - `RUSTSCALE_DEX_IMAGE`: the Dex identity provider image.
+//! - `RUSTSCALE_COREDNS_IMAGE`: the CoreDNS image for test nameservers.
 
 mod browser;
+mod certs;
 mod derp;
 mod dex;
 mod docker;
 mod headscale;
+mod logsink;
+mod nameserver;
 mod rustscale;
 mod tailscale;
 
 pub use browser::{Browser, Page};
+pub use certs::{IssuedCert, TestCa};
 pub use derp::{DerpMapServer, DerpRelay};
 pub use dex::Dex;
 pub use docker::{Container, Network, docker_available, unique_name};
 pub use headscale::Headscale;
+pub use logsink::LogSink;
+pub use nameserver::Nameserver;
 pub use rustscale::{RustscaleProcess, free_port};
 pub use tailscale::{TailscaleNode, UpOutcome, tailscale_version};
 

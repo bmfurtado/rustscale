@@ -66,7 +66,6 @@ fn input(machine: u8, node: u8, auth_key: Option<&str>) -> RegisterInput {
     RegisterInput {
         machine_key: MachineKey::from_bytes([machine; 32]),
         node_key: NodeKey::from_bytes([node; 32]),
-        old_node_key: None,
         hostname: format!("Host {machine}!"),
         hostinfo: None,
         auth_key: auth_key.map(str::to_owned),
@@ -180,23 +179,41 @@ async fn known_machine_reattaches_without_credentials_but_others_cannot() {
     let again = authorized(net.register(input(1, 1, None)).await.unwrap());
     assert_eq!(again.id, first.id);
 
-    // Key rotation: new node key, old one presented.
-    let mut rotate = input(1, 9, None);
-    rotate.old_node_key = Some(NodeKey::from_bytes([1; 32]));
-    let rotated = authorized(net.register(rotate).await.unwrap());
-    assert_eq!(
-        (rotated.id, rotated.node_key),
-        (first.id, NodeKey::from_bytes([9; 32]))
-    );
-
     // A different machine claiming that node key gets nothing, with or
     // without a credential: not even a login, and the node is untouched.
     for key in [None, Some("good")] {
-        let outcome = net.register(input(2, 9, key)).await.unwrap();
+        let outcome = net.register(input(2, 1, key)).await.unwrap();
         assert!(matches!(outcome, RegisterOutcome::Denied { .. }), "{key:?}");
     }
     let nodes = net.plugins().store.list_nodes().await.unwrap();
-    assert_eq!(nodes, vec![rotated]);
+    assert_eq!(nodes, vec![again]);
+}
+
+#[tokio::test]
+async fn a_new_node_key_takes_a_new_login_even_on_a_known_machine() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
+    // `tailscale up --force-reauth`: a new node key and no credential.
+    // The node is not handed over to the new key; the user logs in.
+    let id = pending(net.register(input(1, 9, None)).await.unwrap());
+    let nodes = net.plugins().store.list_nodes().await.unwrap();
+    assert_eq!(nodes, vec![first.clone()]);
+
+    // The login gives the same node the new key.
+    let (node, _) = net
+        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .await
+        .unwrap();
+    assert_eq!((node.id, node.ipv4), (first.id, first.ipv4));
+    assert_eq!(node.node_key, NodeKey::from_bytes([9; 32]));
+    assert_eq!(net.plugins().store.list_nodes().await.unwrap().len(), 1);
+
+    // A machine that comes back under the key it has, instead of logging
+    // in, goes on as it was.
+    pending(net.register(input(1, 4, None)).await.unwrap());
+    let again = authorized(net.register(input(1, 9, None)).await.unwrap());
+    assert_eq!((again.id, again.node_key), (node.id, node.node_key));
 }
 
 #[tokio::test]
@@ -271,26 +288,143 @@ async fn reauth_with_new_key_keeps_addresses() {
 }
 
 #[tokio::test]
-async fn logout_removes_only_the_callers_own_node() {
+async fn logout_expires_the_callers_own_node_and_keeps_it() {
     let (net, _) = tailnet_with_user(Grant::user).await;
-    authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    let past = Some(SystemTime::now() - Duration::from_secs(1));
+    let peer = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let logout = |machine, node| RegisterInput {
+        expiry: Some(SystemTime::now() - Duration::from_secs(1)),
+        ..input(machine, node, None)
+    };
+    let stored = async || net.plugins().store.list_nodes().await.unwrap();
 
-    let mut impostor = input(2, 1, None);
-    impostor.expiry = past;
+    // Another machine naming the node's key changes nothing.
     assert_eq!(
-        net.register(impostor).await.unwrap(),
+        net.register(logout(3, 1)).await.unwrap(),
         RegisterOutcome::LoggedOut
     );
-    assert_eq!(net.plugins().store.list_nodes().await.unwrap().len(), 1);
+    assert_eq!(stored().await, vec![peer.clone(), node.clone()]);
 
-    let mut logout = input(1, 1, None);
-    logout.expiry = past;
+    // The machine's own logout keeps the node, with its key expired as
+    // of now, and cuts it off from its peers.
+    let before = SystemTime::now();
+    assert_eq!(
+        net.register(logout(1, 1)).await.unwrap(),
+        RegisterOutcome::LoggedOut
+    );
+    let logged_out = net
+        .plugins()
+        .store
+        .get_node(node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let expiry = logged_out.key_expiry.unwrap();
+    assert!(
+        expiry >= before && expiry <= SystemTime::now(),
+        "{expiry:?}"
+    );
+    assert_eq!(
+        Node {
+            key_expiry: None,
+            ..logged_out
+        },
+        node
+    );
+    assert!(net.netmap(peer.id).await.unwrap().unwrap().peers.is_empty());
+
+    // The key it had no longer re-attaches, and logging out again does
+    // not move the expiry.
+    assert!(matches!(
+        net.register(input(1, 1, None)).await.unwrap(),
+        RegisterOutcome::Pending { .. }
+    ));
+    net.register(logout(1, 1)).await.unwrap();
+    let again = net
+        .plugins()
+        .store
+        .get_node(node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.key_expiry, Some(expiry));
+
+    // Logging in again gives the machine its node back, addresses and all.
+    let back = authorized(net.register(input(1, 7, Some("good"))).await.unwrap());
+    assert_eq!(
+        (back.id, back.ipv4, back.ipv6, &back.given_name),
+        (node.id, node.ipv4, node.ipv6, &node.given_name)
+    );
+    assert_eq!(back.key_expiry, None);
+    assert_eq!(net.netmap(peer.id).await.unwrap().unwrap().peers.len(), 1);
+}
+
+#[tokio::test]
+async fn logout_removes_an_ephemeral_node_and_leaves_a_tagged_one_alone() {
+    let logout = RegisterInput {
+        expiry: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(123)),
+        ..input(1, 1, None)
+    };
+
+    let (net, _) = tailnet_with_user(|user| Grant {
+        ephemeral: true,
+        ..Grant::user(user)
+    })
+    .await;
+    authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert_eq!(
+        net.register(logout.clone()).await.unwrap(),
+        RegisterOutcome::LoggedOut
+    );
+    assert!(net.plugins().store.list_nodes().await.unwrap().is_empty());
+
+    // A tagged node belongs to its tags and has no login to end.
+    let (net, _) = tailnet_with_user(|user| Grant {
+        tags: ["tag:server".to_owned()].into(),
+        ..Grant::user(user)
+    })
+    .await;
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     assert_eq!(
         net.register(logout).await.unwrap(),
         RegisterOutcome::LoggedOut
     );
-    assert!(net.plugins().store.list_nodes().await.unwrap().is_empty());
+    assert_eq!(net.plugins().store.list_nodes().await.unwrap(), vec![node]);
+}
+
+#[tokio::test]
+async fn an_administrator_can_expire_a_node_and_restore_it() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let peer = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let peers = async || net.netmap(peer.id).await.unwrap().unwrap().peers.len();
+    assert_eq!(peers().await, 1);
+    let mut woken = net.subscribe();
+    woken.mark_unchanged();
+
+    // Expired now: cut off, and made to log in again.
+    let now = SystemTime::now();
+    let expired = net.set_node_expiry(node.id, Some(now)).await.unwrap();
+    assert_eq!(expired.unwrap().key_expiry, Some(now));
+    assert!(woken.has_changed().unwrap());
+    assert_eq!(peers().await, 0);
+    assert!(matches!(
+        net.register(input(2, 2, None)).await.unwrap(),
+        RegisterOutcome::Pending { .. }
+    ));
+
+    // A later time, or none at all, brings it back as it was.
+    let later = now + Duration::from_secs(3600);
+    for expiry in [Some(later), None] {
+        let set = net.set_node_expiry(node.id, expiry).await.unwrap().unwrap();
+        assert_eq!(set.key_expiry, expiry);
+        assert_eq!(peers().await, 1);
+        let back = authorized(net.register(input(2, 2, None)).await.unwrap());
+        assert_eq!((back.id, back.key_expiry), (node.id, expiry));
+    }
+
+    let missing = net.set_node_expiry(NodeId(99), None).await.unwrap();
+    assert_eq!(missing, None);
 }
 
 #[tokio::test]
@@ -485,6 +619,46 @@ async fn netmap_carries_dns_settings_only_with_magic_dns() {
         assert_eq!(map.dns.magic_dns, magic_dns);
         assert_eq!(map.dns.search_domains, search);
     }
+}
+
+#[tokio::test]
+async fn a_node_is_not_given_the_name_of_an_extra_record() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
+    let mut config = CoreConfig {
+        base_domain: "ts.example.com".into(),
+        ..CoreConfig::default()
+    };
+    config.dns.extra_records = vec![crate::DnsRecord {
+        name: "grafana.ts.example.com".into(),
+        addr: "100.64.0.9".parse().unwrap(),
+    }];
+    let net = Tailnet::with_config(plugins, config);
+
+    // A device that calls itself what the record is called gets the
+    // next free name, as if a node had it, on joining and on renaming.
+    let first = authorized(net.register(named(1, "Grafana")).await.unwrap());
+    assert_eq!(first.given_name, "grafana-1");
+    let second = authorized(net.register(named(2, "laptop")).await.unwrap());
+    assert_eq!(second.given_name, "laptop");
+    net.update_endpoints(
+        second.id,
+        None,
+        vec![],
+        Some(serde_json::json!({"Hostname": "grafana"})),
+    )
+    .await
+    .unwrap();
+    let map = net.netmap(second.id).await.unwrap().unwrap();
+    assert_eq!(map.node.given_name, "grafana-2");
+    // Registering again does not move a name it may keep.
+    let again = authorized(net.register(named(1, "Grafana")).await.unwrap());
+    assert_eq!(again.given_name, "grafana-1");
 }
 
 #[tokio::test]
@@ -833,14 +1007,12 @@ async fn an_expired_node_must_log_in_again_and_is_cut_off_meanwhile() {
     assert!(own.peers.is_empty());
     assert_eq!(own.node.key_expiry, node.key_expiry);
 
-    // Presenting the old key, or rotating it, no longer re-attaches.
+    // Presenting the old key, or a new one, no longer re-attaches.
     assert!(matches!(
         net.register(input(2, 2, None)).await.unwrap(),
         RegisterOutcome::Pending { .. }
     ));
-    let mut rotate = input(2, 8, None);
-    rotate.old_node_key = Some(NodeKey::from_bytes([2; 32]));
-    let id = pending(net.register(rotate).await.unwrap());
+    let id = pending(net.register(input(2, 8, None)).await.unwrap());
 
     // Logging in again keeps the node and its addresses and renews the key.
     let (renewed, same) = net
@@ -1309,12 +1481,13 @@ async fn visible_changes_move_the_stored_generation() {
         moved("a denied registration", false).await;
         net.register(input(3, 3, None)).await.unwrap();
         moved("a registration left waiting for a login", false).await;
-        let rotation = RegisterInput {
-            old_node_key: Some(a.node_key),
-            ..input(1, 9, None)
-        };
-        authorized(net.register(rotation).await.unwrap());
-        moved("a node key rotation", true).await;
+        net.register(input(1, 9, None)).await.unwrap();
+        moved("a known machine sent to log in again", false).await;
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        net.set_node_expiry(a.id, Some(later)).await.unwrap();
+        moved("a new key expiry", true).await;
+        net.set_node_expiry(NodeId(99), None).await.unwrap();
+        moved("a key expiry for a node that is not there", false).await;
 
         let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], 1));
         net.update_endpoints(a.id, None, vec![endpoint], None)
@@ -1345,8 +1518,9 @@ async fn visible_changes_move_the_stored_generation() {
         );
         moved("a logout", true).await;
         net.register(logout).await.unwrap();
-        moved("a logout of a node that is gone", false).await;
-        assert!(store.get_node(b.id).await.unwrap().is_none());
+        moved("a logout of a node already logged out", false).await;
+        let b = store.get_node(b.id).await.unwrap().unwrap();
+        assert!(key_expired(&b, SystemTime::now()));
     }
 }
 
@@ -1560,6 +1734,143 @@ async fn a_user_created_through_the_core_is_seen_at_once() {
         Err(CoreError::Plugin(PluginError::Conflict(_)))
     ));
     assert!(Arc::ptr_eq(&after, &net.snapshot().await.unwrap()));
+}
+
+#[tokio::test]
+async fn renaming_a_user_renames_them_to_their_peers() {
+    for store in both_stores() {
+        let alice = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(alice),
+        }));
+        let net = Tailnet::new(plugins);
+        let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let known_as = async || {
+            let map = net.netmap(node.id).await.unwrap().unwrap();
+            (map.user.name.clone(), map.login_names[&alice].clone())
+        };
+        assert_eq!(known_as().await, ("alice".into(), "alice".into()));
+        let mut woken = net.subscribe();
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+
+        let renamed = net.rename_user(alice, "alicia").await.unwrap();
+        assert_eq!(renamed.name, "alicia");
+        assert!(store.generation().await.unwrap() > before);
+        assert!(woken.has_changed().unwrap());
+        assert_eq!(known_as().await, ("alicia".into(), "alicia".into()));
+
+        // Refusals change nothing and wake nobody.
+        net.create_user("bob").await.unwrap();
+        let carol = store
+            .upsert_provider_user(UserProfile {
+                identity: ProviderIdentity::new("https://idp.example", "sub-1"),
+                name: "carol".into(),
+                display_name: None,
+                email: None,
+                profile_pic_url: None,
+            })
+            .await
+            .unwrap();
+        let before = store.generation().await.unwrap();
+        woken.mark_unchanged();
+        assert!(matches!(
+            net.rename_user(alice, "bob").await,
+            Err(CoreError::Plugin(PluginError::Conflict(_)))
+        ));
+        assert!(matches!(
+            net.rename_user(carol.id, "caroline").await,
+            Err(CoreError::Plugin(PluginError::Invalid(_)))
+        ));
+        assert!(matches!(
+            net.rename_user(UserId(99), "nobody").await,
+            Err(CoreError::Plugin(PluginError::NotFound(_)))
+        ));
+        assert_eq!(store.generation().await.unwrap(), before);
+        assert!(!woken.has_changed().unwrap());
+        assert_eq!(known_as().await.0, "alicia");
+    }
+}
+
+#[tokio::test]
+async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
+    for store in both_stores() {
+        let alice = store.create_user("alice").await.unwrap().id;
+        let bob = store.create_user("bob").await.unwrap().id;
+        let key = |user, prefix: &str| rustscale_plugin_api::NewAuthKey {
+            prefix: prefix.into(),
+            secret_hash: [0; 32],
+            user,
+            created_by: Actor::Admin,
+            reusable: true,
+            ephemeral: false,
+            tags: BTreeSet::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            expires_at: None,
+        };
+        store.create_auth_key(key(alice, "a1")).await.unwrap();
+        store.create_auth_key(key(alice, "a2")).await.unwrap();
+        let bobs = store.create_auth_key(key(bob, "b1")).await.unwrap();
+        // A key alice made for bob's nodes: it carries her right to its
+        // tags, so it goes when she does.
+        let by_alice = rustscale_plugin_api::NewAuthKey {
+            created_by: Actor::User(alice),
+            ..key(bob, "b2")
+        };
+        store.create_auth_key(by_alice).await.unwrap();
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        // A tagged node: it still belongs to the user who registered it.
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant {
+                tags: ["tag:server".to_owned()].into(),
+                tags_by: Actor::Admin,
+                ..Grant::user(alice)
+            },
+        }));
+        let net = Tailnet::new(plugins);
+        let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let mut woken = net.subscribe();
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+
+        // While the user has a node, nothing of theirs is removed.
+        let refused = net.delete_user(alice).await.unwrap_err();
+        assert!(
+            matches!(&refused, CoreError::Plugin(PluginError::Conflict(why)) if why.contains("1 node")),
+            "{refused}"
+        );
+        assert_eq!(store.list_auth_keys().await.unwrap().len(), 4);
+        assert!(store.get_user(alice).await.unwrap().is_some());
+        assert_eq!(store.generation().await.unwrap(), before);
+        assert!(!woken.has_changed().unwrap());
+
+        assert!(net.delete_node(node.id).await.unwrap());
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+        assert!(net.delete_user(alice).await.unwrap());
+        assert!(store.get_user(alice).await.unwrap().is_none());
+        // Their keys went with them, the one they made for bob
+        // included; nobody else's did.
+        assert_eq!(store.list_auth_keys().await.unwrap(), vec![bobs]);
+        assert!(store.generation().await.unwrap() > before);
+        assert!(woken.has_changed().unwrap());
+        assert!(
+            !net.snapshot()
+                .await
+                .unwrap()
+                .users
+                .iter()
+                .any(|u| u.id == alice)
+        );
+
+        // Deleting a user who is gone changes nothing.
+        let before = store.generation().await.unwrap();
+        assert!(!net.delete_user(alice).await.unwrap());
+        assert_eq!(store.generation().await.unwrap(), before);
+    }
 }
 
 /// Spends the single-use key `one` and then never answers.

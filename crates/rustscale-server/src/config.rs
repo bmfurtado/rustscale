@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
 use ipnet::{Ipv4Net, Ipv6Net};
+use rustscale_core::{DnsRecord, DnsSettings, Resolver};
 use rustscale_types::DerpRegion;
 use serde::Deserialize;
 
@@ -21,6 +22,14 @@ pub struct Config {
     pub server_url: String,
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
+    /// Certificate chain (PEM) to serve HTTPS with on `listen_addr`. Set
+    /// together with `tls_key_path`; without them the server speaks plain
+    /// HTTP and needs a reverse proxy for TLS.
+    #[serde(default)]
+    pub tls_cert_path: Option<PathBuf>,
+    /// Private key (PEM) of the certificate in `tls_cert_path`.
+    #[serde(default)]
+    pub tls_key_path: Option<PathBuf>,
     /// The server's Noise private key. Created on first start. Clients pin
     /// the matching public key, so losing it forces every node to log in again.
     #[serde(default = "default_noise_key_path")]
@@ -46,6 +55,8 @@ pub struct Config {
     pub oidc: Option<OidcConfig>,
     #[serde(default)]
     pub policy: PolicyConfig,
+    #[serde(default)]
+    pub logtail: Logtail,
     /// How long one operation (a registration, a policy change, ...) may
     /// take before it is abandoned and undone, so that a stuck one
     /// cannot stall the others.
@@ -82,7 +93,7 @@ pub struct Expiry(pub Option<Duration>);
 
 /// Longest expiry accepted. Anything longer is a typo or means "never",
 /// which is written `0`.
-const MAX_EXPIRY_SECS: u64 = 100 * 365 * 86_400;
+pub(crate) const MAX_EXPIRY_SECS: u64 = 100 * 365 * 86_400;
 
 impl<'de> Deserialize<'de> for Expiry {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -260,6 +271,16 @@ impl Prefixes {
     }
 }
 
+/// Tailscale clients upload their own logs to Tailscale's log server
+/// (`log.tailscale.com`) unless the control server tells them not to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Logtail {
+    /// Whether clients are left to upload their logs to Tailscale.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dns {
@@ -269,6 +290,42 @@ pub struct Dns {
     /// Domain node names live under: `<name>.<base_domain>`.
     #[serde(default = "default_base_domain")]
     pub base_domain: String,
+    #[serde(default)]
+    pub nameservers: Nameservers,
+    /// Whether `nameservers.global` replace the resolvers a device
+    /// already has, or are only used by devices that have none. Unset
+    /// means they replace them, as in Headscale.
+    #[serde(default)]
+    pub override_local_dns: Option<bool>,
+    /// Domains clients try bare names under, after the base domain.
+    #[serde(default)]
+    pub search_domains: Vec<String>,
+    /// Address records clients answer themselves.
+    #[serde(default)]
+    pub extra_records: Vec<ExtraRecord>,
+}
+
+/// Resolvers clients are told to use: IP addresses for plain DNS, or
+/// `https://` URLs for DNS over HTTPS.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Nameservers {
+    /// For every name no other rule covers.
+    #[serde(default)]
+    pub global: Vec<String>,
+    /// For the names under one domain (split DNS).
+    #[serde(default)]
+    pub split: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraRecord {
+    pub name: String,
+    /// `A` or `AAAA`. May be left out: the address says which.
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    pub value: IpAddr,
 }
 
 impl Default for Dns {
@@ -276,30 +333,60 @@ impl Default for Dns {
         Self {
             magic_dns: default_magic_dns(),
             base_domain: default_base_domain(),
+            nameservers: Nameservers::default(),
+            override_local_dns: None,
+            search_domains: Vec::new(),
+            extra_records: Vec::new(),
         }
     }
+}
+
+/// Whether `domain` is a domain name as this server writes them:
+/// lowercase letters, digits and hyphens in labels separated by dots,
+/// without a trailing dot.
+fn is_domain(domain: &str) -> bool {
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    domain.len() <= 253 && domain.split('.').all(label_ok)
+}
+
+const DOMAIN_RULES: &str = "use lowercase letters, digits and hyphens in labels separated by \
+                            dots, without a trailing dot";
+
+fn parse_resolver(setting: &str, text: &str) -> anyhow::Result<Resolver> {
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Ok(Resolver::Ip(ip));
+    }
+    let is_https_url = text.starts_with("https://")
+        && text
+            .parse::<axum::http::Uri>()
+            .is_ok_and(|uri| uri.host().is_some_and(|host| !host.is_empty()));
+    anyhow::ensure!(
+        is_https_url,
+        "{setting} has {text:?}, which is neither an IP address nor an https:// URL of a \
+         DNS-over-HTTPS resolver"
+    );
+    Ok(Resolver::Https(text.to_owned()))
 }
 
 impl Dns {
     fn validate(&self, server_url: &str) -> anyhow::Result<()> {
         let domain = &self.base_domain;
-        let label_ok = |label: &str| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        };
         // A node name is a label of up to 63 bytes and a dot in front of
         // the domain, and a full name may not exceed 253.
         anyhow::ensure!(
-            domain.len() <= 253 - 64 && domain.split('.').all(label_ok),
-            "dns.base_domain = {domain:?} is not a domain name: use lowercase letters, digits \
-             and hyphens in labels separated by dots, without a trailing dot, at most 189 \
+            domain.len() <= 253 - 64 && is_domain(domain),
+            "dns.base_domain = {domain:?} is not a domain name: {DOMAIN_RULES}, at most 189 \
              characters"
         );
+        self.settings()?;
         if !self.magic_dns {
             return Ok(());
         }
@@ -322,6 +409,89 @@ impl Dns {
             );
         }
         Ok(())
+    }
+
+    /// The nameservers, search domains and records clients are sent, or
+    /// what is wrong with them.
+    pub fn settings(&self) -> anyhow::Result<DnsSettings> {
+        let nameservers = self
+            .nameservers
+            .global
+            .iter()
+            .map(|text| parse_resolver("dns.nameservers.global", text))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            self.override_local_dns != Some(true) || !nameservers.is_empty(),
+            "dns.override_local_dns is true but dns.nameservers.global is empty: devices \
+             would be left with no resolver. List the nameservers that replace theirs"
+        );
+
+        let mut split = BTreeMap::new();
+        for (domain, resolvers) in &self.nameservers.split {
+            let setting = format!("dns.nameservers.split.{domain:?}");
+            anyhow::ensure!(
+                is_domain(domain),
+                "{setting} is not a domain name: {DOMAIN_RULES}"
+            );
+            // With MagicDNS on, clients answer for the base domain
+            // themselves; a second answer for it would contradict that.
+            anyhow::ensure!(
+                !(self.magic_dns && *domain == self.base_domain),
+                "{setting} is dns.base_domain, which clients resolve themselves while \
+                 magic_dns is on"
+            );
+            anyhow::ensure!(
+                !resolvers.is_empty(),
+                "{setting} lists no nameservers: give at least one"
+            );
+            let resolvers = resolvers
+                .iter()
+                .map(|text| parse_resolver(&setting, text))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            split.insert(domain.clone(), resolvers);
+        }
+
+        for domain in &self.search_domains {
+            anyhow::ensure!(
+                is_domain(domain),
+                "dns.search_domains has {domain:?}, which is not a domain name: {DOMAIN_RULES}"
+            );
+        }
+
+        let mut extra_records = Vec::new();
+        for record in &self.extra_records {
+            let ExtraRecord { name, kind, value } = record;
+            anyhow::ensure!(
+                is_domain(name),
+                "dns.extra_records has the name {name:?}, which is not a domain name: \
+                 {DOMAIN_RULES}"
+            );
+            let expected = if value.is_ipv4() { "A" } else { "AAAA" };
+            if let Some(kind) = kind {
+                anyhow::ensure!(
+                    kind == "A" || kind == "AAAA",
+                    "dns.extra_records has a record of type {kind:?} for {name}: clients \
+                     only answer A and AAAA records"
+                );
+                anyhow::ensure!(
+                    kind == expected,
+                    "dns.extra_records gives {name} the address {value} in a record of type \
+                     {kind}: that address needs type {expected}"
+                );
+            }
+            extra_records.push(DnsRecord {
+                name: name.clone(),
+                addr: *value,
+            });
+        }
+
+        Ok(DnsSettings {
+            nameservers,
+            override_local_dns: self.override_local_dns.unwrap_or(true),
+            split,
+            search_domains: self.search_domains.clone(),
+            extra_records,
+        })
     }
 }
 
@@ -492,10 +662,22 @@ impl Config {
         config.dns.validate(&config.server_url)?;
         config.derp.validate()?;
         anyhow::ensure!(
+            config.tls_cert_path.is_some() == config.tls_key_path.is_some(),
+            "tls_cert_path and tls_key_path must be set together"
+        );
+        anyhow::ensure!(
             !config.operation_timeout.is_zero(),
             "operation_timeout must be longer than 0"
         );
         Ok(config)
+    }
+
+    /// The certificate and key to serve HTTPS with, if configured.
+    pub fn tls(&self) -> Option<crate::tls::CertFiles> {
+        Some(crate::tls::CertFiles {
+            cert: self.tls_cert_path.clone()?,
+            key: self.tls_key_path.clone()?,
+        })
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -519,6 +701,7 @@ mod tests {
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
         assert!(cfg.dns.magic_dns);
+        assert!(!cfg.logtail.enabled);
         #[cfg(feature = "derp-url")]
         assert_eq!(
             cfg.derp.urls,
@@ -727,12 +910,158 @@ mod tests {
     }
 
     #[test]
+    fn client_log_uploads_can_be_left_on() {
+        let cfg =
+            Config::from_toml("server_url = \"https://ts.example.com\"\n[logtail]\nenabled = true")
+                .unwrap();
+        assert!(cfg.logtail.enabled);
+    }
+
+    #[test]
     fn magic_dns_can_be_turned_off() {
         let cfg =
             Config::from_toml("server_url = \"https://ts.example.com\"\n[dns]\nmagic_dns = false")
                 .unwrap();
         assert!(!cfg.dns.magic_dns);
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
+    }
+
+    #[test]
+    fn nameservers_search_domains_and_records_are_read() {
+        let cfg = Config::from_toml(
+            r#"
+            server_url = "https://rs.example.com"
+            [dns]
+            base_domain = "ts.example.com"
+            search_domains = ["corp.example.com"]
+            extra_records = [
+                { name = "grafana.ts.example.com", type = "A", value = "100.64.0.9" },
+                { name = "grafana.ts.example.com", value = "fd7a:115c:a1e0::9" },
+            ]
+            [dns.nameservers]
+            global = ["9.9.9.9", "2620:fe::fe", "https://dns.nextdns.io/abc123"]
+            [dns.nameservers.split]
+            "corp.example.com" = ["10.0.0.53"]
+            "#,
+        )
+        .unwrap();
+        let ip = |s: &str| Resolver::Ip(s.parse().unwrap());
+        let record = |addr: &str| DnsRecord {
+            name: "grafana.ts.example.com".into(),
+            addr: addr.parse().unwrap(),
+        };
+        assert_eq!(
+            cfg.dns.settings().unwrap(),
+            DnsSettings {
+                nameservers: vec![
+                    ip("9.9.9.9"),
+                    ip("2620:fe::fe"),
+                    Resolver::Https("https://dns.nextdns.io/abc123".into()),
+                ],
+                // Unless told otherwise the nameservers replace the device's own.
+                override_local_dns: true,
+                split: BTreeMap::from([("corp.example.com".to_owned(), vec![ip("10.0.0.53")])]),
+                search_domains: vec!["corp.example.com".into()],
+                extra_records: vec![record("100.64.0.9"), record("fd7a:115c:a1e0::9")],
+            }
+        );
+
+        let cfg = Config::from_toml(
+            "server_url = \"https://rs.example.com\"\n[dns]\noverride_local_dns = false\n\
+             [dns.nameservers]\nglobal = [\"9.9.9.9\"]",
+        )
+        .unwrap();
+        assert!(!cfg.dns.settings().unwrap().override_local_dns);
+
+        // With nothing set, clients are sent no nameservers or records.
+        let cfg = Config::from_toml("server_url = \"https://rs.example.com\"").unwrap();
+        assert_eq!(
+            cfg.dns.settings().unwrap(),
+            DnsSettings {
+                override_local_dns: true,
+                ..DnsSettings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn dns_settings_clients_could_not_use_are_refused() {
+        let refused = |dns: &str, why: &str| {
+            let text = format!("server_url = \"https://rs.example.com\"\n[dns]\n{dns}");
+            let err = Config::from_toml(&text).unwrap_err().to_string();
+            assert!(err.contains(why), "{dns}: {err}");
+        };
+        // Nameservers are IP addresses or DNS-over-HTTPS URLs.
+        for bad in [
+            "dns.example.com",
+            "9.9.9.9:53",
+            "http://9.9.9.9/q",
+            "https://",
+            "",
+        ] {
+            refused(
+                &format!("[dns.nameservers]\nglobal = [\"{bad}\"]"),
+                "neither an IP address nor an https:// URL",
+            );
+            refused(
+                &format!("[dns.nameservers.split]\n\"corp.example.com\" = [\"{bad}\"]"),
+                "neither an IP address nor an https:// URL",
+            );
+        }
+        // Overriding with nothing would leave devices without DNS.
+        refused(
+            "override_local_dns = true",
+            "dns.nameservers.global is empty",
+        );
+        // Split DNS needs a domain, other than the one clients answer
+        // for themselves, and somewhere to send its queries.
+        for bad in ["Corp.example.com", "corp.example.com.", "*.example.com", ""] {
+            refused(
+                &format!("[dns.nameservers.split]\n\"{bad}\" = [\"10.0.0.53\"]"),
+                "is not a domain name",
+            );
+            refused(
+                &format!("search_domains = [\"{bad}\"]"),
+                "is not a domain name",
+            );
+            refused(
+                &format!("extra_records = [{{ name = \"{bad}\", value = \"100.64.0.9\" }}]"),
+                "is not a domain name",
+            );
+        }
+        refused(
+            "[dns.nameservers.split]\n\"rustscale.internal\" = [\"10.0.0.53\"]",
+            "which clients resolve themselves",
+        );
+        refused(
+            "[dns.nameservers.split]\n\"corp.example.com\" = []",
+            "lists no nameservers",
+        );
+        // Records are addresses, of the type they say.
+        refused(
+            "extra_records = [{ name = \"a.example.com\", type = \"CNAME\", value = \"100.64.0.9\" }]",
+            "only answer A and AAAA",
+        );
+        refused(
+            "extra_records = [{ name = \"a.example.com\", type = \"AAAA\", value = \"100.64.0.9\" }]",
+            "needs type A",
+        );
+        refused(
+            "extra_records = [{ name = \"a.example.com\", type = \"A\", value = \"fd7a::9\" }]",
+            "needs type AAAA",
+        );
+        refused(
+            "extra_records = [{ name = \"a.example.com\", value = \"elsewhere.example.com\" }]",
+            "invalid IP address",
+        );
+
+        // With MagicDNS off nothing answers for the base domain, so its
+        // names may be sent to a nameserver.
+        Config::from_toml(
+            "server_url = \"https://rs.example.com\"\n[dns]\nmagic_dns = false\n\
+             [dns.nameservers.split]\n\"rustscale.internal\" = [\"10.0.0.53\"]",
+        )
+        .unwrap();
     }
 
     #[test]
@@ -892,6 +1221,20 @@ mod tests {
         // A path only makes sense for a backend that has a file.
         assert!(with_store("backend = \"memory\"\npath = \"/data/rs.db\"").is_err());
         assert!(with_store("backend = \"postgres\"").is_err());
+    }
+
+    #[test]
+    fn tls_needs_both_the_certificate_and_the_key() {
+        let base = "server_url = \"https://x\"\n";
+        assert_eq!(Config::from_toml(base).unwrap().tls(), None);
+        for one in ["tls_cert_path = \"/c.pem\"", "tls_key_path = \"/k.pem\""] {
+            let err = Config::from_toml(&format!("{base}{one}\n")).unwrap_err();
+            assert!(err.to_string().contains("set together"), "{err}");
+        }
+        let both = format!("{base}tls_cert_path = \"/c.pem\"\ntls_key_path = \"/k.pem\"\n");
+        let tls = Config::from_toml(&both).unwrap().tls().unwrap();
+        assert_eq!(tls.cert, Path::new("/c.pem"));
+        assert_eq!(tls.key, Path::new("/k.pem"));
     }
 
     #[test]
