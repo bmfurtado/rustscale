@@ -252,21 +252,23 @@ impl fmt::Display for Difference {
 
 /// Every place where `ours` and `theirs` differ. Objects are compared
 /// field by field, and lists of the same length item by item; lists of
-/// different lengths differ as a whole. A field that is `null` or absent
-/// on one side and an empty list or object on the other does not count:
-/// clients treat the two alike.
+/// different lengths differ as a whole. A field only one side has is a
+/// difference whatever its value: in a map keyed by data, such as the
+/// DNS routes or a node's capabilities, the key being there is what
+/// counts. Where both have the field, `null`, an empty list and an
+/// empty object count as the same: clients treat them alike.
 pub fn differences(ours: &Value, theirs: &Value) -> Vec<Difference> {
     let mut found = Vec::new();
     compare(&mut Vec::new(), Some(ours), Some(theirs), &mut found);
     found
 }
 
-fn empty(value: Option<&Value>) -> bool {
+fn empty(value: &Value) -> bool {
     match value {
-        None | Some(Value::Null) => true,
-        Some(Value::Array(items)) => items.is_empty(),
-        Some(Value::Object(fields)) => fields.is_empty(),
-        Some(_) => false,
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
     }
 }
 
@@ -294,7 +296,7 @@ fn compare(
                 path.pop();
             }
         }
-        _ if ours == theirs || (empty(ours) && empty(theirs)) => {}
+        (Some(a), Some(b)) if a == b || (empty(a) && empty(b)) => {}
         _ => found.push(Difference {
             path: path.clone(),
             ours: ours.cloned(),
@@ -390,15 +392,22 @@ mod tests {
         theirs["PacketFilter"][0]["Srcs"][0] = theirs["SelfNode"]["Addresses"][0].clone();
         theirs["Peers"][0]["Cap"] = json!(130);
         theirs["UserProfiles"]["15"]["LoginName"] = json!("bob");
-        // Not differences: nothing against an empty list.
+        // A key only one side has, though its value is empty: a DNS
+        // route to no resolver is a route.
+        theirs["DNS"] = json!({"Routes": {"64.100.in-addr.arpa": null}});
+        let mut ours = ours;
+        ours["DNS"] = json!({"Routes": {}});
+        // Not differences: an empty list against null, where both have
+        // the field.
+        ours["Peers"][0]["Tags"] = json!(null);
         theirs["Peers"][0]["Tags"] = json!([]);
-        theirs["SSHPolicy"] = json!(null);
 
         let found = differences(&comparable(&ours), &comparable(&theirs));
         let places: Vec<String> = found.iter().map(|d| d.path.join("/")).collect();
         assert_eq!(
             places,
             [
+                "DNS/Routes/64.100.in-addr.arpa",
                 "PacketFilter/0/Srcs/0",
                 "Peers/router/AllowedIPs/0",
                 "Peers/router/Cap",
@@ -410,17 +419,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            found[0].to_string(),
+            found[1].to_string(),
             r#"PacketFilter/0/Srcs/0: "router.v4/32" here, "laptop.v4/32" on the reference"#
         );
         assert_eq!(
-            found[2].to_string(),
+            found[3].to_string(),
             "Peers/router/Cap: nothing here, 130 on the reference"
         );
-        assert!(found[2].is_at("Peers/*/Cap") && found[2].is_at("Peers/router/Cap"));
-        assert!(!found[2].is_at("Peers/*/Online") && !found[2].is_at("Peers/router/Cap/x"));
+        assert!(found[3].is_at("Peers/*/Cap") && found[3].is_at("Peers/router/Cap"));
+        assert!(!found[3].is_at("Peers/*/Online") && !found[3].is_at("Peers/router/Cap/x"));
         // Nor at a place it is only inside of.
-        assert!(!found[2].is_at("Peers") && !found[2].is_at("Peers/router"));
+        assert!(!found[3].is_at("Peers") && !found[3].is_at("Peers/router"));
     }
 
     #[test]
