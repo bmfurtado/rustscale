@@ -773,6 +773,17 @@ fn parse_tests(value: &Value) -> Result<Vec<PolicyTest>, PolicyError> {
             let Some(entry) = object(entry, "tests entry")? else {
                 return Ok(PolicyTest::default());
             };
+            // A field that is not read would be an expectation nobody
+            // checks.
+            for field in entry.keys() {
+                match field.as_str() {
+                    "src" | "proto" | "accept" | "deny" => {}
+                    "srcPostureAttrs" => {
+                        return Err(PolicyError::Unsupported("tests.srcPostureAttrs".to_owned()));
+                    }
+                    other => return invalid(format!("unknown tests field {other:?}")),
+                }
+            }
             Ok(PolicyTest {
                 src: text(entry.get("src"), "tests src")?.unwrap_or_default(),
                 proto: text(entry.get("proto"), "tests proto")?.filter(|proto| !proto.is_empty()),
@@ -1595,6 +1606,44 @@ mod tests {
         // without such forms has nothing noted.
         assert!(Policy::parse_stored(r#"{"ssh": [{"action": "accept"}]}"#).is_err());
         assert_eq!(Policy::parse_stored(r#"{"acls": []}"#).unwrap().1, [""; 0]);
+    }
+
+    #[test]
+    fn a_tests_entry_is_read_in_full_or_refused() {
+        let policy = Policy::parse(
+            r#"{"tests": [
+                {"src": "alice@", "proto": "udp", "accept": ["a:1"], "deny": ["b:2", "c:3"]},
+                {"proto": ""},
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            policy.tests,
+            [
+                PolicyTest {
+                    src: "alice@".to_owned(),
+                    proto: Some("udp".to_owned()),
+                    accept: vec!["a:1".to_owned()],
+                    deny: vec!["b:2".to_owned(), "c:3".to_owned()],
+                },
+                PolicyTest::default(),
+            ]
+        );
+        // A misspelt field would be an expectation nobody checks.
+        assert_eq!(
+            Policy::parse(r#"{"tests": [{"src": "alice@", "dney": ["b:2"]}]}"#)
+                .unwrap_err()
+                .to_string(),
+            "unknown tests field \"dney\""
+        );
+        assert_eq!(
+            Policy::parse(r#"{"tests": [{"src": "alice@", "srcPostureAttrs": {}}]}"#),
+            Err(PolicyError::Unsupported("tests.srcPostureAttrs".to_owned()))
+        );
+        assert!(matches!(
+            Policy::parse(r#"{"tests": [{"src": "alice@", "accept": "a:1"}]}"#),
+            Err(PolicyError::Syntax(_))
+        ));
     }
 
     #[test]
