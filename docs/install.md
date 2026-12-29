@@ -5,15 +5,16 @@ rustscale is one program, `rustscale`. It runs the control server
 server. It needs a config file, a directory to keep its state in, and a
 reverse proxy that terminates TLS in front of it.
 
-There are three ways to get it:
+There are four ways to get it:
 
 - [a container image](#container-image),
+- [a Debian package](#debian-and-ubuntu-package), for Debian and Ubuntu,
 - [a release archive](#release-archive-with-systemd) with a statically
-  linked Linux binary and a systemd unit,
+  linked Linux binary and a systemd unit, for other distributions,
 - [building from source](#from-source).
 
 > **No release has been published yet.** Until the first one, the image
-> and the archives below do not exist: build the image yourself with
+> the packages and the archives below do not exist: build the image yourself with
 > `docker build -t rustscale .` in a checkout, or build from source.
 > rustscale is pre-alpha; see the [README](../README.md) for what works.
 
@@ -96,6 +97,41 @@ docker exec rustscale rustscale preauthkeys create --user alice
 A command that reads a file, such as `policy set --file`, needs the file
 inside the container: mount it, or copy it in with `docker cp`.
 
+## Debian and Ubuntu package
+
+Each release has a package per architecture, `rustscale_<version>_amd64.deb`
+and `…_arm64.deb`, on the
+[releases page](https://github.com/bmfurtado/rustscale/releases). It
+installs the binary as `/usr/bin/rustscale`, the systemd unit, and the
+example config as `/etc/rustscale/config.toml`, and creates the
+`rustscale` user the server runs as.
+
+```sh
+sudo dpkg -i rustscale_<version>_amd64.deb
+sudoedit /etc/rustscale/config.toml     # set server_url
+sudo systemctl start rustscale
+```
+
+The server is enabled at boot but not started by the installation, since
+it needs `server_url` first. Installing a newer package restarts it and
+keeps your config.
+
+Admin commands need access to the admin socket: run them with `sudo`, or
+add your user to the `rustscale` group. Members of that group can read
+the config file, so keep secrets out of it, as described
+[below](#release-archive-with-systemd).
+
+```sh
+sudo rustscale users create alice
+journalctl -u rustscale -f              # the server's log
+```
+
+Removing the package, even with `--purge`, leaves `/var/lib/rustscale`
+in place: delete it yourself if the database and the Noise key are no
+longer wanted.
+
+[Checking a download](#checking-a-download) applies to the packages too.
+
 ## Release archive with systemd
 
 Each release has an archive per architecture,
@@ -103,19 +139,7 @@ Each release has an archive per architecture,
 the [releases page](https://github.com/bmfurtado/rustscale/releases). The
 binary in it is statically linked, so it runs on any Linux distribution.
 The archive also holds the example config and the systemd unit.
-
-Check the download against `SHA256SUMS` from the same release:
-
-```sh
-sha256sum --check --ignore-missing SHA256SUMS
-```
-
-The archives also carry a build provenance attestation, which shows they
-were built by this repository's release workflow:
-
-```sh
-gh attestation verify rustscale-<version>-linux-amd64.tar.gz --repo bmfurtado/rustscale
-```
+[Check the download](#checking-a-download) before installing it.
 
 Install as root:
 
@@ -160,6 +184,21 @@ journalctl -u rustscale -f              # the server's log
 
 To upgrade, replace `/usr/local/bin/rustscale` and run
 `systemctl restart rustscale`.
+
+## Checking a download
+
+Check an archive or a package against `SHA256SUMS` from the same release:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Both also carry a build provenance attestation, which shows they
+were built by this repository's release workflow:
+
+```sh
+gh attestation verify rustscale-<version>-linux-amd64.tar.gz --repo bmfurtado/rustscale
+```
 
 ## From source
 

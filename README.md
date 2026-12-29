@@ -23,7 +23,8 @@ rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 ## Trying it
 
 [docs/install.md](docs/install.md) covers installing it properly: the
-container image, release binaries with a systemd unit, and the reverse
+container image, the Debian package, release binaries with a systemd
+unit, and the reverse
 proxy in front. To try it from a checkout:
 
 ```sh
@@ -72,7 +73,7 @@ a `rustscale nodes register` command for an administrator to run.
 | `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a DERP relay and a Dex identity provider in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
-| `Dockerfile`, `packaging` | The container image, the systemd unit, and the check that the image works |
+| `Dockerfile`, `packaging` | The container image, the systemd unit, the Debian package, and the checks that the image and the package work |
 | `docs/install.md` | How to install and run it |
 | `docs/decisions` | Design decisions and their reasons |
 | `AGENTS.md` | Rules for coding agents writing or reviewing changes |

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Installs a built package on this machine and checks that it works the way
+# docs/install.md says: the server is enabled but waits for its config,
+# starts under systemd with the unit's confinement, takes admin commands,
+# stops cleanly, keeps its state, and is removed without losing it.
+#
+# Changes the machine it runs on: meant for a throwaway one, such as a CI
+# runner. Needs root and a running systemd.
+#
+#   sudo packaging/deb/test-install.sh <package.deb>
+set -euo pipefail
+
+deb=${1:?usage: test-install.sh <package.deb>}
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+[ -d /run/systemd/system ] || { echo "needs a running systemd" >&2; exit 1; }
+
+failed() {
+    echo "FAILED; the server's log:" >&2
+    journalctl -u rustscale --no-pager -n 50 >&2 || true
+}
+trap failed ERR
+
+echo "== the package installs"
+dpkg -i "$deb"
+test "$(systemctl is-enabled rustscale)" = enabled
+if systemctl is-active --quiet rustscale; then
+    echo "the server was started before it was configured" >&2
+    false
+fi
+test "$(stat -c '%U:%G %a' /etc/rustscale/config.toml)" = "root:rustscale 640"
+rustscale configtest
+
+echo "== the server starts under systemd"
+# Paths stay at their defaults, so this checks the unit provides them. No
+# relay list is fetched: the test must not need the internet.
+cat >/etc/rustscale/config.toml <<CONFIG
+server_url = "http://127.0.0.1:8080"
+
+[derp]
+urls = []
+CONFIG
+systemctl start rustscale
+for _ in $(seq 1 50); do
+    [ "$(curl -fsS http://127.0.0.1:8080/health 2>/dev/null)" = ok ] && break
+    sleep 0.2
+done
+test "$(curl -fsS http://127.0.0.1:8080/health)" = ok
+test "$(stat -c '%U' /var/lib/rustscale/db.sqlite)" = rustscale
+
+echo "== admin commands work"
+rustscale users create smoke
+rustscale preauthkeys create --user smoke >/dev/null
+
+echo "== the server stops when asked and keeps its state"
+systemctl stop rustscale
+test "$(systemctl show rustscale --property=Result --value)" = success
+systemctl start rustscale
+for _ in $(seq 1 50); do
+    [ -S /var/run/rustscale/rustscale.sock ] && break
+    sleep 0.2
+done
+rustscale --output json users list | grep -q '"smoke"'
+
+echo "== removing the package stops the server and keeps its state"
+dpkg --purge rustscale
+if systemctl is-active --quiet rustscale; then
+    echo "the server still runs after the package was removed" >&2
+    false
+fi
+test ! -e /usr/bin/rustscale
+test -f /var/lib/rustscale/db.sqlite
+
+echo "ok"
