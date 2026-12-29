@@ -104,7 +104,16 @@ description = "Ephemeral nodes removed after inactivity"
 status = "partial"
 tests = [
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
-    "rustscale-core::ephemeral_nodes_are_removed_when_their_stream_ends",
+    "rustscale-server::an_ephemeral_node_that_reconnects_in_time_keeps_its_node",
+    "rustscale-core::ephemeral_nodes_are_removed_after_the_inactivity_timeout",
+    "rustscale-core::an_ephemeral_node_that_reconnects_in_time_is_kept",
+    "rustscale-core::an_ephemeral_node_is_kept_while_any_of_its_streams_is_open",
+    "rustscale-core::an_ephemeral_node_that_never_connects_is_removed_after_the_timeout",
+    "rustscale-core::the_inactivity_timeout_is_the_configured_one",
+    "rustscale-core::a_short_timeout_still_lets_an_ephemeral_node_connect_first",
+    "rustscale-core::a_node_that_cannot_be_read_is_treated_as_possibly_ephemeral",
+    "rustscale-core::ephemeral_nodes_left_from_before_a_restart_are_removed_unless_they_return",
+    "rustscale-server::ephemeral_inactivity_timeout_is_a_duration",
 ]
 
 [[feature]]
