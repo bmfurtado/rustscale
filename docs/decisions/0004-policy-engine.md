@@ -45,8 +45,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   Once a policy is set, only what it accepts is allowed, whatever the
   option says; a policy without `acls` allows nothing.
 - **A policy that cannot be enforced in full is refused.** The engine
-  handles `acls`, `groups`, `hosts` and `tagOwners`. A policy with a
-  non-empty `grants`, `ssh`, `tests`, `nodeAttrs`, `postures` or similar
+  handles `acls`, `grants`, `groups`, `hosts` and `tagOwners`. A policy
+  with a non-empty `ssh`, `tests`, `nodeAttrs`, `postures` or similar
   section is rejected by name, because ignoring a section would leave the
   operator with rules that silently do nothing. `autoApprovers` is the
   exception: it is validated and stored but approves nothing until nodes
@@ -88,13 +88,43 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   can send a file to the user's other device. rustscale does not, because
   the note above promises that only what a policy accepts is allowed, and
   an operator may keep the devices of a shared account apart. Whether to
-  follow Tailscale here is open with the maintainer.
+  follow Tailscale here is open with the maintainer. Two grant captures
+  depend on it and are listed as known gaps.
 - **Peer lists are not always mutual.** Normally two devices see each
   other when either may send to the other. Tailscale also tells a device
   about some that are not told about it, for example the devices of a
   user whose router carries another user's address, so
   `PolicyEngine::visible_peers` is asked per device and its answers are
   not assumed symmetric.
+
+## Grants
+
+- **One compiler for both.** An ACL is compiled as the grants it is short
+  for, one per destination, so the two cannot drift apart. Grants come
+  first in a device's filter, whatever order the file has the sections
+  in, as on Tailscale.
+- **Capabilities ride in the packet filter.** A grant's `app` reaches the
+  destination as a rule with `CapGrant` instead of ports, which is how
+  Tailscale delivers it: the node enforces nothing, an application on it
+  asks its client what a peer holds. `FilterRule` in `rustscale-types`
+  gains `cap_grant` for this. Granting Taildrive or peer-relay access
+  also sends the reversed rule with the paired capability
+  (`drive-sharer`, `relay-target`), which the client needs to offer the
+  service; a policy cannot name the paired ones itself.
+- **Only capabilities a policy is meant to grant.** Names in
+  `tailscale.com/` are refused except the ones Tailscale lets a policy
+  hand out. Everything else under that domain is the control plane's to
+  give.
+- **`via` is compiled, not yet steered.** The routers a grant names get
+  the rules for the destinations their approved routes cover and see
+  the grant's sources. A source is not yet steered to the named router:
+  where another router serves the same subnet and was chosen for it,
+  the source's traffic goes there and is dropped, so such a grant can
+  fall short of the access it gives but cannot widen it. Steering the
+  sources to the named routers' routes is #60.
+- **`user:*@domain`** names every user whose e-mail address is in that
+  domain, as a source or destination. It is refused as a group member,
+  as on Tailscale.
 
 ## Changes to the plugin traits
 
@@ -122,5 +152,5 @@ nodes are a target.
 
 - Tags a client asks for with `--advertise-tags` (#22). Tags come only
   from pre-auth keys today, which an administrator creates.
-- Grants and policy self-tests (#20), SSH rules (#21), subnet routes, exit
-  nodes and auto-approval (#19).
+- Policy self-tests (#20), SSH rules (#21), subnet routes, exit nodes and
+  auto-approval (#19).

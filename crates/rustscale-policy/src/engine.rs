@@ -74,7 +74,7 @@ pub enum DefaultPolicy {
     DenyAll,
 }
 
-/// Enforces a Tailscale policy file's `acls`.
+/// Enforces a Tailscale policy file's `acls` and `grants`.
 ///
 /// With no policy set, the [`DefaultPolicy`] applies. Once one is set,
 /// only what it accepts is allowed, whatever the default.

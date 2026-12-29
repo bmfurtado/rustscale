@@ -655,6 +655,14 @@ fn filter_rule(rule: &rustscale_types::FilterRule) -> tailcfg::FilterRule {
             })
             .collect(),
         ip_proto: rule.ip_proto.iter().map(|p| i32::from(*p)).collect(),
+        cap_grant: rule
+            .cap_grant
+            .iter()
+            .map(|grant| tailcfg::CapGrant {
+                dsts: grant.dsts.clone(),
+                cap_map: grant.cap_map.clone(),
+            })
+            .collect(),
     }
 }
 

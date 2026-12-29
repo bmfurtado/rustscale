@@ -1,5 +1,7 @@
 //! Compiled packet-filter rules, the output of a policy engine.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// An inclusive port range. `PortRange::ANY` matches every port.
@@ -35,8 +37,25 @@ pub struct NetPortRange {
     pub ports: PortRange,
 }
 
-/// One allow rule delivered to a node: traffic from any of `src_ips` to any
-/// of `dst_ports` is accepted. Tailscale's filter is default-deny.
+/// Application capabilities by name. Each has a list of values the
+/// application reads, or `None` where Tailscale sends `null`: a
+/// capability that is only a marker.
+pub type CapMap = BTreeMap<String, Option<Vec<serde_json::Value>>>;
+
+/// Capabilities the sources of a rule hold towards some destinations. The
+/// node enforces nothing here: an application on it asks which
+/// capabilities a connecting peer has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapGrant {
+    /// CIDR prefixes, always written with their length.
+    pub dsts: Vec<String>,
+    pub cap_map: CapMap,
+}
+
+/// One allow rule delivered to a node. Either traffic from any of
+/// `src_ips` to any of `dst_ports` is accepted, or, when `cap_grant` is
+/// set instead, `src_ips` hold the capabilities listed there. Tailscale's
+/// filter is default-deny.
 ///
 /// Addresses are kept in the textual forms clients accept, because sources
 /// may be `first-last` ranges and `*`, which no prefix type can hold.
@@ -49,6 +68,9 @@ pub struct FilterRule {
     /// IANA protocol numbers the rule covers. Empty means the client's
     /// default set: TCP, UDP and ICMP.
     pub ip_proto: Vec<u8>,
+    /// Empty for a rule about traffic.
+    #[serde(default)]
+    pub cap_grant: Vec<CapGrant>,
 }
 
 impl FilterRule {
@@ -61,6 +83,7 @@ impl FilterRule {
                 ports: PortRange::ANY,
             }],
             ip_proto: Vec::new(),
+            cap_grant: Vec::new(),
         }
     }
 }
