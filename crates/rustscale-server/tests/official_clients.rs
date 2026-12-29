@@ -293,7 +293,7 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
 
     // Long after the timeout would have ended it is the same node, with
     // the same addresses, and reachable.
-    while restarted.elapsed() < Duration::from_secs(60) {
+    while restarted.elapsed() < Duration::from_secs(75) {
         std::thread::sleep(Duration::from_secs(1));
     }
     let after = listed(&server, "node-b").unwrap();
@@ -305,9 +305,10 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
     assert!(pong.contains("pong"), "unexpected ping output: {pong}");
 
     // An ephemeral node that is gone when the server comes back is
-    // removed once the timeout has passed since the restart. The other
-    // client redials more than two minutes after its last dial.
-    std::thread::sleep(Duration::from_secs(80));
+    // removed once the timeout has passed since the restart, or the
+    // minute every stored node is given to come back if that is longer.
+    // The other client redials more than two minutes after its last dial.
+    std::thread::sleep(Duration::from_secs(65));
     drop(b);
     a.container().pause().unwrap();
     server.restart().unwrap();
@@ -323,7 +324,7 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
     }
     wait_until(
         "node-b is removed",
-        Duration::from_secs(40),
+        Duration::from_secs(60),
         &server,
         || listed(&server, "node-b").is_none(),
     );

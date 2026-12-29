@@ -90,6 +90,11 @@ impl CoreConfig {
     /// defaults to no expiry.
     pub const DEFAULT_NODE_EXPIRY: Duration = Duration::from_secs(180 * 24 * 60 * 60);
     pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+    /// The least time an ephemeral node has to open its first map
+    /// stream after it registers, however short the inactivity timeout:
+    /// a client asks for its map in a request of its own, after the one
+    /// that registered it.
+    pub const EPHEMERAL_FIRST_CONNECTION_GRACE: Duration = Duration::from_secs(60);
     /// What Headscale's example configuration sets.
     pub const DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 }
@@ -416,7 +421,11 @@ impl Tailnet {
                 if node.ephemeral {
                     // Counted from now, for a node that never opens a
                     // map stream.
-                    self.start_inactivity_timeout(node.id);
+                    let timeout = self.inner.config.ephemeral_inactivity_timeout;
+                    self.start_inactivity_timeout(
+                        node.id,
+                        timeout.max(CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE),
+                    );
                 }
                 if reattached {
                     self.notify_changed();
@@ -870,7 +879,7 @@ impl Tailnet {
             offline
         };
         if now_offline {
-            self.start_inactivity_timeout(node);
+            self.start_inactivity_timeout(node, self.inner.config.ephemeral_inactivity_timeout);
         }
         self.notify_changed();
     }
@@ -880,18 +889,25 @@ impl Tailnet {
     /// connected when the server stopped and never comes back would
     /// otherwise be kept for ever.
     pub async fn remove_inactive_ephemeral_nodes(&self) -> CoreResult<()> {
+        // A client that was connected needs a moment to notice and dial
+        // again, as one that has just registered does to connect.
+        let timeout = self
+            .inner
+            .config
+            .ephemeral_inactivity_timeout
+            .max(CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE);
         for node in self.store().list_nodes().await? {
             if node.ephemeral && !self.is_online(node.id) {
-                self.start_inactivity_timeout(node.id);
+                self.start_inactivity_timeout(node.id, timeout);
             }
         }
         Ok(())
     }
 
-    /// Remove `node` once the inactivity timeout has passed, if it is
-    /// ephemeral and has not opened a map stream by then. Replaces a
-    /// timeout already running for the node.
-    fn start_inactivity_timeout(&self, node: NodeId) {
+    /// Remove `node` once `timeout` has passed, if it is ephemeral and
+    /// has not opened a map stream by then. Replaces a timeout already
+    /// running for the node.
+    fn start_inactivity_timeout(&self, node: NodeId, timeout: Duration) {
         let mut inactive = self
             .inner
             .inactive
@@ -918,7 +934,7 @@ impl Tailnet {
                 }
             };
             if ephemeral {
-                tokio::time::sleep(tailnet.inner.config.ephemeral_inactivity_timeout).await;
+                tokio::time::sleep(timeout).await;
             }
             // From here on the removal is no longer stopped halfway by a
             // new map stream; it decides for itself whether to go ahead.

@@ -638,6 +638,51 @@ async fn the_inactivity_timeout_is_the_configured_one() {
     assert!(!is_stored(&net, &node).await);
 }
 
+/// However short the timeout, a node that has just registered, or was
+/// stored when the server started, has time to open its map stream.
+#[tokio::test(start_paused = true)]
+async fn a_short_timeout_still_lets_an_ephemeral_node_connect_first() {
+    const GRACE: Duration = CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE;
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant {
+            ephemeral: true,
+            ..Grant::user(user)
+        },
+    })];
+    let config = CoreConfig {
+        ephemeral_inactivity_timeout: Duration::ZERO,
+        ..CoreConfig::default()
+    };
+    let net = Tailnet::with_config(plugins.clone(), config.clone());
+    let connects = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let never = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+
+    tokio::time::sleep(GRACE - Duration::from_secs(1)).await;
+    assert!(is_stored(&net, &never).await);
+    let stream = net.connect(connects.id);
+    tokio::time::sleep(GRACE).await;
+    assert!(is_stored(&net, &connects).await);
+    assert!(!is_stored(&net, &never).await);
+
+    // The same after a restart, for a node that was connected.
+    let restarted = Tailnet::with_config(plugins, config);
+    restarted.remove_inactive_ephemeral_nodes().await.unwrap();
+    tokio::time::sleep(GRACE - Duration::from_secs(1)).await;
+    assert!(is_stored(&restarted, &connects).await);
+    let again = restarted.connect(connects.id);
+    tokio::time::sleep(GRACE).await;
+    assert!(is_stored(&restarted, &connects).await);
+
+    // Once its stream ends, the timeout is the configured one.
+    drop((stream, again));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(!is_stored(&restarted, &connects).await);
+}
+
 #[tokio::test(start_paused = true)]
 async fn nodes_that_are_not_ephemeral_are_kept_when_disconnected() {
     let (net, _) = tailnet_with_user(Grant::user).await;
