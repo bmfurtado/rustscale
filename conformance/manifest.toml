@@ -136,7 +136,13 @@ id = "cli.users.destroy"
 area = "users"
 source = "headscale"
 description = "Delete a user"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::admin_users_rename_and_destroy",
+    "rustscale-core::a_user_is_deleted_with_their_keys_once_their_nodes_are_gone",
+    "rustscale-store-sqlite::users_are_renamed_and_deleted",
+]
 
 [[feature]]
 id = "cli.users.list"
@@ -154,7 +160,13 @@ id = "cli.users.rename"
 area = "users"
 source = "headscale"
 description = "Rename a user"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::admin_users_rename_and_destroy",
+    "rustscale-core::renaming_a_user_renames_them_to_their_peers",
+    "rustscale-store-sqlite::users_are_renamed_and_deleted",
+]
 
 [[feature]]
 id = "cli.nodes.approve-routes"
