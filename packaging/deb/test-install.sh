@@ -2,7 +2,8 @@
 # Installs a built package on this machine and checks that it works the way
 # docs/install.md says: the server is enabled but waits for its config,
 # starts under systemd with the unit's confinement, takes admin commands,
-# stops cleanly, keeps its state, and is removed without losing it.
+# stops cleanly, keeps its state, comes back after a removal, and is purged
+# without losing its state.
 #
 # Changes the machine it runs on: meant for a throwaway one, such as a CI
 # runner. Needs root and a running systemd.
@@ -61,8 +62,25 @@ for _ in $(seq 1 50); do
 done
 rustscale --output json users list | grep -q '"smoke"'
 
-echo "== removing the package stops the server and keeps its state"
+echo "== removing the package stops the server; installing it again restores it"
+dpkg --remove rustscale
+if systemctl is-active --quiet rustscale; then
+    echo "the server still runs after the package was removed" >&2
+    false
+fi
+dpkg -i "$deb"
+test "$(systemctl is-enabled rustscale)" = enabled
+grep -q '^server_url = "http://127.0.0.1:8080"$' /etc/rustscale/config.toml
+systemctl start rustscale
+for _ in $(seq 1 50); do
+    [ -S /var/run/rustscale/rustscale.sock ] && break
+    sleep 0.2
+done
+rustscale --output json users list | grep -q '"smoke"'
+
+echo "== purging the package stops the server and keeps its state"
 dpkg --purge rustscale
+test ! -e /etc/systemd/system/multi-user.target.wants/rustscale.service
 if systemctl is-active --quiet rustscale; then
     echo "the server still runs after the package was removed" >&2
     false

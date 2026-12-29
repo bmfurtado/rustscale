@@ -42,6 +42,7 @@ Architecture: $arch
 Maintainer: The rustscale authors <noreply@github.com>
 Section: net
 Priority: optional
+Depends: passwd
 Installed-Size: $(du -sk --exclude=DEBIAN "$pkg" | cut -f1)
 Homepage: $(sed -n 's/^repository = "\(.*\)"/\1/p' "$root/Cargo.toml")
 Description: Self-hosted Tailscale control server
