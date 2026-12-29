@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 /// Capture directories in Headscale's testdata and the name of their
 /// reduced form under `crates/rustscale-policy/testdata/tailscale/`.
-const CATEGORIES: &[(&str, &str)] = &[("acl_results", "acl")];
+const CATEGORIES: &[(&str, &str)] = &[("acl_results", "acl"), ("grant_results", "grant")];
 
 pub fn import(root: &Path, headscale_testdata: &Path) -> anyhow::Result<()> {
     let target = root.join("crates/rustscale-policy/testdata/tailscale");

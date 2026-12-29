@@ -79,6 +79,43 @@ fn two_nodes_register_with_preauth_key_and_ping() {
 }
 
 #[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_register_and_ping_through_a_server_serving_https_itself() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    assert!(server.login_server().starts_with("https://"));
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    // A client that does not know the server's certificate authority
+    // refuses to talk to it, so the ones below do check the certificate.
+    let stranger = TailscaleNode::start(&net, "stranger").unwrap();
+    let up = stranger
+        .up(&server.login_server(), &key, Duration::from_secs(20))
+        .unwrap();
+    assert!(!up.success, "{}", up.output);
+    assert!(server.nodes().unwrap().is_empty());
+
+    let ca = server.ca_file().unwrap();
+    let a = TailscaleNode::start_trusting(&net, "node-a", ca).unwrap();
+    let b = TailscaleNode::start_trusting(&net, "node-b", ca).unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let out = a
+        .ping(&b.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 2, "{nodes:?}");
+    assert!(nodes.iter().all(|n| n["online"] == true), "{nodes:?}");
+}
+
+#[test]
 #[cfg(feature = "derp-url")]
 #[ignore = "needs docker; run in the integration CI job"]
 fn clients_use_relays_from_a_fetched_derp_map_and_follow_its_changes() {
@@ -509,6 +546,109 @@ fn the_policy_decides_who_reaches_what() {
         .set_policy(r#"{"tagOwners": {"tag:web": ["alice@"]}, "acls": []}"#)
         .unwrap();
     laptop.wait_for_peer_names(&[], wait).unwrap();
+    web.wait_for_peer_names(&[], wait).unwrap();
+    assert!(reach(&laptop, 8080).is_err());
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn grants_open_ports_and_hand_out_capabilities() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let phone = TailscaleNode::start(&net, "phone").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &phone, &bob);
+    join(&server, &web, &tagged);
+    let web_ip = web.ipv4().unwrap();
+    let laptop_ip = laptop.ipv4().unwrap();
+    let phone_ip = phone.ipv4().unwrap();
+    web.serve_greeting(8080, "open").unwrap();
+    web.serve_greeting(9090, "closed").unwrap();
+    let wait = Duration::from_secs(30);
+    let reach = |from: &TailscaleNode, port: u16| {
+        from.read_greeting(&web_ip, port, Duration::from_secs(10))
+    };
+    let context = || {
+        format!(
+            "Server log:\n{}\nweb log:\n{}",
+            server.logs(),
+            web.container().logs()
+        )
+    };
+
+    // Alice may use one port of the web server and is a reader of the
+    // application on it. Bob holds a capability there but may not connect.
+    server
+        .set_policy(
+            r#"{
+            "tagOwners": {"tag:web": ["alice@"]},
+            "grants": [
+                {"src": ["alice@"], "dst": ["tag:web"], "ip": ["tcp:8080"],
+                 "app": {"example.com/cap/notes": [{"role": "reader"}]}},
+                {"src": ["bob@"], "dst": ["tag:web"],
+                 "app": {"example.com/cap/audit": [{}]}},
+            ],
+        }"#,
+        )
+        .unwrap();
+
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    phone.wait_for_peer_names(&["web"], wait).unwrap();
+    web.wait_for_peer_names(&["laptop", "phone"], wait)
+        .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+
+    assert_eq!(
+        reach(&laptop, 8080).unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        "open"
+    );
+    let other_port = reach(&laptop, 9090);
+    assert!(other_port.is_err(), "laptop reached 9090: {other_port:?}");
+    let no_ports = reach(&phone, 8080);
+    assert!(no_ports.is_err(), "phone reached 8080: {no_ports:?}");
+
+    // The web server's own client reports who holds what, which is how an
+    // application on it finds out.
+    let caps = |ip: &str| web.whois(ip).unwrap()["CapMap"].clone();
+    assert_eq!(
+        caps(&laptop_ip)["example.com/cap/notes"],
+        serde_json::json!([{"role": "reader"}]),
+        "{}",
+        caps(&laptop_ip)
+    );
+    assert!(caps(&laptop_ip).get("example.com/cap/audit").is_none());
+    assert_eq!(
+        caps(&phone_ip)["example.com/cap/audit"],
+        serde_json::json!([{}]),
+        "{}",
+        caps(&phone_ip)
+    );
+    assert!(caps(&phone_ip).get("example.com/cap/notes").is_none());
+
+    // A grant that cannot be enforced as written is refused, and the
+    // policy in force stays.
+    let err = server
+        .set_policy(r#"{"grants": [{"src": ["*"], "dst": ["*"]}]}"#)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ip and app can not both be empty"),
+        "{err}"
+    );
+    assert_eq!(reach(&laptop, 8080).unwrap(), "open");
+
+    // Taking the grants away takes the access and the capabilities.
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": ["alice@"]}, "grants": []}"#)
+        .unwrap();
     web.wait_for_peer_names(&[], wait).unwrap();
     assert!(reach(&laptop, 8080).is_err());
 }

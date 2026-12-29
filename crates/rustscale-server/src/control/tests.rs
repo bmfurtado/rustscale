@@ -1245,3 +1245,46 @@ async fn the_server_starts_when_a_derp_map_cannot_be_fetched() {
     let first = client.map_stream(1, "").await.next().await.unwrap();
     assert_eq!(first["DERPMap"]["Regions"], json!({}));
 }
+
+#[test]
+fn a_rule_granting_capabilities_is_written_as_tailscale_writes_it() {
+    let rule = rustscale_types::FilterRule {
+        src_ips: vec!["100.64.0.1".into()],
+        dst_ports: Vec::new(),
+        ip_proto: Vec::new(),
+        cap_grant: vec![rustscale_types::CapGrant {
+            dsts: vec!["100.64.0.2/32".into()],
+            cap_map: rustscale_types::CapMap::from([
+                (
+                    "example.com/cap/notes".to_owned(),
+                    Some(vec![serde_json::json!({"role": "reader"})]),
+                ),
+                ("tailscale.com/cap/relay-target".to_owned(), None),
+            ]),
+        }],
+    };
+    // No DstPorts or IPProto, and a capability without values is null.
+    assert_eq!(
+        serde_json::to_value(super::filter_rule(&rule)).unwrap(),
+        serde_json::json!({
+            "SrcIPs": ["100.64.0.1"],
+            "CapGrant": [{
+                "Dsts": ["100.64.0.2/32"],
+                "CapMap": {
+                    "example.com/cap/notes": [{"role": "reader"}],
+                    "tailscale.com/cap/relay-target": null,
+                },
+            }],
+        })
+    );
+
+    // A rule about traffic keeps its shape.
+    let rule = rustscale_types::FilterRule::allow_all();
+    assert_eq!(
+        serde_json::to_value(super::filter_rule(&rule)).unwrap(),
+        serde_json::json!({
+            "SrcIPs": ["*"],
+            "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}],
+        })
+    );
+}
