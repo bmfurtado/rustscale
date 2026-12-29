@@ -67,7 +67,9 @@ first search domain.
 ## Names an administrator gives
 
 Status of this section: proposed (2026-12-29), added with
-`nodes rename` (#14).
+`nodes rename` (#14). The maintainer has not yet confirmed the choice
+between reading the name's form and storing a flag; the first was taken
+because it is what Headscale does and the second can still be added.
 
 - **The name is checked, not corrected.** A hostname comes from the
   device and is turned into a label; a name an administrator types is
