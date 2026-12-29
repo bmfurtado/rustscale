@@ -31,8 +31,8 @@ pub(super) fn timings() -> Timings {
     Family::new_with_constructor(|| Histogram::new(BUCKETS))
 }
 
-/// `store`, with the duration of every call that finishes recorded in
-/// `timings`, calls on its transactions included.
+/// `store`, with the duration of every call recorded in `timings`,
+/// calls on its transactions included.
 pub(super) fn timed(store: Arc<dyn Store>, timings: Timings) -> Arc<dyn Store> {
     Arc::new(Timed {
         inner: store,
@@ -47,18 +47,42 @@ struct Timed<S> {
     timings: Timings,
 }
 
+/// Records how long a call took when it goes away, whether the call
+/// finished or the core gave up waiting for it: the calls an operation
+/// is abandoned over are the slowest ones, and belong in the histogram.
+struct Timer<'a> {
+    timings: &'a Timings,
+    operation: &'static str,
+    start: Instant,
+}
+
+impl<'a> Timer<'a> {
+    fn start(timings: &'a Timings, operation: &'static str) -> Self {
+        Self {
+            timings,
+            operation,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Drop for Timer<'_> {
+    fn drop(&mut self) {
+        let operation = self.operation;
+        self.timings
+            .get_or_create(&OperationLabels { operation })
+            .observe(self.start.elapsed().as_secs_f64());
+    }
+}
+
 impl<S> Timed<S> {
     async fn time<T>(
         &self,
         operation: &'static str,
         call: impl Future<Output = PluginResult<T>>,
     ) -> PluginResult<T> {
-        let start = Instant::now();
-        let result = call.await;
-        self.timings
-            .get_or_create(&OperationLabels { operation })
-            .observe(start.elapsed().as_secs_f64());
-        result
+        let _timer = Timer::start(&self.timings, operation);
+        call.await
     }
 }
 
@@ -143,19 +167,15 @@ timed_store! {
 impl Transaction for Timed<Box<dyn Transaction>> {
     async fn commit(self: Box<Self>) -> PluginResult<()> {
         let Timed { inner, timings } = *self;
-        let start = Instant::now();
-        let result = inner.commit().await;
-        timings
-            .get_or_create(&OperationLabels {
-                operation: "commit",
-            })
-            .observe(start.elapsed().as_secs_f64());
-        result
+        let _timer = Timer::start(&timings, "commit");
+        inner.commit().await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use rustscale_plugin_api::testing::store as suite;
     use rustscale_store_memory::MemoryStore;
 
@@ -169,14 +189,24 @@ mod tests {
         )
     }
 
-    /// How many calls of `operation` were timed.
-    fn count(timings: &Timings, operation: &'static str) -> u64 {
+    /// One series of the histogram for `operation`: `count` or `sum`.
+    fn series(timings: &Timings, series: &str, operation: &str) -> f64 {
         let mut text = String::new();
         let mut registry = prometheus_client::registry::Registry::default();
         registry.register("store", "", timings.clone());
         prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
-        crate::metrics::sample(&text, &format!("store_count{{operation=\"{operation}\"}}"))
-            .unwrap_or(0.0) as u64
+        let name = format!("store_{series}{{operation=\"{operation}\"}}");
+        crate::metrics::sample(&text, &name).unwrap_or(0.0)
+    }
+
+    /// How many calls of `operation` were timed.
+    fn count(timings: &Timings, operation: &str) -> u64 {
+        series(timings, "count", operation) as u64
+    }
+
+    /// The seconds all calls of `operation` took together.
+    fn sum(timings: &Timings, operation: &str) -> f64 {
+        series(timings, "sum", operation)
     }
 
     /// Timing changes nothing about the store: the suite every backend
@@ -239,9 +269,18 @@ mod tests {
         assert_eq!(count(&timings, "list_users"), 1);
         assert_eq!(store.list_users().await.unwrap().len(), 2);
 
+        // A call the caller stops waiting for is timed for as long as it
+        // was waited for: here a `begin` behind an open transaction.
+        let held = store.begin().await.unwrap();
+        let waited = Duration::from_millis(50);
+        assert!(tokio::time::timeout(waited, store.begin()).await.is_err());
+        assert_eq!(count(&timings, "begin"), 4);
+        assert!(sum(&timings, "begin") >= waited.as_secs_f64());
+        drop(held);
+
         // A dropped transaction is not a commit.
         drop(store.begin().await.unwrap());
-        assert_eq!(count(&timings, "begin"), 3);
+        assert_eq!(count(&timings, "begin"), 5);
         assert_eq!(count(&timings, "commit"), 1);
     }
 }
