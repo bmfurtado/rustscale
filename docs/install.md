@@ -2,8 +2,9 @@
 
 rustscale is one program, `rustscale`. It runs the control server
 (`rustscale serve`) and is also the admin tool that talks to a running
-server. It needs a config file, a directory to keep its state in, and a
-reverse proxy that terminates TLS in front of it.
+server. It needs a config file, a directory to keep its state in, and
+either a TLS certificate of its own or a reverse proxy that terminates TLS
+in front of it.
 
 There are three ways to get it:
 
@@ -178,10 +179,26 @@ binary the releases carry, build it in Docker:
 docker build --target binary --output type=local,dest=out .
 ```
 
+## HTTPS
+
+Clients need to reach the server over HTTPS with a certificate their
+devices trust. rustscale can serve it itself from a certificate and key
+on disk:
+
+```toml
+listen_addr = "0.0.0.0:443"
+tls_cert_path = "/etc/rustscale/tls/fullchain.pem"
+tls_key_path = "/etc/rustscale/tls/privkey.pem"
+```
+
+The files are read again every 10 seconds, so whatever renews the
+certificate only has to replace them. rustscale does not get certificates
+by itself.
+
 ## Reverse proxy
 
-rustscale serves plain HTTP and expects a reverse proxy to terminate TLS,
-with a certificate the clients' devices trust. The proxy must pass HTTP `Upgrade` requests through unchanged
+Without those two options rustscale serves plain HTTP and expects a
+reverse proxy to terminate TLS. The proxy must pass HTTP `Upgrade` requests through unchanged
 (clients upgrade `/ts2021` to Tailscale's own protocol, not to WebSocket)
 and must not cut connections that stay open for a long time.
 
@@ -225,6 +242,29 @@ them, do not work.
 
 `GET /health` answers `ok` while the server runs, for a proxy's or an
 orchestrator's health check.
+
+## A relay of your own
+
+Nodes need a DERP relay to come up and to reach each other when no
+direct path exists. By default rustscale announces the public relays
+Tailscale runs. To depend on nobody else, turn on the relay and STUN
+server built into rustscale:
+
+```toml
+[derp.server]
+enabled = true
+```
+
+- Nodes reach the relay at the host and port of `server_url`, over HTTPS
+  only, so the server needs a certificate of its own or a proxy in front
+  that passes `Upgrade` requests through (clients upgrade `/derp` too).
+- STUN listens on UDP port 3478 (`stun_listen_addr`); open it to the
+  nodes. In a container, publish it: `-p 3478:3478/udp`.
+- Only this server's nodes can use the relay.
+- Tailscale's relays are no longer announced once the relay is on. To
+  keep them as a fallback, also set
+  `urls = ["https://controlplane.tailscale.com/derpmap/default"]` under
+  `[derp]`.
 
 ## First node
 

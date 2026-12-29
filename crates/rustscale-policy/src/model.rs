@@ -216,6 +216,20 @@ impl Policy {
     /// Parses and validates a policy file. An accepted policy has no
     /// dangling references: every tag, group and host a rule names exists.
     pub fn parse(text: &str) -> Result<Self, PolicyError> {
+        Self::parse_with(text, &mut None)
+    }
+
+    /// Parses a policy that is already in force. Forms that were accepted
+    /// before Tailscale's refusal of them was known are still read, with
+    /// the meaning they had, so that a policy accepted once keeps
+    /// loading. Returns what [`Policy::parse`] would have said about each.
+    pub fn parse_stored(text: &str) -> Result<(Self, Vec<String>), PolicyError> {
+        let mut tolerated = Some(Vec::new());
+        let policy = Self::parse_with(text, &mut tolerated)?;
+        Ok((policy, tolerated.unwrap_or_default()))
+    }
+
+    fn parse_with(text: &str, tolerated: &mut Tolerated) -> Result<Self, PolicyError> {
         let json = hujson::to_json(text).map_err(|e| PolicyError::Syntax(e.to_string()))?;
         let value: Value =
             serde_json::from_str(&json).map_err(|e| PolicyError::Syntax(e.to_string()))?;
@@ -227,10 +241,12 @@ impl Policy {
         let mut acls = None;
         for (key, value) in &top {
             match key.as_str() {
-                "groups" => policy.groups = parse_groups(value)?,
+                "groups" => policy.groups = parse_groups(value, tolerated)?,
                 "hosts" => policy.hosts = parse_hosts(value)?,
                 "tagOwners" => policy.tag_owners = parse_tag_owners(value)?,
-                "autoApprovers" => policy.auto_approvers = parse_auto_approvers(value)?,
+                "autoApprovers" => {
+                    policy.auto_approvers = parse_auto_approvers(value, tolerated)?;
+                }
                 // Parsed after the loop: rules refer to the other sections.
                 "acls" => acls = Some(value),
                 "$schema" => {}
@@ -245,7 +261,7 @@ impl Policy {
         if let Some(value) = acls {
             policy.acls = array(value, "acls")?
                 .iter()
-                .map(parse_acl)
+                .map(|acl| parse_acl(acl, tolerated))
                 .collect::<Result<_, _>>()?;
         }
 
@@ -279,7 +295,7 @@ impl Policy {
                 invalid(format!("{at}: group not found: {group:?}"))
             }
             Owner::Tag(tag) if !self.tag_owners.contains_key(tag) => {
-                invalid(format!("{at}: tag not found: {tag:?}"))
+                invalid(format!("{at}: {tag:?}: does not exist"))
             }
             _ => Ok(()),
         }
@@ -292,7 +308,7 @@ impl Policy {
                     return invalid(format!("src=tag not found: {tag:?}"));
                 }
                 Alias::Group(group) if !self.groups.contains_key(group) => {
-                    return invalid(format!("src=group not found: {group:?}"));
+                    return invalid(format!("group not found: {group:?}"));
                 }
                 Alias::Host(host) if !self.hosts.contains_key(host) => {
                     return invalid(format!("src=host not found: {host:?}"));
@@ -313,7 +329,7 @@ impl Policy {
                     return invalid(format!("dst={tag:?}: tag not found: {tag:?}"));
                 }
                 Alias::Group(group) if !self.groups.contains_key(group) => {
-                    return invalid(format!("dst={group:?}: group not found: {group:?}"));
+                    return invalid(format!("group not found: {group:?}"));
                 }
                 Alias::Host(host) if !self.hosts.contains_key(host) => {
                     return invalid(format!("dst={host:?}: host not found: {host:?}"));
@@ -397,7 +413,25 @@ fn string<'a>(value: &'a Value, what: &str) -> Result<&'a str, PolicyError> {
         .ok_or_else(|| PolicyError::Syntax(format!("{what} must be a string")))
 }
 
-fn parse_groups(value: &Value) -> Result<BTreeMap<String, Vec<String>>, PolicyError> {
+/// Where to note a form that [`Policy::parse_stored`] still reads; `None`
+/// when such a form is refused.
+type Tolerated = Option<Vec<String>>;
+
+/// Refuses with `message`, or notes it when reading a stored policy.
+fn refuse(tolerated: &mut Tolerated, message: String) -> Result<(), PolicyError> {
+    match tolerated {
+        Some(notes) => {
+            notes.push(message);
+            Ok(())
+        }
+        None => invalid(message),
+    }
+}
+
+fn parse_groups(
+    value: &Value,
+    tolerated: &mut Tolerated,
+) -> Result<BTreeMap<String, Vec<String>>, PolicyError> {
     let mut groups = BTreeMap::new();
     for (name, members) in object(value, "groups")?.into_iter().flatten() {
         if name.strip_prefix("group:").is_none_or(str::is_empty) {
@@ -409,6 +443,13 @@ fn parse_groups(value: &Value) -> Result<BTreeMap<String, Vec<String>>, PolicyEr
             let member = string(member, &format!("a member of {at}"))?;
             if member.starts_with("group:") {
                 return invalid(format!("{at}: {member:?}: groups cannot contain groups"));
+            }
+            if member.starts_with("user:*@") {
+                // Read as before: a user by that name, which nobody has.
+                refuse(
+                    tolerated,
+                    format!("{at}: {member:?}: invalid group member type"),
+                )?;
             }
             if !member.contains('@') {
                 return invalid(format!(
@@ -460,7 +501,10 @@ fn parse_tag_owners(value: &Value) -> Result<BTreeMap<String, Vec<Owner>>, Polic
     Ok(tags)
 }
 
-fn parse_auto_approvers(value: &Value) -> Result<AutoApprovers, PolicyError> {
+fn parse_auto_approvers(
+    value: &Value,
+    tolerated: &mut Tolerated,
+) -> Result<AutoApprovers, PolicyError> {
     let mut approvers = AutoApprovers::default();
     for (key, value) in object(value, "autoApprovers")?.into_iter().flatten() {
         match key.as_str() {
@@ -472,6 +516,16 @@ fn parse_auto_approvers(value: &Value) -> Result<AutoApprovers, PolicyError> {
                             "autoApprovers.routes: {route:?} is not a CIDR prefix"
                         ));
                     };
+                    if net != net.trunc() {
+                        refuse(
+                            tolerated,
+                            format!(
+                                "autoApprovers.routes[{route:?}]: has non-address bits set; \
+                                 expected {}",
+                                net.trunc()
+                            ),
+                        )?;
+                    }
                     approvers.routes.insert(
                         net.trunc(),
                         parse_owners(owners, &format!("autoApprovers.routes[{route:?}]"))?,
@@ -485,7 +539,7 @@ fn parse_auto_approvers(value: &Value) -> Result<AutoApprovers, PolicyError> {
     Ok(approvers)
 }
 
-fn parse_acl(value: &Value) -> Result<Acl, PolicyError> {
+fn parse_acl(value: &Value, tolerated: &mut Tolerated) -> Result<Acl, PolicyError> {
     let Value::Object(fields) = value else {
         return syntax("an acls entry must be an object");
     };
@@ -505,7 +559,10 @@ fn parse_acl(value: &Value) -> Result<Acl, PolicyError> {
             }
             "dst" => {
                 for destination in array(value, "acl dst")? {
-                    destinations.push(parse_destination(string(destination, "an acl dst entry")?)?);
+                    destinations.push(parse_destination(
+                        string(destination, "an acl dst entry")?,
+                        tolerated,
+                    )?);
                 }
             }
             other => return invalid(format!("unknown acl field {other:?}")),
@@ -527,7 +584,7 @@ fn parse_acl(value: &Value) -> Result<Acl, PolicyError> {
 /// Splits `alias:ports`. IPv6 destinations may be bracketed
 /// (`[fd7a::1]:80`, `[fd7a::]/64:80`); without brackets the last colon
 /// separates the ports.
-fn parse_destination(text: &str) -> Result<Destination, PolicyError> {
+fn parse_destination(text: &str, tolerated: &mut Tolerated) -> Result<Destination, PolicyError> {
     let unbracketed;
     let mut rest = text;
     if let Some(inner) = text.strip_prefix('[') {
@@ -553,10 +610,21 @@ fn parse_destination(text: &str) -> Result<Destination, PolicyError> {
     let ports = parse_ports(ports).map_err(|why| {
         PolicyError::Invalid(format!("dst={text:?}: port range {ports:?}: {why}"))
     })?;
-    Ok(Destination {
-        alias: Alias::parse(alias)?,
-        ports,
-    })
+    let alias = Alias::parse(alias)?;
+    // Tailscale refuses the default routes as a destination and says what
+    // to write instead.
+    match alias {
+        Alias::Prefix(IpNet::V4(net)) if net.prefix_len() == 0 => refuse(
+            tolerated,
+            format!("dst={text:?}: to allow all IP addresses, use *:port, not 0.0.0.0/0:port"),
+        )?,
+        Alias::Prefix(IpNet::V6(net)) if net.prefix_len() == 0 => refuse(
+            tolerated,
+            format!("dst={text:?}: to allow all IP addresses, use \"*\" or \"autogroup:internet\""),
+        )?,
+        _ => {}
+    }
+    Ok(Destination { alias, ports })
 }
 
 /// `*`, or a comma-separated list of ports and `first-last` ranges.
@@ -781,9 +849,12 @@ mod tests {
         let err = Policy::parse(r#"{"tagOwners": {"tag:a": ["group:missing"]}}"#).unwrap_err();
         assert!(err.to_string().contains("group not found"), "{err}");
         let err = Policy::parse(r#"{"tagOwners": {"tag:a": ["tag:missing"]}}"#).unwrap_err();
-        assert!(err.to_string().contains("tag not found"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "tagOwners[\"tag:a\"]: \"tag:missing\": does not exist"
+        );
         let err = Policy::parse(r#"{"autoApprovers": {"exitNode": ["tag:missing"]}}"#).unwrap_err();
-        assert!(err.to_string().contains("tag not found"), "{err}");
+        assert!(err.to_string().contains("does not exist"), "{err}");
         let err = Policy::parse(r#"{"tagOwners": {"tag:a": ["web"]}}"#).unwrap_err();
         assert!(err.to_string().contains("invalid owner"), "{err}");
     }
@@ -888,6 +959,11 @@ mod tests {
         assert!(err.unwrap_err().to_string().contains("must be a user"));
         let err = Policy::parse(r#"{"groups": {"admins": []}}"#);
         assert!(err.unwrap_err().to_string().contains("must start with"));
+        let err = Policy::parse(r#"{"groups": {"group:a": ["user:*@example.com"]}}"#);
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "groups[\"group:a\"]: \"user:*@example.com\": invalid group member type"
+        );
     }
 
     #[test]
@@ -909,6 +985,65 @@ mod tests {
             Policy::parse(r#"{"acl": []}"#),
             Err(PolicyError::Invalid(message)) if message.contains("unknown policy section")
         ));
+    }
+
+    #[test]
+    fn the_default_routes_are_refused_as_a_destination() {
+        assert_eq!(
+            rejected(r#"{"action":"accept","src":["*"],"dst":["0.0.0.0/0:443"]}"#),
+            "dst=\"0.0.0.0/0:443\": to allow all IP addresses, use *:port, not 0.0.0.0/0:port"
+        );
+        assert!(
+            rejected(r#"{"action":"accept","src":["*"],"dst":["[::]/0:*"]}"#)
+                .contains("use \"*\" or \"autogroup:internet\"")
+        );
+        // As a source they are an address range like any other.
+        assert!(policy(r#"{"action":"accept","src":["0.0.0.0/0"],"dst":["tag:web:*"]}"#).is_ok());
+    }
+
+    #[test]
+    fn an_auto_approved_route_must_be_written_without_host_bits() {
+        let err = Policy::parse(r#"{"autoApprovers": {"routes": {"10.9.0.1/24": []}}}"#);
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "autoApprovers.routes[\"10.9.0.1/24\"]: has non-address bits set; expected 10.9.0.0/24"
+        );
+        assert!(Policy::parse(r#"{"autoApprovers": {"routes": {"10.9.0.0/24": []}}}"#).is_ok());
+    }
+
+    #[test]
+    fn a_stored_policy_keeps_forms_that_are_now_refused() {
+        let text = r#"{
+            "groups": {"group:a": ["user:*@example.com"]},
+            "autoApprovers": {"routes": {"10.9.0.1/24": []}},
+            "acls": [{"action": "accept", "src": ["group:a"], "dst": ["0.0.0.0/0:443", "::/0:*"]}],
+        }"#;
+        assert!(Policy::parse(text).is_err());
+        let (policy, notes) = Policy::parse_stored(text).unwrap();
+        assert_eq!(
+            notes,
+            [
+                "autoApprovers.routes[\"10.9.0.1/24\"]: has non-address bits set; expected \
+                 10.9.0.0/24",
+                "groups[\"group:a\"]: \"user:*@example.com\": invalid group member type",
+                "dst=\"0.0.0.0/0:443\": to allow all IP addresses, use *:port, not 0.0.0.0/0:port",
+                "dst=\"::/0:*\": to allow all IP addresses, use \"*\" or \"autogroup:internet\"",
+            ]
+        );
+        // They mean what they meant: the route without its host bits, a
+        // member nobody is, and the prefixes as written.
+        assert!(
+            policy
+                .auto_approvers
+                .routes
+                .contains_key(&"10.9.0.0/24".parse().unwrap())
+        );
+        assert_eq!(policy.groups["group:a"], ["user:*@example.com"]);
+        assert_eq!(policy.acls[0].destinations.len(), 2);
+        // Everything else is refused as for a new policy, and a policy
+        // without such forms has nothing noted.
+        assert!(Policy::parse_stored(r#"{"ssh": [{"action": "accept"}]}"#).is_err());
+        assert_eq!(Policy::parse_stored(r#"{"acls": []}"#).unwrap().1, [""; 0]);
     }
 
     #[test]

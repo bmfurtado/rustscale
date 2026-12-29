@@ -51,7 +51,9 @@ container that no client registers with) stands in for other people's
 relays. Tests never use Tailscale's public relays or fetch their list:
 test configs set `[derp] urls = []`, and fetching is tested against a
 map the test serves itself (`DerpRelay::serve_map`). Relays in tests
-speak plain HTTP, which clients accept with `TS_DEBUG_USE_DERP_HTTP`.
+speak plain HTTP, which clients accept with `TS_DEBUG_USE_DERP_HTTP`;
+`clients_use_the_embedded_relay_over_the_servers_own_tls` runs clients
+without it against a server that serves HTTPS itself.
 
 Browser logins are tested against a real identity provider:
 [Dex](https://dexidp.io) in a container (`Dex`, image from
@@ -68,6 +70,12 @@ so that the answer a client gets shows which nameserver it asked.
 Whether a client uploads its logs to Tailscale is tested with `LogSink`,
 which stands in for Tailscale's log server: a client started with
 `LogSink::client_env` sends its uploads there, and the test counts them.
+
+HTTPS is tested with a certificate authority made for the test
+(`TestCa`). `RustscaleProcess::start_with_tls` serves a certificate from
+it, and clients started with `TailscaleNode::start_trusting` have that
+authority as their only root, so they check the certificate as they would
+a public one.
 
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

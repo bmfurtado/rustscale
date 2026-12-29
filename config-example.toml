@@ -4,9 +4,18 @@
 # URL clients use to reach this server: `tailscale up --login-server <url>`.
 server_url = "https://rustscale.example.com"
 
-# Address the control server listens on. rustscale does not terminate TLS
-# itself; put a reverse proxy that passes HTTP upgrades in front of it.
+# Address the control server listens on. It speaks plain HTTP, for a
+# reverse proxy that terminates TLS and passes HTTP upgrades, unless the
+# two options below are set.
 listen_addr = "0.0.0.0:8080"
+
+# Serve HTTPS on `listen_addr` with this certificate (PEM, the server's
+# certificate first, then any intermediates) and its private key (PEM).
+# Set both or neither. The files are read again every 10 seconds, so a
+# renewed certificate is served without a restart; if the new files cannot
+# be used, the previous certificate stays in use and the log says why.
+# tls_cert_path = "/etc/rustscale/tls/fullchain.pem"
+# tls_key_path = "/etc/rustscale/tls/privkey.pem"
 
 # The server's Noise private key, created on first start. Clients pin the
 # matching public key: if this file is lost, every node has to log in again.
@@ -137,8 +146,9 @@ refresh_interval = "3h"
 
 # A relay inside rustscale itself, with a STUN server, so that nodes need
 # no relay from anyone else. Nodes reach it at the host and port of
-# `server_url`, under /derp: the reverse proxy in front must serve TLS
-# and pass `Upgrade` requests through, as it does for the control
+# `server_url`, under /derp, and only over HTTPS: either rustscale
+# serves TLS itself (`tls_cert_path`), or the reverse proxy in front
+# does and passes `Upgrade` requests through, as it does for the control
 # protocol. STUN needs a UDP port reachable from the nodes.
 # Turned on, it counts as a relay of your own: Tailscale's relays are no
 # longer announced unless `urls` above names them.

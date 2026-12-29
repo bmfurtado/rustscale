@@ -524,6 +524,7 @@ description = "Embedded DERP relay and STUN, for the server's own nodes only"
 status = "partial"
 tests = [
     "rustscale-server::nodes_reach_each_other_through_the_embedded_relay_as_under_headscale",
+    "rustscale-server::clients_use_the_embedded_relay_over_the_servers_own_tls",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::nodes_of_the_tailnet_relay_packets_through_the_server",
     "rustscale-server::only_current_nodes_of_the_tailnet_may_use_the_relay",
@@ -574,6 +575,21 @@ area = "storage"
 source = "headscale"
 description = "Postgres storage"
 status = "planned"
+
+[[feature]]
+id = "server.tls-files"
+area = "server"
+source = "headscale"
+description = "HTTPS from a certificate and key on disk (`tls_cert_path`, `tls_key_path`), reloaded when the files change"
+status = "implemented"
+tests = [
+    "rustscale-server::clients_register_and_ping_through_a_server_serving_https_itself",
+    "rustscale-server::https_is_served_with_the_certificate_on_disk",
+    "rustscale-server::a_renewed_certificate_is_served_without_a_restart",
+    "rustscale-server::files_that_cannot_be_loaded_leave_the_previous_certificate_in_use",
+    "rustscale-server::the_server_does_not_start_with_files_it_cannot_use",
+    "rustscale-server::tls_needs_both_the_certificate_and_the_key",
+]
 
 [[feature]]
 id = "server.tls-acme"

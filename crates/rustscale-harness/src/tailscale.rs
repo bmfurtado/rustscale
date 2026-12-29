@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,59 @@ impl TailscaleNode {
     /// Like [`start`](Self::start), with extra `NAME=value` environment
     /// variables for `tailscaled`.
     pub fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
+        Self::run(net, hostname, env, &[])
+    }
+
+    /// Like [`start`](Self::start), trusting only the certificate
+    /// authorities in the PEM file `ca_file` for HTTPS, as a machine with
+    /// that file as its system roots would.
+    pub fn start_trusting(net: &Network, hostname: &str, ca_file: &Path) -> anyhow::Result<Self> {
+        let ca_file = ca_file.to_str().context("CA path is not UTF-8")?;
+        let mount = format!("{ca_file}:/test-ca.pem:ro");
+        Self::run(
+            net,
+            hostname,
+            &["SSL_CERT_FILE=/test-ca.pem"],
+            &["--volume", &mount],
+        )
+    }
+
+    /// A client as it runs outside tests where relays are concerned: it
+    /// speaks DERP over TLS only, checking the relay's certificate
+    /// against the authorities in `ca_file`. It never talks to its peers
+    /// directly, so everything it reaches, it reaches through the relay.
+    pub fn start_relay_only_over_tls(
+        net: &Network,
+        hostname: &str,
+        ca_file: &Path,
+    ) -> anyhow::Result<Self> {
+        let ca_file = ca_file.to_str().context("CA path is not UTF-8")?;
+        let mount = format!("{ca_file}:/test-ca.pem:ro");
+        Self::run_with_relays(
+            net,
+            hostname,
+            &[
+                "SSL_CERT_FILE=/test-ca.pem",
+                "TS_DEBUG_ALWAYS_USE_DERP=true",
+            ],
+            &["--volume", &mount],
+            false,
+        )
+    }
+
+    fn run(net: &Network, hostname: &str, env: &[&str], docker: &[&str]) -> anyhow::Result<Self> {
+        Self::run_with_relays(net, hostname, env, docker, true)
+    }
+
+    /// `plain_http_relays`: speak DERP over plain HTTP, which is what
+    /// relays in tests offer unless the server under test serves TLS.
+    fn run_with_relays(
+        net: &Network,
+        hostname: &str,
+        env: &[&str],
+        docker: &[&str],
+        plain_http_relays: bool,
+    ) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
         let mut args = vec![
             "--network",
@@ -48,13 +102,14 @@ impl TailscaleNode {
             hostname,
             // Lets the client reach a control server running on the host.
             "--add-host=host.docker.internal:host-gateway",
-            // Test relays speak DERP over plain HTTP.
-            "--env",
-            "TS_DEBUG_USE_DERP_HTTP=true",
         ];
+        if plain_http_relays {
+            args.extend_from_slice(&["--env", "TS_DEBUG_USE_DERP_HTTP=true"]);
+        }
         for var in env {
             args.extend_from_slice(&["--env", var]);
         }
+        args.extend_from_slice(docker);
         args.extend_from_slice(&[
             "--entrypoint",
             "tailscaled",
