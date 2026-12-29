@@ -287,10 +287,29 @@ async fn oidc_discover(
     match settings {}
 }
 
+/// What `/version` and `rustscale version` report.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VersionInfo {
+    pub version: String,
+}
+
+impl VersionInfo {
+    /// This build.
+    pub fn current() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+}
+
 /// The public router: everything Tailscale clients reach.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route(
+            "/version",
+            get(|| async { axum::Json(VersionInfo::current()) }),
+        )
         .merge(control::routes())
         .merge(login::routes())
         .fallback(unknown_endpoint)
@@ -400,6 +419,13 @@ mod tests {
     async fn health_returns_ok() {
         let (status, _) = call(&router(state().await), "GET", "/health", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn version_endpoint_reports_the_build() {
+        let (status, body) = call(&router(state().await), "GET", "/version", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"version": env!("CARGO_PKG_VERSION")}));
     }
 
     #[tokio::test]
