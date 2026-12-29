@@ -7,7 +7,7 @@
 //! from Tailscale's hosted control plane. Error texts are Tailscale's
 //! where the captures record them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -137,7 +137,7 @@ pub(crate) fn parse_ssh(value: &Value) -> Result<Ssh, PolicyError> {
         return invalid("acceptEnv values cannot be empty");
     }
     if check_period.is_some() && action != SshAction::Check {
-        return invalid("checkPeriod is only valid with action \"check\"");
+        return invalid("\"checkPeriod\" can only be specified for the \"check\" action");
     }
     Ok(Ssh {
         action,
@@ -159,107 +159,113 @@ fn parse_check_period(text: &str) -> Result<CheckPeriod, PolicyError> {
     }
     let period = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
     if period > CHECK_PERIOD_MAX {
-        return invalid(format!(
-            "checkPeriod {} is above the max (168h)",
-            go_duration::format(nanos)
-        ));
+        // Tailscale quotes a period that is too long as it was written,
+        // and a negative one as Go prints it.
+        return invalid(format!("checkPeriod {text} is above the max (168h)"));
     }
     Ok(CheckPeriod::Every(period))
 }
 
 impl Policy {
+    /// Refuses what Tailscale refuses in an ssh rule, in its words.
     pub(crate) fn validate_ssh(&self, rule: &Ssh) -> Result<(), PolicyError> {
-        // Devices that belong to nobody, and whether the rule names users
-        // one by one or as a set.
+        // An address as its author most likely wrote it.
+        let written = |net: &ipnet::IpNet| {
+            if net.prefix_len() == net.max_prefix_len() {
+                net.addr().to_string()
+            } else {
+                net.to_string()
+            }
+        };
+        // Who the rule lets in: the users it names, one by one or
+        // through a group, whether it takes in every user, and the tags
+        // it names.
+        let mut from_users: BTreeSet<&str> = BTreeSet::new();
+        let mut from_every_user = false;
+        let mut from_tag = None;
         let mut from_tagged = false;
-        let mut from_user_sets = false;
-        let mut from_users = Vec::new();
         for source in &rule.sources {
             match source {
-                Alias::User(user) => from_users.push(user),
-                Alias::Group(group) if !self.groups.contains_key(group) => {
-                    return invalid(format!("src=group not found: {group:?}"));
+                Alias::User(user) => {
+                    from_users.insert(user.as_str());
                 }
-                Alias::Group(_) | Alias::UserDomain(_) | Alias::AutoGroup(AutoGroup::Member) => {
-                    from_user_sets = true;
+                Alias::Group(group) => match self.groups.get(group) {
+                    Some(members) => {
+                        from_users.extend(members.iter().map(|m| m.trim_end_matches('@')));
+                    }
+                    None => return invalid(format!("group not found: {group:?}")),
+                },
+                Alias::UserDomain(_) | Alias::AutoGroup(AutoGroup::Member) => {
+                    from_every_user = true;
                 }
                 Alias::Tag(tag) if !self.tag_owners.contains_key(tag) => {
-                    return invalid(format!("src=tag not found: {tag:?}"));
+                    return invalid(format!("[ssh] tag not found: {tag:?}"));
                 }
-                Alias::Tag(_) | Alias::AutoGroup(AutoGroup::Tagged) => from_tagged = true,
+                Alias::Tag(tag) => {
+                    from_tag.get_or_insert(tag);
+                    from_tagged = true;
+                }
+                Alias::AutoGroup(AutoGroup::Tagged) => from_tagged = true,
                 Alias::AutoGroup(group) => {
-                    return invalid(format!(
-                        "{:?} not valid on the src side of an ssh rule",
-                        group.as_str()
-                    ));
+                    return invalid(format!("[ssh] {:?} is not allowed in src", group.as_str()));
                 }
-                Alias::Wildcard => {
-                    return invalid(
-                        "\"*\" not valid on the src side of an ssh rule; name users, groups, \
-                         tags, autogroup:member or autogroup:tagged",
-                    );
+                Alias::Wildcard => return invalid("[ssh] \"*\" is not allowed"),
+                Alias::Host(name) => {
+                    return invalid(format!("[ssh] {name:?}: hosts are not allowed"));
                 }
-                Alias::Host(name) => return invalid(format!("invalid src {name:?}")),
                 Alias::Prefix(net) => {
                     return invalid(format!(
-                        "src=\"{net}\": an ssh rule cannot name addresses, only users and devices"
+                        "[ssh] {:?}: IPs and CIDRs are not allowed",
+                        written(net)
                     ));
                 }
             }
         }
+        // A check asks the person behind the source to prove who they
+        // are, and a tagged device has nobody behind it.
+        if rule.action == SshAction::Check && from_tagged {
+            return invalid("[ssh] \"check\" action does not support tags in src");
+        }
 
         for destination in &rule.destinations {
             match destination {
-                Alias::User(user) => {
-                    // A user's devices are only ever opened to that user.
-                    if from_tagged {
-                        return invalid(format!(
-                            "tags in SSH source cannot access user-owned devices ({user}); use \
-                             autogroup:tagged or specific tags as destinations instead"
-                        ));
-                    }
-                    if from_user_sets || from_users.iter().any(|source| *source != user) {
-                        return invalid(format!(
-                            "user destination requires source to contain only that same user \
-                             {user:?}; use autogroup:self instead for same-user SSH access"
-                        ));
-                    }
-                }
+                Alias::User(_) | Alias::AutoGroup(AutoGroup::Tagged | AutoGroup::SelfDevices) => {}
                 Alias::Tag(tag) if !self.tag_owners.contains_key(tag) => {
-                    return invalid(format!("dst={tag:?}: tag not found: {tag:?}"));
+                    return invalid(format!("tag not found: {tag:?}"));
                 }
-                Alias::Tag(_) | Alias::AutoGroup(AutoGroup::Tagged) => {}
-                Alias::AutoGroup(AutoGroup::SelfDevices) if from_tagged => {
-                    return invalid(
-                        "autogroup:self destination requires source to contain only users or \
-                         groups, not tags or autogroup:tagged",
-                    );
-                }
-                Alias::AutoGroup(AutoGroup::Member) if from_tagged => {
-                    return invalid(
-                        "tags in SSH source cannot access autogroup:member (user-owned devices)",
-                    );
-                }
-                Alias::AutoGroup(AutoGroup::SelfDevices | AutoGroup::Member) => {}
+                Alias::Tag(_) => {}
+                Alias::Group(_) => return invalid("groups are not allowed dst"),
                 Alias::AutoGroup(group) => {
-                    return invalid(format!(
-                        "{:?} not valid on the dst side of an ssh rule",
-                        group.as_str()
-                    ));
+                    return invalid(format!("invalid dst {:?}", group.as_str()));
                 }
-                Alias::Wildcard => {
-                    return invalid(
-                        "\"*\" not valid on the dst side of an ssh rule; use autogroup:member \
-                         for user-owned devices, autogroup:tagged for tagged devices, or \
-                         specific tags or users",
-                    );
-                }
+                Alias::Wildcard => return invalid("invalid dst \"*\""),
                 Alias::Host(name) => return invalid(format!("invalid dst {name:?}")),
-                Alias::Group(group) => return invalid(format!("invalid dst {group:?}")),
+                Alias::Prefix(net) => return invalid(format!("invalid dst {:?}", written(net))),
                 Alias::UserDomain(domain) => {
                     return invalid(format!("invalid dst \"user:*@{domain}\""));
                 }
-                Alias::Prefix(net) => return invalid(format!("invalid dst \"{net}\"")),
+            }
+        }
+        // A user's own devices are opened only to that user. Devices
+        // that belong to nobody may stand next to the user in the
+        // source as `autogroup:tagged`, as on Tailscale; a tag named
+        // outright may not.
+        for destination in &rule.destinations {
+            match destination {
+                Alias::User(user) => {
+                    let only_them = from_users.len() == 1 && from_users.contains(user.as_str());
+                    if !only_them || from_every_user || from_tag.is_some() {
+                        return invalid("users in dst are only allowed from the same user");
+                    }
+                }
+                Alias::AutoGroup(AutoGroup::SelfDevices) => {
+                    if let Some(tag) = from_tag {
+                        return invalid(format!(
+                            "{tag:?} is not allowed in src for autogroup:self"
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -313,8 +319,27 @@ struct CompiledSsh<'p> {
 }
 
 impl<'p> CompiledSsh<'p> {
-    /// `None` when the rule's sources have no devices.
+    /// `None` when the rule opens nothing: its sources have no devices,
+    /// or it is one Tailscale accepts and then leaves without effect.
     fn new(policy: &Policy, tailnet: Tailnet<'_>, rule: &'p Ssh) -> Option<Self> {
+        // Devices that belong to nobody have no business on a user's own
+        // devices. Tailscale takes a rule that puts `autogroup:tagged`
+        // among the sources of one, and sends no device anything for it,
+        // not even for its other destinations.
+        let from_tagged = rule
+            .sources
+            .iter()
+            .any(|source| matches!(source, Alias::Tag(_) | Alias::AutoGroup(AutoGroup::Tagged)));
+        let to_a_users_own = rule.destinations.iter().any(|destination| {
+            matches!(
+                destination,
+                Alias::User(_) | Alias::AutoGroup(AutoGroup::SelfDevices)
+            )
+        });
+        if from_tagged && to_a_users_own {
+            return None;
+        }
+
         let mut sources = IpSet::new();
         for alias in &rule.sources {
             sources.add_set(&policy.resolve(tailnet, alias).set);
@@ -543,18 +568,32 @@ mod tests {
             assert!(parse(&rule(src, r#""tag:web""#)).is_ok(), "{src}");
         }
         for (src, why) in [
-            (r#""*""#, "not valid on the src side"),
-            (r#""100.64.0.1""#, "cannot name addresses"),
-            (r#""10.0.0.0/8""#, "cannot name addresses"),
-            (r#""box""#, "invalid src \"box\""),
-            (r#""autogroup:self""#, "not valid on the src side"),
-            (r#""autogroup:internet""#, "not valid on the src side"),
-            (r#""autogroup:danger-all""#, "not valid on the src side"),
-            (r#""group:nope""#, "group not found"),
-            (r#""tag:nope""#, "tag not found"),
+            (r#""*""#, "[ssh] \"*\" is not allowed"),
+            (
+                r#""100.64.0.1""#,
+                "[ssh] \"100.64.0.1\": IPs and CIDRs are not allowed",
+            ),
+            (
+                r#""10.0.0.0/8""#,
+                "[ssh] \"10.0.0.0/8\": IPs and CIDRs are not allowed",
+            ),
+            (r#""box""#, "[ssh] \"box\": hosts are not allowed"),
+            (
+                r#""autogroup:self""#,
+                "[ssh] \"autogroup:self\" is not allowed in src",
+            ),
+            (
+                r#""autogroup:internet""#,
+                "[ssh] \"autogroup:internet\" is not allowed in src",
+            ),
+            (
+                r#""autogroup:danger-all""#,
+                "[ssh] \"autogroup:danger-all\" is not allowed in src",
+            ),
+            (r#""group:nope""#, "group not found: \"group:nope\""),
+            (r#""tag:nope""#, "[ssh] tag not found: \"tag:nope\""),
         ] {
-            let message = rejected(&rule(src, r#""tag:web""#));
-            assert!(message.contains(why), "{src}: {message}");
+            assert_eq!(rejected(&rule(src, r#""tag:web""#)), why, "{src}");
         }
     }
 
@@ -563,55 +602,98 @@ mod tests {
         for dst in [
             r#""tag:web""#,
             r#""autogroup:tagged""#,
-            r#""autogroup:member""#,
             r#""autogroup:self""#,
         ] {
             assert!(parse(&rule(r#""group:ops""#, dst)).is_ok(), "{dst}");
         }
         for (dst, why) in [
-            (r#""*""#, "not valid on the dst side"),
+            (r#""*""#, "invalid dst \"*\""),
             (r#""box""#, "invalid dst \"box\""),
-            (r#""100.64.0.9""#, "invalid dst"),
-            (r#""group:ops""#, "invalid dst"),
-            (r#""autogroup:internet""#, "not valid on the dst side"),
-            (r#""tag:nope""#, "tag not found"),
+            (r#""100.64.0.9""#, "invalid dst \"100.64.0.9\""),
+            (r#""group:ops""#, "groups are not allowed dst"),
+            (
+                r#""autogroup:internet""#,
+                "invalid dst \"autogroup:internet\"",
+            ),
+            // Every user's devices at once are not a destination either.
+            (r#""autogroup:member""#, "invalid dst \"autogroup:member\""),
+            (r#""tag:nope""#, "tag not found: \"tag:nope\""),
         ] {
-            let message = rejected(&rule(r#""group:ops""#, dst));
-            assert!(message.contains(why), "{dst}: {message}");
+            assert_eq!(rejected(&rule(r#""group:ops""#, dst)), why, "{dst}");
         }
     }
 
     #[test]
     fn a_users_devices_open_only_to_that_user() {
-        assert!(parse(&rule(r#""alice@""#, r#""alice@""#)).is_ok());
+        let not_them = "users in dst are only allowed from the same user";
+        // By name, or through a group they are the only member of.
+        // Devices that belong to nobody may be let in next to them.
+        for src in [
+            r#""alice@""#,
+            r#""group:ops""#,
+            r#""alice@", "autogroup:tagged""#,
+        ] {
+            assert!(parse(&rule(src, r#""alice@""#)).is_ok(), "{src}");
+        }
         for src in [
             r#""bob@""#,
             r#""alice@", "bob@""#,
-            r#""group:ops""#,
+            r#""group:ops", "bob@""#,
             r#""autogroup:member""#,
+            r#""alice@", "autogroup:member""#,
+            r#""user:*@example.com""#,
+            // Nobody the destination could be the same user as.
+            r#""tag:db""#,
+            r#""autogroup:tagged""#,
+            // A tag named outright never stands next to a user.
+            r#""alice@", "tag:db""#,
         ] {
-            let message = rejected(&rule(src, r#""alice@""#));
-            assert!(message.contains("only that same user"), "{src}: {message}");
+            assert_eq!(rejected(&rule(src, r#""alice@""#)), not_them, "{src}");
         }
-        // Tagged devices belong to nobody, so they reach no user's
-        // devices, whichever way those are named.
+        // One user too many among the destinations.
+        assert_eq!(
+            rejected(&rule(r#""alice@""#, r#""alice@", "bob@""#)),
+            not_them
+        );
+
+        // The same for autogroup:self: `autogroup:tagged` may stand in
+        // the source, where it opens nothing, and a tag may not.
+        for src in [
+            r#""autogroup:member""#,
+            r#""autogroup:tagged""#,
+            r#""alice@", "autogroup:tagged""#,
+        ] {
+            assert!(parse(&rule(src, r#""autogroup:self""#)).is_ok(), "{src}");
+        }
+        for src in [r#""tag:db""#, r#""alice@", "tag:db""#] {
+            assert_eq!(
+                rejected(&rule(src, r#""autogroup:self""#)),
+                "\"tag:db\" is not allowed in src for autogroup:self",
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_rule_takes_no_devices_without_a_person_as_its_source() {
+        let check = |src: &str| {
+            parse(&format!(
+                r#"{{"action": "check", "src": [{src}], "dst": ["tag:web"], "users": ["root"]}}"#
+            ))
+        };
+        assert!(check(r#""alice@""#).is_ok());
         for src in [
             r#""tag:db""#,
             r#""autogroup:tagged""#,
             r#""alice@", "tag:db""#,
         ] {
-            for dst in [
-                r#""alice@""#,
-                r#""autogroup:member""#,
-                r#""autogroup:self""#,
-            ] {
-                let message = rejected(&rule(src, dst));
-                assert!(
-                    message.contains("tags") || message.contains("autogroup:self"),
-                    "{src} to {dst}: {message}"
-                );
-            }
-            assert!(parse(&rule(src, r#""tag:web""#)).is_ok(), "{src}");
+            assert_eq!(
+                check(src),
+                Err(PolicyError::Invalid(
+                    "[ssh] \"check\" action does not support tags in src".into()
+                )),
+                "{src}"
+            );
         }
     }
 
@@ -634,12 +716,23 @@ mod tests {
             period(r#""168h""#),
             Some(CheckPeriod::Every(CHECK_PERIOD_MAX))
         );
-        assert!(with("check", r#""168h1ns""#).is_err());
+        assert_eq!(
+            with("check", r#""168h1ns""#),
+            Err(PolicyError::Invalid(
+                "checkPeriod 168h1ns is above the max (168h)".into()
+            ))
+        );
+        assert_eq!(
+            with("check", r#""-1m""#),
+            Err(PolicyError::Invalid(
+                "checkPeriod -1m0s must be a positive duration".into()
+            ))
+        );
         assert!(with("check", "5").is_err());
         assert_eq!(
             with("accept", r#""1h""#),
             Err(PolicyError::Invalid(
-                "checkPeriod is only valid with action \"check\"".into()
+                "\"checkPeriod\" can only be specified for the \"check\" action".into()
             ))
         );
         assert!(with("accept", "null").is_ok());
@@ -811,6 +904,40 @@ mod tests {
         let named = logins(r#"["localpart:*@example.com", "+0"]"#);
         assert!(named.contains(&login("100.64.0.3", "+0")));
         assert!(!named.iter().any(|(_, local)| local == "-0"));
+    }
+
+    #[test]
+    fn a_rule_mixing_ownerless_sources_with_a_users_own_devices_opens_nothing() {
+        let users = [user(1, "alice", None)];
+        let nodes = [
+            node(1, 1, &[]),
+            node(2, 1, &[]),
+            node(3, 1, &["tag:web"]),
+            node(4, 1, &["tag:db"]),
+        ];
+        let rules = |src: &str, dst: &str| -> usize {
+            let policy = parse(&rule(src, dst)).unwrap();
+            let evaluation = policy.evaluate(Tailnet {
+                users: &users,
+                nodes: &nodes,
+            });
+            (1..=4).map(|id| evaluation.ssh(id).len()).sum()
+        };
+        // Alice reaches her own devices, and the web server.
+        assert_eq!(rules(r#""alice@""#, r#""autogroup:self""#), 2);
+        assert_eq!(rules(r#""alice@""#, r#""alice@", "tag:web""#), 3);
+        // With tagged devices among the sources the rule is accepted, as
+        // on Tailscale, and no device is sent anything for it: not
+        // alice's, and not the web server either.
+        for src in [r#""autogroup:tagged""#, r#""alice@", "autogroup:tagged""#] {
+            assert_eq!(rules(src, r#""autogroup:self""#), 0, "{src}");
+        }
+        assert_eq!(
+            rules(r#""alice@", "autogroup:tagged""#, r#""alice@", "tag:web""#),
+            0
+        );
+        // The same sources still reach tagged devices on their own.
+        assert_eq!(rules(r#""alice@", "autogroup:tagged""#, r#""tag:web""#), 1);
     }
 
     #[test]

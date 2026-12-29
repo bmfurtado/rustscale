@@ -645,13 +645,7 @@ const KNOWN_SSH_REJECTION_GAPS: &[(&str, &str)] = &[
 
 /// Compares the SSH rules of every device of every accepted capture of
 /// `category`, and returns how many devices were compared.
-/// `predates_refusing_zero` says the captures were taken before Tailscale
-/// refused the login name `0`.
-fn compare_ssh_rules(
-    category: &str,
-    predates_refusing_zero: bool,
-    failures: &mut BTreeMap<String, String>,
-) -> usize {
+fn compare_ssh_rules(category: &str, failures: &mut BTreeMap<String, String>) -> usize {
     let mut compared = 0;
     for capture in load::<SshDevice>(category).iter().filter(|c| c.accepted) {
         let policy = match Policy::parse(&capture.policy) {
@@ -672,22 +666,11 @@ fn compare_ssh_rules(
                 .iter()
                 .map(|rule| NormalSsh::of_wire(rule, &capture.test_id))
                 .collect();
-            let mut got: Vec<NormalSsh> = evaluation
+            let got: Vec<NormalSsh> = evaluation
                 .ssh(ids[name])
                 .iter()
                 .map(NormalSsh::of_rule)
                 .collect();
-            // The engine always refuses the login name `0`, so the entry
-            // is set aside for captures taken before Tailscale did.
-            if predates_refusing_zero {
-                for (want, got) in want.iter().zip(&mut got) {
-                    if !want.ssh_users.contains_key("0")
-                        && got.ssh_users.get("0") == Some(&String::new())
-                    {
-                        got.ssh_users.remove("0");
-                    }
-                }
-            }
             compared += 1;
             if want != got {
                 failures
@@ -702,11 +685,10 @@ fn compare_ssh_rules(
 #[test]
 fn ssh_rules_match_tailscale() {
     let mut failures = BTreeMap::new();
-    let compared = compare_ssh_rules("ssh", true, &mut failures);
-    assert!(compared >= 1100, "only {compared} devices compared");
-    // Newer captures, taken once Tailscale refused the login name `0`.
-    let newer = compare_ssh_rules("ssh-forwarding", false, &mut failures);
-    assert!(newer >= 4, "only {newer} devices compared");
+    let compared = compare_ssh_rules("ssh", &mut failures);
+    assert!(compared >= 1300, "only {compared} devices compared");
+    let forwarding = compare_ssh_rules("ssh-forwarding", &mut failures);
+    assert!(forwarding >= 4, "only {forwarding} devices compared");
     check_against_known_gaps(failures, KNOWN_SSH_GAPS);
 }
 
@@ -732,6 +714,6 @@ fn ssh_policies_tailscale_rejects_are_rejected_with_its_message() {
             }
         }
     }
-    assert!(rejections >= 34, "only {rejections} rejections");
+    assert!(rejections >= 64, "only {rejections} rejections");
     check_against_known_gaps(failures, KNOWN_SSH_REJECTION_GAPS);
 }

@@ -35,8 +35,8 @@ cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata
 | `acl.jsonl.zst` | `acl_results/` | 231 policies using `acls`: 207 accepted, 24 rejected with an error message |
 | `grant.jsonl.zst` | `grant_results/` | 340 policies using `grants`, 94 of them with `via`: 291 accepted, 49 rejected with an error message |
 | `policytest.jsonl.zst` | `policytest_results/` | 72 policies with a `tests` section: 13 accepted, 59 refused over their tests |
-| `ssh.jsonl.zst` | `ssh_results/` | 108 policies using `ssh`: 80 accepted, 28 rejected |
-| `ssh-forwarding.jsonl.zst` | `ssh_results/forwarding/` | 8 newer policies using `ssh`: 2 accepted, 6 rejected for a field that does not exist |
+| `ssh.jsonl.zst` | `ssh_results/` | 147 policies using `ssh`: 89 accepted, 58 rejected with an error message |
+| `ssh-forwarding.jsonl.zst` | `ssh_results/forwarding/` | 8 policies trying port-forwarding fields in `ssh`: 2 accepted, 6 rejected for a field that does not exist |
 
 Fields of a capture:
 

@@ -8,7 +8,7 @@ The policy file's `ssh` section is enforced: each device is sent the
 rules that say who may open a Tailscale SSH session to it and as which
 local user, and the device's own SSH server applies them.
 
-- **The reference is Tailscale's output**, as for ACLs (`0004`). The 116
+- **The reference is Tailscale's output**, as for ACLs (`0004`). The 155
   SSH captures Headscale publishes are tests: same rules, same order,
   same error for a rejected policy. The rule shapes follow Headscale's
   compiler, which worked them out.
@@ -44,11 +44,18 @@ local user, and the device's own SSH server applies them.
   missing record, and as the same alias does in `acls` and `grants`: it
   stands for every user whose address on record is in that domain.
 - **The login name `0` is refused unless a rule names it**, next to
-  `root`. Tailscale started sending this after most captures were taken;
-  the engine always does, since some systems read `0` as root's user id.
+  `root`, as on Tailscale, since some systems read `0` as root's user id.
   Only that exact name is covered, as on Tailscale: under
   `autogroup:nonroot` another spelling a device reads as zero, such as
   `00`, is still passed to the device as written.
+- **A user's own devices open only to that user.** A user as a
+  destination needs sources that come down to that one user, by name
+  or as the only member of a group, and `autogroup:member` is not a
+  destination at all; both as Tailscale refuses them. Tailscale accepts
+  `autogroup:tagged` among the sources of a rule for a user's devices
+  or `autogroup:self` and then sends no device anything for that rule,
+  its other destinations included. The engine does the same, so that a
+  policy Tailscale takes is taken here; Headscale refuses such a rule.
 - **`check` rules are refused for now** (#49), like every part of a
   policy that would not be enforced as written. The engine already works
   out their rules and matches the captures; what is missing is the
