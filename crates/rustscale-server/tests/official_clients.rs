@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    DerpRelay, Headscale, LogSink, Nameserver, Network, RustscaleProcess, TailscaleNode,
+    DerpRelay, Headscale, LogSink, Nameserver, Network, RustscaleProcess, SshLogin, TailscaleNode,
     require_docker,
 };
 
@@ -562,20 +562,35 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
     };
     let login =
         |from: &TailscaleNode, user: &str| from.ssh(user, "web", "whoami", Duration::from_secs(20));
-    // Rules reach the web server a moment after the policy is set.
-    let eventually = |from: &TailscaleNode, user: &str| {
+    // Rules reach the web server a moment after the policy is set. Either
+    // way its SSH server must answer: an attempt that fails for any other
+    // reason than the policy is neither a login nor a refusal, and is
+    // repeated until the server answers or the test fails.
+    let attempt = |from: &TailscaleNode, user: &str| {
         let deadline = Instant::now() + wait;
         loop {
             match login(from, user) {
-                Ok(name) => return name,
+                Ok(answer) => return answer,
                 Err(e) if Instant::now() >= deadline => panic!("{e}\n{}", context()),
                 Err(_) => std::thread::sleep(Duration::from_millis(500)),
             }
         }
     };
+    let eventually = |from: &TailscaleNode, user: &str| {
+        let deadline = Instant::now() + wait;
+        loop {
+            match attempt(from, user) {
+                SshLogin::In(name) => return name,
+                SshLogin::Refused(why) => {
+                    assert!(Instant::now() < deadline, "{why}\n{}", context());
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    };
     let refused = |from: &TailscaleNode, user: &str| {
         let deadline = Instant::now() + wait;
-        while let Ok(name) = login(from, user) {
+        while let SshLogin::In(name) = attempt(from, user) {
             assert!(
                 Instant::now() < deadline,
                 "{} still logs in as {name}\n{}",
@@ -665,13 +680,29 @@ fn ssh_rules_let_in_the_same_logins_as_on_headscale() {
                 .find(|node| node.hostname() == name)
                 .expect("a node of that name")
         };
+        // A node learns its peers' SSH host keys a moment after the peers
+        // themselves, and until then no session starts. So an attempt is
+        // repeated until the other side's SSH server answers it, with a
+        // login or with a refusal under the policy; a connection that
+        // never happens fails the test instead of counting as a refusal.
+        let answer = |from: &str, to: &str, user: &str| {
+            let deadline = Instant::now() + wait;
+            loop {
+                match by_name(from).ssh(user, to, "whoami", Duration::from_secs(20)) {
+                    Ok(login) => return login,
+                    Err(e) if Instant::now() >= deadline => panic!("{e}\n{}", context()),
+                    Err(_) => std::thread::sleep(Duration::from_millis(500)),
+                }
+            }
+        };
         // The rules arrive with the netmap, a moment after the peers.
         let deadline = Instant::now() + wait;
-        while by_name("laptop")
-            .ssh("root", "web", "whoami", Duration::from_secs(20))
-            .is_err()
-        {
-            assert!(Instant::now() < deadline, "no login yet\n{}", context());
+        while let SshLogin::Refused(why) = answer("laptop", "web", "root") {
+            assert!(
+                Instant::now() < deadline,
+                "no login yet: {why}\n{}",
+                context()
+            );
             std::thread::sleep(Duration::from_millis(500));
         }
         let mut seen = Vec::new();
@@ -683,8 +714,10 @@ fn ssh_rules_let_in_the_same_logins_as_on_headscale() {
             ("laptop", "desktop"),
         ] {
             for user in ["root", "deploy", "builder"] {
-                let login = by_name(from).ssh(user, to, "whoami", Duration::from_secs(20));
-                seen.push(((from, to, user), login.ok()));
+                // Only an answer from the SSH server counts, so that two
+                // servers never agree by both failing to connect.
+                let login = answer(from, to, user);
+                seen.push(((from, to, user), login.output().map(str::to_owned)));
             }
         }
         seen

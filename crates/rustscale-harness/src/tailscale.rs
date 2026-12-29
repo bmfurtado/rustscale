@@ -72,6 +72,32 @@ fn ssh_image() -> anyhow::Result<String> {
         .map_err(anyhow::Error::msg)
 }
 
+/// What Tailscale's SSH server says, in every message with which it
+/// turns a session away because the policy it was sent has no rule for
+/// it.
+const SSH_DENIAL: &str = "tailnet policy does not permit you to SSH";
+
+/// How an attempt to open an SSH session ended, when the other side's
+/// SSH server answered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshLogin {
+    /// The session ran the command, which printed this.
+    In(String),
+    /// The SSH server turned the session away under the tailnet policy,
+    /// with this complaint.
+    Refused(String),
+}
+
+impl SshLogin {
+    /// What the command printed, if the session was let in.
+    pub fn output(&self) -> Option<&str> {
+        match self {
+            Self::In(output) => Some(output),
+            Self::Refused(_) => None,
+        }
+    }
+}
+
 impl TailscaleNode {
     pub fn start(net: &Network, hostname: &str) -> anyhow::Result<Self> {
         Self::start_with_env(net, hostname, &[])
@@ -464,30 +490,36 @@ impl TailscaleNode {
     }
 
     /// `tailscale ssh <user>@<host> <command>` from this node, which
-    /// needs [`start_with_ssh`](Self::start_with_ssh). Returns what the
-    /// command printed; fails with ssh's complaint if the other side does
-    /// not let the session in, or nothing answers within `timeout`.
+    /// needs [`start_with_ssh`](Self::start_with_ssh). Tells a session
+    /// the other side let in from one its SSH server turned away under
+    /// the tailnet policy; anything else (nothing answering within
+    /// `timeout`, a name that does not resolve, no SSH server) is an
+    /// error, so a test never takes a broken connection for a refusal.
     pub fn ssh(
         &self,
         user: &str,
         host: &str,
         command: &str,
         timeout: Duration,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<SshLogin> {
         let secs = timeout.as_secs().max(1).to_string();
         let target = format!("{user}@{host}");
         let out = self
             .container
             .exec(&["timeout", &secs, "tailscale", "ssh", &target, command])?;
-        if !out.status.success() {
-            bail!(
-                "{} could not ssh to {target}: {}{}",
-                self.hostname,
-                String::from_utf8_lossy(&out.stdout).trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if out.status.success() {
+            return Ok(SshLogin::In(stdout));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if stderr.contains(SSH_DENIAL) {
+            return Ok(SshLogin::Refused(stderr));
+        }
+        bail!(
+            "{} could not ssh to {target} ({}): {stdout}{stderr}",
+            self.hostname,
+            out.status
+        );
     }
 
     /// `tailscale ping` (disco-level ping); returns its output on success.
