@@ -12,6 +12,22 @@ status = "partial"
 tests = ["rustscale-server::health_returns_ok"]
 
 [[feature]]
+id = "server.version"
+area = "server"
+source = "headscale"
+description = "Version endpoint (`/version`); reports the version only, no commit or build time"
+status = "partial"
+tests = ["rustscale-server::version_endpoint_reports_the_build"]
+
+[[feature]]
+id = "cli.version"
+area = "cli"
+source = "headscale"
+description = "Print the version (`version`); the version only, no commit or build time"
+status = "partial"
+tests = ["rustscale-server::version_command_prints_the_version_without_a_server_or_config"]
+
+[[feature]]
 id = "cli.configtest"
 area = "cli"
 source = "headscale"
@@ -20,6 +36,7 @@ status = "partial"
 tests = [
     "rustscale-server::minimal_config_uses_defaults",
     "rustscale-server::unknown_keys_are_rejected",
+    "rustscale-server::configtest_refuses_an_extra_records_file_the_server_could_not_start_with",
 ]
 
 [[feature]]
@@ -104,7 +121,16 @@ description = "Ephemeral nodes removed after inactivity"
 status = "partial"
 tests = [
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
-    "rustscale-core::ephemeral_nodes_are_removed_when_their_stream_ends",
+    "rustscale-server::an_ephemeral_node_that_reconnects_in_time_keeps_its_node",
+    "rustscale-core::ephemeral_nodes_are_removed_after_the_inactivity_timeout",
+    "rustscale-core::an_ephemeral_node_that_reconnects_in_time_is_kept",
+    "rustscale-core::an_ephemeral_node_is_kept_while_any_of_its_streams_is_open",
+    "rustscale-core::an_ephemeral_node_that_never_connects_is_removed_after_the_timeout",
+    "rustscale-core::the_inactivity_timeout_is_the_configured_one",
+    "rustscale-core::a_short_timeout_still_lets_an_ephemeral_node_connect_first",
+    "rustscale-core::a_node_that_cannot_be_read_is_treated_as_possibly_ephemeral",
+    "rustscale-core::ephemeral_nodes_left_from_before_a_restart_are_removed_unless_they_return",
+    "rustscale-server::ephemeral_inactivity_timeout_is_a_duration",
 ]
 
 [[feature]]
@@ -117,7 +143,8 @@ tests = [
     "rustscale-server::an_expired_node_is_cut_off_until_its_user_logs_in_again",
     "rustscale-server::a_node_whose_key_expires_is_cut_off_while_connected",
     "rustscale-core::an_expired_node_must_log_in_again_and_is_cut_off_meanwhile",
-    "rustscale-core::interactive_logins_expire_and_pre_auth_keys_do_not",
+    "rustscale-core::nodes_of_users_expire_and_tagged_nodes_do_not",
+    "rustscale-server::nodes_joined_with_a_key_expire_unless_tagged_as_on_headscale",
     "rustscale-server::forcing_a_new_login_goes_through_the_login_page_as_on_headscale",
     "rustscale-server::a_new_node_key_without_a_credential_is_sent_to_log_in",
     "rustscale-core::a_new_node_key_takes_a_new_login_even_on_a_known_machine",
@@ -143,6 +170,8 @@ source = "headscale"
 description = "Create a user"
 status = "partial"
 tests = [
+    "rustscale-server::clients_show_the_profile_a_user_was_created_with",
+    "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::admin_users_create_and_list",
 ]
@@ -167,6 +196,8 @@ source = "headscale"
 description = "List users"
 status = "partial"
 tests = [
+    "rustscale-server::clients_show_the_profile_a_user_was_created_with",
+    "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
     "rustscale-server::admin_users_create_and_list",
     "rustscale-server::admin_client_talks_to_the_socket",
 ]
@@ -189,14 +220,24 @@ id = "cli.nodes.approve-routes"
 area = "nodes"
 source = "headscale"
 description = "Approve advertised routes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
+    "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
+    "rustscale-server::admin_routes_are_approved_and_listed",
+    "rustscale-core::approving_one_exit_route_approves_both_and_needs_no_connection",
+]
 
 [[feature]]
 id = "cli.nodes.backfillips"
 area = "nodes"
 source = "headscale"
 description = "Backfill missing node IPs"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-core::nodes_missing_an_address_are_given_the_next_free_one",
+    "rustscale-server::admin_nodes_list_by_user_and_backfill",
+]
 
 [[feature]]
 id = "cli.nodes.delete"
@@ -228,6 +269,7 @@ source = "headscale"
 description = "List nodes"
 status = "partial"
 tests = [
+    "rustscale-server::admin_nodes_list_by_user_and_backfill",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::admin_nodes_list_and_delete",
 ]
@@ -237,7 +279,12 @@ id = "cli.nodes.list-routes"
 area = "nodes"
 source = "headscale"
 description = "List advertised and approved routes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
+    "rustscale-server::a_subnet_two_routers_share_fails_over_when_one_disconnects",
+    "rustscale-server::admin_routes_are_approved_and_listed",
+]
 
 [[feature]]
 id = "cli.nodes.rename"
@@ -406,7 +453,33 @@ id = "policy.grants"
 area = "policy"
 source = "headscale"
 description = "Grants syntax"
-status = "planned"
+# `ip` and `app` grants are enforced, including the paired capabilities
+# for Taildrive and peer relays. `via` gives its sources their routes on
+# the routers it names, checked against Tailscale's captures.
+status = "partial"
+tests = [
+    "rustscale-policy::grant_packet_filters_match_tailscale",
+    "rustscale-policy::grant_peer_visibility_matches_tailscale",
+    "rustscale-policy::grants_steer_routes_to_the_routers_tailscale_steers_them_to",
+    "rustscale-core::the_policy_can_send_a_node_to_a_router_standing_by",
+    "rustscale-server::a_grant_sends_its_sources_through_the_routers_it_names",
+    "rustscale-policy::grant_policies_tailscale_rejects_are_rejected_with_its_message",
+    "rustscale-server::a_rule_granting_capabilities_is_written_as_tailscale_writes_it",
+    "rustscale-server::grants_open_ports_and_hand_out_capabilities",
+]
+
+[[feature]]
+id = "policy.tests"
+area = "policy"
+source = "headscale"
+description = "Policy file `tests` section: a policy that fails its own tests is refused"
+# `sshTests` is part of policy.ssh.
+status = "implemented"
+tests = [
+    "rustscale-policy::policy_tests_pass_and_fail_as_on_tailscale",
+    "rustscale-server::a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing",
+    "rustscale-server::policy_check_accepts_and_refuses_files_without_a_server",
+]
 
 [[feature]]
 id = "policy.tags"
@@ -438,7 +511,14 @@ id = "policy.autoapprovers"
 area = "policy"
 source = "headscale"
 description = "Auto-approvers for routes and exit nodes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::the_policy_approves_a_tagged_routers_subnet_without_an_administrator",
+    "rustscale-policy::routes_are_auto_approved_as_by_tailscale",
+    "rustscale-policy::routes_are_approved_for_their_approvers_only",
+    "rustscale-policy::auto_approvers_approve_advertised_routes_of_the_policy_in_force",
+    "rustscale-core::the_policy_approves_routes_as_they_are_advertised_and_when_it_changes",
+]
 
 [[feature]]
 id = "dns.magicdns"
@@ -485,10 +565,16 @@ id = "dns.extra-records"
 area = "dns"
 source = "headscale"
 description = "Extra DNS records"
-# Records listed in the config. Not done: records read from a file that
-# is watched for changes, Headscale's `extra_records_path` (#47).
+# Records listed in the config, or read from a file whose changes
+# reach clients without a restart (`extra_records_path`).
 status = "partial"
 tests = [
+    "rustscale-server::clients_answer_records_from_a_file_and_follow_its_changes",
+    "rustscale-server::clients_report_the_same_records_from_a_file_as_under_headscale",
+    "rustscale-server::clients_follow_an_extra_records_file_as_it_changes",
+    "rustscale-server::an_extra_records_file_that_cannot_be_used_stops_the_start",
+    "rustscale-server::an_extra_records_file_holds_headscales_json",
+    "rustscale-core::replaced_extra_records_reach_netmaps_and_wake_streams",
     "rustscale-server::clients_ask_the_configured_nameservers_and_answer_extra_records",
     "rustscale-server::clients_report_the_same_nameservers_and_records_as_under_headscale",
     "rustscale-server::clients_are_sent_nameservers_split_dns_search_domains_and_extra_records",
@@ -502,21 +588,48 @@ id = "routes.subnet"
 area = "routes"
 source = "headscale"
 description = "Subnet routers"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-policy::route_packet_filters_match_tailscale",
+    "rustscale-policy::route_peer_visibility_matches_tailscale",
+    "rustscale-policy::devices_are_told_of_the_routes_tailscale_tells_them_of",
+    "rustscale-server::a_client_is_told_only_of_the_routes_the_policy_lets_it_use",
+    "rustscale-server::a_device_is_told_only_of_the_routes_the_policy_lets_it_use",
+    "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
+    "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
+    "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
+    "rustscale-core::a_route_is_served_only_once_advertised_and_approved",
+    "rustscale-core::a_route_naming_another_nodes_address_is_never_served",
+    "rustscale-core::approvals_do_not_follow_a_machine_to_another_user_or_other_tags",
+    "rustscale-server::the_policy_counts_a_route_only_once_advertised_and_approved",
+    "rustscale-server::a_route_naming_another_nodes_address_gives_its_router_nothing",
+]
 
 [[feature]]
 id = "routes.exit-node"
 area = "routes"
 source = "headscale"
 description = "Exit nodes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-policy::route_packet_filters_match_tailscale",
+    "rustscale-policy::route_peer_visibility_matches_tailscale",
+    "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
+    "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
+    "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
+    "rustscale-core::approving_one_exit_route_approves_both_and_needs_no_connection",
+]
 
 [[feature]]
 id = "routes.ha"
 area = "routes"
 source = "headscale"
 description = "High-availability subnet routes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_subnet_two_routers_share_fails_over_when_one_disconnects",
+    "rustscale-core::a_shared_subnet_is_served_by_one_connected_router_at_a_time",
+]
 
 [[feature]]
 id = "derp.embedded"
@@ -562,6 +675,71 @@ area = "storage"
 source = "headscale"
 description = "Postgres storage"
 status = "planned"
+
+[[feature]]
+id = "server.tls-files"
+area = "server"
+source = "headscale"
+description = "HTTPS from a certificate and key on disk (`tls_cert_path`, `tls_key_path`), reloaded when the files change"
+status = "implemented"
+tests = [
+    "rustscale-server::clients_register_and_ping_through_a_server_serving_https_itself",
+    "rustscale-server::https_is_served_with_the_certificate_on_disk",
+    "rustscale-server::a_renewed_certificate_is_served_without_a_restart",
+    "rustscale-server::files_that_cannot_be_loaded_leave_the_previous_certificate_in_use",
+    "rustscale-server::the_server_does_not_start_with_files_it_cannot_use",
+    "rustscale-server::tls_needs_both_the_certificate_and_the_key",
+]
+
+[[feature]]
+id = "config.prefixes.allocation"
+area = "server"
+source = "headscale"
+description = "Sequential or random address allocation (`prefixes.allocation`)"
+status = "implemented"
+tests = [
+    "rustscale-server::nodes_with_randomly_allocated_addresses_reach_each_other",
+    "rustscale-core::random_allocation_picks_inside_the_prefix_and_skips_what_is_not_free",
+    "rustscale-core::random_allocation_falls_back_to_the_lowest_free_address",
+    "rustscale-core::random_allocation_spreads_over_the_prefix",
+    "rustscale-core::new_and_missing_addresses_are_picked_at_random_when_configured",
+    "rustscale-server::address_allocation_is_sequential_or_random",
+]
+
+[[feature]]
+id = "config.log"
+area = "server"
+source = "headscale"
+description = "Log level and text or JSON log format (`log.level`, `log.format`)"
+status = "implemented"
+tests = [
+    "rustscale-server::log_format_json_writes_one_json_object_per_line",
+    "rustscale-server::the_log_level_comes_from_the_config_unless_rust_log_is_set",
+    "rustscale-server::log_level_and_format_are_read_from_the_config",
+]
+
+[[feature]]
+id = "config.admin-socket-permission"
+area = "server"
+source = "headscale"
+description = "File mode of the admin socket (`admin_socket_permission`; Headscale's `unix_socket_permission`)"
+status = "implemented"
+tests = [
+    "rustscale-server::the_admin_socket_gets_the_configured_permission",
+    "rustscale-server::admin_client_talks_to_the_socket",
+    "rustscale-server::admin_socket_permission_is_an_octal_file_mode",
+]
+
+[[feature]]
+id = "config.oidc.only-start-if-available"
+area = "auth"
+source = "headscale"
+description = "Start without OIDC login when the provider cannot be reached (`oidc.only_start_if_oidc_is_available`)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins",
+    "rustscale-server::an_unreachable_oidc_provider_stops_startup_unless_told_otherwise",
+]
 
 [[feature]]
 id = "server.tls-acme"

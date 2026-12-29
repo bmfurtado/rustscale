@@ -2,7 +2,9 @@
 
 Each file records a policy submitted to Tailscale, whether Tailscale
 accepted it, and for an accepted policy the packet filter and peer list
-every device of a fixed eight-device tailnet was then sent. They are the
+every device of the tailnet was then sent. The ACL captures share one
+eight-device tailnet; the grant captures bring their own, of up to
+fifteen devices. They are the
 reference the policy engine is tested against
 (`tests/tailscale_captures.rs`).
 
@@ -13,7 +15,7 @@ project and are published in its repository under
 main branch at commit `69349bdc` (after v0.30.0-beta.1).
 
 They are a reduced form of the originals, which hold each device's whole
-netmap (50 MB for the ACL set). Each `.jsonl.zst` file is zstd-compressed
+netmap (50 MB for the ACL set, 188 MB for the grants). Each `.jsonl.zst` file is zstd-compressed
 text with one capture per line, as JSON. To read one:
 
 ```sh
@@ -31,6 +33,9 @@ cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata
 | File | Source directory | What |
 | --- | --- | --- |
 | `acl.jsonl.zst` | `acl_results/` | 231 policies using `acls`: 207 accepted, 24 rejected with an error message |
+| `grant.jsonl.zst` | `grant_results/` | 340 policies using `grants`, 94 of them with `via`: 291 accepted, 49 rejected with an error message |
+| `policytest.jsonl.zst` | `policytest_results/` | 72 policies with a `tests` section: 13 accepted, 59 refused over their tests |
+| `routes.jsonl.zst` | `routes_results/` | 153 policies on tailnets with subnet routers and exit nodes, most with `autoApprovers` |
 
 Fields of a capture:
 
@@ -42,5 +47,7 @@ Fields of a capture:
 - `users`, `nodes`: the tailnet. A node's `approved_routes` is taken from
   what the control plane served for it, because the capture tool's own
   record of approvals is sometimes written before auto-approval settles.
+- `failures`: for a policy refused over its `tests`, the entries that
+  failed (`user` is the entry's `src`) and what Tailscale said of each.
 - `devices.<name>.packet_filter_rules`: the filter sent to that device.
 - `devices.<name>.peers`: the devices in its netmap.

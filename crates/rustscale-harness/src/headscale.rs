@@ -52,6 +52,9 @@ policy:
 /// nameservers, search domains or records.
 const PLAIN_DNS: &str = "  override_local_dns: false\n  nameservers:\n    global: []";
 
+/// The extra records file's name in Headscale's config directory.
+const EXTRA_RECORDS_FILE: &str = "extra-records.json";
+
 /// Headscale config with `host` as its network alias. `verify_clients`
 /// limits the embedded relay to nodes registered with this Headscale.
 pub(crate) fn config(host: &str, verify_clients: bool) -> String {
@@ -97,14 +100,37 @@ impl Headscale {
     /// Start Headscale on `net`, reachable by other containers as
     /// `http://headscale:8080`.
     pub fn start(net: &Network) -> anyhow::Result<Self> {
-        Self::run(net, 8080, PLAIN_DNS, "", &[])
+        Self::run(net, 8080, PLAIN_DNS, "", &[], None)
     }
 
     /// Start a Headscale whose `dns` section, after `magic_dns: true`
     /// and `base_domain: ts.test`, is `dns`: YAML indented by two
     /// spaces, such as `"  search_domains: [corp.test]"`.
     pub fn start_with_dns(net: &Network, dns: &str) -> anyhow::Result<Self> {
-        Self::run(net, 8080, dns, "", &[])
+        Self::run(net, 8080, dns, "", &[], None)
+    }
+
+    /// Start a Headscale that reads its extra DNS records from a file
+    /// holding `records`, a JSON array.
+    pub fn start_with_extra_records_file(net: &Network, records: &str) -> anyhow::Result<Self> {
+        let dns = format!(
+            "  override_local_dns: false\n  nameservers:\n    global: []\n  \
+             extra_records_path: /etc/headscale/{EXTRA_RECORDS_FILE}"
+        );
+        Self::run(net, 8080, &dns, "", &[], Some(records))
+    }
+
+    /// Like [`start`](Self::start), with Headscale's `node.expiry` set to
+    /// `expiry`, e.g. `180d`: how long a node's key lasts.
+    pub fn start_with_node_expiry(net: &Network, expiry: &str) -> anyhow::Result<Self> {
+        Self::run(
+            net,
+            8080,
+            PLAIN_DNS,
+            &format!("node:\n  expiry: {expiry}\n"),
+            &[],
+            None,
+        )
     }
 
     /// Start a Headscale that logs users in through `dex`, which must
@@ -123,7 +149,7 @@ impl Headscale {
             crate::Dex::CLIENT_SECRET,
         );
         let publish = format!("127.0.0.1:{port}:{port}");
-        Self::run(net, port, PLAIN_DNS, &oidc, &["-p", &publish])
+        Self::run(net, port, PLAIN_DNS, &oidc, &["-p", &publish], None)
     }
 
     /// The redirect URI of a Headscale started on `port`.
@@ -137,6 +163,7 @@ impl Headscale {
         dns: &str,
         extra_config: &str,
         docker_args: &[&str],
+        extra_records: Option<&str>,
     ) -> anyhow::Result<Self> {
         let image =
             std::env::var("RUSTSCALE_HEADSCALE_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
@@ -145,6 +172,9 @@ impl Headscale {
             config_dir.path().join("config.yaml"),
             format!("{}{extra_config}", config_on(Self::ALIAS, port, true, dns)),
         )?;
+        if let Some(records) = extra_records {
+            std::fs::write(config_dir.path().join(EXTRA_RECORDS_FILE), records)?;
+        }
         let mount = format!("{}:/etc/headscale:ro", config_dir.path().display());
         let mut args = vec!["--network", net.name(), "--network-alias", Self::ALIAS];
         args.extend_from_slice(docker_args);
@@ -213,37 +243,62 @@ impl Headscale {
 
     /// Create a reusable pre-auth key for `user_id`.
     pub fn create_auth_key(&self, user_id: u64) -> anyhow::Result<String> {
-        let out = self.container.exec_ok(&[
+        self.create_tagged_auth_key(user_id, &[])
+    }
+
+    /// Create a reusable pre-auth key for `user_id` whose nodes get
+    /// `tags`, e.g. `tag:server`.
+    pub fn create_tagged_auth_key(&self, user_id: u64, tags: &[&str]) -> anyhow::Result<String> {
+        let user = user_id.to_string();
+        let tags = tags.join(",");
+        let mut args = vec![
             "headscale",
             "preauthkeys",
             "create",
             "--user",
-            &user_id.to_string(),
+            &user,
             "--reusable",
             "--expiration",
             "1h",
-        ])?;
+        ];
+        if !tags.is_empty() {
+            args.extend_from_slice(&["--tags", &tags]);
+        }
+        let out = self.container.exec_ok(&args)?;
         out.lines()
             .last()
             .map(|l| l.trim().to_owned())
             .context("no key printed")
     }
 
-    /// Create a pre-auth key whose nodes are tagged `tag`.
-    pub fn create_tagged_auth_key(&self, tag: &str) -> anyhow::Result<String> {
-        let out = self.container.exec_ok(&[
-            "headscale",
-            "preauthkeys",
-            "create",
-            "--tags",
-            tag,
-            "--expiration",
-            "1h",
-        ])?;
-        out.lines()
-            .last()
-            .map(|l| l.trim().to_owned())
-            .context("no key printed")
+    /// The id of the node whose device is called `hostname`.
+    pub fn node_id(&self, hostname: &str) -> anyhow::Result<u64> {
+        let out = self
+            .container
+            .exec_ok(&["headscale", "nodes", "list", "-o", "json"])?;
+        let nodes: serde_json::Value = serde_json::from_str(&out)?;
+        nodes
+            .as_array()
+            .and_then(|nodes| nodes.iter().find(|n| n["name"] == hostname))
+            .and_then(|n| n["id"].as_u64())
+            .with_context(|| format!("headscale lists no node {hostname}: {nodes}"))
+    }
+
+    /// Set the routes node `id` is approved to serve, through `headscale
+    /// nodes approve-routes`.
+    pub fn approve_routes(&self, id: u64, routes: &[&str]) -> anyhow::Result<()> {
+        let (id, routes) = (id.to_string(), routes.join(","));
+        self.container
+            .exec_ok(&[
+                "headscale",
+                "nodes",
+                "approve-routes",
+                "--identifier",
+                &id,
+                "--routes",
+                &routes,
+            ])
+            .map(drop)
     }
 
     /// Approve the node waiting at `login_url` and give it to the user

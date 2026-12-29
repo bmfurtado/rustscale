@@ -1,6 +1,8 @@
 //! rustscale running as a local process, reachable from client containers
 //! via `host.docker.internal`.
 
+use crate::certs::TestCa;
+
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -28,6 +30,8 @@ pub struct RustscaleProcess {
     config_path: PathBuf,
     socket: PathBuf,
     port: u16,
+    /// The root certificate clients must trust, when serving HTTPS.
+    ca_file: Option<PathBuf>,
     log: Arc<Mutex<String>>,
     _config_dir: tempfile::TempDir,
 }
@@ -44,9 +48,38 @@ impl RustscaleProcess {
     /// [`free_port`], for when something else has to know the server's
     /// URL before it starts (an identity provider's redirect URI).
     pub fn start_on(bin: &Path, port: u16, extra_config: &str) -> anyhow::Result<Self> {
+        Self::start_inner(bin, port, extra_config, false)
+    }
+
+    /// Like [`start`](Self::start), serving HTTPS itself with a certificate
+    /// for `host.docker.internal` from a certificate authority made for
+    /// this server. Clients have to trust [`ca_file`](Self::ca_file).
+    pub fn start_with_tls(bin: &Path, extra_config: &str) -> anyhow::Result<Self> {
+        Self::start_inner(bin, free_port()?, extra_config, true)
+    }
+
+    fn start_inner(bin: &Path, port: u16, extra_config: &str, tls: bool) -> anyhow::Result<Self> {
         let config_dir = tempfile::tempdir()?;
         let config_path = config_dir.path().join("config.toml");
         let socket = config_dir.path().join("admin.sock");
+        let mut url = server_url(port);
+        let mut tls_config = String::new();
+        let mut ca_file = None;
+        if tls {
+            let ca = TestCa::new()?;
+            let issued = ca.issue(&["host.docker.internal"])?;
+            let path = |name: &str| config_dir.path().join(name);
+            std::fs::write(path("ca.pem"), ca.ca_pem())?;
+            std::fs::write(path("cert.pem"), issued.cert_pem)?;
+            std::fs::write(path("key.pem"), issued.key_pem)?;
+            url = format!("https://host.docker.internal:{port}");
+            tls_config = format!(
+                "tls_cert_path = {:?}\ntls_key_path = {:?}\n",
+                path("cert.pem"),
+                path("key.pem")
+            );
+            ca_file = Some(path("ca.pem"));
+        }
         std::fs::write(
             &config_path,
             format!(
@@ -54,11 +87,11 @@ impl RustscaleProcess {
                  listen_addr = \"0.0.0.0:{port}\"\n\
                  noise_private_key_path = {key:?}\n\
                  admin_socket = {socket:?}\n\
+                 {tls_config}\
                  {extra_config}\n\
                  [store]\n\
                  backend = \"sqlite\"\n\
                  path = {db:?}\n",
-                url = server_url(port),
                 key = config_dir.path().join("noise.key"),
                 db = config_dir.path().join("db.sqlite"),
             ),
@@ -72,6 +105,7 @@ impl RustscaleProcess {
             config_path,
             socket,
             port,
+            ca_file,
             log,
             _config_dir: config_dir,
         };
@@ -91,7 +125,14 @@ impl RustscaleProcess {
     fn wait_healthy(&self) -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            if http_get_status(self.port, "/health") == Some(200) {
+            // An HTTPS server is taken to be up once it has said so: it
+            // loads its certificate before that, and already holds the
+            // port.
+            let up = match self.ca_file {
+                Some(_) => self.logs().contains("listening"),
+                None => http_get_status(self.port, "/health") == Some(200),
+            };
+            if up {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));
@@ -101,7 +142,21 @@ impl RustscaleProcess {
 
     /// URL for clients inside containers.
     pub fn login_server(&self) -> String {
-        server_url(self.port)
+        match self.ca_file {
+            Some(_) => format!("https://host.docker.internal:{}", self.port),
+            None => server_url(self.port),
+        }
+    }
+
+    /// The root certificate (PEM file) of a server started with
+    /// [`start_with_tls`](Self::start_with_tls).
+    pub fn ca_file(&self) -> Option<&Path> {
+        self.ca_file.as_deref()
+    }
+
+    /// The admin socket's path.
+    pub fn admin_socket(&self) -> &Path {
+        &self.socket
     }
 
     /// Approve the node waiting at `login_url` and give it to `user`.
@@ -162,6 +217,13 @@ impl RustscaleProcess {
             serde_json::Value::Array(nodes) => Ok(nodes),
             other => bail!("unexpected nodes list output: {other}"),
         }
+    }
+
+    /// Set the routes node `id` is approved to serve, through `rustscale
+    /// nodes approve-routes`, and return the node as listed afterwards.
+    pub fn approve_routes(&self, id: u64, routes: &[&str]) -> anyhow::Result<serde_json::Value> {
+        let (id, routes) = (id.to_string(), routes.join(","));
+        self.admin(&["nodes", "approve-routes", "--id", &id, "--routes", &routes])
     }
 
     /// `rustscale nodes expire`: end the login of node `id` now.

@@ -135,7 +135,7 @@ fn oidc_login_registers_a_node_that_reaches_its_peers() {
     );
 
     // The server recorded the identity by issuer and subject, and gave
-    // the logged-in node an expiry; the key-registered one has none.
+    // both nodes an expiry.
     let users = s.server.users().unwrap();
     let alice = users
         .iter()
@@ -145,7 +145,7 @@ fn oidc_login_registers_a_node_that_reaches_its_peers() {
     assert!(alice["provider"]["subject"].is_string(), "{alice}");
     let nodes = s.server.nodes().unwrap();
     assert!(s.node(&nodes, "node-b")["key_expiry"].is_string());
-    assert!(s.node(&nodes, "node-a").get("key_expiry").is_none());
+    assert!(s.node(&nodes, "node-a")["key_expiry"].is_string());
     let self_expiry = b.status().unwrap()["Self"]["KeyExpiry"].clone();
     assert!(self_expiry.is_string(), "{self_expiry}");
 
@@ -220,7 +220,19 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
     // window.
     let s = setup("[node]\nexpiry = \"135s\"", "");
     s.server.create_user("ops").unwrap();
-    let key = s.server.create_auth_key("ops", &[]).unwrap();
+    // The other node is tagged, so that its key does not run out too.
+    s.server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:server": []},
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+            }"#,
+        )
+        .unwrap();
+    let key = s
+        .server
+        .create_auth_key("ops", &["--tag", "tag:server"])
+        .unwrap();
     let a = TailscaleNode::start(&s.net, "node-a").unwrap();
     let b = TailscaleNode::start(&s.net, "node-b").unwrap();
     let up = a
@@ -234,7 +246,7 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
     let first = s.node(&first, "node-b").clone();
 
     // The key runs out: the client notices by itself and asks to log in,
-    // and its peer stops listing it. The key-registered node stays up.
+    // and its peer stops listing it. The tagged node stays up.
     b.wait_for_state("NeedsLogin", Duration::from_secs(170))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -303,6 +315,53 @@ fn without_a_provider_an_administrator_approves_the_login() {
     assert_eq!(a.ipv4().unwrap(), "100.64.0.1");
     // The key worked once.
     assert!(server.register_node("alice", &url).is_err());
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    // Nobody listens at the issuer.
+    let oidc = |extra: &str| {
+        format!(
+            "{}\n[oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
+             client_secret = \"s\"\n{extra}",
+            relay.rustscale_config()
+        )
+    };
+    let refused = RustscaleProcess::start(bin, &oidc("")).unwrap_err();
+    assert!(!format!("{refused:#}").contains("listening"), "{refused:#}");
+
+    let server =
+        RustscaleProcess::start(bin, &oidc("only_start_if_oidc_is_available = false\n")).unwrap();
+    assert!(
+        server.logs().contains("OIDC login is not available"),
+        "{}",
+        server.logs()
+    );
+    server.create_user("alice").unwrap();
+
+    // A login goes the way it does on a server without `[oidc]`: to a
+    // page that waits for the administrator, not to the provider.
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let url = a
+        .start_login(&server.login_server(), Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let page = browser().get(&url).unwrap();
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(
+        page.body.contains("rustscale nodes register"),
+        "{}",
+        page.body
+    );
+    let node = server.register_node("alice", &url).unwrap();
+    assert_eq!(node["hostname"], "node-a");
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(a.account().unwrap().0, "alice");
 }
 
 /// What a client reports about itself after an OIDC login, in a form

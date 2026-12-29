@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
 use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User, UserId};
 
@@ -23,6 +24,14 @@ pub struct NetMap {
     /// [`User::login_name`].
     pub login_names: BTreeMap<UserId, String>,
     pub filter: Vec<FilterRule>,
+    /// The routes this node and its peers serve now, beyond their own
+    /// addresses: subnet routes each was chosen to serve, and exit
+    /// routes. A node serving none has no entry.
+    pub routes: BTreeMap<NodeId, Vec<IpNet>>,
+    /// Every route this node may serve itself, sorted: also a subnet
+    /// that another node is serving for now, which this one must still
+    /// be ready to take traffic for.
+    pub own_routes: Vec<IpNet>,
     pub derp: DerpMap,
     pub base_domain: String,
     pub dns: DnsConfig,
@@ -50,28 +59,60 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         return Ok(None);
     };
 
+    let now = ctx.now();
+    let routers = tailnet.routers(nodes, now);
+    // What the node serves itself is its own; of its peers' routes it is
+    // told what the policy gives it.
+    let own = routers
+        .iter()
+        .find(|router| router.node == id && !router.serving.is_empty())
+        .map(|router| (id, router.serving.clone()));
+    let mut serving: BTreeMap<NodeId, Vec<IpNet>>;
     let (visible, filter) = match &tailnet.plugins.policy {
         Some(policy) => {
             let view = TailnetView {
                 users: all_users,
                 nodes,
             };
+            serving = if routers.iter().any(|router| router.node != id) {
+                policy.peer_routes(&ctx, view, id, &routers)?
+            } else {
+                BTreeMap::new()
+            };
+            // Whatever an engine answers, a node is told of a route only
+            // on a router able to carry it now.
+            for (peer, routes) in &mut serving {
+                let router = routers.iter().find(|router| router.node == *peer);
+                routes.retain(|route| {
+                    router.is_some_and(|router| {
+                        router.serving.contains(route) || router.standby.contains(route)
+                    })
+                });
+            }
+            serving.remove(&id);
             (
                 policy.visible_peers(&ctx, view, id)?,
                 policy.filter_for(&ctx, view, id)?,
             )
         }
-        None => (
-            nodes.iter().map(|n| n.id).filter(|p| *p != id).collect(),
-            // With no policy engine configured every node may reach every
-            // other, matching Headscale's behaviour without a policy file.
-            vec![FilterRule::allow_all()],
-        ),
+        None => {
+            serving = routers
+                .iter()
+                .filter(|router| router.node != id && !router.serving.is_empty())
+                .map(|router| (router.node, router.serving.clone()))
+                .collect();
+            (
+                nodes.iter().map(|n| n.id).filter(|p| *p != id).collect(),
+                // With no policy engine configured every node may reach every
+                // other, matching Headscale's behaviour without a policy file.
+                vec![FilterRule::allow_all()],
+            )
+        }
     };
+    serving.extend(own);
 
     // A node whose key expired is cut off until it logs in again: it is
     // told about nobody, and nobody is told about it.
-    let now = ctx.now();
     let self_expired = crate::key_expired(&node, now);
     let peers: Vec<(Node, bool)> = nodes
         .iter()
@@ -79,6 +120,13 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .filter(|n| !self_expired && !crate::key_expired(n, now))
         .map(|n| (n.clone(), tailnet.is_online(n.id)))
         .collect();
+
+    serving.retain(|served_by, routes| {
+        !routes.is_empty() && (*served_by == id || peers.iter().any(|(n, _)| n.id == *served_by))
+    });
+
+    let config = tailnet.config();
+    let own_routes = node.routes();
 
     let mut user_ids: Vec<_> = peers
         .iter()
@@ -100,7 +148,6 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .map(|u| (u.id, u.login_name(all_users).into_owned()))
         .collect();
 
-    let config = tailnet.config();
     let mut capabilities = BTreeMap::new();
     // Not for tagged nodes. Clients send files between nodes of one
     // account, and all tagged nodes are shown under the same one, so with
@@ -116,8 +163,15 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         users,
         login_names,
         filter,
+        routes: serving,
+        own_routes,
         derp: tailnet.derp_map_in(&ctx).await?,
-        dns: DnsConfig::for_node(config.magic_dns, &config.base_domain, &config.dns),
+        dns: DnsConfig::for_node(
+            config.magic_dns,
+            &config.base_domain,
+            &config.dns,
+            &tailnet.extra_records(),
+        ),
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,
         capabilities,

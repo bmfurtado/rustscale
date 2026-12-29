@@ -14,7 +14,12 @@ use serde_json::{Value, json};
 
 /// Capture directories in Headscale's testdata and the name of their
 /// reduced form under `crates/rustscale-policy/testdata/tailscale/`.
-const CATEGORIES: &[(&str, &str)] = &[("acl_results", "acl")];
+const CATEGORIES: &[(&str, &str)] = &[
+    ("acl_results", "acl"),
+    ("grant_results", "grant"),
+    ("policytest_results", "policytest"),
+    ("routes_results", "routes"),
+];
 
 pub fn import(root: &Path, headscale_testdata: &Path) -> anyhow::Result<()> {
     let target = root.join("crates/rustscale-policy/testdata/tailscale");
@@ -87,13 +92,32 @@ fn reduce(text: &str) -> anyhow::Result<Value> {
                 .collect();
             let mut peers = peers;
             peers.sort_unstable();
+            // What this device was told each peer routes: the routes the
+            // peer serves at all, and those of them this device may use.
+            let mut peer_routes = BTreeMap::new();
+            for peer in device["netmap"]["Peers"].as_array().into_iter().flatten() {
+                let (Some(name), Some(allowed)) = (short_name(peer), routes_of(peer)) else {
+                    continue;
+                };
+                let primary = match &peer["PrimaryRoutes"] {
+                    Value::Null => json!([]),
+                    routes => routes.clone(),
+                };
+                if !allowed.is_empty() || primary != json!([]) {
+                    peer_routes.insert(name, json!({ "allowed": allowed, "primary": primary }));
+                }
+            }
             let rules = match &device["packet_filter_rules"] {
                 Value::Null => json!([]),
                 rules => rules.clone(),
             };
             devices.insert(
                 name.clone(),
-                json!({ "packet_filter_rules": rules, "peers": peers }),
+                json!({
+                    "packet_filter_rules": rules,
+                    "peers": peers,
+                    "peer_routes": peer_routes,
+                }),
             );
         }
     }
@@ -110,7 +134,7 @@ fn reduce(text: &str) -> anyhow::Result<Value> {
         }
     }
 
-    Ok(json!({
+    let mut reduced = json!({
         "test_id": capture["test_id"],
         "captured_at": capture["captured_at"],
         "policy": policy,
@@ -119,7 +143,14 @@ fn reduce(text: &str) -> anyhow::Result<Value> {
         "users": capture["topology"]["users"],
         "nodes": nodes,
         "devices": devices,
-    }))
+    });
+    // For a policy refused over its `tests` section, which entries failed
+    // and what Tailscale said about each.
+    let failures = &input["api_response_body"]["data"];
+    if !failures.is_null() {
+        reduced["failures"] = failures.clone();
+    }
+    Ok(reduced)
 }
 
 /// The routes the control plane was serving for `name`: what it listed in
@@ -127,23 +158,8 @@ fn reduce(text: &str) -> anyhow::Result<Value> {
 /// the device's own netmap first, then at how its peers were told about
 /// it. `None` if no netmap mentions the device.
 fn observed_routes(captures: &Value, name: &str) -> Option<Vec<String>> {
-    let routes = |node: &Value| -> Option<Vec<String>> {
-        let addresses = node["Addresses"].as_array()?;
-        Some(
-            node["AllowedIPs"]
-                .as_array()?
-                .iter()
-                .filter(|ip| !addresses.contains(ip))
-                .filter_map(|ip| ip.as_str().map(str::to_owned))
-                .collect(),
-        )
-    };
-    let is_named = |node: &&Value| {
-        node["Name"]
-            .as_str()
-            .and_then(|fqdn| fqdn.split('.').next())
-            == Some(name)
-    };
+    let routes = routes_of;
+    let is_named = |node: &&Value| short_name(node) == Some(name);
 
     let own = &captures[name]["netmap"]["SelfNode"];
     if let Some(found) = routes(own) {
@@ -155,4 +171,23 @@ fn observed_routes(captures: &Value, name: &str) -> Option<Vec<String>> {
         .flat_map(|device| device["netmap"]["Peers"].as_array().into_iter().flatten())
         .find(is_named)
         .and_then(routes)
+}
+
+/// The first label of a node's name in a netmap.
+fn short_name(node: &Value) -> Option<&str> {
+    node["Name"].as_str()?.split('.').next()
+}
+
+/// What a netmap lists in a node's `AllowedIPs` beyond the node's own
+/// addresses.
+fn routes_of(node: &Value) -> Option<Vec<String>> {
+    let addresses = node["Addresses"].as_array()?;
+    Some(
+        node["AllowedIPs"]
+            .as_array()?
+            .iter()
+            .filter(|ip| !addresses.contains(ip))
+            .filter_map(|ip| ip.as_str().map(str::to_owned))
+            .collect(),
+    )
 }
