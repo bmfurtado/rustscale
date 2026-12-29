@@ -1,4 +1,5 @@
-//! Sequential address allocation from the tailnet prefixes.
+//! Address allocation from the tailnet prefixes: the lowest free address,
+//! or one picked at random.
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -34,6 +35,70 @@ pub(crate) fn next_v6(prefix: Ipv6Net, nodes: &[Node]) -> Option<Ipv6Addr> {
         .hosts()
         .skip(1)
         .find(|ip| *ip != SERVICE_V6 && !taken.contains(ip))
+}
+
+/// How a new node's addresses are chosen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IpAllocation {
+    /// The lowest free address of each prefix.
+    #[default]
+    Sequential,
+    /// A free address picked at random, so that addresses do not show the
+    /// order nodes joined in or how many there are.
+    Random,
+}
+
+/// How many random picks are tried before taking the lowest free address
+/// instead. Picks only keep missing in a prefix that is nearly full.
+const RANDOM_PICKS: usize = 64;
+
+/// Random bits from the operating system.
+pub(crate) fn os_random() -> Result<u128, getrandom::Error> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(u128::from_be_bytes(bytes))
+}
+
+/// A free IPv4 address in `prefix` picked with `random`, under the rules
+/// of [`next_v4`].
+pub(crate) fn random_v4(
+    prefix: Ipv4Net,
+    nodes: &[Node],
+    mut random: impl FnMut() -> u128,
+) -> Option<Ipv4Addr> {
+    let taken: HashSet<Ipv4Addr> = nodes.iter().filter_map(|n| n.ipv4).collect();
+    let (network, hostmask) = (u32::from(prefix.network()), u32::from(prefix.hostmask()));
+    // What `hosts()` leaves out: a /31 and a /32 have no network or
+    // broadcast address.
+    let reserved = |ip: Ipv4Addr| {
+        prefix.prefix_len() < 31 && (ip == prefix.network() || ip == prefix.broadcast())
+    };
+    for _ in 0..RANDOM_PICKS {
+        // The low bits of the pick: every address is as likely as another.
+        let ip = Ipv4Addr::from(network | (random() as u32 & hostmask));
+        if !reserved(ip) && ip != QUAD100 && !chromeos_vm_range(ip) && !taken.contains(&ip) {
+            return Some(ip);
+        }
+    }
+    next_v4(prefix, nodes)
+}
+
+/// A free IPv6 address in `prefix` picked with `random`, under the rules
+/// of [`next_v6`].
+pub(crate) fn random_v6(
+    prefix: Ipv6Net,
+    nodes: &[Node],
+    mut random: impl FnMut() -> u128,
+) -> Option<Ipv6Addr> {
+    let taken: HashSet<Ipv6Addr> = nodes.iter().filter_map(|n| n.ipv6).collect();
+    let (network, hostmask) = (u128::from(prefix.network()), u128::from(prefix.hostmask()));
+    for _ in 0..RANDOM_PICKS {
+        let ip = Ipv6Addr::from(network | (random() & hostmask));
+        if ip != prefix.network() && ip != SERVICE_V6 && !taken.contains(&ip) {
+            return Some(ip);
+        }
+    }
+    next_v6(prefix, nodes)
 }
 
 #[cfg(test)]
@@ -108,5 +173,103 @@ mod tests {
             next_v6(v6, &used),
             Some("fd7a:115c:a1e0::54".parse().unwrap())
         );
+    }
+
+    /// Picks that count up from `start`, so a test knows what comes next.
+    fn counting(start: u128) -> impl FnMut() -> u128 {
+        let mut next = start;
+        move || {
+            next += 1;
+            next - 1
+        }
+    }
+
+    #[test]
+    fn random_allocation_picks_inside_the_prefix_and_skips_what_is_not_free() {
+        let v4: Ipv4Net = "100.64.0.0/24".parse().unwrap();
+        // The pick's low bits choose the address; the rest is ignored.
+        assert_eq!(
+            random_v4(v4, &[], counting(0xffff_ff07)),
+            Some("100.64.0.7".parse().unwrap())
+        );
+        // The network address, a taken address and the broadcast address
+        // are picked again.
+        let used = [node("100.64.0.1", "fd7a:115c:a1e0::1")];
+        assert_eq!(
+            random_v4(v4, &used, counting(0)),
+            Some("100.64.0.2".parse().unwrap())
+        );
+        assert_eq!(
+            random_v4(v4, &[], counting(255)),
+            Some("100.64.0.1".parse().unwrap()),
+            "255 is the broadcast address, 256 the network address"
+        );
+        let quad: Ipv4Net = "100.100.100.100/31".parse().unwrap();
+        assert_eq!(
+            random_v4(quad, &[], counting(0)),
+            Some("100.100.100.101".parse().unwrap())
+        );
+        let vms: Ipv4Net = "100.115.92.0/22".parse().unwrap();
+        assert_eq!(
+            random_v4(vms, &[], counting(0x1ff)),
+            Some("100.115.94.0".parse().unwrap())
+        );
+
+        let v6: Ipv6Net = "fd7a:115c:a1e0::/48".parse().unwrap();
+        assert_eq!(
+            random_v6(v6, &[], counting(u128::MAX << 80 | 0xabcd)),
+            Some("fd7a:115c:a1e0::abcd".parse().unwrap())
+        );
+        // The prefix's first address, a taken one and the resolver's.
+        assert_eq!(
+            random_v6(v6, &used, counting(0)),
+            Some("fd7a:115c:a1e0::2".parse().unwrap())
+        );
+        assert_eq!(
+            random_v6(v6, &[], counting(0x53)),
+            Some("fd7a:115c:a1e0::54".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn random_allocation_falls_back_to_the_lowest_free_address() {
+        // Picks that always land on a taken address.
+        let v4: Ipv4Net = "100.64.0.0/24".parse().unwrap();
+        let v6: Ipv6Net = "fd7a:115c:a1e0::/48".parse().unwrap();
+        let used = [node("100.64.0.9", "fd7a:115c:a1e0::9")];
+        assert_eq!(
+            random_v4(v4, &used, || 9),
+            Some("100.64.0.1".parse().unwrap())
+        );
+        assert_eq!(
+            random_v6(v6, &used, || 9),
+            Some("fd7a:115c:a1e0::1".parse().unwrap())
+        );
+        // And reports a full prefix.
+        let tiny: Ipv4Net = "10.0.0.0/30".parse().unwrap();
+        let full = [node("10.0.0.1", "fd00::1"), node("10.0.0.2", "fd00::2")];
+        assert_eq!(random_v4(tiny, &full, os_random_or_zero), None);
+    }
+
+    fn os_random_or_zero() -> u128 {
+        os_random().unwrap_or(0)
+    }
+
+    #[test]
+    fn random_allocation_spreads_over_the_prefix() {
+        let v4: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+        let v6: Ipv6Net = "fd7a:115c:a1e0::/48".parse().unwrap();
+        let mut nodes = Vec::new();
+        for _ in 0..50 {
+            let ipv4 = random_v4(v4, &nodes, os_random_or_zero).unwrap();
+            let ipv6 = random_v6(v6, &nodes, os_random_or_zero).unwrap();
+            assert!(v4.contains(&ipv4) && v6.contains(&ipv6));
+            nodes.push(node(&ipv4.to_string(), &ipv6.to_string()));
+        }
+        let distinct: HashSet<_> = nodes.iter().map(|n| (n.ipv4, n.ipv6)).collect();
+        assert_eq!(distinct.len(), 50);
+        // Fifty sequential addresses would all be in the first /24.
+        let first: Ipv4Net = "100.64.0.0/24".parse().unwrap();
+        assert!(nodes.iter().any(|n| !first.contains(&n.ipv4.unwrap())));
     }
 }

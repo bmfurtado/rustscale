@@ -38,6 +38,11 @@ pub struct Config {
     /// it administers the server.
     #[serde(default = "default_admin_socket")]
     pub admin_socket: PathBuf,
+    /// File mode of the admin socket, in octal.
+    #[serde(default)]
+    pub admin_socket_permission: SocketMode,
+    #[serde(default)]
+    pub log: Log,
     #[serde(default)]
     pub prefixes: Prefixes,
     #[serde(default)]
@@ -178,6 +183,11 @@ pub struct OidcConfig {
     /// after `node.expiry`.
     #[serde(default)]
     pub use_expiry_from_token: bool,
+    /// Whether the server refuses to start while the provider cannot be
+    /// reached. Set to false, it starts without OIDC login instead, and
+    /// stays without it until it is restarted.
+    #[serde(default = "yes")]
+    pub only_start_if_oidc_is_available: bool,
 }
 
 impl OidcConfig {
@@ -229,6 +239,85 @@ pub enum DefaultPolicy {
     DenyAll,
 }
 
+/// The file mode of a Unix socket, written in octal: `"0660"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketMode(pub u32);
+
+impl Default for SocketMode {
+    fn default() -> Self {
+        Self(0o660)
+    }
+}
+
+impl<'de> Deserialize<'de> for SocketMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        let digits = (3..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+        match u32::from_str_radix(&text, 8) {
+            Ok(mode) if digits && mode <= 0o777 => Ok(Self(mode)),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid socket permission {text:?}: expected an octal file mode such as \"0660\""
+            ))),
+        }
+    }
+}
+
+/// What the server logs, and how.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Log {
+    /// The least severe messages logged. The `RUST_LOG` environment
+    /// variable, when set, takes its place.
+    #[serde(default)]
+    pub level: LogLevel,
+    #[serde(default)]
+    pub format: LogFormat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// One line of text per message.
+    #[default]
+    Text,
+    /// One JSON object per message.
+    Json,
+}
+
+/// How a new node's addresses are chosen from the prefixes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Allocation {
+    /// The lowest free address.
+    #[default]
+    Sequential,
+    /// A free address picked at random.
+    Random,
+}
+
 /// Address ranges nodes are allocated from. They have to lie inside the
 /// ranges Tailscale itself uses (100.64.0.0/10 and fd7a:115c:a1e0::/48):
 /// clients treat only those as tailnet addresses, and `*` in a policy
@@ -240,6 +329,8 @@ pub struct Prefixes {
     pub v4: Ipv4Net,
     #[serde(default = "default_v6")]
     pub v6: Ipv6Net,
+    #[serde(default)]
+    pub allocation: Allocation,
 }
 
 impl Default for Prefixes {
@@ -247,6 +338,7 @@ impl Default for Prefixes {
         Self {
             v4: default_v4(),
             v6: default_v6(),
+            allocation: Allocation::default(),
         }
     }
 }
@@ -774,6 +866,7 @@ mod tests {
         let oidc = cfg.oidc.clone().unwrap();
         assert_eq!(oidc.scope, ["openid", "profile", "email"]);
         assert!(oidc.require_verified_email && !oidc.use_expiry_from_token);
+        assert!(oidc.only_start_if_oidc_is_available);
         assert!(oidc.allowed_domains.is_empty() && oidc.allowed_groups.is_empty());
         assert_eq!(oidc.read_client_secret().unwrap(), "hunter2-secret");
         assert!(!format!("{cfg:?}").contains("hunter2"));
@@ -1221,6 +1314,73 @@ mod tests {
         // A path only makes sense for a backend that has a file.
         assert!(with_store("backend = \"memory\"\npath = \"/data/rs.db\"").is_err());
         assert!(with_store("backend = \"postgres\"").is_err());
+    }
+
+    #[test]
+    fn address_allocation_is_sequential_or_random() {
+        let with = |allocation: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"http://x\"\n[prefixes]\nallocation = \"{allocation}\"\n"
+            ))
+        };
+        let default = Config::from_toml("server_url = \"http://x\"").unwrap();
+        assert_eq!(default.prefixes.allocation, Allocation::Sequential);
+        assert_eq!(
+            with("sequential").unwrap().prefixes.allocation,
+            Allocation::Sequential
+        );
+        assert_eq!(
+            with("random").unwrap().prefixes.allocation,
+            Allocation::Random
+        );
+        assert!(with("lucky").is_err());
+    }
+
+    #[test]
+    fn log_level_and_format_are_read_from_the_config() {
+        let default = Config::from_toml("server_url = \"http://x\"").unwrap();
+        assert_eq!(default.log.level, LogLevel::Info);
+        assert_eq!(default.log.format, LogFormat::Text);
+        let cfg = Config::from_toml(
+            "server_url = \"http://x\"\n[log]\nlevel = \"debug\"\nformat = \"json\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.log.level.as_str(), "debug");
+        assert_eq!(cfg.log.format, LogFormat::Json);
+        for bad in ["level = \"loud\"", "format = \"xml\"", "colour = true"] {
+            let text = format!("server_url = \"http://x\"\n[log]\n{bad}\n");
+            assert!(Config::from_toml(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn admin_socket_permission_is_an_octal_file_mode() {
+        let with = |mode: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"http://x\"\nadmin_socket_permission = {mode}\n"
+            ))
+        };
+        let default = Config::from_toml("server_url = \"http://x\"").unwrap();
+        assert_eq!(default.admin_socket_permission, SocketMode(0o660));
+        assert_eq!(
+            with("\"0770\"").unwrap().admin_socket_permission,
+            SocketMode(0o770)
+        );
+        assert_eq!(
+            with("\"600\"").unwrap().admin_socket_permission,
+            SocketMode(0o600)
+        );
+        // A number would be read as decimal: 660 is not mode 0660.
+        for bad in [
+            "660",
+            "\"0888\"",
+            "\"1777\"",
+            "\"rw-rw----\"",
+            "\"\"",
+            "\"+660\"",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

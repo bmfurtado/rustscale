@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
+use crate::config::SocketMode;
 use crate::tailcfg::{format_time, parse_time};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,9 +533,9 @@ async fn expire_node(
     Ok(Json(node_view(&state, node, user)))
 }
 
-/// Bind the admin socket, replacing a stale one, readable and writable by
-/// its owner and group only.
-pub fn bind(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+/// Bind the admin socket, replacing a stale one, with file mode `mode`:
+/// who may open it administers the server.
+pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -547,7 +548,7 @@ pub fn bind(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
     }
     let listener = tokio::net::UnixListener::bind(path)
         .with_context(|| format!("binding admin socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode.0))
         .with_context(|| format!("setting permissions on {}", path.display()))?;
     Ok(listener)
 }

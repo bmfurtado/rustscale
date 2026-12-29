@@ -67,7 +67,16 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     };
     let mut plugins = Plugins::with_store(store.clone());
     if let Some(oidc) = &config.oidc {
-        plugins.interactive = Some(oidc_login(config, oidc).await?);
+        match oidc_login(config, oidc).await {
+            Ok(login) => plugins.interactive = Some(login),
+            Err(error) if !oidc.only_start_if_oidc_is_available => tracing::warn!(
+                issuer = %oidc.issuer,
+                error = format!("{error:#}"),
+                "OIDC login is not available and stays off until the server is restarted; \
+                 nodes without a pre-auth key wait for `rustscale nodes register`"
+            ),
+            Err(error) => return Err(error),
+        }
     }
     let default = match config.policy.default {
         config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
@@ -104,6 +113,10 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     let core = CoreConfig {
         ipv4_prefix: config.prefixes.v4,
         ipv6_prefix: config.prefixes.v6,
+        ip_allocation: match config.prefixes.allocation {
+            config::Allocation::Sequential => rustscale_core::IpAllocation::Sequential,
+            config::Allocation::Random => rustscale_core::IpAllocation::Random,
+        },
         base_domain: config.dns.base_domain.clone(),
         node_expiry: config.node.expiry.0,
         magic_dns: config.dns.magic_dns,
@@ -1055,6 +1068,34 @@ mod tests {
         );
     }
 
+    /// A provider nobody listens at: the server refuses to start, unless
+    /// told to start without OIDC login.
+    #[cfg(feature = "oidc")]
+    #[tokio::test]
+    async fn an_unreachable_oidc_provider_stops_startup_unless_told_otherwise() {
+        let config = |extra: &str| {
+            Config::from_toml(&format!(
+                "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+                 [oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
+                 client_secret = \"s\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        assert!(build_tailnet(&config("")).await.is_err());
+        assert!(
+            build_tailnet(&config("only_start_if_oidc_is_available = true\n"))
+                .await
+                .is_err()
+        );
+
+        let tailnet = build_tailnet(&config("only_start_if_oidc_is_available = false\n"))
+            .await
+            .unwrap();
+        // It runs as a server without OIDC: a node without a key waits
+        // for an administrator.
+        assert!(tailnet.plugins().interactive.is_none());
+    }
+
     #[tokio::test]
     async fn admin_client_talks_to_the_socket() {
         use std::os::unix::fs::PermissionsExt;
@@ -1064,9 +1105,17 @@ mod tests {
         // A stale socket file from a previous run is replaced.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"stale").unwrap();
-        let listener = admin::bind(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o660, "socket must not be world-accessible");
+        let mode_of =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        // The mode is the configured one, whatever the process's umask.
+        let other = dir.path().join("other.sock");
+        let _owner_only = admin::bind(&other, config::SocketMode(0o600)).unwrap();
+        assert_eq!(mode_of(&other), 0o600);
+        let _group_too = admin::bind(&other, config::SocketMode(0o770)).unwrap();
+        assert_eq!(mode_of(&other), 0o770);
+
+        let listener = admin::bind(&path, config::SocketMode::default()).unwrap();
+        assert_eq!(mode_of(&path), 0o660, "socket must not be world-accessible");
         tokio::spawn(async move {
             axum::serve(listener, admin_router(state().await))
                 .await

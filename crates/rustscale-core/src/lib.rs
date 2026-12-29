@@ -28,6 +28,7 @@ use rustscale_types::{
 use tokio::sync::watch;
 
 pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
+pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
 pub use pending::PendingRegistration;
 use pending::{Pending, Wait};
@@ -68,6 +69,8 @@ impl Plugins {
 pub struct CoreConfig {
     pub ipv4_prefix: Ipv4Net,
     pub ipv6_prefix: Ipv6Net,
+    /// How a new node's addresses are chosen from the prefixes.
+    pub ip_allocation: IpAllocation,
     /// Domain under which node names live, e.g. `ts.example.com`.
     pub base_domain: String,
     /// How long the key of a node admitted by an interactive login stays
@@ -100,6 +103,7 @@ impl Default for CoreConfig {
         Self {
             ipv4_prefix: "100.64.0.0/10".parse().expect("valid"),
             ipv6_prefix: "fd7a:115c:a1e0::/48".parse().expect("valid"),
+            ip_allocation: IpAllocation::Sequential,
             base_domain: "rustscale.internal".into(),
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
             magic_dns: true,
@@ -656,10 +660,24 @@ impl Tailnet {
                 node
             }
             None => {
-                let ipv4 = ipalloc::next_v4(self.inner.config.ipv4_prefix, &taken)
-                    .ok_or(CoreError::AddressesExhausted)?;
-                let ipv6 = ipalloc::next_v6(self.inner.config.ipv6_prefix, &taken)
-                    .ok_or(CoreError::AddressesExhausted)?;
+                let config = &self.inner.config;
+                let (ipv4, ipv6) = match config.ip_allocation {
+                    IpAllocation::Sequential => (
+                        ipalloc::next_v4(config.ipv4_prefix, &taken),
+                        ipalloc::next_v6(config.ipv6_prefix, &taken),
+                    ),
+                    IpAllocation::Random => {
+                        // Without randomness the lowest free address is
+                        // as good as any.
+                        let random = || ipalloc::os_random().unwrap_or_default();
+                        (
+                            ipalloc::random_v4(config.ipv4_prefix, &taken, random),
+                            ipalloc::random_v6(config.ipv6_prefix, &taken, random),
+                        )
+                    }
+                };
+                let ipv4 = ipv4.ok_or(CoreError::AddressesExhausted)?;
+                let ipv6 = ipv6.ok_or(CoreError::AddressesExhausted)?;
                 store
                     .create_node(NewNode {
                         user: grant.user,

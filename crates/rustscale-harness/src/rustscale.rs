@@ -154,6 +154,11 @@ impl RustscaleProcess {
         self.ca_file.as_deref()
     }
 
+    /// The admin socket's path.
+    pub fn admin_socket(&self) -> &Path {
+        &self.socket
+    }
+
     /// Approve the node waiting at `login_url` and give it to `user`.
     pub fn register_node(&self, user: &str, login_url: &str) -> anyhow::Result<serde_json::Value> {
         let key = login_url.rsplit('/').next().unwrap_or_default();

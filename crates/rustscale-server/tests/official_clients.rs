@@ -80,6 +80,40 @@ fn two_nodes_register_with_preauth_key_and_ping() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn nodes_with_randomly_allocated_addresses_reach_each_other() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "{}\n[prefixes]\nv4 = \"100.72.0.0/16\"\nallocation = \"random\"\n",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    let (ip_a, ip_b) = (a.ipv4().unwrap(), b.ipv4().unwrap());
+    assert!(ip_a.starts_with("100.72.") && ip_b.starts_with("100.72."));
+    assert_ne!(ip_a, ip_b);
+    // Sequential allocation gives exactly these two, in this order; two
+    // random picks out of 65534 match them once in billions of runs.
+    assert_ne!((ip_a.as_str(), ip_b.as_str()), ("100.72.0.1", "100.72.0.2"));
+
+    a.wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let out = a
+        .ping(&ip_b)
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn clients_register_and_ping_through_a_server_serving_https_itself() {
     require_docker!();
     let net = Network::create().unwrap();
