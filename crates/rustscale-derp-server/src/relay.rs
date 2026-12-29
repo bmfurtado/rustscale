@@ -386,8 +386,8 @@ impl Relay {
         })
         .map_err(|e| RelayError::Seal(e.to_string()))?;
         let sealed = self.key.seal_to(&key, &info).map_err(|e| match e {
-            crate::KeyError::Random(why) => RelayError::Seal(why),
-            _ => RelayError::InvalidKey,
+            crate::KeyError::InvalidPeer => RelayError::InvalidKey,
+            other => RelayError::Seal(other.to_string()),
         })?;
         frame::write(writer, frame::SERVER_INFO, &sealed).await?;
         writer.flush().await?;

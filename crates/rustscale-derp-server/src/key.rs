@@ -32,6 +32,8 @@ pub enum KeyError {
     Format,
     #[error("no randomness available: {0}")]
     Random(String),
+    #[error("peer key is not a valid public key")]
+    InvalidPeer,
 }
 
 /// The relay's long-lived key pair. Clients are told the public half when
@@ -103,9 +105,7 @@ impl RelayKey {
     /// Seal `message` so that only `peer` can read it and knows it is from
     /// this key: a fresh nonce, then the box.
     pub fn seal_to(&self, peer: &NodeKey, message: &[u8]) -> Result<Vec<u8>, KeyError> {
-        let key = self
-            .shared_key(peer)
-            .ok_or_else(|| KeyError::Random("peer key is not a valid public key".into()))?;
+        let key = self.shared_key(peer).ok_or(KeyError::InvalidPeer)?;
         Ok(seal(&key, &random::<NONCE_LEN>()?, message))
     }
 
@@ -289,7 +289,10 @@ mod tests {
         order_8[0] = 1;
         for low in [[0u8; 32], order_8] {
             let key = NodeKey::from_bytes(low);
-            assert!(relay.seal_to(&key, b"x").is_err());
+            assert!(matches!(
+                relay.seal_to(&key, b"x"),
+                Err(KeyError::InvalidPeer)
+            ));
             let forged = seal(&[0u8; 32], &[0u8; NONCE_LEN], b"{}");
             assert!(relay.open_from(&key, &forged).is_none());
         }
