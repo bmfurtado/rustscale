@@ -22,7 +22,7 @@ use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
     PostureProvider, RegistrationId, RegistrationRequest, RequestId, RouterRoutes, StateCtx, Store,
-    TailnetView, Transaction,
+    TailnetView, Transaction, tags_not_permitted,
 };
 use rustscale_types::{
     AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
@@ -175,6 +175,15 @@ async fn user_of(store: &dyn Store, node: &Node) -> CoreResult<User> {
         .ok_or_else(|| PluginError::NotFound(format!("user {}", node.user.0)).into())
 }
 
+/// What a plugin's refusal says, without the words [`PluginError`] puts
+/// in front for logs.
+fn invalid_reason(e: PluginError) -> String {
+    match e {
+        PluginError::Invalid(reason) => reason,
+        other => other.to_string(),
+    }
+}
+
 /// Run the steps of an operation up to its commit, giving up at the
 /// deadline of `ctx`. Giving up drops `work` and with it the transaction
 /// it holds, which undoes what it wrote.
@@ -223,8 +232,9 @@ async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
 ///   else logging in gets a node of their own and the others stay as
 ///   they are, each with its own addresses.
 /// - A grant with tags renews the tagged node. Failing that it takes
-///   over the node of the one user who has one there; with nodes of
-///   several users it cannot know which, and is refused.
+///   over the node of the user who gives the tags, or of the one user
+///   who has a node there; with nodes of several other users it cannot
+///   know which, and is refused.
 fn node_for_grant<'a>(on_machine: &'a [Node], grant: &Grant) -> CoreResult<Option<&'a Node>> {
     let tagged = on_machine.iter().find(|node| !node.tags.is_empty());
     let of_users: Vec<&Node> = on_machine
@@ -241,7 +251,11 @@ fn node_for_grant<'a>(on_machine: &'a [Node], grant: &Grant) -> CoreResult<Optio
         (Some(tagged), _) => Ok(Some(tagged)),
         (None, []) => Ok(None),
         (None, [only]) => Ok(Some(only)),
-        (None, _) => Err(CoreError::AmbiguousMachine),
+        (None, several) => several
+            .iter()
+            .find(|node| node.user == grant.user)
+            .map(|own| Some(*own))
+            .ok_or(CoreError::AmbiguousMachine),
     }
 }
 
@@ -618,6 +632,13 @@ impl Tailnet {
             }
             Some(AuthDecision::NotHandled) | None => return Ok(Registered::NeedsLogin),
         };
+        // A credential says which tags its nodes get; a client that asks
+        // for tags of its own choosing beside it is refused, as Headscale
+        // refuses it.
+        let requested = pending::requested_tags(input.hostinfo.as_ref());
+        if !requested.is_empty() {
+            return refused(invalid_reason(tags_not_permitted(&requested)));
+        }
         // The policy may have changed since the credential was issued.
         // Refusing here undoes what the provider wrote: a single-use key
         // is not used up.
@@ -687,20 +708,25 @@ impl Tailnet {
         approval: Approval,
     ) -> CoreResult<(Node, User)> {
         let ctx = self.ctx();
+        // The client waiting on the registration, once it is taken out.
+        let mut waiting = None;
         // In the transaction every admission runs in: a machine admitted
         // some other way since it asked has had its registration removed,
         // and none can be admitted between here and the commit below.
-        let (tx, node, user, done) = within(&ctx, async {
+        let completed = within(&ctx, async {
             let tx = self.store().begin().await?;
             let state: &dyn Store = &*tx;
             // Taken out first, so two completions cannot both admit a node.
             // If admitting fails the waiting client finds the registration
-            // gone and is handed a new login URL.
+            // gone and is handed a new login URL, unless the failure is
+            // one that asking again would only repeat.
             let (pending, done) = self
                 .inner
                 .pending
                 .take(id)
                 .ok_or(CoreError::NoSuchRegistration)?;
+            let done = waiting.insert(done);
+            self.follow_stored_policy(&ctx, state).await?;
             let (user, key_expiry) = match approval {
                 Approval::Login(identity) => {
                     let user = state.upsert_provider_user(identity.profile).await?;
@@ -713,6 +739,19 @@ impl Tailnet {
                     (user, None)
                 }
             };
+            let tags = self
+                .tags_for(
+                    &ctx,
+                    state,
+                    user,
+                    &pending.machine_key,
+                    pending.request_tags,
+                )
+                .await?;
+            let grant = Grant {
+                tags,
+                ..Grant::user(user)
+            };
             let node = self
                 .admit(
                     &ctx,
@@ -721,14 +760,30 @@ impl Tailnet {
                     pending.node_key,
                     &pending.hostname,
                     None,
-                    Grant::user(user),
+                    grant,
                     key_expiry,
                 )
                 .await?;
             let user = user_of(state, &node).await?;
-            Ok((tx, node, user, done))
+            Ok((tx, node, user, done.clone()))
         })
-        .await?;
+        .await;
+        let (tx, node, user, done) = match completed {
+            Ok(completed) => completed,
+            Err(e) => {
+                // The client is told what the approver is told, rather
+                // than sent to log in again for the same refusal.
+                let reason = match &e {
+                    CoreError::Plugin(PluginError::Invalid(reason)) => Some(reason.clone()),
+                    CoreError::AmbiguousMachine => Some(e.to_string()),
+                    _ => None,
+                };
+                if let (Some(reason), Some(done)) = (reason, waiting) {
+                    let _ = done.send(Some(RegisterOutcome::Denied { reason }));
+                }
+                return Err(e);
+            }
+        };
         commit_change(tx).await?;
         self.announce(&node);
         let _ = done.send(Some(RegisterOutcome::Authorized {
@@ -736,6 +791,41 @@ impl Tailnet {
             user: user.clone(),
         }));
         Ok((node, user))
+    }
+
+    /// The tags a node gets because its client asked for them and `user`,
+    /// who vouches for it, may give them: each must be theirs under the
+    /// policy's `tagOwners`, or belong to a tag the machine's node
+    /// carries already. One that is not refuses the whole registration
+    /// with [`PluginError::Invalid`]. `store` is the caller's
+    /// transaction.
+    async fn tags_for(
+        &self,
+        ctx: &Ctx,
+        store: &dyn Store,
+        user: UserId,
+        machine_key: &MachineKey,
+        requested: BTreeSet<String>,
+    ) -> CoreResult<BTreeSet<String>> {
+        if requested.is_empty() {
+            return Ok(requested);
+        }
+        // Without a policy engine nothing says who owns a tag.
+        let Some(engine) = &self.plugins.policy else {
+            return Err(tags_not_permitted(&requested).into());
+        };
+        let (users, nodes) = (store.list_users().await?, store.list_nodes().await?);
+        let held: BTreeSet<String> = nodes
+            .iter()
+            .filter(|node| &node.machine_key == machine_key)
+            .flat_map(|node| node.tags.iter().cloned())
+            .collect();
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        engine.check_tag_owner(ctx, view, user, &held, &requested)?;
+        Ok(requested)
     }
 
     /// Tell everyone about a node just admitted.

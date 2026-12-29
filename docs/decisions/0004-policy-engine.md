@@ -171,9 +171,34 @@ change rather than once per node. One evaluation is quadratic in the
 number of nodes for peer visibility; revisit when tailnets of thousands of
 nodes are a target.
 
+## Tags a client asks for
+
+A client can ask for tags itself (`tailscale up --advertise-tags`). It
+gets them when the user who logs it in, or the user an administrator
+approves it for, owns every one of them under `tagOwners`; otherwise the
+registration is refused with Headscale's message and nothing is stored.
+The node is then a tagged node like one joined with a tagged key: it
+keeps the user as the one who tagged it and its key does not expire.
+
+- A user owns a tag when its owners name them, a group they are in, or
+  `autogroup:member`. The role groups own nothing until users have roles
+  (#30).
+- An owner that is itself a tag stands for the devices that carry it, not
+  for that tag's owners: such a tag is given only to a machine whose
+  tagged node carries the owning tag already.
+- Without a policy, or without a policy engine, nobody owns a tag. This
+  is so even where no policy means everyone reaches everyone: giving a
+  tag is a privilege a policy grants, not a default.
+- A pre-auth key says which tags its nodes get, so a client that asks for
+  tags beside a key is refused, as on Headscale.
+- The login and approval pages show the tags a device asks for, since
+  confirming gives them.
+
+The check is a new `PolicyEngine` method, `check_tag_owner`, because only
+the engine can read `tagOwners`. It runs inside the registration's
+transaction, against the users and nodes of that transaction.
+
 ## Not decided here
 
-- Tags a client asks for with `--advertise-tags` (#22). Tags come only
-  from pre-auth keys today, which an administrator creates.
 - Policy self-tests (#20), SSH rules (#21), subnet routes, exit nodes and
   auto-approval (#19).

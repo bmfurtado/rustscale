@@ -189,6 +189,36 @@ impl Policy {
             .flatten()
     }
 
+    /// Whether `tagOwners` lets the user `user` give `tag` to a device
+    /// that carries the tags `held` already.
+    ///
+    /// The user owns the tag when its owners name them, a group they are
+    /// in, or `autogroup:member`, which every user of the tailnet is. An
+    /// owner that is itself a tag stands for the devices carrying it, so
+    /// it counts only if the device does. A tag `tagOwners` does not
+    /// define has no owner at all.
+    pub fn may_tag(
+        &self,
+        tailnet: Tailnet<'_>,
+        user: u64,
+        held: &BTreeSet<String>,
+        tag: &str,
+    ) -> bool {
+        let is_user = |name: &String| self.user_id(tailnet, name) == Some(user);
+        self.tag_owners
+            .get(tag)
+            .into_iter()
+            .flatten()
+            .any(|owner| match owner {
+                Owner::User(name) => is_user(name),
+                Owner::Group(group) => self.groups.get(group).into_iter().flatten().any(is_user),
+                Owner::Tag(owning) => held.contains(owning),
+                // TODO(#30): the role groups (`autogroup:admin` and the
+                // like) own nothing until users have roles.
+                Owner::AutoGroup(group) => group == "autogroup:member",
+            })
+    }
+
     fn user_devices(&self, tailnet: Tailnet<'_>, name: &str, into: &mut IpSet) {
         // A policy may name users who have not logged in yet; they simply
         // have no devices.

@@ -370,15 +370,20 @@ async fn a_node_key_cannot_be_claimed_for_another_node_of_the_machine() {
 async fn a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which() {
     let store = Arc::new(MemoryStore::new());
     let ops = store.create_user("ops").await.unwrap().id;
+    let dev = store.create_user("dev").await.unwrap().id;
     let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![
+    let tagged_by = |key, user| {
         Arc::new(KeyAuth {
-            key: "tagged",
+            key,
             grant: Grant {
                 tags: ["tag:server".to_owned()].into(),
-                ..Grant::user(ops)
+                ..Grant::user(user)
             },
-        }),
+        })
+    };
+    plugins.auth = vec![
+        tagged_by("tagged", ops),
+        tagged_by("tagged-by-dev", dev),
         Arc::new(KeyAuth {
             key: "plain",
             grant: Grant::user(ops),
@@ -409,16 +414,167 @@ async fn a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which()
     assert!(plain.tags.is_empty() && plain.key_expiry.is_some());
 
     // Now the machine has nodes of two users and none that is tagged:
-    // a tagged key cannot know which to take over.
+    // the tagged key of someone with no node there cannot know which to
+    // take over.
     let before = stored().await;
-    let outcome = net.register(input(1, 6, Some("tagged"))).await.unwrap();
+    let outcome = net
+        .register(input(1, 6, Some("tagged-by-dev")))
+        .await
+        .unwrap();
+    assert!(refusal(outcome).contains("nodes of several users"));
+    assert_eq!(stored().await, before);
+
+    // The key of a user who has one takes that one.
+    let again = authorized(net.register(input(1, 7, Some("tagged"))).await.unwrap());
+    assert_eq!((again.id, again.user), (plain.id, ops));
+    assert!(!again.tags.is_empty());
+    assert_eq!(stored().await.len(), 2);
+}
+
+fn asking_for(tags: &[&str], machine: u8, node: u8, auth_key: Option<&str>) -> RegisterInput {
+    RegisterInput {
+        hostinfo: Some(serde_json::json!({ "RequestTags": tags })),
+        ..input(machine, node, auth_key)
+    }
+}
+
+fn refusal(outcome: RegisterOutcome) -> String {
     match outcome {
-        RegisterOutcome::Denied { reason } => {
-            assert!(reason.contains("nodes of several users"), "{reason}");
-        }
+        RegisterOutcome::Denied { reason } => reason,
         other => panic!("expected a refusal, got {other:?}"),
     }
-    assert_eq!(stored().await, before);
+}
+
+#[tokio::test]
+async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let alice = store.list_users().await.unwrap()[0].id;
+    let stored = async || net.plugins().store.list_nodes().await.unwrap();
+
+    // The login page is told which tags the device asks for.
+    let request = asking_for(&["tag:server", "tag:db"], 1, 1, None);
+    let id = pending(net.register(request).await.unwrap());
+    let shown = net.pending_registration(&id).unwrap();
+    let wanted: BTreeSet<String> = ["tag:db".to_owned(), "tag:server".to_owned()].into();
+    assert_eq!(shown.request_tags, wanted);
+
+    // Approved by a user who owns them, the node is tagged: it keeps
+    // the user as the one who tagged it and its key does not expire.
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move { net.register(followup(1, 1, &id)).await.unwrap() }
+    });
+    let (node, _) = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    assert_eq!(
+        (&node.tags, node.user, node.key_expiry),
+        (&wanted, alice, None)
+    );
+    assert_eq!(authorized(waiter.await.unwrap()).tags, wanted);
+
+    // Logging in again without asking for tags makes it the user's own
+    // device again, with an expiry.
+    let id = pending(net.register(input(1, 2, None)).await.unwrap());
+    let (plain, _) = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    assert_eq!((plain.id, plain.user), (node.id, alice));
+    assert!(plain.tags.is_empty() && plain.key_expiry.is_some());
+
+    // A tag owned by another tag goes only to a device carrying that
+    // one already.
+    let request = asking_for(&["tag:held"], 1, 3, None);
+    let id = pending(net.register(request).await.unwrap());
+    let refused = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("[tag:held]"), "{refused}");
+    for (key, tag) in [(4, "tag:owning"), (5, "tag:held")] {
+        let request = asking_for(&[tag], 1, key, None);
+        let id = pending(net.register(request).await.unwrap());
+        let (node, _) = net
+            .complete_registration(&id, Approval::Admin(alice))
+            .await
+            .unwrap();
+        assert_eq!(node.tags, [tag.to_owned()].into());
+    }
+    assert_eq!(stored().await.len(), 1);
+}
+
+#[tokio::test]
+async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let alice = store.list_users().await.unwrap()[0].id;
+    net.set_policy("closed").await.unwrap();
+    let generation = store.generation().await.unwrap();
+
+    let request = asking_for(&["tag:server"], 1, 1, None);
+    let id = pending(net.register(request).await.unwrap());
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move { net.register(followup(1, 1, &id)).await.unwrap() }
+    });
+    tokio::task::yield_now().await;
+    let refused = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap_err();
+    let words = "requested tags [tag:server] are invalid or not permitted";
+    assert!(
+        matches!(&refused, CoreError::Plugin(PluginError::Invalid(reason)) if reason == words),
+        "{refused:?}"
+    );
+    // The client is told so instead of being sent to log in again, and
+    // nothing was stored.
+    assert_eq!(refusal(waiter.await.unwrap()), words);
+    assert!(net.pending_registration(&id).is_none());
+    assert!(store.list_nodes().await.unwrap().is_empty());
+    assert_eq!(store.generation().await.unwrap(), generation);
+
+    // Beside a credential the client's own choice of tags is refused:
+    // a key says which tags its nodes get.
+    net.set_policy("open").await.unwrap();
+    let outcome = net
+        .register(asking_for(&["tag:server"], 1, 1, Some("good")))
+        .await
+        .unwrap();
+    assert_eq!(refusal(outcome), words);
+    assert!(store.list_nodes().await.unwrap().is_empty());
+
+    // Without a policy engine nobody owns any tag.
+    let net = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    let request = asking_for(&["tag:server"], 1, 1, None);
+    let id = pending(net.register(request).await.unwrap());
+    let refused = net
+        .complete_registration(&id, Approval::Login(identity("alice", "alice")))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains(words), "{refused}");
+    // The user who logged in is not created for a refused device.
+    assert!(net.plugins().store.list_users().await.unwrap().is_empty());
+}
+
+#[test]
+fn requested_tags_are_read_from_hostinfo_within_bounds() {
+    let read = |hostinfo: serde_json::Value| crate::pending::requested_tags(Some(&hostinfo));
+    assert!(crate::pending::requested_tags(None).is_empty());
+    assert!(read(serde_json::json!({ "RequestTags": null })).is_empty());
+    assert!(read(serde_json::json!({ "RequestTags": "tag:a" })).is_empty());
+    assert_eq!(
+        read(serde_json::json!({ "RequestTags": ["tag:b", 7, "tag:a", "tag:b"] })),
+        ["tag:a".to_owned(), "tag:b".to_owned()].into()
+    );
+    let many: Vec<String> = (0..100).map(|n| format!("tag:{n}")).collect();
+    assert_eq!(read(serde_json::json!({ "RequestTags": many })).len(), 32);
+    let long = format!("tag:{}", "x".repeat(500));
+    let kept = read(serde_json::json!({ "RequestTags": [long] }));
+    assert_eq!(kept.first().unwrap().chars().count(), 128);
 }
 
 #[tokio::test]
@@ -1507,6 +1663,28 @@ impl PolicyEngine for WordPolicy {
                 Err(PluginError::Invalid(format!("{tag} is not defined")))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Every tag is its user's to give while the policy is `open`, and
+    /// `tag:held` only to a device that carries `tag:owning`.
+    fn check_tag_owner(
+        &self,
+        _: &Ctx,
+        _: rustscale_plugin_api::TailnetView<'_>,
+        _: UserId,
+        held: &BTreeSet<String>,
+        tags: &BTreeSet<String>,
+    ) -> PluginResult<()> {
+        let closed = *self.closed.lock().unwrap();
+        let refused: Vec<&String> = tags
+            .iter()
+            .filter(|tag| closed || (*tag == "tag:held" && !held.contains("tag:owning")))
+            .collect();
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(rustscale_plugin_api::tags_not_permitted(refused))
         }
     }
 

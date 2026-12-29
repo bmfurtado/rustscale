@@ -246,6 +246,16 @@ mod tests {
                 _ => Ok(()),
             }
         }
+        fn check_tag_owner(
+            &self,
+            _: &Ctx,
+            _: rustscale_plugin_api::TailnetView<'_>,
+            _: UserId,
+            _: &BTreeSet<String>,
+            _: &BTreeSet<String>,
+        ) -> PluginResult<()> {
+            Ok(())
+        }
         fn filter_for(
             &self,
             _: &Ctx,

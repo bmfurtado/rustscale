@@ -236,6 +236,22 @@ impl TailscaleNode {
         self.login_url_from(&["up", "--force-reauth"], login_server, timeout)
     }
 
+    /// Like [`start_login`](Self::start_login), asking for `tags` with
+    /// `--advertise-tags`.
+    pub fn start_login_asking_for_tags(
+        &self,
+        login_server: &str,
+        tags: &[&str],
+        timeout: Duration,
+    ) -> anyhow::Result<String> {
+        let tags = tags.join(",");
+        self.login_url_from(
+            &["up", "--force-reauth", "--advertise-tags", &tags],
+            login_server,
+            timeout,
+        )
+    }
+
     /// `tailscale login`: log in as one more account beside those the
     /// client has, as someone else using the machine does. Returns the
     /// login URL, like [`start_login`](Self::start_login).

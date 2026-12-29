@@ -5,9 +5,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rustscale_plugin_api::{
-    Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TailnetView,
+    Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TailnetView, tags_not_permitted,
 };
-use rustscale_types::{FilterRule, IpNet, NodeId};
+use rustscale_types::{FilterRule, IpNet, NodeId, UserId};
 
 use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Router, Tailnet};
 
@@ -213,6 +213,40 @@ impl PolicyEngine for AclPolicyEngine {
                 "{tag} is not defined in the policy's tagOwners"
             ))),
             None => Ok(()),
+        }
+    }
+
+    fn check_tag_owner(
+        &self,
+        _ctx: &Ctx,
+        view: TailnetView<'_>,
+        user: UserId,
+        held: &BTreeSet<String>,
+        tags: &BTreeSet<String>,
+    ) -> PluginResult<()> {
+        let policy = self
+            .policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let snapshot = Snapshot::of(view);
+        let tailnet = Tailnet {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        };
+        let refused: Vec<&String> = tags
+            .iter()
+            .filter(|tag| {
+                // Without a policy nothing says who owns a tag.
+                !policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.may_tag(tailnet, user.0, held, tag))
+            })
+            .collect();
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(tags_not_permitted(refused))
         }
     }
 
@@ -462,6 +496,69 @@ mod tests {
             .unwrap();
         engine.check_tags(&ctx(), &tags(&["tag:db"])).unwrap();
         assert!(engine.check_tags(&ctx(), &tags(&["tag:web"])).is_err());
+    }
+
+    #[test]
+    fn a_tag_is_given_only_by_its_owners() {
+        let tags = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|t| (*t).to_owned()).collect()
+        };
+        let (users, nodes) = (users(), []);
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let may = |engine: &AclPolicyEngine, user: u64, held: &[&str], wanted: &[&str]| {
+            engine.check_tag_owner(&ctx(), view, UserId(user), &tags(held), &tags(wanted))
+        };
+        let engine = AclPolicyEngine::with_default(DefaultPolicy::AllowAll);
+        // Without a policy nobody owns a tag, whatever the default.
+        let err = may(&engine, 1, &[], &["tag:web"]).unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Invalid(m) if m == "requested tags [tag:web] are invalid or not permitted"),
+            "{err}"
+        );
+
+        engine
+            .set_policy(
+                &ctx(),
+                Some(
+                    r#"{
+                        "groups": {"group:ops": ["bob@example.com"]},
+                        "tagOwners": {
+                            "tag:web": ["alice@"],
+                            "tag:db": ["group:ops"],
+                            "tag:any": ["autogroup:member"],
+                            "tag:child": ["tag:web"],
+                            "tag:nobodys": [],
+                            "tag:admins": ["autogroup:admin"],
+                        },
+                        "acls": [],
+                    }"#,
+                ),
+            )
+            .unwrap();
+        // By name, through a group, and as any member of the tailnet.
+        may(&engine, 1, &[], &["tag:web", "tag:any"]).unwrap();
+        may(&engine, 2, &[], &["tag:db", "tag:any"]).unwrap();
+        // Every tag refused is named, and one is enough to refuse.
+        let err = may(&engine, 2, &[], &["tag:any", "tag:web", "tag:nobodys"]).unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Invalid(m) if m == "requested tags [tag:nobodys tag:web] are invalid or not permitted"),
+            "{err}"
+        );
+        assert!(may(&engine, 1, &[], &["tag:db"]).is_err());
+        assert!(may(&engine, 1, &[], &["tag:undefined"]).is_err());
+        assert!(may(&engine, 1, &[], &["tag:admins"]).is_err());
+        // Someone the tailnet does not know owns nothing by name or group.
+        assert!(may(&engine, 9, &[], &["tag:web"]).is_err());
+        assert!(may(&engine, 9, &[], &["tag:db"]).is_err());
+        // A tag owned by a tag goes to devices that carry the owner, not
+        // to the owner's owners.
+        assert!(may(&engine, 1, &[], &["tag:child"]).is_err());
+        may(&engine, 2, &["tag:web"], &["tag:child"]).unwrap();
+        // Asking for nothing is refused nobody.
+        may(&engine, 9, &[], &[]).unwrap();
     }
 
     #[test]

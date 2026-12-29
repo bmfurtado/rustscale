@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustscale_types::{FilterRule, IpNet, Node, NodeId, User};
+use rustscale_types::{FilterRule, IpNet, Node, NodeId, User, UserId};
 
 use crate::{Ctx, PluginResult};
 
@@ -20,6 +20,16 @@ pub struct RouterRoutes {
     /// The subnet routes it could serve as well as the router chosen
     /// for them, which is another node.
     pub standby: Vec<IpNet>,
+}
+
+/// The refusal of tags a client asked for and may not have, in the words
+/// Headscale uses for it.
+pub fn tags_not_permitted<'a>(tags: impl IntoIterator<Item = &'a String>) -> crate::PluginError {
+    let tags: Vec<&str> = tags.into_iter().map(String::as_str).collect();
+    crate::PluginError::Invalid(format!(
+        "requested tags [{}] are invalid or not permitted",
+        tags.join(" ")
+    ))
 }
 
 /// Turns the tailnet policy (ACLs, grants, tags, SSH rules) into what each
@@ -51,6 +61,34 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
     /// tag the policy does not know gives
     /// [`PluginError::Invalid`](crate::PluginError::Invalid) naming it.
     fn check_tags(&self, ctx: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()>;
+
+    /// Whether `user` may give `tags` to a node of theirs that carries
+    /// the tags `held` already, as a client asks with
+    /// `tailscale up --advertise-tags`. Unlike [`check_tags`], which asks
+    /// whether tags exist, this asks whether this user owns them. If any
+    /// is not theirs to give, the answer is
+    /// [`PluginError::Invalid`](crate::PluginError::Invalid) made with
+    /// [`tags_not_permitted`], naming those tags. With no policy set
+    /// nobody owns any tag.
+    ///
+    /// An engine that knows no tag owners need not implement this: by
+    /// default every tag asked for is refused.
+    ///
+    /// [`check_tags`]: PolicyEngine::check_tags
+    fn check_tag_owner(
+        &self,
+        _ctx: &Ctx,
+        _view: TailnetView<'_>,
+        _user: UserId,
+        _held: &BTreeSet<String>,
+        tags: &BTreeSet<String>,
+    ) -> PluginResult<()> {
+        if tags.is_empty() {
+            Ok(())
+        } else {
+            Err(tags_not_permitted(tags))
+        }
+    }
 
     /// Packet-filter rules to send to `node`.
     fn filter_for(

@@ -176,11 +176,21 @@ impl Site {
 
     /// A device asks to join; returns its registration id.
     async fn device(&self, machine: u8, hostname: &str) -> RegistrationId {
+        self.device_asking_for(machine, hostname, &[]).await
+    }
+
+    /// A device asks to join and to be given `tags`.
+    async fn device_asking_for(
+        &self,
+        machine: u8,
+        hostname: &str,
+        tags: &[&str],
+    ) -> RegistrationId {
         let input = RegisterInput {
             machine_key: MachineKey::from_bytes([machine; 32]),
             node_key: NodeKey::from_bytes([machine; 32]),
             hostname: hostname.into(),
-            hostinfo: Some(serde_json::json!({"OS": "linux"})),
+            hostinfo: Some(serde_json::json!({"OS": "linux", "RequestTags": tags})),
             auth_key: None,
             expiry: None,
             followup: None,
@@ -314,6 +324,40 @@ async fn login_confirm_and_join() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(site.nodes().await, 1);
+}
+
+#[tokio::test]
+async fn tags_a_device_asks_for_are_shown_and_refused_unless_the_user_owns_them() {
+    // No policy says who owns a tag here, so nobody does.
+    let site = site("https://ts.example.com", Some(StubProvider::default()));
+    let id = site
+        .device_asking_for(1, "laptop", &["tag:server", "tag:<b>"])
+        .await;
+    let (path, cookie, page) = site.log_in(&id).await;
+    assert!(
+        page.body
+            .contains("<dt>Tags it asks for</dt><dd>tag:&lt;b&gt;, tag:server</dd>"),
+        "{}",
+        page.body
+    );
+    // A device that asks for none is shown without the line.
+    let plain = site.device(2, "phone").await;
+    let (_, _, other) = site.log_in(&plain).await;
+    assert!(!other.body.contains("Tags it asks for"));
+
+    let form = format!("csrf={}", page.csrf());
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::FORBIDDEN, "{}", done.body);
+    assert!(
+        done.body
+            .contains("requested tags [tag:&lt;b&gt; tag:server] are invalid or not permitted"),
+        "{}",
+        done.body
+    );
+    assert_eq!(site.nodes().await, 0);
+    // The user who logged in was not added for a device that was refused.
+    let store = &site.state.tailnet.plugins().store;
+    assert!(store.list_users().await.unwrap().is_empty());
 }
 
 #[tokio::test]

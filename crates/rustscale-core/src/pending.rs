@@ -4,7 +4,7 @@
 //! gets a new login URL. Anyone who can reach the server can create one,
 //! so each is small and their number and lifetime are bounded.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -24,6 +24,25 @@ pub(crate) const LIFETIME: Duration = Duration::from_secs(15 * 60);
 const MAX_PENDING: usize = 10_000;
 const MAX_HOSTNAME_CHARS: usize = 255;
 const MAX_OS_CHARS: usize = 64;
+/// Tags kept of those a client asks for. Policies define a handful; a
+/// request for more, or for a longer one, names tags nobody defined and
+/// is refused whatever is kept of it.
+const MAX_TAGS: usize = 32;
+const MAX_TAG_CHARS: usize = 128;
+
+/// The tags a client asks to be given (`tailscale up --advertise-tags`),
+/// from the `RequestTags` of its `Hostinfo`.
+pub(crate) fn requested_tags(hostinfo: Option<&serde_json::Value>) -> BTreeSet<String> {
+    hostinfo
+        .and_then(|h| h.get("RequestTags"))
+        .and_then(|tags| tags.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| tag.as_str())
+        .take(MAX_TAGS)
+        .map(|tag| tag.chars().take(MAX_TAG_CHARS).collect())
+        .collect()
+}
 
 /// A device asking to join, as shown to whoever approves it. The text
 /// fields come from the client unverified.
@@ -34,6 +53,9 @@ pub struct PendingRegistration {
     pub hostname: String,
     /// Operating system the client reports, e.g. `linux`. May be empty.
     pub os: String,
+    /// Tags the client asks for. Whoever approves the device gives it
+    /// these, and only if they are theirs to give.
+    pub request_tags: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -81,6 +103,7 @@ impl Pending {
             node_key: input.node_key,
             hostname: input.hostname.chars().take(MAX_HOSTNAME_CHARS).collect(),
             os: os.chars().take(MAX_OS_CHARS).collect(),
+            request_tags: requested_tags(input.hostinfo.as_ref()),
         };
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {
