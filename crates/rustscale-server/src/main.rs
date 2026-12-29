@@ -281,7 +281,8 @@ async fn main() -> anyhow::Result<()> {
 
 async fn serve(config: Config) -> anyhow::Result<()> {
     init_logging(&config.log, std::env::var("RUST_LOG").ok());
-    if config.admin_socket_permission.0 & 0o007 != 0 {
+    // Connecting to a socket takes write permission on it.
+    if config.admin_socket_permission.0 & 0o002 != 0 {
         tracing::warn!(
             "admin_socket_permission lets every user of this machine open the admin \
              socket and administer the server"
