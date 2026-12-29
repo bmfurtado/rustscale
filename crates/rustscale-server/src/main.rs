@@ -189,7 +189,8 @@ enum NodesCommand {
         new_name: String,
     },
     /// Replace a node's tags. A tagged node belongs to its tags rather
-    /// than its user, and cannot be untagged.
+    /// than its user. The tags cannot all be taken off here; they last
+    /// until the node logs in anew, which sets them again.
     #[command(visible_alias = "tags")]
     Tag {
         /// The node's id, as `nodes list` shows it.

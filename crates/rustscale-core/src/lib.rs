@@ -636,7 +636,17 @@ impl Tailnet {
                 // login is for a different user than the node's owner.
                 node.given_name = dns::given_name_for(&hostname, Some(&node), &taken);
                 node.user = grant.user;
-                node.tags = grant.tags;
+                // A login that brings no tags, under the node key the
+                // node already has, is the same device coming back (a
+                // container restarting with its key, say): tags it was
+                // given since, by an administrator for one, stay. With a
+                // new node key it is a fresh login, and an untagged one
+                // makes the node its user's again, as on Headscale and
+                // on Tailscale's own service.
+                let same_device_again = grant.tags.is_empty() && node.node_key == node_key;
+                if !same_device_again {
+                    node.tags = grant.tags;
+                }
                 node.ephemeral = grant.ephemeral;
                 node.node_key = node_key;
                 node.hostname = hostname;
@@ -960,10 +970,13 @@ impl Tailnet {
     /// one the policy treats as owned by its tags rather than its user.
     /// Returns `None` if there is no such node.
     ///
-    /// Fails with [`PluginError::Invalid`] if `tags` is empty, since a
-    /// tagged node cannot go back to being its user's, as on Headscale;
-    /// if one of them is not of the form `tag:name`; or if the policy in
-    /// force does not define one of them.
+    /// The tags last until the node logs in anew: a login with a new
+    /// node key carries its own tags, or none, and those replace these.
+    ///
+    /// Fails with [`PluginError::Invalid`] if `tags` is empty, since
+    /// tags are not taken off a node this way, as on Headscale; if one
+    /// of them is not of the form `tag:name`; or if the policy in force
+    /// does not define one of them.
     pub async fn set_node_tags(
         &self,
         id: NodeId,

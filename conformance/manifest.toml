@@ -247,6 +247,7 @@ tests = [
     "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
     "rustscale-server::admin_nodes_rename_tag_and_backfill",
     "rustscale-core::an_administrator_sets_the_tags_the_policy_defines",
+    "rustscale-core::tags_an_administrator_set_last_until_the_node_logs_in_anew",
 ]
 
 [[feature]]

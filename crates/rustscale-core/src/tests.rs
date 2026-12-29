@@ -597,6 +597,57 @@ async fn an_administrator_sets_the_tags_the_policy_defines() {
 }
 
 #[tokio::test]
+async fn tags_an_administrator_set_last_until_the_node_logs_in_anew() {
+    let (net, user) = tailnet_with_user(Grant::user).await;
+    let tags = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    };
+    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    net.set_node_tags(a.id, tags(&["tag:web"])).await.unwrap();
+
+    // The same device coming back with its untagged key, under the node
+    // key it has, keeps the tags; so does re-attaching with no key.
+    let again = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert_eq!((again.id, &again.tags), (a.id, &tags(&["tag:web"])));
+    let reattached = authorized(net.register(input(1, 1, None)).await.unwrap());
+    assert_eq!(reattached.tags, tags(&["tag:web"]));
+    let rotation = RegisterInput {
+        old_node_key: Some(a.node_key),
+        ..input(1, 2, None)
+    };
+    let rotated = authorized(net.register(rotation).await.unwrap());
+    assert_eq!(rotated.tags, tags(&["tag:web"]));
+
+    // A new login, with a new node key and an untagged key, makes the
+    // node its user's again.
+    let anew = authorized(net.register(input(1, 3, Some("good"))).await.unwrap());
+    assert_eq!((anew.id, anew.user, &anew.tags), (a.id, user, &tags(&[])));
+}
+
+#[tokio::test]
+async fn a_login_with_tags_replaces_the_tags_a_node_has() {
+    let (net, _) = tailnet_with_user(|user| Grant {
+        user,
+        tags: ["tag:ci".to_owned()].into(),
+        ephemeral: false,
+    })
+    .await;
+    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let web: BTreeSet<String> = ["tag:web".to_owned()].into();
+    net.set_node_tags(a.id, web.clone()).await.unwrap();
+    // Under the same node key or a new one, the login's tags win.
+    for node_key in [1, 2] {
+        net.set_node_tags(a.id, web.clone()).await.unwrap();
+        let again = authorized(
+            net.register(input(1, node_key, Some("good")))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(again.tags, ["tag:ci".to_owned()].into());
+    }
+}
+
+#[tokio::test]
 async fn nodes_missing_an_address_are_given_the_next_free_one() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;
