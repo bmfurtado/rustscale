@@ -552,6 +552,17 @@ description = "Prometheus metrics"
 status = "planned"
 
 [[feature]]
+id = "server.logtail"
+area = "server"
+source = "headscale"
+description = "Clients upload no logs to Tailscale unless `logtail.enabled` is set"
+status = "implemented"
+tests = [
+    "rustscale-server::clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on",
+    "rustscale-server::every_map_tells_clients_to_upload_no_logs_unless_configured",
+]
+
+[[feature]]
 id = "server.taildrop"
 area = "server"
 source = "headscale"

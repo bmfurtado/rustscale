@@ -40,6 +40,12 @@ magic_dns = true
 # else nodes have to look up elsewhere.
 base_domain = "rustscale.internal"
 
+[logtail]
+# Tailscale clients upload their own logs to Tailscale Inc.'s log server
+# (log.tailscale.com) unless the control server tells them not to. rustscale
+# tells them not to. Set this to true to leave the uploads on.
+enabled = false
+
 # Where users, nodes, keys and the policy are kept: a SQLite database file,
 # created on first start and readable by its owner only. Back it up together with the
 # Noise key. `backend = "memory"` keeps nothing across restarts.

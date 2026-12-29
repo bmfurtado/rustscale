@@ -6,7 +6,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    DerpRelay, GreetingHost, Headscale, Network, RustscaleProcess, TailscaleNode, require_docker,
+    DerpRelay, GreetingHost, Headscale, LogSink, Network, RustscaleProcess, TailscaleNode,
+    require_docker,
 };
 
 /// A network with a relay on it, and a rustscale server announcing that relay.
@@ -734,6 +735,24 @@ fn node_id(server: &RustscaleProcess, hostname: &str) -> u64 {
         .unwrap()
 }
 
+/// How many batches of log lines a client that has joined
+/// `login_server` uploads to Tailscale's log server, here a stand-in,
+/// over half a minute in which it keeps doing things it logs.
+fn log_uploads_after_joining(net: &Network, login_server: &str, key: &str) -> usize {
+    let sink = LogSink::start().unwrap();
+    let node = TailscaleNode::start_with_env(net, "node-a", &[&sink.client_env()]).unwrap();
+    let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+    assert!(up.success, "{}", up.output);
+    // What the client logged before its first map may still be on its way.
+    std::thread::sleep(Duration::from_secs(10));
+    let before = sink.uploads();
+    for round in 0..15 {
+        node.set_hostname(&format!("node-a-{round}")).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    sink.uploads() - before
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
@@ -999,4 +1018,31 @@ fn clients_see_a_router_the_same_as_under_headscale() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let join_rustscale = |config: &str| {
+        let config = format!("{config}\n{}", relay.rustscale_config());
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        let key = server.create_auth_key("alice", &[]).unwrap();
+        log_uploads_after_joining(&net, &server.login_server(), &key)
+    };
+
+    // Left on, the client keeps uploading, which also shows that this
+    // test would see uploads if there were any.
+    assert!(join_rustscale("[logtail]\nenabled = true") > 0);
+    assert_eq!(join_rustscale(""), 0);
+
+    // Headscale's clients are as quiet by default.
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let key = hs.create_auth_key(user).unwrap();
+    assert_eq!(log_uploads_after_joining(&net, &hs.login_server(), &key), 0);
 }

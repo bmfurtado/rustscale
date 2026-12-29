@@ -483,6 +483,10 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
             proxied: netmap.dns.magic_dns,
         }),
         control_time: Some(SystemTime::now()),
+        // In every map, because a client forgets it when it restarts.
+        debug: (!netmap.client_log_upload).then_some(tailcfg::Debug {
+            disable_log_tail: true,
+        }),
         ..Default::default()
     }
 }
