@@ -216,6 +216,23 @@ impl Headscale {
             .context("no key printed")
     }
 
+    /// Create a pre-auth key whose nodes are tagged `tag`.
+    pub fn create_tagged_auth_key(&self, tag: &str) -> anyhow::Result<String> {
+        let out = self.container.exec_ok(&[
+            "headscale",
+            "preauthkeys",
+            "create",
+            "--tags",
+            tag,
+            "--expiration",
+            "1h",
+        ])?;
+        out.lines()
+            .last()
+            .map(|l| l.trim().to_owned())
+            .context("no key printed")
+    }
+
     pub fn logs(&self) -> String {
         self.container.logs()
     }

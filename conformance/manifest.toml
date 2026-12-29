@@ -389,6 +389,8 @@ tests = [
     "rustscale-server::a_single_use_key_survives_a_refusal_over_its_tag",
     "rustscale-server::keys_for_tags_the_policy_does_not_define_register_nothing",
     "rustscale-server::the_policy_decides_who_reaches_what",
+    "rustscale-server::a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale",
+    "rustscale-server::a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_files",
 ]
 
 [[feature]]

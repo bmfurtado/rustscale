@@ -878,3 +878,48 @@ fn taildrop_looks_the_same_to_clients_as_on_headscale() {
     assert_eq!(ours.0, [only("node-b"), only("node-a"), Vec::new()]);
     assert_eq!(ours.1, "hello");
 }
+
+/// The account a tagged node reports for itself, and the accounts its
+/// user's laptop shows its peers under, after both join a server.
+fn accounts_with_a_tagged_node(
+    net: &Network,
+    login_server: &str,
+    user_key: &str,
+    tagged_key: &str,
+) -> ((String, String), std::collections::BTreeMap<String, String>) {
+    let laptop = TailscaleNode::start(net, "laptop").unwrap();
+    let web = TailscaleNode::start(net, "web").unwrap();
+    for (node, key) in [(&laptop, user_key), (&web, tagged_key)] {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+    }
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    (web.account().unwrap(), laptop.peer_accounts().unwrap())
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged);
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let alice = hs
+        .create_auth_key(hs.create_user("alice").unwrap())
+        .unwrap();
+    let tagged = hs.create_tagged_auth_key("tag:web").unwrap();
+    let theirs = accounts_with_a_tagged_node(&net, &hs.login_server(), &alice, &tagged);
+
+    assert_eq!(ours, theirs);
+    // Not alice, whose key registered it.
+    let (web, as_laptop_sees) = ours;
+    assert_eq!(web.0, "tagged-devices");
+    assert_eq!(as_laptop_sees["web"], "tagged-devices");
+}

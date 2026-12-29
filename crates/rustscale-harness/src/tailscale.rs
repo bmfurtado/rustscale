@@ -196,6 +196,22 @@ impl TailscaleNode {
         Ok((text("LoginName"), text("DisplayName")))
     }
 
+    /// The login names of the accounts this client shows its peers
+    /// under, by peer hostname, from `tailscale status`.
+    pub fn peer_accounts(&self) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+        let status = self.status()?;
+        Ok(status["Peer"]
+            .as_object()
+            .into_iter()
+            .flat_map(|peers| peers.values())
+            .map(|peer| {
+                let user = &status["User"][peer["UserID"].to_string()];
+                let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+                (text(&peer["HostName"]), text(&user["LoginName"]))
+            })
+            .collect())
+    }
+
     /// `tailscale status --json`, parsed.
     pub fn status(&self) -> anyhow::Result<serde_json::Value> {
         let text = self.container.exec_ok(&["tailscale", "status", "--json"])?;
@@ -355,10 +371,13 @@ impl TailscaleNode {
     }
 
     /// Pick up the file called `name` that another node sent here, with
-    /// `tailscale file get`, and return its contents.
+    /// `tailscale file get`, and return its contents. Fails if no file
+    /// arrives within half a minute.
     pub fn receive_file(&self, name: &str) -> anyhow::Result<String> {
-        let script =
-            format!("mkdir -p /tmp/in && tailscale file get --wait /tmp/in && cat /tmp/in/{name}");
+        let script = format!(
+            "mkdir -p /tmp/in && timeout 30 tailscale file get --wait /tmp/in && \
+             cat /tmp/in/{name}"
+        );
         self.container.exec_ok(&["sh", "-c", &script])
     }
 
