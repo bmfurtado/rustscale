@@ -79,6 +79,43 @@ fn two_nodes_register_with_preauth_key_and_ping() {
 }
 
 #[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_register_and_ping_through_a_server_serving_https_itself() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    assert!(server.login_server().starts_with("https://"));
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    // A client that does not know the server's certificate authority
+    // refuses to talk to it, so the ones below do check the certificate.
+    let stranger = TailscaleNode::start(&net, "stranger").unwrap();
+    let up = stranger
+        .up(&server.login_server(), &key, Duration::from_secs(20))
+        .unwrap();
+    assert!(!up.success, "{}", up.output);
+    assert!(server.nodes().unwrap().is_empty());
+
+    let ca = server.ca_file().unwrap();
+    let a = TailscaleNode::start_trusting(&net, "node-a", ca).unwrap();
+    let b = TailscaleNode::start_trusting(&net, "node-b", ca).unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let out = a
+        .ping(&b.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 2, "{nodes:?}");
+    assert!(nodes.iter().all(|n| n["online"] == true), "{nodes:?}");
+}
+
+#[test]
 #[cfg(feature = "derp-url")]
 #[ignore = "needs docker; run in the integration CI job"]
 fn clients_use_relays_from_a_fetched_derp_map_and_follow_its_changes() {
@@ -157,6 +194,37 @@ fn invalid_and_spent_keys_are_rejected() {
     let nodes = server.nodes().unwrap();
     assert_eq!(nodes.len(), 1, "{nodes:?}");
     assert_eq!(nodes[0]["hostname"], "node-a");
+}
+
+/// A server that removes ephemeral nodes after `timeout` of inactivity.
+fn setup_with_ephemeral_timeout(timeout: &str) -> (Network, DerpRelay, RustscaleProcess) {
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "{}\n[node.ephemeral]\ninactivity_timeout = \"{timeout}\"\n",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    (net, relay, server)
+}
+
+/// The server's entry for the node called `hostname`, if it has one.
+fn listed(server: &RustscaleProcess, hostname: &str) -> Option<serde_json::Value> {
+    let nodes = server.nodes().unwrap();
+    nodes.into_iter().find(|n| n["hostname"] == hostname)
+}
+
+fn wait_until(what: &str, timeout: Duration, server: &RustscaleProcess, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting until {what}\nServer log:\n{}",
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 #[test]
@@ -307,7 +375,7 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
 #[ignore = "needs docker; run in the integration CI job"]
 fn peer_goes_offline_and_ephemeral_node_is_removed() {
     require_docker!();
-    let (net, _relay, server) = setup();
+    let (net, _relay, server) = setup_with_ephemeral_timeout("20s");
     server.create_user("alice").unwrap();
     let key = server.create_auth_key("alice", &[]).unwrap();
     let ephemeral_key = server.create_auth_key("alice", &["--ephemeral"]).unwrap();
@@ -318,25 +386,138 @@ fn peer_goes_offline_and_ephemeral_node_is_removed() {
     join(&server, &b, &ephemeral_key);
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
 
-    // Stopping the ephemeral client closes its map stream; the server
-    // removes it and the other client's peer list empties.
+    // Stopping the ephemeral client closes its map stream. The server
+    // keeps the node for the inactivity timeout, and the other client
+    // sees it offline meanwhile.
     drop(b);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let status = a.status().unwrap();
-        let peers = status["Peer"].as_object().map_or(0, |p| p.len());
-        if peers == 0 {
-            break;
-        }
+    wait_until(
+        "node-b is offline",
+        Duration::from_secs(15),
+        &server,
+        || listed(&server, "node-b").unwrap()["online"] == false,
+    );
+    let offline_since = Instant::now();
+    wait_until(
+        "node-a sees its peer offline",
+        Duration::from_secs(10),
+        &server,
+        || {
+            let status = a.status().unwrap();
+            let peers = status["Peer"].as_object().unwrap();
+            assert_eq!(peers.len(), 1, "{status:#}");
+            peers.values().all(|p| p["Online"] == false)
+        },
+    );
+    while offline_since.elapsed() < Duration::from_secs(12) {
         assert!(
-            Instant::now() < deadline,
-            "node-a still lists the removed peer: {status:#}\nServer log:\n{}",
+            listed(&server, "node-b").is_some(),
+            "node-b was removed before its timeout\nServer log:\n{}",
             server.logs()
         );
         std::thread::sleep(Duration::from_millis(500));
     }
+
+    // Then it removes the node, and the other client's peer list empties.
+    wait_until(
+        "node-a no longer lists the removed peer",
+        Duration::from_secs(30),
+        &server,
+        || {
+            let status = a.status().unwrap();
+            status["Peer"].as_object().map_or(0, |p| p.len()) == 0
+        },
+    );
     let nodes = server.nodes().unwrap();
     assert_eq!(nodes.len(), 1, "{nodes:?}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
+    require_docker!();
+    let (net, _relay, mut server) = setup_with_ephemeral_timeout("40s");
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &[]).unwrap();
+    let ephemeral_key = server.create_auth_key("alice", &["--ephemeral"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &ephemeral_key);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let before = listed(&server, "node-b").unwrap();
+
+    // A client that redials within two minutes of its last dial insists
+    // on HTTPS on port 443, which this plain-HTTP test server does not
+    // offer. Let that window pass so the reconnects are ordinary ones.
+    std::thread::sleep(Duration::from_secs(125));
+    assert_eq!(listed(&server, "node-b").unwrap()["online"], true);
+
+    // The ephemeral client drops its connection to a server that keeps
+    // running, and is back before the timeout ends.
+    b.down().unwrap();
+    wait_until(
+        "node-b is offline",
+        Duration::from_secs(15),
+        &server,
+        || listed(&server, "node-b").unwrap()["online"] == false,
+    );
+    let offline_since = Instant::now();
+    std::thread::sleep(Duration::from_secs(15));
+    b.reconnect(&server.login_server()).unwrap();
+    wait_until(
+        "node-b is back online",
+        Duration::from_secs(20),
+        &server,
+        || listed(&server, "node-b").is_some_and(|n| n["online"] == true),
+    );
+
+    // Long after the timeout would have ended it is the same node, with
+    // the same addresses, and reachable.
+    while offline_since.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let after = listed(&server, "node-b").unwrap();
+    for field in ["id", "ipv4", "ipv6", "name", "online"] {
+        assert_eq!(after[field], before[field], "{field}: {after}");
+    }
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let pong = a.ping(&b.ipv4().unwrap()).unwrap();
+    assert!(pong.contains("pong"), "unexpected ping output: {pong}");
+
+    // An ephemeral node that is gone when the server comes back is
+    // removed once the timeout has passed since the restart, or the
+    // minute every stored node is given to come back if that is longer.
+    // The other client is frozen across the restart so that it does not
+    // dial while the server is down.
+    drop(b);
+    a.container().pause().unwrap();
+    server.restart().unwrap();
+    let restarted = Instant::now();
+    a.container().unpause().unwrap();
+    while restarted.elapsed() < Duration::from_secs(25) {
+        assert!(
+            listed(&server, "node-b").is_some(),
+            "node-b was removed before its timeout\nServer log:\n{}",
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    wait_until(
+        "node-b is removed",
+        Duration::from_secs(60),
+        &server,
+        || listed(&server, "node-b").is_none(),
+    );
+    wait_until(
+        "node-a no longer lists the removed peer",
+        Duration::from_secs(60),
+        &server,
+        || {
+            let status = a.status().unwrap();
+            status["Peer"].as_object().map_or(0, |p| p.len()) == 0
+        },
+    );
 }
 
 #[test]
@@ -509,6 +690,109 @@ fn the_policy_decides_who_reaches_what() {
         .set_policy(r#"{"tagOwners": {"tag:web": ["alice@"]}, "acls": []}"#)
         .unwrap();
     laptop.wait_for_peer_names(&[], wait).unwrap();
+    web.wait_for_peer_names(&[], wait).unwrap();
+    assert!(reach(&laptop, 8080).is_err());
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn grants_open_ports_and_hand_out_capabilities() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let phone = TailscaleNode::start(&net, "phone").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &phone, &bob);
+    join(&server, &web, &tagged);
+    let web_ip = web.ipv4().unwrap();
+    let laptop_ip = laptop.ipv4().unwrap();
+    let phone_ip = phone.ipv4().unwrap();
+    web.serve_greeting(8080, "open").unwrap();
+    web.serve_greeting(9090, "closed").unwrap();
+    let wait = Duration::from_secs(30);
+    let reach = |from: &TailscaleNode, port: u16| {
+        from.read_greeting(&web_ip, port, Duration::from_secs(10))
+    };
+    let context = || {
+        format!(
+            "Server log:\n{}\nweb log:\n{}",
+            server.logs(),
+            web.container().logs()
+        )
+    };
+
+    // Alice may use one port of the web server and is a reader of the
+    // application on it. Bob holds a capability there but may not connect.
+    server
+        .set_policy(
+            r#"{
+            "tagOwners": {"tag:web": ["alice@"]},
+            "grants": [
+                {"src": ["alice@"], "dst": ["tag:web"], "ip": ["tcp:8080"],
+                 "app": {"example.com/cap/notes": [{"role": "reader"}]}},
+                {"src": ["bob@"], "dst": ["tag:web"],
+                 "app": {"example.com/cap/audit": [{}]}},
+            ],
+        }"#,
+        )
+        .unwrap();
+
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    phone.wait_for_peer_names(&["web"], wait).unwrap();
+    web.wait_for_peer_names(&["laptop", "phone"], wait)
+        .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+
+    assert_eq!(
+        reach(&laptop, 8080).unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        "open"
+    );
+    let other_port = reach(&laptop, 9090);
+    assert!(other_port.is_err(), "laptop reached 9090: {other_port:?}");
+    let no_ports = reach(&phone, 8080);
+    assert!(no_ports.is_err(), "phone reached 8080: {no_ports:?}");
+
+    // The web server's own client reports who holds what, which is how an
+    // application on it finds out.
+    let caps = |ip: &str| web.whois(ip).unwrap()["CapMap"].clone();
+    assert_eq!(
+        caps(&laptop_ip)["example.com/cap/notes"],
+        serde_json::json!([{"role": "reader"}]),
+        "{}",
+        caps(&laptop_ip)
+    );
+    assert!(caps(&laptop_ip).get("example.com/cap/audit").is_none());
+    assert_eq!(
+        caps(&phone_ip)["example.com/cap/audit"],
+        serde_json::json!([{}]),
+        "{}",
+        caps(&phone_ip)
+    );
+    assert!(caps(&phone_ip).get("example.com/cap/notes").is_none());
+
+    // A grant that cannot be enforced as written is refused, and the
+    // policy in force stays.
+    let err = server
+        .set_policy(r#"{"grants": [{"src": ["*"], "dst": ["*"]}]}"#)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ip and app can not both be empty"),
+        "{err}"
+    );
+    assert_eq!(reach(&laptop, 8080).unwrap(), "open");
+
+    // Taking the grants away takes the access and the capabilities.
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": ["alice@"]}, "grants": []}"#)
+        .unwrap();
     web.wait_for_peer_names(&[], wait).unwrap();
     assert!(reach(&laptop, 8080).is_err());
 }
@@ -1359,4 +1643,81 @@ fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
     let user = hs.create_user("alice").unwrap();
     let key = hs.create_auth_key(user).unwrap();
     assert_eq!(log_uploads_after_joining(&net, &hs.login_server(), &key), 0);
+}
+
+/// Join a node with an ordinary pre-auth key and another with a tagged
+/// one, and say whether each client is told its key expires.
+fn key_expiry_by_kind_of_key(
+    net: &Network,
+    login_server: &str,
+    key: &str,
+    tagged_key: &str,
+    logs: &dyn Fn() -> String,
+) -> serde_json::Value {
+    let expires = |hostname: &str, key: &str| {
+        let node = TailscaleNode::start(net, hostname).unwrap();
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}\nServer log:\n{}", up.output, logs());
+        let status = node.status().unwrap();
+        // Clients report no expiry as none at all or as the year 1.
+        let expiry = status["Self"]["KeyExpiry"].as_str().unwrap_or_default();
+        !expiry.is_empty() && !expiry.starts_with("0001-")
+    };
+    serde_json::json!({
+        "key of a user's node expires": expires("laptop", key),
+        "key of a tagged node expires": expires("server", tagged_key),
+    })
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn nodes_joined_with_a_key_expire_unless_tagged_as_on_headscale() {
+    require_docker!();
+    const POLICY: &str = r#"{
+        "tagOwners": {"tag:server": []},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+    }"#;
+
+    // rustscale with its default expiry of 180 days.
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.set_policy(POLICY).unwrap();
+    let ours = key_expiry_by_kind_of_key(
+        &net,
+        &server.login_server(),
+        &server.create_auth_key("alice", &[]).unwrap(),
+        &server
+            .create_auth_key("alice", &["--tag", "tag:server"])
+            .unwrap(),
+        &|| server.logs(),
+    );
+    let nodes = server.nodes().unwrap();
+    let listed = |hostname: &str| {
+        let node = nodes.iter().find(|n| n["hostname"] == hostname);
+        node.unwrap_or_else(|| panic!("no {hostname} in {nodes:?}"))
+            .clone()
+    };
+    assert!(listed("laptop")["key_expiry"].is_string(), "{nodes:?}");
+    assert!(listed("server").get("key_expiry").is_none(), "{nodes:?}");
+
+    // Headscale told to expire keys after as long.
+    let net = Network::create().unwrap();
+    let hs = Headscale::start_with_node_expiry(&net, "180d").unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let theirs = key_expiry_by_kind_of_key(
+        &net,
+        &hs.login_server(),
+        &hs.create_auth_key(user).unwrap(),
+        &hs.create_tagged_auth_key(user, &["tag:server"]).unwrap(),
+        &|| hs.logs(),
+    );
+
+    assert_eq!(ours, theirs);
+    assert_eq!(
+        ours,
+        serde_json::json!({
+            "key of a user's node expires": true,
+            "key of a tagged node expires": false,
+        })
+    );
 }

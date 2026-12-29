@@ -3,13 +3,14 @@
 //! [`router`] serves what Tailscale clients talk to: `/key`, and `/ts2021`,
 //! which upgrades to the Noise channel carrying registration and map
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
-//! on a Unix socket.
+//! on a Unix socket. [`tls`] serves the public router over HTTPS.
 
 pub mod admin;
 pub mod config;
 mod control;
 mod login;
 pub mod tailcfg;
+pub mod tls;
 
 use std::sync::Arc;
 
@@ -109,6 +110,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         dns: config.dns.settings()?,
         client_log_upload: config.logtail.enabled,
         operation_timeout: config.operation_timeout,
+        ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -117,6 +119,12 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         "loading the stored policy (replace it with `rustscale policy set` \
          using a version of rustscale that accepts it)",
     )?;
+    // Ephemeral nodes left over from before the restart get the same
+    // time to come back as ones that disconnect now.
+    tailnet
+        .remove_inactive_ephemeral_nodes()
+        .await
+        .context("reading the stored nodes")?;
     #[cfg(feature = "derp-url")]
     if let Some(source) = fetched {
         let tailnet = tailnet.clone();
@@ -637,6 +645,27 @@ mod tests {
         assert!(
             format!("{err:#}").contains("\"ssh\" is not supported"),
             "{err:#}"
+        );
+
+        // A policy an earlier version accepted keeps working where this
+        // one would refuse it as a new policy, as Tailscale does.
+        let store = SqliteStore::open(&dir.path().join("db.sqlite")).unwrap();
+        store
+            .set_policy(Some(
+                r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["0.0.0.0/0:*"]}]}"#,
+            ))
+            .await
+            .unwrap();
+        drop(store);
+        let third = build_tailnet(&config).await.unwrap();
+        assert_eq!(third.netmap(id).await.unwrap().unwrap().filter.len(), 1);
+        let stored = third.policy().await.unwrap().unwrap();
+        let refused = third.set_policy(&stored).await.unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("dst=\"0.0.0.0/0:*\": to allow all IP addresses"),
+            "{refused}"
         );
     }
 

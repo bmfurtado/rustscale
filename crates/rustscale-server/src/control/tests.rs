@@ -990,6 +990,52 @@ fn a_provider_users_chosen_name_is_never_their_login_name() {
 }
 
 #[tokio::test]
+async fn a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut b = server.connect(2).await;
+    b.register(2, "web", Some(&web_key)).await;
+
+    let policy = |tests: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:web": ["alice@"]}},
+                "acls": [{{"action": "accept", "src": ["alice@"], "dst": ["tag:web:443"]}}],
+                "tests": {tests},
+            }}"#
+        )
+    };
+    let tailnet = &server.state.tailnet;
+    let holds = policy(r#"[{"src": "alice@", "accept": ["tag:web:443"], "deny": ["tag:web:22"]}]"#);
+    tailnet.set_policy(&holds).await.unwrap();
+
+    // The tests are decided against the devices registered above.
+    let fails = policy(r#"[{"src": "alice@", "accept": ["tag:web:22"]}]"#);
+    for refused in [
+        tailnet.check_policy(&fails).await.unwrap_err(),
+        tailnet.set_policy(&fails).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            refused.to_string(),
+            "invalid input: test(s) failed\nalice@: address \"tag:web:22\" (protocol \"tcp\"): want: Accept, \
+             got: Drop"
+        );
+    }
+    assert_eq!(tailnet.policy().await.unwrap(), Some(holds));
+}
+
+#[tokio::test]
 async fn a_policy_change_reaches_open_map_streams() {
     let server = server().await;
     let key = server.auth_key("alice", Default::default()).await;
@@ -1169,4 +1215,47 @@ async fn the_server_starts_when_a_derp_map_cannot_be_fetched() {
     client.register(1, "node-a", Some(&key)).await;
     let first = client.map_stream(1, "").await.next().await.unwrap();
     assert_eq!(first["DERPMap"]["Regions"], json!({}));
+}
+
+#[test]
+fn a_rule_granting_capabilities_is_written_as_tailscale_writes_it() {
+    let rule = rustscale_types::FilterRule {
+        src_ips: vec!["100.64.0.1".into()],
+        dst_ports: Vec::new(),
+        ip_proto: Vec::new(),
+        cap_grant: vec![rustscale_types::CapGrant {
+            dsts: vec!["100.64.0.2/32".into()],
+            cap_map: rustscale_types::CapMap::from([
+                (
+                    "example.com/cap/notes".to_owned(),
+                    Some(vec![serde_json::json!({"role": "reader"})]),
+                ),
+                ("tailscale.com/cap/relay-target".to_owned(), None),
+            ]),
+        }],
+    };
+    // No DstPorts or IPProto, and a capability without values is null.
+    assert_eq!(
+        serde_json::to_value(super::filter_rule(&rule)).unwrap(),
+        serde_json::json!({
+            "SrcIPs": ["100.64.0.1"],
+            "CapGrant": [{
+                "Dsts": ["100.64.0.2/32"],
+                "CapMap": {
+                    "example.com/cap/notes": [{"role": "reader"}],
+                    "tailscale.com/cap/relay-target": null,
+                },
+            }],
+        })
+    );
+
+    // A rule about traffic keeps its shape.
+    let rule = rustscale_types::FilterRule::allow_all();
+    assert_eq!(
+        serde_json::to_value(super::filter_rule(&rule)).unwrap(),
+        serde_json::json!({
+            "SrcIPs": ["*"],
+            "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}],
+        })
+    );
 }

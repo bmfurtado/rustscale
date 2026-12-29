@@ -2,8 +2,9 @@
 
 rustscale is one program, `rustscale`. It runs the control server
 (`rustscale serve`) and is also the admin tool that talks to a running
-server. It needs a config file, a directory to keep its state in, and a
-reverse proxy that terminates TLS in front of it.
+server. It needs a config file, a directory to keep its state in, and
+either a TLS certificate of its own or a reverse proxy that terminates TLS
+in front of it.
 
 There are four ways to get it:
 
@@ -217,10 +218,26 @@ binary the releases carry, build it in Docker:
 docker build --target binary --output type=local,dest=out .
 ```
 
+## HTTPS
+
+Clients need to reach the server over HTTPS with a certificate their
+devices trust. rustscale can serve it itself from a certificate and key
+on disk:
+
+```toml
+listen_addr = "0.0.0.0:443"
+tls_cert_path = "/etc/rustscale/tls/fullchain.pem"
+tls_key_path = "/etc/rustscale/tls/privkey.pem"
+```
+
+The files are read again every 10 seconds, so whatever renews the
+certificate only has to replace them. rustscale does not get certificates
+by itself.
+
 ## Reverse proxy
 
-rustscale serves plain HTTP and expects a reverse proxy to terminate TLS,
-with a certificate the clients' devices trust. The proxy must pass HTTP `Upgrade` requests through unchanged
+Without those two options rustscale serves plain HTTP and expects a
+reverse proxy to terminate TLS. The proxy must pass HTTP `Upgrade` requests through unchanged
 (clients upgrade `/ts2021` to Tailscale's own protocol, not to WebSocket)
 and must not cut connections that stay open for a long time.
 

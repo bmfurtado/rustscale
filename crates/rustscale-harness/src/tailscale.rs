@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,24 @@ impl TailscaleNode {
     /// Like [`start`](Self::start), with extra `NAME=value` environment
     /// variables for `tailscaled`.
     pub fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
+        Self::run(net, hostname, env, &[])
+    }
+
+    /// Like [`start`](Self::start), trusting only the certificate
+    /// authorities in the PEM file `ca_file` for HTTPS, as a machine with
+    /// that file as its system roots would.
+    pub fn start_trusting(net: &Network, hostname: &str, ca_file: &Path) -> anyhow::Result<Self> {
+        let ca_file = ca_file.to_str().context("CA path is not UTF-8")?;
+        let mount = format!("{ca_file}:/test-ca.pem:ro");
+        Self::run(
+            net,
+            hostname,
+            &["SSL_CERT_FILE=/test-ca.pem"],
+            &["--volume", &mount],
+        )
+    }
+
+    fn run(net: &Network, hostname: &str, env: &[&str], docker: &[&str]) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
         let mut args = vec![
             "--network",
@@ -48,6 +67,7 @@ impl TailscaleNode {
         for var in env {
             args.extend_from_slice(&["--env", var]);
         }
+        args.extend_from_slice(docker);
         args.extend_from_slice(&[
             "--entrypoint",
             "tailscaled",
@@ -116,6 +136,29 @@ impl TailscaleNode {
                 String::from_utf8_lossy(&out.stderr)
             ),
         })
+    }
+
+    /// `tailscale down`: the client stays logged in but disconnects from
+    /// the tailnet and closes its map stream.
+    pub fn down(&self) -> anyhow::Result<()> {
+        self.container.exec_ok(&["tailscale", "down"]).map(drop)
+    }
+
+    /// `tailscale up` after [`down`](Self::down): the client connects
+    /// again as the node it is logged in as.
+    pub fn reconnect(&self, login_server: &str) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&[
+                "tailscale",
+                "up",
+                "--login-server",
+                login_server,
+                "--hostname",
+                &self.hostname,
+                "--timeout",
+                "30s",
+            ])
+            .map(drop)
     }
 
     /// `tailscale up --force-reauth` with a key: log in anew on a client
@@ -246,6 +289,16 @@ impl TailscaleNode {
     pub fn status(&self) -> anyhow::Result<serde_json::Value> {
         let text = self.container.exec_ok(&["tailscale", "status", "--json"])?;
         serde_json::from_str(&text).context("parsing tailscale status --json")
+    }
+
+    /// `tailscale whois --json <ip>`: what this node knows about the peer
+    /// with that address, including the capabilities the peer holds
+    /// towards this node (`CapMap`).
+    pub fn whois(&self, ip: &str) -> anyhow::Result<serde_json::Value> {
+        let text = self
+            .container
+            .exec_ok(&["tailscale", "whois", "--json", ip])?;
+        serde_json::from_str(&text).context("parsing tailscale whois --json")
     }
 
     /// `tailscale dns status --json`: the DNS settings the client took

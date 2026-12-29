@@ -39,7 +39,7 @@ start() {
         -v "$name:/var/lib/rustscale" \
         "$image" >/dev/null
     local port
-    port=$(docker port "$name" 8080/tcp | sed -n '1s/.*://p')
+    port=$(docker port "$name" 8080/tcp | head -n1 | sed 's/.*://')
     for _ in $(seq 1 50); do
         if [ "$(curl -fsS "http://127.0.0.1:$port/health" 2>/dev/null)" = ok ]; then
             return 0
@@ -70,9 +70,8 @@ docker rm "$name" >/dev/null
 
 echo "== its state survives a restart"
 start
-# Read whole before it is searched: a search that stops at the first match
-# closes the pipe on a command that is still writing, which fails it.
-users=$(docker exec "$name" rustscale --output json users list)
-grep -q '"smoke"' <<<"$users"
+# Not `grep -q`: it stops reading at the first match, and under pipefail
+# the listing then fails the script when it is still writing.
+docker exec "$name" rustscale --output json users list | grep '"smoke"' >/dev/null
 
 echo "ok"

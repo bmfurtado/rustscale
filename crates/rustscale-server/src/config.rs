@@ -22,6 +22,14 @@ pub struct Config {
     pub server_url: String,
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
+    /// Certificate chain (PEM) to serve HTTPS with on `listen_addr`. Set
+    /// together with `tls_key_path`; without them the server speaks plain
+    /// HTTP and needs a reverse proxy for TLS.
+    #[serde(default)]
+    pub tls_cert_path: Option<PathBuf>,
+    /// Private key (PEM) of the certificate in `tls_cert_path`.
+    #[serde(default)]
+    pub tls_key_path: Option<PathBuf>,
     /// The server's Noise private key. Created on first start. Clients pin
     /// the matching public key, so losing it forces every node to log in again.
     #[serde(default = "default_noise_key_path")]
@@ -59,19 +67,47 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
-    /// How long a node stays logged in after an interactive login, e.g.
-    /// `180d`; `0` means until it logs out. Nodes registered with a
-    /// pre-auth key never expire.
+    /// How long a node that belongs to a user stays logged in after it
+    /// joins, through a login or with a pre-auth key, e.g. `180d`; `0`
+    /// means until it logs out. Tagged nodes never expire.
     #[serde(default = "default_node_expiry")]
     pub expiry: Expiry,
+    #[serde(default)]
+    pub ephemeral: EphemeralConfig,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
             expiry: default_node_expiry(),
+            ephemeral: EphemeralConfig::default(),
         }
     }
+}
+
+/// Nodes registered with an ephemeral pre-auth key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EphemeralConfig {
+    /// How long an ephemeral node may stay disconnected before it is
+    /// removed, e.g. `30m`.
+    #[serde(
+        default = "default_ephemeral_inactivity_timeout",
+        deserialize_with = "duration"
+    )]
+    pub inactivity_timeout: Duration,
+}
+
+impl Default for EphemeralConfig {
+    fn default() -> Self {
+        Self {
+            inactivity_timeout: default_ephemeral_inactivity_timeout(),
+        }
+    }
+}
+
+fn default_ephemeral_inactivity_timeout() -> Duration {
+    rustscale_core::CoreConfig::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT
 }
 
 fn default_node_expiry() -> Expiry {
@@ -654,10 +690,22 @@ impl Config {
         config.dns.validate(&config.server_url)?;
         config.derp.validate()?;
         anyhow::ensure!(
+            config.tls_cert_path.is_some() == config.tls_key_path.is_some(),
+            "tls_cert_path and tls_key_path must be set together"
+        );
+        anyhow::ensure!(
             !config.operation_timeout.is_zero(),
             "operation_timeout must be longer than 0"
         );
         Ok(config)
+    }
+
+    /// The certificate and key to serve HTTPS with, if configured.
+    pub fn tls(&self) -> Option<crate::tls::CertFiles> {
+        Some(crate::tls::CertFiles {
+            cert: self.tls_cert_path.clone()?,
+            key: self.tls_key_path.clone()?,
+        })
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -691,8 +739,32 @@ mod tests {
         assert!(cfg.derp.regions.is_empty());
         assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
         assert_eq!(cfg.node.expiry.0, Some(Duration::from_secs(180 * 86_400)));
+        assert_eq!(
+            cfg.node.ephemeral.inactivity_timeout,
+            Duration::from_secs(30 * 60)
+        );
         assert_eq!(cfg.oidc, None);
         assert_eq!(cfg.operation_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn ephemeral_inactivity_timeout_is_a_duration() {
+        let with = |value: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://rs.example.com\"\n\
+                 [node.ephemeral]\ninactivity_timeout = {value}"
+            ))
+        };
+        assert_eq!(
+            with("\"2m\"").unwrap().node.ephemeral.inactivity_timeout,
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            with("\"0s\"").unwrap().node.ephemeral.inactivity_timeout,
+            Duration::ZERO
+        );
+        assert!(with("\"soon\"").is_err());
+        assert!(with("30").is_err());
     }
 
     #[test]
@@ -1201,6 +1273,20 @@ mod tests {
         // A path only makes sense for a backend that has a file.
         assert!(with_store("backend = \"memory\"\npath = \"/data/rs.db\"").is_err());
         assert!(with_store("backend = \"postgres\"").is_err());
+    }
+
+    #[test]
+    fn tls_needs_both_the_certificate_and_the_key() {
+        let base = "server_url = \"https://x\"\n";
+        assert_eq!(Config::from_toml(base).unwrap().tls(), None);
+        for one in ["tls_cert_path = \"/c.pem\"", "tls_key_path = \"/k.pem\""] {
+            let err = Config::from_toml(&format!("{base}{one}\n")).unwrap_err();
+            assert!(err.to_string().contains("set together"), "{err}");
+        }
+        let both = format!("{base}tls_cert_path = \"/c.pem\"\ntls_key_path = \"/k.pem\"\n");
+        let tls = Config::from_toml(&both).unwrap().tls().unwrap();
+        assert_eq!(tls.cert, Path::new("/c.pem"));
+        assert_eq!(tls.key, Path::new("/k.pem"));
     }
 
     #[test]

@@ -291,9 +291,21 @@ pub struct DerpNode {
 pub struct FilterRule {
     #[serde(rename = "SrcIPs")]
     pub src_ips: Vec<String>,
+    /// Left out of a rule that grants capabilities, as Tailscale does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dst_ports: Vec<NetPortRange>,
     #[serde(rename = "IPProto", skip_serializing_if = "Vec::is_empty")]
     pub ip_proto: Vec<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cap_grant: Vec<CapGrant>,
+}
+
+/// Application capabilities the sources of a rule hold on `dsts`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CapGrant {
+    pub dsts: Vec<String>,
+    pub cap_map: rustscale_types::CapMap,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

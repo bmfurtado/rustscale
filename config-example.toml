@@ -4,9 +4,18 @@
 # URL clients use to reach this server: `tailscale up --login-server <url>`.
 server_url = "https://rustscale.example.com"
 
-# Address the control server listens on. rustscale does not terminate TLS
-# itself; put a reverse proxy that passes HTTP upgrades in front of it.
+# Address the control server listens on. It speaks plain HTTP, for a
+# reverse proxy that terminates TLS and passes HTTP upgrades, unless the
+# two options below are set.
 listen_addr = "0.0.0.0:8080"
+
+# Serve HTTPS on `listen_addr` with this certificate (PEM, the server's
+# certificate first, then any intermediates) and its private key (PEM).
+# Set both or neither. The files are read again every 10 seconds, so a
+# renewed certificate is served without a restart; if the new files cannot
+# be used, the previous certificate stays in use and the log says why.
+# tls_cert_path = "/etc/rustscale/tls/fullchain.pem"
+# tls_key_path = "/etc/rustscale/tls/privkey.pem"
 
 # The server's Noise private key, created on first start. Clients pin the
 # matching public key: if this file is lost, every node has to log in again.
@@ -76,11 +85,21 @@ backend = "sqlite"
 path = "/var/lib/rustscale/db.sqlite"
 
 [node]
-# How long a node stays logged in after an interactive login (OIDC, or an
-# administrator's `rustscale nodes register`). When it runs out the node is
-# cut off until its user logs in again. "0" disables expiry. Nodes
-# registered with a pre-auth key never expire.
+# How long a node stays logged in after it joins: through a login (OIDC, or
+# an administrator's `rustscale nodes register`) or with a pre-auth key.
+# When it runs out the node is cut off until someone logs in on it again,
+# or it joins again with a key. "0" disables expiry. Tagged nodes never
+# expire: give servers a tagged pre-auth key.
 expiry = "180d"
+
+[node.ephemeral]
+# How long a node registered with an ephemeral pre-auth key may stay
+# disconnected before it is removed: a whole number and s, m, h, d or w.
+# A node that reconnects in that time keeps its name and addresses. After
+# a restart of the server the time counts from the restart. A node that
+# has just registered, or was known when the server started, always gets
+# at least a minute to connect.
+inactivity_timeout = "30m"
 
 # Log in through an OpenID Connect provider. `tailscale up` without an auth
 # key then prints a URL where the user signs in. Register
