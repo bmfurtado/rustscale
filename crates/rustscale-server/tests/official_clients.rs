@@ -828,3 +828,53 @@ fn with_taildrop_turned_off_no_node_can_send_files() {
         .to_string();
     assert!(refused.contains("can't send to node-b"), "{refused}");
 }
+
+/// What Taildrop looks like to the clients of a server: two nodes of one
+/// user and one of another join, and each of the three reports whom it
+/// may send files to; then the first sends its user's other node a file.
+fn taildrop_as_clients_see_it(
+    net: &Network,
+    login_server: &str,
+    alice: &str,
+    bob: &str,
+) -> (Vec<Vec<String>>, String) {
+    let nodes: Vec<TailscaleNode> = ["node-a", "node-b", "node-c"]
+        .iter()
+        .map(|name| TailscaleNode::start(net, name).unwrap())
+        .collect();
+    for (node, key) in nodes.iter().zip([alice, alice, bob]) {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+    }
+    for node in &nodes {
+        node.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    }
+    let targets = nodes.iter().map(|n| n.file_targets().unwrap()).collect();
+    nodes[0].send_file("hello.txt", "hello", "node-b").unwrap();
+    (targets, nodes[1].receive_file("hello.txt").unwrap())
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn taildrop_looks_the_same_to_clients_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let ours = taildrop_as_clients_see_it(&net, &server.login_server(), &alice, &bob);
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let alice = hs
+        .create_auth_key(hs.create_user("alice").unwrap())
+        .unwrap();
+    let bob = hs.create_auth_key(hs.create_user("bob").unwrap()).unwrap();
+    let theirs = taildrop_as_clients_see_it(&net, &hs.login_server(), &alice, &bob);
+
+    assert_eq!(ours, theirs);
+    let only = |name: &str| vec![name.to_owned()];
+    assert_eq!(ours.0, [only("node-b"), only("node-a"), Vec::new()]);
+    assert_eq!(ours.1, "hello");
+}

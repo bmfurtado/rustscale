@@ -1,4 +1,4 @@
-# 0010: Tagged nodes belong to their tags, also to clients
+# 0013: Tagged nodes belong to their tags, also to clients
 
 Status: proposed (2026-12-29). Not yet discussed with the maintainer.
 
