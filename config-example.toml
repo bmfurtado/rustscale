@@ -58,6 +58,12 @@ base_domain = "rustscale.internal"
 # extra_records = [
 #     { name = "grafana.rustscale.internal", type = "A", value = "100.64.0.9" },
 # ]
+# The same records in a JSON file, instead of `extra_records`:
+#   [{"name": "grafana.rustscale.internal", "type": "A", "value": "100.64.0.9"}]
+# The file is read again every few seconds, and its changes reach clients
+# without a restart. While it is missing or cannot be used, the records
+# last read stay in force.
+# extra_records_path = "/etc/rustscale/extra-records.json"
 # Whether the global nameservers below replace the ones a device already
 # has (true, the default) or are used only by devices that have none.
 # override_local_dns = true

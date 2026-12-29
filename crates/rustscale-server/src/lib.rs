@@ -13,6 +13,7 @@ pub mod tailcfg;
 pub mod tls;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
@@ -119,6 +120,14 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         "loading the stored policy (replace it with `rustscale policy set` \
          using a version of rustscale that accepts it)",
     )?;
+    // Like any other setting, records that cannot be read at start stop
+    // the server; a file that goes bad later does not.
+    if let (Some(path), Some((text, records))) =
+        (&config.dns.extra_records_path, config.read_extra_records()?)
+    {
+        tailnet.set_extra_records(records);
+        follow_extra_records(tailnet.clone(), path.clone(), text);
+    }
     // Ephemeral nodes left over from before the restart get the same
     // time to come back as ones that disconnect now.
     tailnet
@@ -134,6 +143,55 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         });
     }
     Ok(tailnet)
+}
+
+/// How often the extra records file is read again.
+const EXTRA_RECORDS_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(2)
+};
+
+/// Read the extra records file again and again for as long as the
+/// process runs, and give the tailnet its records whenever its text is
+/// not `last` any more. A file that is missing or cannot be used leaves
+/// the records as they were: it may be in the middle of being replaced,
+/// and names that vanish for a moment break more than stale ones.
+fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: String) {
+    tokio::spawn(async move {
+        let mut unreadable = false;
+        loop {
+            tokio::time::sleep(EXTRA_RECORDS_INTERVAL).await;
+            let text = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => text,
+                Err(error) => {
+                    // Said once per failure, not on every reading.
+                    if !unreadable {
+                        tracing::warn!(path = %path.display(), %error,
+                            "cannot read the extra records file; keeping the last records");
+                    }
+                    unreadable = true;
+                    continue;
+                }
+            };
+            unreadable = false;
+            if text == last {
+                continue;
+            }
+            match config::extra_records_from_json(&text) {
+                Ok(records) => {
+                    let count = records.len();
+                    if tailnet.set_extra_records(records) {
+                        tracing::info!(path = %path.display(), count,
+                            "extra records file changed");
+                    }
+                }
+                Err(error) => tracing::warn!(path = %path.display(), %error,
+                    "the extra records file cannot be used; keeping the last records"),
+            }
+            last = text;
+        }
+    });
 }
 
 #[cfg(feature = "oidc")]

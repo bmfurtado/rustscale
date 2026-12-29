@@ -54,6 +54,9 @@ pub struct DnsSettings {
     pub split: BTreeMap<String, Vec<Resolver>>,
     /// Domains bare names are tried under, after the base domain.
     pub search_domains: Vec<String>,
+    /// The records clients answer themselves when the server starts;
+    /// [`Tailnet::set_extra_records`](crate::Tailnet::set_extra_records)
+    /// replaces them while it runs.
     pub extra_records: Vec<DnsRecord>,
 }
 
@@ -79,7 +82,12 @@ pub struct DnsConfig {
 }
 
 impl DnsConfig {
-    pub(crate) fn for_node(magic_dns: bool, base_domain: &str, settings: &DnsSettings) -> Self {
+    pub(crate) fn for_node(
+        magic_dns: bool,
+        base_domain: &str,
+        settings: &DnsSettings,
+        extra_records: &[DnsRecord],
+    ) -> Self {
         // The base domain only helps as a search domain where something
         // answers for it, and only MagicDNS answers for it.
         let mut search_domains = Vec::new();
@@ -103,7 +111,7 @@ impl DnsConfig {
             resolvers,
             fallback_resolvers,
             routes: settings.split.clone(),
-            extra_records: settings.extra_records.clone(),
+            extra_records: extra_records.to_vec(),
         }
     }
 }
@@ -206,7 +214,7 @@ mod tests {
                 addr: "100.64.0.9".parse().unwrap(),
             }],
         };
-        let sent = DnsConfig::for_node(true, "ts.example.com", &settings);
+        let sent = DnsConfig::for_node(true, "ts.example.com", &settings, &settings.extra_records);
         assert_eq!(sent.resolvers, settings.nameservers);
         assert_eq!(sent.fallback_resolvers, []);
         assert_eq!(sent.routes, settings.split);
@@ -215,7 +223,7 @@ mod tests {
         assert_eq!(sent.search_domains, ["ts.example.com", "corp.example.com"]);
 
         settings.override_local_dns = false;
-        let sent = DnsConfig::for_node(false, "ts.example.com", &settings);
+        let sent = DnsConfig::for_node(false, "ts.example.com", &settings, &settings.extra_records);
         assert_eq!(sent.resolvers, []);
         assert_eq!(sent.fallback_resolvers, settings.nameservers);
         // Without MagicDNS the base domain is a search domain only if

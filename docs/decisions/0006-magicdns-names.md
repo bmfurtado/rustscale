@@ -59,6 +59,18 @@ rustscale is stricter than Headscale:
   since names do not move on their own; the administrator who adds
   such a record renames the device or picks another name.
 
+Extra records may instead come from a JSON file in Headscale's format
+(`extra_records_path`), whose changes reach clients without a restart.
+The server reads the file again every two seconds rather than asking
+the operating system to watch it: that needs no further dependency and
+behaves the same on every platform and file system, at the price of a
+delay nobody maintaining DNS records will notice. The records are held
+by the core (`Tailnet::set_extra_records`), not by the file reader, so
+that the API and zones can change them the same way. A file that is
+missing or cannot be used keeps the last records in force, since it may
+be halfway through being replaced; at start it stops the server like
+any other bad setting.
+
 The global nameservers replace a device's own unless
 `override_local_dns = false`, as in Headscale. The base domain stays the
 first search domain.
@@ -66,9 +78,8 @@ first search domain.
 ## Not decided here
 
 Renaming a node from the CLI (#14), which needs a rule for when an
-administrator's name stops following the device. Extra records that
-change without a restart (#47), and whether NextDNS is told which device
-is asking (#48).
+administrator's name stops following the device. Whether NextDNS is
+told which device is asking (#48).
 
 ## Room for zones
 

@@ -557,6 +557,81 @@ async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records
 }
 
 #[tokio::test]
+async fn clients_follow_an_extra_records_file_as_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.json");
+    let record = |addr: &str| json!([{"name": "grafana.example.com", "type": "A", "value": addr}]);
+    std::fs::write(&path, record("100.64.0.9").to_string()).unwrap();
+    let server = server_with(&format!("[dns]\nextra_records_path = {path:?}")).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut stream = a.map_stream(1, "").await;
+    let sent = |addr: &str| json!([{"Name": "grafana.example.com", "Type": "A", "Value": addr}]);
+    let first = stream.next().await.unwrap();
+    assert_eq!(first["DNSConfig"]["ExtraRecords"], sent("100.64.0.9"));
+
+    // The file is rewritten: the open stream gets the new record.
+    std::fs::write(&path, record("100.64.0.10").to_string()).unwrap();
+    stream
+        .until("the changed record", |m| {
+            m["DNSConfig"]["ExtraRecords"] == sent("100.64.0.10")
+        })
+        .await;
+
+    // A file that cannot be used, or is gone, takes no record away.
+    let records = || server.state.tailnet.extra_records();
+    let kept = records();
+    for unusable in [Some("[{\"name\": \"grafana.exam"), Some(""), None] {
+        match unusable {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        tokio::time::sleep(crate::EXTRA_RECORDS_INTERVAL * 6).await;
+        assert_eq!(records(), kept, "{unusable:?}");
+    }
+
+    // Once it can be read again its records are used, an empty list too.
+    std::fs::write(&path, "[]").unwrap();
+    stream
+        .until("no records", |m| {
+            m["DNSConfig"].get("ExtraRecords").is_none()
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_extra_records_file_that_cannot_be_used_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.json");
+    let start = || async {
+        let config = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[dns]\nextra_records_path = {path:?}\n\
+             [derp]\nurls = []\n[store]\nbackend = \"memory\""
+        ))
+        .unwrap();
+        build_tailnet(&config).await.map(drop)
+    };
+    let err = start().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("reading dns.extra_records_path"),
+        "{err:#}"
+    );
+    std::fs::write(
+        &path,
+        r#"[{"name": "a.example.com", "type": "TXT", "value": "100.64.0.9"}]"#,
+    )
+    .unwrap();
+    let err = start().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("only answer A and AAAA"),
+        "{err:#}"
+    );
+    std::fs::write(&path, "[]").unwrap();
+    start().await.unwrap();
+}
+
+#[tokio::test]
 async fn nameservers_that_do_not_override_are_sent_as_fallbacks() {
     let dns = "[dns]\nmagic_dns = false\noverride_local_dns = false\n\
                [dns.nameservers]\nglobal = [\"9.9.9.9\"]";
