@@ -3,10 +3,59 @@
 //! Everything that decides what a node is called in DNS lives here, so
 //! that the naming scheme can change in one place (#33).
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::IpAddr;
+
 use rustscale_types::{Node, NodeId};
 
 /// The longest DNS label.
 const MAX_LABEL: usize = 63;
+
+/// A DNS server clients are told to send queries to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Resolver {
+    /// Plain DNS on port 53 of this address.
+    Ip(IpAddr),
+    /// DNS over HTTPS at this `https://` URL.
+    Https(String),
+}
+
+impl fmt::Display for Resolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(ip) => ip.fmt(f),
+            Self::Https(url) => url.fmt(f),
+        }
+    }
+}
+
+/// An address record clients answer themselves, next to the names of
+/// their peers: an A record for an IPv4 address, an AAAA record for an
+/// IPv6 one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRecord {
+    /// The full name, lowercase and without a trailing dot.
+    pub name: String,
+    pub addr: IpAddr,
+}
+
+/// The DNS settings of the tailnet beyond node names, the same for every
+/// node. Domains are lowercase and carry no trailing dot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsSettings {
+    /// Resolvers for every name no other rule covers.
+    pub nameservers: Vec<Resolver>,
+    /// Whether `nameservers` replace the resolvers a device already has
+    /// (from its network or its user), or are only used by devices that
+    /// have none.
+    pub override_local_dns: bool,
+    /// Resolvers for the names under one domain (split DNS).
+    pub split: BTreeMap<String, Vec<Resolver>>,
+    /// Domains bare names are tried under, after the base domain.
+    pub search_domains: Vec<String>,
+    pub extra_records: Vec<DnsRecord>,
+}
 
 /// The DNS settings one node is sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -19,19 +68,42 @@ pub struct DnsConfig {
     /// Domains the client tries a bare name under, most preferred first,
     /// without trailing dots.
     pub search_domains: Vec<String>,
+    /// Resolvers the client uses instead of the device's own.
+    pub resolvers: Vec<Resolver>,
+    /// Resolvers the client uses only where the device has none.
+    pub fallback_resolvers: Vec<Resolver>,
+    /// Domains whose names are looked up at particular resolvers.
+    pub routes: BTreeMap<String, Vec<Resolver>>,
+    /// Records the client answers itself.
+    pub extra_records: Vec<DnsRecord>,
 }
 
 impl DnsConfig {
-    pub(crate) fn for_node(magic_dns: bool, base_domain: &str) -> Self {
+    pub(crate) fn for_node(magic_dns: bool, base_domain: &str, settings: &DnsSettings) -> Self {
+        // The base domain only helps as a search domain where something
+        // answers for it, and only MagicDNS answers for it.
+        let mut search_domains = Vec::new();
+        let base = magic_dns.then(|| base_domain.to_owned());
+        for domain in base
+            .into_iter()
+            .chain(settings.search_domains.iter().cloned())
+        {
+            if !search_domains.contains(&domain) {
+                search_domains.push(domain);
+            }
+        }
+        let (resolvers, fallback_resolvers) = if settings.override_local_dns {
+            (settings.nameservers.clone(), Vec::new())
+        } else {
+            (Vec::new(), settings.nameservers.clone())
+        };
         Self {
             magic_dns,
-            // The search domain only helps where something answers for
-            // it, and only MagicDNS answers for the base domain.
-            search_domains: if magic_dns {
-                vec![base_domain.to_owned()]
-            } else {
-                Vec::new()
-            },
+            search_domains,
+            resolvers,
+            fallback_resolvers,
+            routes: settings.split.clone(),
+            extra_records: settings.extra_records.clone(),
         }
     }
 }
@@ -92,6 +164,41 @@ pub(crate) fn given_name_for(hostname: &str, own: Option<&Node>, nodes: &[Node])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nameservers_override_local_dns_or_stand_in_for_it() {
+        let ip = |s: &str| Resolver::Ip(s.parse().unwrap());
+        let mut settings = DnsSettings {
+            nameservers: vec![
+                ip("9.9.9.9"),
+                Resolver::Https("https://dns.example/q".into()),
+            ],
+            override_local_dns: true,
+            split: BTreeMap::from([("corp.example.com".to_owned(), vec![ip("10.0.0.53")])]),
+            search_domains: vec!["corp.example.com".into(), "ts.example.com".into()],
+            extra_records: vec![DnsRecord {
+                name: "grafana.ts.example.com".into(),
+                addr: "100.64.0.9".parse().unwrap(),
+            }],
+        };
+        let sent = DnsConfig::for_node(true, "ts.example.com", &settings);
+        assert_eq!(sent.resolvers, settings.nameservers);
+        assert_eq!(sent.fallback_resolvers, []);
+        assert_eq!(sent.routes, settings.split);
+        assert_eq!(sent.extra_records, settings.extra_records);
+        // The base domain comes first and is not repeated.
+        assert_eq!(sent.search_domains, ["ts.example.com", "corp.example.com"]);
+
+        settings.override_local_dns = false;
+        let sent = DnsConfig::for_node(false, "ts.example.com", &settings);
+        assert_eq!(sent.resolvers, []);
+        assert_eq!(sent.fallback_resolvers, settings.nameservers);
+        // Without MagicDNS the base domain is a search domain only if
+        // the administrator lists it.
+        assert_eq!(sent.search_domains, ["corp.example.com", "ts.example.com"]);
+        assert_eq!(sent.routes, settings.split);
+        assert_eq!(sent.extra_records, settings.extra_records);
+    }
 
     #[test]
     fn hostnames_become_dns_labels() {

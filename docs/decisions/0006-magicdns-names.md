@@ -26,11 +26,39 @@ Status: proposed (2026-12-25).
   `server_url` inside it could not be looked up by its own nodes. The
   config is refused, as Headscale refuses it.
 
+## Nameservers, search domains and extra records
+
+Added with #34. The settings and their names are Headscale's
+(`[dns.nameservers] global` and `split`, `override_local_dns`,
+`search_domains`, `extra_records`), and official clients report
+identical DNS settings under both servers
+(`clients_report_the_same_nameservers_and_records_as_under_headscale`).
+The server still runs no DNS server: clients forward queries to the
+nameservers they are given and answer extra records themselves. Where
+rustscale is stricter than Headscale:
+
+- **A setting clients could not use stops the server from starting.**
+  Headscale skips a nameserver it cannot read, with a warning. Here a
+  nameserver that is neither an IP address nor an `https://` URL, a
+  record that is not an address, and a name that is not a domain name
+  are each refused.
+- **The base domain cannot be given to a nameserver while MagicDNS is
+  on.** Clients answer for it themselves.
+- **A split domain needs at least one nameserver.** To clients a domain
+  with none means "answer this one yourself", which is how zones would
+  be announced (below), so the config does not get to say it by
+  accident.
+
+The global nameservers replace a device's own unless
+`override_local_dns = false`, as in Headscale. The base domain stays the
+first search domain.
+
 ## Not decided here
 
-Global and split nameservers, extra search domains and extra records
-(#34), and renaming a node from the CLI (#14), which needs a rule for
-when an administrator's name stops following the device.
+Renaming a node from the CLI (#14), which needs a rule for when an
+administrator's name stops following the device. Extra records that
+change without a restart (#47), and whether NextDNS is told which device
+is asking (#48).
 
 ## Room for zones
 
@@ -45,5 +73,7 @@ zones later require uniqueness per zone or overall.
 Official clients appear able to support zones unmodified: they answer
 for a peer by its full name whatever it is, and although a client takes
 over only the suffix of its own name, the server can name further
-suffixes for it to answer in `DNSConfig.Routes`. #33 has the details and
+suffixes for it to answer in `DNSConfig.Routes`. The core already builds
+the DNS settings per node (`DnsConfig::for_node`), with the routes as a
+map zones can add to. #33 has the details and
 the open questions; it needs its own decision note before code.

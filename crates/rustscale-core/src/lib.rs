@@ -25,7 +25,7 @@ use rustscale_plugin_api::{
 use rustscale_types::{DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId};
 use tokio::sync::watch;
 
-pub use dns::DnsConfig;
+pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use netmap::NetMap;
 pub use pending::PendingRegistration;
 use pending::{Pending, Wait};
@@ -74,6 +74,8 @@ pub struct CoreConfig {
     pub node_expiry: Option<Duration>,
     /// Whether clients are told to resolve node names themselves (MagicDNS).
     pub magic_dns: bool,
+    /// Nameservers, search domains and records clients are sent.
+    pub dns: DnsSettings,
     /// How long an operation may take from its start to the point where
     /// it commits. One that takes longer is abandoned, which undoes what
     /// it wrote, so that a stuck operation cannot keep the store's
@@ -96,6 +98,7 @@ impl Default for CoreConfig {
             base_domain: "rustscale.internal".into(),
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
             magic_dns: true,
+            dns: DnsSettings::default(),
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
         }
     }
