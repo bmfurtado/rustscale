@@ -1,4 +1,4 @@
-# 0009: Tailscale SSH rules
+# 0010: Tailscale SSH rules
 
 Status: proposed (2026-12-29).
 
