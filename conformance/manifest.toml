@@ -406,7 +406,18 @@ id = "policy.grants"
 area = "policy"
 source = "headscale"
 description = "Grants syntax"
-status = "planned"
+# `ip` and `app` grants are enforced, including the paired capabilities
+# for Taildrive and peer relays. `via` is compiled and checked against
+# Tailscale's captures but gives no access until nodes have routes (#19,
+# #60).
+status = "partial"
+tests = [
+    "rustscale-policy::grant_packet_filters_match_tailscale",
+    "rustscale-policy::grant_peer_visibility_matches_tailscale",
+    "rustscale-policy::grant_policies_tailscale_rejects_are_rejected_with_its_message",
+    "rustscale-server::a_rule_granting_capabilities_is_written_as_tailscale_writes_it",
+    "rustscale-server::grants_open_ports_and_hand_out_capabilities",
+]
 
 [[feature]]
 id = "policy.tags"

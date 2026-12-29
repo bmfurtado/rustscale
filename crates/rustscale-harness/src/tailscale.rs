@@ -248,6 +248,16 @@ impl TailscaleNode {
         serde_json::from_str(&text).context("parsing tailscale status --json")
     }
 
+    /// `tailscale whois --json <ip>`: what this node knows about the peer
+    /// with that address, including the capabilities the peer holds
+    /// towards this node (`CapMap`).
+    pub fn whois(&self, ip: &str) -> anyhow::Result<serde_json::Value> {
+        let text = self
+            .container
+            .exec_ok(&["tailscale", "whois", "--json", ip])?;
+        serde_json::from_str(&text).context("parsing tailscale whois --json")
+    }
+
     /// `tailscale dns status --json`: the DNS settings the client took
     /// from the control server.
     pub fn dns_status(&self) -> anyhow::Result<serde_json::Value> {
