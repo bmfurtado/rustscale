@@ -123,11 +123,6 @@ impl Container {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    /// Attach the container to another network as well.
-    pub fn join_network(&self, net: &Network) -> anyhow::Result<()> {
-        docker(["network", "connect", net.name(), &self.name]).map(drop)
-    }
-
     /// The container's IPv4 address on `net`.
     pub fn ip_on(&self, net: &Network) -> anyhow::Result<String> {
         let format = format!(

@@ -28,7 +28,7 @@ use rustscale_types::{
 };
 use tokio::sync::watch;
 
-pub use dns::DnsConfig;
+pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use netmap::NetMap;
 pub use pending::PendingRegistration;
 use pending::{Pending, Wait};
@@ -77,6 +77,8 @@ pub struct CoreConfig {
     pub node_expiry: Option<Duration>,
     /// Whether clients are told to resolve node names themselves (MagicDNS).
     pub magic_dns: bool,
+    /// Nameservers, search domains and records clients are sent.
+    pub dns: DnsSettings,
     /// Whether clients may upload their logs to Tailscale's log server.
     /// Clients do so unless the control server tells them not to.
     pub client_log_upload: bool,
@@ -102,6 +104,7 @@ impl Default for CoreConfig {
             base_domain: "rustscale.internal".into(),
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
             magic_dns: true,
+            dns: DnsSettings::default(),
             client_log_upload: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
         }
@@ -306,6 +309,12 @@ impl Tailnet {
 
     fn store(&self) -> &dyn Store {
         &*self.plugins.store
+    }
+
+    /// Names no node is given, because an extra DNS record has them.
+    fn reserved_names(&self) -> Vec<String> {
+        let config = &self.inner.config;
+        dns::reserved_names(&config.dns.extra_records, &config.base_domain)
     }
 
     /// Wake every map stream so it recomputes its netmap.
@@ -640,7 +649,8 @@ impl Tailnet {
             Some(mut node) => {
                 // TODO(#26): Headscale creates a second node when the
                 // login is for a different user than the node's owner.
-                node.given_name = dns::given_name_for(&hostname, Some(&node), &taken);
+                node.given_name =
+                    dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
                 node.user = grant.user;
                 node.tags = grant.tags;
                 node.ephemeral = grant.ephemeral;
@@ -661,7 +671,12 @@ impl Tailnet {
                 store
                     .create_node(NewNode {
                         user: grant.user,
-                        given_name: dns::given_name_for(&hostname, None, &taken),
+                        given_name: dns::given_name_for(
+                            &hostname,
+                            None,
+                            &taken,
+                            &self.reserved_names(),
+                        ),
                         hostname,
                         machine_key,
                         node_key,
@@ -887,7 +902,8 @@ impl Tailnet {
                 && hostname != current.hostname
             {
                 let taken = tx.list_nodes().await?;
-                current.given_name = dns::given_name_for(&hostname, Some(&current), &taken);
+                current.given_name =
+                    dns::given_name_for(&hostname, Some(&current), &taken, &self.reserved_names());
                 current.hostname = hostname;
                 tracing::info!(node = node.0, name = %current.given_name, "node renamed");
             }

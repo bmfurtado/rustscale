@@ -478,16 +478,43 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
                 profile_pic_url: u.profile_pic_url.clone().unwrap_or_default(),
             })
             .collect(),
-        dns_config: Some(tailcfg::DnsConfig {
-            domains: netmap.dns.search_domains.clone(),
-            proxied: netmap.dns.magic_dns,
-        }),
+        dns_config: Some(dns_config(&netmap.dns)),
         control_time: Some(SystemTime::now()),
         // In every map, because a client forgets it when it restarts.
         debug: (!netmap.client_log_upload).then_some(tailcfg::Debug {
             disable_log_tail: true,
         }),
         ..Default::default()
+    }
+}
+
+fn dns_config(dns: &rustscale_core::DnsConfig) -> tailcfg::DnsConfig {
+    let resolvers = |list: &[rustscale_core::Resolver]| {
+        list.iter()
+            .map(|r| tailcfg::Resolver {
+                addr: r.to_string(),
+            })
+            .collect::<Vec<_>>()
+    };
+    tailcfg::DnsConfig {
+        domains: dns.search_domains.clone(),
+        proxied: dns.magic_dns,
+        resolvers: resolvers(&dns.resolvers),
+        fallback_resolvers: resolvers(&dns.fallback_resolvers),
+        routes: dns
+            .routes
+            .iter()
+            .map(|(domain, list)| (domain.clone(), resolvers(list)))
+            .collect(),
+        extra_records: dns
+            .extra_records
+            .iter()
+            .map(|record| tailcfg::DnsRecord {
+                name: record.name.clone(),
+                kind: if record.addr.is_ipv4() { "A" } else { "AAAA" },
+                value: record.addr.to_string(),
+            })
+            .collect(),
     }
 }
 

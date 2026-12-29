@@ -200,6 +200,39 @@ pub struct DnsConfig {
     /// Turns MagicDNS on, despite the name.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub proxied: bool,
+    /// Resolvers used instead of the device's own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resolvers: Vec<Resolver>,
+    /// Resolvers used only where the device has none of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fallback_resolvers: Vec<Resolver>,
+    /// Resolvers per domain suffix, without trailing dots (split DNS).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<String, Vec<Resolver>>,
+    /// Records the client answers itself.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_records: Vec<DnsRecord>,
+}
+
+/// `dnstype.Resolver`: an IP address for plain DNS, or an `https://` URL
+/// for DNS over HTTPS.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Resolver {
+    pub addr: String,
+}
+
+/// `tailcfg.DNSRecord`.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DnsRecord {
+    /// The full name, without a trailing dot.
+    pub name: String,
+    /// `A` or `AAAA`.
+    #[serde(rename = "Type")]
+    pub kind: &'static str,
+    /// The address, as text.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

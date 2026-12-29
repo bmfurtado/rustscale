@@ -33,10 +33,26 @@ impl TailscaleNode {
     /// Like [`start`](Self::start), with extra `NAME=value` environment
     /// variables for `tailscaled`.
     pub fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
+        Self::start_on(&[net], hostname, env)
+    }
+
+    /// Like [`start`](Self::start), on every network of `nets` from the
+    /// moment `tailscaled` starts. A network joined later would change
+    /// the client's default route under it; the client then drops its
+    /// connection to the control server and, having just used the Noise
+    /// port, redials on port 443 only, where a test server does not
+    /// listen.
+    pub fn start_on_networks(nets: &[&Network], hostname: &str) -> anyhow::Result<Self> {
+        Self::start_on(nets, hostname, &[])
+    }
+
+    fn start_on(nets: &[&Network], hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
-        let mut args = vec![
-            "--network",
-            net.name(),
+        let mut args = Vec::new();
+        for net in nets {
+            args.extend_from_slice(&["--network", net.name()]);
+        }
+        args.extend_from_slice(&[
             "--hostname",
             hostname,
             // Lets the client reach a control server running on the host.
@@ -44,7 +60,7 @@ impl TailscaleNode {
             // Test relays speak DERP over plain HTTP.
             "--env",
             "TS_DEBUG_USE_DERP_HTTP=true",
-        ];
+        ]);
         for var in env {
             args.extend_from_slice(&["--env", var]);
         }
