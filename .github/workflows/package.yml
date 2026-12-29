@@ -71,9 +71,12 @@ jobs:
             ${{ steps.version.outputs.version }} ${{ matrix.arch }} dist
       - name: Check that the package works under systemd
         run: |
-          # The same build under a higher version, to upgrade to.
+          # The same build under a higher version and with a changed
+          # example config, to upgrade to.
+          { cat config-example.toml; echo "# changed"; } > changed-config.toml
           packaging/deb/build.sh out/rustscale \
-            ${{ steps.version.outputs.version }}+upgrade ${{ matrix.arch }} upgrade
+            ${{ steps.version.outputs.version }}+upgrade ${{ matrix.arch }} upgrade \
+            changed-config.toml
           sudo packaging/deb/test-install.sh dist/rustscale_*.deb upgrade/rustscale_*.deb
       - name: Pack the archive
         run: |

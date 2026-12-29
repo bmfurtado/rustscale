@@ -3,15 +3,19 @@
 # example config. The binary is statically linked, so the package fits
 # every Debian and Ubuntu release that runs systemd.
 #
-#   packaging/deb/build.sh <binary> <version> <amd64|arm64> <output dir>
+#   packaging/deb/build.sh <binary> <version> <amd64|arm64> <output dir> [config]
+#
+# The config the package ships is config-example.toml, unless another file
+# is named: the package test uses that to upgrade to a changed one.
 set -euo pipefail
 
-binary=${1:?usage: build.sh <binary> <version> <arch> <output dir>}
+binary=${1:?usage: build.sh <binary> <version> <arch> <output dir> [config]}
 version=${2:?}
 arch=${3:?}
 out=${4:?}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+config=${5:-$root/config-example.toml}
 
 # In Debian's ordering `1.0-rc.1` is newer than `1.0`; `1.0~rc.1` is older.
 deb_version=${version/-/\~}
@@ -21,7 +25,7 @@ trap 'rm -rf "$pkg"' EXIT
 chmod 0755 "$pkg"
 
 install -D -m 0755 "$binary" "$pkg/usr/bin/rustscale"
-install -D -m 0644 "$root/config-example.toml" "$pkg/etc/rustscale/config.toml"
+install -D -m 0644 "$config" "$pkg/etc/rustscale/config.toml"
 install -D -m 0644 "$root/LICENSE" "$pkg/usr/share/doc/rustscale/copyright"
 install -D -m 0644 "$root/docs/install.md" "$pkg/usr/share/doc/rustscale/install.md"
 

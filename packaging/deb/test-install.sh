@@ -3,12 +3,14 @@
 # docs/install.md says: the server is enabled but waits for its config,
 # starts under systemd with the unit's confinement, takes admin commands,
 # is restarted by an upgrade, stops cleanly, keeps its state, comes back
-# after a removal, and is purged without losing its state.
+# after a removal, is purged without losing its state, and that its config
+# stays unreadable to other users when an upgrade replaces it.
 #
 # Changes the machine it runs on: meant for a throwaway one, such as a CI
 # runner. Needs root and a running systemd.
 #
-# The second package is the same build under a higher version, to upgrade to.
+# The second package is the same build under a higher version and with a
+# changed example config, to upgrade to.
 #
 #   sudo packaging/deb/test-install.sh <package.deb> <newer-package.deb>
 set -Eeuo pipefail
@@ -66,7 +68,9 @@ rustscale preauthkeys create --user smoke >/dev/null
 
 echo "== an upgrade restarts the running server and keeps its config"
 before=$(systemctl show rustscale --property=MainPID --value)
-dpkg -i "$newer"
+# The config was edited and the newer package brings a changed one, so dpkg
+# asks which to keep; this answers with its default, the edited one.
+dpkg -i --force-confold "$newer"
 systemctl is-active --quiet rustscale
 after=$(systemctl show rustscale --property=MainPID --value)
 if [ "$after" = "$before" ]; then
@@ -117,5 +121,15 @@ if systemctl is-active --quiet rustscale; then
 fi
 test ! -e /usr/bin/rustscale
 test -f /var/lib/rustscale/db.sqlite
+
+echo "== an upgrade that replaces an untouched config keeps it from other users"
+dpkg -i "$deb"
+dpkg -i "$newer"
+if cmp -s /etc/rustscale/config.toml <(dpkg-deb --fsys-tarfile "$deb" | tar -xO ./etc/rustscale/config.toml); then
+    echo "the upgrade did not bring its changed config, so this checked nothing" >&2
+    false
+fi
+test "$(stat -c '%U:%G %a' /etc/rustscale/config.toml)" = "root:rustscale 640"
+dpkg --purge rustscale
 
 echo "ok"
