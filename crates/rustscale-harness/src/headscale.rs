@@ -129,6 +129,7 @@ impl Headscale {
             PLAIN_DNS,
             &format!("node:\n  expiry: {expiry}\n"),
             &[],
+            None,
         )
     }
 
