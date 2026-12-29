@@ -1,6 +1,6 @@
 //! What one node is told: itself, its peers, the filter and the DERP map.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
@@ -53,41 +53,56 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     };
 
     let now = ctx.now();
-    let mut serving = tailnet.serving(nodes, now);
+    let routers = tailnet.routers(nodes, now);
+    // What the node serves itself is its own; of its peers' routes it is
+    // told what the policy gives it.
+    let own = routers
+        .iter()
+        .find(|router| router.node == id && !router.serving.is_empty())
+        .map(|router| (id, router.serving.clone()));
+    let mut serving: BTreeMap<NodeId, Vec<IpNet>>;
     let (visible, filter) = match &tailnet.plugins.policy {
         Some(policy) => {
             let view = TailnetView {
                 users: all_users,
                 nodes,
             };
-            // Of the routes peers serve, the node is told only of those
-            // the policy lets it use. What it serves itself is its own.
-            let offered: BTreeSet<IpNet> = serving
-                .iter()
-                .filter(|(served_by, _)| **served_by != id)
-                .flat_map(|(_, routes)| routes.iter().copied())
-                .collect();
-            if !offered.is_empty() {
-                let offered: Vec<IpNet> = offered.into_iter().collect();
-                let usable = policy.usable_routes(&ctx, view, id, &offered)?;
-                for (served_by, routes) in &mut serving {
-                    if *served_by != id {
-                        routes.retain(|route| usable.contains(route));
-                    }
-                }
+            serving = if routers.iter().any(|router| router.node != id) {
+                policy.peer_routes(&ctx, view, id, &routers)?
+            } else {
+                BTreeMap::new()
+            };
+            // Whatever an engine answers, a node is told of a route only
+            // on a router able to carry it now.
+            for (peer, routes) in &mut serving {
+                let router = routers.iter().find(|router| router.node == *peer);
+                routes.retain(|route| {
+                    router.is_some_and(|router| {
+                        router.serving.contains(route) || router.standby.contains(route)
+                    })
+                });
             }
+            serving.remove(&id);
             (
                 policy.visible_peers(&ctx, view, id)?,
                 policy.filter_for(&ctx, view, id)?,
             )
         }
-        None => (
-            nodes.iter().map(|n| n.id).filter(|p| *p != id).collect(),
-            // With no policy engine configured every node may reach every
-            // other, matching Headscale's behaviour without a policy file.
-            vec![FilterRule::allow_all()],
-        ),
+        None => {
+            serving = routers
+                .iter()
+                .filter(|router| router.node != id && !router.serving.is_empty())
+                .map(|router| (router.node, router.serving.clone()))
+                .collect();
+            (
+                nodes.iter().map(|n| n.id).filter(|p| *p != id).collect(),
+                // With no policy engine configured every node may reach every
+                // other, matching Headscale's behaviour without a policy file.
+                vec![FilterRule::allow_all()],
+            )
+        }
     };
+    serving.extend(own);
 
     // A node whose key expired is cut off until it logs in again: it is
     // told about nobody, and nobody is told about it.

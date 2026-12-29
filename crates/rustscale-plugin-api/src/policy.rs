@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rustscale_types::{FilterRule, IpNet, Node, NodeId, User};
 
@@ -9,6 +9,17 @@ use crate::{Ctx, PluginResult};
 pub struct TailnetView<'a> {
     pub users: &'a [User],
     pub nodes: &'a [Node],
+}
+
+/// What a router can hand to its peers now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouterRoutes {
+    pub node: NodeId,
+    /// The subnet routes it was chosen to serve, and its exit routes.
+    pub serving: Vec<IpNet>,
+    /// The subnet routes it could serve as well as the router chosen
+    /// for them, which is another node.
+    pub standby: Vec<IpNet>,
 }
 
 /// Turns the tailnet policy (ACLs, grants, tags, SSH rules) into what each
@@ -63,18 +74,25 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
-    /// Which of `routes`, each served by some peer of `node`, the node
-    /// is to be told of. A route it is not told of is left out of the
-    /// peer's `AllowedIPs`, so the node never sends that way. An engine
-    /// that keeps no route back keeps the default.
-    fn usable_routes(
+    /// The routes `node` is told each of its peers carries, given what
+    /// every router can hand out now. A route it is not told of is left
+    /// out of the peer's `AllowedIPs`, so the node never sends that way.
+    /// A policy can also send a node to a router standing by for a
+    /// route, by telling it of the route there and not on the router
+    /// serving it for everyone else. An engine that tells every node
+    /// what each router serves keeps the default.
+    fn peer_routes(
         &self,
         _ctx: &Ctx,
         _view: TailnetView<'_>,
-        _node: NodeId,
-        routes: &[IpNet],
-    ) -> PluginResult<Vec<IpNet>> {
-        Ok(routes.to_vec())
+        node: NodeId,
+        routers: &[RouterRoutes],
+    ) -> PluginResult<BTreeMap<NodeId, Vec<IpNet>>> {
+        Ok(routers
+            .iter()
+            .filter(|router| router.node != node && !router.serving.is_empty())
+            .map(|router| (router.node, router.serving.clone()))
+            .collect())
     }
 
     /// Which peers `node` should see in its netmap.

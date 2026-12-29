@@ -62,12 +62,35 @@ the places where it does not are listed under trade-offs.
   way, instead of sending it to a router that drops it. This is
   Headscale's rule, and it gives the routes Tailscale's service sent in
   the captures, apart from the overlapping-router captures Headscale
-  also leaves out of its comparison. The engine answers through a new
-  `PolicyEngine::usable_routes`, which defaults to keeping no route
+  also leaves out of its comparison. The engine answers through
+  `PolicyEngine::peer_routes`, which defaults to keeping no route
   back. The router itself is always told of everything it serves.
   The exit routes cover every address, so they go by another test: a
   device is told of an exit node only if a rule lets it send to the
   internet, and only of a node serving both exit routes.
+
+- **A grant with `via` gives its sources the route on the routers it
+  names.** The core tells the engine, for every router, the routes it
+  serves and those it stands by for, and the engine answers with the
+  routes a device is told of on each peer. For a source of a `via`
+  grant that is the route on a router carrying one of the grant's tags
+  and on no other: the one serving the route for everyone if it is
+  among them, otherwise the one with the lowest id, even while a router
+  without the tag serves the route for everyone else. A device that
+  another rule lets reach the route without `via` keeps to the router
+  serving it for everyone. Exit nodes are not chosen between: a source
+  is offered every exit node the grant names. This is Headscale's
+  `ViaRoutesForPeer`, and it gives the routes Tailscale's service sent
+  in all of the grant captures.
+
+  Two things differ from Headscale. A router that is not connected, or
+  whose key has run out, is nobody's way to a route here, steered or
+  not, where Headscale still hands a steered source the route on its
+  only named router while that router is away. And among several named
+  routers Headscale picks the one connected longest; the core keeps no
+  such record, so the lowest id is picked unless one of them already
+  serves the route. Whatever an engine answers, the core only passes
+  on a route on a router that can carry it now.
 
 ## Trade-offs
 

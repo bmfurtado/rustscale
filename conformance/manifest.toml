@@ -438,13 +438,15 @@ area = "policy"
 source = "headscale"
 description = "Grants syntax"
 # `ip` and `app` grants are enforced, including the paired capabilities
-# for Taildrive and peer relays. `via` is compiled and checked against
-# Tailscale's captures; sources are not yet steered to the routers a
-# grant names (#60).
+# for Taildrive and peer relays. `via` gives its sources their routes on
+# the routers it names, checked against Tailscale's captures.
 status = "partial"
 tests = [
     "rustscale-policy::grant_packet_filters_match_tailscale",
     "rustscale-policy::grant_peer_visibility_matches_tailscale",
+    "rustscale-policy::grants_steer_routes_to_the_routers_tailscale_steers_them_to",
+    "rustscale-core::the_policy_can_send_a_node_to_a_router_standing_by",
+    "rustscale-server::a_grant_sends_its_sources_through_the_routers_it_names",
     "rustscale-policy::grant_policies_tailscale_rejects_are_rejected_with_its_message",
     "rustscale-server::a_rule_granting_capabilities_is_written_as_tailscale_writes_it",
     "rustscale-server::grants_open_ports_and_hand_out_capabilities",
