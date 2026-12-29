@@ -607,8 +607,12 @@ impl Steer {
         }
     }
 
-    fn covers(&self, route: &IpNet) -> bool {
+    /// Whether the grant speaks of the subnet `route`: a destination
+    /// overlaps it, or it is a public subnet and the internet is a
+    /// destination.
+    fn covers(&self, route: &IpNet, internet: &IpSet) -> bool {
         self.destinations.iter().any(|dst| overlap(dst, route))
+            || (self.internet && internet.overlaps_net(*route))
     }
 
     fn goes_through(&self, tags: &BTreeSet<String>) -> bool {
@@ -792,9 +796,7 @@ impl Evaluation {
                 .iter()
                 .chain(&router.standby)
                 .filter(|route| !is_exit(route))
-                .filter(|route| {
-                    steer.covers(route) || (steer.internet && internet.overlaps_net(**route))
-                });
+                .filter(|route| steer.covers(route, internet));
             let to_internet = steer.internet
                 || steer
                     .destinations
@@ -824,7 +826,7 @@ impl Evaluation {
                 can_serve(other, &route)
                     && steered
                         .iter()
-                        .any(|steer| steer.covers(&route) && carries(steer, other.id))
+                        .any(|steer| steer.covers(&route, internet) && carries(steer, other.id))
             });
             let picked = candidates
                 .clone()
@@ -2262,6 +2264,25 @@ mod tests {
         assert_eq!(
             told(&evaluation, 2, &routers),
             vec![(3, both.clone()), (4, both)]
+        );
+
+        // A public subnet two named routers have is given on one of
+        // them, like any other subnet: here the one serving it.
+        let public = "8.8.8.0/24";
+        let nodes = [
+            node(1, 1, &[], &[]),
+            node(2, 1, &["tag:router"], &[public]),
+            node(3, 1, &["tag:router"], &[public]),
+        ];
+        let evaluation = evaluate_grants(
+            r#"{"src": ["alice@"], "dst": ["autogroup:internet"], "ip": ["*"], "via": ["tag:router"]}"#,
+            &users,
+            &nodes,
+        );
+        let routers = [router(2, &[], &[public]), router(3, &[public], &[])];
+        assert_eq!(
+            told(&evaluation, 1, &routers),
+            vec![(3, vec![public.to_owned()])]
         );
     }
 }
