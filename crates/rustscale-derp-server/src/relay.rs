@@ -237,7 +237,9 @@ pub struct Stats {
 pub struct Relay {
     key: RelayKey,
     admission: Arc<dyn Admission>,
-    clients: Mutex<HashMap<NodeKey, Arc<Client>>>,
+    /// The connections of each key, oldest first. The last one is the
+    /// one packets for the key go to.
+    clients: Mutex<HashMap<NodeKey, Vec<Arc<Client>>>>,
     next_conn: AtomicU64,
     counters: Counters,
 }
@@ -309,8 +311,12 @@ impl Relay {
         // A second connection with the same key takes over. The older one
         // is left to end by itself rather than closed: two machines that
         // share a key would otherwise throw each other out forever, each
-        // reconnecting as soon as it is dropped.
-        lock(&self.clients).insert(key, Arc::clone(&client));
+        // reconnecting as soon as it is dropped. It is kept, so that it
+        // gets the key's packets again if the newer one ends first.
+        lock(&self.clients)
+            .entry(key)
+            .or_default()
+            .push(Arc::clone(&client));
 
         let mut sent_to = HashSet::new();
         let error = tokio::select! {
@@ -479,7 +485,7 @@ impl Relay {
         sent_to: &mut HashSet<NodeKey>,
         not_here: &mut NotHereLimit,
     ) {
-        let destination = lock(&self.clients).get(&to).cloned();
+        let destination = active(&lock(&self.clients), &to);
         let disco = looks_like_disco(&data);
         let delivered = destination.is_some_and(|destination| {
             destination.deliver(Packet {
@@ -510,17 +516,19 @@ impl Relay {
         client.close();
         let peers: Vec<Arc<Client>> = {
             let mut clients = lock(&self.clients);
-            // A newer connection with this key may have taken over; the
-            // key is then still here and nobody is told it left.
-            match clients.get(&client.key) {
-                Some(current) if current.conn == client.conn => {
-                    clients.remove(&client.key);
-                }
-                _ => return,
+            // While another connection with this key remains, the key is
+            // still here and nobody is told it left.
+            let Some(connections) = clients.get_mut(&client.key) else {
+                return;
+            };
+            connections.retain(|other| other.conn != client.conn);
+            if !connections.is_empty() {
+                return;
             }
+            clients.remove(&client.key);
             sent_to
                 .iter()
-                .filter_map(|peer| clients.get(peer).cloned())
+                .filter_map(|peer| active(&clients, peer))
                 .collect()
         };
         // Peers that heard from this client can forget the way back.
@@ -528,6 +536,13 @@ impl Relay {
             peer.notify(Notice::PeerGone(client.key, PeerGone::Disconnected));
         }
     }
+}
+
+/// The connection that packets for `key` go to: its most recent one.
+fn active(clients: &HashMap<NodeKey, Vec<Arc<Client>>>, key: &NodeKey) -> Option<Arc<Client>> {
+    clients
+        .get(key)
+        .and_then(|connections| connections.last().cloned())
 }
 
 /// Write what is queued for `client` until the connection fails or the

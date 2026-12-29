@@ -353,6 +353,36 @@ async fn a_second_connection_with_the_same_key_takes_over() {
     assert!(!relay.is_connected(&node_key));
 }
 
+#[tokio::test]
+async fn an_older_connection_gets_the_keys_packets_again_when_the_newer_one_ends() {
+    let relay = relay();
+    let key = RelayKey::generate().unwrap();
+    let node_key = NodeKey::from_bytes(key.public());
+    let mut old = TestClient::connect_as(&relay, key.clone()).await;
+    let mut peer = TestClient::connect(&relay).await;
+
+    let mut new = TestClient::connect_as(&relay, key).await;
+    new.send(&peer.node_key(), b"from the new one").await;
+    assert!(matches!(peer.recv().await, Frame::Packet { .. }));
+    new.hang_up().await;
+
+    // The key is still connected, so the peer is not told it left, and
+    // its packets reach the connection that remains.
+    assert!(relay.is_connected(&node_key));
+    peer.send(&node_key, &disco(1)).await;
+    assert_eq!(
+        old.recv().await,
+        Frame::Packet {
+            from: peer.node_key(),
+            data: disco(1)
+        }
+    );
+    peer.settle().await;
+
+    old.hang_up().await;
+    assert!(!relay.is_connected(&node_key));
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_clients_get_keep_alives_and_pings_get_pongs() {
     let relay = relay();
