@@ -211,6 +211,97 @@ fn expired_and_deleted_keys_register_nothing_more() {
     assert!(out.contains("pong"), "{out}");
 }
 
+/// The login names `node` shows for itself and for its peers, sorted.
+fn login_names(node: &TailscaleNode) -> Vec<String> {
+    let status = node.status().unwrap();
+    let users = status["User"].as_object().cloned().unwrap_or_default();
+    let mut names: Vec<String> = users
+        .values()
+        .filter_map(|user| user["LoginName"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &server.create_auth_key("alice", &[]).unwrap());
+    join(&server, &b, &server.create_auth_key("bob", &[]).unwrap());
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    assert_eq!(a.account().unwrap().0, "alice");
+    assert_eq!(login_names(&b), ["alice", "bob"]);
+
+    // Connected clients learn the new name, the user's own and its peers.
+    let renamed = server
+        .admin(&["users", "rename", "--name", "alice", "--new-name", "alicia"])
+        .unwrap();
+    assert_eq!(renamed["name"], "alicia");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.account().unwrap().0 != "alicia" || login_names(&b) != ["alicia", "bob"] {
+        assert!(
+            Instant::now() < deadline,
+            "clients still show the old name: {:?} and {:?}",
+            a.account().unwrap(),
+            login_names(&b)
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let nodes = server.nodes().unwrap();
+    let owners: Vec<_> = nodes.iter().map(|n| n["user"].clone()).collect();
+    assert_eq!(owners, ["alicia", "bob"], "{nodes:?}");
+    let out = a.ping(&b.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
+
+    // Not without a yes, and not while the user has a node.
+    server.create_auth_key("bob", &["--reusable"]).unwrap();
+    let unconfirmed = server
+        .admin(&["users", "destroy", "--name", "bob"])
+        .unwrap_err();
+    assert!(
+        unconfirmed.to_string().contains("not confirmed"),
+        "{unconfirmed}"
+    );
+    let refused = server
+        .admin(&["users", "destroy", "--name", "bob", "--force"])
+        .unwrap_err();
+    assert!(refused.to_string().contains("1 node"), "{refused}");
+    assert_eq!(server.users().unwrap().len(), 2);
+    assert_eq!(login_names(&a), ["alicia", "bob"]);
+
+    let node_b = nodes.iter().find(|n| n["hostname"] == "node-b").unwrap();
+    server
+        .admin(&["nodes", "delete", &node_b["id"].to_string()])
+        .unwrap();
+    server
+        .admin(&["users", "destroy", "--name", "bob", "--force"])
+        .unwrap();
+    let users = server.users().unwrap();
+    let names: Vec<_> = users.iter().map(|u| u["name"].clone()).collect();
+    assert_eq!(names, ["alicia"], "{users:?}");
+    // Bob's key went with bob.
+    let keys = server.admin(&["preauthkeys", "list"]).unwrap();
+    let key_owners: Vec<_> = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| &k["user"])
+        .collect();
+    assert_eq!(key_owners, ["alicia"], "{keys}");
+
+    // The node left over stays connected, alone.
+    a.wait_for_peer_names(&[], Duration::from_secs(30)).unwrap();
+    assert_eq!(a.backend_state().unwrap(), "Running");
+    assert_eq!(a.account().unwrap().0, "alicia");
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn peer_goes_offline_and_ephemeral_node_is_removed() {
