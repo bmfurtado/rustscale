@@ -1040,7 +1040,7 @@ impl PolicyEngine for WordPolicy {
         "test-word"
     }
 
-    fn check(&self, _: &Ctx, text: &str) -> PluginResult<()> {
+    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
         match text {
             "open" | "closed" => Ok(()),
             other => Err(PluginError::Invalid(format!("unknown word {other:?}"))),
@@ -1049,7 +1049,7 @@ impl PolicyEngine for WordPolicy {
 
     fn set_policy(&self, ctx: &Ctx, text: Option<&str>) -> PluginResult<()> {
         if let Some(text) = text {
-            self.check(ctx, text)?;
+            self.check(ctx, None, text)?;
         }
         *self.closed.lock().unwrap() = text == Some("closed");
         Ok(())
@@ -1130,8 +1130,8 @@ async fn a_refused_policy_changes_nothing() {
 
     let mut changes = net.subscribe();
     changes.borrow_and_update();
-    assert!(net.check_policy("open").is_ok());
-    assert!(net.check_policy("ajar").is_err());
+    assert!(net.check_policy("open").await.is_ok());
+    assert!(net.check_policy("ajar").await.is_err());
     let err = net.set_policy("ajar").await.unwrap_err();
     assert!(
         matches!(&err, CoreError::Plugin(PluginError::Invalid(m)) if m.contains("ajar")),
@@ -1180,7 +1180,7 @@ async fn startup_fails_on_a_stored_policy_that_cannot_be_enforced() {
     let without_engine = Tailnet::new(Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>));
     assert!(without_engine.load_policy().await.is_err());
     assert!(without_engine.set_policy("open").await.is_err());
-    assert!(without_engine.check_policy("open").is_err());
+    assert!(without_engine.check_policy("open").await.is_err());
 
     // Nothing stored and no engine is the plain allow-all server.
     let empty = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));

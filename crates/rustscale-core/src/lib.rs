@@ -20,7 +20,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, NewNode, PluginError, PluginResult, PolicyEngine, PostureProvider,
-    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, Transaction,
+    RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, TailnetView, Transaction,
 };
 use rustscale_types::{
     AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
@@ -1149,8 +1149,14 @@ impl Tailnet {
     }
 
     /// Whether `text` would be accepted by [`Tailnet::set_policy`].
-    pub fn check_policy(&self, text: &str) -> CoreResult<()> {
-        Ok(self.policy_engine()?.check(&self.ctx(), text)?)
+    pub async fn check_policy(&self, text: &str) -> CoreResult<()> {
+        let engine = self.policy_engine()?;
+        let snapshot = self.snapshot().await?;
+        let view = TailnetView {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        };
+        Ok(engine.check(&self.ctx(), Some(view), text)?)
     }
 
     /// Whether the policy in force lets a node carry `tags`. Without a
@@ -1171,7 +1177,15 @@ impl Tailnet {
     pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
         let engine = self.policy_engine()?;
         let ctx = self.ctx();
-        engine.check(&ctx, text)?;
+        // Judged against the tailnet as it is now. A device that joins
+        // while the policy is being stored is not part of the judgement,
+        // which is the case for every device that joins afterwards too.
+        let snapshot = self.snapshot().await?;
+        let view = TailnetView {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        };
+        engine.check(&ctx, Some(view), text)?;
         // Stored first: if that fails the engine keeps enforcing what the
         // store still holds. Of two changes at once, the engine ends up
         // with the one the store kept, whichever reaches it last.

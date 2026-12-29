@@ -233,13 +233,30 @@ pub struct Policy {
     pub acls: Vec<Acl>,
     pub grants: Vec<Grant>,
     pub auto_approvers: AutoApprovers,
+    /// What the policy's author expects it to allow and refuse. See
+    /// [`Policy::run_tests`].
+    pub tests: Vec<PolicyTest>,
+}
+
+/// One entry of the `tests` section: connections from `src` that the
+/// policy must allow (`accept`) or must not allow (`deny`).
+///
+/// Kept as written. An entry that makes no sense is reported when the
+/// tests run, next to the ones that fail, as Tailscale does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicyTest {
+    pub src: String,
+    /// The protocol the connections use; TCP when not set.
+    pub proto: Option<String>,
+    /// Destinations as `host:port`.
+    pub accept: Vec<String>,
+    pub deny: Vec<String>,
 }
 
 /// Sections of a Tailscale policy file this engine does not act on.
 const UNSUPPORTED_SECTIONS: &[&str] = &[
     "ssh",
     "nodeAttrs",
-    "tests",
     "sshTests",
     "postures",
     "ipsets",
@@ -285,6 +302,7 @@ impl Policy {
                 "autoApprovers" => {
                     policy.auto_approvers = parse_auto_approvers(value, tolerated)?;
                 }
+                "tests" => policy.tests = parse_tests(value)?,
                 // Parsed after the loop: rules refer to the other sections.
                 "acls" => acls = Some(value),
                 "grants" => grants = Some(value),
@@ -737,6 +755,34 @@ fn parse_auto_approvers(
     Ok(approvers)
 }
 
+fn parse_tests(value: &Value) -> Result<Vec<PolicyTest>, PolicyError> {
+    let strings = |value: Option<&Value>, what: &str| match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => array(value, what)?
+            .iter()
+            .map(|entry| string(entry, what).map(str::to_owned))
+            .collect(),
+    };
+    let text = |value: Option<&Value>, what: &str| match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => string(value, what).map(|text| Some(text.to_owned())),
+    };
+    array(value, "tests")?
+        .iter()
+        .map(|entry| {
+            let Some(entry) = object(entry, "tests entry")? else {
+                return Ok(PolicyTest::default());
+            };
+            Ok(PolicyTest {
+                src: text(entry.get("src"), "tests src")?.unwrap_or_default(),
+                proto: text(entry.get("proto"), "tests proto")?.filter(|proto| !proto.is_empty()),
+                accept: strings(entry.get("accept"), "tests accept")?,
+                deny: strings(entry.get("deny"), "tests deny")?,
+            })
+        })
+        .collect()
+}
+
 fn parse_acl(value: &Value, tolerated: &mut Tolerated) -> Result<Acl, PolicyError> {
     let Value::Object(fields) = value else {
         return syntax("an acls entry must be an object");
@@ -957,7 +1003,7 @@ fn parse_ports(text: &str) -> Result<Vec<PortRange>, &'static str> {
 }
 
 /// A protocol name or IANA number. An empty string means "not set".
-fn parse_proto(text: &str) -> Result<Option<u8>, PolicyError> {
+pub(crate) fn parse_proto(text: &str) -> Result<Option<u8>, PolicyError> {
     let lower = text.to_ascii_lowercase();
     let number = match lower.as_str() {
         "" => return Ok(None),
@@ -1260,7 +1306,7 @@ mod tests {
 
     #[test]
     fn sections_that_are_not_enforced_are_refused_unless_empty() {
-        for section in ["ssh", "nodeAttrs", "tests", "postures"] {
+        for section in ["ssh", "nodeAttrs", "sshTests", "postures"] {
             let text = format!(r#"{{"{section}": [{{"x": 1}}]}}"#);
             assert_eq!(
                 Policy::parse(&text),

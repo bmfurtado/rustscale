@@ -34,6 +34,7 @@ cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata
 | --- | --- | --- |
 | `acl.jsonl.zst` | `acl_results/` | 231 policies using `acls`: 207 accepted, 24 rejected with an error message |
 | `grant.jsonl.zst` | `grant_results/` | 340 policies using `grants`, 94 of them with `via`: 291 accepted, 49 rejected with an error message |
+| `policytest.jsonl.zst` | `policytest_results/` | 72 policies with a `tests` section: 13 accepted, 59 refused over their tests |
 
 Fields of a capture:
 
@@ -45,5 +46,7 @@ Fields of a capture:
 - `users`, `nodes`: the tailnet. A node's `approved_routes` is taken from
   what the control plane served for it, because the capture tool's own
   record of approvals is sometimes written before auto-approval settles.
+- `failures`: for a policy refused over its `tests`, the entries that
+  failed (`user` is the entry's `src`) and what Tailscale said of each.
 - `devices.<name>.packet_filter_rules`: the filter sent to that device.
 - `devices.<name>.peers`: the devices in its netmap.
