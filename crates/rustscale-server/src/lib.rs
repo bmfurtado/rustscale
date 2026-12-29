@@ -4,7 +4,7 @@
 //! which upgrades to the Noise channel carrying registration and map
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
 //! on a Unix socket. [`metrics_router`] serves Prometheus metrics, on a
-//! listener of its own.
+//! listener of its own. [`tls`] serves the public router over HTTPS.
 
 pub mod admin;
 pub mod config;
@@ -12,6 +12,7 @@ mod control;
 mod login;
 pub mod metrics;
 pub mod tailcfg;
+pub mod tls;
 
 use std::sync::Arc;
 
@@ -802,6 +803,27 @@ mod tests {
         assert!(
             format!("{err:#}").contains("\"ssh\" is not supported"),
             "{err:#}"
+        );
+
+        // A policy an earlier version accepted keeps working where this
+        // one would refuse it as a new policy, as Tailscale does.
+        let store = SqliteStore::open(&dir.path().join("db.sqlite")).unwrap();
+        store
+            .set_policy(Some(
+                r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["0.0.0.0/0:*"]}]}"#,
+            ))
+            .await
+            .unwrap();
+        drop(store);
+        let third = build_tailnet(&config).await.unwrap();
+        assert_eq!(third.netmap(id).await.unwrap().unwrap().filter.len(), 1);
+        let stored = third.policy().await.unwrap().unwrap();
+        let refused = third.set_policy(&stored).await.unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("dst=\"0.0.0.0/0:*\": to allow all IP addresses"),
+            "{refused}"
         );
     }
 

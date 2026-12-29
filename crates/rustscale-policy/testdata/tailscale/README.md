@@ -9,12 +9,11 @@ reference the policy engine is tested against
 The captures were made by the [Headscale](https://github.com/juanfont/headscale)
 project and are published in its repository under
 `hscontrol/policy/v2/testdata/`, BSD-3-Clause; its license is in
-[`LICENSE.headscale`](LICENSE.headscale). These files come from Headscale
-v0.29.8. Headscale's main branch has since added captures that the engine
-does not match yet (#24).
+[`LICENSE.headscale`](LICENSE.headscale). These files come from Headscale's
+main branch at commit `69349bdc` (after v0.30.0-beta.1).
 
 They are a reduced form of the originals, which hold each device's whole
-netmap (46 MB for the ACL set). Each `.jsonl.zst` file is zstd-compressed
+netmap (50 MB for the ACL set). Each `.jsonl.zst` file is zstd-compressed
 text with one capture per line, as JSON. To read one:
 
 ```sh
@@ -31,7 +30,7 @@ cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata
 
 | File | Source directory | What |
 | --- | --- | --- |
-| `acl.jsonl.zst` | `acl_results/` | 215 policies using `acls`: 199 accepted, 16 rejected with an error message |
+| `acl.jsonl.zst` | `acl_results/` | 231 policies using `acls`: 207 accepted, 24 rejected with an error message |
 
 Fields of a capture:
 

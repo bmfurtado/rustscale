@@ -22,6 +22,14 @@ pub struct Config {
     pub server_url: String,
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
+    /// Certificate chain (PEM) to serve HTTPS with on `listen_addr`. Set
+    /// together with `tls_key_path`; without them the server speaks plain
+    /// HTTP and needs a reverse proxy for TLS.
+    #[serde(default)]
+    pub tls_cert_path: Option<PathBuf>,
+    /// Private key (PEM) of the certificate in `tls_cert_path`.
+    #[serde(default)]
+    pub tls_key_path: Option<PathBuf>,
     /// The server's Noise private key. Created on first start. Clients pin
     /// the matching public key, so losing it forces every node to log in again.
     #[serde(default = "default_noise_key_path")]
@@ -659,10 +667,22 @@ impl Config {
         config.dns.validate(&config.server_url)?;
         config.derp.validate()?;
         anyhow::ensure!(
+            config.tls_cert_path.is_some() == config.tls_key_path.is_some(),
+            "tls_cert_path and tls_key_path must be set together"
+        );
+        anyhow::ensure!(
             !config.operation_timeout.is_zero(),
             "operation_timeout must be longer than 0"
         );
         Ok(config)
+    }
+
+    /// The certificate and key to serve HTTPS with, if configured.
+    pub fn tls(&self) -> Option<crate::tls::CertFiles> {
+        Some(crate::tls::CertFiles {
+            cert: self.tls_cert_path.clone()?,
+            key: self.tls_key_path.clone()?,
+        })
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -1227,6 +1247,20 @@ mod tests {
         for bad in ["\"\"", "\"localhost\"", "\":9090\"", "9090", "true"] {
             assert!(with(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn tls_needs_both_the_certificate_and_the_key() {
+        let base = "server_url = \"https://x\"\n";
+        assert_eq!(Config::from_toml(base).unwrap().tls(), None);
+        for one in ["tls_cert_path = \"/c.pem\"", "tls_key_path = \"/k.pem\""] {
+            let err = Config::from_toml(&format!("{base}{one}\n")).unwrap_err();
+            assert!(err.to_string().contains("set together"), "{err}");
+        }
+        let both = format!("{base}tls_cert_path = \"/c.pem\"\ntls_key_path = \"/k.pem\"\n");
+        let tls = Config::from_toml(&both).unwrap().tls().unwrap();
+        assert_eq!(tls.cert, Path::new("/c.pem"));
+        assert_eq!(tls.key, Path::new("/k.pem"));
     }
 
     #[test]

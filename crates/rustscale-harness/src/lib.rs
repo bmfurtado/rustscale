@@ -16,6 +16,7 @@
 //! - `RUSTSCALE_COREDNS_IMAGE`: the CoreDNS image for test nameservers.
 
 mod browser;
+mod certs;
 mod derp;
 mod dex;
 mod docker;
@@ -26,6 +27,7 @@ mod rustscale;
 mod tailscale;
 
 pub use browser::{Browser, Page};
+pub use certs::{IssuedCert, TestCa};
 pub use derp::{DerpMapServer, DerpRelay};
 pub use dex::Dex;
 pub use docker::{Container, Network, docker_available, unique_name};
