@@ -481,7 +481,14 @@ id = "policy.autoapprovers"
 area = "policy"
 source = "headscale"
 description = "Auto-approvers for routes and exit nodes"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::the_policy_approves_a_tagged_routers_subnet_without_an_administrator",
+    "rustscale-policy::routes_are_auto_approved_as_by_tailscale",
+    "rustscale-policy::routes_are_approved_for_their_approvers_only",
+    "rustscale-policy::auto_approvers_approve_advertised_routes_of_the_policy_in_force",
+    "rustscale-core::the_policy_approves_routes_as_they_are_advertised_and_when_it_changes",
+]
 
 [[feature]]
 id = "dns.magicdns"
@@ -547,6 +554,11 @@ source = "headscale"
 description = "Subnet routers"
 status = "partial"
 tests = [
+    "rustscale-policy::route_packet_filters_match_tailscale",
+    "rustscale-policy::route_peer_visibility_matches_tailscale",
+    "rustscale-policy::devices_are_told_of_the_routes_tailscale_tells_them_of",
+    "rustscale-server::a_client_is_told_only_of_the_routes_the_policy_lets_it_use",
+    "rustscale-server::a_device_is_told_only_of_the_routes_the_policy_lets_it_use",
     "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
     "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
     "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
@@ -564,6 +576,8 @@ source = "headscale"
 description = "Exit nodes"
 status = "partial"
 tests = [
+    "rustscale-policy::route_packet_filters_match_tailscale",
+    "rustscale-policy::route_peer_visibility_matches_tailscale",
     "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
     "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
     "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",

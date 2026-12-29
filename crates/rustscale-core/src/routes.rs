@@ -77,10 +77,15 @@ pub(crate) fn elect(
         .collect()
 }
 
-/// The routes each node serves: the subnet routes it is primary for and
-/// its exit routes, sorted. Nodes serving none have no entry.
-pub(crate) fn serving(
-    nodes: &[Node],
+/// The routes each node serves: the subnet routes it is primary for and,
+/// for each of `nodes`, its exit routes, sorted. Nodes serving none have
+/// no entry.
+///
+/// A node is an exit node for both address families or for neither, as
+/// on Tailscale: one advertising a single exit route is offered to
+/// nobody.
+pub(crate) fn serving<'a>(
+    nodes: impl IntoIterator<Item = &'a Node>,
     primaries: &BTreeMap<IpNet, NodeId>,
 ) -> BTreeMap<NodeId, Vec<IpNet>> {
     let mut serving: BTreeMap<NodeId, Vec<IpNet>> = BTreeMap::new();
@@ -89,7 +94,7 @@ pub(crate) fn serving(
     }
     for node in nodes {
         let exit: Vec<IpNet> = node.routes().into_iter().filter(is_exit_route).collect();
-        if !exit.is_empty() {
+        if exit.len() == 2 {
             serving.entry(node.id).or_default().extend(exit);
         }
     }

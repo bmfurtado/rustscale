@@ -1015,6 +1015,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_device_is_told_only_of_the_routes_the_policy_lets_it_use() {
+        // The client may reach one of the router's two subnets. The
+        // other device may reach the router itself and neither subnet.
+        let tailnet = tailnet_with_a_router(
+            r#"{
+                "tagOwners": {"tag:router": []},
+                "hosts": {"client": "100.64.0.2", "other": "100.64.0.3"},
+                "acls": [
+                    {"action": "accept", "src": ["client"], "dst": ["10.1.0.0/16:*"]},
+                    {"action": "accept", "src": ["other"], "dst": ["tag:router:*"]},
+                ],
+            }"#,
+        )
+        .await;
+        let router = rustscale_types::NodeId(1);
+        let subnets: Vec<rustscale_types::IpNet> = vec![
+            "10.1.0.0/16".parse().unwrap(),
+            "10.2.0.0/16".parse().unwrap(),
+        ];
+        advertise(&tailnet, 1, &["10.1.0.0/16", "10.2.0.0/16"]).await;
+        tailnet.set_approved_routes(router, &subnets).await.unwrap();
+        let _online = tailnet.connect(router);
+        let routes_of_router = async |id: u64| {
+            let map = tailnet.netmap(rustscale_types::NodeId(id)).await.unwrap();
+            let map = map.unwrap();
+            assert!(map.peers.iter().any(|(n, _)| n.id == router));
+            map.routes.get(&router).cloned().unwrap_or_default()
+        };
+
+        assert_eq!(routes_of_router(2).await, subnets[..1]);
+        assert!(routes_of_router(3).await.is_empty());
+        // The router is told of all it serves, whoever may use it.
+        assert_eq!(routes_of_router_itself(&tailnet).await, subnets);
+    }
+
+    async fn routes_of_router_itself(
+        tailnet: &rustscale_core::Tailnet,
+    ) -> Vec<rustscale_types::IpNet> {
+        let id = rustscale_types::NodeId(1);
+        let map = tailnet.netmap(id).await.unwrap().unwrap();
+        map.routes.get(&id).cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
     async fn a_route_naming_another_nodes_address_gives_its_router_nothing() {
         // The client may reach the server; the router only its port 80.
         let tailnet = tailnet_with_a_router(

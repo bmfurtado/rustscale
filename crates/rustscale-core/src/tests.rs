@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use rustscale_plugin_api::{Grant, StaticDerpSource, async_trait};
+use rustscale_plugin_api::{Grant, StaticDerpSource, TailnetView, async_trait};
 use rustscale_store_memory::MemoryStore;
 use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId, UserProfile};
 
@@ -2417,8 +2417,37 @@ async fn approving_one_exit_route_approves_both_and_needs_no_connection() {
         nets(&["0.0.0.0/0", "::/0"])
     );
 
+    // Listed as serving them, until its key runs out: then it is nobody's
+    // peer and serves nothing.
+    assert_eq!(
+        net.serving_routes().await.unwrap()[&exit.id],
+        nets(&["0.0.0.0/0", "::/0"])
+    );
+    let mut expired = net
+        .plugins()
+        .store
+        .get_node(exit.id)
+        .await
+        .unwrap()
+        .unwrap();
+    expired.key_expiry = Some(SystemTime::now() - Duration::from_secs(1));
+    net.plugins()
+        .store
+        .update_node(expired.clone())
+        .await
+        .unwrap();
+    net.plugins().store.bump_generation().await.unwrap();
+    assert!(net.serving_routes().await.unwrap().is_empty());
+    expired.key_expiry = None;
+    net.plugins().store.update_node(expired).await.unwrap();
+    net.plugins().store.bump_generation().await.unwrap();
+
     // Approved for the exit routes but advertising neither: not an exit node.
     advertise(&net, exit.id, &["10.9.0.0/24"]).await;
+    assert!(routes_seen(&net, client.id, exit.id).await.is_empty());
+
+    // Advertising one of the two: offered to nobody, as on Tailscale.
+    advertise(&net, exit.id, &["0.0.0.0/0"]).await;
     assert!(routes_seen(&net, client.id, exit.id).await.is_empty());
 }
 
@@ -2599,4 +2628,151 @@ async fn a_route_naming_another_nodes_address_is_never_served() {
         routes_seen(&net, victim.id, router.id).await,
         nets(&["192.0.2.7/32"])
     );
+}
+
+/// Approves, for tagged nodes only, the advertised routes inside
+/// `10.0.0.0/8`, and the exit routes while its policy is `exits`.
+#[derive(Debug, Default)]
+struct RouteApprover {
+    exits: Mutex<bool>,
+}
+
+impl PolicyEngine for RouteApprover {
+    fn name(&self) -> &'static str {
+        "test-approver"
+    }
+    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
+        Ok(())
+    }
+    fn set_policy(&self, _: &Ctx, text: Option<&str>) -> PluginResult<()> {
+        *self.exits.lock().unwrap() = text == Some("exits");
+        Ok(())
+    }
+    fn check_tags(&self, _: &Ctx, _: &BTreeSet<String>) -> PluginResult<()> {
+        Ok(())
+    }
+    fn filter_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+        Ok(Vec::new())
+    }
+    fn visible_peers(&self, _: &Ctx, _: TailnetView<'_>, _: NodeId) -> PluginResult<Vec<NodeId>> {
+        Ok(Vec::new())
+    }
+    fn auto_approved_routes(
+        &self,
+        _: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<IpNet>> {
+        let node = view.nodes.iter().find(|n| n.id == node).unwrap();
+        let ten: IpNet = "10.0.0.0/8".parse().unwrap();
+        let exits = *self.exits.lock().unwrap();
+        Ok(node
+            .advertised_routes()
+            .into_iter()
+            .filter(|_| !node.tags.is_empty())
+            .filter(|route| match route.prefix_len() {
+                0 => exits,
+                _ => ten.contains(route),
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn the_policy_approves_routes_as_they_are_advertised_and_when_it_changes() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        }));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "router",
+            grant: Grant {
+                tags: ["tag:router".to_owned()].into(),
+                ..Grant::user(user)
+            },
+        }));
+        plugins.policy = Some(Arc::new(RouteApprover::default()));
+        let net = Tailnet::new(plugins);
+        let approved = async |node: NodeId| {
+            let node = store.get_node(node).await.unwrap().unwrap();
+            node.approved_routes
+        };
+
+        // Routes a node registers with are approved at once.
+        let offers = serde_json::json!({"RoutableIPs": ["10.1.0.0/16", "192.168.1.0/24"]});
+        let router = authorized(
+            net.register(RegisterInput {
+                hostinfo: Some(offers.clone()),
+                ..input(1, 1, Some("router"))
+            })
+            .await
+            .unwrap(),
+        );
+        assert_eq!(router.approved_routes, nets(&["10.1.0.0/16"]));
+        // The same offer from a node the policy approves nothing for.
+        let plain = authorized(
+            net.register(RegisterInput {
+                hostinfo: Some(offers),
+                ..input(2, 2, Some("good"))
+            })
+            .await
+            .unwrap(),
+        );
+        assert!(plain.approved_routes.is_empty());
+
+        // Routes advertised later are approved as they are reported, and
+        // added to what an administrator approved. A route the
+        // administrator dropped that the policy approves comes back with
+        // the next report, as under Headscale.
+        net.set_approved_routes(router.id, &nets(&["192.168.1.0/24"]))
+            .await
+            .unwrap();
+        let all = ["10.1.0.0/16", "10.2.0.0/16", "0.0.0.0/0", "::/0"];
+        advertise(&net, router.id, &all).await;
+        assert_eq!(
+            approved(router.id).await,
+            nets(&["10.1.0.0/16", "10.2.0.0/16", "192.168.1.0/24"])
+        );
+        advertise(&net, plain.id, &all).await;
+        assert!(approved(plain.id).await.is_empty());
+
+        // A policy change approves what is already advertised, and wakes
+        // the streams with it.
+        let before = store.generation().await.unwrap();
+        net.set_policy("exits").await.unwrap();
+        assert_eq!(
+            approved(router.id).await,
+            nets(&[
+                "0.0.0.0/0",
+                "10.1.0.0/16",
+                "10.2.0.0/16",
+                "192.168.1.0/24",
+                "::/0"
+            ])
+        );
+        assert!(store.generation().await.unwrap() > before);
+        let _online = net.connect(router.id);
+        assert_eq!(
+            net.serving_routes().await.unwrap()[&router.id],
+            nets(&["0.0.0.0/0", "10.1.0.0/16", "10.2.0.0/16", "::/0"])
+        );
+
+        // The policy stops approving exit routes: what is approved
+        // stays until an administrator withdraws it, and the exit routes
+        // are then not approved again.
+        net.set_policy("none").await.unwrap();
+        assert_eq!(approved(router.id).await.len(), 5);
+        net.set_approved_routes(router.id, &[]).await.unwrap();
+        advertise(&net, router.id, &["10.2.0.0/16", "0.0.0.0/0", "::/0"]).await;
+        assert_eq!(approved(router.id).await, nets(&["10.2.0.0/16"]));
+        assert!(approved(plain.id).await.is_empty());
+    }
 }
