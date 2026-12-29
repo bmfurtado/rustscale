@@ -48,8 +48,6 @@ impl std::error::Error for TestsFailed {}
 const TCP: u8 = 6;
 const UDP: u8 = 17;
 const SCTP: u8 = 132;
-const ICMP: u8 = 1;
-const ICMP_V6: u8 = 58;
 
 fn unknown(name: &str) -> String {
     format!("user or host is invalid: unknown user or host: {name:?}")
@@ -182,8 +180,11 @@ impl Policy {
         let deny = self.test_destinations(tailnet, &test.deny)?;
 
         let (protos, label): (&[u8], &str) = match &test.proto {
-            // Unset, a connection of any usual kind satisfies the test.
-            None => (&[TCP, UDP, ICMP, ICMP_V6], "tcp"),
+            // Unset means TCP, which is what Tailscale names in its
+            // answer. Headscale lets UDP or ICMP access satisfy such a
+            // test too; no capture shows Tailscale doing so, and a test
+            // that passes because ping is open would mislead its author.
+            None => (&[TCP], "tcp"),
             Some(written) => match parse_proto(written) {
                 Ok(Some(TCP)) => (&[TCP], written),
                 Ok(Some(UDP)) => (&[UDP], written),
@@ -590,7 +591,7 @@ mod tests {
             run(
                 udp_only,
                 r#"[
-                    {"src": "alice@", "accept": ["tag:web:53"]},
+                    {"src": "alice@", "deny": ["tag:web:53"]},
                     {"src": "alice@", "proto": "udp", "accept": ["tag:web:53"]},
                     {"src": "alice@", "proto": "17", "accept": ["tag:web:53"]},
                     {"src": "alice@", "proto": "tcp", "deny": ["tag:web:53"]},
@@ -607,6 +608,24 @@ mod tests {
                 "alice@".to_owned(),
                 vec!["address \"tag:web:53\" (protocol \"6\"): want: Accept, got: Drop".to_owned()]
             )]
+        );
+    }
+
+    #[test]
+    fn a_test_without_a_protocol_is_about_tcp() {
+        // Only ping is open.
+        let ping = r#""acls": [{"action": "accept", "proto": "icmp", "src": ["alice@"], "dst": ["tag:web:*"]}]"#;
+        assert_eq!(
+            run(ping, r#"[{"src": "alice@", "accept": ["tag:web:22"]}]"#),
+            [("alice@".to_owned(), vec![drop_of("tag:web:22")])]
+        );
+        // A rule without a protocol opens TCP.
+        assert_eq!(
+            run(
+                ALICE_TO_WEB,
+                r#"[{"src": "alice@", "accept": ["tag:web:443"]}]"#
+            ),
+            []
         );
     }
 

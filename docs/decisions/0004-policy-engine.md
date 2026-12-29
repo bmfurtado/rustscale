@@ -134,7 +134,9 @@ packet filter and peer list of every node. `Policy` in that crate is pure
 - **Decided as Headscale decides them**: on the rules every device is
   offered, so `autogroup:self` and `via` access cannot be tested. An
   `accept` needs every source device to reach every destination device.
-  A `deny` holds unless the whole source gets through.
+  A `deny` holds unless the whole source gets through. One departure: a
+  test without `proto` is about TCP only, the protocol Tailscale names in
+  its answer, where Headscale lets UDP or ICMP access satisfy it too.
 - **Run when a policy is submitted, not afterwards.** The tests are
   judged against the users and devices of that moment. A stored policy is
   not tested again at startup or when devices come and go: a server that
