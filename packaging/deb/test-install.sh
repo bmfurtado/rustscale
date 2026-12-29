@@ -11,7 +11,7 @@
 # The second package is the same build under a higher version, to upgrade to.
 #
 #   sudo packaging/deb/test-install.sh <package.deb> <newer-package.deb>
-set -euo pipefail
+set -Eeuo pipefail
 
 deb=${1:?usage: test-install.sh <package.deb> <newer-package.deb>}
 newer=${2:?usage: test-install.sh <package.deb> <newer-package.deb>}
