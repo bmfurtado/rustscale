@@ -1,4 +1,4 @@
-# 0009: A DERP relay and STUN server inside rustscale
+# 0014: A DERP relay and STUN server inside rustscale
 
 Status: proposed (2026-12-29). The maintainer asked for the relay as part
 of Headscale parity; the choices below are open to change.
