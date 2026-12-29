@@ -655,6 +655,11 @@ impl Tailnet {
                 // tags a key brings, they are judged at every login.
                 let same_device_again =
                     grant.tags.is_empty() && node.node_key == node_key && node.user == grant.user;
+                if same_device_again && !node.tags.is_empty() {
+                    // Judged by the policy the store holds now, which
+                    // not every caller has handed the engine yet.
+                    self.follow_stored_policy(ctx, store).await?;
+                }
                 let keeps_tags = same_device_again
                     && match self.check_tags_in(ctx, &node.tags) {
                         Ok(()) => true,

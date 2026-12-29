@@ -809,6 +809,36 @@ async fn the_key_of_a_node_an_administrator_tags_no_longer_expires() {
 }
 
 #[tokio::test]
+async fn tags_kept_at_a_login_are_judged_by_the_stored_policy() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let alice = store.list_users().await.unwrap()[0].id;
+    let web: BTreeSet<String> = ["tag:web".to_owned()].into();
+    let id = pending(net.register(input(1, 1, None)).await.unwrap());
+    let (node, _) = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    net.set_node_tags(node.id, web.clone()).await.unwrap();
+    net.set_node_expiry(node.id, Some(SystemTime::now() - Duration::from_secs(1)))
+        .await
+        .unwrap();
+
+    // The policy that drops the tag reaches the store while the login is
+    // under way, and the engine has not been handed it when the login
+    // completes.
+    let id = pending(net.register(input(1, 1, None)).await.unwrap());
+    store.set_policy(Some("closed")).await.unwrap();
+    let (back, _) = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    assert_eq!(back.id, node.id);
+    assert!(back.tags.is_empty(), "{:?}", back.tags);
+    assert!(back.key_expiry.unwrap() > SystemTime::now());
+}
+
+#[tokio::test]
 async fn a_login_for_another_user_does_not_inherit_a_nodes_tags() {
     let store = Arc::new(MemoryStore::new());
     let alice = store.create_user("alice").await.unwrap().id;
