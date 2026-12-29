@@ -460,7 +460,7 @@ impl Policy {
                 Alias::User(_)
                     | Alias::UserDomain(_)
                     | Alias::Group(_)
-                    | Alias::AutoGroup(AutoGroup::Member)
+                    | Alias::AutoGroup(AutoGroup::Member | AutoGroup::Role(_))
             )
         });
         if to_self && !sources_are_users {
@@ -1259,7 +1259,14 @@ mod tests {
             );
             assert_eq!(rejected(&acl), wrong, "{source}");
         }
-        for source in ["*", "alice@example.com", "group:dev", "autogroup:member"] {
+        for source in [
+            "*",
+            "alice@example.com",
+            "group:dev",
+            "autogroup:member",
+            "autogroup:admin",
+            "autogroup:it-admin",
+        ] {
             let acl =
                 format!(r#"{{"action":"accept","src":["{source}"],"dst":["autogroup:self:*"]}}"#);
             assert!(policy(&acl).is_ok(), "{source}");
@@ -1548,6 +1555,10 @@ mod tests {
             "alice@",
             "group:dev",
             "autogroup:member",
+            // The holders of a role are users, as members are. Tailscale's
+            // captures hold no case of this either way.
+            "autogroup:admin",
+            "autogroup:owner",
             "user:*@example.com",
         ] {
             let grant = format!(r#"{{"src":["{src}"],"dst":["autogroup:self"],"ip":["*"]}}"#);
