@@ -378,6 +378,13 @@ impl TailscaleNode {
         })
     }
 
+    /// Keep the client from reaching `host`: the name resolves to the
+    /// container itself, where nothing answers.
+    pub fn block_host(&self, host: &str) -> anyhow::Result<()> {
+        let line = format!("echo '127.0.0.1 {host}' >> /etc/hosts");
+        self.container.exec_ok(&["sh", "-c", &line]).map(drop)
+    }
+
     /// `tailscale down`: the client stays logged in but disconnects from
     /// the tailnet and closes its map stream.
     pub fn down(&self) -> anyhow::Result<()> {

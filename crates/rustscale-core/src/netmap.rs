@@ -40,7 +40,8 @@ pub const CAP_SUGGEST_EXIT_NODE: &str = "suggest-exit-node";
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetMap {
     pub node: Node,
-    pub user: User,
+    /// The user the node belongs to, if it has one; see [`Node::user`].
+    pub user: Option<User>,
     /// Peers this node may see, each with whether it is currently online.
     pub peers: Vec<(Node, bool)>,
     /// Every user owning this node or one of its peers.
@@ -184,8 +185,8 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
 
     let mut user_ids: Vec<_> = peers
         .iter()
-        .map(|(n, _)| n.user)
-        .chain([node.user])
+        .filter_map(|(n, _)| n.user)
+        .chain(node.user)
         .collect();
     user_ids.sort();
     user_ids.dedup();
@@ -194,8 +195,12 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .filter(|u| user_ids.contains(&u.id))
         .cloned()
         .collect();
-    let Some(user) = users.iter().find(|u| u.id == node.user).cloned() else {
-        return Ok(None);
+    let user = match node.user {
+        Some(id) => match users.iter().find(|u| u.id == id) {
+            Some(user) => Some(user.clone()),
+            None => return Ok(None),
+        },
+        None => None,
     };
     let login_names = users
         .iter()
