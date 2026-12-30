@@ -126,6 +126,10 @@ pub struct Node {
     /// name could be a user's.
     pub user: Option<String>,
     pub ipv4: Option<String>,
+    /// Whether the policy's `disable-ipv4` attribute switches the IPv4
+    /// address off: it stays the node's, but nobody is told of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipv4_disabled: bool,
     pub ipv6: Option<String>,
     pub tags: Vec<String>,
     pub ephemeral: bool,
@@ -767,12 +771,17 @@ async fn list_nodes(
     let name_of = user_names(&state).await?;
     let nodes = state.tailnet.plugins().store.list_nodes().await?;
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
+    let without_ipv4 = state
+        .tailnet
+        .nodes_without_ipv4()
+        .await
+        .map_err(core_error)?;
     Ok(Json(
         nodes
             .into_iter()
             .map(|n| {
                 let user = name_of(n.user);
-                node_view(&state, &serving, n, user)
+                node_view(&state, &serving, &without_ipv4, n, user)
             })
             .filter(|n| filter.user.is_none() || n.user == filter.user)
             .collect(),
@@ -786,6 +795,7 @@ fn route_strings(routes: &[IpNet]) -> Vec<String> {
 fn node_view(
     state: &AppState,
     serving: &BTreeMap<NodeId, Vec<IpNet>>,
+    without_ipv4: &BTreeSet<NodeId>,
     n: rustscale_types::Node,
     user: Option<String>,
 ) -> Node {
@@ -805,6 +815,7 @@ fn node_view(
         id: n.id.0,
         user,
         ipv4: n.ipv4.map(|a| a.to_string()),
+        ipv4_disabled: without_ipv4.contains(&n.id),
         ipv6: n.ipv6.map(|a| a.to_string()),
         tags: n.tags.into_iter().collect(),
         ephemeral: n.ephemeral,
@@ -839,7 +850,18 @@ async fn register_node(
         Ok((node, user)) => {
             let owner = state.tailnet.login_name(&user).await.map_err(core_error)?;
             let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-            Ok(Json(node_view(&state, &serving, node, Some(owner))))
+            let without_ipv4 = state
+                .tailnet
+                .nodes_without_ipv4()
+                .await
+                .map_err(core_error)?;
+            Ok(Json(node_view(
+                &state,
+                &serving,
+                &without_ipv4,
+                node,
+                Some(owner),
+            )))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
         Err(
@@ -877,7 +899,12 @@ async fn changed_node(
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
     let owner = user_names(state).await?(node.user);
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-    Ok(Json(node_view(state, &serving, node, owner)))
+    let without_ipv4 = state
+        .tailnet
+        .nodes_without_ipv4()
+        .await
+        .map_err(core_error)?;
+    Ok(Json(node_view(state, &serving, &without_ipv4, node, owner)))
 }
 
 /// Name a node in MagicDNS, or hand its name back to the device. A name
@@ -943,7 +970,14 @@ async fn approve_routes(
     };
     let owner = user_names(&state).await?(node.user);
     let serving = tailnet.serving_routes().await.map_err(core_error)?;
-    Ok(Json(node_view(&state, &serving, node, owner)))
+    let without_ipv4 = tailnet.nodes_without_ipv4().await.map_err(core_error)?;
+    Ok(Json(node_view(
+        &state,
+        &serving,
+        &without_ipv4,
+        node,
+        owner,
+    )))
 }
 
 /// Ask a node to update its Tailscale client. Answers with the node
@@ -967,7 +1001,14 @@ async fn update_client(
         ClientUpdate::Started => {
             let owner = user_names(&state).await?(node.user);
             let serving = tailnet.serving_routes().await.map_err(core_error)?;
-            return Ok(Json(node_view(&state, &serving, node, owner)));
+            let without_ipv4 = tailnet.nodes_without_ipv4().await.map_err(core_error)?;
+            return Ok(Json(node_view(
+                &state,
+                &serving,
+                &without_ipv4,
+                node,
+                owner,
+            )));
         }
         ClientUpdate::NotConnected => (
             StatusCode::CONFLICT,
@@ -1040,7 +1081,12 @@ async fn expire_node(
     let name_of = user_names(&state).await?;
     let user = name_of(node.user);
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-    Ok(Json(node_view(&state, &serving, node, user)))
+    let without_ipv4 = state
+        .tailnet
+        .nodes_without_ipv4()
+        .await
+        .map_err(core_error)?;
+    Ok(Json(node_view(&state, &serving, &without_ipv4, node, user)))
 }
 
 /// Bind the admin socket, replacing a stale one, with file mode `mode`:

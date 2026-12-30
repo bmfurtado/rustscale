@@ -1442,6 +1442,13 @@ impl Tailnet {
         Ok(())
     }
 
+    /// The nodes whose IPv4 address is switched off by the policy's
+    /// `disable-ipv4` attribute: each keeps the address, unused, and
+    /// gets it back when the attribute goes.
+    pub async fn nodes_without_ipv4(&self) -> CoreResult<BTreeSet<NodeId>> {
+        netmap::without_ipv4(self).await
+    }
+
     /// The routes each node is serving now: the subnet routes it was
     /// chosen for among the nodes that could serve them, and its exit
     /// routes. Nodes serving none are left out.
