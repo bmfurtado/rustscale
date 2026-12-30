@@ -2160,3 +2160,104 @@ async fn metrics_count_logouts_failed_registrations_and_keep_alives() {
     assert_eq!(registrations("logged_out"), Some(1.0), "{after}");
     assert_eq!(registrations("error"), Some(1.0), "{after}");
 }
+
+#[tokio::test]
+async fn the_policys_node_attributes_reach_the_nodes_they_target() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "").await;
+    let mut b = server.connect(2).await;
+    b.register(2, "web", Some(&web_key)).await;
+    let mut stream_b = b.map_stream(2, "").await;
+
+    let policy = r#"{
+        "tagOwners": {"tag:web": ["alice@"]},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+        "randomizeClientPort": true,
+        "nodeAttrs": [
+            {"target": ["tag:web"], "attr": ["drive:share", "disable-ipv4"]},
+            {"target": ["alice@"], "attr": ["drive:access"]},
+        ],
+    }"#;
+    server.state.tailnet.set_policy(policy).await.unwrap();
+
+    let file_sharing = "https://tailscale.com/cap/file-sharing";
+    let ssh = "https://tailscale.com/cap/ssh";
+    let on_web = stream_b
+        .until("its attributes", |m| {
+            m["Node"]["CapMap"]["drive:share"].is_array()
+        })
+        .await;
+    assert_eq!(
+        on_web["Node"]["CapMap"],
+        json!({
+            "disable-ipv4": [],
+            "drive:share": [],
+            "randomize-client-port": [],
+            ssh: [],
+            "ssh-env-vars": [],
+        })
+    );
+    // Without IPv4, the node is its IPv6 address alone.
+    assert_eq!(
+        on_web["Node"]["Addresses"],
+        json!(["fd7a:115c:a1e0::2/128"])
+    );
+
+    let on_laptop = stream_a
+        .until("its attributes", |m| {
+            m["Node"]["CapMap"]["drive:access"].is_array()
+        })
+        .await;
+    assert_eq!(
+        on_laptop["Node"]["CapMap"],
+        json!({
+            "drive:access": [],
+            file_sharing: [],
+            "randomize-client-port": [],
+            ssh: [],
+            "ssh-env-vars": [],
+        })
+    );
+    assert_eq!(
+        on_laptop["Node"]["Addresses"],
+        json!(["100.64.0.1/32", "fd7a:115c:a1e0::1/128"])
+    );
+    // Peers are told the same about the web server's addresses, and
+    // nothing about its attributes.
+    let web = &on_laptop["Peers"][0];
+    assert_eq!(web["Addresses"], json!(["fd7a:115c:a1e0::2/128"]));
+    assert_eq!(web["AllowedIPs"], json!(["fd7a:115c:a1e0::2/128"]));
+    assert_eq!(web["CapMap"], Value::Null);
+
+    // Attributes go when the policy that gave them does.
+    server
+        .state
+        .tailnet
+        .set_policy(r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
+        .await
+        .unwrap();
+    let on_web = stream_b
+        .until("its IPv4 address back", |m| {
+            m["Node"]["Addresses"]
+                .as_array()
+                .is_some_and(|a| a.len() == 2)
+        })
+        .await;
+    // What is left is what the server gives every node.
+    assert_eq!(
+        on_web["Node"]["CapMap"],
+        json!({ssh: [], "ssh-env-vars": []})
+    );
+}

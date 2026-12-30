@@ -11,7 +11,7 @@ device posture checks.
 > pre-auth key or by logging in through an OpenID Connect provider, see
 > each other and connect, the server keeps its state in SQLite across
 > restarts, a Tailscale policy file (`acls`, `grants`, `groups`, `hosts`,
-> `tagOwners`, `ssh`) decides who may reach what and who may log in over
+> `tagOwners`, `ssh`, `nodeAttrs`) decides who may reach what and who may log in over
 > Tailscale SSH, and nodes resolve each other by name (MagicDNS) and can
 > be given nameservers, split DNS and extra records. Nodes relay through
 > Tailscale's public DERP relays unless you configure your own or turn on

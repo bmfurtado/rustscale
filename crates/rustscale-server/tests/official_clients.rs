@@ -3695,3 +3695,68 @@ fn metrics_show_what_official_clients_did() {
     b.container().exec_ok(&["tailscale", "down"]).unwrap();
     wait_for_connected(1.0);
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_are_given_the_attributes_the_policy_targets_at_them() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &web, &tagged);
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let has = |node: &TailscaleNode, attribute: &str| {
+        !node.status().unwrap()["Self"]["CapMap"][attribute].is_null()
+    };
+    assert!(!has(&web, "drive:share"));
+    assert_eq!(web.ipv4().unwrap(), "100.64.0.2");
+
+    server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:web": ["alice@"]},
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+                "nodeAttrs": [
+                    {"target": ["tag:web"], "attr": ["drive:share", "disable-ipv4"]},
+                    {"target": ["autogroup:member"], "attr": ["drive:access"]},
+                ],
+            }"#,
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(has(&web, "drive:share") && has(&laptop, "drive:access")) {
+        assert!(
+            Instant::now() < deadline,
+            "attributes did not arrive: {:#}\nServer log:\n{}",
+            web.status().unwrap()["Self"],
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Each client has what the policy aimed at it and no more.
+    assert!(!has(&web, "drive:access") && !has(&laptop, "drive:share"));
+    assert!(has(&web, "disable-ipv4") && !has(&laptop, "disable-ipv4"));
+
+    // The web server lost its IPv4 address, for itself and for its peer,
+    // and stays reachable over IPv6.
+    let addresses = |status: &serde_json::Value| status["TailscaleIPs"].clone();
+    let web_ips = serde_json::json!(["fd7a:115c:a1e0::2"]);
+    assert_eq!(addresses(&web.status().unwrap()["Self"]), web_ips);
+    let status = laptop.status().unwrap();
+    let peer = status["Peer"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(addresses(peer), web_ips);
+    assert_eq!(
+        addresses(&status["Self"]),
+        serde_json::json!(["100.64.0.1", "fd7a:115c:a1e0::1"])
+    );
+    let out = laptop
+        .ping("fd7a:115c:a1e0::2")
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+}

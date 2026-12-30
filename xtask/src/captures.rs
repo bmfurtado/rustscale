@@ -2,8 +2,9 @@
 //!
 //! Headscale publishes these under `hscontrol/policy/v2/testdata/`
 //! (BSD-3-Clause). A capture holds the whole netmap of every device, of
-//! which the policy tests need only the packet filter and the list of
-//! peers, so the import keeps those and drops the rest.
+//! which the policy tests need only the packet filter, the list of peers
+//! and, for `nodeAttrs`, the device's capabilities, so the import keeps
+//! those and drops the rest.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,6 +20,8 @@ enum Keep {
     Filters,
     /// Each device's SSH rules.
     SshRules,
+    /// The names in each device's own capability map, and its addresses.
+    Capabilities,
 }
 
 /// Capture directories in Headscale's testdata, the name of their
@@ -27,6 +30,7 @@ enum Keep {
 const CATEGORIES: &[(&str, &str, Keep)] = &[
     ("acl_results", "acl", Keep::Filters),
     ("grant_results", "grant", Keep::Filters),
+    ("nodeattrs_results", "nodeattrs", Keep::Capabilities),
     ("policytest_results", "policytest", Keep::Filters),
     ("routes_results", "routes", Keep::Filters),
     ("sshtest_results", "sshtest", Keep::SshRules),
@@ -89,6 +93,9 @@ fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
     let accepted = match input["api_response_code"].as_u64() {
         Some(200) => true,
         Some(400) => false,
+        // Tailscale answered "internal server error": not accepted, but
+        // with no message worth matching.
+        Some(500) => false,
         other => bail!("unexpected api_response_code: {other:?}"),
     };
 
@@ -133,14 +140,24 @@ fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
                 Value::Null => json!([]),
                 rules => rules.clone(),
             };
-            devices.insert(
-                name.clone(),
-                json!({
-                    "packet_filter_rules": rules,
-                    "peers": peers,
-                    "peer_routes": peer_routes,
-                }),
-            );
+            let mut reduced = json!({
+                "packet_filter_rules": rules,
+                "peers": peers,
+                "peer_routes": peer_routes,
+            });
+            if keep == Keep::Capabilities {
+                // The filters of these captures are those of whatever
+                // else the policy holds, which other captures cover.
+                reduced = json!({});
+                let Some(caps) = device["netmap"]["SelfNode"]["CapMap"].as_object() else {
+                    // Captured without its netmap: it says nothing here.
+                    continue;
+                };
+                // serde_json keeps object keys sorted.
+                reduced["capabilities"] = json!(caps.keys().collect::<Vec<_>>());
+                reduced["addresses"] = device["netmap"]["SelfNode"]["Addresses"].clone();
+            }
+            devices.insert(name.clone(), reduced);
         }
     }
 

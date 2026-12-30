@@ -94,6 +94,9 @@ impl PolicyNode {
     }
 }
 
+/// The attribute `randomizeClientPort` stands for.
+const RANDOMIZE_CLIENT_PORT: &str = "randomize-client-port";
+
 /// The users and devices a policy is evaluated against.
 #[derive(Debug, Clone, Copy)]
 pub struct Tailnet<'a> {
@@ -500,6 +503,7 @@ impl Policy {
             peers: peers(tailnet, &grants, &by_owner, &owners),
             ssh: self.compile_ssh(tailnet),
             viewers,
+            attributes: self.attributes(tailnet),
         }
     }
 
@@ -621,6 +625,32 @@ impl Policy {
         }
     }
 
+    /// The attributes `nodeAttrs` gives each device.
+    fn attributes(&self, tailnet: Tailnet<'_>) -> BTreeMap<u64, BTreeSet<String>> {
+        let mut attributes: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+        if self.randomize_client_port {
+            for node in tailnet.nodes {
+                attributes
+                    .entry(node.id)
+                    .or_default()
+                    .insert(RANDOMIZE_CLIENT_PORT.to_owned());
+            }
+        }
+        for entry in &self.node_attrs {
+            let mut targets = IpSet::new();
+            for target in &entry.targets {
+                targets.add_set(&self.resolve(tailnet, target).set);
+            }
+            for node in tailnet.nodes.iter().filter(|node| node.in_set(&targets)) {
+                attributes
+                    .entry(node.id)
+                    .or_default()
+                    .extend(entry.attrs.iter().cloned());
+            }
+        }
+        attributes
+    }
+
     fn destination_ports(
         &self,
         tailnet: Tailnet<'_>,
@@ -653,6 +683,7 @@ pub struct Evaluation {
     ssh: BTreeMap<u64, Vec<SshRule>>,
     /// Per device, what [`Evaluation::peer_routes`] judges by.
     viewers: BTreeMap<u64, Viewer>,
+    attributes: BTreeMap<u64, BTreeSet<String>>,
 }
 
 /// What a router can hand to its peers now, as the core tells the policy.
@@ -990,6 +1021,12 @@ impl Evaluation {
     /// told about one that is not told about it.
     pub fn peers(&self, node: u64) -> impl Iterator<Item = u64> + '_ {
         self.peers.get(&node).into_iter().flatten().copied()
+    }
+
+    /// The attributes the policy's `nodeAttrs` give each device, by
+    /// device. A device that is given none is left out.
+    pub fn attributes(&self) -> &BTreeMap<u64, BTreeSet<String>> {
+        &self.attributes
     }
 }
 
