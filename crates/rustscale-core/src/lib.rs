@@ -63,8 +63,9 @@ pub struct Plugins {
     /// Writes the DNS records that prove a node holds its name to a
     /// certificate authority. Without one, nodes get no certificates.
     pub dns: Option<Arc<dyn DnsProvider>>,
-    /// Tells when a record `dns` wrote can be seen. Without one, a node is
-    /// answered as soon as the provider has taken its record.
+    /// Looks at the public DNS: whether a node's name is in use there
+    /// already, and when a record `dns` wrote can be seen. Without one,
+    /// nodes get no certificates.
     pub dns_propagation: Option<Arc<dyn DnsPropagation>>,
 }
 

@@ -223,12 +223,8 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         capabilities.entry(attribute.clone()).or_default();
     }
     let extra_records = tailnet.extra_records();
-    let cert_domain = crate::certificates::cert_domain(
-        &node,
-        config,
-        tailnet.plugins.dns.is_some(),
-        &extra_records,
-    );
+    let cert_domain =
+        crate::certificates::cert_domain(&node, config, tailnet.can_publish(), &extra_records);
     if cert_domain.is_some() {
         capabilities.insert(CAP_HTTPS.to_owned(), Vec::new());
     }

@@ -3102,6 +3102,30 @@ impl rustscale_plugin_api::DnsProvider for TestZone {
     }
 }
 
+/// A public DNS in which no node's name is in use.
+#[derive(Debug)]
+struct EmptyPublicDns;
+
+#[rustscale_plugin_api::async_trait]
+impl rustscale_plugin_api::DnsPropagation for EmptyPublicDns {
+    async fn wait_for_txt(
+        &self,
+        _: &rustscale_plugin_api::Ctx,
+        _: &str,
+        _: &str,
+    ) -> rustscale_plugin_api::PluginResult<()> {
+        Ok(())
+    }
+
+    async fn records_at(
+        &self,
+        _: &rustscale_plugin_api::Ctx,
+        _: &str,
+    ) -> rustscale_plugin_api::PluginResult<Vec<rustscale_plugin_api::PublicRecord>> {
+        Ok(Vec::new())
+    }
+}
+
 /// A server that publishes certificate challenges into a [`TestZone`],
 /// for nodes named under `ts.example.com`.
 async fn server_with_certificates() -> (Server, Arc<TestZone>) {
@@ -3112,6 +3136,7 @@ async fn server_with_certificates() -> (Server, Arc<TestZone>) {
         .auth
         .push(Arc::new(rustscale_auth_preauth::PreAuthKeys::new()));
     plugins.dns = Some(zone.clone());
+    plugins.dns_propagation = Some(Arc::new(EmptyPublicDns));
     let config = rustscale_core::CoreConfig {
         base_domain: "ts.example.com".into(),
         certificates: Some(rustscale_core::CertificateSettings {

@@ -98,6 +98,9 @@ against a real DNS server and Let's Encrypt's test CA.
    `ts.net`. Here the base domain may be shared with real hosts, and a
    device named `www` would get a certificate the world trusts for the
    web server. The zone's own nameservers are asked on every request.
+   While the server has a record of its own under the name, the name
+   existing with nothing at it is that record's doing and is let
+   through; anything at the name still refuses.
    If they cannot be asked, the request is refused. An address inside
    the tailnet's ranges does not count: that is the node itself, put in
    the public DNS by its administrator.

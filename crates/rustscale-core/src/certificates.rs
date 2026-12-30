@@ -221,7 +221,14 @@ impl Tailnet {
     fn certificates(&self) -> Option<(&CertificateSettings, &Arc<dyn DnsProvider>)> {
         let settings = self.inner.config.certificates.as_ref()?;
         let provider = self.plugins.dns.as_ref()?;
-        self.inner.config.magic_dns.then_some((settings, provider))
+        (self.inner.config.magic_dns && self.can_publish()).then_some((settings, provider))
+    }
+
+    /// Whether the plugins certificates need are there: one that writes
+    /// records, and one that looks at the public DNS, without which a
+    /// node's name cannot be told from a name in use.
+    pub(crate) fn can_publish(&self) -> bool {
+        self.plugins.dns.is_some() && self.plugins.dns_propagation.is_some()
     }
 
     /// The name `node` may get a certificate for, if any.
@@ -229,7 +236,7 @@ impl Tailnet {
         cert_domain(
             node,
             &self.inner.config,
-            self.plugins.dns.is_some(),
+            self.can_publish(),
             &self.extra_records(),
         )
     }
@@ -301,13 +308,10 @@ impl Tailnet {
         // the client hangs up while the provider is still at work.
         let challenges = &self.inner.challenges;
         let _waiting = Waiting::new(challenges, node.id)?;
-        // A value of this server's own at the name is what makes the
-        // name exist, and the name was looked at before that one went
-        // in.
+        // A value of this server's own below the name makes the name
+        // exist, which then says nothing about anyone else.
         let ours = challenges.state().values.keys().any(|k| k.0 == key.0);
-        if !ours {
-            self.refuse_name_in_use(&domain).await?;
-        }
+        self.refuse_name_in_use(&domain, ours).await?;
         let adding = tokio::spawn({
             let tailnet = self.clone();
             let key = key.clone();
@@ -358,9 +362,12 @@ impl Tailnet {
     /// the whole world trusts for the web server of that name. An
     /// address inside the tailnet's own ranges is no such host: it is
     /// the node, published by its administrator.
-    async fn refuse_name_in_use(&self, domain: &str) -> Result<(), ChallengeError> {
+    ///
+    /// `ours` says that this server has a challenge published below the
+    /// name, so that the name's mere existence is its own doing.
+    async fn refuse_name_in_use(&self, domain: &str, ours: bool) -> Result<(), ChallengeError> {
         let Some(public) = &self.plugins.dns_propagation else {
-            return Ok(());
+            return Err(ChallengeError::NotEnabled);
         };
         let ctx = self.dns_ctx(PROVIDER_TIMEOUT);
         let records = tokio::time::timeout(PROVIDER_TIMEOUT, public.records_at(&ctx, domain))
@@ -371,7 +378,8 @@ impl Tailnet {
         let foreign = records.iter().find(|record| match record {
             PublicRecord::Address(IpAddr::V4(a)) => !config.ipv4_prefix.contains(a),
             PublicRecord::Address(IpAddr::V6(a)) => !config.ipv6_prefix.contains(a),
-            PublicRecord::Other(_) | PublicRecord::Exists => true,
+            PublicRecord::Other(_) => true,
+            PublicRecord::Exists => !ours,
         });
         if let Some(record) = foreign {
             tracing::warn!(
@@ -630,7 +638,7 @@ mod tests {
     /// The public DNS as the zone's nameservers show it: a name exists
     /// once a challenge is published below it.
     #[derive(Debug)]
-    struct Mirror(Arc<Zone>);
+    struct Mirror(Arc<Zone>, Mutex<Vec<PublicRecord>>);
 
     #[async_trait]
     impl DnsPropagation for Mirror {
@@ -640,6 +648,10 @@ mod tests {
 
         async fn records_at(&self, _: &Ctx, name: &str) -> PluginResult<Vec<PublicRecord>> {
             let below = format!("{ACME_CHALLENGE_PREFIX}{name}");
+            let held = self.1.lock().unwrap().clone();
+            if !held.is_empty() {
+                return Ok(held);
+            }
             let exists = !self.0.values_at(&below).is_empty();
             Ok(exists.then_some(PublicRecord::Exists).into_iter().collect())
         }
@@ -715,7 +727,7 @@ mod tests {
     }
 
     async fn setup() -> Setup {
-        setup_with(config(), None::<Slow>).await
+        setup_with(config(), Some(Slow(Some(Duration::ZERO)))).await
     }
 
     fn keys(n: u8) -> (MachineKey, NodeKey) {
@@ -779,7 +791,7 @@ mod tests {
             },
         ];
         for config in off {
-            let Setup { net, zone } = setup_with(config, None::<Slow>).await;
+            let Setup { net, zone } = setup_with(config, Some(Slow(Some(Duration::ZERO)))).await;
             let laptop = join(&net, 1, "laptop").await;
             let map = net.netmap(laptop.id).await.unwrap().unwrap();
             assert!(map.dns.cert_domains.is_empty());
@@ -792,16 +804,33 @@ mod tests {
             assert!(zone.changes().is_empty());
         }
 
-        // Settings without a provider among the plugins: the same.
-        let store = Arc::new(MemoryStore::new());
-        let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(store);
-        plugins.auth = vec![Arc::new(AnyKey(Grant::user(user)))];
-        let net = Tailnet::with_config(plugins, config());
-        let laptop = join(&net, 1, "laptop").await;
-        let map = net.netmap(laptop.id).await.unwrap().unwrap();
-        assert!(map.dns.cert_domains.is_empty());
-        assert!(!map.capabilities.contains_key(crate::netmap::CAP_HTTPS));
+        // Settings without a provider among the plugins, or with one
+        // and nothing that looks at the public DNS, without which a
+        // name in use could not be told: the same.
+        for (provider, public) in [(false, false), (false, true), (true, false)] {
+            let store = Arc::new(MemoryStore::new());
+            let user = store.create_user("alice").await.unwrap().id;
+            let zone = Arc::new(Zone::default());
+            let mut plugins = Plugins::with_store(store);
+            plugins.auth = vec![Arc::new(AnyKey(Grant::user(user)))];
+            if provider {
+                plugins.dns = Some(zone.clone());
+            }
+            if public {
+                plugins.dns_propagation = Some(Arc::new(Slow(Some(Duration::ZERO))));
+            }
+            let net = Tailnet::with_config(plugins, config());
+            let laptop = join(&net, 1, "laptop").await;
+            let map = net.netmap(laptop.id).await.unwrap().unwrap();
+            assert!(map.dns.cert_domains.is_empty());
+            assert!(!map.capabilities.contains_key(crate::netmap::CAP_HTTPS));
+            let refused = publish(&net, 1, &challenge("laptop"), &value('a')).await;
+            assert!(
+                matches!(refused, Err(ChallengeError::NotEnabled)),
+                "{refused:?}"
+            );
+            assert!(zone.changes().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -931,7 +960,8 @@ mod tests {
         let mut plugins = Plugins::with_store(store);
         plugins.auth = vec![Arc::new(AnyKey(Grant::user(user)))];
         plugins.dns = Some(zone.clone());
-        plugins.dns_propagation = Some(Arc::new(Mirror(zone.clone())));
+        let public = Arc::new(Mirror(zone.clone(), Mutex::default()));
+        plugins.dns_propagation = Some(public.clone());
         let net = Tailnet::with_config(plugins, config());
         join(&net, 1, "laptop").await;
         let own = challenge("laptop");
@@ -942,6 +972,17 @@ mod tests {
         publish(&net, 1, &own, &value('b')).await.unwrap();
         publish(&net, 1, &own, &value('a')).await.unwrap();
         assert_eq!(zone.values_at(&own), [value('a'), value('b')]);
+
+        // The name is looked at every time all the same: once it is
+        // given to a web server, the node gets nothing more.
+        let web = PublicRecord::Address("192.0.2.80".parse().unwrap());
+        *public.1.lock().unwrap() = vec![web];
+        let refused = publish(&net, 1, &own, &value('c')).await;
+        assert!(
+            matches!(refused, Err(ChallengeError::NameInUse)),
+            "{refused:?}"
+        );
+        public.1.lock().unwrap().clear();
 
         // A record nobody here knows of, such as one a killed server
         // left behind, is somebody else's.
@@ -1052,7 +1093,7 @@ mod tests {
                 }),
                 ..config()
             },
-            None::<Slow>,
+            Some(Slow(Some(Duration::ZERO))),
         )
         .await;
         join(&net, 1, "laptop").await;
