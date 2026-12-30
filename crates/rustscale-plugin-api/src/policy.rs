@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustscale_types::{Actor, FilterRule, IpNet, Node, NodeId, User};
+use rustscale_types::{Actor, FilterRule, IpNet, Node, NodeId, SshRule, User};
 
 use crate::{Ctx, PluginResult};
 
@@ -77,6 +77,16 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
         view: TailnetView<'_>,
         node: NodeId,
     ) -> PluginResult<Vec<FilterRule>>;
+
+    /// The Tailscale SSH rules to send to `node`, in the order its SSH
+    /// server is to try them. The node lets in only what a rule accepts,
+    /// so an engine without SSH rules returns none.
+    fn ssh_rules_for(
+        &self,
+        ctx: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<SshRule>>;
 
     /// The routes `node` advertises that the policy approves for it
     /// without an administrator, as Tailscale's `autoApprovers` do. The

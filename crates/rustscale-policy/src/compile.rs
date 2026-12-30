@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ipnet::IpNet;
-use rustscale_types::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange, Role};
+use rustscale_types::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange, Role, SshRule};
 
 use crate::ipset::{IpSet, net_string};
 use crate::model::{Acl, Alias, AutoGroup, Grant, Owner, Policy, role_autogroup};
@@ -66,7 +66,7 @@ impl PolicyNode {
     }
 
     /// The owning user of an untagged device.
-    fn owner(&self) -> Option<u64> {
+    pub(crate) fn owner(&self) -> Option<u64> {
         if self.is_tagged() { None } else { self.user }
     }
 
@@ -89,7 +89,7 @@ impl PolicyNode {
         }
     }
 
-    fn in_set(&self, set: &IpSet) -> bool {
+    pub(crate) fn in_set(&self, set: &IpSet) -> bool {
         self.ips.iter().any(|ip| set.contains(*ip))
     }
 }
@@ -249,7 +249,7 @@ impl Policy {
             })
     }
 
-    fn user_id(&self, tailnet: Tailnet<'_>, name: &str) -> Option<u64> {
+    pub(crate) fn user_id(&self, tailnet: Tailnet<'_>, name: &str) -> Option<u64> {
         // A name that fits two users identifies neither.
         fn only<'a>(mut matches: impl Iterator<Item = &'a PolicyUser>) -> Option<Option<u64>> {
             let found = matches.next()?;
@@ -501,6 +501,7 @@ impl Policy {
         Evaluation {
             filters,
             peers: peers(tailnet, &grants, &by_owner, &owners),
+            ssh: self.compile_ssh(tailnet),
             viewers,
         }
     }
@@ -652,6 +653,7 @@ impl Policy {
 pub struct Evaluation {
     filters: BTreeMap<u64, Vec<FilterRule>>,
     peers: BTreeMap<u64, BTreeSet<u64>>,
+    ssh: BTreeMap<u64, Vec<SshRule>>,
     /// Per device, what [`Evaluation::peer_routes`] judges by.
     viewers: BTreeMap<u64, Viewer>,
 }
@@ -813,6 +815,12 @@ impl Match {
 }
 
 impl Evaluation {
+    /// The Tailscale SSH rules to send to `node`, in the order its SSH
+    /// server tries them. Empty for a device no rule opens.
+    pub fn ssh(&self, node: u64) -> &[SshRule] {
+        self.ssh.get(&node).map_or(&[], Vec::as_slice)
+    }
+
     /// The packet filter to send to `node`: every rule with a destination
     /// that device serves, cut down to those destinations. Empty for a
     /// device that was not in the tailnet.

@@ -17,7 +17,8 @@ use crate::compile::{PolicyNode, PolicyUser, Tailnet};
 use crate::ipset::IpSet;
 use crate::model::{Alias, Owner, Policy, PolicyTest, parse_proto};
 
-/// A `tests` entry the policy does not satisfy, or that cannot be read.
+/// A `tests` or `sshTests` entry the policy does not satisfy, or that
+/// cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedTest {
     /// The entry's `src`, as written.
@@ -27,7 +28,8 @@ pub struct FailedTest {
     pub errors: Vec<String>,
 }
 
-/// The `tests` entries a policy fails, in the order the policy has them.
+/// The `tests` and `sshTests` entries a policy fails, in the order the
+/// policy has them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestsFailed(pub Vec<FailedTest>);
 
@@ -125,6 +127,22 @@ fn host_and_port(dst: &str) -> Result<(&str, u16), String> {
 }
 
 impl Policy {
+    /// Checks the policy against its own `tests` and `sshTests` sections
+    /// in `tailnet`. A failure lists the `tests` entries first, as
+    /// Tailscale does.
+    pub fn run_all_tests(&self, tailnet: Tailnet<'_>) -> Result<(), TestsFailed> {
+        let mut failed = match self.run_tests(tailnet) {
+            Ok(()) => Vec::new(),
+            Err(TestsFailed(failed)) => failed,
+        };
+        failed.extend(self.run_ssh_tests(tailnet));
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(TestsFailed(failed))
+        }
+    }
+
     /// Checks the policy against its own `tests` section in `tailnet`.
     ///
     /// A test speaks for whole devices: an `accept` holds when every
@@ -329,6 +347,17 @@ impl Policy {
             for grant in &self.grants {
                 grant.sources.iter().for_each(&mut see);
                 grant.destinations.iter().for_each(&mut see);
+            }
+            for rule in &self.ssh {
+                rule.sources.iter().for_each(&mut see);
+                rule.destinations.iter().for_each(&mut see);
+            }
+            for test in &self.ssh_tests {
+                for written in std::iter::once(&test.src).chain(&test.dst) {
+                    if let Ok(alias) = Alias::parse(written) {
+                        see(&alias);
+                    }
+                }
             }
             for test in &self.tests {
                 if let Ok(alias) = Alias::parse(test.src.trim()) {

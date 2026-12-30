@@ -30,6 +30,8 @@ fn policy_check_accepts_and_refuses_files_without_a_server() {
             "tagOwners": {"tag:web": ["alice@"]},
             "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:443"]}],
             "tests": [{"src": "alice@", "accept": ["tag:web:443"], "deny": ["tag:web:22"]}],
+            "ssh": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web"], "users": ["deploy"]}],
+            "sshTests": [{"src": "alice@", "dst": ["tag:web"], "accept": ["deploy"], "deny": ["root"]}],
         }"#,
     );
     assert!(good.status.success(), "{good:?}");
@@ -41,8 +43,8 @@ fn policy_check_accepts_and_refuses_files_without_a_server() {
             "tag not found: \"tag:web\"",
         ),
         (
-            r#"{"ssh": [{"action": "accept"}]}"#,
-            "\"ssh\" is not supported yet",
+            r#"{"postures": {"posture:linux": ["node:os == 'linux'"]}}"#,
+            "\"postures\" is not supported yet",
         ),
         (r#"{"acls": ["#, "policy syntax"),
         // Without a server the policy's tests run with one device for
@@ -54,6 +56,16 @@ fn policy_check_accepts_and_refuses_files_without_a_server() {
                 "tests": [{"src": "alice@", "accept": ["tag:web:443"], "deny": ["tag:web:443"]}],
             }"#,
             "alice@: address \"tag:web:443\" (protocol \"tcp\"): want: Drop, got: Accept",
+        ),
+        (
+            r#"{
+                "tagOwners": {"tag:web": ["alice@"]},
+                "ssh": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web"],
+                         "users": ["autogroup:nonroot"]}],
+                "sshTests": [{"src": "alice@", "dst": ["tag:web"], "accept": ["deploy", "root"]}],
+            }"#,
+            "alice@: src \"alice@\", dst \"tag:web\", ssh user \"root\": want: \"accept\" \
+             got: \"deny\"",
         ),
     ];
     for (text, reason) in cases {

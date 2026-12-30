@@ -40,7 +40,7 @@ pub use headscale::{Headscale, HeadscaleSetup};
 pub use logsink::LogSink;
 pub use nameserver::Nameserver;
 pub use rustscale::{RustscaleProcess, free_port, http_get};
-pub use tailscale::{GreetingHost, TailscaleNode, UpOutcome, tailscale_version};
+pub use tailscale::{GreetingHost, SshLogin, TailscaleNode, UpOutcome, tailscale_version};
 
 /// Skip a test with a message when Docker is not reachable. Integration tests
 /// are `#[ignore]`d by default and run explicitly in CI, but this keeps a

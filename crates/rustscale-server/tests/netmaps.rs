@@ -90,7 +90,6 @@ const fn known(viewer: &'static str, place: &'static [&'static str], why: &'stat
 }
 
 const FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
-const SSH: &str = "https://tailscale.com/cap/ssh";
 const ADMIN: &str = "https://tailscale.com/cap/is-admin";
 const NO_FILES: &str = "Headscale lets tagged nodes send each other files with Taildrop; \
                         rustscale, as Tailscale's own service, only a user's own devices \
@@ -118,14 +117,6 @@ const KNOWN: &[Known] = &[
     known("server", &["AllCaps", FILE_SHARING], NO_FILES),
     known("router", &["SelfNode", "CapMap", FILE_SHARING], NO_FILES),
     known("router", &["AllCaps", FILE_SHARING], NO_FILES),
-    known("*", &["SelfNode", "CapMap", SSH], "Tailscale SSH (#21)."),
-    known("*", &["AllCaps", SSH], "Tailscale SSH (#21)."),
-    known(
-        "*",
-        &["SelfNode", "CapMap", "ssh-env-vars"],
-        "Tailscale SSH (#21).",
-    ),
-    known("*", &["AllCaps", "ssh-env-vars"], "Tailscale SSH (#21)."),
     known(
         "*",
         &["SelfNode", "CapMap", ADMIN],
@@ -160,11 +151,6 @@ const KNOWN: &[Known] = &[
         "*",
         &["Peers", "router", "CapMap", "suggest-exit-node"],
         "Exit nodes are not yet marked for `tailscale exit-node suggest` (#86).",
-    ),
-    known(
-        "*",
-        &["SSHPolicy", "rules"],
-        "Tailscale SSH (#21): Headscale sends a policy with no rules, rustscale none.",
     ),
     known(
         "server",
