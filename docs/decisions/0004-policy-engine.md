@@ -219,6 +219,8 @@ nodes are a target.
 
 ## Tags a client asks for
 
+Agreed by the maintainer on 2026-12-30.
+
 A client can ask for tags itself (`tailscale up --advertise-tags`). It
 gets them when the user who logs it in, or the user an administrator
 approves it for, owns every one of them under `tagOwners`; otherwise the
