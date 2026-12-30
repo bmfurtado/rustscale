@@ -7,11 +7,12 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, PluginResult, SshCheckProof, Store, Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, PluginResult, SshCheckProof, Store,
+    Transaction, async_trait,
 };
 use rustscale_types::{
-    AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role, User, UserId,
-    UserProfile,
+    ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient, OAuthClientId,
+    ProviderIdentity, Role, User, UserId, UserProfile,
 };
 
 /// Upper bounds, in seconds, of the duration buckets: from a lookup in
@@ -160,6 +161,14 @@ timed_store! {
     mark_auth_key_used(id: AuthKeyId) -> bool;
     set_auth_key_expiry(id: AuthKeyId, expires_at: SystemTime) -> bool;
     delete_auth_key(id: AuthKeyId) -> bool;
+    create_oauth_client(client: NewOAuthClient) -> OAuthClient;
+    get_oauth_client(id: OAuthClientId) -> Option<OAuthClient>;
+    oauth_client_by_client_id(client_id: &str) -> Option<OAuthClient>;
+    list_oauth_clients() -> Vec<OAuthClient>;
+    delete_oauth_client(id: OAuthClientId) -> bool;
+    create_api_token(token: ApiToken) -> ();
+    api_token_by_prefix(prefix: &str) -> Option<ApiToken>;
+    delete_api_tokens_expired_by(at: SystemTime) -> u64;
     put_ssh_check_proof(proof: SshCheckProof) -> ();
     ssh_check_proofs(source: NodeId) -> Vec<SshCheckProof>;
     delete_ssh_check_proofs_before(at: SystemTime) -> u64;
@@ -237,6 +246,7 @@ mod tests {
         suite::node_creation_validates_user_and_name(&*store().0).await;
         suite::a_machine_can_hold_several_nodes(&*store().0).await;
         suite::tagged_nodes_and_keys_need_no_user(&*store().0).await;
+        suite::oauth_clients_take_their_tokens_and_keys_with_them(&*store().0).await;
         suite::addresses_are_unique(&*store().0).await;
         suite::given_names_are_unique(&*store().0).await;
         suite::node_ids_are_never_reused(&*store().0).await;

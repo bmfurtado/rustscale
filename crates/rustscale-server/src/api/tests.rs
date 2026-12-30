@@ -1,0 +1,895 @@
+//! The API as a program sees it: requests through the public router.
+
+use std::time::{Duration, SystemTime};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::Engine;
+use rustscale_noise::ControlKey;
+use rustscale_types::{MachineKey, NodeKey};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+use super::auth;
+use crate::config::Config;
+use crate::{AppState, build_tailnet, router};
+
+const POLICY: &str = r#"{
+    "tagOwners": {
+        "tag:k8s-operator": [],
+        "tag:k8s": ["tag:k8s-operator"],
+        "tag:ci": [],
+        "tag:db": []
+    },
+    "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]
+}"#;
+
+async fn state() -> AppState {
+    let cfg = Config::from_toml(
+        "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\nbackend = \"memory\"\n\
+         [dns]\nbase_domain = \"ts.example.com\"",
+    )
+    .unwrap();
+    let tailnet = build_tailnet(&cfg).await.unwrap();
+    tailnet.set_policy(POLICY).await.unwrap();
+    AppState::new(
+        tailnet,
+        Arc::new(ControlKey::generate().unwrap()),
+        &cfg.server_url,
+    )
+}
+
+/// A client with `scopes` and `tags`: its id and its secret.
+async fn client(state: &AppState, scopes: &[&str], tags: &[&str]) -> (String, String) {
+    let set = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+    let store = &state.tailnet.plugins().store;
+    let (secret, made) = auth::create_client(&**store, set(scopes), set(tags), "test".into())
+        .await
+        .unwrap();
+    (made.client_id, secret)
+}
+
+struct Answer {
+    status: StatusCode,
+    body: Value,
+    cache_control: Option<String>,
+}
+
+async fn send(app: &Router, request: Request<Body>) -> Answer {
+    let res = app.clone().oneshot(request).await.unwrap();
+    let status = res.status();
+    let cache_control = res
+        .headers()
+        .get("cache-control")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    Answer {
+        status,
+        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        cache_control,
+    }
+}
+
+/// Ask for a token with the fields of `form`, as OAuth's client
+/// credentials grant posts them.
+async fn token_request(app: &Router, basic: Option<(&str, &str)>, form: &[(&str, &str)]) -> Answer {
+    let body: Vec<String> = form
+        .iter()
+        .map(|(name, value)| format!("{name}={}", value.replace(' ', "+").replace(':', "%3A")))
+        .collect();
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/v2/oauth/token")
+        .header("content-type", "application/x-www-form-urlencoded");
+    if let Some((id, secret)) = basic {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{id}:{secret}"));
+        request = request.header("authorization", format!("Basic {encoded}"));
+    }
+    send(app, request.body(Body::from(body.join("&"))).unwrap()).await
+}
+
+/// A token of a new client with `scopes` and `tags`.
+async fn token(state: &AppState, scopes: &[&str], tags: &[&str]) -> String {
+    let (id, secret) = client(state, scopes, tags).await;
+    let form = [
+        ("grant_type", "client_credentials"),
+        ("client_id", id.as_str()),
+        ("client_secret", secret.as_str()),
+    ];
+    let answer = token_request(&router(state.clone()), None, &form).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    answer.body["access_token"].as_str().unwrap().to_owned()
+}
+
+async fn call(
+    app: &Router,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(json) => {
+            request = request.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let answer = send(app, request.body(body).unwrap()).await;
+    (answer.status, answer.body)
+}
+
+fn key_request(tags: &[&str]) -> Value {
+    json!({"capabilities": {"devices": {"create": {"reusable": true, "tags": tags}}}})
+}
+
+/// Join a device with `auth_key`. Returns the outcome's error, if any.
+async fn join(state: &AppState, seed: u8, auth_key: &str) -> Result<(), String> {
+    let input = rustscale_core::RegisterInput {
+        machine_key: MachineKey::from_bytes([seed; 32]),
+        node_key: NodeKey::from_bytes([seed.wrapping_add(100); 32]),
+        hostname: format!("device-{seed}"),
+        hostinfo: Some(json!({"OS": "linux", "IPNVersion": "1.90.0"})),
+        auth_key: Some(auth_key.to_owned()),
+        expiry: None,
+        followup: None,
+    };
+    match state.tailnet.register(input).await {
+        Ok(rustscale_core::RegisterOutcome::Authorized { .. }) => Ok(()),
+        Ok(other) => Err(format!("{other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Every route of the API but the token endpoint, with a body that
+/// would be accepted.
+fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
+    vec![
+        ("GET", "/api/v2/tailnet/-/keys", None),
+        (
+            "POST",
+            "/api/v2/tailnet/-/keys",
+            Some(key_request(&["tag:ci"])),
+        ),
+        ("GET", "/api/v2/tailnet/-/keys/1", None),
+        ("DELETE", "/api/v2/tailnet/-/keys/1", None),
+        ("GET", "/api/v2/tailnet/-/devices", None),
+        ("GET", "/api/v2/device/1", None),
+        ("DELETE", "/api/v2/device/1", None),
+        (
+            "POST",
+            "/api/v2/device/1/tags",
+            Some(json!({"tags": ["tag:ci"]})),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_client_gets_a_token_for_its_secret_and_nothing_else() {
+    let state = state().await;
+    let app = router(state.clone());
+    let (id, secret) = client(&state, &["auth_keys", "devices:core"], &["tag:ci"]).await;
+    let (other_id, other_secret) = client(&state, &["all:read"], &[]).await;
+    let grant = ("grant_type", "client_credentials");
+
+    // In the body, and with basic authentication: Go's OAuth library
+    // tries one and then the other.
+    let form = [grant, ("client_id", &id), ("client_secret", &secret)];
+    let in_body = token_request(&app, None, &form).await;
+    let with_basic = token_request(&app, Some((&id, &secret)), &[grant]).await;
+    for answer in [&in_body, &with_basic] {
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        assert_eq!(answer.body["token_type"], "Bearer");
+        assert_eq!(answer.body["expires_in"], 3600);
+        assert_eq!(answer.body["scope"], "auth_keys devices:core");
+        assert_eq!(answer.cache_control.as_deref(), Some("no-store"));
+        let token = answer.body["access_token"].as_str().unwrap();
+        assert!(token.starts_with("tskey-api-"), "{token}");
+        let (status, _) = call(&app, Some(token), "GET", "/api/v2/tailnet/-/keys", None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_ne!(
+        in_body.body["access_token"],
+        with_basic.body["access_token"]
+    );
+
+    let secret_part = secret.rsplit('-').next().unwrap();
+    type Pair<'a> = (&'a str, &'a str);
+    let refused: [(Option<Pair>, Vec<Pair>); 8] = [
+        (None, vec![grant]),
+        (None, vec![grant, ("client_id", &id)]),
+        (None, vec![grant, ("client_id", &id), ("client_secret", "")]),
+        (
+            None,
+            vec![grant, ("client_id", &id), ("client_secret", secret_part)],
+        ),
+        (
+            None,
+            vec![grant, ("client_id", &id), ("client_secret", &other_secret)],
+        ),
+        (
+            None,
+            vec![grant, ("client_id", &other_id), ("client_secret", &secret)],
+        ),
+        (Some((&id, &other_secret)), vec![grant]),
+        // What the header says is not overruled by the body.
+        (
+            Some((&id, "wrong")),
+            vec![grant, ("client_id", &id), ("client_secret", &secret)],
+        ),
+    ];
+    for (basic, form) in refused {
+        let answer = token_request(&app, basic, &form).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{form:?}");
+        assert_eq!(answer.body["error"], "invalid_client", "{form:?}");
+        assert!(answer.body.get("access_token").is_none());
+    }
+
+    for grant in [
+        vec![],
+        vec![("grant_type", "password")],
+        vec![("grant_type", "authorization_code")],
+    ] {
+        let mut form = grant.clone();
+        form.extend([("client_id", id.as_str()), ("client_secret", &secret)]);
+        let answer = token_request(&app, None, &form).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{grant:?}");
+        assert_eq!(answer.body["error"], "unsupported_grant_type");
+    }
+    // Only the tokens of the accepted requests were made.
+    let store = &state.tailnet.plugins().store;
+    let far = SystemTime::now() + Duration::from_secs(7200);
+    assert_eq!(store.delete_api_tokens_expired_by(far).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn a_token_can_carry_less_than_its_client_holds_and_never_more() {
+    let state = state().await;
+    let app = router(state.clone());
+    let (id, secret) = client(
+        &state,
+        &["auth_keys", "devices:core:read"],
+        &["tag:ci", "tag:db"],
+    )
+    .await;
+    let ask = async |scope: &str, tags: &str| {
+        let mut form = vec![
+            ("grant_type", "client_credentials"),
+            ("client_id", id.as_str()),
+            ("client_secret", secret.as_str()),
+        ];
+        if !scope.is_empty() {
+            form.push(("scope", scope));
+        }
+        if !tags.is_empty() {
+            form.push(("tags", tags));
+        }
+        token_request(&app, None, &form).await
+    };
+
+    for (scope, error) in [
+        ("devices:core", "invalid_scope"),
+        ("all", "invalid_scope"),
+        ("all:read", "invalid_scope"),
+        ("auth_keys devices:core", "invalid_scope"),
+        ("dns", "invalid_scope"),
+    ] {
+        let answer = ask(scope, "").await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{scope}");
+        assert_eq!(answer.body["error"], error, "{scope}");
+    }
+    for tags in ["tag:k8s", "tag:ci tag:k8s", "tag:other"] {
+        let answer = ask("", tags).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{tags}");
+        assert_eq!(answer.body["error"], "invalid_request", "{tags}");
+    }
+
+    let narrow = ask("auth_keys:read devices:core:read", "tag:ci").await;
+    assert_eq!(narrow.status, StatusCode::OK, "{}", narrow.body);
+    assert_eq!(narrow.body["scope"], "auth_keys:read devices:core:read");
+    let narrow = narrow.body["access_token"].as_str().unwrap().to_owned();
+    let keys = "/api/v2/tailnet/-/keys";
+    let (status, _) = call(&app, Some(&narrow), "GET", keys, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        Some(&narrow),
+        "POST",
+        keys,
+        Some(key_request(&["tag:ci"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // With the scope to create keys but only one of the client's tags,
+    // the token gives that tag only.
+    let one_tag = ask("auth_keys", "tag:ci").await;
+    let one_tag = one_tag.body["access_token"].as_str().unwrap().to_owned();
+    let (status, body) = call(
+        &app,
+        Some(&one_tag),
+        "POST",
+        keys,
+        Some(key_request(&["tag:db"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = call(
+        &app,
+        Some(&one_tag),
+        "POST",
+        keys,
+        Some(key_request(&["tag:ci"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn nothing_is_served_without_a_valid_token() {
+    let state = state().await;
+    let app = router(state.clone());
+    let good = token(&state, &["all"], &["tag:ci"]).await;
+    let (_, secret) = client(&state, &["all"], &["tag:ci"]).await;
+    let (prefix, _) = good["tskey-api-".len()..].split_once('-').unwrap();
+    let presented = [
+        None,
+        Some(String::new()),
+        Some("nonsense".to_owned()),
+        // A client's secret is for the token endpoint only.
+        Some(secret),
+        Some(format!("tskey-api-{prefix}-{}", "0".repeat(64))),
+        Some(format!("{good}0")),
+        Some(good.to_uppercase()),
+    ];
+    for (method, path, body) in routes() {
+        for token in &presented {
+            let (status, answer) = call(&app, token.as_deref(), method, path, body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} {token:?}"
+            );
+            assert!(answer["message"].is_string(), "{answer}");
+        }
+    }
+    // Nothing was created or changed on the way.
+    let store = &state.tailnet.plugins().store;
+    assert_eq!(store.list_auth_keys().await.unwrap(), []);
+
+    // Tailscale's tools send a token as the user name of basic
+    // authentication too.
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{good}:"));
+    let request = Request::builder()
+        .uri("/api/v2/tailnet/-/devices")
+        .header("authorization", format!("Basic {encoded}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, request).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_token_stops_working_after_an_hour_and_when_its_client_is_deleted() {
+    let state = state().await;
+    let app = router(state.clone());
+    let store = state.tailnet.plugins().store.clone();
+    let devices = "/api/v2/tailnet/-/devices";
+
+    let made = auth::create_client(
+        &*store,
+        ["all".to_owned()].into(),
+        ["tag:ci".to_owned()].into(),
+        String::new(),
+    )
+    .await
+    .unwrap()
+    .1;
+    let scopes = || ["all".to_owned()].into();
+    let tags = || ["tag:ci".to_owned()].into();
+    let now = SystemTime::now();
+    let almost = now - auth::TOKEN_LIFETIME + Duration::from_secs(60);
+    let over = now - auth::TOKEN_LIFETIME - Duration::from_secs(1);
+    let fresh = auth::issue_token(&*store, almost, made.id, scopes(), tags()).await;
+    let fresh = fresh.unwrap();
+    let (status, _) = call(&app, Some(&fresh), "GET", devices, None).await;
+    assert_eq!(status, StatusCode::OK);
+    // Issued an hour and a second ago. (Issuing clears tokens expired
+    // by then, which this one was not yet.)
+    let old = auth::issue_token(&*store, over, made.id, scopes(), tags()).await;
+    let (status, _) = call(&app, Some(&old.unwrap()), "GET", devices, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // The client's key goes with it, and so does its token.
+    let keys = "/api/v2/tailnet/-/keys";
+    let (status, key) = call(
+        &app,
+        Some(&fresh),
+        "POST",
+        keys,
+        Some(key_request(&["tag:ci"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    assert!(state.tailnet.delete_oauth_client(made.id).await.unwrap());
+    let (status, _) = call(&app, Some(&fresh), "GET", devices, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let refused = join(&state, 1, key["key"].as_str().unwrap()).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(store.list_nodes().await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn each_scope_opens_its_part_of_the_api_and_no_other() {
+    let state = state().await;
+    let app = router(state.clone());
+    // Something to read, delete and tag: key 1 and device 1.
+    let all = token(&state, &["all"], &["tag:ci"]).await;
+    let keys = "/api/v2/tailnet/-/keys";
+    let (_, key) = call(
+        &app,
+        Some(&all),
+        "POST",
+        keys,
+        Some(key_request(&["tag:ci"])),
+    )
+    .await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+
+    // The routes in the order of `routes()`: keys list, create, get,
+    // delete; devices list, get, delete, tag.
+    let expectations: [(&[&str], [bool; 8]); 6] = [
+        (
+            &["all:read"],
+            [true, false, true, false, true, true, false, false],
+        ),
+        (
+            &["auth_keys:read"],
+            [true, false, true, false, false, false, false, false],
+        ),
+        (
+            &["devices:core:read"],
+            [false, false, false, false, true, true, false, false],
+        ),
+        (
+            &["auth_keys"],
+            [true, true, true, false, false, false, false, false],
+        ),
+        (
+            &["devices:core"],
+            [false, false, false, false, true, true, false, true],
+        ),
+        (
+            &["auth_keys:read", "devices:core:read"],
+            [true, false, true, false, true, true, false, false],
+        ),
+    ];
+    for (scopes, allowed) in expectations {
+        let token = token(&state, scopes, &["tag:ci"]).await;
+        for ((method, path, body), allowed) in routes().into_iter().zip(allowed) {
+            // Deleting is tried last, below, so that key 1 and device 1
+            // stay for the others.
+            if method == "DELETE" {
+                continue;
+            }
+            let (status, answer) = call(&app, Some(&token), method, path, body).await;
+            match allowed {
+                true => assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{scopes:?} {method} {path} {answer}"
+                ),
+                false => {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{scopes:?} {method} {path}");
+                    assert!(answer["message"].as_str().unwrap().contains("permissions"));
+                }
+            }
+        }
+    }
+    let store = &state.tailnet.plugins().store;
+    for read_only in [
+        &["all:read"][..],
+        &["auth_keys:read", "devices:core:read"],
+        &["devices:core"],
+    ] {
+        let token = token(&state, read_only, &[]).await;
+        let (status, _) = call(
+            &app,
+            Some(&token),
+            "DELETE",
+            "/api/v2/tailnet/-/keys/1",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{read_only:?}");
+    }
+    for no_devices in [&["all:read"][..], &["devices:core:read"], &["auth_keys"]] {
+        let token = token(&state, no_devices, &["tag:ci"]).await;
+        let (status, _) = call(&app, Some(&token), "DELETE", "/api/v2/device/1", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{no_devices:?}");
+    }
+    assert!(
+        store
+            .list_auth_keys()
+            .await
+            .unwrap()
+            .iter()
+            .any(|key| key.id.0 == 1)
+    );
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+
+    let keys_token = token(&state, &["auth_keys"], &["tag:ci"]).await;
+    let (status, _) = call(
+        &app,
+        Some(&keys_token),
+        "DELETE",
+        "/api/v2/tailnet/-/keys/1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let devices_token = token(&state, &["devices:core"], &[]).await;
+    let (status, _) = call(
+        &app,
+        Some(&devices_token),
+        "DELETE",
+        "/api/v2/device/1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(store.list_nodes().await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn a_client_creates_keys_for_its_tags_and_those_they_own() {
+    let state = state().await;
+    let app = router(state.clone());
+    let store = state.tailnet.plugins().store.clone();
+    let token = token(
+        &state,
+        &["auth_keys", "devices:core"],
+        &["tag:k8s-operator"],
+    )
+    .await;
+    let keys = "/api/v2/tailnet/-/keys";
+
+    for (tags, why) in [
+        (&[][..], "a client's key must give tags"),
+        (&["tag:ci"], "not the client's tag"),
+        (&["tag:k8s", "tag:ci"], "one of them not the client's"),
+        (&["tag:undefined"], "not in the policy"),
+        (&["k8s"], "not a tag"),
+    ] {
+        let (status, body) = call(&app, Some(&token), "POST", keys, Some(key_request(tags))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {body}");
+        assert!(body["message"].is_string(), "{why}: {body}");
+    }
+    let too_long = json!({"expirySeconds": 90 * 24 * 3600 + 1, "capabilities": key_request(&["tag:k8s"])["capabilities"]});
+    let negative =
+        json!({"expirySeconds": -1, "capabilities": key_request(&["tag:k8s"])["capabilities"]});
+    let wordy = json!({"description": "x".repeat(51), "capabilities": key_request(&["tag:k8s"])["capabilities"]});
+    let client_key = json!({"keyType": "client", "scopes": ["all"]});
+    for request in [too_long, negative, wordy, client_key] {
+        let (status, body) = call(&app, Some(&token), "POST", keys, Some(request.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{request}: {body}");
+    }
+    assert_eq!(store.list_auth_keys().await.unwrap(), []);
+
+    // What the operator asks for: a key for the tag its own tag owns.
+    let request = json!({
+        "capabilities": {"devices": {"create": {
+            "reusable": false, "ephemeral": true, "preauthorized": true, "tags": ["tag:k8s"],
+        }}},
+        "expirySeconds": 600,
+        "description": "proxy",
+    });
+    let before = SystemTime::now();
+    let (status, key) = call(&app, Some(&token), "POST", keys, Some(request)).await;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    let text = key["key"].as_str().unwrap();
+    assert_eq!(key["keyType"], "auth");
+    assert_eq!(key["description"], "proxy");
+    assert_eq!(key["invalid"], false);
+    assert_eq!(
+        key["capabilities"]["devices"]["create"],
+        json!({"reusable": false, "ephemeral": true, "preauthorized": true, "tags": ["tag:k8s"]})
+    );
+    let stored = store.list_auth_keys().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].user, None);
+    assert!(matches!(
+        stored[0].created_by,
+        rustscale_types::Actor::OAuthClient(_)
+    ));
+    let expires = stored[0].expires_at.unwrap();
+    assert!(expires >= before + Duration::from_secs(600));
+    assert!(expires <= SystemTime::now() + Duration::from_secs(600));
+    assert_eq!(key["expires"], crate::tailcfg::format_time(expires));
+
+    // Without a time the key lasts 90 days.
+    let (_, default) = call(
+        &app,
+        Some(&token),
+        "POST",
+        keys,
+        Some(key_request(&["tag:k8s-operator"])),
+    )
+    .await;
+    let stored = store.list_auth_keys().await.unwrap();
+    let lasting = stored[1]
+        .expires_at
+        .unwrap()
+        .duration_since(before)
+        .unwrap();
+    assert!(
+        lasting >= Duration::from_secs(90 * 24 * 3600),
+        "{lasting:?}"
+    );
+    assert!(
+        lasting < Duration::from_secs(90 * 24 * 3600 + 60),
+        "{lasting:?}"
+    );
+
+    // Reading never shows a key again.
+    let id = key["id"].as_str().unwrap();
+    let (status, listed) = call(&app, Some(&token), "GET", keys, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["keys"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["keys"][0]["id"], id);
+    let (status, one) = call(&app, Some(&token), "GET", &format!("{keys}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["description"], "proxy");
+    let secret = text.rsplit('-').next().unwrap();
+    assert!(!listed.to_string().contains(secret) && !one.to_string().contains(secret));
+    assert!(one.get("key").is_none());
+
+    // The key joins a device that belongs to its tags and no user, and
+    // being for one device it is then spent.
+    join(&state, 1, text).await.unwrap();
+    let nodes = store.list_nodes().await.unwrap();
+    assert_eq!(nodes[0].user, None);
+    assert_eq!(nodes[0].tags, ["tag:k8s".to_owned()].into());
+    assert!(nodes[0].ephemeral);
+    let (_, one) = call(&app, Some(&token), "GET", &format!("{keys}/{id}"), None).await;
+    assert_eq!(one["invalid"], true);
+    assert!(join(&state, 2, text).await.is_err());
+
+    // Deleted, a key joins nothing more and is not found again.
+    let default_id = default["id"].as_str().unwrap();
+    let path = format!("{keys}/{default_id}");
+    let (status, _) = call(&app, Some(&token), "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        join(&state, 3, default["key"].as_str().unwrap())
+            .await
+            .is_err()
+    );
+    for method in ["GET", "DELETE"] {
+        for path in [
+            path.as_str(),
+            "/api/v2/tailnet/-/keys/999",
+            "/api/v2/tailnet/-/keys/kABC",
+        ] {
+            let (status, _) = call(&app, Some(&token), method, path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+}
+
+/// The client's right to a key's tags is asked again when the key is
+/// used, by the policy then in force.
+#[tokio::test]
+async fn a_clients_key_joins_nothing_once_the_policy_takes_its_tag_away() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys"], &["tag:k8s-operator"]).await;
+    let keys = "/api/v2/tailnet/-/keys";
+    let (status, key) = call(
+        &app,
+        Some(&token),
+        "POST",
+        keys,
+        Some(key_request(&["tag:k8s"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    let text = key["key"].as_str().unwrap();
+    join(&state, 1, text).await.unwrap();
+
+    let without_owner = POLICY.replace(r#"["tag:k8s-operator"]"#, "[]");
+    assert_ne!(without_owner, POLICY);
+    state.tailnet.set_policy(&without_owner).await.unwrap();
+    let refused = join(&state, 2, text).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let (status, _) = call(
+        &app,
+        Some(&token),
+        "POST",
+        keys,
+        Some(key_request(&["tag:k8s"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_tailnet_is_named_by_a_dash_or_the_base_domain() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["all"], &["tag:ci"]).await;
+    for tailnet in ["-", "ts.example.com", "TS.Example.com"] {
+        for what in ["keys", "devices"] {
+            let path = format!("/api/v2/tailnet/{tailnet}/{what}");
+            let (status, _) = call(&app, Some(&token), "GET", &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+        }
+    }
+    for tailnet in ["example.com", "other.ts.example.com", "1"] {
+        for (method, what, body) in [
+            ("GET", "keys", None),
+            ("POST", "keys", Some(key_request(&["tag:ci"]))),
+            ("GET", "keys/1", None),
+            ("DELETE", "keys/1", None),
+            ("GET", "devices", None),
+        ] {
+            let path = format!("/api/v2/tailnet/{tailnet}/{what}");
+            let (status, _) = call(&app, Some(&token), method, &path, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+    let store = &state.tailnet.plugins().store;
+    assert_eq!(store.list_auth_keys().await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn devices_are_listed_tagged_and_deleted() {
+    let state = state().await;
+    let app = router(state.clone());
+    let store = state.tailnet.plugins().store.clone();
+    let token = token(&state, &["all"], &["tag:k8s-operator", "tag:ci"]).await;
+    let keys = "/api/v2/tailnet/-/keys";
+    let (_, key) = call(
+        &app,
+        Some(&token),
+        "POST",
+        keys,
+        Some(key_request(&["tag:k8s"])),
+    )
+    .await;
+    let text = key["key"].as_str().unwrap();
+    join(&state, 1, text).await.unwrap();
+    join(&state, 2, text).await.unwrap();
+    let nodes = store.list_nodes().await.unwrap();
+
+    let (status, listed) = call(&app, Some(&token), "GET", "/api/v2/tailnet/-/devices", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let devices = listed["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    let first = &devices[0];
+    let id = nodes[0].id.0.to_string();
+    assert_eq!(first["id"], id);
+    assert_eq!(first["nodeId"], id);
+    assert_eq!(first["name"], "device-1.ts.example.com");
+    assert_eq!(first["hostname"], "device-1");
+    assert_eq!(first["user"], "tagged-devices");
+    assert_eq!(first["tags"], json!(["tag:k8s"]));
+    assert_eq!(first["authorized"], true);
+    assert_eq!(first["os"], "linux");
+    assert_eq!(first["clientVersion"], "1.90.0");
+    assert_eq!(first["connectedToControl"], false);
+    assert_eq!(first["nodeKey"], nodes[0].node_key.to_string());
+    assert_eq!(first["machineKey"], nodes[0].machine_key.to_string());
+    assert_eq!(first["addresses"][0], nodes[0].ipv4.unwrap().to_string());
+    assert!(first.get("enabledRoutes").is_none());
+
+    let path = format!("/api/v2/device/{id}");
+    let (status, one) = call(&app, Some(&token), "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&one, first);
+    let (_, all) = call(
+        &app,
+        Some(&token),
+        "GET",
+        &format!("{path}?fields=all"),
+        None,
+    )
+    .await;
+    assert_eq!(all["enabledRoutes"], json!([]));
+    assert_eq!(all["advertisedRoutes"], json!([]));
+
+    // Tags: the token's own, and those they own; nothing else.
+    let tags = format!("{path}/tags");
+    for refused in [
+        json!(["tag:db"]),
+        json!(["tag:ci", "tag:db"]),
+        json!(["tag:nope"]),
+        json!([]),
+        json!(["ci"]),
+    ] {
+        let body = json!({"tags": refused});
+        let (status, answer) = call(&app, Some(&token), "POST", &tags, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+    }
+    assert_eq!(
+        store.list_nodes().await.unwrap()[0].tags,
+        ["tag:k8s".to_owned()].into()
+    );
+    let body = json!({"tags": ["tag:ci", "tag:k8s"]});
+    let (status, answer) = call(&app, Some(&token), "POST", &tags, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (_, one) = call(&app, Some(&token), "GET", &path, None).await;
+    assert_eq!(one["tags"], json!(["tag:ci", "tag:k8s"]));
+    // A token that carries one of the client's tags gives no other.
+    let narrow = {
+        let (client_id, secret) = client(&state, &["devices:core"], &["tag:ci", "tag:db"]).await;
+        let form = [
+            ("grant_type", "client_credentials"),
+            ("client_id", client_id.as_str()),
+            ("client_secret", secret.as_str()),
+            ("tags", "tag:ci"),
+        ];
+        let answer = token_request(&app, None, &form).await;
+        answer.body["access_token"].as_str().unwrap().to_owned()
+    };
+    let (status, _) = call(
+        &app,
+        Some(&narrow),
+        "POST",
+        &tags,
+        Some(json!({"tags": ["tag:db"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &app,
+        Some(&narrow),
+        "POST",
+        &tags,
+        Some(json!({"tags": ["tag:ci"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(&app, Some(&token), "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let left = store.list_nodes().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, nodes[1].id);
+    for (method, path, body) in [
+        ("GET", path.as_str(), None),
+        ("DELETE", path.as_str(), None),
+        ("POST", tags.as_str(), Some(json!({"tags": ["tag:ci"]}))),
+        ("GET", "/api/v2/device/nABC123CNTRL", None),
+        ("DELETE", "/api/v2/device/-1", None),
+    ] {
+        let (status, _) = call(&app, Some(&token), method, path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_api_can_be_turned_off() {
+    let mut state = state().await;
+    let token = token(&state, &["all"], &["tag:ci"]).await;
+    state.api_enabled = false;
+    let app = router(state.clone());
+    for (method, path, body) in routes() {
+        let (status, _) = call(&app, Some(&token), method, path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    let form = [("grant_type", "client_credentials")];
+    let answer = token_request(&app, None, &form).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    // The control protocol is still there.
+    let (status, _) = call(&app, None, "GET", "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+}

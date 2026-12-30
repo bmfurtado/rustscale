@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, SshCheckProof, Store,
-    Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, PluginError, PluginResult, SshCheckProof,
+    Store, Transaction, async_trait,
 };
 use rustscale_types::{
-    Actor, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role, User,
-    UserId, UserProfile,
+    Actor, ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient,
+    OAuthClientId, ProviderIdentity, Role, User, UserId, UserProfile,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -24,9 +24,12 @@ struct State {
     next_user: u64,
     next_node: u64,
     next_key: u64,
+    next_client: u64,
     users: BTreeMap<UserId, User>,
     nodes: BTreeMap<NodeId, Node>,
     auth_keys: BTreeMap<AuthKeyId, AuthKey>,
+    oauth_clients: BTreeMap<OAuthClientId, OAuthClient>,
+    api_tokens: BTreeMap<String, ApiToken>,
     ssh_check_proofs: BTreeMap<(NodeId, NodeId), SshCheckProof>,
     policy: Option<String>,
     policy_version: u64,
@@ -355,10 +358,14 @@ impl Store for MemoryStore {
     async fn create_auth_key(&self, new: NewAuthKey) -> PluginResult<AuthKey> {
         let mut s = self.lock().await;
         check_owner("pre-auth key", new.user, &new.tags, &s.users)?;
-        if let Actor::User(creator) = new.created_by
-            && !s.users.contains_key(&creator)
-        {
-            return Err(PluginError::NotFound(format!("user {}", creator.0)));
+        match new.created_by {
+            Actor::User(creator) if !s.users.contains_key(&creator) => {
+                return Err(PluginError::NotFound(format!("user {}", creator.0)));
+            }
+            Actor::OAuthClient(creator) if !s.oauth_clients.contains_key(&creator) => {
+                return Err(PluginError::NotFound(format!("OAuth client {}", creator.0)));
+            }
+            _ => {}
         }
         if s.auth_keys.values().any(|k| k.prefix == new.prefix) {
             return Err(PluginError::Conflict("auth key prefix exists".into()));
@@ -376,6 +383,7 @@ impl Store for MemoryStore {
             tags: new.tags,
             created_at: new.created_at,
             expires_at: new.expires_at,
+            description: new.description,
         };
         s.auth_keys.insert(key.id, key.clone());
         Ok(key)
@@ -416,6 +424,79 @@ impl Store for MemoryStore {
 
     async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool> {
         Ok(self.lock().await.auth_keys.remove(&id).is_some())
+    }
+
+    async fn create_oauth_client(&self, new: NewOAuthClient) -> PluginResult<OAuthClient> {
+        let mut s = self.lock().await;
+        if s.oauth_clients
+            .values()
+            .any(|c| c.client_id == new.client_id)
+        {
+            return Err(PluginError::Conflict("OAuth client id exists".into()));
+        }
+        s.next_client += 1;
+        let client = OAuthClient {
+            id: OAuthClientId(s.next_client),
+            client_id: new.client_id,
+            secret_hash: new.secret_hash,
+            scopes: new.scopes,
+            tags: new.tags,
+            description: new.description,
+            created_at: new.created_at,
+        };
+        s.oauth_clients.insert(client.id, client.clone());
+        Ok(client)
+    }
+
+    async fn get_oauth_client(&self, id: OAuthClientId) -> PluginResult<Option<OAuthClient>> {
+        Ok(self.lock().await.oauth_clients.get(&id).cloned())
+    }
+
+    async fn oauth_client_by_client_id(
+        &self,
+        client_id: &str,
+    ) -> PluginResult<Option<OAuthClient>> {
+        let s = self.lock().await;
+        let mut clients = s.oauth_clients.values();
+        Ok(clients.find(|c| c.client_id == client_id).cloned())
+    }
+
+    async fn list_oauth_clients(&self) -> PluginResult<Vec<OAuthClient>> {
+        Ok(self.lock().await.oauth_clients.values().cloned().collect())
+    }
+
+    async fn delete_oauth_client(&self, id: OAuthClientId) -> PluginResult<bool> {
+        let mut s = self.lock().await;
+        s.api_tokens.retain(|_, token| token.client != id);
+        s.auth_keys
+            .retain(|_, key| key.created_by != Actor::OAuthClient(id));
+        Ok(s.oauth_clients.remove(&id).is_some())
+    }
+
+    async fn create_api_token(&self, token: ApiToken) -> PluginResult<()> {
+        let mut s = self.lock().await;
+        if !s.oauth_clients.contains_key(&token.client) {
+            return Err(PluginError::NotFound(format!(
+                "OAuth client {}",
+                token.client.0
+            )));
+        }
+        if s.api_tokens.contains_key(&token.prefix) {
+            return Err(PluginError::Conflict("access token prefix exists".into()));
+        }
+        s.api_tokens.insert(token.prefix.clone(), token);
+        Ok(())
+    }
+
+    async fn api_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<ApiToken>> {
+        Ok(self.lock().await.api_tokens.get(prefix).cloned())
+    }
+
+    async fn delete_api_tokens_expired_by(&self, at: SystemTime) -> PluginResult<u64> {
+        let mut s = self.lock().await;
+        let before = s.api_tokens.len();
+        s.api_tokens.retain(|_, token| token.expires_at > at);
+        Ok((before - s.api_tokens.len()) as u64)
     }
 
     async fn put_ssh_check_proof(&self, proof: SshCheckProof) -> PluginResult<()> {
@@ -603,6 +684,11 @@ mod tests {
     #[tokio::test]
     async fn tagged_nodes_and_keys_need_no_user() {
         suite::tagged_nodes_and_keys_need_no_user(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn oauth_clients_take_their_tokens_and_keys_with_them() {
+        suite::oauth_clients_take_their_tokens_and_keys_with_them(&MemoryStore::new()).await;
     }
 
     #[tokio::test]
