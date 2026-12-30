@@ -241,12 +241,6 @@ impl Store for MemoryStore {
         if !s.users.contains_key(&new.user) {
             return Err(PluginError::NotFound(format!("user {}", new.user.0)));
         }
-        if s.nodes.values().any(|n| n.machine_key == new.machine_key) {
-            return Err(PluginError::Conflict(format!(
-                "{} already registered",
-                new.machine_key
-            )));
-        }
         if s.nodes.values().any(|n| n.given_name == new.given_name) {
             return Err(name_taken(&new.given_name));
         }
@@ -304,14 +298,17 @@ impl Store for MemoryStore {
         Ok(self.lock().await.nodes.get(&id).cloned())
     }
 
-    async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>> {
-        Ok(self
+    async fn nodes_by_machine_key(&self, key: &MachineKey) -> PluginResult<Vec<Node>> {
+        let mut nodes: Vec<Node> = self
             .lock()
             .await
             .nodes
             .values()
-            .find(|n| &n.machine_key == key)
-            .cloned())
+            .filter(|n| &n.machine_key == key)
+            .cloned()
+            .collect();
+        nodes.sort_by_key(|n| n.id);
+        Ok(nodes)
     }
 
     async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>> {
@@ -518,8 +515,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn node_creation_validates_user_and_machine_key() {
-        suite::node_creation_validates_user_and_machine_key(&MemoryStore::new()).await;
+    async fn node_creation_validates_user_and_name() {
+        suite::node_creation_validates_user_and_name(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn a_machine_can_hold_several_nodes() {
+        suite::a_machine_can_hold_several_nodes(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

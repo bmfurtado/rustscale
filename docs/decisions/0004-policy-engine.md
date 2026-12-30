@@ -77,12 +77,19 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   The maintainer decided on 2026-12-30 that this works as on
   Tailscale's own service. `nodes tag` replaces a node's tags with a
   set the policy defines. It cannot leave the node without tags, as the
-  admin console cannot. Someone logging in on the node afterwards makes
-  it what that login says: a login without tags makes it the user's
-  node again, which is how tags are taken off. A device that only comes
-  back under the key it has is not logging in and keeps its tags.
-  Tagging does not touch the node's key expiry; that too is settled at
-  the next login.
+  admin console cannot. A login that renews the node afterwards (see
+  note 0015 for which node of a machine a login renews) makes it what
+  that login says: its user logging in without tags makes it the
+  user's node again, which is how tags are taken off. A device that
+  only comes back under the key it has is not logging in and keeps its
+  tags. Tagging does not touch the node's key expiry; that too is
+  settled at the next login. Until then the node still holds the login
+  it had, so logging out on the device ends it as before, whereas a
+  node that logged in with tags has no login to end. The node's
+  approved routes are judged anew, as at a login that changes its
+  tags: it keeps only those the policy approves for the new tags. A
+  machine has one tagged node at most, so a second node of the same
+  machine is not tagged.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no

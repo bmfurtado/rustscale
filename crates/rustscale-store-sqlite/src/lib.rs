@@ -765,12 +765,6 @@ impl Store for SqliteStore {
                     return Err(name_taken(&new.given_name));
                 }
                 Err(e) if is_address_violation(&e) => return Err(address_taken()),
-                Err(e) if is_unique_violation(&e) => {
-                    return Err(PluginError::Conflict(format!(
-                        "{} already registered",
-                        new.machine_key
-                    )));
-                }
                 Err(e) => return Err(backend(e)),
             }
             let id = NodeId(tx.last_insert_rowid() as u64);
@@ -848,9 +842,9 @@ impl Store for SqliteStore {
             .await
     }
 
-    async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>> {
+    async fn nodes_by_machine_key(&self, key: &MachineKey) -> PluginResult<Vec<Node>> {
         let key = *key.as_bytes();
-        self.with(move |conn| Ok(query_nodes(conn, "WHERE machine_key = ?1", [key])?.pop()))
+        self.with(move |conn| query_nodes(conn, "WHERE machine_key = ?1", [key]))
             .await
     }
 
