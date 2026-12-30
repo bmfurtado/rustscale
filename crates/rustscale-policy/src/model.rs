@@ -269,6 +269,8 @@ pub struct Policy {
     pub hosts: BTreeMap<String, IpNet>,
     /// Tag name (with `tag:`) to who may apply it.
     pub tag_owners: BTreeMap<String, Vec<Owner>>,
+    /// The rules of `acls`. A policy with neither `acls` nor `grants`
+    /// holds the one rule that allows everything.
     pub acls: Vec<Acl>,
     pub grants: Vec<Grant>,
     /// Tailscale SSH rules, in the order written.
@@ -285,6 +287,9 @@ pub struct Policy {
     /// SSH logins the policy's author expects the `ssh` rules to allow
     /// and refuse. See [`Policy::run_ssh_tests`].
     pub ssh_tests: Vec<SshTest>,
+    /// Whether the text had neither `acls` nor `grants`, so that `acls`
+    /// holds the default rule and not anything the author wrote.
+    access_unstated: bool,
 }
 
 /// One entry of the `tests` section: connections from `src` that the
@@ -316,6 +321,14 @@ impl Policy {
     /// dangling references: every tag, group and host a rule names exists.
     pub fn parse(text: &str) -> Result<Self, PolicyError> {
         Self::parse_with(text, &mut None)
+    }
+
+    /// Whether the policy has neither an `acls` nor a `grants` section
+    /// and so allows everything in the tailnet to reach everything. An
+    /// operator is told, since a policy written only for its tag owners
+    /// or SSH rules may not be meant to open the tailnet.
+    pub fn states_no_access_rules(&self) -> bool {
+        self.access_unstated
     }
 
     /// Parses a policy that is already in force. Forms that were accepted
@@ -385,6 +398,22 @@ impl Policy {
                 .iter()
                 .map(parse_grant)
                 .collect::<Result<_, _>>()?;
+        }
+        // A policy that has neither section says nothing about access,
+        // which Tailscale reads as its default rule: everything in the
+        // tailnet may reach everything. Either section, even empty, is a
+        // statement, and then only what it lists is allowed.
+        let unstated = |section: Option<&Value>| section.is_none_or(Value::is_null);
+        if unstated(acls) && unstated(grants) {
+            policy.access_unstated = true;
+            policy.acls = vec![Acl {
+                proto: None,
+                sources: vec![Alias::Wildcard],
+                destinations: vec![Destination {
+                    alias: Alias::Wildcard,
+                    ports: vec![PortRange::ANY],
+                }],
+            }];
         }
         if let Some(value) = ssh {
             policy.ssh = array(value, "ssh")?
@@ -1993,7 +2022,44 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_policy_has_no_rules() {
-        assert_eq!(Policy::parse("{}").unwrap(), Policy::default());
+    fn a_policy_that_states_no_access_rules_has_the_default_one() {
+        let allow_all = [Acl {
+            proto: None,
+            sources: vec![Alias::Wildcard],
+            destinations: vec![Destination {
+                alias: Alias::Wildcard,
+                ports: vec![PortRange::ANY],
+            }],
+        }];
+        for unstated in [
+            "{}",
+            r#"{"acls": null}"#,
+            r#"{"tagOwners": {"tag:web": []}, "ssh": []}"#,
+        ] {
+            let policy = Policy::parse(unstated).unwrap();
+            assert_eq!(policy.acls, allow_all, "{unstated}");
+            assert!(policy.grants.is_empty());
+        }
+        // Either section, even empty, is the whole statement.
+        for stated in [
+            r#"{"acls": []}"#,
+            r#"{"grants": []}"#,
+            r#"{"acls": [], "grants": null}"#,
+        ] {
+            let policy = Policy::parse(stated).unwrap();
+            assert!(
+                policy.acls.is_empty() && policy.grants.is_empty(),
+                "{stated}"
+            );
+        }
+        for (text, unstated) in [
+            (r#"{"tagOwners": {}}"#, true),
+            (r#"{"acls": null}"#, true),
+            (r#"{"acls": []}"#, false),
+            (r#"{"grants": []}"#, false),
+        ] {
+            let policy = Policy::parse(text).unwrap();
+            assert_eq!(policy.states_no_access_rules(), unstated, "{text}");
+        }
     }
 }

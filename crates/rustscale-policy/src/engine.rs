@@ -195,6 +195,13 @@ impl PolicyEngine for AclPolicyEngine {
                          correct it with `rustscale policy set`: {note}"
                     );
                 }
+                if policy.states_no_access_rules() {
+                    tracing::warn!(
+                        "the policy in force has neither acls nor grants: everything in \
+                         the tailnet may reach everything; add \"acls\": [] to it to \
+                         allow nothing"
+                    );
+                }
                 Some(Arc::new(policy))
             }
             None => None,
@@ -773,7 +780,9 @@ mod tests {
             users: &users,
             nodes: &untagged,
         };
-        assert!(peers(&engine, view, 3).is_empty());
+        // No rule reaches it any more; it is listed to alice's other
+        // device only because both are hers.
+        assert_eq!(peers(&engine, view, 3), [1]);
 
         // A user is renamed, so the policy's name no longer matches.
         let view = TailnetView {

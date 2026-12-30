@@ -1658,9 +1658,8 @@ fn reduce_caps(node: &PolicyNode, mut rule: FilterRule) -> Option<FilterRule> {
 /// where a subnet router also stands for the addresses behind it and an
 /// exit node for the internet.
 ///
-/// Tailscale also lists a user's own devices to each other whatever the
-/// rules say. That is not done here: a policy that keeps one user's
-/// devices apart keeps them from learning of each other too.
+/// A user's own untagged devices also see each other whatever the rules
+/// say, as on Tailscale.
 fn peers(
     tailnet: Tailnet<'_>,
     grants: &[Compiled],
@@ -1694,6 +1693,18 @@ fn peers(
             set
         })
         .collect();
+
+    // One user's own devices are listed to each other whatever the rules
+    // say, as on Tailscale. Listing opens nothing: what they may send
+    // each other is still only what the rules allow. Tagged devices
+    // belong to their tags and are not part of this.
+    for devices in by_owner.values() {
+        for (index, a) in devices.iter().enumerate() {
+            for b in &devices[index + 1..] {
+                link(a.id, b.id);
+            }
+        }
+    }
 
     // A rule every device is offered links any of its sources with any of
     // its destinations. A rule to a user's own devices is only on the
@@ -1866,15 +1877,62 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_without_rules_denies_everything() {
-        let users = [user(1, "alice")];
-        let nodes = [node(1, 1, &[], &[]), node(2, 1, &[], &[])];
+    fn a_policy_with_an_empty_rule_list_denies_everything() {
+        let users = [user(1, "alice"), user(2, "bob")];
+        let nodes = [node(1, 1, &[], &[]), node(2, 2, &[], &[])];
         let evaluation = evaluate("", &users, &nodes);
         assert!(evaluation.filter(1).is_empty());
         assert!(peers(&evaluation, 1).is_empty());
         // A device outside the tailnet has nothing either.
         assert!(evaluation.filter(99).is_empty());
         assert!(peers(&evaluation, 99).is_empty());
+    }
+
+    #[test]
+    fn a_users_own_devices_are_listed_to_each_other_without_a_rule() {
+        let users = [user(1, "alice"), user(2, "bob")];
+        // Alice has two devices of her own and one she tagged.
+        let nodes = [
+            node(1, 1, &[], &[]),
+            node(2, 1, &[], &[]),
+            node(3, 1, &["tag:web"], &[]),
+            node(4, 2, &[], &[]),
+        ];
+        let evaluation = evaluate("", &users, &nodes);
+        assert_eq!(peers(&evaluation, 1), [2]);
+        assert_eq!(peers(&evaluation, 2), [1]);
+        // A tagged device belongs to its tag, and bob is someone else.
+        assert!(peers(&evaluation, 3).is_empty());
+        assert!(peers(&evaluation, 4).is_empty());
+        // Being listed opens nothing.
+        for id in 1..=4 {
+            assert!(evaluation.filter(id).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_policy_that_states_no_rules_allows_the_tailnet_everything() {
+        let users = [user(1, "alice"), user(2, "bob")];
+        let nodes = [node(1, 1, &[], &[]), node(2, 2, &[], &["10.0.0.0/8"])];
+        let policy = Policy::parse(r#"{"tagOwners": {"tag:web": []}}"#).unwrap();
+        let evaluation = policy.evaluate(Tailnet {
+            users: &users,
+            nodes: &nodes,
+        });
+        // From the tailnet's addresses and approved routes, not from
+        // anywhere: a host behind an exit node is no member.
+        assert_eq!(
+            sources(&evaluation, 1),
+            [vec![
+                "10.0.0.0/8",
+                "100.115.94.0-100.127.255.255",
+                "100.64.0.0-100.115.91.255",
+                "fd7a:115c:a1e0::/48"
+            ]]
+        );
+        assert_eq!(destinations(&evaluation.filter(1)[0]), ["*"]);
+        assert_eq!(peers(&evaluation, 1), [2]);
+        assert_eq!(peers(&evaluation, 2), [1]);
     }
 
     #[test]

@@ -1044,9 +1044,11 @@ mod tests {
 
         let first = build_tailnet(&config).await.unwrap();
         let store = &first.plugins().store;
-        let alice = store.create_user("alice").await.unwrap();
-        for byte in [1, 2] {
-            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
+        // Two users: one user's own devices see each other under any
+        // policy.
+        for (byte, name) in [(1, "alice"), (2, "bob")] {
+            let user = store.create_user(name).await.unwrap();
+            let mut node = rustscale_plugin_api::testing::store::new_node(user.id, byte);
             node.ipv4 = Some([100, 64, 0, byte].into());
             store.create_node(node).await.unwrap();
         }
@@ -1119,9 +1121,11 @@ mod tests {
 
         let tailnet = build_tailnet(&config("deny-all")).await.unwrap();
         let store = &tailnet.plugins().store;
-        let alice = store.create_user("alice").await.unwrap();
-        for byte in [1, 2] {
-            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
+        // Two users: one user's own devices see each other under any
+        // policy.
+        for (byte, name) in [(1, "alice"), (2, "bob")] {
+            let user = store.create_user(name).await.unwrap();
+            let mut node = rustscale_plugin_api::testing::store::new_node(user.id, byte);
             node.ipv4 = Some([100, 64, 0, byte].into());
             store.create_node(node).await.unwrap();
         }
@@ -1856,28 +1860,30 @@ mod tests {
         .await;
         let router = rustscale_types::NodeId(1);
         let subnet = ["10.1.0.0/16".parse().unwrap()];
-        let nothing: [u64; 0] = [];
+        // The client's only peer without the router: the other device,
+        // which is the same user's.
+        let own = [3];
 
         // Approved but not advertised, then advertised but not approved:
         // the router is nobody's peer and is sent no rule.
         tailnet.set_approved_routes(router, &subnet).await.unwrap();
-        assert_eq!(peers_of(&tailnet, 2).await, nothing);
+        assert_eq!(peers_of(&tailnet, 2).await, own);
         assert!(filter_destinations(&tailnet, 1).await.is_empty());
         tailnet.set_approved_routes(router, &[]).await.unwrap();
         advertise(&tailnet, 1, &["10.1.0.0/16"]).await;
-        assert_eq!(peers_of(&tailnet, 2).await, nothing);
+        assert_eq!(peers_of(&tailnet, 2).await, own);
         assert!(filter_destinations(&tailnet, 1).await.is_empty());
 
         // Both: the clients see the router, which accepts traffic for
         // the subnet.
         tailnet.set_approved_routes(router, &subnet).await.unwrap();
-        assert_eq!(peers_of(&tailnet, 2).await, [1]);
+        assert_eq!(peers_of(&tailnet, 2).await, [1, 3]);
         assert_eq!(peers_of(&tailnet, 1).await, [2, 3]);
         assert_eq!(filter_destinations(&tailnet, 1).await, ["10.1.0.0/16"]);
 
         // No longer advertised: gone again.
         advertise(&tailnet, 1, &[]).await;
-        assert_eq!(peers_of(&tailnet, 2).await, nothing);
+        assert_eq!(peers_of(&tailnet, 2).await, own);
         assert!(filter_destinations(&tailnet, 1).await.is_empty());
     }
 
