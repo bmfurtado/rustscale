@@ -881,7 +881,7 @@ async fn logout_expires_the_callers_own_node_and_keeps_it() {
         },
         node
     );
-    assert!(net.netmap(peer.id).await.unwrap().unwrap().peers.is_empty());
+    assert_eq!(expired_peers_of(&net, peer.id).await, vec![node.id]);
 
     // The key it had no longer re-attaches, and logging out again does
     // not move the expiry.
@@ -942,13 +942,30 @@ async fn logout_removes_an_ephemeral_node_and_leaves_a_tagged_one_alone() {
     assert_eq!(net.plugins().store.list_nodes().await.unwrap(), vec![node]);
 }
 
+/// The peers `observer` is told about whose key has expired. Every peer
+/// it is told about must be one or the other: expired and offline, or
+/// neither.
+async fn expired_peers_of(net: &Tailnet, observer: NodeId) -> Vec<NodeId> {
+    let netmap = net.netmap(observer).await.unwrap().unwrap();
+    assert_eq!(netmap.peers.len(), 1, "{:?}", netmap.peers);
+    let now = SystemTime::now();
+    let mut expired = Vec::new();
+    for (peer, online) in &netmap.peers {
+        if crate::key_expired(peer, now) {
+            assert!(!online, "an expired peer is shown online");
+            expired.push(peer.id);
+        }
+    }
+    expired
+}
+
 #[tokio::test]
 async fn an_administrator_can_expire_a_node_and_restore_it() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let peer = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
-    let peers = async || net.netmap(peer.id).await.unwrap().unwrap().peers.len();
-    assert_eq!(peers().await, 1);
+    let expired_peers = async || expired_peers_of(&net, peer.id).await;
+    assert!(expired_peers().await.is_empty());
     let mut woken = net.subscribe();
     woken.mark_unchanged();
 
@@ -957,7 +974,7 @@ async fn an_administrator_can_expire_a_node_and_restore_it() {
     let expired = net.set_node_expiry(node.id, Some(now)).await.unwrap();
     assert_eq!(expired.unwrap().key_expiry, Some(now));
     assert!(woken.has_changed().unwrap());
-    assert_eq!(peers().await, 0);
+    assert_eq!(expired_peers().await, vec![node.id]);
     assert!(matches!(
         net.register(input(2, 2, None)).await.unwrap(),
         RegisterOutcome::Pending { .. }
@@ -968,7 +985,7 @@ async fn an_administrator_can_expire_a_node_and_restore_it() {
     for expiry in [Some(later), None] {
         let set = net.set_node_expiry(node.id, expiry).await.unwrap().unwrap();
         assert_eq!(set.key_expiry, expiry);
-        assert_eq!(peers().await, 1);
+        assert!(expired_peers().await.is_empty());
         let back = authorized(net.register(input(2, 2, None)).await.unwrap());
         assert_eq!((back.id, back.key_expiry), (node.id, expiry));
     }
@@ -1878,8 +1895,10 @@ async fn an_expired_node_must_log_in_again_and_is_cut_off_meanwhile() {
     net.plugins().store.update_node(node.clone()).await.unwrap();
     net.plugins().store.bump_generation().await.unwrap();
 
-    // Neither side sees the other.
-    assert!(net.netmap(peer.id).await.unwrap().unwrap().peers.is_empty());
+    // It is told about nobody. Its peer still sees it, as expired and
+    // offline even while its client is connected.
+    let _connected = net.connect(node.id);
+    assert_eq!(expired_peers_of(&net, peer.id).await, vec![node.id]);
     let own = net.netmap(node.id).await.unwrap().unwrap();
     assert!(own.peers.is_empty());
     assert_eq!(own.node.key_expiry, node.key_expiry);
@@ -3186,6 +3205,37 @@ async fn advertise(net: &Tailnet, node: NodeId, routes: &[&str]) {
 async fn routes_seen(net: &Tailnet, viewer: NodeId, of: NodeId) -> Vec<IpNet> {
     let map = net.netmap(viewer).await.unwrap().unwrap();
     map.routes.get(&of).cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_router_whose_key_expired_stays_listed_and_serves_nothing() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store.clone());
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    }));
+    let net = Tailnet::new(plugins);
+    let router = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let client = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let _online = net.connect(router.id);
+    let routes = ["10.1.0.0/16", "0.0.0.0/0", "::/0"];
+    advertise(&net, router.id, &routes).await;
+    net.set_approved_routes(router.id, &nets(&routes))
+        .await
+        .unwrap();
+    assert_eq!(routes_seen(&net, client.id, router.id).await.len(), 3);
+
+    // Its key runs out while it is connected, with its routes approved
+    // and advertised as before.
+    net.set_node_expiry(router.id, Some(SystemTime::now()))
+        .await
+        .unwrap();
+    assert_eq!(expired_peers_of(&net, client.id).await, [router.id]);
+    let map = net.netmap(client.id).await.unwrap().unwrap();
+    assert!(map.routes.is_empty(), "{:?}", map.routes);
+    assert!(net.serving_routes().await.unwrap().is_empty());
 }
 
 #[tokio::test]

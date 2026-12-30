@@ -1445,8 +1445,8 @@ impl Tailnet {
             // again and find they have nothing new to send.
             self.notify_changed();
         }
-        // A node whose key has run out is nobody's peer: it is offered
-        // as an exit node to no one.
+        // A node whose key has run out serves no routes and is offered
+        // as an exit node to no one, though its peers still list it.
         let current = nodes.iter().filter(|n| !key_expired(n, now));
         let mut serving = routes::serving(current, &primaries);
         let mut standby = routes::standby(&able, &primaries);

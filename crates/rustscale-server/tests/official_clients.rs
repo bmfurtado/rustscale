@@ -2639,13 +2639,21 @@ fn headscale_nodes(hs: &Headscale) -> Vec<Listed> {
 }
 
 /// Wait until `observer` no longer lists `hostname` as a peer it can
-/// use: gone from its list, or listed as expired. Says which.
+/// use: gone from its list, or listed as expired. Says which, and for
+/// an expired one whether it is shown online.
 fn wait_cut_off(observer: &TailscaleNode, hostname: &str, logs: &dyn Fn() -> String) -> String {
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         match observer.peer(hostname).unwrap() {
             None => return "not listed".into(),
-            Some(peer) if peer["Expired"] == true => return "listed as expired".into(),
+            Some(peer) if peer["Expired"] == true => {
+                let online = if peer["Online"] == true {
+                    "online"
+                } else {
+                    "offline"
+                };
+                return format!("listed as expired, {online}");
+            }
             Some(peer) => assert!(
                 Instant::now() < deadline,
                 "{} still lists {hostname}: {peer:#}\nServer log:\n{}",
@@ -2836,23 +2844,17 @@ fn logout_and_nodes_expire_keep_the_node_as_headscale_does() {
         expire: Box::new(|id| hs.expire_node(id).unwrap()),
         logs: Box::new(|| hs.logs()),
     };
-    let mut theirs = log_out_expire_and_return(&net, &control);
-    let mut ours = ours.join().unwrap();
+    let theirs = log_out_expire_and_return(&net, &control);
+    let ours = ours.join().unwrap();
 
-    // The one difference: Headscale goes on listing a node whose key
-    // expired to its peers, marked expired, and leaves it to them not to
-    // talk to it. rustscale stops telling them about it.
-    // TODO(#80): list it as Headscale does.
-    for how in ["peer after logout", "peer after nodes expire"] {
-        assert_eq!(ours[how].take(), "not listed", "{how}");
-        assert_eq!(theirs[how].take(), "listed as expired", "{how}");
-    }
     assert_eq!(ours, theirs);
     assert_eq!(
         ours,
         serde_json::json!({
-            "peer after logout": null,
-            "peer after nodes expire": null,
+            // Peers go on being told about a node whose key expired, and
+            // their clients stop talking to it.
+            "peer after logout": "listed as expired, offline",
+            "peer after nodes expire": "listed as expired, offline",
             "logged-out node kept": true,
             "logged-out node expired": true,
             "expired node expired": true,

@@ -78,12 +78,15 @@ with `rustscale nodes register`.
   `require_verified_email` (on by default) refuses e-mail claims the
   provider does not vouch for.
 
-## Differences from Headscale that remain
+## Expired nodes and their peers
 
-- A node whose key expired, by itself, by `tailscale logout` or by
-  `rustscale nodes expire`, is no longer listed to its peers. Headscale
-  goes on listing it, marked expired, and leaves it to the peers not to
-  talk to it ([#80](https://github.com/bmfurtado/rustscale/issues/80)).
+Agreed by the maintainer on 2026-12-30.
+
+A node whose key expired, by itself, by `tailscale logout` or by
+`rustscale nodes expire`, is told about nobody until it logs in again.
+Its peers go on being told about it, with its expiry and as offline, as
+on Headscale: their clients show it as expired and stop talking to it,
+and it does not vanish from their lists only to come back later.
 
 ## How it is checked
 

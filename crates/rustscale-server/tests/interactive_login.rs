@@ -344,18 +344,19 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
     let first = s.node(&first, "node-b").clone();
 
     // The key runs out: the client notices by itself and asks to log in,
-    // and its peer stops listing it. The tagged node stays up.
+    // and its peer lists it as expired and offline. The tagged node
+    // stays up.
     b.wait_for_state("NeedsLogin", Duration::from_secs(170))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let status = a.status().unwrap();
-        if status["Peer"].as_object().is_none_or(|p| p.is_empty()) {
+        let peer = a.peer("node-b").unwrap().expect("node-b is listed");
+        if peer["Expired"] == true && peer["Online"] != true {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "node-a still lists the expired peer: {status:#}"
+            "node-a still lists the expired peer as usable: {peer:#}"
         );
         std::thread::sleep(Duration::from_millis(500));
     }
