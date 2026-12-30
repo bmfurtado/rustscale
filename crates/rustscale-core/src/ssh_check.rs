@@ -75,6 +75,8 @@ pub enum SshCheckRefusal {
     Denied,
     /// Nobody completed the sign-in while it was open.
     TimedOut,
+    /// The sign-in gave way to a newer one from the same source.
+    Replaced,
     /// Too many sign-ins are waiting.
     Busy,
 }
@@ -232,10 +234,16 @@ impl SshChecks {
         &self,
         id: &RegistrationId,
         connection: &SshConnection,
-    ) -> Option<(watch::Receiver<Option<bool>>, Instant)> {
+    ) -> Option<(watch::Receiver<Option<bool>>, Instant, Holder)> {
         let waiting = self.waiting();
         let entry = waiting.get(id)?;
-        (&entry.connection == connection).then(|| (entry.verdict.subscribe(), entry.expires))
+        (&entry.connection == connection).then(|| {
+            (
+                entry.verdict.subscribe(),
+                entry.expires,
+                entry.holder.clone(),
+            )
+        })
     }
 
     /// Remove a decided sign-in, so that it lets one connection in.
@@ -366,25 +374,42 @@ impl Tailnet {
         let checks = &self.inner.ssh_checks;
         let pair = (connection.source, connection.destination);
 
-        // A sign-in opened for a node that has logged in again since can
-        // no longer be answered, so nobody is kept waiting on it: the
-        // check starts over below.
-        if let Some(id) = waiting_on
-            && let Some((held, holder)) = checks.get(id)
-            && &held == connection
+        if let Some((mut verdict, deadline, holder)) =
+            waiting_on.and_then(|id| checks.wait(id, connection))
         {
-            let source = self.store().get_node(connection.source).await?;
-            if source.is_none_or(|node| Holder::of(&node) != holder) {
-                checks.waiting().remove(id);
-            }
-        }
-        if let Some((mut verdict, deadline)) = waiting_on.and_then(|id| checks.wait(id, connection))
-        {
-            let decided = tokio::time::timeout_at(deadline, verdict.wait_for(Option::is_some))
-                .await
-                .is_ok_and(|seen| seen.is_ok());
-            if !decided {
-                return refuse(SshCheckRefusal::TimedOut);
+            // A sign-in opened for a node that has logged in again
+            // since can no longer be answered, so nobody is kept waiting
+            // on it: it is dropped, and the check starts over below.
+            // That is looked at now, and whenever something changes
+            // while the device waits.
+            let mut changes = self.subscribe();
+            let timeout = tokio::time::sleep_until(deadline);
+            tokio::pin!(timeout);
+            loop {
+                if self.held_by_another(connection, &holder).await? {
+                    if let Some(id) = waiting_on {
+                        checks.waiting().remove(id);
+                    }
+                    break;
+                }
+                // `None` for a change to look at; else whether the
+                // sign-in was decided, or is gone.
+                let decided = tokio::select! {
+                    () = &mut timeout => return refuse(SshCheckRefusal::TimedOut),
+                    seen = async { verdict.wait_for(Option::is_some).await.is_ok() } => Some(seen),
+                    changed = changes.changed() => match changed {
+                        Ok(()) => None,
+                        Err(_) => return refuse(SshCheckRefusal::TimedOut),
+                    },
+                };
+                match decided {
+                    Some(true) => break,
+                    // The sign-in is gone: it gave way to a newer one
+                    // from the same source, unless the node changed.
+                    Some(false) if self.held_by_another(connection, &holder).await? => break,
+                    Some(false) => return refuse(SshCheckRefusal::Replaced),
+                    None => {}
+                }
             }
             // Whoever takes the verdict acts on it. Anyone else who
             // waited on the same sign-in starts over below.
@@ -435,6 +460,17 @@ impl Tailnet {
             Some(id) => Ok(Some(SshCheckAnswer::SignIn(id))),
             None => refuse(SshCheckRefusal::Busy),
         }
+    }
+
+    /// Whether the source of `connection` is no longer the node that
+    /// `holder` describes: it logged in again, changed hands or is gone.
+    async fn held_by_another(
+        &self,
+        connection: &SshConnection,
+        holder: &Holder,
+    ) -> CoreResult<bool> {
+        let source = self.store().get_node(connection.source).await?;
+        Ok(source.is_none_or(|node| &Holder::of(&node) != holder))
     }
 
     /// A waiting sign-in as shown to whoever decides it. `None` once

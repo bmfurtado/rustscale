@@ -262,6 +262,9 @@ async fn ssh_action(
             }
             SshCheckRefusal::Denied => "The connection was not approved.",
             SshCheckRefusal::TimedOut => "Nobody confirmed the connection in time.",
+            SshCheckRefusal::Replaced => {
+                "This connection gave way to a newer one from the same device. Try again."
+            }
             SshCheckRefusal::Busy => {
                 "Too many connections are waiting to be confirmed. Try again in a few minutes."
             }

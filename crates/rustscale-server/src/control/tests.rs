@@ -1934,15 +1934,19 @@ async fn an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_
     assert!(tailnet.pending_ssh_check(&again).await.unwrap().is_some());
     assert!(web.get(&ask).await.1["holdAndDelegate"].is_string());
 
-    // The same goes for a node that is given a new expiry.
+    // The same goes for a node that is given a new expiry. This time the
+    // device is already waiting for the answer, as a real one is: it is
+    // not left waiting for an answer nobody can give any more.
     let later = SystemTime::now() + Duration::from_secs(3600);
-    tailnet
-        .set_node_expiry(NodeId(1), Some(later))
-        .await
-        .unwrap();
+    let ((_, action), ()) = tokio::join!(web.get(&wait), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tailnet
+            .set_node_expiry(NodeId(1), Some(later))
+            .await
+            .unwrap();
+    });
     assert!(tailnet.pending_ssh_check(&again).await.unwrap().is_none());
     assert!(!tailnet.decide_ssh_check(&again, true).await.unwrap());
-    let (_, action) = web.get(&wait).await;
     assert_eq!(action["accept"], Value::Null, "{action}");
     assert!(action["holdAndDelegate"].is_string(), "{action}");
 
@@ -1973,9 +1977,27 @@ async fn one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server() {
     // The laptop opens connection after connection to one device. Only
     // the four newest wait; an older one is dropped for each new one.
     let mut opened = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..4 {
         opened.push(sign_in(&devices[0].get(&root_login(1, 2)).await.1));
     }
+    // The device is waiting on the oldest when that happens. It is told
+    // why at once, and is not given a new one, which would push out the
+    // next in turn.
+    let mut waiting = server.connect(2).await;
+    let oldest = opened[0].1.clone();
+    let (dropped, ()) = tokio::join!(waiting.get(&oldest), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..2 {
+            opened.push(sign_in(&devices[0].get(&root_login(1, 2)).await.1));
+        }
+    });
+    assert_eq!(
+        dropped.1,
+        json!({
+            "reject": true,
+            "message": "# This connection gave way to a newer one from the same device. Try again.\n"
+        })
+    );
     let waiting = tailnet.pending_ssh_checks().await.unwrap();
     assert_eq!(waiting.len(), 4);
     for (id, _) in &opened[..2] {

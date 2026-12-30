@@ -132,10 +132,11 @@ to the node as it was when the connection was held.
 - **Waiting connections are limited**, so that one device cannot shut
   others out: four from one device to another, sixteen from one device
   in all, 64 to one device. A fifth to the same device replaces the
-  oldest there, as when a person gives up and tries again. A
-  seventeenth replaces the oldest to the device that holds the most:
-  it is the destinations that ask, and a few of them must not be able
-  to use up a source's share and keep it out of all the others.
+  oldest there, as when a person gives up and tries again; a device
+  still waiting on the one replaced is told so, and is not given a new
+  one. A seventeenth replaces the oldest to the device that holds the
+  most: it is the destinations that ask, and a few of them must not be
+  able to use up a source's share and keep it out of all the others.
 - **The server works out the rule again when a device asks.** It is told
   the login name asked for and the local user, finds the first rule the
   device would have used, and refuses when that is not a `check` rule
