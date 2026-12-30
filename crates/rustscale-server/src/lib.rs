@@ -179,6 +179,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         plugins.derp.push(Arc::new(StaticDerpSource(map)));
     }
     let core = CoreConfig {
+        server_url: config.server_url.clone(),
         ipv4_prefix: config.prefixes.v4,
         ipv6_prefix: config.prefixes.v6,
         ip_allocation: match config.prefixes.allocation {
@@ -1558,6 +1559,77 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes, json!([]));
+    }
+
+    #[tokio::test]
+    async fn admin_update_client_says_why_a_node_was_not_asked() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let opts = rustscale_auth_preauth::KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            opts,
+        )
+        .await
+        .unwrap();
+        for (n, hostname, hostinfo) in [
+            (
+                1,
+                "allows",
+                json!({"IPNVersion": "1.90.1-t1", "AllowsUpdate": true}),
+            ),
+            (2, "plain", json!({"IPNVersion": "1.88.0-t2-g3"})),
+        ] {
+            let input = rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([n; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([n; 32]),
+                hostname: hostname.into(),
+                hostinfo: Some(hostinfo),
+                auth_key: Some(key.clone()),
+                expiry: None,
+                followup: None,
+            };
+            state.tailnet.register(input).await.unwrap();
+        }
+
+        // The version is listed without the client's build suffix.
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0]["client_version"], "1.90.1");
+        assert_eq!(nodes[1]["client_version"], "1.88.0");
+        assert_eq!(nodes[0]["client_updating"], false);
+
+        let update = async |id: u64| {
+            let path = format!("/v1/nodes/{id}/update-client");
+            let (status, body) = call(&app, "POST", &path, None).await;
+            (
+                status,
+                body["error"].as_str().unwrap_or_default().to_owned(),
+            )
+        };
+        let (status, why) = update(9).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(why, "no node with id 9");
+        // Neither is connected.
+        let (status, why) = update(1).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(why.contains("node 1 (allows) is not connected"), "{why}");
+
+        let _allows = state.tailnet.connect(rustscale_types::NodeId(1));
+        let _plain = state.tailnet.connect(rustscale_types::NodeId(2));
+        let (status, why) = update(2).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            why.contains("node 2 (plain) does not allow remote updates"),
+            "{why}"
+        );
+        assert!(why.contains("tailscale set --auto-update"), "{why}");
     }
 
     #[tokio::test]

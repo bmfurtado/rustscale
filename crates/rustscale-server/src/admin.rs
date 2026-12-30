@@ -145,6 +145,14 @@ pub struct Node {
     /// and, for a subnet several nodes share, with this node chosen.
     #[serde(default)]
     pub serving_routes: Vec<String>,
+    /// The version of the Tailscale client the device last reported,
+    /// such as `1.90.4`; absent if it reported none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    /// Whether the client is updating itself: it started an update it
+    /// was asked for and has not yet reported another version.
+    #[serde(default)]
+    pub client_updating: bool,
 }
 
 /// The routes a node is to be approved for, replacing the ones it has.
@@ -305,6 +313,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/{id}", delete(delete_node))
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
+        .route("/v1/nodes/{id}/update-client", post(update_client))
         .route("/v1/ssh/checks", get(list_ssh_checks))
         .route("/v1/ssh/checks/{id}/approve", post(approve_ssh_check))
         .route("/v1/ssh/checks/{id}/deny", post(deny_ssh_check))
@@ -758,6 +767,11 @@ fn node_view(
 ) -> Node {
     let expired = rustscale_core::key_expired(&n, SystemTime::now());
     Node {
+        // Without the build the client adds after a hyphen.
+        client_version: rustscale_core::client_version(&n)
+            .and_then(|version| version.split('-').next())
+            .map(str::to_owned),
+        client_updating: state.tailnet.client_updating(&n),
         advertised_routes: route_strings(&n.advertised_routes()),
         approved_routes: route_strings(&n.approved_routes),
         serving_routes: serving
@@ -905,6 +919,60 @@ async fn approve_routes(
     let owner = user_names(&state).await?(node.user);
     let serving = tailnet.serving_routes().await.map_err(core_error)?;
     Ok(Json(node_view(&state, &serving, node, owner)))
+}
+
+/// Ask a node to update its Tailscale client. Answers with the node
+/// once its client has started the update, which goes on after that.
+async fn update_client(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+) -> ApiResult<Node> {
+    use rustscale_core::ClientUpdate;
+    let tailnet = &state.tailnet;
+    let no_such_node = || ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}"));
+    let outcome = tailnet
+        .update_client(NodeId(id))
+        .await
+        .map_err(core_error)?;
+    let outcome = outcome.ok_or_else(no_such_node)?;
+    let node = tailnet.plugins().store.get_node(NodeId(id)).await?;
+    let node = node.ok_or_else(no_such_node)?;
+    let named = format!("node {id} ({})", node.hostname);
+    let (status, why) = match outcome {
+        ClientUpdate::Started => {
+            let owner = user_names(&state).await?(node.user);
+            let serving = tailnet.serving_routes().await.map_err(core_error)?;
+            return Ok(Json(node_view(&state, &serving, node, owner)));
+        }
+        ClientUpdate::NotConnected => (
+            StatusCode::CONFLICT,
+            format!("{named} is not connected, so it cannot be asked to update"),
+        ),
+        ClientUpdate::NotAllowed => (
+            StatusCode::CONFLICT,
+            format!(
+                "{named} does not allow remote updates; \
+                 `tailscale set --auto-update` on the device allows them"
+            ),
+        ),
+        ClientUpdate::Refused(why) if why.is_empty() => (
+            StatusCode::CONFLICT,
+            format!("the Tailscale client on {named} did not start an update, and did not say why"),
+        ),
+        ClientUpdate::Refused(why) => (
+            StatusCode::CONFLICT,
+            format!("the Tailscale client on {named} did not start an update: {why}"),
+        ),
+        ClientUpdate::BadAnswer => (
+            StatusCode::BAD_GATEWAY,
+            format!("{named} answered the request to update with an error"),
+        ),
+        ClientUpdate::NoAnswer => (
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("{named} did not answer the request to update in time"),
+        ),
+    };
+    Err(ApiError(status, why))
 }
 
 async fn expire_node(

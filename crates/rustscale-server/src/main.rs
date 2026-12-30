@@ -288,6 +288,17 @@ enum NodesCommand {
         #[arg(short, long)]
         disable: bool,
     },
+    /// Ask a connected node to update its Tailscale client, as
+    /// `tailscale update` on the device does. The command ends when the
+    /// client has started the update, not when it is done; `nodes list`
+    /// shows the client as updating until it reports its new version.
+    ///
+    /// A device is only asked if it allows remote updates, which
+    /// `tailscale set --auto-update` on the device turns on.
+    UpdateClient {
+        /// The node's id, as `nodes list` shows it.
+        id: u64,
+    },
     /// Approve a node waiting at its login URL and assign it to a user.
     Register {
         /// User the node will belong to.
@@ -842,6 +853,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                     "EPHEMERAL",
                     "USED",
                     "EXPIRES",
+                    "CLIENT",
                     "TAGS",
                 ],
                 &rows,
@@ -964,6 +976,15 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 None => println!("node {id} ({}) never expires", node.hostname),
             }
         }
+        NodesCommand::UpdateClient { id } => {
+            let node: admin::Node = client
+                .post(&format!("/v1/nodes/{id}/update-client"), &())
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("client update started on node {id} ({})", node.hostname);
+        }
         NodesCommand::Register { user, key } => {
             let node: admin::Node = client
                 .post("/v1/nodes/register", &admin::RegisterNode { user, key })
@@ -1026,6 +1047,12 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                             Some(_) if n.expired => "expired".into(),
                             Some(at) => at,
                             None => "never".into(),
+                        },
+                        match (n.client_version, n.client_updating) {
+                            (Some(version), true) => format!("{version} (updating)"),
+                            (Some(version), false) => version,
+                            (None, true) => "(updating)".into(),
+                            (None, false) => String::new(),
                         },
                         n.tags.join(","),
                     ]
