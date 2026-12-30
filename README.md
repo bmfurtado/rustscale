@@ -10,13 +10,13 @@ device posture checks.
 > **Status: pre-alpha.** Official Tailscale clients can register with a
 > pre-auth key or by logging in through an OpenID Connect provider, see
 > each other and connect, the server keeps its state in SQLite across
-> restarts, a Tailscale policy file (`acls`, `groups`, `hosts`,
-> `tagOwners`) decides who may reach what, and nodes resolve each other by
-> name (MagicDNS) and can be given nameservers, split DNS and extra
-> records. Nodes relay through Tailscale's public DERP relays
-> unless you configure your own or turn on the relay and STUN server
-> built into rustscale. Grants, SSH rules and subnet routes are
-> not there yet. Not ready for real use; see
+> restarts, a Tailscale policy file (`acls`, `grants`, `groups`, `hosts`,
+> `tagOwners`, `ssh`) decides who may reach what and who may log in over
+> Tailscale SSH, and nodes resolve each other by name (MagicDNS) and can
+> be given nameservers, split DNS and extra records. Nodes relay through
+> Tailscale's public DERP relays unless you configure your own or turn on
+> the relay and STUN server built into rustscale. SSH check mode is not
+> there yet. Not ready for real use; see
 > [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.

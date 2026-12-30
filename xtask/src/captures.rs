@@ -12,19 +12,31 @@ use std::path::Path;
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
-/// Capture directories in Headscale's testdata and the name of their
-/// reduced form under `crates/rustscale-policy/testdata/tailscale/`.
-const CATEGORIES: &[(&str, &str)] = &[
-    ("acl_results", "acl"),
-    ("grant_results", "grant"),
-    ("policytest_results", "policytest"),
-    ("routes_results", "routes"),
+/// What the tests of a category compare, and so what its captures keep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// Each device's packet filter, peer list and peers' routes.
+    Filters,
+    /// Each device's SSH rules.
+    SshRules,
+}
+
+/// Capture directories in Headscale's testdata, the name of their
+/// reduced form under `crates/rustscale-policy/testdata/tailscale/`, and
+/// what is kept of each device.
+const CATEGORIES: &[(&str, &str, Keep)] = &[
+    ("acl_results", "acl", Keep::Filters),
+    ("grant_results", "grant", Keep::Filters),
+    ("policytest_results", "policytest", Keep::Filters),
+    ("routes_results", "routes", Keep::Filters),
+    ("ssh_results", "ssh", Keep::SshRules),
+    ("ssh_results/forwarding", "ssh-forwarding", Keep::SshRules),
 ];
 
 pub fn import(root: &Path, headscale_testdata: &Path) -> anyhow::Result<()> {
     let target = root.join("crates/rustscale-policy/testdata/tailscale");
     fs::create_dir_all(&target)?;
-    for (source, name) in CATEGORIES {
+    for (source, name, keep) in CATEGORIES {
         let from = headscale_testdata.join(source);
         let mut paths: Vec<_> = fs::read_dir(&from)
             .with_context(|| format!("reading {}", from.display()))?
@@ -38,7 +50,8 @@ pub fn import(root: &Path, headscale_testdata: &Path) -> anyhow::Result<()> {
         let mut lines = String::new();
         for path in &paths {
             let text = fs::read_to_string(path)?;
-            let reduced = reduce(&text).with_context(|| format!("reducing {}", path.display()))?;
+            let reduced =
+                reduce(&text, *keep).with_context(|| format!("reducing {}", path.display()))?;
             lines.push_str(&serde_json::to_string(&reduced)?);
             lines.push('\n');
         }
@@ -61,7 +74,7 @@ pub fn import(root: &Path, headscale_testdata: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn reduce(text: &str) -> anyhow::Result<Value> {
+fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
     let capture: Value = serde_json::from_str(&rustscale_policy::hujson::to_json(text)?)?;
     let input = &capture["input"];
 
@@ -83,6 +96,14 @@ fn reduce(text: &str) -> anyhow::Result<Value> {
     // policy, so they say nothing about this one.
     if accepted {
         for (name, device) in capture["captures"].as_object().into_iter().flatten() {
+            if keep == Keep::SshRules {
+                let rules = match &device["ssh_rules"] {
+                    Value::Null => json!([]),
+                    rules => rules.clone(),
+                };
+                devices.insert(name.clone(), json!({ "ssh_rules": rules }));
+                continue;
+            }
             let peers: Vec<&str> = device["netmap"]["Peers"]
                 .as_array()
                 .into_iter()

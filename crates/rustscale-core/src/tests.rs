@@ -588,6 +588,8 @@ async fn netmap_lists_peers_with_online_state_and_allows_all_without_policy() {
     assert_eq!(map.peers.len(), 1);
     assert_eq!((map.peers[0].0.id, map.peers[0].1), (b.id, false));
     assert_eq!(map.filter, [rustscale_types::FilterRule::allow_all()]);
+    // Reaching a node is not being let in over SSH: that takes a rule.
+    assert!(map.ssh.is_empty());
 
     let conn = net.connect(b.id);
     assert!(net.netmap(a.id).await.unwrap().unwrap().peers[0].1);
@@ -1538,6 +1540,29 @@ impl PolicyEngine for WordPolicy {
         Ok(Vec::new())
     }
 
+    /// While open, every other node may log in as root.
+    fn ssh_rules_for(
+        &self,
+        _: &Ctx,
+        view: rustscale_plugin_api::TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
+        if *self.closed.lock().unwrap() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![rustscale_types::SshRule {
+            principals: view
+                .nodes
+                .iter()
+                .filter(|n| n.id != node)
+                .filter_map(|n| n.ipv4.map(std::net::IpAddr::V4))
+                .collect(),
+            ssh_users: [("root".to_owned(), "root".to_owned())].into(),
+            action: rustscale_types::SshAction::Accept,
+            accept_env: Vec::new(),
+        }])
+    }
+
     fn visible_peers(
         &self,
         _: &Ctx,
@@ -1583,6 +1608,35 @@ async fn setting_a_policy_stores_it_applies_it_and_wakes_streams() {
     assert_eq!(net.policy().await.unwrap().as_deref(), Some("closed"));
     assert_eq!(store.policy().await.unwrap().as_deref(), Some("closed"));
     assert!(net.netmap(a.id).await.unwrap().unwrap().peers.is_empty());
+}
+
+#[tokio::test]
+async fn a_netmap_carries_the_ssh_rules_of_the_policy_in_force() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+
+    let map = net.netmap(a.id).await.unwrap().unwrap();
+    assert_eq!(map.ssh.len(), 1);
+    assert_eq!(
+        map.ssh[0].principals,
+        [std::net::IpAddr::V4(b.ipv4.unwrap())]
+    );
+
+    // The rules follow the policy as it changes.
+    net.set_policy("closed").await.unwrap();
+    assert!(net.netmap(a.id).await.unwrap().unwrap().ssh.is_empty());
+    net.set_policy("open").await.unwrap();
+    assert_eq!(net.netmap(a.id).await.unwrap().unwrap().ssh.len(), 1);
+
+    // A node whose key expired lets nobody in until it logs in again.
+    let mut expired = a.clone();
+    expired.key_expiry = Some(SystemTime::now() - Duration::from_secs(1));
+    net.plugins().store.update_node(expired).await.unwrap();
+    net.plugins().store.bump_generation().await.unwrap();
+    assert!(net.netmap(a.id).await.unwrap().unwrap().ssh.is_empty());
+    assert_eq!(net.netmap(b.id).await.unwrap().unwrap().ssh.len(), 1);
 }
 
 #[tokio::test]
@@ -3061,6 +3115,14 @@ impl PolicyEngine for RouteApprover {
     ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
         Ok(Vec::new())
     }
+    fn ssh_rules_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
+        Ok(Vec::new())
+    }
     fn visible_peers(&self, _: &Ctx, _: TailnetView<'_>, _: NodeId) -> PluginResult<Vec<NodeId>> {
         Ok(Vec::new())
     }
@@ -3207,6 +3269,14 @@ impl PolicyEngine for Steerer {
         _: TailnetView<'_>,
         _: NodeId,
     ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+        Ok(Vec::new())
+    }
+    fn ssh_rules_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
         Ok(Vec::new())
     }
     fn visible_peers(

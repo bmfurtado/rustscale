@@ -17,4 +17,4 @@ pub use node::{
     Actor, AuthKey, AuthKeyId, Node, NodeId, ProviderIdentity, Role, UnknownRole, User, UserId,
     UserProfile, is_exit_route,
 };
-pub use policy::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange};
+pub use policy::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange, SshAction, SshRule};

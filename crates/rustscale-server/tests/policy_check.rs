@@ -41,8 +41,8 @@ fn policy_check_accepts_and_refuses_files_without_a_server() {
             "tag not found: \"tag:web\"",
         ),
         (
-            r#"{"ssh": [{"action": "accept"}]}"#,
-            "\"ssh\" is not supported yet",
+            r#"{"postures": {"posture:linux": ["node:os == 'linux'"]}}"#,
+            "\"postures\" is not supported yet",
         ),
         (r#"{"acls": ["#, "policy syntax"),
         // Without a server the policy's tests run with one device for

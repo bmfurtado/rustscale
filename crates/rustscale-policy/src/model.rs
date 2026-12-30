@@ -15,6 +15,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::hujson;
+use crate::ssh::{Ssh, parse_ssh};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PolicyError {
@@ -31,11 +32,11 @@ pub enum PolicyError {
     Invalid(String),
 }
 
-fn invalid<T>(message: impl Into<String>) -> Result<T, PolicyError> {
+pub(crate) fn invalid<T>(message: impl Into<String>) -> Result<T, PolicyError> {
     Err(PolicyError::Invalid(message.into()))
 }
 
-fn syntax<T>(message: impl Into<String>) -> Result<T, PolicyError> {
+pub(crate) fn syntax<T>(message: impl Into<String>) -> Result<T, PolicyError> {
     Err(PolicyError::Syntax(message.into()))
 }
 
@@ -254,6 +255,8 @@ pub struct Policy {
     pub tag_owners: BTreeMap<String, Vec<Owner>>,
     pub acls: Vec<Acl>,
     pub grants: Vec<Grant>,
+    /// Tailscale SSH rules, in the order written.
+    pub ssh: Vec<Ssh>,
     pub auto_approvers: AutoApprovers,
     /// What the policy's author expects it to allow and refuse. See
     /// [`Policy::run_tests`].
@@ -277,7 +280,6 @@ pub struct PolicyTest {
 
 /// Sections of a Tailscale policy file this engine does not act on.
 const UNSUPPORTED_SECTIONS: &[&str] = &[
-    "ssh",
     "nodeAttrs",
     "sshTests",
     "postures",
@@ -316,11 +318,12 @@ impl Policy {
         let mut policy = Policy::default();
         let mut acls = None;
         let mut grants = None;
+        let mut ssh = None;
         for (key, value) in &top {
             match key.as_str() {
                 "groups" => policy.groups = parse_groups(value, tolerated)?,
                 "hosts" => policy.hosts = parse_hosts(value)?,
-                "tagOwners" => policy.tag_owners = parse_tag_owners(value)?,
+                "tagOwners" => policy.tag_owners = parse_tag_owners(value, tolerated)?,
                 "autoApprovers" => {
                     policy.auto_approvers = parse_auto_approvers(value, tolerated)?;
                 }
@@ -328,6 +331,7 @@ impl Policy {
                 // Parsed after the loop: rules refer to the other sections.
                 "acls" => acls = Some(value),
                 "grants" => grants = Some(value),
+                "ssh" => ssh = Some(value),
                 "$schema" => {}
                 section if UNSUPPORTED_SECTIONS.contains(&section) => {
                     if !is_empty(value) {
@@ -347,6 +351,12 @@ impl Policy {
             policy.grants = array(value, "grants")?
                 .iter()
                 .map(parse_grant)
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(value) = ssh {
+            policy.ssh = array(value, "ssh")?
+                .iter()
+                .map(parse_ssh)
                 .collect::<Result<_, _>>()?;
         }
 
@@ -373,6 +383,9 @@ impl Policy {
         }
         for grant in &self.grants {
             self.validate_grant(grant)?;
+        }
+        for rule in &self.ssh {
+            self.validate_ssh(rule)?;
         }
         Ok(())
     }
@@ -626,7 +639,7 @@ fn is_empty(value: &Value) -> bool {
     }
 }
 
-fn array<'a>(value: &'a Value, what: &str) -> Result<&'a [Value], PolicyError> {
+pub(crate) fn array<'a>(value: &'a Value, what: &str) -> Result<&'a [Value], PolicyError> {
     match value {
         Value::Array(items) => Ok(items),
         Value::Null => Ok(&[]),
@@ -645,7 +658,7 @@ fn object<'a>(
     }
 }
 
-fn string<'a>(value: &'a Value, what: &str) -> Result<&'a str, PolicyError> {
+pub(crate) fn string<'a>(value: &'a Value, what: &str) -> Result<&'a str, PolicyError> {
     value
         .as_str()
         .ok_or_else(|| PolicyError::Syntax(format!("{what} must be a string")))
@@ -680,7 +693,17 @@ fn parse_groups(
         for member in array(members, &at)? {
             let member = string(member, &format!("a member of {at}"))?;
             if member.starts_with("group:") {
-                return invalid(format!("{at}: {member:?}: groups cannot contain groups"));
+                // Tailscale reports the innermost of two nested levels.
+                let nested = value.get(member).and_then(|inner| {
+                    let inner = inner.as_array()?.iter().filter_map(Value::as_str);
+                    Some((member, inner.into_iter().find(|m| m.starts_with("group:"))?))
+                });
+                return invalid(match nested {
+                    Some((group, member)) => {
+                        format!("groups[{group:?}]: {member:?}: group members cannot be recursive")
+                    }
+                    None => format!("{at}: {member:?}: group members cannot be recursive"),
+                });
             }
             if member.starts_with("user:*@") {
                 // Read as before: a user by that name, which nobody has.
@@ -725,11 +748,22 @@ fn parse_owners(value: &Value, at: &str) -> Result<Vec<Owner>, PolicyError> {
         .collect()
 }
 
-fn parse_tag_owners(value: &Value) -> Result<BTreeMap<String, Vec<Owner>>, PolicyError> {
+fn parse_tag_owners(
+    value: &Value,
+    tolerated: &mut Tolerated,
+) -> Result<BTreeMap<String, Vec<Owner>>, PolicyError> {
     let mut tags = BTreeMap::new();
     for (tag, owners) in object(value, "tagOwners")?.into_iter().flatten() {
         if tag.strip_prefix("tag:").is_none_or(str::is_empty) {
             return invalid(format!("tag name {tag:?} must start with \"tag:\""));
+        }
+        if !tag["tag:".len()..].starts_with(|first: char| first.is_ascii_alphabetic()) {
+            // Refused only since the engine follows Tailscale here; a
+            // stored policy may hold such a tag with devices carrying it.
+            refuse(
+                tolerated,
+                format!("tagOwners[{tag:?}]: tag names must start with a letter, after 'tag:'"),
+            )?;
         }
         tags.insert(
             tag.clone(),
@@ -1331,7 +1365,7 @@ mod tests {
         assert!(
             err.unwrap_err()
                 .to_string()
-                .contains("cannot contain groups")
+                .contains("group members cannot be recursive")
         );
         let err = Policy::parse(r#"{"groups": {"group:a": ["alice"]}}"#);
         assert!(err.unwrap_err().to_string().contains("must be a user"));
@@ -1346,7 +1380,7 @@ mod tests {
 
     #[test]
     fn sections_that_are_not_enforced_are_refused_unless_empty() {
-        for section in ["ssh", "nodeAttrs", "sshTests", "postures"] {
+        for section in ["nodeAttrs", "sshTests", "postures"] {
             let text = format!(r#"{{"{section}": [{{"x": 1}}]}}"#);
             assert_eq!(
                 Policy::parse(&text),
@@ -1610,8 +1644,10 @@ mod tests {
     fn a_stored_policy_keeps_forms_that_are_now_refused() {
         let text = r#"{
             "groups": {"group:a": ["user:*@example.com"]},
+            "tagOwners": {"tag:1web": []},
             "autoApprovers": {"routes": {"10.9.0.1/24": []}},
-            "acls": [{"action": "accept", "src": ["group:a"], "dst": ["0.0.0.0/0:443", "::/0:*"]}],
+            "acls": [{"action": "accept", "src": ["group:a"],
+                      "dst": ["0.0.0.0/0:443", "::/0:*", "tag:1web:22"]}],
         }"#;
         assert!(Policy::parse(text).is_err());
         let (policy, notes) = Policy::parse_stored(text).unwrap();
@@ -1621,12 +1657,13 @@ mod tests {
                 "autoApprovers.routes[\"10.9.0.1/24\"]: has non-address bits set; expected \
                  10.9.0.0/24",
                 "groups[\"group:a\"]: \"user:*@example.com\": invalid group member type",
+                "tagOwners[\"tag:1web\"]: tag names must start with a letter, after 'tag:'",
                 "dst=\"0.0.0.0/0:443\": to allow all IP addresses, use *:port, not 0.0.0.0/0:port",
                 "dst=\"::/0:*\": to allow all IP addresses, use \"*\" or \"autogroup:internet\"",
             ]
         );
         // They mean what they meant: the route without its host bits, a
-        // member nobody is, and the prefixes as written.
+        // member nobody is, the tag as named, and the prefixes as written.
         assert!(
             policy
                 .auto_approvers
@@ -1634,7 +1671,8 @@ mod tests {
                 .contains_key(&"10.9.0.0/24".parse().unwrap())
         );
         assert_eq!(policy.groups["group:a"], ["user:*@example.com"]);
-        assert_eq!(policy.acls[0].destinations.len(), 2);
+        assert_eq!(policy.acls[0].destinations.len(), 3);
+        assert!(policy.tag_owners.contains_key("tag:1web"));
         // Everything else is refused as for a new policy, and a policy
         // without such forms has nothing noted.
         assert!(Policy::parse_stored(r#"{"ssh": [{"action": "accept"}]}"#).is_err());
