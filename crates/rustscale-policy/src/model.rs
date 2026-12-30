@@ -677,6 +677,10 @@ fn unsupported_attribute(attr: &str) -> Option<&'static str> {
     if attr == "funnel" {
         // Funnel needs Tailscale's public ingress relays.
         Some("\"funnel\"")
+    } else if attr == "https" {
+        // TODO(#107): certificates need the server to publish the DNS
+        // records that prove a node holds its name.
+        Some("\"https\" (#107)")
     } else if attr.starts_with("nextdns:") {
         // TODO(#64): rewrite the configured NextDNS resolvers per node.
         Some("\"nextdns:\" (#64)")
@@ -1781,6 +1785,10 @@ mod tests {
         assert_eq!(
             with(r#"{"target": ["*"], "attr": ["drive:share", "nextdns:abc123"]}"#),
             refused("\"nextdns:\" (#64)")
+        );
+        assert_eq!(
+            with(r#"{"target": ["*"], "attr": ["https"]}"#),
+            refused("\"https\" (#107)")
         );
         assert_eq!(
             with(r#"{"target": ["*"], "ipPool": ["100.81.0.0/16"]}"#),

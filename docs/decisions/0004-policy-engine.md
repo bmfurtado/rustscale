@@ -59,8 +59,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   including ones it does not know, and so does this engine, as Headscale
   does. Refused, by the rule above, are the ones that need a part of the
   server that does not exist: `funnel` (Tailscale's ingress relays),
-  `nextdns:` (rewriting resolvers per node, #64) and `ipPool` (address
-  pools). Refused too are names under `https://tailscale.com/cap/`:
+  `https` (certificates for nodes, #107), `nextdns:` (rewriting resolvers
+  per node, #64) and `ipPool` (address pools). Refused too are names under `https://tailscale.com/cap/`:
   those capabilities, such as file sharing, are the server's to give by
   its own rules, and the core drops them from any engine's answer.
   `disable-ipv4` is acted on by the core, which leaves the IPv4

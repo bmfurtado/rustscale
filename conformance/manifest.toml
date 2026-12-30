@@ -460,7 +460,7 @@ tests = [
 id = "policy.node-attrs"
 area = "policy"
 source = "headscale"
-description = "Node attributes (`nodeAttrs`, `randomizeClientPort`), without `nextdns:` (#64), `funnel` and `ipPool`"
+description = "Node attributes (`nodeAttrs`, `randomizeClientPort`), without `nextdns:` (#64), `https` (#107), `funnel` and `ipPool`"
 status = "partial"
 tests = [
     "rustscale-policy::node_attributes_match_tailscale",
