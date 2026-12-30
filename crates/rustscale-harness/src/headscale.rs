@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
-use crate::docker::{Container, Network, unique_name};
+use crate::docker::{Container, Network, docker, unique_name};
 
 /// Pinned so differential results don't move under us; bump deliberately.
 pub(crate) const DEFAULT_IMAGE: &str = "headscale/headscale:0.29.8";
@@ -278,6 +278,29 @@ impl Headscale {
         };
         wait_ready(&hs.container)?;
         Ok(hs)
+    }
+
+    /// Put Headscale on `net` as well, under the same name as on the
+    /// network it was started on.
+    pub fn join_network(&self, net: &Network) -> anyhow::Result<()> {
+        docker([
+            "network",
+            "connect",
+            "--alias",
+            Self::ALIAS,
+            net.name(),
+            self.container.name(),
+        ])
+        .map(drop)
+    }
+
+    /// Replace the policy file of a Headscale started with a policy,
+    /// and have Headscale read it again.
+    pub fn set_policy(&self, policy: &str) -> anyhow::Result<()> {
+        std::fs::write(self._config_dir.path().join(POLICY_FILE), policy)?;
+        // Headscale reads its policy file again when it is told to
+        // reload.
+        docker(["kill", "--signal=HUP", self.container.name()]).map(drop)
     }
 
     pub fn login_server(&self) -> String {

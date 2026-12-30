@@ -1061,7 +1061,7 @@ tests = [
 [[feature]]
 id = "policy.peer-relay"
 area = "policy"
-source = "tailscale-client"
+source = "headscale"
 description = "Peer relays: devices that cannot reach each other directly connect through a device a `tailscale.com/cap/relay` grant lets them use"
 status = "partial"
 tests = [

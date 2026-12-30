@@ -4958,94 +4958,151 @@ fn folders_shared_with_taildrive_are_read_and_written_as_the_policy_grants() {
     assert_eq!(ours, expected);
 }
 
+/// The policy of the peer relay tests, with `relay_grant` among its
+/// grants or nothing in its place.
+fn relay_policy(relay_grant: &str) -> String {
+    format!(
+        r#"{{
+            "tagOwners": {{"tag:relay": ["alice@"]}},
+            "grants": [
+                {{"src": ["*"], "dst": ["*"], "ip": ["*"]}},
+                {relay_grant}
+            ],
+        }}"#
+    )
+}
+
+/// The kind of path a `tailscale ping` was answered over: `DERP` for
+/// the server's relay, `peer-relay` for a peer's.
+fn kind_of(path: &str) -> String {
+    path.split('(').next().unwrap_or_default().to_owned()
+}
+
+/// Alice's devices `a` and `b` and bob's `c` and `d` sit on two networks
+/// that do not reach each other; `between`, on both, offers to relay.
+/// Gives the kinds of path each pair talks over, first while no grant
+/// lets anyone use the relay, then once `set_policy` has been given the
+/// policy that grants it to alice alone.
+fn peer_relay_as_clients_see_it(
+    (left, right): (&Network, &Network),
+    login_server: &str,
+    (alice, bob, relay): (&str, &str, &str),
+    set_policy: &dyn Fn(&str),
+) -> Vec<(String, String)> {
+    let a = TailscaleNode::start(left, "a").unwrap();
+    let b = TailscaleNode::start(right, "b").unwrap();
+    let c = TailscaleNode::start(left, "c").unwrap();
+    let d = TailscaleNode::start(right, "d").unwrap();
+    let between = TailscaleNode::start_on_networks(&[left, right], "between").unwrap();
+    for (node, key) in [
+        (&a, alice),
+        (&b, alice),
+        (&c, bob),
+        (&d, bob),
+        (&between, relay),
+    ] {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+    }
+    for node in [&a, &b, &c, &d] {
+        node.wait_for_peers(4, Duration::from_secs(30)).unwrap();
+    }
+    let alices = || kind_of(&a.ping_path("b").unwrap().unwrap_or_default());
+    let bobs = || kind_of(&c.ping_path("d").unwrap().unwrap_or_default());
+    // Both pairs talk from here on, so each has had the same time to
+    // find the relay whenever their paths are compared.
+    let both_for = |time: Duration| {
+        let deadline = Instant::now() + time;
+        let mut seen = std::collections::BTreeSet::new();
+        while Instant::now() < deadline {
+            seen.insert((alices(), bobs()));
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        seen.into_iter().collect::<Vec<_>>()
+    };
+
+    // The device between them offers to relay, but no grant lets
+    // anyone use it.
+    between.set(&["--relay-server-port=40000"]).unwrap();
+    let mut seen = both_for(Duration::from_secs(20));
+
+    // With the grant alice's pair finds the peer relay and moves to it.
+    let grant =
+        r#"{"src": ["alice@"], "dst": ["tag:relay"], "app": {"tailscale.com/cap/relay": []}}"#;
+    set_policy(&relay_policy(grant));
+    let granted = Instant::now();
+    while alices() != "peer-relay" {
+        assert!(
+            granted.elapsed() < Duration::from_secs(60),
+            "alice's devices never moved to the peer relay"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let took = granted.elapsed();
+    // The path is the relay's address at the port it was told to use.
+    let relayed = a.ping_path("b").unwrap().unwrap_or_default();
+    assert!(relayed.contains(":40000:vni:"), "{relayed}");
+    // The grant is alice's alone. Bob's pair is watched for as long
+    // again as hers took to move, and then some. (One granted device is
+    // enough for a pair: it asks the relay for both.)
+    seen.extend(both_for(took + Duration::from_secs(20)));
+    seen
+}
+
 /// Two devices that cannot reach each other directly talk through a
 /// third as a peer relay, once it offers to relay and the policy grants
-/// them its use.
+/// them its use; two that are not granted it keep to the server's relay.
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
     require_docker!();
-    let policy = |relay_grant: &str| {
-        format!(
-            r#"{{
-                "tagOwners": {{"tag:relay": ["alice@"]}},
-                "grants": [
-                    {{"src": ["*"], "dst": ["*"], "ip": ["*"]}},
-                    {relay_grant}
-                ],
-            }}"#
-        )
-    };
-    // Each device on a network of its own: only the relay is on both.
     let (left, _relay, server) = setup();
     let right = Network::create().unwrap();
     server.create_user("alice").unwrap();
     server.create_user("bob").unwrap();
-    server.set_policy(&policy("")).unwrap();
-    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
-    let bobs_key = server.create_auth_key("bob", &["--reusable"]).unwrap();
-    let relay_key = server
+    server.set_policy(&relay_policy("")).unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob = server.create_auth_key("bob", &["--reusable"]).unwrap();
+    let relay = server
         .create_auth_key("alice", &["--tag", "tag:relay"])
         .unwrap();
-    let a = TailscaleNode::start(&left, "a").unwrap();
-    let b = TailscaleNode::start(&right, "b").unwrap();
-    // Bob's two devices sit beside alice's, and are never granted the
-    // relay.
-    let c = TailscaleNode::start(&left, "c").unwrap();
-    let d = TailscaleNode::start(&right, "d").unwrap();
-    let between = TailscaleNode::start_on_networks(&[&left, &right], "between").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
-    join(&server, &c, &bobs_key);
-    join(&server, &d, &bobs_key);
-    join(&server, &between, &relay_key);
-    for node in [&a, &b, &c, &d] {
-        node.wait_for_peers(4, Duration::from_secs(30)).unwrap();
-    }
-    let path = || a.ping_path("b").unwrap().unwrap_or_default();
-    let bobs_path = || c.ping_path("d").unwrap().unwrap_or_default();
-    let through_the_server = |path: &str| path.starts_with("DERP(");
+    let ours = peer_relay_as_clients_see_it(
+        (&left, &right),
+        &server.login_server(),
+        (&alice, &bob, &relay),
+        &|policy| server.set_policy(policy).unwrap(),
+    );
 
-    // The device between them offers to relay, but no grant lets the
-    // two use it: they keep talking through the server's relay.
-    between.set(&["--relay-server-port=40000"]).unwrap();
-    // Both pairs talk from here on, so each has had the same time to
-    // find the relay when the paths are compared further down.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        let (alices, bobs) = (path(), bobs_path());
-        assert!(through_the_server(&alices), "without a grant: {alices}");
-        assert!(through_the_server(&bobs), "without a grant: {bobs}");
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    let (left, right) = (Network::create().unwrap(), Network::create().unwrap());
+    let without = relay_policy("");
+    let setup = rustscale_harness::HeadscaleSetup {
+        policy: Some(&without),
+        ..Default::default()
+    };
+    let hs = Headscale::start_with(&left, &setup).unwrap();
+    hs.join_network(&right).unwrap();
+    let (alice, bob) = (
+        hs.create_user("alice").unwrap(),
+        hs.create_user("bob").unwrap(),
+    );
+    let relay = hs.create_tagged_auth_key(alice, &["tag:relay"]).unwrap();
+    let (alice, bob) = (
+        hs.create_auth_key(alice).unwrap(),
+        hs.create_auth_key(bob).unwrap(),
+    );
+    let theirs = peer_relay_as_clients_see_it(
+        (&left, &right),
+        &hs.login_server(),
+        (&alice, &bob, &relay),
+        &|policy| hs.set_policy(policy).unwrap(),
+    );
 
-    // With the grant they find the peer relay and move to it.
-    let grant =
-        r#"{"src": ["alice@"], "dst": ["tag:relay"], "app": {"tailscale.com/cap/relay": []}}"#;
-    server.set_policy(&policy(grant)).unwrap();
-    let granted = Instant::now();
-    eventually(&server, Duration::from_secs(60), || {
-        let path = path();
-        path.starts_with("peer-relay(")
-            .then_some(())
-            .ok_or(format!("not through the peer relay yet: {path}"))
-    });
-    // The path is the relay's address on the network the two share with
-    // it, at the port it was told to use.
-    let took = granted.elapsed();
-    let relayed = path();
-    assert!(relayed.contains(":40000:vni:"), "{relayed}");
-
-    // The grant is alice's alone. Bob's two devices, placed as hers
-    // are, stay on the server's relay while hers use the peer. (One
-    // granted device is enough for a pair: it asks the relay for both.)
-    // Bob's are watched for as long again as alice's took to move, and
-    // then some.
-    let deadline = Instant::now() + took + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        let (bobs, alices) = (bobs_path(), path());
-        assert!(through_the_server(&bobs), "bob has no grant: {bobs}");
-        assert!(alices.starts_with("peer-relay("), "{alices}");
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    assert_eq!(
+        ours, theirs,
+        "rustscale (left) and Headscale (right) differ"
+    );
+    // Alice's pair, then bob's: both on the server's relay without the
+    // grant, and only alice's on the peer's with it.
+    let pair = |alices: &str, bobs: &str| (alices.to_owned(), bobs.to_owned());
+    assert_eq!(ours, [pair("DERP", "DERP"), pair("peer-relay", "DERP")]);
 }
