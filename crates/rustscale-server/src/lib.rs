@@ -206,6 +206,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         dns: config.dns.settings()?,
         client_log_upload: config.logtail.enabled,
         taildrop: config.taildrop.enabled,
+        auto_update: config.auto_update.enabled,
         operation_timeout: config.operation_timeout,
         ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
         web_session_lifetime: config.web.session_lifetime,
@@ -1780,7 +1781,7 @@ mod tests {
             let id = rustscale_types::NodeId(1);
             let reported = state
                 .tailnet
-                .update_endpoints(id, None, Vec::new(), Some(hostinfo));
+                .update_endpoints(id, None, Vec::new(), Some(hostinfo), 0);
             reported.await.unwrap();
             let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
             assert!(nodes[0].get("client_version").is_none(), "{forged:?}");
@@ -2097,6 +2098,7 @@ mod tests {
                 None,
                 Vec::new(),
                 Some(hostinfo),
+                0,
             )
             .await
             .unwrap();

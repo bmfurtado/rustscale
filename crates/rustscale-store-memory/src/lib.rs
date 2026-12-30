@@ -295,6 +295,7 @@ impl Store for MemoryStore {
             approved_routes: new.approved_routes,
             name_chosen: false,
             tags_given: false,
+            cap_version: None,
         };
         s.nodes.insert(node.id, node.clone());
         Ok(node)

@@ -276,6 +276,7 @@ impl MapStream {
                 ("DiscoKey", "DiscoKey"),
                 ("Online", "Online"),
                 ("KeyExpiry", "KeyExpiry"),
+                ("Cap", "Cap"),
             ] {
                 if let Some(value) = patch.get(from) {
                     peer[to] = value.clone();
@@ -550,11 +551,14 @@ async fn map_stream_sends_self_then_peer_updates() {
     assert_eq!(
         first["Node"]["CapMap"],
         json!({
+            "default-auto-update": [false],
             "https://tailscale.com/cap/file-sharing": [],
             "https://tailscale.com/cap/ssh": [],
             "ssh-env-vars": [],
         })
     );
+    // The node's own client version, as it gave it in this request.
+    assert_eq!(first["Node"]["Cap"], 130);
     assert_eq!(first["SSHPolicy"], json!({"rules": []}));
     assert!(first["DERPMap"]["Regions"].is_object());
 
@@ -915,11 +919,21 @@ async fn a_node_is_given_the_file_sharing_capability_unless_taildrop_is_off() {
     let file_sharing = "https://tailscale.com/cap/file-sharing";
     // Next to what every node may do: run its SSH server.
     let ssh = "https://tailscale.com/cap/ssh";
+    let auto_update = "default-auto-update";
     for (config, caps) in [
-        ("", json!({file_sharing: [], ssh: [], "ssh-env-vars": []})),
+        (
+            "",
+            json!({auto_update: [false], file_sharing: [], ssh: [], "ssh-env-vars": []}),
+        ),
         (
             "[taildrop]\nenabled = false",
-            json!({ssh: [], "ssh-env-vars": []}),
+            json!({auto_update: [false], ssh: [], "ssh-env-vars": []}),
+        ),
+        // What clients do about updating themselves, where their user
+        // has not chosen, is the administrator's to set.
+        (
+            "[auto_update]\nenabled = true",
+            json!({auto_update: [true], file_sharing: [], ssh: [], "ssh-env-vars": []}),
         ),
     ] {
         let server = server_with(config).await;
@@ -969,7 +983,11 @@ async fn a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_fi
     assert_eq!(on_web["Node"]["User"], tagged_devices);
     assert_eq!(
         on_web["Node"]["CapMap"],
-        json!({"https://tailscale.com/cap/ssh": [], "ssh-env-vars": []})
+        json!({
+            "default-auto-update": [false],
+            "https://tailscale.com/cap/ssh": [],
+            "ssh-env-vars": [],
+        })
     );
     let on_laptop = a
         .map_stream(1, "")
@@ -1149,7 +1167,12 @@ async fn an_open_stream_is_sent_only_what_changed() {
         patched.extend(patch.keys().cloned());
     }
     let patched: Vec<&str> = patched.iter().map(String::as_str).collect();
-    assert_eq!(patched, ["DiscoKey", "Endpoints", "NodeID", "Online"]);
+    // Its first map request also says which version its client is.
+    assert_eq!(
+        patched,
+        ["Cap", "DiscoKey", "Endpoints", "NodeID", "Online"]
+    );
+    assert_eq!(sent[0]["PeersChangedPatch"][0]["Cap"], 130);
     assert_eq!(
         sent[0]["PeersChangedPatch"][0]["Endpoints"],
         json!(["192.0.2.2:41641"])
@@ -3010,6 +3033,7 @@ async fn the_policys_node_attributes_reach_the_nodes_they_target() {
     assert_eq!(
         on_web["Node"]["CapMap"],
         json!({
+            "default-auto-update": [false],
             "disable-ipv4": [],
             "drive:share": [],
             "randomize-client-port": [],
@@ -3031,6 +3055,7 @@ async fn the_policys_node_attributes_reach_the_nodes_they_target() {
     assert_eq!(
         on_laptop["Node"]["CapMap"],
         json!({
+            "default-auto-update": [false],
             "drive:access": [],
             file_sharing: [],
             "randomize-client-port": [],
@@ -3070,8 +3095,89 @@ async fn the_policys_node_attributes_reach_the_nodes_they_target() {
     // What is left is what the server gives every node.
     assert_eq!(
         on_web["Node"]["CapMap"],
-        json!({ssh: [], "ssh-env-vars": []})
+        json!({"default-auto-update": [false], ssh: [], "ssh-env-vars": []})
     );
+}
+
+#[tokio::test]
+async fn nodes_are_told_each_others_client_versions_and_who_administers() {
+    let server = server().await;
+    let tailnet = &server.state.tailnet;
+    tailnet
+        .set_policy(r#"{"tagOwners": {"tag:web": ["alice@"]}, "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
+        .await
+        .unwrap();
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let admin = "https://tailscale.com/cap/is-admin";
+
+    // An old client and a new one of the same user, a Member.
+    let mut a = server.connect(1).await;
+    a.register(1, "old", Some(&key)).await;
+    let mut stream_a = a.map_stream_as(1, "", 95).await;
+    let first = stream_a.next().await.unwrap();
+    assert_eq!(first["Node"]["Cap"], 95);
+    assert!(first["Node"]["CapMap"].get(admin).is_none());
+
+    let mut b = server.connect(2).await;
+    b.register(2, "new", Some(&key)).await;
+    let mut stream_b = b.map_stream_as(2, "", 130).await;
+    // Each is told the other's version, not its own.
+    let on_new = stream_b
+        .until("the old client", |m| m["Peers"][0]["Cap"] == 95)
+        .await;
+    assert_eq!(on_new["Node"]["Cap"], 130);
+    let on_old = stream_a
+        .until("the new client", |m| m["Peers"][0]["Cap"] == 130)
+        .await;
+    assert_eq!(on_old["Node"]["Cap"], 95);
+    // The version is kept with the node.
+    let stored = tailnet.plugins().store.get_node(NodeId(2)).await.unwrap();
+    assert_eq!(stored.unwrap().cap_version, Some(130));
+
+    // The user becomes an administrator: their devices are told so.
+    let alice = tailnet.plugins().store.list_users().await.unwrap()[0].id;
+    for (role, administers) in [
+        (rustscale_types::Role::Admin, true),
+        (rustscale_types::Role::Auditor, false),
+        (rustscale_types::Role::Owner, true),
+        (rustscale_types::Role::BillingAdmin, false),
+        (rustscale_types::Role::ItAdmin, true),
+        (rustscale_types::Role::Member, false),
+        (rustscale_types::Role::NetworkAdmin, true),
+    ] {
+        tailnet.set_user_role(alice, role).await.unwrap();
+        let seen = stream_a
+            .until("the role", |m| {
+                m["Node"]["CapMap"].get(admin).is_some() == administers
+            })
+            .await;
+        assert_eq!(
+            seen["Node"]["CapMap"].get(admin),
+            administers.then_some(&json!([])),
+            "{role}"
+        );
+        // Nothing of it is told to peers.
+        assert!(seen["Peers"][0]["CapMap"].get(admin).is_none());
+    }
+
+    // A tagged device has nobody behind it, whoever's key brought it.
+    let mut c = server.connect(3).await;
+    c.register(3, "web", Some(&web_key)).await;
+    let on_web = c.map_stream(3, "").await.next().await.unwrap();
+    assert!(on_web["Node"]["CapMap"].get(admin).is_none());
 }
 
 #[tokio::test]
