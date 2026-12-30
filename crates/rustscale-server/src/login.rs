@@ -31,7 +31,7 @@ use axum::routing::get;
 use axum::{Form, Router};
 use rustscale_core::{Approval, CoreError, PendingRegistration, PendingSshCheck, SshCheckDecision};
 use rustscale_plugin_api::{
-    Identity, InteractiveAuth, LoginCallback, LoginOutcome, RegistrationId,
+    Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginPurpose, RegistrationId,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -291,7 +291,7 @@ async fn start(State(state): State<AppState>, Path(id): Path<String>) -> Respons
         );
         return page(StatusCode::OK, "Device registration", &body);
     };
-    begin_login(&state, provider.as_ref(), &id).await
+    begin_login(&state, provider.as_ref(), &id, LoginPurpose::Join).await
 }
 
 fn ssh_check_gone() -> Response {
@@ -355,7 +355,9 @@ async fn ssh_check(State(state): State<AppState>, Path(id): Path<String>) -> Res
         );
         return page(StatusCode::OK, "SSH connection check", &body);
     };
-    begin_login(&state, provider.as_ref(), &check.id).await
+    // A check asks whether the person is there now: a session the
+    // provider still has with this browser does not say so.
+    begin_login(&state, provider.as_ref(), &check.id, LoginPurpose::ProveNow).await
 }
 
 /// Send the browser to the identity provider to sign in for `id`.
@@ -363,8 +365,9 @@ async fn begin_login(
     state: &AppState,
     provider: &dyn InteractiveAuth,
     id: &RegistrationId,
+    purpose: LoginPurpose,
 ) -> Response {
-    match provider.begin(&state.tailnet.ctx(), id).await {
+    match provider.begin(&state.tailnet.ctx(), id, purpose).await {
         Ok(login) if is_token(&login.state) => with_cookie(
             redirect(StatusCode::FOUND, &login.url),
             &set_cookie(

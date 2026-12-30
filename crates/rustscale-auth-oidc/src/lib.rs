@@ -30,8 +30,8 @@ use openidconnect::{
     StandardErrorResponse, StandardTokenResponse, UserInfoClaims,
 };
 use rustscale_plugin_api::{
-    Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginStart, PluginError,
-    PluginResult, RegistrationId, async_trait,
+    Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginPurpose, LoginStart,
+    PluginError, PluginResult, RegistrationId, async_trait,
 };
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -155,6 +155,12 @@ struct Provider {
     discovered: Instant,
 }
 
+/// What asks a provider to have the person sign in again instead of
+/// going by a session it has (OpenID Connect Core, section 3.1.2.1).
+const FRESH_LOGIN: [(&str, &str); 2] = [("prompt", "login"), ("max_age", "0")];
+/// How far a provider's clock may be behind this server's.
+const CLOCK_LEEWAY: Duration = Duration::from_secs(60);
+
 /// A login the browser has been sent to the provider for.
 struct InProgress {
     registration: RegistrationId,
@@ -163,6 +169,9 @@ struct InProgress {
     /// SHA-256 of the secret only the starting browser holds.
     browser_secret_hash: [u8; 32],
     expires: Instant,
+    /// For a login that is to show the person is there now: when it
+    /// started. A sign-in from before then is not one.
+    fresh_since: Option<SystemTime>,
 }
 
 /// OpenID Connect as an [`InteractiveAuth`] provider.
@@ -277,7 +286,7 @@ impl OidcLogin {
         &self,
         code: String,
         login: &InProgress,
-    ) -> Result<(Claims, SystemTime), String> {
+    ) -> Result<(Claims, SystemTime, Option<SystemTime>), String> {
         let provider = self.provider.read().await.clone();
         let verifier = PkceCodeVerifier::new(login.pkce_verifier.secret().clone());
         let tokens = provider
@@ -309,6 +318,7 @@ impl OidcLogin {
         }
         let token_claims = verified?;
         let expiry: SystemTime = token_claims.expiration().into();
+        let signed_in: Option<SystemTime> = token_claims.auth_time().map(Into::into);
         let mut claims = Claims::from_id_token(token_claims);
 
         // The userinfo endpoint may know more (groups, a verified email).
@@ -327,7 +337,7 @@ impl OidcLogin {
                 }
             }
         }
-        Ok((claims, expiry))
+        Ok((claims, expiry, signed_in))
     }
 }
 
@@ -373,7 +383,13 @@ impl InteractiveAuth for OidcLogin {
         PLUGIN
     }
 
-    async fn begin(&self, _ctx: &Ctx, registration: &RegistrationId) -> PluginResult<LoginStart> {
+    async fn begin(
+        &self,
+        _ctx: &Ctx,
+        registration: &RegistrationId,
+        purpose: LoginPurpose,
+    ) -> PluginResult<LoginStart> {
+        let fresh = purpose == LoginPurpose::ProveNow;
         let provider = self.provider.read().await.clone();
         let (challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
         let state = random_token()?;
@@ -389,8 +405,19 @@ impl InteractiveAuth for OidcLogin {
         for scope in self.config.scopes.iter().filter(|s| *s != "openid") {
             request = request.add_scope(Scope::new(scope.clone()));
         }
+        // To show they are there now, the person signs in again: the
+        // provider is told not to go by the session it has, whatever
+        // the configuration says about prompts otherwise.
+        let asked_fresh = |name: &str| fresh && FRESH_LOGIN.iter().any(|(n, _)| *n == name);
         for (name, value) in &self.config.extra_params {
-            request = request.add_extra_param(name, value);
+            if !asked_fresh(name) {
+                request = request.add_extra_param(name, value);
+            }
+        }
+        if fresh {
+            for (name, value) in FRESH_LOGIN {
+                request = request.add_extra_param(name, value);
+            }
         }
         let (url, _, nonce) = request.set_pkce_challenge(challenge).url();
 
@@ -411,6 +438,7 @@ impl InteractiveAuth for OidcLogin {
                 pkce_verifier,
                 browser_secret_hash: hash(&browser_secret),
                 expires: Instant::now() + LOGIN_LIFETIME,
+                fresh_since: fresh.then(SystemTime::now),
             },
         );
         Ok(LoginStart {
@@ -444,13 +472,35 @@ impl InteractiveAuth for OidcLogin {
             return denied("The identity provider sent no authorization code.");
         };
 
-        let (claims, token_expiry) = match self.verified_claims(code, &login).await {
+        let (claims, token_expiry, signed_in) = match self.verified_claims(code, &login).await {
             Ok(verified) => verified,
             Err(reason) => {
                 tracing::warn!(registration = ?login.registration, %reason, "OIDC login failed");
                 return denied("The login could not be verified with the identity provider.");
             }
         };
+        // Asked to have the person sign in again, a provider that says
+        // when they signed in is held to it. One that does not say is
+        // taken at its word that it did as asked.
+        if let Some(since) = login.fresh_since {
+            match signed_in {
+                Some(at) if at + CLOCK_LEEWAY < since => {
+                    tracing::info!(
+                        registration = ?login.registration,
+                        subject = %claims.subject,
+                        "the OIDC provider answered with an earlier sign-in where a new one was asked for"
+                    );
+                    return denied(
+                        "The identity provider did not have you sign in again. Start again from your device.",
+                    );
+                }
+                Some(_) => {}
+                None => tracing::debug!(
+                    registration = ?login.registration,
+                    "the OIDC provider does not say when the person signed in"
+                ),
+            }
+        }
         if let Err(reason) = claims.check_allowed(&self.config) {
             tracing::info!(
                 registration = ?login.registration,

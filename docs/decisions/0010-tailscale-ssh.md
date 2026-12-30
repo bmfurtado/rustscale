@@ -136,10 +136,27 @@ when the connection was held.
   the user the connecting node belongs to can decide; anyone else who
   signs in is told that the connection is not theirs and is shown
   nothing about it. The provider's own rules on who may log in apply as
-  for any login. The provider is not asked to make the person type
-  their password again: whether a session it already has with their
-  browser is enough is the provider's to say, as in Headscale, which
-  also has the person confirm on a page of its own.
+  for any login.
+- **Proposed, not yet agreed: the provider is asked for a new sign-in.**
+  A check asks whether the person is at the keyboard now, and a session
+  the provider still has with their browser does not say so: whoever
+  holds the unlocked device would come back from the provider without
+  typing anything. So a login for a check asks the provider to have the
+  person sign in again (`prompt=login` and `max_age=0`, OpenID Connect
+  Core 3.1.2.1), whatever prompt the configuration asks for otherwise,
+  and a provider that says when the person signed in (`auth_time`) is
+  refused when that was before the login started. One that does not
+  say is taken at its word. A device joining is not held to this.
+  Tailscale's documentation says the person signs in again and does
+  not say whether a session they already have is enough. Headscale
+  sends the same request as for a device joining
+  (`hscontrol/oidc.go` at `69349bdc`: the configured `extra_params`
+  only, and `auth_time` is not read), so there a session is enough. The
+  cost of asking: one more password entry per check period, and a
+  provider that ignores the request without reporting `auth_time`
+  cannot be told apart from one that honoured it. This needs
+  `InteractiveAuth::begin` to be told what a login is for
+  (`LoginPurpose`).
 - **An administrator vouches for everyone else.** `rustscale ssh-checks
   list`, `approve` and `deny` decide the connections that wait. A user
   the administrator created has no provider to sign in at; their link

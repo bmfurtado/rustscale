@@ -15,8 +15,8 @@ use rustscale_core::{
 };
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{
-    Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginStart, PluginResult,
-    RegistrationId, async_trait,
+    Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginPurpose, LoginStart,
+    PluginResult, RegistrationId, async_trait,
 };
 use rustscale_store_memory::MemoryStore;
 use rustscale_types::{MachineKey, NodeId, NodeKey, UserProfile};
@@ -39,7 +39,12 @@ impl InteractiveAuth for StubProvider {
         "stub"
     }
 
-    async fn begin(&self, _: &Ctx, registration: &RegistrationId) -> PluginResult<LoginStart> {
+    async fn begin(
+        &self,
+        _: &Ctx,
+        registration: &RegistrationId,
+        purpose: LoginPurpose,
+    ) -> PluginResult<LoginStart> {
         let mut logins = self.logins.lock().unwrap();
         let n = logins.len() as u8 + 1;
         let state = format!("{n:02x}").repeat(32);
@@ -48,8 +53,13 @@ impl InteractiveAuth for StubProvider {
             state.clone(),
             (registration.clone(), browser_secret.clone()),
         );
+        // The address says when the person is to sign in again.
+        let page = match purpose {
+            LoginPurpose::Join => "authorize",
+            LoginPurpose::ProveNow => "authorize-again",
+        };
         Ok(LoginStart {
-            url: format!("https://idp.example/authorize?state={state}"),
+            url: format!("https://idp.example/{page}?state={state}"),
             state,
             browser_secret,
         })
@@ -571,6 +581,14 @@ impl Site {
     async fn sign_in_for(&self, id: &RegistrationId) -> (String, String, Page) {
         let start = self.get(&format!("/ssh/check/{id}"), "").await;
         assert_eq!(start.status, StatusCode::FOUND, "{}", start.body);
+        // The provider is asked to have the person sign in again.
+        assert!(
+            start
+                .location()
+                .starts_with("https://idp.example/authorize-again?"),
+            "{:?}",
+            start.location()
+        );
         let state = start.location().rsplit('=').next().unwrap().to_owned();
         let back = self
             .get(
