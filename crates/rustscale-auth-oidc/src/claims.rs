@@ -3,7 +3,7 @@
 
 use openidconnect::core::CoreGenderClaim;
 use openidconnect::{AdditionalClaims, IdTokenClaims, UserInfoClaims};
-use rustscale_types::{ProviderIdentity, UserProfile};
+use rustscale_types::{ProviderIdentity, Role, UserProfile};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::OidcConfig;
@@ -159,6 +159,23 @@ impl Claims {
             return Err("not a member of any group in allowed_groups");
         }
         Ok(())
+    }
+
+    /// The role this login gives the user under `config`, if the
+    /// provider's groups decide roles at all.
+    ///
+    /// The groups are those the allow-list reads: exactly as the
+    /// provider sent them, from the verified ID token or from userinfo
+    /// about the same subject. A user in the groups of several roles
+    /// gets the first in Tailscale's order, Owner first; one in none of
+    /// them is a member, which is also how a role is taken away.
+    pub fn role(&self, config: &OidcConfig) -> Option<Role> {
+        if config.role_groups.is_empty() {
+            return None;
+        }
+        let held = |groups: &Vec<String>| groups.iter().any(|group| self.groups.contains(group));
+        let role = config.role_groups.iter().find(|(_, groups)| held(groups));
+        Some(role.map_or(Role::Member, |(role, _)| *role))
     }
 
     pub fn into_profile(self, config: &OidcConfig) -> UserProfile {

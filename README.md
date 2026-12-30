@@ -45,6 +45,9 @@ tailscale ping <name>                  # nodes reach each other by name
 rustscale policy check --file policy.hujson
 rustscale -c config.toml policy set --file policy.hujson
 
+# roles decide who is in `autogroup:admin` and the like, and who may tag
+rustscale -c config.toml users set-role alice admin
+
 # let a node route a subnet, or be an exit node, once it offers to
 tailscale set --advertise-routes=10.0.0.0/24 --advertise-exit-node
 rustscale -c config.toml nodes list-routes

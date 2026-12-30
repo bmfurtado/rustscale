@@ -69,10 +69,9 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   a key outlived by its tag registers nothing. The refused attempt does
   not use up a single-use key: it works again if the tag comes back. A
   registration is one transaction (see `0007-transactions.md`), so this
-  holds whenever the refusal comes. Tailscale also asks that
-  whoever creates the key owns the tag; rustscale has no such person yet,
-  since every key is made by the administrator, who may apply any tag
-  (#30). Without a policy nothing defines tags and none is refused.
+  holds whenever the refusal comes. Whoever creates the key must also
+  own the tag (see `0011-user-roles.md`). Without a policy nothing
+  defines tags and none is refused.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no

@@ -82,8 +82,18 @@ enum UsersCommand {
         #[arg(short, long)]
         email: Option<String>,
     },
-    /// Remove a user and their pre-auth keys. A user who still has nodes
-    /// is not removed: delete the nodes first.
+    /// Give a user a role: owner, admin, network-admin, it-admin,
+    /// billing-admin, auditor or member. Where `[oidc] role_groups` is
+    /// set, a user of the identity provider gets their role from their
+    /// groups again at their next login.
+    SetRole {
+        /// The user, as the LOGIN column of `users list` shows them.
+        user: String,
+        role: String,
+    },
+    /// Remove a user, their pre-auth keys, and the keys they created
+    /// for other users (`--as`), which stop registering nodes. A user
+    /// who still has nodes is not removed: delete the nodes first.
     #[command(visible_alias = "delete")]
     Destroy {
         #[command(flatten)]
@@ -185,6 +195,12 @@ struct CreateKey {
     /// Tag given to nodes registered with this key, e.g. `tag:server`. Repeatable.
     #[arg(long = "tag")]
     tags: Vec<String>,
+    /// Make the key on behalf of this user (a LOGIN of `users list`): it
+    /// can only carry tags the policy lets them apply, and stops working
+    /// if they lose that right. Without this the key is the
+    /// administrator's own and may carry any tag the policy defines.
+    #[arg(long = "as", value_name = "USER")]
+    created_by: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -533,12 +549,32 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
                 .get(&format!("/v1/users?{}", query.join("&")))
                 .await?
         }
+        UsersCommand::SetRole { user, role } => {
+            let user: admin::User = client
+                .post("/v1/users/role", &admin::SetRole { user, role })
+                .await?;
+            if output == Output::Json {
+                return print_json(&user);
+            }
+            vec![user]
+        }
         UsersCommand::Destroy { user, force } => {
             let user = user.find(client).await?;
-            let question = format!(
-                "Remove user {:?} (id {}) and their pre-auth keys?",
+            let keys: Vec<admin::PreAuthKey> = client.get("/v1/preauthkeys").await?;
+            let for_others = keys
+                .iter()
+                .filter(|k| k.created_by.as_ref() == Some(&user.login) && k.user != user.login)
+                .count();
+            let mut question = format!(
+                "Remove user {:?} (id {}) and their pre-auth keys",
                 user.name, user.id
             );
+            if for_others > 0 {
+                question.push_str(&format!(
+                    ", and {for_others} key(s) they created for other users"
+                ));
+            }
+            question.push('?');
             if !force && !confirmed(&question)? {
                 anyhow::bail!("not confirmed; nothing was removed (--force skips the question)");
             }
@@ -570,6 +606,8 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
         .map(|u| {
             vec![
                 u.id.to_string(),
+                u.login,
+                u.role.to_string(),
                 u.name,
                 u.email.unwrap_or_default(),
                 u.provider
@@ -580,7 +618,10 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
             ]
         })
         .collect();
-    print_table(&["ID", "NAME", "EMAIL", "ISSUER", "SUBJECT"], &rows);
+    print_table(
+        &["ID", "LOGIN", "ROLE", "NAME", "EMAIL", "ISSUER", "SUBJECT"],
+        &rows,
+    );
     Ok(())
 }
 
@@ -601,6 +642,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                 ephemeral: args.ephemeral,
                 tags: args.tags,
                 expires_in_secs,
+                created_by: args.created_by,
             };
             let key: admin::PreAuthKey = client.post("/v1/preauthkeys", &req).await?;
             if output == Output::Json {
@@ -635,6 +677,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                         k.id.to_string(),
                         k.prefix,
                         k.user,
+                        k.created_by.unwrap_or_else(|| "-".into()),
                         yes_no(k.reusable),
                         yes_no(k.ephemeral),
                         yes_no(k.used),
@@ -648,6 +691,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                     "ID",
                     "PREFIX",
                     "USER",
+                    "CREATED BY",
                     "REUSABLE",
                     "EPHEMERAL",
                     "USED",
