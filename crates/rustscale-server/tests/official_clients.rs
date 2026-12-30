@@ -381,7 +381,9 @@ fn clients_show_the_profile_a_user_was_created_with() {
     assert_eq!(named(&["--email", "alice@example.com"]), ["alice"]);
     assert_eq!(named(&["--name", "bob"]), ["bob"]);
     assert_eq!(named(&["--identifier", "2"]), ["bob"]);
+    assert!(named(&["--name", "bob", "--identifier", "1"]).is_empty());
     assert!(named(&["--name", "bob", "--email", "alice@example.com"]).is_empty());
+    assert!(named(&["--email", "nobody@example.com"]).is_empty());
 }
 
 #[test]

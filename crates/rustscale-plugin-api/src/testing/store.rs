@@ -102,7 +102,19 @@ pub async fn local_users_are_given_a_profile(store: &dyn Store) {
             ..alice.clone()
         }
     );
-    // Two local users may be given one address.
+    let partial = LocalProfile {
+        display_name: Some("Al".into()),
+        ..LocalProfile::default()
+    };
+    let replaced = store.set_user_profile(alice.id, partial).await.unwrap();
+    assert_eq!(
+        replaced,
+        User {
+            display_name: Some("Al".into()),
+            ..alice.clone()
+        }
+    );
+    // Two local users may be described alike, address included.
     store.set_user_profile(bob.id, full.clone()).await.unwrap();
     store
         .set_user_profile(alice.id, full.clone())
