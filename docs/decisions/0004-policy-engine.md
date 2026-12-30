@@ -256,7 +256,8 @@ keeps the user as the one who tagged it and its key does not expire.
   key's, when the key may give every one of them, and is refused
   otherwise. A key with tags may give those tags and the tags whose
   owners name one of them, one step and no further; what its user owns
-  does not count. A key without tags may give the tags its user owns.
+  does not count. A key without tags may give the tags its user owns; one that
+  another user made gives only the tags that user owns too.
   This is what Tailscale and Headscale's development branch do;
   Headscale's releases refuse every request for tags beside a key.
 - A request is granted whole or refused. One that names more tags than

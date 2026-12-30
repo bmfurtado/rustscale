@@ -937,7 +937,8 @@ impl Tailnet {
     /// tags it asked for, `requested`, in place of the tags the
     /// credential gives. As on Tailscale: a credential that gives tags
     /// may give those and the tags the policy lets one of them own; one
-    /// that gives none may give the tags its user owns. A tag it may not
+    /// that gives none may give the tags its user owns, and that the
+    /// user who made it owns if that is someone else. A tag it may not
     /// give refuses the whole request with [`PluginError::Invalid`].
     /// `store` is the caller's transaction.
     async fn tags_in_place_of(
@@ -963,9 +964,15 @@ impl Tailnet {
         }
         match grant.user {
             Some(user) => {
-                StateCtx::new(ctx, store, Some(engine))
-                    .check_tags(Actor::User(user), requested)
-                    .await?;
+                let asked = StateCtx::new(ctx, store, Some(engine));
+                asked.check_tags(Actor::User(user), requested).await?;
+                // A key made by one user for another gives nothing its
+                // maker could not give.
+                if let Actor::User(maker) = grant.tags_by
+                    && maker != user
+                {
+                    asked.check_tags(Actor::User(maker), requested).await?;
+                }
                 Ok(())
             }
             None => Err(beyond().into()),

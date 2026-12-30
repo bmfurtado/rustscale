@@ -1015,6 +1015,15 @@ async fn tags_a_key_may_give_replace_the_keys_own_when_asked_for() {
             ephemeral: false,
         },
     }));
+    // A key for `ops` made by another user.
+    let maker = store.create_user("maker").await.unwrap().id;
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "made-by-another",
+        grant: Grant {
+            tags_by: Actor::User(maker),
+            ..Grant::user(ops)
+        },
+    }));
     plugins.policy = Some(Arc::new(WordPolicy::default()));
     let net = Tailnet::new(plugins);
     let tags =
@@ -1088,7 +1097,29 @@ async fn tags_a_key_may_give_replace_the_keys_own_when_asked_for() {
         refusal(outcome),
         "requested tags [tag:notyours] are invalid or not permitted"
     );
-    assert_eq!(store.list_nodes().await.unwrap().len(), 4);
+    // A key one user made for another gives only what both own:
+    // `tag:opsonly` is the key's user's to give and not its maker's.
+    let outcome = net
+        .register(asking_for(&["tag:opsonly"], 7, 7, Some("made-by-another")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:opsonly] are invalid or not permitted"
+    );
+    let node = authorized(
+        net.register(asking_for(&["tag:opsonly"], 7, 7, Some("plain")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:opsonly"]));
+    let node = authorized(
+        net.register(asking_for(&["tag:web"], 8, 8, Some("made-by-another")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:web"]));
+    assert_eq!(store.list_nodes().await.unwrap().len(), 6);
 }
 
 #[tokio::test]
@@ -2215,13 +2246,19 @@ impl PolicyEngine for WordPolicy {
     fn check_tags(
         &self,
         _: &Ctx,
-        _: &[User],
+        users: &[User],
         by: TagGiver<'_>,
         tags: &BTreeSet<String>,
     ) -> PluginResult<()> {
         // `tag:notyours` is nobody's to give; while the policy is
         // `closed` no tag is defined at all.
         if let (Some(tag), TagGiver::User(_)) = (tags.get("tag:notyours"), by) {
+            return Err(rustscale_plugin_api::tags_not_permitted([tag]));
+        }
+        // `tag:opsonly` is given only by the user called `ops`.
+        if let (Some(tag), TagGiver::User(id)) = (tags.get("tag:opsonly"), by)
+            && !users.iter().any(|user| user.id == id && user.name == "ops")
+        {
             return Err(rustscale_plugin_api::tags_not_permitted([tag]));
         }
         // Tags own nothing but themselves and `tag:owned`.
