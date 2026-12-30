@@ -1154,8 +1154,11 @@ tests = [
 id = "api.k8s-operator-e2e"
 area = "api-v2"
 source = "tailscale-api"
-description = "Official Kubernetes operator exposes a Service on the tailnet"
-status = "planned"
+description = "Tailscale's Kubernetes operator, installed from its Helm chart into a kind cluster, joins the tailnet, exposes a Service on it and deletes the proxy's device with the Service"
+status = "implemented"
+tests = [
+    "rustscale-server::tailscales_kubernetes_operator_exposes_a_service_on_the_tailnet",
+]
 
 [[feature]]
 id = "ext.web-ui"
