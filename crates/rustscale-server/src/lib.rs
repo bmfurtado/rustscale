@@ -178,6 +178,24 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         };
         plugins.derp.push(Arc::new(StaticDerpSource(map)));
     }
+    let certificates = &config.dns.certificates;
+    if certificates.enabled {
+        let (provider, propagation) = dns_plugins(certificates)?;
+        plugins.dns = Some(provider);
+        plugins.dns_propagation = propagation;
+        tracing::info!(
+            zone = certificates.zone(&config.dns.base_domain),
+            "nodes can get HTTPS certificates; their names become public in certificate logs"
+        );
+        if config.server_url.starts_with("http://") {
+            // A client asks for its record over HTTPS, whatever the
+            // server's URL says.
+            tracing::warn!(
+                "dns.certificates is enabled but server_url is not https://: Tailscale \
+                 clients cannot ask this server to publish their records"
+            );
+        }
+    }
     let core = CoreConfig {
         ipv4_prefix: config.prefixes.v4,
         ipv6_prefix: config.prefixes.v6,
@@ -193,6 +211,12 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         taildrop: config.taildrop.enabled,
         operation_timeout: config.operation_timeout,
         ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
+        certificates: certificates
+            .enabled
+            .then(|| rustscale_core::CertificateSettings {
+                zone: certificates.zone(&config.dns.base_domain).to_owned(),
+                propagation_timeout: certificates.propagation_timeout,
+            }),
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -224,6 +248,65 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         });
     }
     Ok(tailnet)
+}
+
+type DnsPlugins = (
+    Arc<dyn rustscale_plugin_api::DnsProvider>,
+    Option<Arc<dyn rustscale_plugin_api::DnsPropagation>>,
+);
+
+/// The DNS provider the config names, and what tells when its records
+/// can be seen.
+#[cfg(feature = "certificates")]
+fn dns_plugins(certificates: &config::Certificates) -> anyhow::Result<DnsPlugins> {
+    use base64::Engine;
+    use rustscale_dns_propagation::AuthoritativeCheck;
+    use rustscale_dns_rfc2136::Rfc2136;
+
+    let Some(config::DnsProviderConfig::Rfc2136 {
+        server,
+        key_name,
+        key_algorithm,
+        key_path,
+    }) = &certificates.provider
+    else {
+        anyhow::bail!("dns.certificates is enabled without a [dns.certificates.provider]");
+    };
+    let setting = "dns.certificates.provider";
+    let algorithm = key_algorithm
+        .parse()
+        .with_context(|| format!("{setting}.key_algorithm"))?;
+    // Never the file's contents in an error: they are the key.
+    let text = std::fs::read_to_string(key_path)
+        .with_context(|| format!("reading {setting}.key_path {}", key_path.display()))?;
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .ok()
+        .with_context(|| format!("{setting}.key_path {} is not base64", key_path.display()))?;
+    let provider =
+        Rfc2136::new(server, key_name, algorithm, key).with_context(|| setting.to_owned())?;
+    let propagation: Option<Arc<dyn rustscale_plugin_api::DnsPropagation>> =
+        if certificates.propagation_timeout.is_zero() {
+            None
+        } else if certificates.resolvers.is_empty() {
+            let check = AuthoritativeCheck::with_system_resolvers().context(
+                "finding resolvers for dns.certificates (set dns.certificates.resolvers)",
+            )?;
+            Some(Arc::new(check))
+        } else {
+            let check = AuthoritativeCheck::new(&certificates.resolvers)
+                .context("dns.certificates.resolvers")?;
+            Some(Arc::new(check))
+        };
+    Ok((Arc::new(provider), propagation))
+}
+
+#[cfg(not(feature = "certificates"))]
+fn dns_plugins(_: &config::Certificates) -> anyhow::Result<DnsPlugins> {
+    anyhow::bail!(
+        "dns.certificates is enabled, but this build of rustscale leaves certificates out \
+         (the `certificates` feature)"
+    )
 }
 
 /// How often the extra records file is read again.

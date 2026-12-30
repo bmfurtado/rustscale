@@ -3,7 +3,8 @@
 //! The core owns tailnet state and builds network maps. Anything that varies
 //! between deployments (how users authenticate, where state is stored, how
 //! policy is evaluated, where exit nodes and posture data come from, which
-//! DERP relays exist) sits behind one of these traits.
+//! DERP relays exist, who writes public DNS records) sits behind one of
+//! these traits.
 //!
 //! All traits live in this one crate so a plugin author depends on a single,
 //! small, versioned API surface. Implementations live in their own crates
@@ -22,6 +23,7 @@
 mod auth;
 mod context;
 mod derp;
+mod dns;
 mod error;
 mod exit_node;
 mod policy;
@@ -39,6 +41,7 @@ pub use auth::{
 };
 pub use context::{Ctx, RequestId, StateCtx};
 pub use derp::{DerpSource, StaticDerpSource};
+pub use dns::{DnsPropagation, DnsProvider, TxtRecord};
 pub use error::{PluginError, PluginResult};
 pub use exit_node::{ExitNodeProvider, ExternalExitNode};
 pub use policy::{PolicyEngine, RouterRoutes, TailnetView, tags_not_permitted};

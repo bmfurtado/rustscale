@@ -111,5 +111,18 @@ it, and clients started with `TailscaleNode::start_trusting` have that
 authority as their only root, so they check the certificate as they would
 a public one.
 
+Certificates for nodes are tested with the real parts on every side: an
+official client runs `tailscale cert` and `tailscale serve`, rustscale
+publishes the record in a [BIND](https://www.isc.org/bind/) that takes
+signed updates (`UpdatableZone`), and
+[Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's own
+test certificate authority (`AcmeServer`), looks the record up there
+before it signs. Clients are pointed at Pebble with
+`TS_DEBUG_ACME_DIRECTORY_URL` (`TailscaleNode::start_with_acme`), and
+another node fetches the served page with `curl`, trusting Pebble's root
+alone. Pebble sits behind an nginx that adds the `Location` header Let's
+Encrypt sends with a finalize answer and Pebble leaves out, without
+which a client fails whenever its certificate is not ready at once.
+
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

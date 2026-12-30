@@ -452,6 +452,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         axum::serve(listener, rustscale_server::metrics_router(state.clone()))
             .with_graceful_shutdown(stopped(shutdown_rx.clone()))
     });
+    let tailnet = state.tailnet.clone();
     let router = rustscale_server::router(state);
     let stop_public = stopped(shutdown_rx);
     let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match listener {
@@ -472,10 +473,20 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             None => Ok(()),
         }
     });
+    // Records published for certificates go with the server. A
+    // provider that hangs must not keep the process from stopping.
+    let cleanup = tokio::time::timeout(CHALLENGE_CLEANUP, tailnet.close_challenges());
+    if cleanup.await.is_err() {
+        tracing::warn!("some certificate challenge records were left in the DNS zone");
+    }
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())
 }
+
+/// How long shutdown waits for the DNS provider to take back the
+/// records published for certificates.
+const CHALLENGE_CLEANUP: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The listener clients reach: plain HTTP, or HTTPS.
 #[derive(Debug)]

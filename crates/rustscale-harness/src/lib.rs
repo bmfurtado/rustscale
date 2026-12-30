@@ -16,9 +16,14 @@
 //! - `RUSTSCALE_HEADSCALE_IMAGE`: reference Headscale image.
 //! - `RUSTSCALE_DEX_IMAGE`: the Dex identity provider image.
 //! - `RUSTSCALE_COREDNS_IMAGE`: the CoreDNS image for test nameservers.
+//! - `RUSTSCALE_BIND_IMAGE`: the BIND image for zones that take updates.
+//! - `RUSTSCALE_PEBBLE_IMAGE`: the Pebble image, Let's Encrypt's test
+//!   certificate authority.
+//! - `RUSTSCALE_NGINX_IMAGE`: the nginx image for the proxy in front of it.
 //! - `RUSTSCALE_SHOW_NETMAP_DIFFERENCES`: when set, the netmap comparison
 //!   in `rustscale-server` prints every difference it finds.
 
+mod acme;
 mod browser;
 mod certs;
 mod derp;
@@ -31,6 +36,7 @@ pub mod netmap;
 mod rustscale;
 mod tailscale;
 
+pub use acme::{AcmeServer, UpdatableZone};
 pub use browser::{Browser, Page};
 pub use certs::{IssuedCert, TestCa};
 pub use derp::{DerpMapServer, DerpRelay, EmbeddedRelay};

@@ -64,8 +64,10 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   `drive:share`; Tailscale hands out any name, including ones it does not
   know, and so does this engine, as Headscale does. Refused, by the rule
   above, are the ones that need a part of the server that does not exist:
-  `funnel` (Tailscale's ingress relays), `https` (certificates for nodes,
-  #107) and `ipPool` (address pools). Refused too are names under
+  `funnel` (Tailscale's ingress relays) and `ipPool` (address pools).
+  `https` is passed on like any other name; whether a node can get a
+  certificate is decided by 0018, not by the attribute. Refused too are
+  names under
   `https://tailscale.com/cap/`: those capabilities, such as file sharing,
   are the server's to give by its own rules, and the core drops them from
   any engine's answer. `disable-ipv4` is acted on by the core, which

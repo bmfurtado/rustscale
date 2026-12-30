@@ -24,6 +24,10 @@ const ATTR_DISABLE_IPV4: &str = "disable-ipv4";
 /// none unless the policy makes some.
 pub const CAP_SSH: &str = "https://tailscale.com/cap/ssh";
 
+/// Tells a node that it can get a certificate for its name. `tailscale
+/// serve` offers HTTPS only with it.
+pub const CAP_HTTPS: &str = "https";
+
 /// Lets a node's SSH server honour a rule's `acceptEnv`.
 pub const CAP_SSH_ENV_VARS: &str = "ssh-env-vars";
 
@@ -207,14 +211,25 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     for attribute in from_policy.filter(|name| !name.starts_with(SERVER_CAPABILITIES)) {
         capabilities.entry(attribute.clone()).or_default();
     }
-    let dns = DnsConfig::for_node(
+    let extra_records = tailnet.extra_records();
+    let cert_domain = crate::certificates::cert_domain(
+        &node,
+        config,
+        tailnet.plugins.dns.is_some(),
+        &extra_records,
+    );
+    if cert_domain.is_some() {
+        capabilities.insert(CAP_HTTPS.to_owned(), Vec::new());
+    }
+    let mut dns = DnsConfig::for_node(
         config.magic_dns,
         &config.base_domain,
         (config.ipv4_prefix, config.ipv6_prefix),
         &config.dns,
-        &tailnet.extra_records(),
+        &extra_records,
     )
     .asked_by(&node, attributes.get(&id));
+    dns.cert_domains = cert_domain.into_iter().collect();
     Ok(Some(NetMap {
         node,
         user,

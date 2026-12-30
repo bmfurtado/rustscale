@@ -1,6 +1,6 @@
 # 0018: HTTPS certificates for nodes
 
-Status: proposed (2026-12-30).
+Status: accepted (2026-12-30).
 
 ## What this is about
 
@@ -32,7 +32,8 @@ to write TXT records into it. How it writes them is the trade-off.
 
 ### Which DNS providers ship
 
-**Proposed: one, RFC 2136 dynamic updates, behind a plugin trait.**
+**One, RFC 2136 dynamic updates, behind a plugin trait.** The maintainer
+chose this on 2026-12-30 over the two alternatives below.
 
 RFC 2136 is the standard protocol for changing records on a DNS server,
 signed with a shared key (TSIG). BIND, Knot, PowerDNS, Technitium and

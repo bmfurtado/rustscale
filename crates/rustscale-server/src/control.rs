@@ -14,7 +14,8 @@ use base64::Engine;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use rustscale_core::{
-    NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer, SshCheckRefusal, SshConnection,
+    ChallengeError, NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer, SshCheckRefusal,
+    SshConnection,
 };
 use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
 use rustscale_plugin_api::RegistrationId;
@@ -156,6 +157,7 @@ fn noise_routes() -> Router<AppState> {
     Router::new()
         .route("/machine/register", post(register))
         .route("/machine/map", post(map))
+        .route("/machine/set-dns", post(set_dns))
         .route(
             &format!("{SSH_ACTION_PATH}/{{source}}/to/{{destination}}"),
             get(ssh_action),
@@ -276,6 +278,65 @@ async fn ssh_action(
         }
     };
     Json(action).into_response()
+}
+
+/// `POST /machine/set-dns`: a node that is getting a certificate asks
+/// for the DNS record that proves it holds its name. The answer comes
+/// once the record can be seen, since the node has the certificate
+/// authority look for it right after.
+async fn set_dns(
+    State(state): State<AppState>,
+    Extension(session): Extension<Session>,
+    body: Bytes,
+) -> Response {
+    let req: tailcfg::SetDnsRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return bad_request(format!("invalid set-dns request: {e}")),
+    };
+    let Ok(Some(node_key)) = parse_key::<NodeKey>(&req.node_key) else {
+        return bad_request("invalid NodeKey");
+    };
+    let published = state
+        .tailnet
+        .publish_challenge(
+            &session.machine_key,
+            &node_key,
+            &req.name,
+            &req.kind,
+            &req.value,
+        )
+        .await;
+    let error = match published {
+        // The client fails on an empty body: this is `SetDNSResponse`.
+        Ok(()) => return Json(serde_json::json!({})).into_response(),
+        Err(e) => e,
+    };
+    let status = match &error {
+        ChallengeError::NotEnabled => StatusCode::NOT_IMPLEMENTED,
+        ChallengeError::NoSuchNode => StatusCode::NOT_FOUND,
+        ChallengeError::Expired | ChallengeError::NoCertificateName | ChallengeError::WrongName => {
+            StatusCode::FORBIDDEN
+        }
+        ChallengeError::NotTxt | ChallengeError::BadValue => StatusCode::BAD_REQUEST,
+        ChallengeError::TooMany => StatusCode::TOO_MANY_REQUESTS,
+        ChallengeError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+        ChallengeError::Provider(_) => StatusCode::BAD_GATEWAY,
+        ChallengeError::NotPropagated(_) => StatusCode::GATEWAY_TIMEOUT,
+        ChallengeError::Core(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    // What a provider or a nameserver said stays in the log: it may name
+    // hosts and accounts that are none of the node's business.
+    let source = std::error::Error::source(&error).map(ToString::to_string);
+    if status.is_server_error() {
+        tracing::warn!(error = %error, source, name = ?req.name, "publishing a certificate challenge failed");
+    } else {
+        tracing::debug!(error = %error, name = ?req.name, "certificate challenge refused");
+    }
+    let message = match &error {
+        ChallengeError::Core(_) => "internal error".to_owned(),
+        other => other.to_string(),
+    };
+    (status, message).into_response()
 }
 
 async fn unknown_noise_endpoint(req: Request) -> StatusCode {
@@ -876,6 +937,7 @@ fn dns_config(dns: &rustscale_core::DnsConfig) -> tailcfg::DnsConfig {
                 value: record.addr.to_string(),
             })
             .collect(),
+        cert_domains: dns.cert_domains.clone(),
     }
 }
 

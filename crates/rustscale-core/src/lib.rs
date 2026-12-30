@@ -5,6 +5,7 @@
 //! nodes are connected, and builds each node's [`NetMap`]. Every change bumps
 //! a generation counter that map streams subscribe to.
 
+mod certificates;
 pub mod dns;
 mod ipalloc;
 mod netmap;
@@ -21,16 +22,17 @@ use std::time::{Duration, SystemTime};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
-    AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
-    InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
-    PostureProvider, RegistrationId, RegistrationRequest, RequestId, RouterRoutes, StateCtx, Store,
-    TailnetView, Transaction, tags_not_permitted,
+    AuthDecision, AuthProvider, Ctx, DerpSource, DnsPropagation, DnsProvider, ExitNodeProvider,
+    Grant, Identity, InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult,
+    PolicyEngine, PostureProvider, RegistrationId, RegistrationRequest, RequestId, RouterRoutes,
+    StateCtx, Store, TailnetView, Transaction, tags_not_permitted,
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
 };
 use tokio::sync::watch;
 
+pub use certificates::{ACME_CHALLENGE_PREFIX, CertificateSettings, ChallengeError};
 pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
@@ -57,6 +59,12 @@ pub struct Plugins {
     pub posture: Vec<Arc<dyn PostureProvider>>,
     /// Merged in order; later sources override earlier regions with the same id.
     pub derp: Vec<Arc<dyn DerpSource>>,
+    /// Writes the DNS records that prove a node holds its name to a
+    /// certificate authority. Without one, nodes get no certificates.
+    pub dns: Option<Arc<dyn DnsProvider>>,
+    /// Tells when a record `dns` wrote can be seen. Without one, a node is
+    /// answered as soon as the provider has taken its record.
+    pub dns_propagation: Option<Arc<dyn DnsPropagation>>,
 }
 
 impl Plugins {
@@ -70,6 +78,8 @@ impl Plugins {
             exit_nodes: Vec::new(),
             posture: Vec::new(),
             derp: Vec::new(),
+            dns: None,
+            dns_propagation: None,
         }
     }
 }
@@ -107,6 +117,9 @@ pub struct CoreConfig {
     /// it is removed. A node that reconnects in that time is kept, with
     /// its addresses.
     pub ephemeral_inactivity_timeout: Duration,
+    /// Set to let nodes get certificates for their names. It takes
+    /// MagicDNS and a DNS provider among the plugins as well.
+    pub certificates: Option<CertificateSettings>,
 }
 
 impl CoreConfig {
@@ -137,6 +150,7 @@ impl Default for CoreConfig {
             taildrop: true,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
             ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
+            certificates: None,
         }
     }
 }
@@ -377,6 +391,7 @@ struct Inner {
     inactive: Mutex<Inactive>,
     pending: Pending,
     ssh_checks: SshChecks,
+    challenges: certificates::Challenges,
     /// The extra DNS records clients are sent now.
     extra_records: std::sync::RwLock<Vec<DnsRecord>>,
 }
@@ -418,6 +433,7 @@ impl Tailnet {
                 inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
                 ssh_checks: SshChecks::default(),
+                challenges: certificates::Challenges::default(),
                 extra_records,
             }),
         }
