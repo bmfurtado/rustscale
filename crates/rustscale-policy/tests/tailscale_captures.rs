@@ -881,7 +881,6 @@ const FUNNEL: &str = "Funnel needs Tailscale's ingress relays; the attribute is 
 const IP_POOL: &str = "addresses are not handed out from pools; ipPool is refused";
 const ROLES: &str =
     "Tailscale counts the Owner among autogroup:admin; here it is the users with that role (#111)";
-const NEXTDNS: &str = "nextdns: attributes are refused until resolvers can be rewritten (#64)";
 
 /// Captures filed with the `nodeAttrs` ones that are about the policy's
 /// `derpMap` section instead. Relays are set in the server's
@@ -906,17 +905,6 @@ const NODE_ATTR_GAPS: &[(&str, &str)] = &[
     ("nodeattrs-ippool-g2-group", IP_POOL),
     ("nodeattrs-ippool-g3-mixed", IP_POOL),
     ("nodeattrs-target-a10-autogroup-admin", ROLES),
-    ("nodeattrs-merge-b5-multiple-nextdns", NEXTDNS),
-    ("nodeattrs-nextdns-d1-profile", NEXTDNS),
-    ("nodeattrs-nextdns-d2-no-device-info", NEXTDNS),
-    ("nodeattrs-nextdns-d3-per-tag", NEXTDNS),
-    ("nodeattrs-nextdns-d4-empty-profile", NEXTDNS),
-    ("nodeattrs-nextdns-d5-profile-path", NEXTDNS),
-    ("nodeattrs-nextdns-d6-profile-query", NEXTDNS),
-    ("nodeattrs-nextdns-d7-profile-space", NEXTDNS),
-    ("nodeattrs-nextdns-d11-resolver-profile", NEXTDNS),
-    ("nodeattrs-nextdns-d13-resolver-malformed", NEXTDNS),
-    ("nodeattrs-interaction-h3-policy-uses-everything", NEXTDNS),
 ];
 
 #[test]

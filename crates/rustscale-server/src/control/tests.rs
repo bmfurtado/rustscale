@@ -659,7 +659,7 @@ async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records
             { name = "grafana.ts.example.com", value = "fd7a:115c:a1e0::9" },
         ]
         [dns.nameservers]
-        global = ["9.9.9.9", "https://dns.nextdns.io/abc123"]
+        global = ["9.9.9.9", "https://dns.example.net/dns-query"]
         [dns.nameservers.split]
         "corp.example.com" = ["10.0.0.53", "fd00::53"]
     "#;
@@ -679,7 +679,7 @@ async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records
         json!({
             "Proxied": true,
             "Domains": ["ts.example.com", "corp.example.com"],
-            "Resolvers": [{"Addr": "9.9.9.9"}, {"Addr": "https://dns.nextdns.io/abc123"}],
+            "Resolvers": [{"Addr": "9.9.9.9"}, {"Addr": "https://dns.example.net/dns-query"}],
             "Routes": {"corp.example.com": [{"Addr": "10.0.0.53"}, {"Addr": "fd00::53"}]},
             "ExtraRecords": [
                 {"Name": "grafana.ts.example.com", "Type": "A", "Value": "100.64.0.9"},
@@ -776,6 +776,92 @@ async fn nameservers_that_do_not_override_are_sent_as_fallbacks() {
     assert_eq!(
         first["DNSConfig"],
         json!({"FallbackResolvers": [{"Addr": "9.9.9.9"}]})
+    );
+}
+
+#[tokio::test]
+async fn nextdns_is_told_the_device_and_asked_the_profile_the_policy_names() {
+    let dns = "[dns]\nmagic_dns = false\n\
+               [dns.nameservers]\nglobal = [\"9.9.9.9\", \"https://dns.nextdns.io/abc123\"]\n\
+               [dns.nameservers.split]\n\"corp.example.com\" = [\"https://dns.nextdns.io/abc123\"]";
+    let server = server_with(dns).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut a = server.connect(1).await;
+    a.register(1, "Ana's laptop", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "").await;
+    let mut b = server.connect(2).await;
+    b.register(2, "web", Some(&web_key)).await;
+    let mut stream_b = b.map_stream(2, "").await;
+
+    // With no policy, each device is named to NextDNS, and only to it,
+    // by the name it has in the tailnet.
+    let resolvers = |m: &Value| m["DNSConfig"]["Resolvers"].clone();
+    let laptop = "device_id=1&device_ip=100.64.0.1&device_model=linux&device_name=ana-s-laptop";
+    let first = stream_a.next().await.unwrap();
+    assert_eq!(
+        first["DNSConfig"],
+        json!({
+            "Resolvers": [
+                {"Addr": "9.9.9.9"},
+                {"Addr": format!("https://dns.nextdns.io/abc123?{laptop}")},
+            ],
+            "Routes": {"corp.example.com": [
+                {"Addr": format!("https://dns.nextdns.io/abc123?{laptop}")},
+            ]},
+        })
+    );
+    let first = stream_b.next().await.unwrap();
+    assert_eq!(
+        resolvers(&first)[1]["Addr"],
+        "https://dns.nextdns.io/abc123?device_id=2&device_ip=100.64.0.2&device_model=linux\
+         &device_name=web"
+    );
+
+    // The policy gives the web server a profile of its own and keeps the
+    // laptop's details from NextDNS. Open streams are told.
+    let policy = r#"{
+        "tagOwners": {"tag:web": ["alice@"]},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+        "nodeAttrs": [
+            {"target": ["tag:web"], "attr": ["nextdns:def456"]},
+            {"target": ["alice@"], "attr": ["nextdns:no-device-info"]},
+        ],
+    }"#;
+    server.state.tailnet.set_policy(policy).await.unwrap();
+    let on_web = stream_b
+        .until("its profile", |m| {
+            m["Node"]["CapMap"]["nextdns:def456"].is_array()
+        })
+        .await;
+    let web = "https://dns.nextdns.io/def456?device_id=2&device_ip=100.64.0.2&device_model=linux\
+               &device_name=web";
+    assert_eq!(
+        on_web["DNSConfig"],
+        json!({
+            "Resolvers": [{"Addr": "9.9.9.9"}, {"Addr": web}],
+            "Routes": {"corp.example.com": [{"Addr": web}]},
+        })
+    );
+    let on_laptop = stream_a
+        .until("the attribute", |m| {
+            m["Node"]["CapMap"]["nextdns:no-device-info"].is_array()
+        })
+        .await;
+    assert_eq!(
+        on_laptop["DNSConfig"],
+        json!({
+            "Resolvers": [{"Addr": "9.9.9.9"}, {"Addr": "https://dns.nextdns.io/abc123"}],
+            "Routes": {"corp.example.com": [{"Addr": "https://dns.nextdns.io/abc123"}]},
+        })
     );
 }
 

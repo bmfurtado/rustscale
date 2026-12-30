@@ -1905,6 +1905,104 @@ fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn clients_ask_nextdns_as_the_policy_says_and_as_under_headscale() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let ours = r#"
+        [dns]
+        base_domain = "ts.test"
+        [dns.nameservers]
+        global = ["192.0.2.53", "https://dns.nextdns.io/abc123"]
+        [dns.nameservers.split]
+        "corp.test" = ["https://dns.nextdns.io/abc123"]
+        "#;
+    let theirs = r#"  nameservers:
+    global: [192.0.2.53, "https://dns.nextdns.io/abc123"]
+    split:
+      corp.test: ["https://dns.nextdns.io/abc123"]
+"#;
+    let config = format!("{ours}\n{}", relay.rustscale_config());
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &[]).unwrap();
+    let headscale = Headscale::start_with_dns(&net, theirs).unwrap();
+    let hs_user = headscale.create_user("alice").unwrap();
+    let hs_key = headscale.create_auth_key(hs_user).unwrap();
+
+    let our_node = TailscaleNode::start(&net, "box").unwrap();
+    let their_node = TailscaleNode::start(&net, "box").unwrap();
+    join(&server, &our_node, &key);
+    let up = their_node
+        .up(&headscale.login_server(), &hs_key, Duration::from_secs(60))
+        .unwrap();
+    assert!(up.success, "{}\n{}", up.output, headscale.logs());
+
+    // The client holds a NextDNS address that names it, the same one
+    // under both servers, wherever the nameserver is set.
+    let our_dns = our_node.dns_status().unwrap();
+    let told = "https://dns.nextdns.io/abc123?device_id=1&device_ip=100.64.0.1\
+                &device_model=linux&device_name=box";
+    // Tailscale also tells NextDNS the node's id, and so does rustscale.
+    // The Headscale release compared with does not yet, so the id is
+    // left out of the comparison, and only the id.
+    let without_id = our_dns.to_string().replace("?device_id=1&", "?");
+    assert_eq!(without_id.matches("device_").count(), 6, "{our_dns:#}");
+    let without_id: serde_json::Value = serde_json::from_str(&without_id).unwrap();
+    assert_eq!(without_id, their_node.dns_status().unwrap());
+    let nextdns = |dns: &serde_json::Value| {
+        assert_eq!(dns["Resolvers"][0]["Addr"], "192.0.2.53", "{dns:#}");
+        let global = dns["Resolvers"][1]["Addr"].clone();
+        assert_eq!(dns["SplitDNSRoutes"]["corp.test"][0]["Addr"], global);
+        global
+    };
+    assert_eq!(nextdns(&our_dns), told, "{our_dns:#}");
+
+    // The policy names another profile for the device; then it also
+    // keeps the device's details from NextDNS.
+    let policy = |attributes: &str| {
+        format!(
+            r#"{{
+                "acls": [{{"action": "accept", "src": ["*"], "dst": ["*:*"]}}],
+                "nodeAttrs": [{{"target": ["autogroup:member"], "attr": [{attributes}]}}],
+            }}"#
+        )
+    };
+    for (attributes, sent) in [
+        (
+            r#""nextdns:def456""#,
+            "https://dns.nextdns.io/def456?device_id=1&device_ip=100.64.0.1\
+             &device_model=linux&device_name=box",
+        ),
+        (
+            r#""nextdns:def456", "nextdns:no-device-info""#,
+            "https://dns.nextdns.io/def456",
+        ),
+        (
+            r#""nextdns:no-device-info""#,
+            "https://dns.nextdns.io/abc123",
+        ),
+    ] {
+        server.set_policy(&policy(attributes)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let dns = our_node.dns_status().unwrap();
+            if nextdns(&dns) == sent {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "with {attributes} the client holds {dns:#}\nServer log:\n{}",
+                server.logs()
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn keys_for_tags_the_policy_does_not_define_register_nothing() {
     require_docker!();
     let (net, _relay, server) = setup();
