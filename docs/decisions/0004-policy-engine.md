@@ -147,7 +147,7 @@ packet filter and peer list of every node. `Policy` in that crate is pure
 - **A policy that fails its `tests` is refused**, by `policy set` and
   `policy check`, with one line for every expectation that does not hold,
   in Tailscale's words. All 72 of Headscale's captures of Tailscale's
-  answers are replayed; the one that also has `sshTests` waits for SSH.
+  answers are replayed.
 - **Decided as Headscale decides them**: on the rules every device is
   offered, so `autogroup:self` and `via` access cannot be tested. An
   `accept` needs every source device to reach every destination device.
@@ -165,6 +165,19 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   fails; `policy set` is the judgement that counts.
 - `PolicyEngine::check` takes the tailnet (`Option<TailnetView>`, `None`
   away from a server) for this.
+- **`sshTests` is judged the same way and at the same moments**, on the
+  SSH rules each destination device would be sent: an `accept` needs
+  every source device to get in on every device a destination names, a
+  `deny` none of them on any, and a `check` every one through a rule
+  that asks for a check. All 53 of Headscale's captures of Tailscale's
+  answers are replayed; a failure names the same entries, users and
+  destinations in Tailscale's words, without the addresses Tailscale
+  puts in each line, which are stand-ins of its own. Three points no
+  capture settles: an autogroup is refused as a test's source, as
+  `tests` refuses it; a user without devices logs in nowhere, so an
+  `accept` for them fails; and an entry with the same user under
+  `accept` and `deny`, which Tailscale refuses without saying why, is
+  refused saying so.
 
 ## Changes to the plugin traits
 

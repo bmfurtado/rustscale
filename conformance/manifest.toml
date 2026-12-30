@@ -538,7 +538,6 @@ id = "policy.tests"
 area = "policy"
 source = "headscale"
 description = "Policy file `tests` section: a policy that fails its own tests is refused"
-# `sshTests` is part of policy.ssh.
 status = "implemented"
 tests = [
     "rustscale-policy::policy_tests_pass_and_fail_as_on_tailscale",
@@ -588,7 +587,7 @@ tests = [
 id = "policy.ssh"
 area = "policy"
 source = "headscale"
-description = "Tailscale SSH rules (accept rules; check mode and sshTests are not there yet)"
+description = "Tailscale SSH rules (accept rules; check mode is not there yet)"
 status = "partial"
 tests = [
     "rustscale-policy::ssh_rules_match_tailscale",
@@ -596,6 +595,18 @@ tests = [
     "rustscale-server::ssh_rules_reach_the_device_they_open_and_leave_with_the_policy",
     "rustscale-server::ssh_rules_decide_who_logs_in_as_whom",
     "rustscale-server::ssh_rules_let_in_the_same_logins_as_on_headscale",
+]
+
+[[feature]]
+id = "policy.ssh_tests"
+area = "policy"
+source = "headscale"
+description = "Policy file `sshTests` section: a policy whose SSH rules fail its own tests is refused"
+status = "implemented"
+tests = [
+    "rustscale-policy::ssh_tests_pass_and_fail_as_on_tailscale",
+    "rustscale-server::a_policy_that_fails_its_ssh_tests_is_refused_and_changes_nothing",
+    "rustscale-server::policy_check_accepts_and_refuses_files_without_a_server",
 ]
 
 [[feature]]

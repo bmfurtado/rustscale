@@ -1516,6 +1516,64 @@ async fn a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_policy_that_fails_its_ssh_tests_is_refused_and_changes_nothing() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut b = server.connect(2).await;
+    b.register(2, "web", Some(&web_key)).await;
+
+    let policy = |tests: &str, ssh_tests: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:web": ["alice@"]}},
+                "acls": [{{"action": "accept", "src": ["alice@"], "dst": ["tag:web:22"]}}],
+                "ssh": [{{"action": "accept", "src": ["alice@"], "dst": ["tag:web"],
+                          "users": ["autogroup:nonroot"]}}],
+                "tests": {tests},
+                "sshTests": {ssh_tests},
+            }}"#
+        )
+    };
+    let tailnet = &server.state.tailnet;
+    let holds = policy(
+        "[]",
+        r#"[{"src": "alice@", "dst": ["tag:web"], "accept": ["deploy"], "deny": ["root"]}]"#,
+    );
+    tailnet.set_policy(&holds).await.unwrap();
+
+    // Decided against the devices registered above; what `tests` finds
+    // comes first.
+    let fails = policy(
+        r#"[{"src": "alice@", "accept": ["tag:web:443"]}]"#,
+        r#"[{"src": "alice@", "dst": ["tag:web"], "accept": ["root", "deploy"]}]"#,
+    );
+    for refused in [
+        tailnet.check_policy(&fails).await.unwrap_err(),
+        tailnet.set_policy(&fails).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            refused.to_string(),
+            "invalid input: test(s) failed\n\
+             alice@: address \"tag:web:443\" (protocol \"tcp\"): want: Accept, got: Drop\n\
+             alice@: src \"alice@\", dst \"tag:web\", ssh user \"root\": want: \"accept\" \
+             got: \"deny\""
+        );
+    }
+    assert_eq!(tailnet.policy().await.unwrap(), Some(holds));
+}
+
+#[tokio::test]
 async fn ssh_rules_reach_the_device_they_open_and_leave_with_the_policy() {
     let server = server().await;
     let key = server.auth_key("alice", Default::default()).await;
