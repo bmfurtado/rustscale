@@ -602,7 +602,7 @@ tests = [
 id = "policy.ssh"
 area = "policy"
 source = "headscale"
-description = "Tailscale SSH rules (accept rules; check mode is not there yet)"
+description = "Tailscale SSH rules (accept rules; for check rules see policy.ssh_check)"
 status = "partial"
 tests = [
     "rustscale-policy::ssh_rules_match_tailscale",
@@ -610,6 +610,26 @@ tests = [
     "rustscale-server::ssh_rules_reach_the_device_they_open_and_leave_with_the_policy",
     "rustscale-server::ssh_rules_decide_who_logs_in_as_whom",
     "rustscale-server::ssh_rules_let_in_the_same_logins_as_on_headscale",
+]
+
+[[feature]]
+id = "policy.ssh_check"
+area = "policy"
+source = "headscale"
+description = "SSH check rules: a device holds a connection until the person behind it is vouched for (by an administrator; signing in at the login provider is not there yet)"
+status = "partial"
+tests = [
+    "rustscale-policy::a_compiled_check_rule_carries_the_period_the_policy_names",
+    "rustscale-server::a_check_rule_holds_a_connection_until_someone_vouches_for_it",
+    "rustscale-server::a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login",
+    "rustscale-server::a_proof_for_an_ssh_check_outlasts_a_restart",
+    "rustscale-server::an_approval_is_not_reused_by_another_rule_for_longer_than_it_was_given_for",
+    "rustscale-server::an_ssh_check_approval_outlasts_a_server_restart",
+    "rustscale-server::an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_held",
+    "rustscale-server::one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server",
+    "rustscale-server::admin_ssh_checks_list_approve_and_deny",
+    "rustscale-server::a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it",
+    "rustscale-server::ssh_check_rules_hold_and_let_in_the_same_logins_as_on_headscale",
 ]
 
 [[feature]]

@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::time::{Duration, SystemTime};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Extension, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -13,9 +13,12 @@ use axum::{Json, Router};
 use base64::Engine;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
-use rustscale_core::{NetMap, RegisterInput, RegisterOutcome};
+use rustscale_core::{
+    NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer, SshCheckRefusal, SshConnection,
+};
 use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
-use rustscale_types::{DiscoKey, IpNet, MachineKey, NodeKey, is_exit_route};
+use rustscale_plugin_api::RegistrationId;
+use rustscale_types::{DiscoKey, IpNet, MachineKey, NodeId, NodeKey, is_exit_route};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -153,8 +156,126 @@ fn noise_routes() -> Router<AppState> {
     Router::new()
         .route("/machine/register", post(register))
         .route("/machine/map", post(map))
+        .route(
+            &format!("{SSH_ACTION_PATH}/{{source}}/to/{{destination}}"),
+            get(ssh_action),
+        )
         .fallback(unknown_noise_endpoint)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+}
+
+/// Where a device asks what to do with an SSH connection it holds.
+const SSH_ACTION_PATH: &str = "/machine/ssh/action";
+
+/// The URL a device asks under, up to the two nodes: `server_url` with
+/// the scheme a device gives it and [`SSH_ACTION_PATH`].
+///
+/// A device sends the request over a Noise connection whatever the URL
+/// says, but it keeps those connections by the host and port they are
+/// for, and in its own requests names this server by the URL it was
+/// given to log in at, with `https` for `http`. Written the same way,
+/// the question travels on the connection the device already has. Under
+/// any other name the device first opens another, and one opened soon
+/// after the first is tried on port 443 only, where a server reached
+/// over plain HTTP does not answer.
+fn ssh_action_url(server_url: &str) -> String {
+    let base = match server_url.strip_prefix("http:") {
+        Some(rest) => format!("https:{rest}"),
+        None => server_url.to_owned(),
+    };
+    format!("{}{SSH_ACTION_PATH}", base.trim_end_matches('/'))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SshActionQuery {
+    #[serde(default)]
+    ssh_user: String,
+    #[serde(default)]
+    local_user: String,
+    /// The sign-in the device was told to wait for.
+    #[serde(default)]
+    auth_id: String,
+}
+
+/// Percent-encode `text` for use as a query value. Everything but
+/// letters, digits and `-._~` is encoded, so that nothing in a login
+/// name reads as a separator or as one of the device's `$` placeholders.
+fn query_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `GET /machine/ssh/action/{source}/to/{destination}`: a device's SSH
+/// server holds a connection under a check rule and asks whether to let
+/// it in.
+///
+/// Every outcome the device is to act on is a `200`: it takes any other
+/// status for a fault and asks again for up to half an hour.
+async fn ssh_action(
+    State(state): State<AppState>,
+    Extension(session): Extension<Session>,
+    Path((source, destination)): Path<(u64, u64)>,
+    Query(query): Query<SshActionQuery>,
+) -> Response {
+    let connection = SshConnection {
+        source: NodeId(source),
+        destination: NodeId(destination),
+        ssh_user: query.ssh_user,
+        local_user: query.local_user,
+    };
+    let waiting_on = RegistrationId::parse(&query.auth_id);
+    let answer = state
+        .tailnet
+        .ssh_check(&session.machine_key, &connection, waiting_on.as_ref())
+        .await;
+    let reject = |message: &str| tailcfg::SshAction {
+        reject: true,
+        message: format!("# {message}\n"),
+        ..Default::default()
+    };
+    let action = match answer {
+        Ok(Some(SshCheckAnswer::Accept)) => ssh_accept(),
+        Ok(Some(SshCheckAnswer::SignIn(id))) => tailcfg::SshAction {
+            message: format!(
+                "# This connection needs you to confirm that it is you.\n\
+                 # To continue, open: {}\n",
+                crate::login::ssh_check_url(&state.server_url, &id),
+            ),
+            hold_and_delegate: format!(
+                "{}/{source}/to/{destination}?ssh_user={}&local_user={}&auth_id={id}",
+                ssh_action_url(&state.server_url),
+                query_value(&connection.ssh_user),
+                query_value(&connection.local_user),
+            ),
+            ..Default::default()
+        },
+        Ok(Some(SshCheckAnswer::Refuse(why))) => reject(match why {
+            SshCheckRefusal::NoRule => {
+                "The tailnet policy has no check rule for this connection any more."
+            }
+            SshCheckRefusal::Denied => "The connection was not approved.",
+            SshCheckRefusal::TimedOut => "Nobody confirmed the connection in time.",
+            SshCheckRefusal::Replaced => {
+                "This connection gave way to a newer one from the same device. Try again."
+            }
+            SshCheckRefusal::Busy => {
+                "Too many connections are waiting to be confirmed. Try again in a few minutes."
+            }
+        }),
+        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, source, destination, "answering an SSH check failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    Json(action).into_response()
 }
 
 async fn unknown_noise_endpoint(req: Request) -> StatusCode {
@@ -312,6 +433,7 @@ async fn map(
         return bad_request("invalid DiscoKey");
     };
     let tailnet = &state.tailnet;
+    let server_url = state.server_url.clone();
     tracing::debug!(
         %node_key,
         stream = req.stream,
@@ -363,7 +485,7 @@ async fn map(
                 state.metrics.map_response(MapResponse::Full);
                 stream_body(vec![encode_frame(
                     &req.compress,
-                    &map_response(&netmap, None),
+                    &map_response(&netmap, None, &server_url),
                 )])
             }
             Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -415,13 +537,13 @@ async fn map(
                     match tailnet.netmap(node.id).await {
                         Ok(Some(netmap)) if last_sent.as_ref() == Some(&netmap) => continue,
                         Ok(Some(netmap)) => {
-                            let whole = map_response(&netmap, None);
+                            let whole = map_response(&netmap, None, &server_url);
                             let (response, kind) = match (&last_sent, &sent_whole) {
                                 (Some(_), Some(sent)) if req.version >= MIN_VERSION_FOR_CHANGES => {
                                     (map_changes(&whole, sent), MapResponse::Changes)
                                 }
                                 (previous, _) => (
-                                    Some(map_response(&netmap, previous.as_ref())),
+                                    Some(map_response(&netmap, previous.as_ref(), &server_url)),
                                     MapResponse::Full,
                                 ),
                             };
@@ -502,7 +624,11 @@ fn encode_frame(compress: &str, msg: &tailcfg::MapResponse) -> Bytes {
 
 /// The full map for a node. `previous` is what the same stream sent last,
 /// if anything.
-fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapResponse {
+fn map_response(
+    netmap: &NetMap,
+    previous: Option<&NetMap>,
+    server_url: &str,
+) -> tailcfg::MapResponse {
     // A non-empty `Peers` replaces the client's peer list, but an empty one
     // means "no change", so the last peers have to be removed by id.
     let peers_removed = match previous {
@@ -556,7 +682,11 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         user_profiles,
         dns_config: Some(dns_config(&netmap.dns)),
         ssh_policy: Some(tailcfg::SshPolicy {
-            rules: netmap.ssh.iter().map(ssh_rule).collect(),
+            rules: netmap
+                .ssh
+                .iter()
+                .map(|rule| ssh_rule(rule, server_url))
+                .collect(),
         }),
         control_time: Some(SystemTime::now()),
         // In every map, because a client forgets it when it restarts.
@@ -567,23 +697,27 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
     }
 }
 
-fn ssh_rule(rule: &rustscale_types::SshRule) -> tailcfg::SshRule {
+/// What a connection that is let in may do.
+fn ssh_accept() -> tailcfg::SshAction {
+    tailcfg::SshAction {
+        accept: true,
+        allow_agent_forwarding: true,
+        allow_local_port_forwarding: true,
+        allow_remote_port_forwarding: true,
+        ..Default::default()
+    }
+}
+
+fn ssh_rule(rule: &rustscale_types::SshRule, server_url: &str) -> tailcfg::SshRule {
     let action = match rule.action {
-        rustscale_types::SshAction::Accept => tailcfg::SshAction {
-            accept: true,
-            allow_agent_forwarding: true,
-            allow_local_port_forwarding: true,
-            allow_remote_port_forwarding: true,
-            ..Default::default()
-        },
-        // TODO(#49): hold the session and have the node ask this server
-        // whether to let it in. Until the server can answer, a rule that
-        // wants a check lets nothing in.
+        rustscale_types::SshAction::Accept => ssh_accept(),
+        // The device holds the connection and asks `ssh_action`. Like
+        // Tailscale, no forwarding is promised before the answer.
         rustscale_types::SshAction::Check => tailcfg::SshAction {
-            reject: true,
-            message: "This connection needs a check that the control server cannot perform \
-                      yet.\n"
-                .to_owned(),
+            hold_and_delegate: format!(
+                "{}/$SRC_NODE_ID/to/$DST_NODE_ID?ssh_user=$SSH_USER&local_user=$LOCAL_USER",
+                ssh_action_url(server_url)
+            ),
             ..Default::default()
         },
     };

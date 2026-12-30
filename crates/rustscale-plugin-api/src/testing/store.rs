@@ -10,7 +10,7 @@ use rustscale_types::{
     UserId, UserProfile,
 };
 
-use crate::{LocalProfile, NewAuthKey, NewNode, PluginError, Store};
+use crate::{LocalProfile, NewAuthKey, NewNode, PluginError, SshCheckProof, Store};
 
 /// A node for `user` whose keys are all `byte`.
 pub fn new_node(user: UserId, byte: u8) -> NewNode {
@@ -803,6 +803,94 @@ pub async fn auth_keys_are_expired_and_deleted(store: &dyn Store) {
         .await
         .unwrap();
     assert!(next.id > key.id);
+}
+
+pub async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let laptop = store.create_node(new_node(alice.id, 1)).await.unwrap();
+    let web = store.create_node(new_node(alice.id, 2)).await.unwrap();
+    let db = store.create_node(new_node(alice.id, 3)).await.unwrap();
+    let at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 7);
+    let proof = |source: NodeId, destination: NodeId, at: SystemTime| SshCheckProof {
+        source,
+        destination,
+        user: alice.id,
+        node_key: NodeKey::from_bytes([9; 32]),
+        key_expiry: Some(at + Duration::from_secs(86_400)),
+        at,
+        period: Duration::new(3600, 5),
+        for_every_device: Some(at - Duration::from_secs(5)),
+    };
+    assert_eq!(store.ssh_check_proofs(laptop.id).await.unwrap(), []);
+
+    // Everything about a proof comes back as it went in, and proofs are
+    // listed for the node they were given from.
+    let to_web = proof(laptop.id, web.id, at);
+    let to_db = SshCheckProof {
+        key_expiry: None,
+        period: Duration::ZERO,
+        for_every_device: None,
+        ..proof(laptop.id, db.id, at + Duration::from_secs(60))
+    };
+    let back = proof(web.id, laptop.id, at);
+    for proof in [&to_db, &to_web, &back] {
+        store.put_ssh_check_proof(proof.clone()).await.unwrap();
+    }
+    assert_eq!(
+        store.ssh_check_proofs(laptop.id).await.unwrap(),
+        [to_web.clone(), to_db.clone()]
+    );
+    assert_eq!(store.ssh_check_proofs(web.id).await.unwrap(), [back]);
+    assert_eq!(store.ssh_check_proofs(db.id).await.unwrap(), []);
+
+    // A newer proof for the same pair takes the place of the older.
+    let newer = SshCheckProof {
+        node_key: NodeKey::from_bytes([8; 32]),
+        ..proof(laptop.id, web.id, at + Duration::from_secs(120))
+    };
+    store.put_ssh_check_proof(newer.clone()).await.unwrap();
+    assert_eq!(
+        store.ssh_check_proofs(laptop.id).await.unwrap(),
+        [newer.clone(), to_db.clone()]
+    );
+
+    // A proof needs both of its nodes.
+    for (source, destination) in [(laptop.id, NodeId(99)), (NodeId(99), web.id)] {
+        let err = store
+            .put_ssh_check_proof(proof(source, destination, at))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::NotFound(_)), "{err}");
+    }
+
+    // Old proofs are cleared out by age: the one given at the cut-off
+    // stays.
+    let cut_off = at + Duration::from_secs(60);
+    assert_eq!(
+        store.delete_ssh_check_proofs_before(cut_off).await.unwrap(),
+        1
+    );
+    assert_eq!(store.ssh_check_proofs(web.id).await.unwrap(), []);
+    assert_eq!(
+        store.ssh_check_proofs(laptop.id).await.unwrap(),
+        [newer.clone(), to_db]
+    );
+    assert_eq!(
+        store.delete_ssh_check_proofs_before(cut_off).await.unwrap(),
+        0
+    );
+
+    // A proof goes with either of its nodes.
+    store
+        .put_ssh_check_proof(proof(web.id, laptop.id, cut_off))
+        .await
+        .unwrap();
+    assert!(store.delete_node(db.id).await.unwrap());
+    assert_eq!(store.ssh_check_proofs(laptop.id).await.unwrap(), [newer]);
+    assert!(store.delete_node(laptop.id).await.unwrap());
+    assert_eq!(store.ssh_check_proofs(laptop.id).await.unwrap(), []);
+    assert_eq!(store.ssh_check_proofs(web.id).await.unwrap(), []);
+    assert_eq!(store.list_nodes().await.unwrap(), vec![web]);
 }
 
 pub async fn auth_key_can_be_marked_used_only_once(store: &dyn Store) {

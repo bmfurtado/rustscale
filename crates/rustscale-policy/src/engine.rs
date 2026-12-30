@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use rustscale_plugin_api::{
     Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TailnetView,
 };
-use rustscale_types::{Actor, FilterRule, IpNet, NodeId, SshAction, SshRule, User};
+use rustscale_types::{Actor, FilterRule, IpNet, NodeId, SshRule, User};
 
 use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Router, Tailnet};
 
@@ -143,18 +143,6 @@ impl AclPolicyEngine {
 
 fn parse(text: &str) -> PluginResult<Policy> {
     let policy = Policy::parse(text).map_err(|e| PluginError::Invalid(e.to_string()))?;
-    // TODO(#49): a check rule has a device ask the server whether to let
-    // a session in, which the server cannot answer yet. Refused like any
-    // other part of a policy that would not be enforced as written.
-    if policy
-        .ssh
-        .iter()
-        .any(|rule| rule.action == SshAction::Check)
-    {
-        return Err(PluginError::Invalid(
-            "ssh action \"check\" is not supported yet".to_owned(),
-        ));
-    }
     Ok(policy)
 }
 

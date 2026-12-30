@@ -1559,6 +1559,7 @@ impl PolicyEngine for WordPolicy {
                 .collect(),
             ssh_users: [("root".to_owned(), "root".to_owned())].into(),
             action: rustscale_types::SshAction::Accept,
+            check_period: None,
             accept_env: Vec::new(),
         }])
     }
