@@ -41,7 +41,7 @@ pub use auth::{
 };
 pub use context::{Ctx, RequestId, StateCtx};
 pub use derp::{DerpSource, StaticDerpSource};
-pub use dns::{DnsPropagation, DnsProvider, TxtRecord};
+pub use dns::{DnsPropagation, DnsProvider, PublicRecord, TxtRecord};
 pub use error::{PluginError, PluginResult};
 pub use exit_node::{ExitNodeProvider, ExternalExitNode};
 pub use policy::{PolicyEngine, RouterRoutes, TailnetView, tags_not_permitted};

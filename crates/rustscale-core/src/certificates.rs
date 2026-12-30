@@ -8,10 +8,11 @@
 //! `docs/decisions/0018-node-certificates.md`.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustscale_plugin_api::{Ctx, DnsProvider, PluginError, TxtRecord};
+use rustscale_plugin_api::{Ctx, DnsProvider, PluginError, PublicRecord, TxtRecord};
 use rustscale_types::{MachineKey, Node, NodeId, NodeKey};
 use tokio::time::Instant;
 
@@ -75,6 +76,11 @@ pub enum ChallengeError {
     WrongName,
     #[error("value is not an ACME DNS-01 challenge")]
     BadValue,
+    #[error("this node's name is already in use in the public DNS")]
+    NameInUse,
+    /// What the name holds could not be found out, so it is not given.
+    #[error("could not check this node's name in the public DNS, try again")]
+    NameUnchecked(#[source] PluginError),
     #[error("too many pending certificate challenges, try again later")]
     TooMany,
     #[error("the server is shutting down, try again later")]
@@ -295,6 +301,7 @@ impl Tailnet {
         // the client hangs up while the provider is still at work.
         let challenges = &self.inner.challenges;
         let _waiting = Waiting::new(challenges, node.id)?;
+        self.refuse_name_in_use(&domain).await?;
         let adding = tokio::spawn({
             let tailnet = self.clone();
             let key = key.clone();
@@ -332,6 +339,40 @@ impl Tailnet {
             published.expires = Instant::now() + lifetime;
         }
         tracing::debug!(node = node.id.0, name = %key.0, "certificate challenge published");
+        Ok(())
+    }
+
+    /// Refuse `domain` when the public DNS already holds something at
+    /// it other than addresses of this tailnet.
+    ///
+    /// A node picks its hostname. Where the base domain is shared with
+    /// other hosts, a node named `www` would otherwise get a certificate
+    /// the whole world trusts for the web server of that name. An
+    /// address inside the tailnet's own ranges is no such host: it is
+    /// the node, published by its administrator.
+    async fn refuse_name_in_use(&self, domain: &str) -> Result<(), ChallengeError> {
+        let Some(public) = &self.plugins.dns_propagation else {
+            return Ok(());
+        };
+        let ctx = self.dns_ctx(PROVIDER_TIMEOUT);
+        let records = tokio::time::timeout(PROVIDER_TIMEOUT, public.records_at(&ctx, domain))
+            .await
+            .unwrap_or_else(|_| Err(PluginError::Invalid("timed out".into())))
+            .map_err(ChallengeError::NameUnchecked)?;
+        let config = &self.inner.config;
+        let foreign = records.iter().find(|record| match record {
+            PublicRecord::Address(IpAddr::V4(a)) => !config.ipv4_prefix.contains(a),
+            PublicRecord::Address(IpAddr::V6(a)) => !config.ipv6_prefix.contains(a),
+            PublicRecord::Other(_) => true,
+        });
+        if let Some(record) = foreign {
+            tracing::warn!(
+                name = domain,
+                ?record,
+                "refusing a certificate challenge: the name is in use in the public DNS"
+            );
+            return Err(ChallengeError::NameInUse);
+        }
         Ok(())
     }
 
@@ -578,6 +619,24 @@ mod tests {
     #[derive(Debug)]
     struct Slow(Option<Duration>);
 
+    /// A public DNS that holds records at every name asked about, or
+    /// cannot be asked.
+    #[derive(Debug)]
+    struct Holding(Option<Vec<PublicRecord>>);
+
+    #[async_trait]
+    impl DnsPropagation for Holding {
+        async fn wait_for_txt(&self, _: &Ctx, _: &str, _: &str) -> PluginResult<()> {
+            Ok(())
+        }
+
+        async fn records_at(&self, _: &Ctx, _: &str) -> PluginResult<Vec<PublicRecord>> {
+            self.0
+                .clone()
+                .ok_or_else(|| PluginError::Invalid("ns1.example.com does not answer".into()))
+        }
+    }
+
     #[async_trait]
     impl DnsPropagation for Slow {
         async fn wait_for_txt(&self, _: &Ctx, _: &str, _: &str) -> PluginResult<()> {
@@ -586,6 +645,10 @@ mod tests {
                 None => std::future::pending().await,
             }
             Ok(())
+        }
+
+        async fn records_at(&self, _: &Ctx, _: &str) -> PluginResult<Vec<PublicRecord>> {
+            Ok(Vec::new())
         }
     }
 
@@ -608,7 +671,10 @@ mod tests {
         }
     }
 
-    async fn setup_with(config: CoreConfig, propagation: Option<Slow>) -> Setup {
+    async fn setup_with(
+        config: CoreConfig,
+        propagation: Option<impl DnsPropagation + 'static>,
+    ) -> Setup {
         let store = Arc::new(MemoryStore::new());
         let user = store.create_user("alice").await.unwrap().id;
         let zone = Arc::new(Zone::default());
@@ -623,7 +689,7 @@ mod tests {
     }
 
     async fn setup() -> Setup {
-        setup_with(config(), None).await
+        setup_with(config(), None::<Slow>).await
     }
 
     fn keys(n: u8) -> (MachineKey, NodeKey) {
@@ -687,7 +753,7 @@ mod tests {
             },
         ];
         for config in off {
-            let Setup { net, zone } = setup_with(config, None).await;
+            let Setup { net, zone } = setup_with(config, None::<Slow>).await;
             let laptop = join(&net, 1, "laptop").await;
             let map = net.netmap(laptop.id).await.unwrap().unwrap();
             assert!(map.dns.cert_domains.is_empty());
@@ -785,6 +851,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_the_public_dns_already_uses_gets_no_record() {
+        let address = |text: &str| PublicRecord::Address(text.parse().unwrap());
+        // A web server, a mail domain, an alias, or one outside address
+        // among the tailnet's own.
+        for held in [
+            vec![address("192.0.2.80")],
+            vec![address("2001:db8::80")],
+            vec![PublicRecord::Other("MX".into())],
+            vec![PublicRecord::Other("CNAME".into())],
+            vec![address("100.64.0.1"), address("192.0.2.80")],
+        ] {
+            let Setup { net, zone } = setup_with(config(), Some(Holding(Some(held.clone())))).await;
+            join(&net, 1, "www").await;
+            let refused = publish(&net, 1, &challenge("www"), &value('a')).await;
+            assert!(
+                matches!(refused, Err(ChallengeError::NameInUse)),
+                "{held:?}: {refused:?}"
+            );
+            assert!(zone.changes().is_empty(), "{held:?}");
+        }
+
+        // Not knowing is no leave to publish, and the nameserver's
+        // words are kept from the node.
+        let Setup { net, zone } = setup_with(config(), Some(Holding(None))).await;
+        join(&net, 1, "www").await;
+        let refused = publish(&net, 1, &challenge("www"), &value('a'))
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, ChallengeError::NameUnchecked(_)));
+        assert!(!refused.to_string().contains("ns1"), "{refused}");
+        assert!(zone.changes().is_empty());
+
+        // The tailnet's own addresses are the node itself, published by
+        // its administrator.
+        let own = vec![address("100.64.0.1"), address("fd7a:115c:a1e0::1")];
+        let Setup { net, zone } = setup_with(config(), Some(Holding(Some(own)))).await;
+        join(&net, 1, "www").await;
+        publish(&net, 1, &challenge("www"), &value('a'))
+            .await
+            .unwrap();
+        assert_eq!(zone.changes(), ["add a"]);
+    }
+
+    #[tokio::test]
     async fn a_node_whose_key_expired_publishes_nothing() {
         let Setup { net, zone } = setup().await;
         let laptop = join(&net, 1, "laptop").await;
@@ -876,7 +986,7 @@ mod tests {
                 }),
                 ..config()
             },
-            None,
+            None::<Slow>,
         )
         .await;
         join(&net, 1, "laptop").await;

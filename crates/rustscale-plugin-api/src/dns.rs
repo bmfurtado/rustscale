@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::{Ctx, PluginResult, async_trait};
@@ -35,15 +36,34 @@ pub trait DnsProvider: Send + Sync + std::fmt::Debug {
     async fn remove_txt(&self, ctx: &Ctx, record: &TxtRecord) -> PluginResult<()>;
 }
 
-/// Tells when the world can see a record a [`DnsProvider`] wrote.
+/// A record the public DNS holds at a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicRecord {
+    /// An A or AAAA record.
+    Address(IpAddr),
+    /// A record of any other type, by the type's name: `CNAME`, `MX`.
+    Other(String),
+}
+
+/// Looks at the public DNS, as the rest of the world sees it.
 ///
-/// A provider's answer means the record was accepted, not that every
+/// It tells when a record a [`DnsProvider`] wrote can be seen. A
+/// provider's answer means the record was accepted, not that every
 /// nameserver of the zone serves it yet, and a certificate authority that
 /// looks too early counts the attempt as failed.
+///
+/// It also tells what a name already holds. A node picks its own name,
+/// and a certificate for a name that is someone's web or mail server
+/// would let the node pass for it.
 #[async_trait]
 pub trait DnsPropagation: Send + Sync + std::fmt::Debug {
     /// Wait until every authoritative nameserver of the zone holding
     /// `name` answers its TXT lookup with `value`, or fail once the
     /// context's deadline has passed.
     async fn wait_for_txt(&self, ctx: &Ctx, name: &str, value: &str) -> PluginResult<()>;
+
+    /// The records the zone's own nameservers serve at `name` itself,
+    /// including ones a wildcard makes up for it. TXT records are left
+    /// out. A failure to find out is an error, never an empty answer.
+    async fn records_at(&self, ctx: &Ctx, name: &str) -> PluginResult<Vec<PublicRecord>>;
 }

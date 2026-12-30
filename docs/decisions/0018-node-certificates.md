@@ -89,7 +89,17 @@ against a real DNS server and Let's Encrypt's test CA.
    could otherwise take a certificate for a name the administrator gave
    to a service. (0006 already keeps new devices off such names; this
    covers a device that had the name first.)
-4. The `https` attribute in a policy's `nodeAttrs` is accepted again. It
+4. A node whose name already holds something in the public DNS gets no
+   record either: an address outside the tailnet's ranges, an alias or
+   a mail exchanger, also when a wildcard makes it up. Tailscale's
+   service needs no such rule, because nothing but tailnets lives under
+   `ts.net`. Here the base domain may be shared with real hosts, and a
+   device named `www` would get a certificate the world trusts for the
+   web server. The zone's own nameservers are asked on every request.
+   If they cannot be asked, the request is refused. An address inside
+   the tailnet's ranges does not count: that is the node itself, put in
+   the public DNS by its administrator.
+5. The `https` attribute in a policy's `nodeAttrs` is accepted again. It
    decides nothing: a node is given the `https` capability by the rules
    above and by nothing else, so that a client is never told of
    certificates it cannot get.

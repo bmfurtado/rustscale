@@ -35,11 +35,11 @@ struct Setup {
 /// A rustscale server whose nodes are named under [`BASE_DOMAIN`], inside
 /// a zone it can write to, and a certificate authority that checks that
 /// zone. Updates are signed with the key in `key_file`, or the one the
-/// zone takes.
-fn setup(key_file: Option<&Path>) -> Setup {
+/// zone takes. The zone also holds `records`, lines of a zone file.
+fn setup(key_file: Option<&Path>, records: &str) -> Setup {
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
-    let zone = UpdatableZone::start(&net, ZONE).unwrap();
+    let zone = UpdatableZone::start_with(&net, ZONE, records).unwrap();
     let acme = AcmeServer::start(&net, zone.ip()).unwrap();
     let config = format!(
         "{relay}\n\
@@ -162,7 +162,7 @@ fn fetch(node: &TailscaleNode, acme: &AcmeServer, url: &str) -> Result<String, S
 #[ignore = "needs docker; run in the integration CI job"]
 fn a_node_gets_a_certificate_for_its_name_and_serves_https_with_it() {
     require_docker!();
-    let setup = setup(None);
+    let setup = setup(None, "");
     setup.server.create_user("alice").unwrap();
     let key = setup
         .server
@@ -280,7 +280,7 @@ fn a_nameserver_that_refuses_the_update_fails_the_certificate() {
         .write_all(b"d3Jvbmctd3Jvbmctd3Jvbmctd3Jvbmctd3Jvbmctd3I=\n")
         .unwrap();
     wrong.flush().unwrap();
-    let setup = setup(Some(wrong.path()));
+    let setup = setup(Some(wrong.path()), "");
     setup.server.create_user("alice").unwrap();
     let key = setup.server.create_auth_key("alice", &[]).unwrap();
     let laptop = setup.client("laptop");
@@ -308,7 +308,7 @@ fn a_nameserver_that_refuses_the_update_fails_the_certificate() {
 #[ignore = "needs docker; run in the integration CI job"]
 fn published_records_are_removed_when_the_server_stops() {
     require_docker!();
-    let mut setup = setup(None);
+    let mut setup = setup(None, "");
     setup.server.create_user("alice").unwrap();
     let key = setup.server.create_auth_key("alice", &[]).unwrap();
     let laptop = setup.client("laptop");
@@ -326,4 +326,46 @@ fn published_records_are_removed_when_the_server_stops() {
         "{}",
         setup.logs(&laptop)
     );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it() {
+    require_docker!();
+    // The base domain is shared with a web server, and a node of the
+    // same name comes along. A third name points at tailnet addresses.
+    let setup = setup(
+        None,
+        "www.ts IN A 192.0.2.80\nnas.ts IN A 100.64.0.99\nmail.ts IN MX 10 www.ts",
+    );
+    setup.server.create_user("alice").unwrap();
+    let key = setup
+        .server
+        .create_auth_key("alice", &["--reusable"])
+        .unwrap();
+    let www = setup.client("www");
+    let mail = setup.client("mail");
+    let nas = setup.client("nas");
+    for node in [&www, &mail, &nas] {
+        setup.join(node, &key);
+    }
+
+    for (node, hostname) in [(&www, "www"), (&mail, "mail")] {
+        let said = get_certificate(node, hostname).expect_err("the name is someone else's");
+        assert!(said.contains("403"), "{said}\n{}", setup.logs(node));
+        let challenge = format!("_acme-challenge.{}", name_of(hostname));
+        assert!(setup.zone.txt(&challenge).unwrap().is_empty());
+    }
+    assert!(
+        setup
+            .server
+            .logs()
+            .contains("the name is in use in the public DNS"),
+        "{}",
+        setup.server.logs()
+    );
+    // A name that points into the tailnet is the node's own.
+    if let Err(said) = get_certificate(&nas, "nas") {
+        panic!("tailscale cert failed: {said}\n{}", setup.logs(&nas));
+    }
 }

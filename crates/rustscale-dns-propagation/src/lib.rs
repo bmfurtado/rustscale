@@ -16,7 +16,9 @@ use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::tcp::TcpClientStream;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
-use rustscale_plugin_api::{Ctx, DnsPropagation, PluginError, PluginResult, async_trait};
+use rustscale_plugin_api::{
+    Ctx, DnsPropagation, PluginError, PluginResult, PublicRecord, async_trait,
+};
 
 const PLUGIN: &str = "dns-propagation";
 
@@ -179,6 +181,39 @@ impl AuthoritativeCheck {
         Ok(found)
     }
 
+    /// What the zone's own nameservers serve at `name`, from the first
+    /// of them that answers every question.
+    async fn held(&self, name: &str) -> Result<Vec<PublicRecord>, PropagationError> {
+        let name = parse_name(name)?;
+        let mut last = String::new();
+        for host in self.nameservers(&name).await? {
+            for address in self.addresses(&host).await? {
+                let server = SocketAddr::new(address, self.port);
+                match self.held_on(server, &name).await {
+                    Ok(records) => return Ok(records),
+                    Err(e) => last = format!("{server}: {e}"),
+                }
+            }
+        }
+        Err(PropagationError::Lookup {
+            name: name.to_string(),
+            last,
+        })
+    }
+
+    async fn held_on(&self, server: SocketAddr, name: &Name) -> Result<Vec<PublicRecord>, String> {
+        let mut held = Vec::new();
+        for kind in HELD_TYPES {
+            let answer = ask(server, name, kind, self.interval * 2).await?;
+            for record in public_records(&answer.records, name) {
+                if !held.contains(&record) {
+                    held.push(record);
+                }
+            }
+        }
+        Ok(held)
+    }
+
     async fn wait(
         &self,
         name: &str,
@@ -266,6 +301,29 @@ async fn ask(
         .unwrap_or_else(|_| Err("no answer in time".into()))
 }
 
+/// The questions that tell whether a name is a host, an alias or a
+/// mail domain already.
+const HELD_TYPES: [RecordType; 4] = [
+    RecordType::A,
+    RecordType::AAAA,
+    RecordType::CNAME,
+    RecordType::MX,
+];
+
+/// The records of an answer that are at `name` itself. An alias is
+/// answered with the records of its target too, which are not.
+fn public_records(records: &[Record], name: &Name) -> Vec<PublicRecord> {
+    records
+        .iter()
+        .filter(|record| record.name == *name)
+        .map(|record| match &record.data {
+            RData::A(a) => PublicRecord::Address(IpAddr::V4(a.0)),
+            RData::AAAA(aaaa) => PublicRecord::Address(IpAddr::V6(aaaa.0)),
+            other => PublicRecord::Other(other.record_type().to_string()),
+        })
+        .collect()
+}
+
 /// Whether `records` hold a TXT record at `name` whose text is `value`.
 fn has_txt(records: &[Record], name: &Name, value: &str) -> bool {
     records.iter().any(|record| match &record.data {
@@ -312,6 +370,15 @@ impl DnsPropagation for AuthoritativeCheck {
             .deadline()
             .unwrap_or_else(|| Instant::now() + DEFAULT_TIMEOUT);
         self.wait(name, value, deadline)
+            .await
+            .map_err(|source| PluginError::Backend {
+                plugin: PLUGIN,
+                source: Box::new(source),
+            })
+    }
+
+    async fn records_at(&self, _: &Ctx, name: &str) -> PluginResult<Vec<PublicRecord>> {
+        self.held(name)
             .await
             .map_err(|source| PluginError::Backend {
                 plugin: PLUGIN,
@@ -369,5 +436,26 @@ mod tests {
         assert!(!has_txt(&[txt(&name, &["abcd"])], &name, "abc"));
         assert!(!has_txt(&[txt(&other, &["abc"])], &name, "abc"));
         assert!(!has_txt(&[], &name, "abc"));
+    }
+
+    #[test]
+    fn a_names_own_records_are_told_from_those_of_an_alias_target() {
+        use hickory_proto::rr::rdata::{A, CNAME};
+        let name = parse_name("www.example.com").expect("valid");
+        let target = parse_name("host.example.net").expect("valid");
+        let address =
+            |name: &Name| Record::from_rdata(name.clone(), 60, RData::A(A::new(192, 0, 2, 80)));
+        assert_eq!(
+            public_records(&[address(&name)], &name),
+            [PublicRecord::Address("192.0.2.80".parse().expect("valid"))]
+        );
+        // What an alias's answer holds: the alias, then its target's
+        // address.
+        let alias = Record::from_rdata(name.clone(), 60, RData::CNAME(CNAME(target.clone())));
+        assert_eq!(
+            public_records(&[alias, address(&target)], &name),
+            [PublicRecord::Other("CNAME".into())]
+        );
+        assert!(public_records(&[], &name).is_empty());
     }
 }

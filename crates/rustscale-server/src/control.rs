@@ -360,13 +360,14 @@ async fn set_dns(
     let status = match &error {
         ChallengeError::NotEnabled => StatusCode::NOT_IMPLEMENTED,
         ChallengeError::NoSuchNode => StatusCode::NOT_FOUND,
-        ChallengeError::Expired | ChallengeError::NoCertificateName | ChallengeError::WrongName => {
-            StatusCode::FORBIDDEN
-        }
+        ChallengeError::Expired
+        | ChallengeError::NoCertificateName
+        | ChallengeError::WrongName
+        | ChallengeError::NameInUse => StatusCode::FORBIDDEN,
         ChallengeError::NotTxt | ChallengeError::BadValue => StatusCode::BAD_REQUEST,
         ChallengeError::TooMany => StatusCode::TOO_MANY_REQUESTS,
         ChallengeError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
-        ChallengeError::Provider(_) => StatusCode::BAD_GATEWAY,
+        ChallengeError::Provider(_) | ChallengeError::NameUnchecked(_) => StatusCode::BAD_GATEWAY,
         ChallengeError::NotPropagated(_) => StatusCode::GATEWAY_TIMEOUT,
         ChallengeError::Core(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };

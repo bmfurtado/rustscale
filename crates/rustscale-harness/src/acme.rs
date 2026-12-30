@@ -53,6 +53,12 @@ impl UpdatableZone {
     /// Start a nameserver on `net` for `zone`, which starts out with
     /// nothing but the records a zone must have.
     pub fn start(net: &Network, zone: &str) -> anyhow::Result<Self> {
+        Self::start_with(net, zone, "")
+    }
+
+    /// As [`start`](Self::start), for a zone that also holds `records`:
+    /// lines of a zone file, such as `www IN A 192.0.2.80`.
+    pub fn start_with(net: &Network, zone: &str, records: &str) -> anyhow::Result<Self> {
         let image =
             std::env::var("RUSTSCALE_BIND_IMAGE").unwrap_or_else(|_| DEFAULT_BIND_IMAGE.into());
         let mut key = [0u8; 32];
@@ -87,6 +93,7 @@ impl UpdatableZone {
                  @ IN SOA ns.{zone}. admin.{zone}. 1 3600 600 86400 60\n\
                  @ IN NS ns.{zone}.\n\
                  ns IN A $ip\n\
+                 {records}\n\
                  END\n\
                  chown -R bind /var/lib/bind /var/cache/bind\n\
                  exec named -u bind -g -c /cfg/named.conf\n"

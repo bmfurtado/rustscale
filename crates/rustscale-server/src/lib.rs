@@ -289,10 +289,10 @@ fn dns_plugins(certificates: &config::Certificates) -> anyhow::Result<DnsPlugins
         .with_context(|| format!("{setting}.key_path {} is not base64", key_path.display()))?;
     let provider =
         Rfc2136::new(server, key_name, algorithm, key).with_context(|| setting.to_owned())?;
+    // Also with no wait for records to show: it is what tells whether
+    // a node's name is in use already.
     let propagation: Option<Arc<dyn rustscale_plugin_api::DnsPropagation>> =
-        if certificates.propagation_timeout.is_zero() {
-            None
-        } else if certificates.resolvers.is_empty() {
+        if certificates.resolvers.is_empty() {
             let check = AuthoritativeCheck::with_system_resolvers().context(
                 "finding resolvers for dns.certificates (set dns.certificates.resolvers)",
             )?;

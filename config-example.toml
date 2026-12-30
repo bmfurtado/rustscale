@@ -89,7 +89,8 @@ base_domain = "rustscale.internal"
 # by default. A node gets its certificate from Let's Encrypt itself;
 # rustscale publishes the DNS record that proves the node holds its name.
 # That takes a public `base_domain` in a zone rustscale can write to, and
-# makes node names public in certificate logs. See docs/install.md.
+# makes node names public in certificate logs. Use a base domain that
+# holds nothing but the tailnet. See docs/install.md.
 # [dns.certificates]
 # enabled = true
 # The zone the records are written into, if the base domain is not a

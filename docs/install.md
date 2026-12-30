@@ -242,9 +242,10 @@ Encrypt certificate for its own name, such as
 part is to publish the DNS record that proves to Let's Encrypt that the
 node holds the name. For that:
 
-- `dns.base_domain` is a public domain you control, or a subdomain of
-  one. A private name such as the default `rustscale.internal` cannot
-  get certificates.
+- `dns.base_domain` is a subdomain of a public domain you control, used
+  for the tailnet and nothing else: `tailnet.example.com`, not
+  `example.com`. A private name such as the default
+  `rustscale.internal` cannot get certificates.
 - The zone it lies in takes dynamic updates (RFC 2136) signed with a
   TSIG key, as BIND, Knot and PowerDNS do. If your domain is at a
   provider that does not, delegate the subdomain to a nameserver of
@@ -284,12 +285,21 @@ zone "example.com" {
 Certificate Transparency logs, with the name it is for. Tailscale's own
 service gives the same warning when HTTPS is turned on.
 
+**Keep the base domain for the tailnet alone.** A device picks its own
+name. If the base domain were `example.com`, a device named `www` would
+ask for a certificate for `www.example.com`. rustscale refuses when the
+name already holds an address outside the tailnet, an alias or a mail
+exchanger in the public DNS, but a name you start using later is not
+protected from a device that already has it.
+
 What to expect:
 
 - A node can get a certificate for its own name only. It is told that
   name, and a request to publish a record for anything else is refused.
 - A node whose name is also one of `dns.extra_records`, or has such
-  records below it, gets no certificate.
+  records below it, gets no certificate. Nor does one whose name is in
+  use in the public DNS, as above; its `tailscale cert` fails with 403,
+  and with 502 when the zone's nameservers cannot be asked.
 - rustscale answers a node once every nameserver of the zone serves the
   record, for at most `propagation_timeout` (`2m` by default). It finds
   the nameservers through the resolvers of the machine it runs on;
