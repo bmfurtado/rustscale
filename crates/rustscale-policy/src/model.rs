@@ -347,11 +347,13 @@ impl Policy {
                 // Parsed after the loop: rules refer to the other sections.
                 "acls" => acls = Some(value),
                 "grants" => grants = Some(value),
+                // While these two were not supported, any empty value
+                // of either was accepted, and may be in a stored policy.
+                "nodeAttrs" | "randomizeClientPort" if is_empty(value) => {}
                 "nodeAttrs" => node_attrs = Some(value),
                 "randomizeClientPort" => {
                     policy.randomize_client_port = match value {
                         Value::Bool(on) => *on,
-                        Value::Null => false,
                         _ => return syntax("randomizeClientPort must be true or false"),
                     };
                 }
@@ -1803,6 +1805,26 @@ mod tests {
         );
         assert!(matches!(
             Policy::parse(r#"{"tests": [{"src": "alice@", "accept": "a:1"}]}"#),
+            Err(PolicyError::Syntax(_))
+        ));
+    }
+
+    #[test]
+    fn empty_node_attribute_sections_of_any_form_are_still_read() {
+        for text in [
+            r#"{"nodeAttrs": {}}"#,
+            r#"{"nodeAttrs": false}"#,
+            r#"{"nodeAttrs": null}"#,
+            r#"{"randomizeClientPort": []}"#,
+            r#"{"randomizeClientPort": {}}"#,
+        ] {
+            let (policy, notes) = Policy::parse_stored(text).unwrap();
+            assert!(policy.node_attrs.is_empty() && !policy.randomize_client_port);
+            assert!(notes.is_empty(), "{text}");
+            assert!(Policy::parse(text).is_ok(), "{text}");
+        }
+        assert!(matches!(
+            Policy::parse(r#"{"randomizeClientPort": "yes"}"#),
             Err(PolicyError::Syntax(_))
         ));
     }
