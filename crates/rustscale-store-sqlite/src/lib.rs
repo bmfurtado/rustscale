@@ -28,12 +28,12 @@ use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, SshCheckProof, Store,
-    Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, PluginError, PluginResult, SshCheckProof,
+    Store, Transaction, async_trait,
 };
 use rustscale_types::{
-    Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role,
-    User, UserId, UserProfile,
+    Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
+    OAuthClientId, ProviderIdentity, Role, User, UserId, UserProfile,
 };
 
 const PLUGIN: &str = "sqlite";
@@ -505,7 +505,7 @@ fn node_fields(node: &Node) -> NewNode {
 }
 
 const AUTH_KEY_COLUMNS: &str = "id, prefix, secret_hash, user_id, reusable, ephemeral, used, tags, created_at, expires_at, \
-     created_by";
+     created_by, created_by_client, description";
 
 struct RawAuthKey {
     id: i64,
@@ -519,6 +519,8 @@ struct RawAuthKey {
     created_at: i64,
     expires_at: Option<i64>,
     created_by: Option<i64>,
+    created_by_client: Option<i64>,
+    description: String,
 }
 
 fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
@@ -534,6 +536,8 @@ fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
         created_at: row.get(8)?,
         expires_at: row.get(9)?,
         created_by: row.get(10)?,
+        created_by_client: row.get(11)?,
+        description: row.get(12)?,
     })
 }
 
@@ -546,9 +550,10 @@ impl RawAuthKey {
             prefix: self.prefix,
             secret_hash: key32("key hash", self.secret_hash)?,
             user: self.user.map(|user| UserId(user as u64)),
-            created_by: match self.created_by {
-                Some(id) => Actor::User(UserId(id as u64)),
-                None => Actor::Admin,
+            created_by: match (self.created_by, self.created_by_client) {
+                (Some(id), _) => Actor::User(UserId(id as u64)),
+                (None, Some(id)) => Actor::OAuthClient(OAuthClientId(id as u64)),
+                (None, None) => Actor::Admin,
             },
             reusable: self.reusable,
             ephemeral: self.ephemeral,
@@ -556,8 +561,62 @@ impl RawAuthKey {
             tags,
             created_at: from_nanos(self.created_at),
             expires_at: self.expires_at.map(from_nanos),
+            description: self.description,
         })
     }
+}
+
+const OAUTH_CLIENT_COLUMNS: &str =
+    "id, client_id, secret_hash, scopes, tags, description, created_at";
+
+type RawOAuthClient = (i64, String, Vec<u8>, String, String, String, i64);
+
+fn raw_oauth_client(row: &Row<'_>) -> rusqlite::Result<RawOAuthClient> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+fn oauth_client_from(raw: RawOAuthClient) -> PluginResult<OAuthClient> {
+    let (id, client_id, secret_hash, scopes, tags, description, created_at) = raw;
+    Ok(OAuthClient {
+        id: OAuthClientId(id as u64),
+        client_id,
+        secret_hash: key32("client secret hash", secret_hash)?,
+        scopes: serde_json::from_str(&scopes).map_err(|e| corrupt("scopes", e))?,
+        tags: serde_json::from_str(&tags).map_err(|e| corrupt("tags", e))?,
+        description,
+        created_at: from_nanos(created_at),
+    })
+}
+
+fn query_oauth_clients(
+    conn: &Connection,
+    filter: &str,
+    args: impl rusqlite::Params,
+) -> PluginResult<Vec<OAuthClient>> {
+    let sql = format!("SELECT {OAUTH_CLIENT_COLUMNS} FROM oauth_clients {filter} ORDER BY id");
+    let mut stmt = conn.prepare_cached(&sql).map_err(backend)?;
+    let rows = stmt.query_map(args, raw_oauth_client).map_err(backend)?;
+    rows.map(|row| oauth_client_from(row.map_err(backend)?))
+        .collect()
+}
+
+fn oauth_client_exists(conn: &Connection, id: OAuthClientId) -> PluginResult<bool> {
+    conn.query_row(
+        "SELECT 1 FROM oauth_clients WHERE id = ?1",
+        [id.0 as i64],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|found| found.is_some())
+    .map_err(backend)
 }
 
 fn query_auth_keys(
@@ -950,17 +1009,25 @@ impl Store for SqliteStore {
             // A savepoint, not a transaction: this may run inside one.
             let tx = conn.savepoint().map_err(backend)?;
             check_owner(&tx, "pre-auth key", new.user, &new.tags)?;
-            let created_by = match new.created_by {
-                Actor::Admin => None,
-                Actor::User(creator) if user_exists(&tx, creator)? => Some(creator.0 as i64),
+            let (created_by, created_by_client) = match new.created_by {
+                Actor::Admin => (None, None),
+                Actor::User(creator) if user_exists(&tx, creator)? => {
+                    (Some(creator.0 as i64), None)
+                }
                 Actor::User(creator) => {
                     return Err(PluginError::NotFound(format!("user {}", creator.0)));
+                }
+                Actor::OAuthClient(creator) if oauth_client_exists(&tx, creator)? => {
+                    (None, Some(creator.0 as i64))
+                }
+                Actor::OAuthClient(creator) => {
+                    return Err(PluginError::NotFound(format!("OAuth client {}", creator.0)));
                 }
             };
             let inserted = tx.execute(
                 "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used, \
-                 tags, created_at, expires_at, created_by) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
+                 tags, created_at, expires_at, created_by, created_by_client, description) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     new.prefix,
                     new.secret_hash,
@@ -970,7 +1037,9 @@ impl Store for SqliteStore {
                     tags,
                     created_at,
                     expires_at,
-                    created_by
+                    created_by,
+                    created_by_client,
+                    new.description
                 ],
             );
             match inserted {
@@ -994,6 +1063,7 @@ impl Store for SqliteStore {
                 tags: new.tags,
                 created_at: new.created_at,
                 expires_at: new.expires_at,
+                description: new.description,
             })
         })
         .await
@@ -1060,6 +1130,157 @@ impl Store for SqliteStore {
             conn.execute("DELETE FROM auth_keys WHERE id = ?1", [id.0 as i64])
                 .map(|deleted| deleted > 0)
                 .map_err(backend)
+        })
+        .await
+    }
+
+    async fn create_oauth_client(&self, new: NewOAuthClient) -> PluginResult<OAuthClient> {
+        self.with(move |conn| {
+            let inserted = conn.execute(
+                "INSERT INTO oauth_clients (client_id, secret_hash, scopes, tags, description, \
+                 created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    new.client_id,
+                    new.secret_hash,
+                    to_json("scopes", &new.scopes)?,
+                    to_json("tags", &new.tags)?,
+                    new.description,
+                    to_nanos(new.created_at)?
+                ],
+            );
+            match inserted {
+                Ok(_) => {}
+                Err(e) if is_unique_violation(&e) => {
+                    return Err(PluginError::Conflict("OAuth client id exists".into()));
+                }
+                Err(e) => return Err(backend(e)),
+            }
+            Ok(OAuthClient {
+                id: OAuthClientId(conn.last_insert_rowid() as u64),
+                client_id: new.client_id,
+                secret_hash: new.secret_hash,
+                scopes: new.scopes,
+                tags: new.tags,
+                description: new.description,
+                created_at: new.created_at,
+            })
+        })
+        .await
+    }
+
+    async fn get_oauth_client(&self, id: OAuthClientId) -> PluginResult<Option<OAuthClient>> {
+        self.with(move |conn| Ok(query_oauth_clients(conn, "WHERE id = ?1", [id.0 as i64])?.pop()))
+            .await
+    }
+
+    async fn oauth_client_by_client_id(
+        &self,
+        client_id: &str,
+    ) -> PluginResult<Option<OAuthClient>> {
+        let client_id = client_id.to_owned();
+        self.with(move |conn| {
+            Ok(query_oauth_clients(conn, "WHERE client_id = ?1", [&client_id])?.pop())
+        })
+        .await
+    }
+
+    async fn list_oauth_clients(&self) -> PluginResult<Vec<OAuthClient>> {
+        self.with(|conn| query_oauth_clients(conn, "", [])).await
+    }
+
+    async fn delete_oauth_client(&self, id: OAuthClientId) -> PluginResult<bool> {
+        self.with(move |conn| {
+            // Its tokens and the keys it created go with it: both
+            // reference it with ON DELETE CASCADE.
+            conn.execute("DELETE FROM oauth_clients WHERE id = ?1", [id.0 as i64])
+                .map(|deleted| deleted > 0)
+                .map_err(backend)
+        })
+        .await
+    }
+
+    async fn create_api_token(&self, token: ApiToken) -> PluginResult<()> {
+        self.with(move |conn| {
+            // A savepoint, not a transaction: this may run inside one.
+            let tx = conn.savepoint().map_err(backend)?;
+            if !oauth_client_exists(&tx, token.client)? {
+                return Err(PluginError::NotFound(format!(
+                    "OAuth client {}",
+                    token.client.0
+                )));
+            }
+            let inserted = tx.execute(
+                "INSERT INTO api_tokens (prefix, secret_hash, client, scopes, tags, created_at, \
+                 expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    token.prefix,
+                    token.secret_hash,
+                    token.client.0 as i64,
+                    to_json("scopes", &token.scopes)?,
+                    to_json("tags", &token.tags)?,
+                    to_nanos(token.created_at)?,
+                    to_nanos(token.expires_at)?
+                ],
+            );
+            match inserted {
+                Ok(_) => tx.commit().map_err(backend),
+                Err(e) if is_unique_violation(&e) => {
+                    Err(PluginError::Conflict("access token prefix exists".into()))
+                }
+                Err(e) => Err(backend(e)),
+            }
+        })
+        .await
+    }
+
+    async fn api_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<ApiToken>> {
+        let prefix = prefix.to_owned();
+        self.with(move |conn| {
+            type Raw = (String, Vec<u8>, i64, String, String, i64, i64);
+            let raw: Option<Raw> = conn
+                .query_row(
+                    "SELECT prefix, secret_hash, client, scopes, tags, created_at, expires_at \
+                     FROM api_tokens WHERE prefix = ?1",
+                    [&prefix],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(backend)?;
+            let Some((prefix, secret_hash, client, scopes, tags, created_at, expires_at)) = raw
+            else {
+                return Ok(None);
+            };
+            Ok(Some(ApiToken {
+                prefix,
+                secret_hash: key32("token hash", secret_hash)?,
+                client: OAuthClientId(client as u64),
+                scopes: serde_json::from_str(&scopes).map_err(|e| corrupt("scopes", e))?,
+                tags: serde_json::from_str(&tags).map_err(|e| corrupt("tags", e))?,
+                created_at: from_nanos(created_at),
+                expires_at: from_nanos(expires_at),
+            }))
+        })
+        .await
+    }
+
+    async fn delete_api_tokens_expired_by(&self, at: SystemTime) -> PluginResult<u64> {
+        self.with(move |conn| {
+            conn.execute(
+                "DELETE FROM api_tokens WHERE expires_at <= ?1",
+                [to_nanos(at)?],
+            )
+            .map(|deleted| deleted as u64)
+            .map_err(backend)
         })
         .await
     }

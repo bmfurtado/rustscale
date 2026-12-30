@@ -19,6 +19,7 @@
 //! - `RUSTSCALE_SHOW_NETMAP_DIFFERENCES`: when set, the netmap comparison
 //!   in `rustscale-server` prints every difference it finds.
 
+mod apiclient;
 mod browser;
 mod certs;
 mod derp;
@@ -31,6 +32,7 @@ pub mod netmap;
 mod rustscale;
 mod tailscale;
 
+pub use apiclient::{ApiClient, Refusal};
 pub use browser::{Browser, Page};
 pub use certs::{IssuedCert, TestCa};
 pub use derp::{DerpMapServer, DerpRelay, EmbeddedRelay};
