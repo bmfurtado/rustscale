@@ -4,37 +4,68 @@ Status: proposed (2026-12-29).
 
 ## Decision
 
-- **Someone else logging in on a machine gets a node of their own.**
-  Until now the machine's node was handed to whoever logged in last,
-  with its id, name and addresses. A machine now holds a node for each
-  user who logged in on it, each with its own addresses and name, as
-  Headscale does and as Tailscale's fast user switching expects: after
-  `tailscale login` as a second person, `tailscale switch` goes back to
-  the first without a new login, because the first node is still there
-  under its own node key. Handing the node over also gave the second
-  person the first one's addresses, and whatever the policy and other
-  people's notes said about them.
-- **The node key says which node comes back.** A client that reconnects
-  names its node key; the server looks the node up by it and checks that
-  it is on the machine the Noise session proved. A node key belongs to
-  one node: it cannot be claimed for another machine's node, nor for
-  the node another user has on the same machine.
-- **A machine has at most one tagged node.** A tagged node belongs to
-  its tags, whoever put it there. A key with tags renews the machine's
-  tagged node. If there is none, it takes over the node of the user the
-  key belongs to, or else that of the one user who has a node there; it
-  is refused only when several other users have nodes there, since it
-  cannot tell which. A user's key or login renews that user's node, or
-  takes the tagged node back if that user is the one who tagged it. A
-  login whose client asks for tags does the same and then tags the
-  node; it is refused where another user put the machine's tagged node
-  there (see decision 0004).
-- **The stores no longer keep machine keys unique.** `Store` has
-  `nodes_by_machine_key`, giving all of a machine's nodes, in place of
-  `node_by_machine_key`. Which of them a registration is for is decided
-  in the core (`node_for_grant`), in the registration's transaction, so
-  the rule lives in one place and no backend can disagree. SQLite
-  rebuilds the node table to drop the constraint (migration 8).
+A machine can hold several nodes: one for each user who has logged in on
+it, and at most one tagged node.
+
+### Why
+
+Before, a machine had one node, and whoever logged in last took it over,
+together with its id, name and addresses. The second person inherited
+the first person's addresses, and everything the policy said about them.
+
+Headscale gives each user their own node, and Tailscale's fast user
+switching expects it: after `tailscale login` as a second person,
+`tailscale switch` returns to the first without a new login, because the
+first node still exists.
+
+### Which node a registration uses
+
+When a machine registers, the server looks at the nodes that machine
+already has and picks one to renew. If none fits, it creates a new node.
+
+A registration **without tags** (a user logging in, or a user's key):
+
+1. The user already has a node on the machine: renew it.
+2. Otherwise, the machine has a tagged node and this user is the one who
+   tagged it: take it back as the user's own node.
+3. Otherwise: create a new node. Other users' nodes are left alone.
+
+A **login where the client asks for tags** (`--advertise-tags`, see
+decision 0004):
+
+1. The machine has a tagged node that this user tagged: renew it.
+2. The machine has a tagged node that someone else tagged: refuse.
+3. Otherwise, the user already has a node on the machine: tag that node.
+4. Otherwise: create a new tagged node.
+
+A login never changes a node that belongs to another user.
+
+A **key with tags** (made by an administrator for that purpose):
+
+1. The machine has a tagged node: renew it, whoever tagged it.
+2. Otherwise, the key's user has a node on the machine: tag that node.
+3. Otherwise, exactly one user has a node on the machine: tag that node.
+4. Otherwise, the machine has no nodes: create a new tagged node.
+5. Otherwise, several other users have nodes there: refuse, because the
+   key cannot tell which node to take.
+
+### Reconnecting
+
+A client that reconnects names its node key. The server finds the node
+by that key and checks it is on the machine the Noise session proved. A
+node key belongs to one node. It cannot be claimed for a node on another
+machine, or for another user's node on the same machine.
+
+### Storage
+
+Machine keys are no longer unique in the stores. `Store` has
+`nodes_by_machine_key`, which returns all of a machine's nodes, in place
+of `node_by_machine_key`. SQLite rebuilds the node table to drop the
+constraint (migration 8).
+
+The rules above live in one place in the core (`node_for_grant`) and run
+inside the registration's transaction, so no store backend can apply
+them differently.
 
 ## Differences from Headscale that remain
 
