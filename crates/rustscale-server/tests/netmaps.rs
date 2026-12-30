@@ -94,6 +94,9 @@ const ADMIN: &str = "https://tailscale.com/cap/is-admin";
 const NO_FILES: &str = "Headscale lets tagged nodes send each other files with Taildrop; \
                         rustscale, as Tailscale's own service, only a user's own devices \
                         (docs/decisions/0013-tagged-node-ownership.md).";
+const NO_ADMIN: &str = "Headscale 0.29 calls every node an administrator's; rustscale, as \
+                        Tailscale's own service and Headscale from 0.30, never a tagged one, which \
+                        has no user to hold a role.";
 const EXIT_ROUTES: &str = "Headscale offers an exit node to every peer of it; rustscale, as \
                            Tailscale's own service, only to devices a rule lets send to the \
                            internet (docs/decisions/0009-routes.md).";
@@ -117,36 +120,10 @@ const KNOWN: &[Known] = &[
     known("server", &["AllCaps", FILE_SHARING], NO_FILES),
     known("router", &["SelfNode", "CapMap", FILE_SHARING], NO_FILES),
     known("router", &["AllCaps", FILE_SHARING], NO_FILES),
-    known(
-        "*",
-        &["SelfNode", "CapMap", ADMIN],
-        "Every node an administrator (#101).",
-    ),
-    known(
-        "*",
-        &["AllCaps", ADMIN],
-        "Every node an administrator (#101).",
-    ),
-    known(
-        "*",
-        &["SelfNode", "CapMap", "default-auto-update"],
-        "The default for a client's auto-update setting (#101).",
-    ),
-    known(
-        "*",
-        &["AllCaps", "default-auto-update"],
-        "As in CapMap (#101).",
-    ),
-    known(
-        "*",
-        &["SelfNode", "Cap"],
-        "The client's capability version (#100).",
-    ),
-    known(
-        "*",
-        &["Peers", "*", "Cap"],
-        "Each peer's capability version (#100).",
-    ),
+    known("server", &["SelfNode", "CapMap", ADMIN], NO_ADMIN),
+    known("server", &["AllCaps", ADMIN], NO_ADMIN),
+    known("router", &["SelfNode", "CapMap", ADMIN], NO_ADMIN),
+    known("router", &["AllCaps", ADMIN], NO_ADMIN),
     known(
         "server",
         &["Peers", "router", "AllowedIPs", "0.0.0.0/0"],
@@ -297,6 +274,8 @@ fn clients_hold_the_same_network_map_as_under_headscale() {
     let mut theirs = Side { clients: vec![] };
     for user in ["alice", "bob"] {
         server.create_user(user).unwrap();
+        // Headscale has no roles and counts every user an administrator.
+        server.admin(&["users", "set-role", user, "admin"]).unwrap();
     }
     let their_users = [
         ("alice", headscale.create_user("alice").unwrap()),

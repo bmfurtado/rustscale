@@ -70,6 +70,8 @@ pub struct Config {
     #[serde(default)]
     pub taildrop: Taildrop,
     #[serde(default)]
+    pub auto_update: AutoUpdate,
+    #[serde(default)]
     pub api: Api,
     /// How long one operation (a registration, a policy change, ...) may
     /// take before it is abandoned and undone, so that a stuck one
@@ -498,6 +500,14 @@ impl Prefixes {
 #[serde(deny_unknown_fields)]
 pub struct Logtail {
     /// Whether clients are left to upload their logs to Tailscale.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Whether clients update themselves, where their user has not chosen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoUpdate {
     #[serde(default)]
     pub enabled: bool,
 }
@@ -1487,6 +1497,17 @@ mod tests {
         )
         .unwrap();
         assert!(!cfg.taildrop.enabled);
+    }
+
+    #[test]
+    fn clients_can_be_told_to_update_themselves_by_default() {
+        let cfg = Config::from_toml("server_url = \"https://ts.example.com\"").unwrap();
+        assert!(!cfg.auto_update.enabled);
+        let cfg = Config::from_toml(
+            "server_url = \"https://ts.example.com\"\n[auto_update]\nenabled = true",
+        )
+        .unwrap();
+        assert!(cfg.auto_update.enabled);
     }
 
     #[test]

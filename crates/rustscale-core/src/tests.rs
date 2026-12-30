@@ -1233,7 +1233,7 @@ async fn a_node_is_renamed_when_its_device_is() {
     rx.mark_unchanged();
     let report = async |node: NodeId, hostname: &str| {
         let hostinfo = serde_json::json!({"Hostname": hostname, "OS": "linux"});
-        net.update_endpoints(node, None, Vec::new(), Some(hostinfo))
+        net.update_endpoints(node, None, Vec::new(), Some(hostinfo), 0)
             .await
             .unwrap();
         net.plugins().store.get_node(node).await.unwrap().unwrap()
@@ -1264,6 +1264,7 @@ async fn a_node_is_renamed_when_its_device_is() {
         None,
         Vec::new(),
         Some(serde_json::json!({"OS": "linux"})),
+        0,
     )
     .await
     .unwrap();
@@ -1291,7 +1292,7 @@ async fn overlapping_map_requests_do_not_undo_a_rename() {
         let rename = {
             let (net, hostinfo) = (net.clone(), serde_json::json!({"Hostname": hostname}));
             tokio::spawn(async move {
-                net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo))
+                net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo), 0)
                     .await
             })
         };
@@ -1299,7 +1300,7 @@ async fn overlapping_map_requests_do_not_undo_a_rename() {
             let net = net.clone();
             let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], round));
             tokio::spawn(async move {
-                net.update_endpoints(node.id, None, vec![endpoint], None)
+                net.update_endpoints(node.id, None, vec![endpoint], None, 0)
                     .await
             })
         };
@@ -1372,6 +1373,7 @@ async fn a_node_is_not_given_the_name_of_an_extra_record() {
         None,
         vec![],
         Some(serde_json::json!({"Hostname": "grafana"})),
+        0,
     )
     .await
     .unwrap();
@@ -1456,6 +1458,7 @@ async fn changes_wake_subscribers() {
         None,
         vec!["192.0.2.1:41641".parse().unwrap()],
         None,
+        0,
     )
     .await
     .unwrap();
@@ -1468,6 +1471,7 @@ async fn changes_wake_subscribers() {
         None,
         vec!["192.0.2.1:41641".parse().unwrap()],
         None,
+        0,
     )
     .await
     .unwrap();
@@ -2674,11 +2678,11 @@ async fn visible_changes_move_the_stored_generation() {
         moved("a key expiry for a node that is not there", false).await;
 
         let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], 1));
-        net.update_endpoints(a.id, None, vec![endpoint], None)
+        net.update_endpoints(a.id, None, vec![endpoint], None, 0)
             .await
             .unwrap();
         moved("new endpoints", true).await;
-        net.update_endpoints(a.id, None, vec![endpoint], None)
+        net.update_endpoints(a.id, None, vec![endpoint], None, 0)
             .await
             .unwrap();
         moved("the same endpoints again", false).await;
@@ -3171,7 +3175,7 @@ async fn operations_behind_a_stuck_one_wait_no_longer_than_the_limit() {
     let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], 1));
     let (registered, updated) = tokio::join!(
         net.register(input(3, 3, Some("good"))),
-        net.update_endpoints(node.id, None, vec![endpoint], None),
+        net.update_endpoints(node.id, None, vec![endpoint], None, 0),
     );
     // Both went through once the stuck one was given up, three seconds
     // later, well inside their own limit.
@@ -3431,7 +3435,7 @@ fn nets(routes: &[&str]) -> Vec<IpNet> {
 /// request.
 async fn advertise(net: &Tailnet, node: NodeId, routes: &[&str]) {
     let hostinfo = serde_json::json!({"RoutableIPs": routes});
-    net.update_endpoints(node, None, Vec::new(), Some(hostinfo))
+    net.update_endpoints(node, None, Vec::new(), Some(hostinfo), 0)
         .await
         .unwrap();
 }
@@ -4358,7 +4362,7 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         // The name stays when the device is renamed, and when it
         // registers again; only the hostname follows the device.
         let hostinfo = serde_json::json!({"Hostname": "Work Laptop"});
-        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo))
+        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo), 0)
             .await
             .unwrap();
         let reported = store.get_node(a.id).await.unwrap().unwrap();
@@ -4381,7 +4385,7 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         // kept all the same.
         net.rename_node(a.id, Some("tablet-2")).await.unwrap();
         let hostinfo = serde_json::json!({"Hostname": "slate"});
-        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo))
+        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo), 0)
             .await
             .unwrap();
         let kept = store.get_node(a.id).await.unwrap().unwrap();
@@ -4400,7 +4404,7 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         );
         assert!(store.generation().await.unwrap() > before);
         let hostinfo = serde_json::json!({"Hostname": "phone"});
-        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo))
+        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo), 0)
             .await
             .unwrap();
         let following = store.get_node(a.id).await.unwrap().unwrap();
@@ -4887,7 +4891,7 @@ async fn a_client_that_starts_updating_is_updating_until_its_version_changes() {
     assert!(net.client_updating(&node));
     // The updated client reports its new version when it is back.
     let hostinfo = serde_json::json!({"IPNVersion": "1.92.0-t2", "AllowsUpdate": true});
-    net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo))
+    net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo), 0)
         .await
         .unwrap();
     let updated = net
