@@ -171,6 +171,17 @@ impl Headscale {
     /// as its redirect URI. The port is also published on this machine,
     /// so a [`Browser`](crate::Browser) can open its login pages.
     pub fn start_with_oidc(net: &Network, port: u16, dex: &crate::Dex) -> anyhow::Result<Self> {
+        Self::start_with_oidc_and_policy(net, port, dex, None)
+    }
+
+    /// Like [`start_with_oidc`](Self::start_with_oidc), enforcing
+    /// `policy` if one is given.
+    pub fn start_with_oidc_and_policy(
+        net: &Network,
+        port: u16,
+        dex: &crate::Dex,
+        policy: Option<&str>,
+    ) -> anyhow::Result<Self> {
         // Headscale's nodes do not expire by default; rustscale's logins
         // do, after Tailscale's 180 days. Set here so both are alike.
         let oidc = format!(
@@ -181,7 +192,7 @@ impl Headscale {
             crate::Dex::CLIENT_SECRET,
         );
         let publish = format!("127.0.0.1:{port}:{port}");
-        Self::run(net, port, PLAIN_DNS, &oidc, &["-p", &publish], None)
+        Self::run_with_policy(net, port, PLAIN_DNS, &oidc, &["-p", &publish], None, policy)
     }
 
     /// A port for [`start_with_oidc`](Self::start_with_oidc): free on
