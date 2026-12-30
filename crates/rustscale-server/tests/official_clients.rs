@@ -4052,7 +4052,22 @@ fn accounts_with_a_tagged_node(
         assert!(up.success, "{}", up.output);
     }
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
-    (web.account().unwrap(), laptop.peer_accounts().unwrap())
+    // Under Headscale a client knows a new peer for most of a second
+    // before it knows the peer's account, and shows none meanwhile.
+    // What is compared is the account once the client has it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let accounts = loop {
+        let accounts = laptop.peer_accounts().unwrap();
+        if accounts.values().all(|account| !account.is_empty()) {
+            break accounts;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("the laptop never learned its peer's account: {accounts:?}");
+            break accounts;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    (web.account().unwrap(), accounts)
 }
 
 #[test]
