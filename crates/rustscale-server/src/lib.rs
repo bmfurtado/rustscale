@@ -837,6 +837,46 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
+    /// A key that gives tags needs no user, and its nodes have none.
+    #[tokio::test]
+    async fn admin_preauthkeys_for_tagged_nodes_need_no_user() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+
+        let (status, body) = call(&app, "POST", "/v1/preauthkeys", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("--user"), "{body}");
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(keys, json!([]));
+
+        let req = json!({"tags": ["tag:ci"], "reusable": true});
+        let (status, key) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+        assert_eq!(key["user"], "tagged-devices");
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(keys[0]["user"], "tagged-devices");
+        let stored = state.tailnet.plugins().store.list_auth_keys().await;
+        assert_eq!(stored.unwrap()[0].user, None);
+
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            hostname: "runner".into(),
+            hostinfo: None,
+            auth_key: Some(key["key"].as_str().unwrap().to_owned()),
+            expiry: None,
+            followup: None,
+        };
+        state.tailnet.register(input).await.unwrap();
+        let nodes = state.tailnet.plugins().store.list_nodes().await.unwrap();
+        assert_eq!((nodes.len(), nodes[0].user), (1, None));
+        let (_, listed) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(listed[0]["user"], "tagged-devices");
+        assert_eq!(listed[0]["tags"], json!(["tag:ci"]));
+        let (_, none) = call(&app, "GET", "/v1/nodes?user=alice", None).await;
+        assert_eq!(none, json!([]));
+    }
+
     #[tokio::test]
     async fn admin_preauthkeys_create_and_list() {
         let app = admin_router(state().await);
@@ -1213,7 +1253,7 @@ mod tests {
         };
         let (key, _) = rustscale_auth_preauth::create_key(
             &**store,
-            user.id,
+            Some(user.id),
             rustscale_types::Actor::Admin,
             opts,
         )
@@ -1528,7 +1568,7 @@ mod tests {
         let user = store.create_user("alice").await.unwrap();
         let (key, _) = rustscale_auth_preauth::create_key(
             &**store,
-            user.id,
+            Some(user.id),
             rustscale_types::Actor::Admin,
             Default::default(),
         )
@@ -1572,7 +1612,7 @@ mod tests {
         };
         let (key, _) = rustscale_auth_preauth::create_key(
             &**store,
-            user.id,
+            Some(user.id),
             rustscale_types::Actor::Admin,
             opts,
         )
@@ -1660,7 +1700,7 @@ mod tests {
         };
         let (key, _) = rustscale_auth_preauth::create_key(
             &**store,
-            user.id,
+            Some(user.id),
             rustscale_types::Actor::Admin,
             opts,
         )
@@ -1722,7 +1762,7 @@ mod tests {
         let user = store.create_user("alice").await.unwrap();
         let (key, _) = rustscale_auth_preauth::create_key(
             &**store,
-            user.id,
+            Some(user.id),
             rustscale_types::Actor::Admin,
             Default::default(),
         )
@@ -1989,7 +2029,7 @@ mod tests {
         let user = store.create_user("alice").await.unwrap();
         let (key, _) = rustscale_auth_preauth::create_key(
             &**store,
-            user.id,
+            Some(user.id),
             rustscale_types::Actor::Admin,
             Default::default(),
         )

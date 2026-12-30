@@ -150,12 +150,90 @@ async fn auth_chain_denies_when_nothing_handles_request() {
     ));
 }
 
+/// A credential that gives tags and names no user: its node belongs to
+/// its tags alone, and to nobody who logs in on the machine.
+#[tokio::test]
+async fn a_tagged_node_needs_no_user() {
+    let store = Arc::new(MemoryStore::new());
+    let alice = store.create_user("alice").await.unwrap().id;
+    let tags: BTreeSet<String> = ["tag:server".to_owned()].into();
+    let nobodys = |tags: &BTreeSet<String>| Grant {
+        user: None,
+        tags: tags.clone(),
+        tags_by: Actor::Admin,
+        ephemeral: false,
+    };
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "tagged",
+            grant: nobodys(&tags),
+        }),
+        Arc::new(KeyAuth {
+            key: "plain",
+            grant: Grant::user(alice),
+        }),
+        Arc::new(KeyAuth {
+            key: "neither",
+            grant: nobodys(&BTreeSet::new()),
+        }),
+    ];
+    let net = Tailnet::new(plugins);
+    let stored = async || net.plugins().store.list_nodes().await.unwrap();
+
+    let outcome = net.register(input(1, 1, Some("tagged"))).await.unwrap();
+    let RegisterOutcome::Authorized { node, user } = outcome else {
+        panic!("expected authorization, got {outcome:?}");
+    };
+    assert_eq!(user, None);
+    assert_eq!(
+        (node.user, &node.tags, node.key_expiry),
+        (None, &tags, None)
+    );
+    assert_eq!(stored().await, vec![(*node).clone()]);
+
+    // It is told its map, and its peers are told about it, with only
+    // the users there are.
+    let peer = authorized(net.register(input(2, 2, Some("plain"))).await.unwrap());
+    let own = net.netmap(node.id).await.unwrap().unwrap();
+    assert_eq!(own.user, None);
+    let ids = |map: &NetMap| -> Vec<UserId> { map.users.iter().map(|u| u.id).collect() };
+    assert_eq!(ids(&own), [alice]);
+    assert_eq!(own.peers.len(), 1);
+    let theirs = net.netmap(peer.id).await.unwrap().unwrap();
+    assert_eq!(ids(&theirs), [alice]);
+    assert_eq!(theirs.peers[0].0.id, node.id);
+
+    // The credential renews its node. A user's key on the same machine
+    // does not take it over: nobody put it there for them to take back.
+    let again = authorized(net.register(input(1, 3, Some("tagged"))).await.unwrap());
+    assert_eq!((again.id, again.user), (node.id, None));
+    let hers = authorized(net.register(input(1, 4, Some("plain"))).await.unwrap());
+    assert_ne!(hers.id, node.id);
+    assert_eq!((hers.user, hers.tags.is_empty()), (Some(alice), true));
+    assert_eq!(stored().await.len(), 3);
+
+    // Neither a user nor tags: nobody would own the node.
+    let refused = net.register(input(3, 5, Some("neither"))).await;
+    assert!(
+        matches!(refused, Err(CoreError::Plugin(PluginError::Invalid(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(stored().await.len(), 3);
+
+    // A node that belongs to nobody keeps no user from being removed.
+    net.delete_node(peer.id).await.unwrap();
+    net.delete_node(hers.id).await.unwrap();
+    assert!(net.delete_user(alice).await.unwrap());
+    assert_eq!(stored().await.len(), 1);
+}
+
 #[tokio::test]
 async fn registration_allocates_addresses_and_sanitizes_hostname() {
     let (net, user) = tailnet_with_user(Grant::user).await;
     let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
-    assert_eq!(a.user, user);
+    assert_eq!(a.user, Some(user));
     assert_eq!(a.hostname, "host-1");
     assert_eq!(a.given_name, "host-1");
     assert_eq!(a.ipv4, Some("100.64.0.1".parse().unwrap()));
@@ -241,7 +319,7 @@ async fn a_login_url_stops_working_once_the_machine_joined_another_way() {
     assert_eq!(nodes, vec![node.clone()]);
     assert_eq!(
         (node.user, node.tags.iter().next().map(String::as_str)),
-        (alice, Some("tag:server"))
+        (Some(alice), Some("tag:server"))
     );
 
     // The same after the machine came back with the key it has: a
@@ -398,7 +476,7 @@ async fn a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which()
     let alices = log_in(&net, 1, 1, "alice").await;
     let tagged = authorized(net.register(input(1, 2, Some("tagged"))).await.unwrap());
     assert_eq!((tagged.id, tagged.ipv4), (alices.id, alices.ipv4));
-    assert_eq!((tagged.user, tagged.key_expiry), (ops, None));
+    assert_eq!((tagged.user, tagged.key_expiry), (Some(ops), None));
     assert!(!tagged.tags.is_empty());
 
     // Someone logging in beside it gets a node of their own, and the
@@ -411,7 +489,7 @@ async fn a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which()
 
     // Whoever tagged it can take it back as their own.
     let plain = authorized(net.register(input(1, 5, Some("plain"))).await.unwrap());
-    assert_eq!((plain.id, plain.user), (tagged.id, ops));
+    assert_eq!((plain.id, plain.user), (tagged.id, Some(ops)));
     assert!(plain.tags.is_empty() && plain.key_expiry.is_some());
 
     // Now the machine has nodes of two users and none that is tagged:
@@ -427,7 +505,7 @@ async fn a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which()
 
     // The key of a user who has one takes that one.
     let again = authorized(net.register(input(1, 7, Some("tagged"))).await.unwrap());
-    assert_eq!((again.id, again.user), (plain.id, ops));
+    assert_eq!((again.id, again.user), (plain.id, Some(ops)));
     assert!(!again.tags.is_empty());
     assert_eq!(stored().await.len(), 2);
 }
@@ -473,7 +551,7 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
         .unwrap();
     assert_eq!(
         (&node.tags, node.user, node.key_expiry),
-        (&wanted, alice, None)
+        (&wanted, Some(alice), None)
     );
     assert_eq!(authorized(waiter.await.unwrap()).tags, wanted);
 
@@ -484,7 +562,7 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
         .complete_registration(&id, Approval::Admin(alice))
         .await
         .unwrap();
-    assert_eq!((plain.id, plain.user), (node.id, alice));
+    assert_eq!((plain.id, plain.user), (node.id, Some(alice)));
     assert!(plain.tags.is_empty() && plain.key_expiry.is_some());
 
     assert_eq!(stored().await.len(), 1);
@@ -525,7 +603,7 @@ async fn a_first_login_gives_tags_to_the_user_it_creates() {
         .await
         .unwrap();
     assert_eq!(node.tags, ["tag:server".to_owned()].into());
-    assert_eq!((node.user, node.key_expiry), (user.id, None));
+    assert_eq!((node.user, node.key_expiry), (Some(user.id), None));
     assert_eq!(store.list_users().await.unwrap().len(), users_before + 1);
 
     // Without tags his login makes the node his own again, expiring
@@ -559,11 +637,19 @@ async fn a_login_asking_for_tags_leaves_other_users_nodes_alone() {
         .unwrap();
     assert_ne!(his.id, hers.id);
     assert_ne!(his.ipv4, hers.ipv4);
-    assert_eq!((his.user, &his.tags), (bob, &["tag:any".to_owned()].into()));
+    assert_eq!(
+        (his.user, &his.tags),
+        (Some(bob), &["tag:any".to_owned()].into())
+    );
     let kept = store.get_node(hers.id).await.unwrap().unwrap();
     assert_eq!(
         (kept.user, &kept.tags, kept.node_key, kept.key_expiry),
-        (alice, &BTreeSet::new(), hers.node_key, hers.key_expiry)
+        (
+            Some(alice),
+            &BTreeSet::new(),
+            hers.node_key,
+            hers.key_expiry
+        )
     );
 
     // The machine's tagged node is Bob's. Alice asking for a tag would
@@ -597,13 +683,13 @@ async fn a_login_asking_for_tags_leaves_other_users_nodes_alone() {
     let (again, _) = approve(asking_for(&["tag:server"], 1, 4, None), bob)
         .await
         .unwrap();
-    assert_eq!((again.id, again.user), (his.id, bob));
+    assert_eq!((again.id, again.user), (his.id, Some(bob)));
     assert_eq!(again.tags, ["tag:server".to_owned()].into());
     let (plain, _) = approve(input(2, 5, None), alice).await.unwrap();
     let (tagged, _) = approve(asking_for(&["tag:db"], 2, 6, None), alice)
         .await
         .unwrap();
-    assert_eq!((tagged.id, tagged.user), (plain.id, alice));
+    assert_eq!((tagged.id, tagged.user), (plain.id, Some(alice)));
     assert_eq!(store.list_nodes().await.unwrap().len(), 3);
 }
 
@@ -1633,7 +1719,7 @@ async fn registration_without_credentials_waits_for_a_login() {
     ));
     assert!(net.pending_registration(&id).is_none());
     let again = authorized(net.register(followup(1, 1, &id)).await.unwrap());
-    assert_eq!((again.id, again.user), (node.id, user.id));
+    assert_eq!((again.id, again.user), (node.id, Some(user.id)));
 }
 
 #[tokio::test]
@@ -1768,7 +1854,7 @@ async fn logins_are_matched_to_users_by_issuer_and_subject_only() {
         .unwrap();
     assert_eq!(same.id, user.id);
     assert_eq!(same.name, "alice.smith");
-    assert_eq!((first.user, second.user), (user.id, user.id));
+    assert_eq!((first.user, second.user), (Some(user.id), Some(user.id)));
     assert_eq!(net.plugins().store.list_users().await.unwrap().len(), 2);
 }
 
@@ -1787,7 +1873,7 @@ async fn an_administrator_can_approve_a_pending_registration() {
         .complete_registration(&id, Approval::Admin(alice))
         .await
         .unwrap();
-    assert_eq!((node.user, user.id), (alice, alice));
+    assert_eq!((node.user, user.id), (Some(alice), alice));
 }
 
 #[tokio::test]
@@ -2310,7 +2396,7 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
         .create_auth_key(rustscale_plugin_api::NewAuthKey {
             prefix: "one".into(),
             secret_hash: [0; 32],
-            user: alice,
+            user: Some(alice),
             created_by: Actor::Admin,
             reusable: false,
             ephemeral: false,
@@ -2706,7 +2792,10 @@ async fn renaming_a_user_renames_them_to_their_peers() {
         let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
         let known_as = async || {
             let map = net.netmap(node.id).await.unwrap().unwrap();
-            (map.user.name.clone(), map.login_names[&alice].clone())
+            (
+                map.user.unwrap().name.clone(),
+                map.login_names[&alice].clone(),
+            )
         };
         assert_eq!(known_as().await, ("alice".into(), "alice".into()));
         let mut woken = net.subscribe();
@@ -2761,7 +2850,7 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
         let key = |user, prefix: &str| rustscale_plugin_api::NewAuthKey {
             prefix: prefix.into(),
             secret_hash: [0; 32],
-            user,
+            user: Some(user),
             created_by: Actor::Admin,
             reusable: true,
             ephemeral: false,
@@ -2864,7 +2953,7 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
         .create_auth_key(rustscale_plugin_api::NewAuthKey {
             prefix: "one".into(),
             secret_hash: [0; 32],
-            user: alice,
+            user: Some(alice),
             created_by: Actor::Admin,
             reusable: false,
             ephemeral: false,
@@ -3416,7 +3505,7 @@ async fn approvals_do_not_follow_a_machine_to_another_user_or_other_tags() {
     // was approved, and the first user's goes on serving its routes.
     let bobs = authorized(net.register(login(1, 3, "bob")).await.unwrap());
     assert_ne!(bobs.id, router.id);
-    assert_eq!(bobs.user, bob);
+    assert_eq!(bobs.user, Some(bob));
     assert!(bobs.approved_routes.is_empty() && bobs.routes().is_empty());
     let serving = net.serving_routes().await.unwrap();
     assert_eq!(serving.keys().collect::<Vec<_>>(), [&router.id]);
@@ -4070,7 +4159,7 @@ async fn tags_an_administrator_set_last_until_the_next_login() {
         net.set_node_tags(a.id, web.clone()).await.unwrap();
         let login = input(1, node_key, Some("good"));
         let again = authorized(net.register(login).await.unwrap());
-        assert_eq!((again.id, again.user), (a.id, user));
+        assert_eq!((again.id, again.user), (a.id, Some(user)));
         assert!(again.tags.is_empty(), "{:?}", again.tags);
     }
 }

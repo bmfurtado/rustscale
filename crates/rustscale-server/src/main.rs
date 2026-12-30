@@ -209,9 +209,10 @@ enum KeysCommand {
 
 #[derive(Debug, Args)]
 struct CreateKey {
-    /// User the nodes registered with this key belong to.
+    /// User the nodes registered with this key belong to. A key that
+    /// gives tags needs none: its nodes then belong to their tags alone.
     #[arg(short, long)]
-    user: String,
+    user: Option<String>,
     /// Allow the key to register more than one node.
     #[arg(long)]
     reusable: bool,

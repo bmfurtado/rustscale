@@ -4073,6 +4073,43 @@ fn a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale() {
     assert_eq!(as_laptop_sees["web"], "tagged-devices");
 }
 
+/// A key that gives tags and belongs to no user joins a node that is
+/// nobody's: clients see it as Headscale's clients see a tagged node,
+/// and the server lists it under no user.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_tagged_key_without_a_user_joins_a_tagged_device_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server.create_tagged_auth_key(&["tag:web"]).unwrap();
+    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged);
+    let owners: std::collections::BTreeMap<String, String> = server
+        .nodes()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            let text = |field: &str| node[field].as_str().unwrap().to_owned();
+            (text("hostname"), text("user"))
+        })
+        .collect();
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let alice = hs.create_auth_key(user).unwrap();
+    let tagged = hs.create_tagged_auth_key(user, &["tag:web"]).unwrap();
+    let theirs = accounts_with_a_tagged_node(&net, &hs.login_server(), &alice, &tagged);
+
+    assert_eq!(ours, theirs);
+    let (web, as_laptop_sees) = ours;
+    assert_eq!(web.0, "tagged-devices");
+    assert_eq!(as_laptop_sees["web"], "tagged-devices");
+    assert_eq!(owners["laptop"], "alice");
+    assert_eq!(owners["web"], "tagged-devices");
+}
+
 /// Clients ask for tags with `tailscale up --advertise-tags` and users
 /// approve them: one who owns the tag, one who does not, and the owner
 /// for a tag the policy does not define. `approve` says whether the

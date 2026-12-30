@@ -15,7 +15,7 @@ use crate::{LocalProfile, NewAuthKey, NewNode, PluginError, SshCheckProof, Store
 /// A node for `user` whose keys are all `byte`.
 pub fn new_node(user: UserId, byte: u8) -> NewNode {
     NewNode {
-        user,
+        user: Some(user),
         hostname: format!("host{byte}"),
         given_name: format!("host{byte}"),
         machine_key: MachineKey::from_bytes([byte; 32]),
@@ -38,7 +38,7 @@ pub fn new_key(user: UserId, prefix: &str) -> NewAuthKey {
     NewAuthKey {
         prefix: prefix.into(),
         secret_hash: [0; 32],
-        user,
+        user: Some(user),
         created_by: Actor::Admin,
         reusable: false,
         ephemeral: false,
@@ -379,7 +379,7 @@ pub async fn auth_keys_record_who_created_them(store: &dyn Store) {
         .unwrap();
     assert_eq!(
         (by_bob.user, by_bob.created_by),
-        (alice.id, Actor::User(bob.id))
+        (Some(alice.id), Actor::User(bob.id))
     );
     assert_eq!(
         store.auth_key_by_prefix("bbb").await.unwrap(),
@@ -487,7 +487,7 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     let alice = store.create_user("alice").await.unwrap();
     let created_at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 123_456_789);
     let full = NewNode {
-        user: alice.id,
+        user: Some(alice.id),
         hostname: "laptop".into(),
         given_name: "laptop-1".into(),
         machine_key: MachineKey::from_bytes([1; 32]),
@@ -577,6 +577,76 @@ pub async fn node_creation_validates_user_and_name(store: &dyn Store) {
         Err(PluginError::Conflict(_))
     ));
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+/// A tagged node and a key that gives tags may belong to no user. One
+/// with neither a user nor tags is refused, also when a stored node is
+/// changed into one.
+pub async fn tagged_nodes_and_keys_need_no_user(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let tags: BTreeSet<String> = ["tag:ci".to_owned()].into();
+
+    let tagged = NewNode {
+        user: None,
+        tags: tags.clone(),
+        ..new_node(alice.id, 1)
+    };
+    let node = store.create_node(tagged).await.unwrap();
+    assert_eq!((node.user, &node.tags), (None, &tags));
+    assert_eq!(store.get_node(node.id).await.unwrap(), Some(node.clone()));
+    assert_eq!(store.list_nodes().await.unwrap(), vec![node.clone()]);
+    let nobodys = NewNode {
+        user: None,
+        ..new_node(alice.id, 2)
+    };
+    assert!(matches!(
+        store.create_node(nobodys).await,
+        Err(PluginError::Invalid(_))
+    ));
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+
+    // A user's node can become nobody's once it is tagged, and a
+    // tagged node can be given to a user, but it cannot lose both.
+    let own = store.create_node(new_node(alice.id, 3)).await.unwrap();
+    let mut changed = own.clone();
+    changed.user = None;
+    assert!(matches!(
+        store.update_node(changed.clone()).await,
+        Err(PluginError::Invalid(_))
+    ));
+    assert_eq!(store.get_node(own.id).await.unwrap(), Some(own.clone()));
+    changed.tags = tags.clone();
+    store.update_node(changed.clone()).await.unwrap();
+    assert_eq!(store.get_node(own.id).await.unwrap(), Some(changed));
+    let mut given = node.clone();
+    given.user = Some(alice.id);
+    store.update_node(given.clone()).await.unwrap();
+    assert_eq!(store.get_node(node.id).await.unwrap(), Some(given));
+
+    let key = store
+        .create_auth_key(NewAuthKey {
+            user: None,
+            tags: tags.clone(),
+            ..new_key(alice.id, "aaa")
+        })
+        .await
+        .unwrap();
+    assert_eq!((key.user, &key.tags), (None, &tags));
+    assert_eq!(
+        store.auth_key_by_prefix("aaa").await.unwrap(),
+        Some(key.clone())
+    );
+    assert_eq!(store.list_auth_keys().await.unwrap(), vec![key]);
+    assert!(matches!(
+        store
+            .create_auth_key(NewAuthKey {
+                user: None,
+                ..new_key(alice.id, "bbb")
+            })
+            .await,
+        Err(PluginError::Invalid(_))
+    ));
+    assert_eq!(store.auth_key_by_prefix("bbb").await.unwrap(), None);
 }
 
 /// A machine holds a node for each user who logged in on it: its key is
