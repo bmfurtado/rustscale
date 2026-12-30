@@ -3060,6 +3060,14 @@ fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
             .ok_or(format!("not offered as an exit node: {peer:#}"))
     });
     assert!(greeting().is_err());
+    // It is also the one the client suggests when asked to choose.
+    eventually(&server, wait, || {
+        let suggested = client.suggested_exit_node().map_err(|e| e.to_string())?;
+        suggested
+            .starts_with("router.")
+            .then_some(())
+            .ok_or(format!("suggested {suggested}"))
+    });
     let exit_node = format!("--exit-node={}", router.ipv4().unwrap());
     client.set(&[&exit_node]).unwrap();
     eventually(&server, wait, || {
