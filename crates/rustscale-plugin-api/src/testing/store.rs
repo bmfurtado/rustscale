@@ -337,10 +337,10 @@ pub async fn node_lifecycle(store: &dyn Store) {
     assert_eq!(node.id, NodeId(1));
 
     let by_machine = store
-        .node_by_machine_key(&MachineKey::from_bytes([1; 32]))
+        .nodes_by_machine_key(&MachineKey::from_bytes([1; 32]))
         .await
         .unwrap();
-    assert_eq!(by_machine.as_ref(), Some(&node));
+    assert_eq!(by_machine, vec![node.clone()]);
     let by_node_key = store
         .node_by_node_key(&NodeKey::from_bytes([1; 32]))
         .await
@@ -439,7 +439,7 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     assert_eq!(store.get_node(approved.id).await.unwrap(), Some(approved));
 }
 
-pub async fn node_creation_validates_user_and_machine_key(store: &dyn Store) {
+pub async fn node_creation_validates_user_and_name(store: &dyn Store) {
     assert!(matches!(
         store.create_node(new_node(UserId(42), 1)).await,
         Err(PluginError::NotFound(_))
@@ -451,6 +451,49 @@ pub async fn node_creation_validates_user_and_machine_key(store: &dyn Store) {
         Err(PluginError::Conflict(_))
     ));
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+/// A machine holds a node for each user who logged in on it: its key is
+/// shared by them, and looking it up gives all of them, oldest first.
+pub async fn a_machine_can_hold_several_nodes(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let machine = MachineKey::from_bytes([1; 32]);
+    let on_machine = |user: UserId, byte: u8| NewNode {
+        machine_key: machine,
+        ..new_node(user, byte)
+    };
+    let first = store.create_node(on_machine(alice.id, 1)).await.unwrap();
+    let second = store.create_node(on_machine(bob.id, 2)).await.unwrap();
+    let elsewhere = store.create_node(new_node(alice.id, 3)).await.unwrap();
+    assert_eq!(
+        store.nodes_by_machine_key(&machine).await.unwrap(),
+        vec![first.clone(), second.clone()]
+    );
+    assert_eq!(
+        store
+            .nodes_by_machine_key(&elsewhere.machine_key)
+            .await
+            .unwrap(),
+        vec![elsewhere]
+    );
+    let unknown = MachineKey::from_bytes([9; 32]);
+    assert!(
+        store
+            .nodes_by_machine_key(&unknown)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Each is found by its own node key, and removing one leaves the other.
+    let by_key = store.node_by_node_key(&second.node_key).await.unwrap();
+    assert_eq!(by_key, Some(second.clone()));
+    assert!(store.delete_node(first.id).await.unwrap());
+    assert_eq!(
+        store.nodes_by_machine_key(&machine).await.unwrap(),
+        vec![second]
+    );
 }
 
 /// An address reaches one node, so no two nodes may hold one at the same
