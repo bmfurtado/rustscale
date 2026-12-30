@@ -4965,20 +4965,30 @@ fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
     let (left, _relay, server) = setup();
     let right = Network::create().unwrap();
     server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
     server.set_policy(&policy("")).unwrap();
     let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bobs_key = server.create_auth_key("bob", &["--reusable"]).unwrap();
     let relay_key = server
         .create_auth_key("alice", &["--tag", "tag:relay"])
         .unwrap();
     let a = TailscaleNode::start(&left, "a").unwrap();
     let b = TailscaleNode::start(&right, "b").unwrap();
+    // Bob's two devices sit beside alice's, and are never granted the
+    // relay.
+    let c = TailscaleNode::start(&left, "c").unwrap();
+    let d = TailscaleNode::start(&right, "d").unwrap();
     let between = TailscaleNode::start_on_networks(&[&left, &right], "between").unwrap();
     join(&server, &a, &key);
     join(&server, &b, &key);
+    join(&server, &c, &bobs_key);
+    join(&server, &d, &bobs_key);
     join(&server, &between, &relay_key);
-    a.wait_for_peers(2, Duration::from_secs(30)).unwrap();
-    b.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    for node in [&a, &b, &c, &d] {
+        node.wait_for_peers(4, Duration::from_secs(30)).unwrap();
+    }
     let path = || a.ping_path("b").unwrap().unwrap_or_default();
+    let bobs_path = || c.ping_path("d").unwrap().unwrap_or_default();
     let through_the_server = |path: &str| path.starts_with("DERP(");
 
     // The device between them offers to relay, but no grant lets the
@@ -5005,4 +5015,15 @@ fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
     // it, at the port it was told to use.
     let relayed = path();
     assert!(relayed.contains(":40000:vni:"), "{relayed}");
+
+    // The grant is alice's alone. Bob's two devices, placed as hers
+    // are, stay on the server's relay while hers use the peer. (One
+    // granted device is enough for a pair: it asks the relay for both.)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let (bobs, alices) = (bobs_path(), path());
+        assert!(through_the_server(&bobs), "bob has no grant: {bobs}");
+        assert!(alices.starts_with("peer-relay("), "{alices}");
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
