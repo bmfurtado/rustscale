@@ -447,6 +447,12 @@ async fn callback(
         format!("/register/{id}/confirm")
     } else {
         match pending_ssh_check(&state, id.as_str()).await {
+            // Someone else's sign-in is turned away here, before it is
+            // kept: kept, it would take the place of the owner's own
+            // and leave them unable to answer.
+            Ok(check) if check.user.provider.as_ref() != Some(&identity.profile.identity) => {
+                return with_cookie(not_their_connection(&account_of(&identity)), &spent_cookie);
+            }
             Ok(_) => format!("/ssh/check/{id}/confirm"),
             // Whatever the login was for has stopped waiting while
             // the person was at the provider. It may have been either,

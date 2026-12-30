@@ -24,7 +24,8 @@ use tower::ServiceExt;
 
 use crate::{AppState, router};
 
-/// A provider that signs everyone in as alice, or refuses with `deny`.
+/// A provider that signs everyone in as alice (or as whoever the code
+/// it is answered with names, other than `c`), or refuses with `deny`.
 /// Like a real one it finishes a login once, and only for the browser
 /// that holds the secret.
 #[derive(Debug, Default)]
@@ -81,17 +82,18 @@ impl InteractiveAuth for StubProvider {
         if let Some(reason) = &self.deny {
             return denied(reason);
         }
+        let who = match callback.code.as_deref() {
+            Some("c") | None => "alice",
+            Some(who) => who,
+        };
         Ok(LoginOutcome::Authenticated {
             registration,
             identity: Identity {
                 profile: UserProfile {
-                    identity: rustscale_types::ProviderIdentity::new(
-                        "https://idp.example",
-                        "alice",
-                    ),
-                    name: "alice".into(),
+                    identity: rustscale_types::ProviderIdentity::new("https://idp.example", who),
+                    name: who.into(),
                     display_name: None,
-                    email: Some("alice@example.com".into()),
+                    email: Some(format!("{who}@example.com")),
                     profile_pic_url: None,
                 },
                 key_expiry: None,
@@ -579,6 +581,18 @@ impl Site {
     /// provider, which says the person is alice. Returns the confirmation
     /// path, its cookie and the page.
     async fn sign_in_for(&self, id: &RegistrationId) -> (String, String, Page) {
+        let back = self.sign_in_as("alice", id).await;
+        assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+        let path = back.location().to_owned();
+        assert_eq!(path, format!("/ssh/check/{id}/confirm"));
+        let cookie = back.cookie();
+        let page = self.get(&path, &cookie).await;
+        (path, cookie, page)
+    }
+
+    /// `who` follows the link for an SSH check and signs in: the page
+    /// the provider sends their browser back to.
+    async fn sign_in_as(&self, who: &str, id: &RegistrationId) -> Page {
         let start = self.get(&format!("/ssh/check/{id}"), "").await;
         assert_eq!(start.status, StatusCode::FOUND, "{}", start.body);
         // The provider is asked to have the person sign in again.
@@ -590,18 +604,11 @@ impl Site {
             start.location()
         );
         let state = start.location().rsplit('=').next().unwrap().to_owned();
-        let back = self
-            .get(
-                &format!("/oidc/callback?state={state}&code=c"),
-                &start.cookie(),
-            )
-            .await;
-        assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
-        let path = back.location().to_owned();
-        assert_eq!(path, format!("/ssh/check/{id}/confirm"));
-        let cookie = back.cookie();
-        let page = self.get(&path, &cookie).await;
-        (path, cookie, page)
+        self.get(
+            &format!("/oidc/callback?state={state}&code={who}"),
+            &start.cookie(),
+        )
+        .await
     }
 }
 
@@ -710,27 +717,39 @@ async fn only_the_owner_of_the_connecting_device_can_confirm_an_ssh_check() {
         .await
         .unwrap();
 
-    // The connection is carol's. Alice signs in for it.
+    // The connection is carol's. Alice signs in for it and is turned
+    // away as she comes back from the provider.
     let id = site.held(laptop, desk).await;
-    let (path, cookie, page) = site.sign_in_for(&id).await;
+    let page = site.sign_in_as("alice", &id).await;
     assert_eq!(page.status, StatusCode::FORBIDDEN);
     assert!(
         page.body.contains("belongs to someone else"),
         "{}",
         page.body
     );
-    // She is shown nothing about it and given no form to send.
+    // She is shown nothing about it, given no form to send and no
+    // cookie to send one with, and nothing of her sign-in is kept.
     for hidden in ["laptop", "desk", "csrf"] {
         assert!(!page.body.contains(hidden), "{hidden}: {}", page.body);
     }
-    // Sending one anyway changes nothing, whatever token it carries.
-    let csrf = {
-        let logins = site.state.logins.lock();
-        logins[&id].csrf.clone()
-    };
-    let form = format!("csrf={csrf}&decision=allow");
-    let sent = site.send("POST", &path, &cookie, Some(&form)).await;
-    assert_eq!(sent.status, StatusCode::FORBIDDEN, "{}", sent.body);
+    assert!(page.new_cookies().is_empty(), "{:?}", page.new_cookies());
+    assert!(!site.state.logins.lock().contains_key(&id));
+    let path = format!("/ssh/check/{id}/confirm");
+    assert_eq!(site.get(&path, "").await.status, StatusCode::NOT_FOUND);
+    let sent = site
+        .send("POST", &path, "", Some("csrf=x&decision=allow"))
+        .await;
+    assert_eq!(sent.status, StatusCode::NOT_FOUND, "{}", sent.body);
+
+    // Nor does her sign-in take the place of carol's: carol, already
+    // at the page, still decides.
+    let back = site.sign_in_as("carol", &id).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+    let cookie = back.cookie();
+    let page = site.get(&path, &cookie).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let turned_away = site.sign_in_as("alice", &id).await;
+    assert_eq!(turned_away.status, StatusCode::FORBIDDEN);
     assert!(
         site.state
             .tailnet
@@ -738,6 +757,13 @@ async fn only_the_owner_of_the_connecting_device_can_confirm_an_ssh_check() {
             .await
             .unwrap()
             .is_some()
+    );
+    let form = format!("csrf={}&decision=allow", page.csrf());
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(
+        site.ask(laptop, desk, Some(&id)).await,
+        SshCheckAnswer::Accept
     );
 }
 
