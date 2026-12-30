@@ -4481,8 +4481,6 @@ fn a_client_asked_to_update_starts_updating_itself() {
         assert!(line[column..].starts_with(version), "{table}");
     }
 
-    // A device that is not connected    assert_eq!(listed(&server, "plain").unwrap()["client_updating"], false);
-
     // A device that is not connected cannot be asked.
     allows.down().unwrap();
     wait_until(
