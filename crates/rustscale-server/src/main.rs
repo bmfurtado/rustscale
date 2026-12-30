@@ -60,6 +60,31 @@ enum Command {
     /// Manage the policy file: who may reach what.
     #[command(subcommand)]
     Policy(PolicyCommand),
+    /// Decide the SSH connections that wait under a `check` rule of the
+    /// policy for someone to confirm who is behind them.
+    #[command(subcommand)]
+    SshChecks(SshChecksCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum SshChecksCommand {
+    /// The connections waiting now.
+    List,
+    /// Let a connection in. You vouch that the user the connecting node
+    /// belongs to is the person at its keyboard. Under a check rule
+    /// that names no period, that also lets the node in to other
+    /// devices under such rules for twelve hours; `ssh-checks list`
+    /// shows what an approval covers.
+    Approve {
+        /// The connection's id, as `ssh-checks list` shows it and as the
+        /// link shown to the person connecting ends in.
+        id: String,
+    },
+    /// Turn a connection away.
+    Deny {
+        /// The connection's id.
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -333,6 +358,9 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve => serve(Config::load(&cli.config)?).await,
         Command::Users(cmd) => users(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Preauthkeys(cmd) => keys(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
+        Command::SshChecks(cmd) => {
+            ssh_checks(&client(&cli.config, cli.socket)?, cli.output, cmd).await
+        }
         Command::Nodes(cmd) => nodes(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Policy(cmd) => policy(&cli.config, cli.socket, cli.output, cmd).await,
     }
@@ -674,6 +702,72 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
         &["ID", "LOGIN", "ROLE", "NAME", "EMAIL", "ISSUER", "SUBJECT"],
         &rows,
     );
+    Ok(())
+}
+
+/// An id as `ssh-checks list` shows it, checked before it becomes part
+/// of a request path.
+fn ssh_check_id(text: &str) -> anyhow::Result<&str> {
+    let id = text.trim();
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("{id:?} is not the id of a waiting SSH connection: expected 64 hex digits");
+    }
+    Ok(id)
+}
+
+async fn ssh_checks(
+    client: &admin::Client,
+    output: Output,
+    cmd: SshChecksCommand,
+) -> anyhow::Result<()> {
+    match cmd {
+        SshChecksCommand::List => {
+            let checks: Vec<admin::SshCheck> = client.get("/v1/ssh/checks").await?;
+            if output == Output::Json {
+                return print_json(&checks);
+            }
+            let rows: Vec<_> = checks
+                .into_iter()
+                .map(|c| {
+                    vec![
+                        c.id,
+                        c.user,
+                        c.source,
+                        c.destination,
+                        c.local_user,
+                        c.approval_covers,
+                    ]
+                })
+                .collect();
+            print_table(
+                &[
+                    "ID",
+                    "USER",
+                    "FROM",
+                    "TO",
+                    "LOGGING IN AS",
+                    "AN APPROVAL COVERS",
+                ],
+                &rows,
+            );
+        }
+        SshChecksCommand::Approve { id } => {
+            client
+                .post_empty(&format!("/v1/ssh/checks/{}/approve", ssh_check_id(&id)?))
+                .await?;
+            if output == Output::Table {
+                println!("connection approved");
+            }
+        }
+        SshChecksCommand::Deny { id } => {
+            client
+                .post_empty(&format!("/v1/ssh/checks/{}/deny", ssh_check_id(&id)?))
+                .await?;
+            if output == Output::Table {
+                println!("connection denied");
+            }
+        }
+    }
     Ok(())
 }
 

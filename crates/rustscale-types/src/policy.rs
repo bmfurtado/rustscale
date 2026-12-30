@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +115,12 @@ pub struct SshRule {
     /// asked for, and an empty value refuses the name.
     pub ssh_users: BTreeMap<String, String>,
     pub action: SshAction,
+    /// On a check rule that names a period, how long a proof given for
+    /// this device stands before the person is asked again; zero asks on
+    /// every connection. `None` on a check rule that names none, where a
+    /// proof given for any device counts for a period the server
+    /// chooses, and on an accept rule.
+    pub check_period: Option<Duration>,
     /// Names of environment variables the connecting side may set, where
     /// `*` and `?` are wildcards.
     pub accept_env: Vec<String>,

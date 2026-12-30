@@ -3,7 +3,7 @@
 //! Everything that decides what a node is called in DNS lives here, so
 //! that the naming scheme can change in one place (#33).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -129,6 +129,134 @@ impl DnsConfig {
             routes,
             extra_records: extra_records.to_vec(),
         }
+    }
+}
+
+/// Where NextDNS answers DNS over HTTPS. A resolver is NextDNS's when its
+/// URL is this, or this followed by a path or a query.
+const NEXTDNS: &str = "https://dns.nextdns.io";
+
+/// The policy attribute that names the NextDNS profile a node asks, as
+/// `nextdns:<profile>`.
+const ATTR_NEXTDNS: &str = "nextdns:";
+
+/// The policy attribute that keeps a node's details from NextDNS.
+const ATTR_NEXTDNS_NO_DEVICE_INFO: &str = "nextdns:no-device-info";
+
+impl DnsConfig {
+    /// These settings as `node` is sent them: every NextDNS resolver asks
+    /// the profile the node's policy `attributes` name, if they name one,
+    /// and is told which device is asking unless they say not to.
+    /// Resolvers that are not NextDNS's stay as they are.
+    #[must_use]
+    pub(crate) fn asked_by(self, node: &Node, attributes: Option<&BTreeSet<String>>) -> Self {
+        self.asked_by_device(&device_details(node), attributes)
+    }
+
+    /// As [`Self::asked_by`], for a device NextDNS is told `details` of.
+    fn asked_by_device(
+        mut self,
+        details: &[(&'static str, String)],
+        attributes: Option<&BTreeSet<String>>,
+    ) -> Self {
+        let profile = attributes.and_then(nextdns_profile);
+        let tell = !attributes.is_some_and(|all| all.contains(ATTR_NEXTDNS_NO_DEVICE_INFO));
+        let device = tell.then_some(details);
+        let lists = [&mut self.resolvers, &mut self.fallback_resolvers]
+            .into_iter()
+            .chain(self.routes.values_mut());
+        for resolver in lists.flatten() {
+            let Resolver::Https(url) = resolver else {
+                continue;
+            };
+            if !is_nextdns(url) {
+                continue;
+            }
+            if let Some(profile) = profile {
+                *url = format!("{NEXTDNS}/{profile}");
+            }
+            if let Some(device) = device {
+                *url = with_query(url, device);
+            }
+        }
+        self
+    }
+}
+
+/// Whether `url` is a NextDNS resolver. The whole host is compared, so a
+/// look-alike such as `https://dns.nextdns.io.example.com/` is not one
+/// and is never sent a device's details.
+fn is_nextdns(url: &str) -> bool {
+    url.strip_prefix(NEXTDNS)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+}
+
+/// The NextDNS profile `attributes` name. Of several, the first in order
+/// wins, so the choice is the same every time. A name that could not be
+/// a profile (anything but 1 to 64 letters, digits, `.`, `_` and `-`) is
+/// passed over: it goes into a URL, where a `/` or `?` would mean
+/// something else.
+fn nextdns_profile(attributes: &BTreeSet<String>) -> Option<&str> {
+    attributes
+        .iter()
+        .filter(|attribute| *attribute != ATTR_NEXTDNS_NO_DEVICE_INFO)
+        .filter_map(|attribute| attribute.strip_prefix(ATTR_NEXTDNS))
+        .find(|profile| {
+            (1..=64).contains(&profile.len())
+                && profile
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
+/// What NextDNS is told about `node`, as query parameters: its id, the
+/// name it has in the tailnet, its operating system and its first
+/// address. These are what Tailscale's own service tells it.
+fn device_details(node: &Node) -> Vec<(&'static str, String)> {
+    let mut details = vec![
+        ("device_id", node.id.0.to_string()),
+        ("device_name", node.given_name.clone()),
+    ];
+    let os = node
+        .hostinfo
+        .as_ref()
+        .and_then(|hostinfo| hostinfo.get("OS"))
+        .and_then(|os| os.as_str());
+    if let Some(os) = os {
+        details.push(("device_model", os.to_owned()));
+    }
+    let address = node.ipv4.map(IpAddr::V4).or(node.ipv6.map(IpAddr::V6));
+    if let Some(address) = address {
+        details.push(("device_ip", address.to_string()));
+    }
+    details
+}
+
+/// `url` with `parameters` in its query. Parameters the URL already has
+/// stay, except those of the same name, and all are written in order of
+/// name.
+fn with_query(url: &str, parameters: &[(&'static str, String)]) -> String {
+    let (url, fragment) = match url.split_once('#') {
+        Some((url, fragment)) => (url, Some(fragment)),
+        None => (url, None),
+    };
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .filter(|(name, _)| !parameters.iter().any(|(new, _)| new == name))
+        .collect();
+    pairs.extend(
+        parameters
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone())),
+    );
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let query = form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish();
+    match fragment {
+        Some(fragment) => format!("{base}?{query}#{fragment}"),
+        None => format!("{base}?{query}"),
     }
 }
 
@@ -308,6 +436,130 @@ pub(crate) fn reserved_names(records: &[DnsRecord], base_domain: &str) -> Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a client with `attributes` is sent for the nameserver `url`,
+    /// set as a global nameserver, a fallback and for a split domain.
+    fn asked(url: &str, attributes: &[&str]) -> String {
+        let attributes: BTreeSet<String> = attributes.iter().map(|a| (*a).to_owned()).collect();
+        let details = [
+            ("device_id", "7".to_owned()),
+            ("device_name", "Ana's laptop".to_owned()),
+            ("device_model", "linux".to_owned()),
+            ("device_ip", "100.64.0.7".to_owned()),
+        ];
+        let resolver = vec![Resolver::Https(url.to_owned())];
+        let sent = DnsConfig {
+            magic_dns: false,
+            search_domains: Vec::new(),
+            resolvers: resolver.clone(),
+            fallback_resolvers: resolver.clone(),
+            routes: BTreeMap::from([("corp.example.com".to_owned(), resolver)]),
+            extra_records: Vec::new(),
+        }
+        .asked_by_device(&details, Some(&attributes));
+        let Resolver::Https(url) = &sent.resolvers[0] else {
+            panic!("{sent:?}");
+        };
+        // The same is done wherever a nameserver is named.
+        assert_eq!(sent.fallback_resolvers, sent.resolvers);
+        assert_eq!(sent.routes["corp.example.com"], sent.resolvers);
+        url.clone()
+    }
+
+    const DETAILS: &str =
+        "device_id=7&device_ip=100.64.0.7&device_model=linux&device_name=Ana%27s+laptop";
+
+    #[test]
+    fn nextdns_is_told_which_device_asks_unless_the_policy_says_not_to() {
+        assert_eq!(
+            asked("https://dns.nextdns.io/abc123", &[]),
+            format!("https://dns.nextdns.io/abc123?{DETAILS}")
+        );
+        assert_eq!(
+            asked("https://dns.nextdns.io", &["drive:share"]),
+            format!("https://dns.nextdns.io?{DETAILS}")
+        );
+        // Parameters the administrator wrote stay, apart from the ones
+        // that say which device asks.
+        assert_eq!(
+            asked("https://dns.nextdns.io/abc123?b=1&device_name=x&a=2", &[]),
+            format!("https://dns.nextdns.io/abc123?a=2&b=1&{DETAILS}")
+        );
+        assert_eq!(
+            asked(
+                "https://dns.nextdns.io/abc123?a=2",
+                &["nextdns:no-device-info"]
+            ),
+            "https://dns.nextdns.io/abc123?a=2"
+        );
+        // Other resolvers are told nothing, look-alikes included.
+        for other in [
+            "https://dns.example/q",
+            "https://dns.nextdns.io.example.com/abc123",
+            "https://dns.nextdns.io:8443/abc123",
+            "https://dns.nextdns.iox",
+            "https://user@dns.nextdns.io/abc123",
+        ] {
+            assert_eq!(asked(other, &["nextdns:def456"]), other);
+        }
+    }
+
+    #[test]
+    fn a_nextdns_attribute_names_the_profile_a_node_asks() {
+        // The profile replaces whatever the configuration names.
+        assert_eq!(
+            asked("https://dns.nextdns.io/abc123?a=2", &["nextdns:def456"]),
+            format!("https://dns.nextdns.io/def456?{DETAILS}")
+        );
+        assert_eq!(
+            asked(
+                "https://dns.nextdns.io",
+                &["nextdns:def456", "nextdns:no-device-info"]
+            ),
+            "https://dns.nextdns.io/def456"
+        );
+        // Of several, the first in order, every time.
+        assert_eq!(
+            asked(
+                "https://dns.nextdns.io/abc123",
+                &[
+                    "nextdns:zzz",
+                    "nextdns:no-device-info",
+                    "nextdns:My.pro-file_1"
+                ]
+            ),
+            "https://dns.nextdns.io/My.pro-file_1"
+        );
+        // A name that would change the URL's meaning is not a profile.
+        let long = format!("nextdns:{}", "a".repeat(65));
+        for bad in [
+            "nextdns:",
+            "nextdns:abc/def",
+            "nextdns:abc?x=1",
+            "nextdns:abc def",
+            "nextdns:abc#d",
+            "nextdns:abc%2Fdef",
+            "nextdns:..//evil",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                asked(
+                    "https://dns.nextdns.io/abc123",
+                    &[bad, "nextdns:no-device-info"]
+                ),
+                "https://dns.nextdns.io/abc123",
+                "{bad}"
+            );
+        }
+        let longest = "a".repeat(64);
+        assert_eq!(
+            asked(
+                "https://dns.nextdns.io/abc123",
+                &[&format!("nextdns:{longest}"), "nextdns:no-device-info"]
+            ),
+            format!("https://dns.nextdns.io/{longest}")
+        );
+    }
 
     #[test]
     fn nameservers_override_local_dns_or_stand_in_for_it() {

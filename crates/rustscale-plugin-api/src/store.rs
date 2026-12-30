@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
     Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role,
@@ -50,6 +50,29 @@ pub struct LocalProfile {
     pub display_name: Option<String>,
     pub email: Option<String>,
     pub profile_pic_url: Option<String>,
+}
+
+/// That the person behind a node proved who they are, for an SSH `check`
+/// rule: the last time they did so for connections from `source` to
+/// `destination`. It is kept so that a restart does not make everyone
+/// prove themselves again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshCheckProof {
+    pub source: NodeId,
+    pub destination: NodeId,
+    /// What the source node was then. Whoever reads the proof compares
+    /// these with the node as it is: a node that has logged in again or
+    /// changed hands is not the one the proof was given for.
+    pub user: UserId,
+    pub node_key: NodeKey,
+    pub key_expiry: Option<SystemTime>,
+    pub at: SystemTime,
+    /// How long from then the proof counts for connections between
+    /// these two nodes: what whoever gave it was told it would.
+    pub period: Duration,
+    /// When the person last proved themselves for this pair under a rule
+    /// that lets the proof count for other devices too.
+    pub for_every_device: Option<SystemTime>,
 }
 
 /// Persistent tailnet state. Implementations: in-memory (tests), SQLite,
@@ -160,6 +183,16 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// policy something was judged by, and tells a writer whether the
     /// policy changed since they read it.
     async fn policy_version(&self) -> PluginResult<u64>;
+
+    /// Keep `proof`, in place of the one for the same source and
+    /// destination if there is one. Fails with
+    /// [`crate::PluginError::NotFound`] if either node does not exist.
+    /// Deleting a node deletes the proofs from it and to it.
+    async fn put_ssh_check_proof(&self, proof: SshCheckProof) -> PluginResult<()>;
+    /// The proofs given from `source`, ordered by destination.
+    async fn ssh_check_proofs(&self, source: NodeId) -> PluginResult<Vec<SshCheckProof>>;
+    /// Delete the proofs given before `at`, and say how many went.
+    async fn delete_ssh_check_proofs_before(&self, at: SystemTime) -> PluginResult<u64>;
 
     /// The tailnet generation: a counter that only goes up, 0 in a new
     /// store. Whoever makes a change that clients can see bumps it as

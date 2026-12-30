@@ -376,6 +376,16 @@ impl Headscale {
             .map(drop)
     }
 
+    /// Approve or reject what waits behind `link`, the URL a held SSH
+    /// session is shown, as an administrator does without a provider.
+    pub fn decide_auth(&self, link: &str, approve: bool) -> anyhow::Result<()> {
+        let id = link.rsplit('/').next().unwrap_or_default();
+        let verb = if approve { "approve" } else { "reject" };
+        self.container
+            .exec_ok(&["headscale", "auth", verb, "--auth-id", id])
+            .map(drop)
+    }
+
     /// The nodes Headscale knows, as its CLI reports them.
     pub fn nodes(&self) -> anyhow::Result<Vec<serde_json::Value>> {
         let out = self

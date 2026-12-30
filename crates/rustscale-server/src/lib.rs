@@ -2053,6 +2053,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_ssh_checks_list_approve_and_deny() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let mut machines = Vec::new();
+        for (n, name) in [(1u8, "laptop"), (2, "desk")] {
+            let key = json!({"user": "alice"});
+            if n == 1 {
+                call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+            }
+            let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
+            let machine_key = rustscale_types::MachineKey::from_bytes([n; 32]);
+            let input = rustscale_core::RegisterInput {
+                machine_key,
+                node_key: rustscale_types::NodeKey::from_bytes([n + 10; 32]),
+                hostname: name.into(),
+                hostinfo: None,
+                auth_key: Some(key["key"].as_str().unwrap().to_owned()),
+                expiry: None,
+                followup: None,
+            };
+            state.tailnet.register(input).await.unwrap();
+            machines.push(machine_key);
+        }
+        let policy = r#"{"ssh": [{"action": "check", "src": ["alice@"],
+            "dst": ["autogroup:self"], "users": ["autogroup:nonroot"], "checkPeriod": "always"}]}"#;
+        state.tailnet.set_policy(policy).await.unwrap();
+
+        let (status, none) = call(&app, "GET", "/v1/ssh/checks", None).await;
+        assert_eq!((status, none), (StatusCode::OK, json!([])));
+
+        let connection = rustscale_core::SshConnection {
+            source: rustscale_types::NodeId(1),
+            destination: rustscale_types::NodeId(2),
+            ssh_user: "ops".into(),
+            local_user: "ops".into(),
+        };
+        let ask = async |waiting_on: Option<&rustscale_plugin_api::RegistrationId>| {
+            state
+                .tailnet
+                .ssh_check(&machines[1], &connection, waiting_on)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let sign_in = async || match ask(None).await {
+            rustscale_core::SshCheckAnswer::SignIn(id) => id,
+            other => panic!("expected a sign-in, got {other:?}"),
+        };
+
+        let id = sign_in().await;
+        let (_, listed) = call(&app, "GET", "/v1/ssh/checks", None).await;
+        assert_eq!(
+            listed,
+            json!([{
+                "id": id.to_string(),
+                "approval_covers": "this connection only",
+                "user": "alice",
+                "source": "laptop",
+                "destination": "desk",
+                "ssh_user": "ops",
+                "local_user": "ops",
+            }])
+        );
+        let approve = format!("/v1/ssh/checks/{id}/approve");
+        let (status, _) = call(&app, "POST", &approve, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(ask(Some(&id)).await, rustscale_core::SshCheckAnswer::Accept);
+        // Decided, it is no longer listed and cannot be decided again.
+        let (_, listed) = call(&app, "GET", "/v1/ssh/checks", None).await;
+        assert_eq!(listed, json!([]));
+        let (status, body) = call(&app, "POST", &approve, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, _) = call(&app, "POST", "/v1/ssh/checks/nonsense/approve", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let id = sign_in().await;
+        let deny = format!("/v1/ssh/checks/{id}/deny");
+        let (status, _) = call(&app, "POST", &deny, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            ask(Some(&id)).await,
+            rustscale_core::SshCheckAnswer::Refuse(rustscale_core::SshCheckRefusal::Denied)
+        );
+    }
+
+    #[tokio::test]
     async fn admin_nodes_register_approves_a_waiting_node() {
         let state = state().await;
         let app = admin_router(state.clone());

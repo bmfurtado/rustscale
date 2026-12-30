@@ -91,6 +91,11 @@ base_domain = "rustscale.internal"
 
 # Nameservers clients are told to use: IP addresses, or https:// URLs of
 # DNS-over-HTTPS resolvers.
+# A NextDNS nameserver ("https://dns.nextdns.io/<profile>") is sent to
+# each device with the device's name, operating system, address and id
+# added, so that NextDNS's logs name devices. The policy attribute
+# "nextdns:no-device-info" in nodeAttrs leaves them out for the devices
+# it targets, and "nextdns:<profile>" gives those devices another profile.
 # [dns.nameservers]
 # # For every name no other rule covers.
 # global = ["9.9.9.9", "2620:fe::fe"]
