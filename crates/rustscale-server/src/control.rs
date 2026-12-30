@@ -160,6 +160,12 @@ fn noise_routes() -> Router<AppState> {
             &format!("{SSH_ACTION_PATH}/{{source}}/to/{{destination}}"),
             get(ssh_action),
         )
+        // The limit of its own goes on first, so that it is the one
+        // that holds for this route.
+        .route(
+            rustscale_core::C2N_ANSWER_PATH,
+            post(c2n_answer).layer(DefaultBodyLimit::max(rustscale_core::MAX_C2N_ANSWER_BYTES)),
+        )
         .route(PING_RESPONSE_PATH, get(ping_response))
         .fallback(unknown_noise_endpoint)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
@@ -322,6 +328,38 @@ async fn ssh_action(
         }
     };
     Json(action).into_response()
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct C2nAnswerQuery {
+    #[serde(default)]
+    id: String,
+}
+
+/// `POST /machine/c2n-response?id=`: a client posts the HTTP response
+/// it made for a request the server sent it. The id is one nobody can
+/// guess, and the answer counts only on the Noise session of the
+/// machine that was asked. An answer that is not taken is not found,
+/// whatever the reason, so that the id of a waiting request cannot be
+/// told from any other.
+async fn c2n_answer(
+    State(state): State<AppState>,
+    Extension(session): Extension<Session>,
+    Query(query): Query<C2nAnswerQuery>,
+    body: Bytes,
+) -> StatusCode {
+    let taken = state
+        .tailnet
+        .answer_c2n(&session.machine_key, &query.id, body.to_vec())
+        .await;
+    match taken {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(e) => {
+            tracing::error!(error = %e, "taking a client's answer failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
 }
 
 async fn unknown_noise_endpoint(req: Request) -> StatusCode {

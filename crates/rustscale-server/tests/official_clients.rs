@@ -4517,3 +4517,95 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     assert!(out.contains("pong"), "{out}");
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_client_asked_to_update_starts_updating_itself() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let plain = TailscaleNode::start(&net, "plain").unwrap();
+    let allows = TailscaleNode::start(&net, "allows").unwrap();
+    // The update itself is Tailscale's: the client fetches it from
+    // Tailscale's package server. The test is about being asked, so the
+    // client is kept from reaching that server and its update fails
+    // after it started.
+    allows.block_host("pkgs.tailscale.com").unwrap();
+    join(&server, &plain, &key);
+    join(&server, &allows, &key);
+    plain.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let update = |name: &str| {
+        let id = node_id(&server, name).to_string();
+        server.admin(&["nodes", "update-client", &id])
+    };
+    let asked = |node: &TailscaleNode| node.container().logs().contains("c2n: POST /update");
+
+    // Both report the version they run; neither is updating.
+    for name in ["plain", "allows"] {
+        let node = listed(&server, name).unwrap();
+        let version = node["client_version"].as_str().unwrap();
+        assert!(version.starts_with("1."), "{name} runs {version}");
+        assert_eq!(node["client_updating"], false);
+    }
+
+    // A device that has not allowed remote updates is not even asked.
+    for name in ["plain", "allows"] {
+        let refused = update(name).unwrap_err().to_string();
+        assert!(
+            refused.contains("does not allow remote updates"),
+            "{refused}"
+        );
+    }
+    assert!(!asked(&plain) && !asked(&allows));
+
+    // Its owner allows them on the device; the server learns of it from
+    // the client and then asks.
+    allows.set(&["--auto-update"]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let started = loop {
+        match update("allows") {
+            Ok(node) => break node,
+            Err(e) if Instant::now() < deadline => {
+                assert!(e.to_string().contains("does not allow"), "{e}");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => panic!("{e}\nServer log:\n{}", server.logs()),
+        }
+    };
+    assert_eq!(started["hostname"], "allows");
+    assert_eq!(started["client_updating"], true);
+    // The client ran its own update command, as `tailscale update` does.
+    wait_until(
+        "the client runs its update",
+        Duration::from_secs(30),
+        &server,
+        || allows.container().logs().contains("tailscale update --yes"),
+    );
+    assert!(asked(&allows) && !asked(&plain));
+    assert_eq!(listed(&server, "allows").unwrap()["client_updating"], true);
+    assert_eq!(listed(&server, "plain").unwrap()["client_updating"], false);
+    // The table a person reads says the same, each under its heading.
+    let table = server.admin_text(&["nodes", "list"]).unwrap();
+    let mut lines = table.lines();
+    let header = lines.next().unwrap();
+    let column = header.find("CLIENT").expect("a CLIENT column");
+    assert!(header.ends_with("TAGS"), "{table}");
+    let version = started["client_version"].as_str().unwrap();
+    for line in lines {
+        let (updating, plain) = (format!("{version} (updating)"), line.contains(" plain "));
+        assert_eq!(line[column..].starts_with(&updating), !plain, "{table}");
+        assert!(line[column..].starts_with(version), "{table}");
+    }
+
+    // A device that is not connected cannot be asked.
+    allows.down().unwrap();
+    wait_until(
+        "the node is offline",
+        Duration::from_secs(30),
+        &server,
+        || listed(&server, "allows").unwrap()["online"] == false,
+    );
+    let refused = update("allows").unwrap_err().to_string();
+    assert!(refused.contains("is not connected"), "{refused}");
+}
