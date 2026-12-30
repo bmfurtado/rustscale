@@ -69,6 +69,8 @@ pub struct Config {
     pub logtail: Logtail,
     #[serde(default)]
     pub taildrop: Taildrop,
+    #[serde(default)]
+    pub web: Web,
     /// How long one operation (a registration, a policy change, ...) may
     /// take before it is abandoned and undone, so that a stuck one
     /// cannot stall the others.
@@ -445,6 +447,62 @@ impl Default for Taildrop {
 
 fn default_true() -> bool {
     true
+}
+
+/// The admin console and signing in to it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Web {
+    /// Whether the console and its sign-in are served, under `/admin`
+    /// on `listen_addr`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// How long a sign-in to the console lasts, e.g. `30d`.
+    #[serde(
+        default = "default_web_session_lifetime",
+        deserialize_with = "duration"
+    )]
+    pub session_lifetime: Duration,
+    /// How long a console session may go unused before it ends, e.g.
+    /// `1h`. Left out, a session runs for its whole lifetime.
+    #[serde(default, deserialize_with = "optional_duration")]
+    pub session_idle_timeout: Option<Duration>,
+}
+
+impl Default for Web {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            session_lifetime: default_web_session_lifetime(),
+            session_idle_timeout: None,
+        }
+    }
+}
+
+fn default_web_session_lifetime() -> Duration {
+    rustscale_core::CoreConfig::DEFAULT_WEB_SESSION_LIFETIME
+}
+
+impl Web {
+    /// The shortest idle timeout: Tailscale's, and well above how often
+    /// the use of a session is written down.
+    const MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.session_lifetime >= Self::MIN_IDLE_TIMEOUT
+                && self.session_lifetime.as_secs() <= MAX_EXPIRY_SECS,
+            "web.session_lifetime must be between 5m and 100 years"
+        );
+        if let Some(idle) = self.session_idle_timeout {
+            anyhow::ensure!(
+                idle >= Self::MIN_IDLE_TIMEOUT && idle <= self.session_lifetime,
+                "web.session_idle_timeout must be at least 5m and no longer than \
+                 web.session_lifetime; leave it out for no idle timeout"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -918,6 +976,12 @@ impl Derp {
     }
 }
 
+fn optional_duration<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    duration(deserializer).map(Some)
+}
+
 fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     let text = String::deserialize(deserializer)?;
     parse_duration_secs(&text)
@@ -1023,6 +1087,7 @@ impl Config {
         config.prefixes.validate()?;
         config.dns.validate(&config.server_url)?;
         config.derp.validate(&config.server_url)?;
+        config.web.validate()?;
         anyhow::ensure!(
             config.tls_cert_path.is_some() == config.tls_key_path.is_some(),
             "tls_cert_path and tls_key_path must be set together"
@@ -1948,5 +2013,33 @@ mod tests {
     fn unknown_keys_are_rejected() {
         let err = Config::from_toml("server_url = \"x\"\nlisten_adr = \"0.0.0.0:1\"").unwrap_err();
         assert!(err.to_string().contains("listen_adr"), "{err}");
+    }
+
+    #[test]
+    fn web_section_defaults_to_tailscales_session_and_checks_its_durations() {
+        let base = "server_url = \"http://localhost\"\n";
+        let cfg = Config::from_toml(base).unwrap();
+        assert!(cfg.web.enabled);
+        assert_eq!(cfg.web.session_lifetime, Duration::from_secs(30 * 86_400));
+        assert_eq!(cfg.web.session_idle_timeout, None);
+
+        let web = |body: &str| Config::from_toml(&format!("{base}[web]\n{body}")).map(|c| c.web);
+        let set = web("enabled = false\nsession_lifetime = \"12h\"\nsession_idle_timeout = \"5m\"");
+        let set = set.unwrap();
+        assert!(!set.enabled);
+        assert_eq!(set.session_lifetime, Duration::from_secs(12 * 3600));
+        assert_eq!(set.session_idle_timeout, Some(Duration::from_secs(300)));
+
+        for bad in [
+            "session_lifetime = \"4m\"",
+            "session_lifetime = \"0s\"",
+            "session_lifetime = \"forever\"",
+            "session_idle_timeout = \"1m\"",
+            "session_idle_timeout = \"0s\"",
+            "session_lifetime = \"1h\"\nsession_idle_timeout = \"2h\"",
+            "sessions = 3",
+        ] {
+            assert!(web(bad).is_err(), "{bad}");
+        }
     }
 }

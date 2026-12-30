@@ -252,6 +252,36 @@ pub(crate) fn approval_covers(check: &rustscale_core::PendingSshCheck) -> String
     }
 }
 
+/// Make a link that signs `user` in to the admin console.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebLogin {
+    /// The user's login name, as `users list` shows it.
+    pub user: String,
+}
+
+/// A link that signs someone in to the admin console, once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebLoginLink {
+    pub url: String,
+    /// How long the link can be used, in seconds.
+    pub valid_secs: u64,
+}
+
+/// A browser signed in to the admin console.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSession {
+    pub id: u64,
+    /// The login name of the user the browser acts as.
+    pub user: String,
+    pub role: Role,
+    /// When they signed in, in RFC 3339.
+    pub created: String,
+    /// When the session was last used, to the minute.
+    pub last_seen: String,
+    /// When the session ends if nothing ends it sooner.
+    pub expires: String,
+}
+
 /// The policy file, in requests and responses of `/v1/policy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
@@ -309,6 +339,77 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/ssh/checks/{id}/approve", post(approve_ssh_check))
         .route("/v1/ssh/checks/{id}/deny", post(deny_ssh_check))
         .route("/v1/policy", get(get_policy).put(set_policy))
+        .route("/v1/web/logins", post(create_web_login))
+        .route("/v1/web/sessions", get(list_web_sessions))
+        .route("/v1/web/sessions/{id}", delete(delete_web_session))
+}
+
+/// Make a sign-in link for the console. Whoever opens it acts as the
+/// user it names, so it is made only here, where the caller already
+/// administers the server.
+async fn create_web_login(
+    State(state): State<AppState>,
+    Json(req): Json<WebLogin>,
+) -> ApiResult<WebLoginLink> {
+    if !state.web {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "the admin console is turned off: `enabled = false` under [web] in the config".into(),
+        ));
+    }
+    let user = user_by_login(&state, &req.user).await?;
+    if !user.role.opens_console() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "{} is a member, and the console is for administrators; give them a role \
+                 with `rustscale users set-role` first",
+                req.user
+            ),
+        ));
+    }
+    let token = state.console.add_link(user.id).ok_or_else(|| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no random token could be made".into(),
+        )
+    })?;
+    tracing::info!(user = user.id.0, "console sign-in link made");
+    Ok(Json(WebLoginLink {
+        url: crate::web::link_url(&state.server_url, &token),
+        valid_secs: crate::web::LINK_LIFETIME.as_secs(),
+    }))
+}
+
+async fn list_web_sessions(State(state): State<AppState>) -> ApiResult<Vec<WebSession>> {
+    let sessions = state.tailnet.web_sessions().await.map_err(core_error)?;
+    let name_of = user_names(&state).await?;
+    let sessions = sessions.into_iter().map(|(session, user)| WebSession {
+        id: session.id.0,
+        user: name_of(user.id),
+        role: user.role,
+        created: format_time(session.created_at),
+        last_seen: format_time(session.last_seen),
+        expires: format_time(session.expires_at),
+    });
+    Ok(Json(sessions.collect()))
+}
+
+/// End a console session: the browser that held it is signed out at
+/// its next request.
+async fn delete_web_session(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+) -> Result<StatusCode, ApiError> {
+    let id = rustscale_plugin_api::WebSessionId(id);
+    match state.tailnet.close_web_session(id).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no console session {}", id.0),
+        )),
+        Err(e) => Err(core_error(e)),
+    }
 }
 
 fn core_error(e: CoreError) -> ApiError {

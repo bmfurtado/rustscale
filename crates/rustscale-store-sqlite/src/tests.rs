@@ -104,6 +104,11 @@ async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes() {
 }
 
 #[tokio::test]
+async fn web_sessions_are_found_by_token_and_go_with_their_user() {
+    suite::web_sessions_are_found_by_token_and_go_with_their_user(&store()).await;
+}
+
+#[tokio::test]
 async fn auth_key_can_be_marked_used_only_once() {
     suite::auth_key_can_be_marked_used_only_once(&store()).await;
 }

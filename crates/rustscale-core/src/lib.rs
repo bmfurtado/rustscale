@@ -11,6 +11,7 @@ mod netmap;
 mod pending;
 mod routes;
 mod ssh_check;
+mod web_session;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -29,6 +30,8 @@ use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
 };
 use tokio::sync::watch;
+
+pub use web_session::ConsoleSignIn;
 
 pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use ipalloc::IpAllocation;
@@ -105,9 +108,16 @@ pub struct CoreConfig {
     /// it is removed. A node that reconnects in that time is kept, with
     /// its addresses.
     pub ephemeral_inactivity_timeout: Duration,
+    /// How long a sign-in to the admin console lasts.
+    pub web_session_lifetime: Duration,
+    /// How long a console session may go unused before it ends. `None`
+    /// lets it run for its whole lifetime.
+    pub web_session_idle_timeout: Option<Duration>,
 }
 
 impl CoreConfig {
+    /// What Tailscale's admin console uses.
+    pub const DEFAULT_WEB_SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
     /// What Tailscale's own service uses. Headscale's `node.expiry`
     /// defaults to no expiry.
     pub const DEFAULT_NODE_EXPIRY: Duration = Duration::from_secs(180 * 24 * 60 * 60);
@@ -135,6 +145,8 @@ impl Default for CoreConfig {
             taildrop: true,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
             ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
+            web_session_lifetime: Self::DEFAULT_WEB_SESSION_LIFETIME,
+            web_session_idle_timeout: None,
         }
     }
 }

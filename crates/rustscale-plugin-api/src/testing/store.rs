@@ -10,7 +10,10 @@ use rustscale_types::{
     UserId, UserProfile,
 };
 
-use crate::{LocalProfile, NewAuthKey, NewNode, PluginError, SshCheckProof, Store};
+use crate::{
+    LocalProfile, NewAuthKey, NewNode, NewWebSession, PluginError, SshCheckProof, Store,
+    WebSessionId,
+};
 
 /// A node for `user` whose keys are all `byte`.
 pub fn new_node(user: UserId, byte: u8) -> NewNode {
@@ -817,6 +820,104 @@ pub async fn auth_keys_are_expired_and_deleted(store: &dyn Store) {
         .await
         .unwrap();
     assert!(next.id > key.id);
+}
+
+pub async fn web_sessions_are_found_by_token_and_go_with_their_user(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 7);
+    let day = Duration::from_secs(86_400);
+    let new = |user, token: u8, expires_at| NewWebSession {
+        user,
+        token_hash: [token; 32],
+        created_at: at,
+        expires_at,
+    };
+    assert_eq!(store.list_web_sessions().await.unwrap(), []);
+    assert_eq!(
+        store.web_session_by_token_hash(&[1; 32]).await.unwrap(),
+        None
+    );
+
+    let first = store
+        .create_web_session(new(alice.id, 1, at + day))
+        .await
+        .unwrap();
+    assert_eq!(first.user, alice.id);
+    assert_eq!(first.token_hash, [1; 32]);
+    assert_eq!(first.created_at, at);
+    assert_eq!(first.expires_at, at + day);
+    assert_eq!(first.last_seen, at);
+    let second = store
+        .create_web_session(new(alice.id, 2, at + 2 * day))
+        .await
+        .unwrap();
+    let bobs = store
+        .create_web_session(new(bob.id, 3, at + 3 * day))
+        .await
+        .unwrap();
+    assert!(first.id < second.id && second.id < bobs.id);
+    assert_eq!(
+        store.web_session_by_token_hash(&[2; 32]).await.unwrap(),
+        Some(second.clone())
+    );
+    assert_eq!(
+        store.web_session_by_token_hash(&[9; 32]).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.list_web_sessions().await.unwrap(),
+        [first.clone(), second.clone(), bobs.clone()]
+    );
+
+    // A token opens one session, and a session is somebody's.
+    let taken = store.create_web_session(new(bob.id, 1, at + day)).await;
+    assert!(matches!(taken, Err(PluginError::Conflict(_))), "{taken:?}");
+    let nobody = store
+        .create_web_session(new(UserId(999), 4, at + day))
+        .await;
+    assert!(
+        matches!(nobody, Err(PluginError::NotFound(_))),
+        "{nobody:?}"
+    );
+
+    // Use is noted on the session it names.
+    let later = at + Duration::new(90, 3);
+    assert!(store.touch_web_session(second.id, later).await.unwrap());
+    assert!(
+        !store
+            .touch_web_session(WebSessionId(999), later)
+            .await
+            .unwrap()
+    );
+    let touched = store.web_session_by_token_hash(&[2; 32]).await.unwrap();
+    assert_eq!(touched.unwrap().last_seen, later);
+    let untouched = store.web_session_by_token_hash(&[1; 32]).await.unwrap();
+    assert_eq!(untouched.unwrap().last_seen, at);
+
+    // Sessions go when they expire: at that moment, not after it.
+    let gone = store.delete_web_sessions_expiring_by(at + day).await;
+    assert_eq!(gone.unwrap(), 1);
+    assert_eq!(
+        store.web_session_by_token_hash(&[1; 32]).await.unwrap(),
+        None
+    );
+    let gone = store.delete_web_sessions_expiring_by(at + day).await;
+    assert_eq!(gone.unwrap(), 0);
+
+    // One is deleted by id, once, and its id is not given out again.
+    assert!(store.delete_web_session(bobs.id).await.unwrap());
+    assert!(!store.delete_web_session(bobs.id).await.unwrap());
+    let again = store
+        .create_web_session(new(bob.id, 5, at + day))
+        .await
+        .unwrap();
+    assert!(again.id > bobs.id);
+
+    // A user's sessions go with the user, and nobody else's do.
+    assert!(store.delete_user(alice.id).await.unwrap());
+    let left = store.list_web_sessions().await.unwrap();
+    assert_eq!(left, [again]);
 }
 
 pub async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(store: &dyn Store) {

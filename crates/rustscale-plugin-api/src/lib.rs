@@ -43,4 +43,7 @@ pub use error::{PluginError, PluginResult};
 pub use exit_node::{ExitNodeProvider, ExternalExitNode};
 pub use policy::{PolicyEngine, RouterRoutes, TailnetView, tags_not_permitted};
 pub use posture::{PostureProvider, PostureValue};
-pub use store::{LocalProfile, NewAuthKey, NewNode, SshCheckProof, Store, Transaction};
+pub use store::{
+    LocalProfile, NewAuthKey, NewNode, NewWebSession, SshCheckProof, Store, Transaction,
+    WebSession, WebSessionId,
+};

@@ -64,6 +64,37 @@ enum Command {
     /// policy for someone to confirm who is behind them.
     #[command(subcommand)]
     SshChecks(SshChecksCommand),
+    /// Manage who is signed in to the admin console.
+    #[command(subcommand)]
+    Web(WebCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum WebCommand {
+    /// Print a link that signs a browser in to the admin console as a
+    /// user, without the identity provider. It works once, for ten
+    /// minutes. Whoever opens it acts as that user: hand it over the
+    /// way you would a password.
+    Login {
+        /// The user's login name, as `users list` shows it. They need a
+        /// role other than member.
+        #[arg(short, long)]
+        user: String,
+    },
+    /// See and end console sessions.
+    #[command(subcommand)]
+    Sessions(WebSessionsCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum WebSessionsCommand {
+    /// The browsers signed in to the console.
+    List,
+    /// Sign a browser out.
+    Revoke {
+        /// The session's id, as `web sessions list` shows it.
+        id: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -361,6 +392,7 @@ async fn main() -> anyhow::Result<()> {
         Command::SshChecks(cmd) => {
             ssh_checks(&client(&cli.config, cli.socket)?, cli.output, cmd).await
         }
+        Command::Web(cmd) => web(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Nodes(cmd) => nodes(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Policy(cmd) => policy(&cli.config, cli.socket, cli.output, cmd).await,
     }
@@ -765,6 +797,54 @@ async fn ssh_checks(
                 .await?;
             if output == Output::Table {
                 println!("connection denied");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn web(client: &admin::Client, output: Output, cmd: WebCommand) -> anyhow::Result<()> {
+    match cmd {
+        WebCommand::Login { user } => {
+            let link: admin::WebLoginLink = client
+                .post("/v1/web/logins", &admin::WebLogin { user })
+                .await?;
+            if output == Output::Json {
+                return print_json(&link);
+            }
+            println!("{}", link.url);
+            eprintln!(
+                "Valid once, for {} minutes. Whoever opens it is signed in as that user.",
+                link.valid_secs / 60
+            );
+        }
+        WebCommand::Sessions(WebSessionsCommand::List) => {
+            let sessions: Vec<admin::WebSession> = client.get("/v1/web/sessions").await?;
+            if output == Output::Json {
+                return print_json(&sessions);
+            }
+            let rows: Vec<_> = sessions
+                .into_iter()
+                .map(|s| {
+                    vec![
+                        s.id.to_string(),
+                        s.user,
+                        s.role.to_string(),
+                        s.created,
+                        s.last_seen,
+                        s.expires,
+                    ]
+                })
+                .collect();
+            print_table(
+                &["ID", "USER", "ROLE", "SIGNED IN", "LAST USED", "EXPIRES"],
+                &rows,
+            );
+        }
+        WebCommand::Sessions(WebSessionsCommand::Revoke { id }) => {
+            client.delete(&format!("/v1/web/sessions/{id}")).await?;
+            if output == Output::Table {
+                println!("session {id} revoked");
             }
         }
     }

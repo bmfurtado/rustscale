@@ -15,6 +15,7 @@ mod login;
 pub mod metrics;
 pub mod tailcfg;
 pub mod tls;
+mod web;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,6 +46,10 @@ pub struct AppState {
     pub server_url: Arc<str>,
     pub metrics: Arc<Metrics>,
     logins: Arc<login::Confirmations>,
+    /// Sign-ins to the admin console that are under way.
+    console: Arc<web::SignIns>,
+    /// Whether the admin console and its sign-in are served.
+    web: bool,
     /// The relay this server runs itself, if any.
     #[cfg(feature = "derp-server")]
     relay: Option<Arc<rustscale_derp_server::Relay>>,
@@ -67,6 +72,8 @@ impl AppState {
             server_url: server_url.trim_end_matches('/').into(),
             metrics,
             logins: Arc::default(),
+            console: Arc::default(),
+            web: true,
             #[cfg(feature = "derp-server")]
             relay: None,
         }
@@ -79,17 +86,19 @@ impl AppState {
         self
     }
 
+    /// Serve the admin console and its sign-in, or do not.
+    pub fn with_web(mut self, enabled: bool) -> Self {
+        self.web = enabled;
+        self
+    }
+
     /// The state of a server run from `config`: [`build_tailnet`], with
     /// the store's calls timed in the state's metrics.
     pub async fn build(config: &Config, control_key: Arc<ControlKey>) -> anyhow::Result<Self> {
         let metrics = Arc::new(Metrics::new());
         let tailnet = tailnet_from(config, Some(&metrics)).await?;
-        Ok(Self::with_metrics(
-            tailnet,
-            control_key,
-            &config.server_url,
-            metrics,
-        ))
+        let state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
+        Ok(state.with_web(config.web.enabled))
     }
 }
 
@@ -193,6 +202,8 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         taildrop: config.taildrop.enabled,
         operation_timeout: config.operation_timeout,
         ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
+        web_session_lifetime: config.web.session_lifetime,
+        web_session_idle_timeout: config.web.session_idle_timeout,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -372,6 +383,10 @@ pub fn router(state: AppState) -> Router {
         .merge(login::routes());
     #[cfg(feature = "derp-server")]
     let router = router.merge(derp::routes());
+    let router = match state.web {
+        true => router.merge(web::routes()),
+        false => router,
+    };
     router
         .fallback(unknown_endpoint)
         .layer(axum::middleware::from_fn_with_state(

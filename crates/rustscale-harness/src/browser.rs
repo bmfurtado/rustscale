@@ -83,6 +83,16 @@ impl Browser {
         )
     }
 
+    /// A POST without a body, as a page's script makes it, with
+    /// `headers`.
+    pub fn post_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> anyhow::Result<Page> {
+        let mut request = self.client.post(url);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        Self::page(request.send().with_context(|| format!("POST {url}"))?)
+    }
+
     /// Press the button on rustscale's "Add this device?" page.
     pub fn confirm_device(&self, page: &Page) -> anyhow::Result<Page> {
         if !page.url.ends_with("/confirm") {

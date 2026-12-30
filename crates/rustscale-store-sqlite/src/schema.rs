@@ -162,6 +162,18 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (source, destination)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX ssh_check_proofs_by_destination ON ssh_check_proofs(destination);",
+    // 12: the browsers signed in to the admin console. Only the hash of
+    // a session's token is kept. Never reusing an id keeps a revoked
+    // session's id from naming a later one.
+    "CREATE TABLE web_sessions (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        last_seen  INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX web_sessions_by_user ON web_sessions(user_id);",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -315,7 +327,8 @@ mod tests {
                 "nodes",
                 "policy",
                 "ssh_check_proofs",
-                "users"
+                "users",
+                "web_sessions"
             ]
         );
         // Running again changes nothing (and would fail on CREATE TABLE if it did).
@@ -493,7 +506,8 @@ mod tests {
                 "nodes",
                 "policy",
                 "ssh_check_proofs",
-                "users"
+                "users",
+                "web_sessions"
             ]
         );
 
@@ -657,7 +671,8 @@ mod tests {
                 "nodes",
                 "policy",
                 "ssh_check_proofs",
-                "users"
+                "users",
+                "web_sessions"
             ]
         );
         conn.execute("INSERT INTO users (name) VALUES ('dave')", [])

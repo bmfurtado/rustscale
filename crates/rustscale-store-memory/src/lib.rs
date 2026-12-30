@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, SshCheckProof, Store,
-    Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, NewWebSession, PluginError, PluginResult, SshCheckProof,
+    Store, Transaction, WebSession, WebSessionId, async_trait,
 };
 use rustscale_types::{
     Actor, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role, User,
@@ -28,6 +28,8 @@ struct State {
     nodes: BTreeMap<NodeId, Node>,
     auth_keys: BTreeMap<AuthKeyId, AuthKey>,
     ssh_check_proofs: BTreeMap<(NodeId, NodeId), SshCheckProof>,
+    next_web_session: u64,
+    web_sessions: BTreeMap<WebSessionId, WebSession>,
     policy: Option<String>,
     policy_version: u64,
     generation: u64,
@@ -252,6 +254,7 @@ impl Store for MemoryStore {
                 id.0
             )));
         }
+        s.web_sessions.retain(|_, session| session.user != id);
         Ok(s.users.remove(&id).is_some())
     }
 
@@ -444,6 +447,60 @@ impl Store for MemoryStore {
         Ok((before - s.ssh_check_proofs.len()) as u64)
     }
 
+    async fn create_web_session(&self, new: NewWebSession) -> PluginResult<WebSession> {
+        let mut s = self.lock().await;
+        if !s.users.contains_key(&new.user) {
+            return Err(PluginError::NotFound(format!("user {}", new.user.0)));
+        }
+        let taken = |session: &WebSession| session.token_hash == new.token_hash;
+        if s.web_sessions.values().any(taken) {
+            return Err(PluginError::Conflict("session token in use".into()));
+        }
+        s.next_web_session += 1;
+        let session = WebSession {
+            id: WebSessionId(s.next_web_session),
+            user: new.user,
+            token_hash: new.token_hash,
+            created_at: new.created_at,
+            expires_at: new.expires_at,
+            last_seen: new.created_at,
+        };
+        s.web_sessions.insert(session.id, session.clone());
+        Ok(session)
+    }
+
+    async fn web_session_by_token_hash(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> PluginResult<Option<WebSession>> {
+        let s = self.lock().await;
+        // Looked up by the hash of a secret, as an index would: what a
+        // comparison's timing tells is about the hash, not the token.
+        let found = |session: &&WebSession| &session.token_hash == token_hash;
+        Ok(s.web_sessions.values().find(found).cloned())
+    }
+
+    async fn list_web_sessions(&self) -> PluginResult<Vec<WebSession>> {
+        Ok(self.lock().await.web_sessions.values().cloned().collect())
+    }
+
+    async fn touch_web_session(&self, id: WebSessionId, at: SystemTime) -> PluginResult<bool> {
+        let mut s = self.lock().await;
+        let session = s.web_sessions.get_mut(&id);
+        Ok(session.map(|session| session.last_seen = at).is_some())
+    }
+
+    async fn delete_web_session(&self, id: WebSessionId) -> PluginResult<bool> {
+        Ok(self.lock().await.web_sessions.remove(&id).is_some())
+    }
+
+    async fn delete_web_sessions_expiring_by(&self, at: SystemTime) -> PluginResult<u64> {
+        let mut s = self.lock().await;
+        let before = s.web_sessions.len();
+        s.web_sessions.retain(|_, session| session.expires_at > at);
+        Ok((before - s.web_sessions.len()) as u64)
+    }
+
     async fn policy(&self) -> PluginResult<Option<String>> {
         Ok(self.lock().await.policy.clone())
     }
@@ -610,6 +667,11 @@ mod tests {
     #[tokio::test]
     async fn auth_keys_are_expired_and_deleted() {
         suite::auth_keys_are_expired_and_deleted(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn web_sessions_are_found_by_token_and_go_with_their_user() {
+        suite::web_sessions_are_found_by_token_and_go_with_their_user(&MemoryStore::new()).await;
     }
 
     #[tokio::test]
