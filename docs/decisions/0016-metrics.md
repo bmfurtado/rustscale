@@ -1,6 +1,6 @@
 # 0016: Prometheus metrics
 
-Status: proposed.
+Status: accepted (2026-12-30): the maintainer chose "own names, open listener".
 
 ## Decision
 

@@ -26,6 +26,7 @@ pub struct NewNode {
     pub ephemeral: bool,
     pub created_at: SystemTime,
     pub key_expiry: Option<SystemTime>,
+    pub approved_routes: Vec<rustscale_types::IpNet>,
 }
 
 /// Fields needed to create a pre-auth key; the store assigns the id.
@@ -39,6 +40,14 @@ pub struct NewAuthKey {
     pub tags: BTreeSet<String>,
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
+}
+
+/// What an administrator says about a local user besides the name.
+/// Users from an identity provider get all of this from the provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalProfile {
+    pub display_name: Option<String>,
+    pub profile_pic_url: Option<String>,
 }
 
 /// Persistent tailnet state. Implementations: in-memory (tests), SQLite,
@@ -90,6 +99,11 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// name, and with [`crate::PluginError::Invalid`] for a user from an
     /// identity provider, whose name is the provider's to say.
     async fn rename_user(&self, id: UserId, name: &str) -> PluginResult<User>;
+    /// Replace a local user's display name and picture with
+    /// `profile`, absent fields included. Fails like
+    /// [`Store::rename_user`] for a missing user and for one from an
+    /// identity provider.
+    async fn set_user_profile(&self, id: UserId, profile: LocalProfile) -> PluginResult<User>;
     /// Returns whether a user was deleted. Fails with
     /// [`crate::PluginError::Conflict`] while a node or a pre-auth key
     /// belongs to the user.

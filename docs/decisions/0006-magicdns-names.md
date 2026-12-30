@@ -11,6 +11,15 @@ Status: proposed (2026-12-25).
   (`clients_report_the_same_dns_settings_as_under_headscale`). The server
   runs no DNS server, and a node cannot look up a peer the policy hides
   from it.
+- **Clients answer for the nodes' addresses too.** With MagicDNS on,
+  the `DNSConfig` routes the reverse-lookup zones of the address ranges
+  nodes are numbered from (`64.100.in-addr.arpa` to
+  `127.100.in-addr.arpa` and `0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa` by
+  default) to no resolver, which hands them to the client's own
+  resolver, as Headscale and Tailscale's service do. Resolvers an
+  administrator sets for such a zone under split DNS are kept. A range
+  that does not end on a whole octet (or hexadecimal digit, for IPv6) is
+  covered by the zones that together hold exactly its addresses.
 - **A node has a hostname and a given name.** The hostname is what the
   device reports, and may repeat. The given name is the DNS label, unique
   among all nodes: the hostname, or the hostname with the lowest free
@@ -59,6 +68,18 @@ rustscale is stricter than Headscale:
   since names do not move on their own; the administrator who adds
   such a record renames the device or picks another name.
 
+Extra records may instead come from a JSON file in Headscale's format
+(`extra_records_path`), whose changes reach clients without a restart.
+The server reads the file again every two seconds rather than asking
+the operating system to watch it: that needs no further dependency and
+behaves the same on every platform and file system, at the price of a
+delay nobody maintaining DNS records will notice. The records are held
+by the core (`Tailnet::set_extra_records`), not by the file reader, so
+that the API and zones can change them the same way. A file that is
+missing or cannot be used keeps the last records in force, since it may
+be halfway through being replaced; at start it stops the server like
+any other bad setting.
+
 The global nameservers replace a device's own unless
 `override_local_dns = false`, as in Headscale. The base domain stays the
 first search domain.
@@ -66,9 +87,8 @@ first search domain.
 ## Not decided here
 
 Renaming a node from the CLI (#14), which needs a rule for when an
-administrator's name stops following the device. Extra records that
-change without a restart (#47), and whether NextDNS is told which device
-is asking (#48).
+administrator's name stops following the device. Whether NextDNS is
+told which device is asking (#48).
 
 ## Room for zones
 

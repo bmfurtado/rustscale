@@ -15,6 +15,7 @@ pub mod tailcfg;
 pub mod tls;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
@@ -102,7 +103,28 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
     };
     let mut plugins = Plugins::with_store(store.clone());
     if let Some(oidc) = &config.oidc {
-        plugins.interactive = Some(oidc_login(config, oidc).await?);
+        // Settings that can never work stop startup whatever the option
+        // says. A provider that cannot be reached, or does not answer as
+        // the issuer the config names, may be started without: a provider
+        // that is down behind its proxy answers wrongly too, so the two
+        // cannot be told apart.
+        let settings = oidc_settings(config, oidc)?;
+        match oidc_discover(settings).await {
+            Ok(login) => {
+                tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
+                plugins.interactive = Some(login);
+            }
+            Err(error) if !oidc.only_start_if_oidc_is_available && provider_unreachable(&error) => {
+                tracing::warn!(
+                    issuer = %oidc.issuer,
+                    error = format!("{error:#}"),
+                    "OIDC login is not available and stays off until the server is restarted \
+                 (check the issuer if the provider is up); \
+                     nodes without a pre-auth key wait for `rustscale nodes register`"
+                )
+            }
+            Err(error) => return Err(error),
+        }
     }
     let default = match config.policy.default {
         config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
@@ -139,12 +161,17 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
     let core = CoreConfig {
         ipv4_prefix: config.prefixes.v4,
         ipv6_prefix: config.prefixes.v6,
+        ip_allocation: match config.prefixes.allocation {
+            config::Allocation::Sequential => rustscale_core::IpAllocation::Sequential,
+            config::Allocation::Random => rustscale_core::IpAllocation::Random,
+        },
         base_domain: config.dns.base_domain.clone(),
         node_expiry: config.node.expiry.0,
         magic_dns: config.dns.magic_dns,
         dns: config.dns.settings()?,
         client_log_upload: config.logtail.enabled,
         operation_timeout: config.operation_timeout,
+        ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -153,6 +180,20 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         "loading the stored policy (replace it with `rustscale policy set` \
          using a version of rustscale that accepts it)",
     )?;
+    // Like any other setting, records that cannot be read at start stop
+    // the server; a file that goes bad later does not.
+    if let (Some(path), Some((text, records))) =
+        (&config.dns.extra_records_path, config.read_extra_records()?)
+    {
+        tailnet.set_extra_records(records);
+        follow_extra_records(tailnet.clone(), path.clone(), text);
+    }
+    // Ephemeral nodes left over from before the restart get the same
+    // time to come back as ones that disconnect now.
+    tailnet
+        .remove_inactive_ephemeral_nodes()
+        .await
+        .context("reading the stored nodes")?;
     #[cfg(feature = "derp-url")]
     if let Some(source) = fetched {
         let tailnet = tailnet.clone();
@@ -164,12 +205,62 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
     Ok(tailnet)
 }
 
+/// How often the extra records file is read again.
+const EXTRA_RECORDS_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(2)
+};
+
+/// Read the extra records file again and again for as long as the
+/// process runs, and give the tailnet its records whenever its text is
+/// not `last` any more. A file that is missing or cannot be used leaves
+/// the records as they were: it may be in the middle of being replaced,
+/// and names that vanish for a moment break more than stale ones.
+fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: String) {
+    tokio::spawn(async move {
+        let mut unreadable = false;
+        loop {
+            tokio::time::sleep(EXTRA_RECORDS_INTERVAL).await;
+            let text = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => text,
+                Err(error) => {
+                    // Said once per failure, not on every reading.
+                    if !unreadable {
+                        tracing::warn!(path = %path.display(), %error,
+                            "cannot read the extra records file; keeping the last records");
+                    }
+                    unreadable = true;
+                    continue;
+                }
+            };
+            unreadable = false;
+            if text == last {
+                continue;
+            }
+            match config::extra_records_from_json(&text) {
+                Ok(records) => {
+                    let count = records.len();
+                    if tailnet.set_extra_records(records) {
+                        tracing::info!(path = %path.display(), count,
+                            "extra records file changed");
+                    }
+                }
+                Err(error) => tracing::warn!(path = %path.display(), %error,
+                    "the extra records file cannot be used; keeping the last records"),
+            }
+            last = text;
+        }
+    });
+}
+
+/// The provider settings the config describes.
 #[cfg(feature = "oidc")]
-async fn oidc_login(
+fn oidc_settings(
     config: &Config,
     oidc: &config::OidcConfig,
-) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
-    let settings = rustscale_auth_oidc::OidcConfig {
+) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
+    Ok(rustscale_auth_oidc::OidcConfig {
         issuer: oidc.issuer.clone(),
         client_id: oidc.client_id.clone(),
         client_secret: oidc.read_client_secret()?,
@@ -185,24 +276,75 @@ async fn oidc_login(
         allowed_groups: oidc.allowed_groups.clone(),
         require_verified_email: oidc.require_verified_email,
         use_expiry_from_token: oidc.use_expiry_from_token,
-    };
-    let login = rustscale_auth_oidc::OidcLogin::discover(settings).await?;
-    tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
-    Ok(Arc::new(login))
+    })
+}
+
+/// Ask the provider how to log in through it.
+#[cfg(feature = "oidc")]
+async fn oidc_discover(
+    settings: rustscale_auth_oidc::OidcConfig,
+) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+    Ok(Arc::new(
+        rustscale_auth_oidc::OidcLogin::discover(settings).await?,
+    ))
+}
+
+/// Whether `error` came from asking the provider (no answer, or not the
+/// answer of the configured issuer), as opposed to settings that can
+/// never work.
+#[cfg(feature = "oidc")]
+fn provider_unreachable(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(rustscale_auth_oidc::OidcError::Discovery { .. })
+    )
 }
 
 #[cfg(not(feature = "oidc"))]
-async fn oidc_login(
-    _: &Config,
-    _: &config::OidcConfig,
-) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+fn provider_unreachable(_: &anyhow::Error) -> bool {
+    false
+}
+
+/// Stands in for the provider settings in a build without OIDC, which
+/// never has any.
+#[cfg(not(feature = "oidc"))]
+enum NoOidc {}
+
+#[cfg(not(feature = "oidc"))]
+fn oidc_settings(_: &Config, _: &config::OidcConfig) -> anyhow::Result<NoOidc> {
     anyhow::bail!("the config has an [oidc] section, but this rustscale was built without OIDC")
+}
+
+#[cfg(not(feature = "oidc"))]
+async fn oidc_discover(
+    settings: NoOidc,
+) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+    match settings {}
+}
+
+/// What `/version` and `rustscale version` report.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VersionInfo {
+    pub version: String,
+}
+
+impl VersionInfo {
+    /// This build.
+    pub fn current() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
 }
 
 /// The public router: everything Tailscale clients reach.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route(
+            "/version",
+            get(|| async { axum::Json(VersionInfo::current()) }),
+        )
         .merge(control::routes())
         .merge(login::routes())
         .fallback(unknown_endpoint)
@@ -324,6 +466,13 @@ mod tests {
     async fn health_returns_ok() {
         let (status, _) = call(&router(state().await), "GET", "/health", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn version_endpoint_reports_the_build() {
+        let (status, body) = call(&router(state().await), "GET", "/version", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"version": env!("CARGO_PKG_VERSION")}));
     }
 
     #[tokio::test]
@@ -470,6 +619,71 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (_, users) = call(&app, "GET", "/v1/users", None).await;
         assert_eq!(users, json!([{"id": 1, "name": "alice"}]));
+    }
+
+    #[tokio::test]
+    async fn admin_users_create_with_a_profile_and_list_filtered() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let full = json!({
+            "name": "alice",
+            "display_name": " Alice Example ",
+            "picture_url": "https://example.com/alice.png",
+        });
+        let (status, alice) = call(&app, "POST", "/v1/users", Some(full)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            alice,
+            json!({
+                "id": 1,
+                "name": "alice",
+                "display_name": "Alice Example",
+                "picture_url": "https://example.com/alice.png",
+            })
+        );
+        let (_, bob) = call(&app, "POST", "/v1/users", Some(json!({"name": "bob"}))).await;
+        assert_eq!(bob, json!({"id": 2, "name": "bob"}));
+        // Refused, and no user is left behind.
+        for bad in [
+            json!({"name": "carol", "display_name": ""}),
+            json!({"name": "carol", "picture_url": " "}),
+            json!({"name": "carol", "picture_url": "javascript:alert(1)"}),
+            json!({"name": "carol", "picture_url": "example.com/carol.png"}),
+        ] {
+            let (status, body) = call(&app, "POST", "/v1/users", Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        }
+        // A user from an identity provider, who has an address.
+        let dave = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1"),
+            name: "dave".into(),
+            display_name: None,
+            email: Some("dave@example.com".into()),
+            profile_pic_url: None,
+        };
+        let store = &state.tailnet.plugins().store;
+        store.upsert_provider_user(dave).await.unwrap();
+
+        let list = |query: &str| {
+            let (app, path) = (app.clone(), format!("/v1/users{query}"));
+            async move {
+                let (_, users) = call(&app, "GET", &path, None).await;
+                let ids = users.as_array().unwrap().iter().map(|u| u["id"].clone());
+                ids.collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(list("").await, [1, 2, 3]);
+        assert_eq!(list("?").await, [1, 2, 3]);
+        assert_eq!(list("?id=2").await, [2]);
+        assert_eq!(list("?name=alice").await, [1]);
+        assert_eq!(list("?email=dave%40example.com").await, [3]);
+        assert!(
+            list("?name=alice&email=dave%40example.com")
+                .await
+                .is_empty()
+        );
+        assert!(list("?name=carol").await.is_empty());
+        assert!(list("?email=dave").await.is_empty());
     }
 
     #[tokio::test]
@@ -1006,6 +1220,327 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_nodes_list_by_user_and_backfill() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let opts = rustscale_auth_preauth::KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, opts)
+            .await
+            .unwrap();
+        for (machine, hostname) in [(1, "laptop"), (2, "phone")] {
+            let input = rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+                hostname: hostname.into(),
+                hostinfo: None,
+                auth_key: Some(key.clone()),
+                expiry: None,
+                followup: None,
+            };
+            state.tailnet.register(input).await.unwrap();
+        }
+        let post = |path: &str, body: Value| {
+            let (app, path) = (app.clone(), path.to_owned());
+            async move { call(&app, "POST", &path, Some(body)).await }
+        };
+
+        // A listing can be narrowed to one user's nodes.
+        store.create_user("bob & co").await.unwrap();
+        let (_, nodes) = call(&app, "GET", "/v1/nodes?user=alice", None).await;
+        assert_eq!(nodes.as_array().unwrap().len(), 2);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes?user=bob%20%26%20co", None).await;
+        assert_eq!(nodes, json!([]));
+        let (_, nodes) = call(&app, "GET", "/v1/nodes?user=nobody", None).await;
+        assert_eq!(nodes, json!([]));
+
+        // Nothing lacks an address, then one node does.
+        let (status, done) = post("/v1/nodes/backfillips", json!(null)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(done, json!({"changes": []}));
+        let mut phone = store
+            .get_node(rustscale_types::NodeId(2))
+            .await
+            .unwrap()
+            .unwrap();
+        phone.ipv6 = None;
+        store.update_node(phone).await.unwrap();
+        store.bump_generation().await.unwrap();
+        let (_, done) = post("/v1/nodes/backfillips", json!(null)).await;
+        assert_eq!(
+            done,
+            json!({"changes": ["assigned IPv6 fd7a:115c:a1e0::2 to node 2 (phone)"]})
+        );
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[1]["ipv6"], "fd7a:115c:a1e0::2");
+        assert_eq!(nodes[1]["ipv4"], "100.64.0.2");
+    }
+
+    #[tokio::test]
+    async fn admin_routes_are_approved_and_listed() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, Default::default())
+            .await
+            .unwrap();
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            hostname: "router".into(),
+            hostinfo: Some(json!({"RoutableIPs": ["10.1.0.0/16", "0.0.0.0/0", "::/0"]})),
+            auth_key: Some(key),
+            expiry: None,
+            followup: None,
+        };
+        state.tailnet.register(input).await.unwrap();
+        let _online = state.tailnet.connect(rustscale_types::NodeId(1));
+
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(
+            nodes[0]["advertised_routes"],
+            json!(["0.0.0.0/0", "10.1.0.0/16", "::/0"])
+        );
+        assert_eq!(nodes[0]["approved_routes"], json!([]));
+        assert_eq!(nodes[0]["serving_routes"], json!([]));
+
+        // One exit route approves both; a route not advertised is
+        // approved but not served.
+        let approve = json!({"routes": ["10.1.0.0/16", "::/0", "192.168.0.0/24"]});
+        let (status, node) = call(&app, "PUT", "/v1/nodes/1/routes", Some(approve)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            node["approved_routes"],
+            json!(["0.0.0.0/0", "10.1.0.0/16", "192.168.0.0/24", "::/0"])
+        );
+        assert_eq!(
+            node["serving_routes"],
+            json!(["0.0.0.0/0", "10.1.0.0/16", "::/0"])
+        );
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0], node);
+
+        // An empty list withdraws every approval.
+        let (status, node) = call(
+            &app,
+            "PUT",
+            "/v1/nodes/1/routes",
+            Some(json!({"routes": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(node["approved_routes"], json!([]));
+        assert_eq!(node["serving_routes"], json!([]));
+
+        let (status, body) = call(
+            &app,
+            "PUT",
+            "/v1/nodes/1/routes",
+            Some(json!({"routes": ["10.1.0.0"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, _) = call(
+            &app,
+            "PUT",
+            "/v1/nodes/9/routes",
+            Some(json!({"routes": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A tailnet with the real policy engine and three nodes of alice's:
+    /// a router (1), tagged `tag:router`, a client (2) and a server (3).
+    async fn tailnet_with_a_router(policy: &str) -> rustscale_core::Tailnet {
+        let state = state().await;
+        let store = &state.tailnet.plugins().store;
+        let alice = store.create_user("alice").await.unwrap();
+        for byte in [1, 2, 3] {
+            let mut node = rustscale_plugin_api::testing::store::new_node(alice.id, byte);
+            node.ipv4 = Some([100, 64, 0, byte].into());
+            if byte == 1 {
+                node.tags = ["tag:router".to_owned()].into();
+            }
+            store.create_node(node).await.unwrap();
+        }
+        state.tailnet.set_policy(policy).await.unwrap();
+        state.tailnet
+    }
+
+    /// Ids of the peers node `id` is told about.
+    async fn peers_of(tailnet: &rustscale_core::Tailnet, id: u64) -> Vec<u64> {
+        let map = tailnet.netmap(rustscale_types::NodeId(id)).await.unwrap();
+        map.unwrap().peers.iter().map(|(n, _)| n.id.0).collect()
+    }
+
+    /// The filter node `id` is sent.
+    async fn filter_of(
+        tailnet: &rustscale_core::Tailnet,
+        id: u64,
+    ) -> Vec<rustscale_types::FilterRule> {
+        let map = tailnet.netmap(rustscale_types::NodeId(id)).await.unwrap();
+        map.unwrap().filter
+    }
+
+    /// Every destination in the filter node `id` is sent.
+    async fn filter_destinations(tailnet: &rustscale_core::Tailnet, id: u64) -> Vec<String> {
+        let rules = filter_of(tailnet, id).await;
+        rules
+            .iter()
+            .flat_map(|rule| rule.dst_ports.iter().map(|dst| dst.ip.clone()))
+            .collect()
+    }
+
+    async fn advertise(tailnet: &rustscale_core::Tailnet, id: u64, routes: &[&str]) {
+        let hostinfo = json!({"RoutableIPs": routes});
+        tailnet
+            .update_endpoints(
+                rustscale_types::NodeId(id),
+                None,
+                Vec::new(),
+                Some(hostinfo),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_policy_counts_a_route_only_once_advertised_and_approved() {
+        // The client may reach the subnet, and nothing else.
+        let tailnet = tailnet_with_a_router(
+            r#"{
+                "tagOwners": {"tag:router": []},
+                "acls": [{"action": "accept", "src": ["alice@"], "dst": ["10.1.0.0/16:*"]}],
+            }"#,
+        )
+        .await;
+        let router = rustscale_types::NodeId(1);
+        let subnet = ["10.1.0.0/16".parse().unwrap()];
+        let nothing: [u64; 0] = [];
+
+        // Approved but not advertised, then advertised but not approved:
+        // the router is nobody's peer and is sent no rule.
+        tailnet.set_approved_routes(router, &subnet).await.unwrap();
+        assert_eq!(peers_of(&tailnet, 2).await, nothing);
+        assert!(filter_destinations(&tailnet, 1).await.is_empty());
+        tailnet.set_approved_routes(router, &[]).await.unwrap();
+        advertise(&tailnet, 1, &["10.1.0.0/16"]).await;
+        assert_eq!(peers_of(&tailnet, 2).await, nothing);
+        assert!(filter_destinations(&tailnet, 1).await.is_empty());
+
+        // Both: the clients see the router, which accepts traffic for
+        // the subnet.
+        tailnet.set_approved_routes(router, &subnet).await.unwrap();
+        assert_eq!(peers_of(&tailnet, 2).await, [1]);
+        assert_eq!(peers_of(&tailnet, 1).await, [2, 3]);
+        assert_eq!(filter_destinations(&tailnet, 1).await, ["10.1.0.0/16"]);
+
+        // No longer advertised: gone again.
+        advertise(&tailnet, 1, &[]).await;
+        assert_eq!(peers_of(&tailnet, 2).await, nothing);
+        assert!(filter_destinations(&tailnet, 1).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_device_is_told_only_of_the_routes_the_policy_lets_it_use() {
+        // The client may reach one of the router's two subnets. The
+        // other device may reach the router itself and neither subnet.
+        let tailnet = tailnet_with_a_router(
+            r#"{
+                "tagOwners": {"tag:router": []},
+                "hosts": {"client": "100.64.0.2", "other": "100.64.0.3"},
+                "acls": [
+                    {"action": "accept", "src": ["client"], "dst": ["10.1.0.0/16:*"]},
+                    {"action": "accept", "src": ["other"], "dst": ["tag:router:*"]},
+                ],
+            }"#,
+        )
+        .await;
+        let router = rustscale_types::NodeId(1);
+        let subnets: Vec<rustscale_types::IpNet> = vec![
+            "10.1.0.0/16".parse().unwrap(),
+            "10.2.0.0/16".parse().unwrap(),
+        ];
+        advertise(&tailnet, 1, &["10.1.0.0/16", "10.2.0.0/16"]).await;
+        tailnet.set_approved_routes(router, &subnets).await.unwrap();
+        let _online = tailnet.connect(router);
+        let routes_of_router = async |id: u64| {
+            let map = tailnet.netmap(rustscale_types::NodeId(id)).await.unwrap();
+            let map = map.unwrap();
+            assert!(map.peers.iter().any(|(n, _)| n.id == router));
+            map.routes.get(&router).cloned().unwrap_or_default()
+        };
+
+        assert_eq!(routes_of_router(2).await, subnets[..1]);
+        assert!(routes_of_router(3).await.is_empty());
+        // The router is told of all it serves, whoever may use it.
+        assert_eq!(routes_of_router_itself(&tailnet).await, subnets);
+    }
+
+    async fn routes_of_router_itself(
+        tailnet: &rustscale_core::Tailnet,
+    ) -> Vec<rustscale_types::IpNet> {
+        let id = rustscale_types::NodeId(1);
+        let map = tailnet.netmap(id).await.unwrap().unwrap();
+        map.routes.get(&id).cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_route_naming_another_nodes_address_gives_its_router_nothing() {
+        // The client may reach the server; the router only its port 80.
+        let tailnet = tailnet_with_a_router(
+            r#"{
+                "tagOwners": {"tag:router": []},
+                "hosts": {"client": "100.64.0.2", "server": "100.64.0.3"},
+                "acls": [
+                    {"action": "accept", "src": ["client"], "dst": ["server:*"]},
+                    {"action": "accept", "src": ["*"], "dst": ["server:80"]},
+                ],
+            }"#,
+        )
+        .await;
+        let seen = async || {
+            (
+                peers_of(&tailnet, 1).await,
+                filter_of(&tailnet, 1).await,
+                peers_of(&tailnet, 2).await,
+                peers_of(&tailnet, 3).await,
+                filter_of(&tailnet, 3).await,
+            )
+        };
+        let before = seen().await;
+        assert_eq!(before.0, [3], "the router reaches the server's port 80");
+        assert!(before.1.is_empty());
+
+        // The router is approved for the client's and the server's own
+        // addresses, in every spelling, and advertises them.
+        let theirs = [
+            "100.64.0.2/32",
+            "100.64.0.3/32",
+            "::ffff:100.64.0.3/128",
+            "fd7a:115c:a1e0::3/128",
+        ];
+        advertise(&tailnet, 1, &theirs).await;
+        let approved: Vec<_> = theirs.iter().map(|r| r.parse().unwrap()).collect();
+        let stored = tailnet
+            .set_approved_routes(rustscale_types::NodeId(1), &approved)
+            .await
+            .unwrap();
+        assert_eq!(stored.approved_routes.len(), 4);
+
+        // Nothing changed for anyone: the router gained no peer and no
+        // rule, and the server is sent the same filter.
+        assert_eq!(before, seen().await);
+        assert!(tailnet.serving_routes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn admin_nodes_expire_sets_ends_and_disables_key_expiry() {
         let state = state().await;
         let app = admin_router(state.clone());
@@ -1220,6 +1755,67 @@ mod tests {
         );
     }
 
+    /// A provider nobody listens at: the server refuses to start, unless
+    /// told to start without OIDC login.
+    #[cfg(feature = "oidc")]
+    #[tokio::test]
+    async fn an_unreachable_oidc_provider_stops_startup_unless_told_otherwise() {
+        let config = |extra: &str| {
+            Config::from_toml(&format!(
+                "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+                 [oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
+                 client_secret = \"s\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        assert!(build_tailnet(&config("")).await.is_err());
+        assert!(
+            build_tailnet(&config("only_start_if_oidc_is_available = true\n"))
+                .await
+                .is_err()
+        );
+
+        // A mistake in the config is not an unreachable provider: the
+        // secret's file does not exist.
+        let broken = Config::from_toml(&format!(
+            "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+             [oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
+             client_secret_path = \"/nonexistent/secret\"\n\
+             only_start_if_oidc_is_available = false\n"
+        ))
+        .unwrap();
+        let error = build_tailnet(&broken).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("/nonexistent/secret"),
+            "{error:#}"
+        );
+
+        // Nor are settings the provider would never be asked with.
+        for (issuer, client_id) in [
+            ("htps//127.0.0.1:9", "rustscale"),
+            ("http://127.0.0.1:9", ""),
+        ] {
+            let broken = Config::from_toml(&format!(
+                "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+                 [oidc]\nissuer = \"{issuer}\"\nclient_id = \"{client_id}\"\n\
+                 client_secret = \"s\"\nonly_start_if_oidc_is_available = false\n"
+            ))
+            .unwrap();
+            let error = build_tailnet(&broken).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("invalid OIDC configuration"),
+                "{issuer:?} {client_id:?}: {error:#}"
+            );
+        }
+
+        let tailnet = build_tailnet(&config("only_start_if_oidc_is_available = false\n"))
+            .await
+            .unwrap();
+        // It runs as a server without OIDC: a node without a key waits
+        // for an administrator.
+        assert!(tailnet.plugins().interactive.is_none());
+    }
+
     #[tokio::test]
     async fn admin_client_talks_to_the_socket() {
         use std::os::unix::fs::PermissionsExt;
@@ -1229,9 +1825,57 @@ mod tests {
         // A stale socket file from a previous run is replaced.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"stale").unwrap();
-        let listener = admin::bind(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o660, "socket must not be world-accessible");
+        let mode_of =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        // The mode is the configured one, whatever the process's umask.
+        let other = dir.path().join("other.sock");
+        let _owner_only = admin::bind(&other, config::SocketMode(0o600)).unwrap();
+        assert_eq!(mode_of(&other), 0o600);
+        let _group_too = admin::bind(&other, config::SocketMode(0o770)).unwrap();
+        assert_eq!(mode_of(&other), 0o770);
+
+        let listener = admin::bind(&path, config::SocketMode::default()).unwrap();
+        // Nothing is left next to the socket.
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["admin.sock"]);
+
+        // What was in the directory before stays, whatever its name, and
+        // a second socket in the same directory does not disturb the first.
+        let beside = path.parent().unwrap();
+        let theirs = beside.join(".s");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("kept"), "x").unwrap();
+        let other = beside.join("other.sock");
+        let _other = admin::bind(&other, config::SocketMode::default()).unwrap();
+        assert!(theirs.join("kept").exists());
+        let mut left: Vec<_> = std::fs::read_dir(beside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".s", "admin.sock", "other.sock"]);
+
+        // A path at the limit for sockets still works: the socket's first
+        // path is no longer than its final one.
+        let room = 107 - dir.path().as_os_str().len() - "/".len();
+        let longest = dir.path().join("s".repeat(room));
+        let _at_the_limit = admin::bind(&longest, config::SocketMode::default()).unwrap();
+        assert_eq!(mode_of(&longest), 0o660);
+        // So does one with a short file name.
+        for name in ["a.s", "ab.s", "abc.s", "abcd.s"] {
+            let room = 107 - dir.path().as_os_str().len() - "//".len() - name.len();
+            let deep = dir.path().join("d".repeat(room));
+            std::fs::create_dir_all(&deep).unwrap();
+            let short = deep.join(name);
+            assert_eq!(short.as_os_str().len(), 107);
+            let _short = admin::bind(&short, config::SocketMode::default()).unwrap();
+            assert_eq!(mode_of(&short), 0o660);
+            assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 1);
+        }
+        assert_eq!(mode_of(&path), 0o660, "socket must not be world-accessible");
         tokio::spawn(async move {
             axum::serve(listener, admin_router(state().await))
                 .await
@@ -1244,11 +1888,14 @@ mod tests {
                 "/v1/users",
                 &admin::CreateUser {
                     name: "alice".into(),
+                    display_name: Some("Alice".into()),
+                    picture_url: None,
                 },
             )
             .await
             .unwrap();
         assert_eq!(user.name, "alice");
+        assert_eq!(user.display_name.as_deref(), Some("Alice"));
         let users: Vec<admin::User> = client.get("/v1/users").await.unwrap();
         assert_eq!(users, vec![user]);
         let err = client.delete("/v1/nodes/42").await.unwrap_err();

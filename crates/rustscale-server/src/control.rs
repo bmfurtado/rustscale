@@ -15,7 +15,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use rustscale_core::{NetMap, RegisterInput, RegisterOutcome};
 use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
-use rustscale_types::{DiscoKey, MachineKey, NodeKey};
+use rustscale_types::{DiscoKey, IpNet, MachineKey, NodeKey, is_exit_route};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -367,7 +367,9 @@ async fn map(
         let start = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
         let mut keepalive = tokio::time::interval_at(start, KEEPALIVE_INTERVAL);
         let mut last_sent: Option<NetMap> = None;
-        // TODO(#13): every change resends the full map; send deltas instead.
+        // The map as the client holds it: what it was sent first, with
+        // every change sent since.
+        let mut sent_whole: Option<tailcfg::MapResponse> = None;
         loop {
             let until_expiry = last_sent
                 .as_ref()
@@ -395,9 +397,21 @@ async fn map(
                     match tailnet.netmap(node.id).await {
                         Ok(Some(netmap)) if last_sent.as_ref() == Some(&netmap) => continue,
                         Ok(Some(netmap)) => {
-                            let frame = encode_frame(&req.compress, &map_response(&netmap, last_sent.as_ref()));
+                            let whole = map_response(&netmap, None);
+                            let (response, kind) = match (&last_sent, &sent_whole) {
+                                (Some(_), Some(sent)) if req.version >= MIN_VERSION_FOR_CHANGES => {
+                                    (map_changes(&whole, sent), MapResponse::Changes)
+                                }
+                                (previous, _) => (
+                                    Some(map_response(&netmap, previous.as_ref())),
+                                    MapResponse::Full,
+                                ),
+                            };
                             last_sent = Some(netmap);
-                            (frame, MapResponse::Full)
+                            sent_whole = Some(whole);
+                            // Nothing a client is told of changed.
+                            let Some(response) = response else { continue };
+                            (encode_frame(&req.compress, &response), kind)
                         }
                         Ok(None) => {
                             let frame = encode_frame(&req.compress, &deleted_node(&node_key));
@@ -482,11 +496,21 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
     let mut peers: Vec<tailcfg::Node> = netmap
         .peers
         .iter()
-        .map(|(n, online)| ts_node(n, netmap.fqdn(n), Some(*online)))
+        .map(|(n, online)| {
+            let routes = routes_of(netmap, n);
+            ts_node(n, netmap.fqdn(n), routes, routes, Some(*online))
+        })
         .collect();
     peers.sort_by_key(|p| p.id);
     tailcfg::MapResponse {
-        node: Some(ts_node(&netmap.node, netmap.fqdn(&netmap.node), None)),
+        node: Some(ts_node(
+            &netmap.node,
+            netmap.fqdn(&netmap.node),
+            &netmap.own_routes,
+            routes_of(netmap, &netmap.node),
+            // The node asking is connected, or it would not be asking.
+            Some(true),
+        )),
         derp_map: Some(derp_map(&netmap.derp)),
         peers: Some(peers),
         peers_removed,
@@ -510,6 +534,73 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         }),
         ..Default::default()
     }
+}
+
+/// The capability version from which a client is sent changes to the
+/// map it holds instead of the whole map again: the first to understand
+/// every field [`map_changes`] uses. Patches to a peer came with version
+/// 33 for its relay and endpoints, and with 36 for its keys, expiry and
+/// online state; the other fields are older.
+const MIN_VERSION_FOR_CHANGES: u32 = 36;
+
+/// What turns `old`, the whole map as a client holds it, into `new`:
+/// only the parts that differ, and of the peers only those that are
+/// new, changed or gone. `None` if the client would be told nothing.
+///
+/// Both are whole maps as [`map_response`] writes them, so whatever the
+/// answer leaves out is exactly what the client already holds.
+fn map_changes(
+    new: &tailcfg::MapResponse,
+    old: &tailcfg::MapResponse,
+) -> Option<tailcfg::MapResponse> {
+    let changed = |differs: bool| differs.then_some(());
+    let no_peers = Vec::new();
+    let old_peers = old.peers.as_ref().unwrap_or(&no_peers);
+    let new_peers = new.peers.as_ref().unwrap_or(&no_peers);
+    let mut peers_changed = Vec::new();
+    let mut peers_changed_patch = Vec::new();
+    for peer in new_peers {
+        match old_peers.iter().find(|old| old.id == peer.id) {
+            Some(old) if old == peer => {}
+            Some(old) => match tailcfg::PeerChange::between(old, peer) {
+                Some(patch) => peers_changed_patch.push(patch),
+                None => peers_changed.push(peer.clone()),
+            },
+            None => peers_changed.push(peer.clone()),
+        }
+    }
+    let peers_removed: Vec<u64> = old_peers
+        .iter()
+        .map(|old| old.id)
+        .filter(|id| !new_peers.iter().any(|peer| peer.id == *id))
+        .collect();
+    // Clients add the profiles they are sent to those they hold.
+    let user_profiles: Vec<tailcfg::UserProfile> = new
+        .user_profiles
+        .iter()
+        .filter(|profile| !old.user_profiles.contains(profile))
+        .cloned()
+        .collect();
+    let response = tailcfg::MapResponse {
+        node: changed(old.node != new.node).and(new.node.clone()),
+        derp_map: changed(old.derp_map != new.derp_map).and(new.derp_map.clone()),
+        peers_changed,
+        peers_changed_patch,
+        peers_removed,
+        domain: changed(old.domain != new.domain)
+            .map(|()| new.domain.clone())
+            .unwrap_or_default(),
+        packet_filter: changed(old.packet_filter != new.packet_filter)
+            .and(new.packet_filter.clone()),
+        user_profiles,
+        dns_config: changed(old.dns_config != new.dns_config).and(new.dns_config.clone()),
+        ..Default::default()
+    };
+    (response != tailcfg::MapResponse::default()).then(|| tailcfg::MapResponse {
+        control_time: new.control_time,
+        debug: new.debug.clone(),
+        ..response
+    })
 }
 
 fn dns_config(dns: &rustscale_core::DnsConfig) -> tailcfg::DnsConfig {
@@ -560,8 +651,21 @@ fn next_key_expiry(netmap: &NetMap) -> Option<SystemTime> {
         .min()
 }
 
-/// `fqdn` is the node's full name without a trailing dot.
-fn ts_node(node: &rustscale_types::Node, fqdn: String, online: Option<bool>) -> tailcfg::Node {
+/// The routes `node` serves according to `netmap`.
+fn routes_of<'a>(netmap: &'a NetMap, node: &rustscale_types::Node) -> &'a [IpNet] {
+    netmap.routes.get(&node.id).map_or(&[], Vec::as_slice)
+}
+
+/// `fqdn` is the node's full name without a trailing dot. `allowed` are
+/// the routes traffic is accepted from the node for, and `serving` those
+/// of them it is serving now; both sorted.
+fn ts_node(
+    node: &rustscale_types::Node,
+    fqdn: String,
+    allowed: &[IpNet],
+    serving: &[IpNet],
+    online: Option<bool>,
+) -> tailcfg::Node {
     let mut addresses = Vec::new();
     if let Some(v4) = node.ipv4 {
         addresses.push(format!("{v4}/32"));
@@ -585,7 +689,16 @@ fn ts_node(node: &rustscale_types::Node, fqdn: String, online: Option<bool>) -> 
         key_expiry: node.key_expiry,
         machine: node.machine_key.to_string(),
         disco_key: node.disco_key.map(|k| k.to_string()),
-        allowed_ips: addresses.clone(),
+        allowed_ips: addresses
+            .iter()
+            .cloned()
+            .chain(allowed.iter().map(IpNet::to_string))
+            .collect(),
+        primary_routes: serving
+            .iter()
+            .filter(|route| !is_exit_route(route))
+            .map(IpNet::to_string)
+            .collect(),
         addresses,
         endpoints: node.endpoints.clone(),
         home_derp,

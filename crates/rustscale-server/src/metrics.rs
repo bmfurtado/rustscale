@@ -57,6 +57,8 @@ pub(crate) enum Registration {
 pub(crate) enum MapResponse {
     /// The node's whole network map.
     Full,
+    /// Only what changed in the map since the last response.
+    Changes,
     /// Nothing; it keeps an idle stream open.
     KeepAlive,
     /// Word that the server no longer knows the node.
@@ -182,6 +184,7 @@ impl Metrics {
     pub(crate) fn map_response(&self, kind: MapResponse) {
         let kind = match kind {
             MapResponse::Full => "full",
+            MapResponse::Changes => "changes",
             MapResponse::KeepAlive => "keepalive",
             MapResponse::NodeGone => "node_gone",
         };

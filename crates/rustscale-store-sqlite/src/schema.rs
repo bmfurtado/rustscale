@@ -96,6 +96,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // locking kept them apart.
     "CREATE UNIQUE INDEX nodes_by_ipv4 ON nodes(ipv4) WHERE ipv4 IS NOT NULL;
     CREATE UNIQUE INDEX nodes_by_ipv6 ON nodes(ipv6) WHERE ipv6 IS NOT NULL;",
+    // 7: the routes each node is approved to serve, as a JSON list of
+    // prefixes. Nodes from before have none.
+    "ALTER TABLE nodes ADD COLUMN approved_routes TEXT NOT NULL DEFAULT '[]';",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -327,6 +330,24 @@ mod tests {
         insert(&conn, 5, Some("100.64.0.1")).unwrap_err();
         insert(&conn, 5, Some("100.64.0.3")).unwrap();
         insert(&conn, 6, None).unwrap();
+    }
+
+    #[test]
+    fn nodes_from_before_approved_routes_have_none() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..6]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('alice');
+             INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, tags, \
+                                endpoints, ephemeral, created_at) \
+             VALUES (1, 'h', 'h', zeroblob(32), zeroblob(32), '[]', '[]', 0, 0);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let routes: String = conn
+            .query_row("SELECT approved_routes FROM nodes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(routes, "[]");
     }
 
     #[test]

@@ -171,11 +171,16 @@ impl NoiseClient {
     }
 
     async fn map_stream(&mut self, node: u8, compress: &str) -> MapStream {
+        self.map_stream_as(node, compress, 130).await
+    }
+
+    /// A map stream for a client of capability version `version`.
+    async fn map_stream_as(&mut self, node: u8, compress: &str, version: u32) -> MapStream {
         let res = self
             .post(
                 "/machine/map",
                 json!({
-                    "Version": 130,
+                    "Version": version,
                     "Compress": compress,
                     "KeepAlive": true,
                     "NodeKey": node_key(node),
@@ -190,6 +195,7 @@ impl NoiseClient {
             body: res.into_body(),
             buf: Vec::new(),
             zstd: compress == "zstd",
+            held: json!({}),
         }
     }
 }
@@ -198,11 +204,104 @@ struct MapStream {
     body: Incoming,
     buf: Vec<u8>,
     zstd: bool,
+    /// The map as a client holds it: the first response, with every
+    /// change the server sent since.
+    held: Value,
 }
 
 impl MapStream {
-    /// The next map response, or `None` if the server ended the stream.
+    /// The map a client holds after the next response, or `None` if the
+    /// server ended the stream. Like a client, this keeps whatever a
+    /// response leaves out and applies the changes it names. What the
+    /// response itself said beyond that (`PeersChanged`,
+    /// `PeersChangedPatch`, `PeersRemoved`, `Debug`, `KeepAlive`) is
+    /// passed through; [`raw`](Self::raw) gives the response alone.
     async fn next(&mut self) -> Option<Value> {
+        let response = self.raw().await?;
+        let sent = response.as_object().unwrap();
+        for field in ["Node", "DERPMap", "DNSConfig", "PacketFilter", "Domain"] {
+            if let Some(value) = sent.get(field) {
+                self.held[field] = value.clone();
+            }
+        }
+        let id = |node: &Value| node["ID"].as_u64().unwrap();
+        // An empty peer list means "unchanged" to clients.
+        let mut peers: Vec<Value> = match sent.get("Peers").and_then(Value::as_array) {
+            Some(peers) if !peers.is_empty() => peers.clone(),
+            _ => self.held["Peers"].as_array().cloned().unwrap_or_default(),
+        };
+        for changed in sent
+            .get("PeersChanged")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            peers.retain(|peer| id(peer) != id(changed));
+            peers.push(changed.clone());
+        }
+        for patch in sent
+            .get("PeersChangedPatch")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let peer = peers.iter_mut().find(|peer| id(peer) == patch["NodeID"]);
+            let peer = peer.expect("a patch is for a peer the client has");
+            for (from, to) in [
+                ("Endpoints", "Endpoints"),
+                ("Key", "Key"),
+                ("DiscoKey", "DiscoKey"),
+                ("Online", "Online"),
+                ("KeyExpiry", "KeyExpiry"),
+            ] {
+                if let Some(value) = patch.get(from) {
+                    peer[to] = value.clone();
+                }
+            }
+        }
+        for removed in sent
+            .get("PeersRemoved")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            peers.retain(|peer| id(peer) != removed.as_u64().unwrap());
+        }
+        peers.sort_by_key(id);
+        self.held["Peers"] = json!(peers);
+        let mut profiles = self.held["UserProfiles"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for profile in sent
+            .get("UserProfiles")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            profiles.retain(|held| held["ID"] != profile["ID"]);
+            profiles.push(profile.clone());
+        }
+        self.held["UserProfiles"] = json!(profiles);
+        let mut map = self.held.clone();
+        for field in [
+            "PeersChanged",
+            "PeersChangedPatch",
+            "PeersRemoved",
+            "Debug",
+            "KeepAlive",
+            "ControlTime",
+        ] {
+            if let Some(value) = sent.get(field) {
+                map[field] = value.clone();
+            }
+        }
+        Some(map)
+    }
+
+    /// The next map response as the server sent it, or `None` if the
+    /// server ended the stream.
+    async fn raw(&mut self) -> Option<Value> {
         loop {
             if self.buf.len() >= 4 {
                 let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
@@ -400,10 +499,19 @@ async fn map_stream_sends_self_then_peer_updates() {
     assert_eq!(first["Node"]["HomeDERP"], 7);
     assert_eq!(first["Domain"], "rustscale.internal");
     // MagicDNS is on, and bare names are tried under the base domain.
-    assert_eq!(
-        first["DNSConfig"],
-        json!({"Proxied": true, "Domains": ["rustscale.internal"]})
-    );
+    assert_eq!(first["DNSConfig"]["Proxied"], true);
+    assert_eq!(first["DNSConfig"]["Domains"], json!(["rustscale.internal"]));
+    // The client answers lookups of the nodes' addresses itself: their
+    // reverse zones are routed to no resolver. Nothing else is set.
+    let dns = first["DNSConfig"].as_object().unwrap();
+    assert_eq!(dns.len(), 3, "{dns:?}");
+    let zones = dns["Routes"].as_object().unwrap();
+    assert_eq!(zones.len(), 65, "{zones:?}");
+    assert_eq!(zones["64.100.in-addr.arpa"], json!([]));
+    assert_eq!(zones["127.100.in-addr.arpa"], json!([]));
+    assert_eq!(zones["0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"], json!([]));
+    // A map says the node asking for it is connected.
+    assert_eq!(first["Node"]["Online"], true);
     assert_eq!(first["UserProfiles"][0]["LoginName"], "alice");
     // Without a policy every address may reach every address and port.
     assert_eq!(
@@ -540,7 +648,13 @@ async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records
     let key = server.auth_key("alice", Default::default()).await;
     let mut a = server.connect(1).await;
     a.register(1, "laptop", Some(&key)).await;
-    let first = a.map_stream(1, "").await.next().await.unwrap();
+    let mut first = a.map_stream(1, "").await.next().await.unwrap();
+    // Apart from the reverse zones of the nodes' addresses, which the
+    // client answers itself.
+    let routes = first["DNSConfig"]["Routes"].as_object_mut().unwrap();
+    let before = routes.len();
+    routes.retain(|zone, resolvers| !(zone.ends_with(".arpa") && resolvers == &json!([])));
+    assert_eq!(before - routes.len(), 65);
     assert_eq!(
         first["DNSConfig"],
         json!({
@@ -554,6 +668,81 @@ async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records
             ],
         })
     );
+}
+
+#[tokio::test]
+async fn clients_follow_an_extra_records_file_as_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.json");
+    let record = |addr: &str| json!([{"name": "grafana.example.com", "type": "A", "value": addr}]);
+    std::fs::write(&path, record("100.64.0.9").to_string()).unwrap();
+    let server = server_with(&format!("[dns]\nextra_records_path = {path:?}")).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut stream = a.map_stream(1, "").await;
+    let sent = |addr: &str| json!([{"Name": "grafana.example.com", "Type": "A", "Value": addr}]);
+    let first = stream.next().await.unwrap();
+    assert_eq!(first["DNSConfig"]["ExtraRecords"], sent("100.64.0.9"));
+
+    // The file is rewritten: the open stream gets the new record.
+    std::fs::write(&path, record("100.64.0.10").to_string()).unwrap();
+    stream
+        .until("the changed record", |m| {
+            m["DNSConfig"]["ExtraRecords"] == sent("100.64.0.10")
+        })
+        .await;
+
+    // A file that cannot be used, or is gone, takes no record away.
+    let records = || server.state.tailnet.extra_records();
+    let kept = records();
+    for unusable in [Some("[{\"name\": \"grafana.exam"), Some(""), None] {
+        match unusable {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        tokio::time::sleep(crate::EXTRA_RECORDS_INTERVAL * 6).await;
+        assert_eq!(records(), kept, "{unusable:?}");
+    }
+
+    // Once it can be read again its records are used, an empty list too.
+    std::fs::write(&path, "[]").unwrap();
+    stream
+        .until("no records", |m| {
+            m["DNSConfig"].get("ExtraRecords").is_none()
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_extra_records_file_that_cannot_be_used_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.json");
+    let start = || async {
+        let config = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[dns]\nextra_records_path = {path:?}\n\
+             [derp]\nurls = []\n[store]\nbackend = \"memory\""
+        ))
+        .unwrap();
+        build_tailnet(&config).await.map(drop)
+    };
+    let err = start().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("reading dns.extra_records_path"),
+        "{err:#}"
+    );
+    std::fs::write(
+        &path,
+        r#"[{"name": "a.example.com", "type": "TXT", "value": "100.64.0.9"}]"#,
+    )
+    .unwrap();
+    let err = start().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("only answer A and AAAA"),
+        "{err:#}"
+    );
+    std::fs::write(&path, "[]").unwrap();
+    start().await.unwrap();
 }
 
 #[tokio::test]
@@ -639,7 +828,7 @@ async fn map_requests_are_bound_to_the_sessions_machine() {
     // Streaming for a node this machine does not own only yields an
     // expired self node, never the real map.
     let mut stream = mallory.map_stream(1, "").await;
-    let msg = stream.next().await.unwrap();
+    let msg = stream.raw().await.unwrap();
     assert_eq!(msg["Node"]["Expired"], true);
     assert!(
         msg.get("Peers").is_none() && msg["Node"].get("Addresses").is_none_or(|a| a == &json!([]))
@@ -677,6 +866,194 @@ async fn removed_peers_and_deleted_nodes_are_signalled() {
         .await;
     assert_eq!(last["Node"]["Key"], node_key(2));
     assert!(stream_b.next().await.is_none());
+}
+
+/// Responses of `stream` as the server sent them, up to and including
+/// the first that satisfies `pred`.
+async fn raw_until(
+    stream: &mut MapStream,
+    what: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> Vec<Value> {
+    let mut sent = Vec::new();
+    loop {
+        let response = stream.raw().await;
+        sent.push(response.unwrap_or_else(|| panic!("stream ended before: {what}")));
+        if sent.last().is_some_and(&pred) {
+            return sent;
+        }
+    }
+}
+
+/// The fields of `response` that tell a client something.
+fn fields(response: &Value) -> Vec<&str> {
+    let fields = response.as_object().unwrap().keys().map(String::as_str);
+    fields
+        .filter(|field| !["ControlTime", "Debug"].contains(field))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_open_stream_is_sent_only_what_changed() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "zstd").await;
+    // The first response is the whole map.
+    let first = stream_a.raw().await.unwrap();
+    for field in [
+        "Node",
+        "DERPMap",
+        "DNSConfig",
+        "PacketFilter",
+        "UserProfiles",
+        "Domain",
+    ] {
+        assert!(first.get(field).is_some(), "{field} missing: {first:#}");
+    }
+
+    // A node joins: it is sent whole, and nothing else is.
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let joined = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&joined), ["PeersChanged"], "{joined:#}");
+    assert_eq!(joined["PeersChanged"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        joined["PeersChanged"][0]["Name"],
+        "node-b.rustscale.internal."
+    );
+    assert_eq!(joined["PeersChanged"][0]["Online"], false);
+
+    // It connects, reporting where it can be reached: only those
+    // fields of it are sent.
+    let stream_b = b.map_stream(2, "zstd").await;
+    let sent = raw_until(&mut stream_a, "b online", |m| {
+        m["PeersChangedPatch"][0]["Online"] == true
+    })
+    .await;
+    let mut patched = std::collections::BTreeSet::new();
+    for response in &sent {
+        assert_eq!(fields(response), ["PeersChangedPatch"], "{response:#}");
+        assert_eq!(response["PeersChangedPatch"].as_array().unwrap().len(), 1);
+        let patch = response["PeersChangedPatch"][0].as_object().unwrap();
+        assert_eq!(patch["NodeID"], 2);
+        patched.extend(patch.keys().cloned());
+    }
+    let patched: Vec<&str> = patched.iter().map(String::as_str).collect();
+    assert_eq!(patched, ["DiscoKey", "Endpoints", "NodeID", "Online"]);
+    assert_eq!(
+        sent[0]["PeersChangedPatch"][0]["Endpoints"],
+        json!(["192.0.2.2:41641"])
+    );
+
+    // It disconnects.
+    drop(stream_b);
+    drop(b);
+    let offline = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&offline), ["PeersChangedPatch"], "{offline:#}");
+    assert_eq!(
+        offline["PeersChangedPatch"],
+        json!([{"NodeID": 2, "Online": false}])
+    );
+
+    // The policy changes: the filter is sent, and the peers are not.
+    let policy = r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:22"]}]}"#;
+    server.state.tailnet.set_policy(policy).await.unwrap();
+    let filtered = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&filtered), ["PacketFilter"], "{filtered:#}");
+
+    // The node is deleted.
+    assert!(server.state.tailnet.delete_node(NodeId(2)).await.unwrap());
+    let removed = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&removed), ["PeersRemoved"], "{removed:#}");
+    assert_eq!(removed["PeersRemoved"], json!([2]));
+}
+
+#[tokio::test]
+async fn a_change_a_patch_cannot_say_sends_the_peer_whole() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "").await;
+    stream_a.until("peer b", |m| m["Peers"][0]["ID"] == 2).await;
+
+    // The device is renamed: a patch has no field for a name.
+    let renamed = json!({
+        "Version": 130,
+        "NodeKey": node_key(2),
+        "OmitPeers": true,
+        "Hostinfo": {"Hostname": "renamed", "OS": "linux", "NetInfo": {"PreferredDERP": 7}},
+    });
+    assert_eq!(b.post("/machine/map", renamed).await.status(), 200);
+    let sent = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&sent), ["PeersChanged"], "{sent:#}");
+    assert_eq!(
+        sent["PeersChanged"][0]["Name"],
+        "renamed.rustscale.internal."
+    );
+    assert_eq!(sent["PeersChanged"][0]["ID"], 2);
+
+    // The device moves to another home relay: that is part of the
+    // Hostinfo a patch does not carry.
+    let moved = json!({
+        "Version": 130,
+        "NodeKey": node_key(2),
+        "OmitPeers": true,
+        "Hostinfo": {"Hostname": "renamed", "OS": "linux", "NetInfo": {"PreferredDERP": 9}},
+    });
+    assert_eq!(b.post("/machine/map", moved).await.status(), 200);
+    let sent = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&sent), ["PeersChanged"], "{sent:#}");
+    assert_eq!(sent["PeersChanged"][0]["HomeDERP"], 9);
+    assert_eq!(
+        sent["PeersChanged"][0]["Hostinfo"]["NetInfo"]["PreferredDERP"],
+        9
+    );
+}
+
+#[tokio::test]
+async fn clients_too_old_for_changes_are_sent_the_whole_map_again() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut old = a
+        .map_stream_as(1, "", super::MIN_VERSION_FOR_CHANGES - 1)
+        .await;
+    old.raw().await.unwrap();
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let sent = old.raw().await.unwrap();
+    assert!(sent.get("PeersChanged").is_none(), "{sent:#}");
+    assert_eq!(sent["Peers"][0]["ID"], 2);
+    assert_eq!(sent["Node"]["ID"], 1);
+    assert!(sent.get("DERPMap").is_some() && sent.get("DNSConfig").is_some());
+
+    // From the first version that understands every change, changes.
+    let mut c = server.connect(3).await;
+    c.register(3, "node-c", Some(&key)).await;
+    let mut new = c.map_stream_as(3, "", super::MIN_VERSION_FOR_CHANGES).await;
+    new.raw().await.unwrap();
+    assert!(server.state.tailnet.delete_node(NodeId(2)).await.unwrap());
+    let sent = raw_until(&mut new, "b removed", |m| m.get("PeersRemoved").is_some()).await;
+    let removed = sent.last().unwrap();
+    assert_eq!(fields(removed), ["PeersRemoved"], "{removed:#}");
 }
 
 #[tokio::test]
@@ -990,6 +1367,52 @@ fn a_provider_users_chosen_name_is_never_their_login_name() {
 }
 
 #[tokio::test]
+async fn a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut b = server.connect(2).await;
+    b.register(2, "web", Some(&web_key)).await;
+
+    let policy = |tests: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:web": ["alice@"]}},
+                "acls": [{{"action": "accept", "src": ["alice@"], "dst": ["tag:web:443"]}}],
+                "tests": {tests},
+            }}"#
+        )
+    };
+    let tailnet = &server.state.tailnet;
+    let holds = policy(r#"[{"src": "alice@", "accept": ["tag:web:443"], "deny": ["tag:web:22"]}]"#);
+    tailnet.set_policy(&holds).await.unwrap();
+
+    // The tests are decided against the devices registered above.
+    let fails = policy(r#"[{"src": "alice@", "accept": ["tag:web:22"]}]"#);
+    for refused in [
+        tailnet.check_policy(&fails).await.unwrap_err(),
+        tailnet.set_policy(&fails).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            refused.to_string(),
+            "invalid input: test(s) failed\nalice@: address \"tag:web:22\" (protocol \"tcp\"): want: Accept, \
+             got: Drop"
+        );
+    }
+    assert_eq!(tailnet.policy().await.unwrap(), Some(holds));
+}
+
+#[tokio::test]
 async fn a_policy_change_reaches_open_map_streams() {
     let server = server().await;
     let key = server.auth_key("alice", Default::default()).await;
@@ -1169,6 +1592,116 @@ async fn the_server_starts_when_a_derp_map_cannot_be_fetched() {
     client.register(1, "node-a", Some(&key)).await;
     let first = client.map_stream(1, "").await.next().await.unwrap();
     assert_eq!(first["DERPMap"]["Regions"], json!({}));
+}
+
+/// Tell the server, in a map request of its own, which routes `node`
+/// offers.
+async fn advertise(client: &mut NoiseClient, node: u8, routes: &[&str]) {
+    let res = client
+        .post(
+            "/machine/map",
+            json!({
+                "NodeKey": node_key(node),
+                "OmitPeers": true,
+                "Endpoints": [format!("192.0.2.{node}:41641")],
+                "Hostinfo": {"Hostname": format!("node-{node}"), "RoutableIPs": routes},
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+}
+
+#[tokio::test]
+async fn approved_routes_are_sent_as_allowed_ips_and_primary_routes() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let tailnet = &server.state.tailnet;
+
+    let mut router = server.connect(1).await;
+    router.register(1, "node-1", Some(&key)).await;
+    let mut router_stream = router.map_stream(1, "").await;
+    let mut client = server.connect(2).await;
+    client.register(2, "node-2", Some(&key)).await;
+    let mut client_stream = client.map_stream(2, "").await;
+
+    // Advertising alone changes what peers see of the Hostinfo, not
+    // where they send traffic.
+    advertise(&mut router, 1, &["10.1.0.0/16", "0.0.0.0/0", "::/0"]).await;
+    let seen = client_stream
+        .until("the advertisement", |m| {
+            m["Peers"][0]["Hostinfo"]["RoutableIPs"].is_array()
+        })
+        .await;
+    let addresses = json!(["100.64.0.1/32", "fd7a:115c:a1e0::1/128"]);
+    assert_eq!(seen["Peers"][0]["AllowedIPs"], addresses);
+    assert!(seen["Peers"][0].get("PrimaryRoutes").is_none());
+
+    // The subnet is approved: the peer and the router itself are told.
+    let subnet = ["10.1.0.0/16".parse().unwrap()];
+    tailnet
+        .set_approved_routes(NodeId(1), &subnet)
+        .await
+        .unwrap();
+    let with_subnet = json!(["100.64.0.1/32", "fd7a:115c:a1e0::1/128", "10.1.0.0/16"]);
+    let seen = client_stream
+        .until("the subnet route", |m| {
+            m["Peers"][0]["PrimaryRoutes"] == json!(["10.1.0.0/16"])
+        })
+        .await;
+    assert_eq!(seen["Peers"][0]["AllowedIPs"], with_subnet);
+    let own = router_stream
+        .until("its own subnet route", |m| {
+            m["Node"]["PrimaryRoutes"] == json!(["10.1.0.0/16"])
+        })
+        .await;
+    assert_eq!(own["Node"]["AllowedIPs"], with_subnet);
+    // Its addresses stay its own two.
+    assert_eq!(own["Node"]["Addresses"], addresses);
+
+    // Approved as an exit node too: the exit routes are allowed, and are
+    // never primary routes.
+    let all = ["10.1.0.0/16".parse().unwrap(), "0.0.0.0/0".parse().unwrap()];
+    tailnet.set_approved_routes(NodeId(1), &all).await.unwrap();
+    let seen = client_stream
+        .until("the exit routes", |m| {
+            m["Peers"][0]["AllowedIPs"]
+                .as_array()
+                .is_some_and(|ips| ips.len() == 5)
+        })
+        .await;
+    assert_eq!(
+        seen["Peers"][0]["AllowedIPs"],
+        json!([
+            "100.64.0.1/32",
+            "fd7a:115c:a1e0::1/128",
+            "0.0.0.0/0",
+            "10.1.0.0/16",
+            "::/0"
+        ])
+    );
+    assert_eq!(seen["Peers"][0]["PrimaryRoutes"], json!(["10.1.0.0/16"]));
+
+    // The router disconnects: nobody serves the subnet, but the exit
+    // node is still offered.
+    drop(router_stream);
+    drop(router);
+    let seen = client_stream
+        .until("the router offline", |m| m["Peers"][0]["Online"] == false)
+        .await;
+    assert_eq!(
+        seen["Peers"][0]["AllowedIPs"],
+        json!([
+            "100.64.0.1/32",
+            "fd7a:115c:a1e0::1/128",
+            "0.0.0.0/0",
+            "::/0"
+        ])
+    );
+    assert!(seen["Peers"][0].get("PrimaryRoutes").is_none());
 }
 
 #[test]
