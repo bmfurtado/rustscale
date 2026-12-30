@@ -1,0 +1,215 @@
+//! The API under `/api/v2`, called by Tailscale's own Go API client, and
+//! what it creates used by official Tailscale clients.
+//!
+//! Run with: cargo test -p rustscale-server -- --ignored
+
+// The clients relay through the server's own relay.
+#![cfg(feature = "derp-server")]
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rustscale_harness::{
+    ApiClient, EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, require_docker,
+};
+use serde_json::{Value, json};
+
+/// What a tailnet with Tailscale's Kubernetes operator has: the
+/// operator's tag owns the tag of the proxies it creates.
+const POLICY: &str = r#"{
+    "tagOwners": {
+        "tag:k8s-operator": [],
+        "tag:k8s": ["tag:k8s-operator"],
+        "tag:other": []
+    },
+    "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]
+}"#;
+
+fn join(server: &RustscaleProcess, node: &TailscaleNode, key: &str) {
+    let up = node
+        .up(&server.login_server(), key, Duration::from_secs(60))
+        .unwrap();
+    assert!(
+        up.success,
+        "{} failed to join: {}\nServer log:\n{}\nClient log:\n{}",
+        node.hostname(),
+        up.output,
+        server.logs(),
+        node.container().logs()
+    );
+}
+
+fn wait_until(what: &str, server: &RustscaleProcess, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting until {what}\nServer log:\n{}",
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn named<'a>(devices: &'a Value, hostname: &str) -> &'a Value {
+    let devices = devices.as_array().unwrap();
+    let found = devices.iter().find(|device| device["hostname"] == hostname);
+    found.unwrap_or_else(|| panic!("no device {hostname} in {devices:?}"))
+}
+
+/// The calls Tailscale's Kubernetes operator makes, through the library
+/// it makes them with: a token for its OAuth client, a pre-auth key for
+/// a proxy with the tag its own tag owns, and the proxy's device
+/// deleted at the end. In between, an official client joins with that
+/// key and is what the API says it is.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.set_policy(POLICY).unwrap();
+    server.create_user("alice").unwrap();
+    let alices_key = server.create_auth_key("alice", &[]).unwrap();
+
+    let scopes = ["auth_keys", "devices:core"];
+    let (id, secret) = server
+        .create_oauth_client(&scopes, &["tag:k8s-operator"])
+        .unwrap();
+    let api = ApiClient::new(server.port(), &id, &secret).unwrap();
+
+    // Only for the tags that are the client's to give.
+    for tags in [&["tag:other"][..], &["tag:k8s", "tag:other"], &[]] {
+        let mut args = vec!["create-key"];
+        args.extend_from_slice(tags);
+        let refused = api.call(&args).unwrap().unwrap_err();
+        assert_eq!(refused.status, 400, "{tags:?}: {refused:?}");
+    }
+    // Nothing was created; the administrator's key for alice is listed.
+    let ids = |keys: Value| -> Vec<Value> {
+        let keys = keys.as_array().unwrap();
+        keys.iter().map(|key| key["id"].clone()).collect()
+    };
+    let before = ids(api.ok(&["keys"]).unwrap());
+    assert_eq!(before.len(), 1, "{before:?}");
+    let key = api.ok(&["create-key", "tag:k8s"]).unwrap();
+    let key_id = key["id"].as_str().unwrap();
+    let key_text = key["key"].as_str().unwrap();
+    assert_eq!(key["description"], "harness");
+    assert_eq!(
+        key["capabilities"]["devices"]["create"]["tags"],
+        json!(["tag:k8s"])
+    );
+
+    // An official client joins with it, as a device of its tag and of
+    // no user, and reaches a user's device.
+    let proxy = TailscaleNode::start(&net, "proxy").unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    join(&server, &proxy, key_text);
+    join(&server, &laptop, &alices_key);
+    proxy
+        .wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let status = proxy.status().unwrap();
+    assert_eq!(status["Self"]["Tags"], json!(["tag:k8s"]), "{status:#}");
+    let out = laptop
+        .ping(&proxy.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+    let nodes = server.nodes().unwrap();
+    let listed = nodes.iter().find(|n| n["hostname"] == "proxy").unwrap();
+    assert_eq!(listed["user"], Value::Null, "{listed}");
+
+    // The key was for one device.
+    let spent = api.ok(&["get-key", key_id]).unwrap();
+    assert_eq!(spent["invalid"], true, "{spent}");
+    assert_eq!(spent["key"], "", "a key is shown once: {spent}");
+    let second = TailscaleNode::start(&net, "second").unwrap();
+    let up = second
+        .up(&server.login_server(), key_text, Duration::from_secs(60))
+        .unwrap();
+    assert!(!up.success, "{}", up.output);
+
+    // The devices, as Tailscale's client reads them.
+    let devices = api.ok(&["devices"]).unwrap();
+    assert_eq!(devices.as_array().unwrap().len(), 2, "{devices}");
+    let device = named(&devices, "proxy");
+    let device_id = device["nodeId"].as_str().unwrap().to_owned();
+    assert_eq!(device["id"], device["nodeId"]);
+    assert_eq!(device["name"], "proxy.rustscale.internal");
+    assert_eq!(device["tags"], json!(["tag:k8s"]));
+    assert_eq!(device["user"], "tagged-devices");
+    assert_eq!(device["authorized"], true);
+    assert_eq!(device["connectedToControl"], true);
+    assert_eq!(device["os"], "linux");
+    assert_eq!(device["addresses"][0], proxy.ipv4().unwrap());
+    assert_eq!(
+        device["nodeKey"], status["Self"]["PublicKey"],
+        "{device} {status:#}"
+    );
+    let version = device["clientVersion"].as_str().unwrap();
+    assert!(!version.is_empty(), "{device}");
+    assert_eq!(named(&devices, "laptop")["user"], "alice");
+    assert_eq!(named(&devices, "laptop")["tags"], Value::Null);
+    assert_eq!(&api.ok(&["device", &device_id]).unwrap(), device);
+
+    // Tags: what the client holds or owns, and the device is told.
+    let refused = api.call(&["set-tags", &device_id, "tag:other"]).unwrap();
+    assert_eq!(refused.unwrap_err().status, 400);
+    api.ok(&["set-tags", &device_id, "tag:k8s-operator"])
+        .unwrap();
+    wait_until("the device has its new tag", &server, || {
+        proxy.status().unwrap()["Self"]["Tags"] == json!(["tag:k8s-operator"])
+    });
+
+    // A token asked for with less than the client's scopes does less,
+    // and another client's secret gets no token at all.
+    let reading = api.clone().with_scopes(&["devices:core:read"]);
+    assert_eq!(
+        reading.ok(&["devices"]).unwrap().as_array().unwrap().len(),
+        2
+    );
+    for args in [
+        &["delete-device", device_id.as_str()][..],
+        &["set-tags", &device_id, "tag:k8s"],
+        &["keys"],
+        &["create-key", "tag:k8s"],
+    ] {
+        let refused = reading.call(args).unwrap().unwrap_err();
+        assert_eq!(refused.status, 403, "{args:?}: {refused:?}");
+    }
+    let more = api.clone().with_scopes(&["all"]);
+    assert!(more.call(&["devices"]).is_err());
+    let (other_id, _) = server.create_oauth_client(&["all:read"], &[]).unwrap();
+    let wrong = ApiClient::new(server.port(), &other_id, &secret).unwrap();
+    assert!(wrong.call(&["devices"]).is_err());
+    let none = ApiClient::new(server.port(), &id, "tskey-client-nonsense").unwrap();
+    assert!(none.call(&["devices"]).is_err());
+
+    // Deleted through the API, the device is gone for its peers too.
+    api.ok(&["delete-device", &device_id]).unwrap();
+    wait_until("the laptop no longer sees the proxy", &server, || {
+        let status = laptop.status().unwrap();
+        status["Peer"]
+            .as_object()
+            .is_none_or(|peers| peers.is_empty())
+    });
+    let nodes = server.nodes().unwrap();
+    let names: Vec<_> = nodes.iter().map(|n| n["hostname"].clone()).collect();
+    assert_eq!(names, ["laptop"]);
+    for args in [
+        &["device", device_id.as_str()][..],
+        &["delete-device", &device_id],
+    ] {
+        let refused = api.call(args).unwrap().unwrap_err();
+        assert_eq!(refused.status, 404, "{args:?}: {refused:?}");
+    }
+
+    api.ok(&["delete-key", key_id]).unwrap();
+    assert_eq!(ids(api.ok(&["keys"]).unwrap()), before);
+    let refused = api.call(&["get-key", key_id]).unwrap().unwrap_err();
+    assert_eq!(refused.status, 404);
+}

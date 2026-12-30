@@ -52,7 +52,18 @@ rustscale -c config.toml users set-role alice admin
 tailscale set --advertise-routes=10.0.0.0/24 --advertise-exit-node
 rustscale -c config.toml nodes list-routes
 rustscale -c config.toml nodes approve-routes --identifier 1 --routes 10.0.0.0/24,0.0.0.0/0
+
+# credentials for a program that calls Tailscale's API, such as its
+# Kubernetes operator: point the program at <server_url>
+rustscale -c config.toml oauth-clients create \
+    --scope auth_keys --scope devices:core --tag tag:k8s-operator
 ```
+
+Programs written for [Tailscale's API](https://tailscale.com/api) call
+rustscale at `<server_url>/api/v2`. The first endpoints are there: OAuth
+tokens, pre-auth keys, and listing, tagging and deleting devices. See
+[docs/decisions/0017-api-v2.md](docs/decisions/0017-api-v2.md) for who
+may call what.
 
 The policy file is in [Tailscale's format](https://tailscale.com/kb/1337/policy-syntax).
 A user is written with an `@`: `alice@example.com`, or `alice@` for the

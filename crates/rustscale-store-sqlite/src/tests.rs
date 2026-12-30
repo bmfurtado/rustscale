@@ -74,6 +74,11 @@ async fn tagged_nodes_and_keys_need_no_user() {
 }
 
 #[tokio::test]
+async fn oauth_clients_take_their_tokens_and_keys_with_them() {
+    suite::oauth_clients_take_their_tokens_and_keys_with_them(&store()).await;
+}
+
+#[tokio::test]
 async fn a_machine_can_hold_several_nodes() {
     suite::a_machine_can_hold_several_nodes(&store()).await;
 }

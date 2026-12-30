@@ -23,6 +23,10 @@ pub struct NodeId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AuthKeyId(pub u64);
 
+/// Stable numeric id of an OAuth client, assigned by the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OAuthClientId(pub u64);
+
 /// A person (or service identity) that owns nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
@@ -129,11 +133,13 @@ impl std::str::FromStr for Role {
 
 /// Who is asking for something to be done: the administrator of the
 /// server, who reaches it through the admin socket and may do anything
-/// an Owner may, or a user, judged by their role and by the policy.
+/// an Owner may, a user, judged by their role and by the policy, or an
+/// OAuth client of the API, judged by the scopes and tags it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Actor {
     Admin,
     User(UserId),
+    OAuthClient(OAuthClientId),
 }
 
 impl User {
@@ -335,6 +341,47 @@ pub struct AuthKey {
     pub tags: BTreeSet<String>,
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
+    /// What its creator wrote about the key, for people to read.
+    #[serde(default)]
+    pub description: String,
+}
+
+/// A credential of the API that stands for a program, not a person: it
+/// trades its secret for short-lived access tokens. It belongs to no
+/// user, and neither do the pre-auth keys it creates or the nodes they
+/// join. The secret part is only ever kept hashed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthClient {
+    pub id: OAuthClientId,
+    /// The client id, as the program presents it: public, unique, and
+    /// the lookup part of the secret.
+    pub client_id: String,
+    /// SHA-256 of the secret part.
+    pub secret_hash: [u8; 32],
+    /// What the client may ask of the API, by Tailscale's scope names.
+    pub scopes: BTreeSet<String>,
+    /// The tags the client holds. It may hand out these and the tags
+    /// the policy lets one of them own.
+    pub tags: BTreeSet<String>,
+    pub description: String,
+    pub created_at: SystemTime,
+}
+
+/// An access token of the API as stored: what an OAuth client was given
+/// in exchange for its secret. The secret part is only ever kept hashed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiToken {
+    /// Public, unique lookup part of the token (not secret).
+    pub prefix: String,
+    /// SHA-256 of the secret part.
+    pub secret_hash: [u8; 32],
+    pub client: OAuthClientId,
+    /// The scopes the token carries: the client's, or fewer.
+    pub scopes: BTreeSet<String>,
+    /// The tags the token carries: the client's, or fewer.
+    pub tags: BTreeSet<String>,
+    pub created_at: SystemTime,
+    pub expires_at: SystemTime,
 }
 
 #[cfg(test)]

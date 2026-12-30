@@ -41,9 +41,9 @@ pub use context::{Ctx, RequestId, StateCtx};
 pub use derp::{DerpSource, StaticDerpSource};
 pub use error::{PluginError, PluginResult};
 pub use exit_node::{ExitNodeProvider, ExternalExitNode};
-pub use policy::{PolicyEngine, RouterRoutes, TailnetView, tags_not_permitted};
+pub use policy::{PolicyEngine, RouterRoutes, TagGiver, TailnetView, tags_not_permitted};
 pub use posture::{PostureProvider, PostureValue};
 pub use store::{
-    LocalProfile, NewAuthKey, NewNode, NewWebSession, SshCheckProof, Store, Transaction,
-    WebSession, WebSessionId,
+    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, SshCheckProof, Store,
+    Transaction, WebSession, WebSessionId,
 };
