@@ -88,6 +88,8 @@ pub struct CoreConfig {
     /// Whether clients may upload their logs to Tailscale's log server.
     /// Clients do so unless the control server tells them not to.
     pub client_log_upload: bool,
+    /// Whether nodes may send files to each other (Taildrop).
+    pub taildrop: bool,
     /// How long an operation may take from its start to the point where
     /// it commits. One that takes longer is abandoned, which undoes what
     /// it wrote, so that a stuck operation cannot keep the store's
@@ -124,6 +126,7 @@ impl Default for CoreConfig {
             magic_dns: true,
             dns: DnsSettings::default(),
             client_log_upload: false,
+            taildrop: true,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
             ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
         }
@@ -138,8 +141,13 @@ pub enum CoreError {
     AddressesExhausted,
     #[error("no registration is waiting under that id; it may have expired or been completed")]
     NoSuchRegistration,
-    #[error("that node key belongs to another machine")]
+    #[error("that node key belongs to another node")]
     NodeKeyInUse,
+    #[error(
+        "this machine has nodes of several users, and a tagged key cannot tell which of them \
+         to take over; remove all but one of them first"
+    )]
+    AmbiguousMachine,
     /// Nothing the operation wrote to the store is kept. A login that
     /// was waiting on it is over, as after any failed completion: the
     /// client asks again and is handed a new login URL.
@@ -201,6 +209,40 @@ async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
     tx.bump_generation().await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Which of the nodes a machine has, if any, a registration with `grant`
+/// renews. Any other registration makes the machine a new node.
+///
+/// A machine has a node for each user who logged in on it, as with
+/// Tailscale's fast user switching, and at most one tagged node, which
+/// belongs to its tags whoever put it there:
+///
+/// - A grant for a user renews that user's node. Failing that it takes
+///   back the tagged node, if this user is the one who tagged it. Someone
+///   else logging in gets a node of their own and the others stay as
+///   they are, each with its own addresses.
+/// - A grant with tags renews the tagged node. Failing that it takes
+///   over the node of the one user who has one there; with nodes of
+///   several users it cannot know which, and is refused.
+fn node_for_grant<'a>(on_machine: &'a [Node], grant: &Grant) -> CoreResult<Option<&'a Node>> {
+    let tagged = on_machine.iter().find(|node| !node.tags.is_empty());
+    let of_users: Vec<&Node> = on_machine
+        .iter()
+        .filter(|node| node.tags.is_empty())
+        .collect();
+    if grant.tags.is_empty() {
+        let own = of_users.iter().find(|node| node.user == grant.user);
+        return Ok(own
+            .copied()
+            .or(tagged.filter(|node| node.user == grant.user)));
+    }
+    match (tagged, of_users.as_slice()) {
+        (Some(tagged), _) => Ok(Some(tagged)),
+        (None, []) => Ok(None),
+        (None, [only]) => Ok(Some(only)),
+        (None, _) => Err(CoreError::AmbiguousMachine),
+    }
 }
 
 /// How the steps of a registration ended.
@@ -536,9 +578,11 @@ impl Tailnet {
         // new node key, whether or not it names the one it had: that is
         // how `tailscale up --force-reauth` arrives, and what it asks
         // for is a new login.
+        // A machine may hold a node for each user who logged in on it;
+        // the node key says which of them is coming back.
         if input.auth_key.is_none()
-            && let Some(mut node) = state.node_by_machine_key(&input.machine_key).await?
-            && node.node_key == input.node_key
+            && let Some(mut node) = state.node_by_node_key(&input.node_key).await?
+            && node.machine_key == input.machine_key
             && !key_expired(&node, ctx.now())
         {
             if input.hostinfo.is_some() {
@@ -583,7 +627,7 @@ impl Tailnet {
             Err(e) => return Err(e),
         }
 
-        let node = self
+        let admitted = self
             .admit(
                 ctx,
                 state,
@@ -594,7 +638,15 @@ impl Tailnet {
                 grant,
                 None,
             )
-            .await?;
+            .await;
+        let node = match admitted {
+            Ok(node) => node,
+            // For the user to see and act on, like a refused credential.
+            Err(e @ (CoreError::NodeKeyInUse | CoreError::AmbiguousMachine)) => {
+                return refused(e.to_string());
+            }
+            Err(e) => return Err(e),
+        };
         let user = user_of(state, &node).await?;
         Ok(Registered::Node {
             node: Box::new(node),
@@ -692,9 +744,10 @@ impl Tailnet {
         self.notify_changed();
     }
 
-    /// Create the node for a machine, or hand an existing machine's node
-    /// to the granted user, keeping its id and addresses. `store` is the
-    /// caller's transaction.
+    /// Create a node for a machine, or renew the node the machine
+    /// already has for whom the grant is for (see [`node_for_grant`]),
+    /// keeping its id, name and addresses. `store` is the caller's
+    /// transaction.
     ///
     /// `key_expiry` is when whoever vouched for the node wants its key
     /// to expire, if they said; otherwise the configured lifetime
@@ -712,9 +765,16 @@ impl Tailnet {
         grant: Grant,
         key_expiry: Option<SystemTime>,
     ) -> CoreResult<Node> {
-        // Checked again here, in the transaction: a waiting registration
-        // can change its node key until the moment it is completed.
-        if node_key_in_use(store, &node_key, &machine_key).await? {
+        let on_machine = store.nodes_by_machine_key(&machine_key).await?;
+        let existing = node_for_grant(&on_machine, &grant)?.cloned();
+        // A node key names one node. Checked here, in the transaction: a
+        // waiting registration can change its node key until the moment
+        // it is completed. The key may be the one the node already has,
+        // but not that of another machine's node, nor that of a node
+        // another user has on this machine.
+        if let Some(holder) = store.node_by_node_key(&node_key).await?
+            && Some(holder.id) != existing.as_ref().map(|node| node.id)
+        {
             return Err(CoreError::NodeKeyInUse);
         }
         let key_expiry = if grant.tags.is_empty() {
@@ -726,10 +786,8 @@ impl Tailnet {
         };
         let hostname = dns::sanitize_hostname(hostname);
         let taken = store.list_nodes().await?;
-        let node = match store.node_by_machine_key(&machine_key).await? {
+        let node = match existing {
             Some(mut node) => {
-                // TODO(#26): Headscale creates a second node when the
-                // login is for a different user than the node's owner.
                 node.given_name =
                     dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
                 // Routes were approved for the node as it was: under

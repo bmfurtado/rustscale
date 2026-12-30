@@ -86,7 +86,7 @@ fn two_nodes_register_with_preauth_key_and_ping() {
 fn nodes_with_randomly_allocated_addresses_reach_each_other() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
         "{}\n[prefixes]\nv4 = \"100.72.0.0/16\"\nallocation = \"random\"\n",
@@ -234,9 +234,9 @@ fn invalid_and_spent_keys_are_rejected() {
 }
 
 /// A server that removes ephemeral nodes after `timeout` of inactivity.
-fn setup_with_ephemeral_timeout(timeout: &str) -> (Network, DerpRelay, RustscaleProcess) {
+fn setup_with_ephemeral_timeout(timeout: &str) -> (Network, EmbeddedRelay, RustscaleProcess) {
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
         "{}\n[node.ephemeral]\ninactivity_timeout = \"{timeout}\"\n",
@@ -1227,7 +1227,7 @@ fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
 fn clients_answer_records_from_a_file_and_follow_its_changes() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records.json");
     let write = |addr: &str| {
@@ -1271,7 +1271,7 @@ fn clients_answer_records_from_a_file_and_follow_its_changes() {
 fn clients_report_the_same_records_from_a_file_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     // One file for both servers, with keys in the case Headscale's
     // documentation uses, in the case a Go program writes, and with a
     // key neither server knows.
@@ -2474,6 +2474,119 @@ fn nodes_joined_with_a_key_expire_unless_tagged_as_on_headscale() {
     );
 }
 
+/// Two people use one machine: the second logs in beside the first, and
+/// the first switches back. Returns what could be observed.
+fn two_accounts_on_one_machine(
+    net: &Network,
+    login_server: &str,
+    approve: &dyn Fn(&str, &str),
+    nodes: &dyn Fn() -> Vec<Listed>,
+    logs: &dyn Fn() -> String,
+) -> serde_json::Value {
+    // A client that redials within two minutes of its last dial insists
+    // on HTTPS on port 443, which the test servers do not offer.
+    let let_redial = || std::thread::sleep(Duration::from_secs(125));
+    let a = TailscaleNode::start(net, "node-a").unwrap();
+    let running = || {
+        a.wait_running(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    };
+    let url = a
+        .start_login(login_server, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    approve("alice", &url);
+    running();
+    let alices_address = a.ipv4().unwrap();
+    let alices = nodes();
+
+    let_redial();
+    let url = a
+        .start_login_as_another_account(login_server, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    approve("bob", &url);
+    running();
+    let bobs_address = a.ipv4().unwrap();
+    let account_after_second_login = a.account().unwrap().0;
+    let both = nodes();
+
+    let_redial();
+    a.switch_account("alice").unwrap();
+    running();
+    let after_switch = nodes();
+    let ids = |listed: &[Listed]| listed.iter().map(|node| node.id).collect::<Vec<_>>();
+    let addresses = |listed: &[Listed]| {
+        let mut all: Vec<_> = listed.iter().map(|node| node.ipv4.clone()).collect();
+        all.sort();
+        all
+    };
+    let mut expected = vec![alices_address.clone(), bobs_address.clone()];
+    expected.sort();
+    serde_json::json!({
+        "nodes after each step": (alices.len(), both.len(), after_switch.len()),
+        "the first node is kept": ids(&both).contains(&alices[0].id),
+        "each has an address of its own": bobs_address != alices_address,
+        "the server lists both addresses": addresses(&both) == expected,
+        "account after the second login": account_after_second_login,
+        "account after switching back": a.account().unwrap().0,
+        "address after switching back is the first": a.ipv4().unwrap() == alices_address,
+        "nodes are the same after switching back": ids(&after_switch) == ids(&both),
+        "any expired": after_switch.iter().any(|node| node.expired),
+    })
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn another_user_on_the_same_machine_gets_a_second_node_as_on_headscale() {
+    require_docker!();
+    let ours = std::thread::spawn(|| {
+        // No expiry, as Headscale has by default.
+        let net = Network::create().unwrap();
+        let relay = EmbeddedRelay::new().unwrap();
+        let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+        let config = format!("[node]\nexpiry = \"0\"\n{}", relay.rustscale_config());
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        server.create_user("bob").unwrap();
+        two_accounts_on_one_machine(
+            &net,
+            &server.login_server(),
+            &|user, url| {
+                server.register_node(user, url).unwrap();
+            },
+            &|| rustscale_nodes(&server),
+            &|| server.logs(),
+        )
+    });
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    hs.create_user("alice").unwrap();
+    hs.create_user("bob").unwrap();
+    let theirs = two_accounts_on_one_machine(
+        &net,
+        &hs.login_server(),
+        &|user, url| hs.register_node(user, url).unwrap(),
+        &|| headscale_nodes(&hs),
+        &|| hs.logs(),
+    );
+    let ours = ours.join().unwrap();
+    assert_eq!(ours, theirs);
+    assert_eq!(
+        ours,
+        serde_json::json!({
+            "nodes after each step": [1, 2, 2],
+            "the first node is kept": true,
+            "each has an address of its own": true,
+            "the server lists both addresses": true,
+            "account after the second login": "bob",
+            "account after switching back": "alice",
+            "address after switching back is the first": true,
+            "nodes are the same after switching back": true,
+            "any expired": false,
+        })
+    );
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn a_client_is_told_only_of_the_routes_the_policy_lets_it_use() {
@@ -2637,4 +2750,186 @@ fn a_grant_sends_its_sources_through_the_routers_it_names() {
     assert!(seen["PrimaryRoutes"].is_null(), "{seen:#}");
     bob.read_greeting(&host_ip, host.port(), Duration::from_secs(5))
         .unwrap();
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_node_sends_files_to_its_users_other_nodes_with_taildrop() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    // No policy is set, so nothing has to define the tag.
+    let tagged = server
+        .create_auth_key("alice", &["--reusable", "--tag", "tag:web"])
+        .unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    let c = TailscaleNode::start(&net, "node-c").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    let web2 = TailscaleNode::start(&net, "web2").unwrap();
+    join(&server, &a, &alice);
+    join(&server, &b, &alice);
+    join(&server, &c, &bob);
+    join(&server, &web, &tagged);
+    join(&server, &web2, &tagged);
+    for node in [&a, &b, &web, &web2] {
+        node.wait_for_peers(4, Duration::from_secs(30)).unwrap();
+    }
+
+    // Files go to the same user's nodes only, as on Tailscale.
+    assert_eq!(a.file_targets().unwrap(), ["node-b"]);
+    assert_eq!(c.file_targets().unwrap(), [""; 0]);
+    // A tagged node is nobody's own: not the user's who registered it,
+    // and not another tagged node's.
+    let refused = web.file_targets().unwrap_err().to_string();
+    assert!(refused.contains("file sharing not enabled"), "{refused}");
+    let refused = a.send_file("hello.txt", "hello", "web").unwrap_err();
+    assert!(
+        refused.to_string().contains("can't send to web"),
+        "{refused}"
+    );
+    let refused = web.send_file("hello.txt", "hello", "node-a").unwrap_err();
+    assert!(
+        refused.to_string().contains("can't send to node-a"),
+        "{refused}"
+    );
+    let refused = web.send_file("hello.txt", "hello", "web2").unwrap_err();
+    assert!(
+        refused.to_string().contains("can't send to web2"),
+        "{refused}"
+    );
+
+    a.send_file("hello.txt", "hello from node-a", "node-b")
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(b.receive_file("hello.txt").unwrap(), "hello from node-a");
+    let refused = a.send_file("hello.txt", "hello", "node-c").unwrap_err();
+    assert!(
+        refused.to_string().contains("can't send to node-c"),
+        "{refused}"
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn with_taildrop_turned_off_no_node_can_send_files() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let config = format!("[taildrop]\nenabled = false\n{}", relay.rustscale_config());
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    let refused = a.file_targets().unwrap_err().to_string();
+    assert!(refused.contains("file sharing not enabled"), "{refused}");
+    let refused = a
+        .send_file("hello.txt", "hello", "node-b")
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("can't send to node-b"), "{refused}");
+}
+
+/// What Taildrop looks like to the clients of a server: two nodes of one
+/// user and one of another join, and each of the three reports whom it
+/// may send files to; then the first sends its user's other node a file.
+fn taildrop_as_clients_see_it(
+    net: &Network,
+    login_server: &str,
+    alice: &str,
+    bob: &str,
+) -> (Vec<Vec<String>>, String) {
+    let nodes: Vec<TailscaleNode> = ["node-a", "node-b", "node-c"]
+        .iter()
+        .map(|name| TailscaleNode::start(net, name).unwrap())
+        .collect();
+    for (node, key) in nodes.iter().zip([alice, alice, bob]) {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+    }
+    for node in &nodes {
+        node.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    }
+    let targets = nodes.iter().map(|n| n.file_targets().unwrap()).collect();
+    nodes[0].send_file("hello.txt", "hello", "node-b").unwrap();
+    (targets, nodes[1].receive_file("hello.txt").unwrap())
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn taildrop_looks_the_same_to_clients_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let ours = taildrop_as_clients_see_it(&net, &server.login_server(), &alice, &bob);
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let alice = hs
+        .create_auth_key(hs.create_user("alice").unwrap())
+        .unwrap();
+    let bob = hs.create_auth_key(hs.create_user("bob").unwrap()).unwrap();
+    let theirs = taildrop_as_clients_see_it(&net, &hs.login_server(), &alice, &bob);
+
+    assert_eq!(ours, theirs);
+    let only = |name: &str| vec![name.to_owned()];
+    assert_eq!(ours.0, [only("node-b"), only("node-a"), Vec::new()]);
+    assert_eq!(ours.1, "hello");
+}
+
+/// The account a tagged node reports for itself, and the accounts its
+/// user's laptop shows its peers under, after both join a server.
+fn accounts_with_a_tagged_node(
+    net: &Network,
+    login_server: &str,
+    user_key: &str,
+    tagged_key: &str,
+) -> ((String, String), std::collections::BTreeMap<String, String>) {
+    let laptop = TailscaleNode::start(net, "laptop").unwrap();
+    let web = TailscaleNode::start(net, "web").unwrap();
+    for (node, key) in [(&laptop, user_key), (&web, tagged_key)] {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+    }
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    (web.account().unwrap(), laptop.peer_accounts().unwrap())
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged);
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let alice = hs.create_auth_key(user).unwrap();
+    let tagged = hs.create_tagged_auth_key(user, &["tag:web"]).unwrap();
+    let theirs = accounts_with_a_tagged_node(&net, &hs.login_server(), &alice, &tagged);
+
+    assert_eq!(ours, theirs);
+    // Not alice, whose key registered it.
+    let (web, as_laptop_sees) = ours;
+    assert_eq!(web.0, "tagged-devices");
+    assert_eq!(as_laptop_sees["web"], "tagged-devices");
 }

@@ -155,6 +155,7 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
         magic_dns: config.dns.magic_dns,
         dns: config.dns.settings()?,
         client_log_upload: config.logtail.enabled,
+        taildrop: config.taildrop.enabled,
         operation_timeout: config.operation_timeout,
         ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
     };

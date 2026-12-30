@@ -84,9 +84,6 @@ with `rustscale nodes register`.
   `rustscale nodes expire`, is no longer listed to its peers. Headscale
   goes on listing it, marked expired, and leaves it to the peers not to
   talk to it ([#80](https://github.com/bmfurtado/rustscale/issues/80)).
-- Logging in as another user on a machine that already has a node moves
-  the node to that user instead of creating a second node
-  ([#26](https://github.com/bmfurtado/rustscale/issues/26)).
 
 ## How it is checked
 

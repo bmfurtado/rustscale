@@ -54,8 +54,13 @@ async fn node_fields_round_trip() {
 }
 
 #[tokio::test]
-async fn node_creation_validates_user_and_machine_key() {
-    suite::node_creation_validates_user_and_machine_key(&store()).await;
+async fn node_creation_validates_user_and_name() {
+    suite::node_creation_validates_user_and_name(&store()).await;
+}
+
+#[tokio::test]
+async fn a_machine_can_hold_several_nodes() {
+    suite::a_machine_can_hold_several_nodes(&store()).await;
 }
 
 #[tokio::test]
