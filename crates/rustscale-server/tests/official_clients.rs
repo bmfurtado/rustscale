@@ -4893,6 +4893,11 @@ fn taildrive_as_clients_see_it(
         attempt("reads what was written", "GET", &file, "");
         attempt("reads a share not given", "GET", "private/diary.txt", "");
     }
+    // Bob's device has no `drive:share` attribute: its client refuses
+    // to share a folder at all.
+    let shared = guest.share_folder("mine", "/srv/mine", "note.txt", "bobs");
+    let came_to = if shared.is_ok() { "shared" } else { "refused" };
+    seen.insert("bob shares a folder".to_owned(), came_to.to_owned());
     seen
 }
 
@@ -4935,6 +4940,7 @@ fn folders_shared_with_taildrive_are_read_and_written_as_the_policy_grants() {
         ("bob writes a file", "403"),
         ("bob reads what was written", "404"),
         ("bob reads a share not given", "404"),
+        ("bob shares a folder", "refused"),
     ];
     let expected = expected
         .iter()
@@ -4994,10 +5000,13 @@ fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
     // The device between them offers to relay, but no grant lets the
     // two use it: they keep talking through the server's relay.
     between.set(&["--relay-server-port=40000"]).unwrap();
+    // Both pairs talk from here on, so each has had the same time to
+    // find the relay when the paths are compared further down.
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let path = path();
-        assert!(through_the_server(&path), "without a grant: {path}");
+        let (alices, bobs) = (path(), bobs_path());
+        assert!(through_the_server(&alices), "without a grant: {alices}");
+        assert!(through_the_server(&bobs), "without a grant: {bobs}");
         std::thread::sleep(Duration::from_secs(2));
     }
 
@@ -5005,6 +5014,7 @@ fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
     let grant =
         r#"{"src": ["alice@"], "dst": ["tag:relay"], "app": {"tailscale.com/cap/relay": []}}"#;
     server.set_policy(&policy(grant)).unwrap();
+    let granted = Instant::now();
     eventually(&server, Duration::from_secs(60), || {
         let path = path();
         path.starts_with("peer-relay(")
@@ -5013,13 +5023,16 @@ fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
     });
     // The path is the relay's address on the network the two share with
     // it, at the port it was told to use.
+    let took = granted.elapsed();
     let relayed = path();
     assert!(relayed.contains(":40000:vni:"), "{relayed}");
 
     // The grant is alice's alone. Bob's two devices, placed as hers
     // are, stay on the server's relay while hers use the peer. (One
     // granted device is enough for a pair: it asks the relay for both.)
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Bob's are watched for as long again as alice's took to move, and
+    // then some.
+    let deadline = Instant::now() + took + Duration::from_secs(20);
     while Instant::now() < deadline {
         let (bobs, alices) = (bobs_path(), path());
         assert!(through_the_server(&bobs), "bob has no grant: {bobs}");

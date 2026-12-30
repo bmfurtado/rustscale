@@ -1052,7 +1052,7 @@ tests = [
 id = "policy.taildrive"
 area = "policy"
 source = "headscale"
-description = "Taildrive: folders a device shares are read and written by the devices a `tailscale.com/cap/drive` grant names, with the access it gives, under the `drive:share` and `drive:access` node attributes"
+description = "Taildrive: folders a device shares are read and written by the devices a `tailscale.com/cap/drive` grant names, with the access it gives, and only a device with the `drive:share` node attribute shares; what `drive:access` changes on the reading device is not exercised"
 status = "partial"
 tests = [
     "rustscale-server::folders_shared_with_taildrive_are_read_and_written_as_the_policy_grants",
