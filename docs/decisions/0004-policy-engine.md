@@ -199,7 +199,9 @@ keeps the user as the one who tagged it and its key does not expire.
   the server keeps (32, of 128 characters) is refused whoever approves
   it, so that nobody confirms tags other than those asked for.
 - The login and approval pages show the tags a device asks for, since
-  confirming gives them.
+  confirming gives them. A device that asks again with other tags
+  starts a new registration with a new login URL, and the earlier one is
+  gone: a confirmation gives the tags that were on the page or nothing.
 - A login that asks for tags never touches another user's node on the
   same machine (decision 0015). It renews the tagged node this user put
   there, or tags this user's own node, or makes a new one. Where someone

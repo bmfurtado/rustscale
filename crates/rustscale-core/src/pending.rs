@@ -118,7 +118,10 @@ impl Pending {
     /// Remember a registration. A machine that already has one waiting
     /// gets that one back, with what it now reports: one machine key holds
     /// one slot however often it asks, and a login URL it was given
-    /// earlier keeps working. `None` when too many machines are waiting.
+    /// earlier keeps working. Unless it now asks for other tags: those
+    /// replace the earlier registration with a new one, so that nobody
+    /// confirms tags other than the ones they were shown. `None` when too
+    /// many machines are waiting.
     pub fn insert(&self, input: &RegisterInput) -> PluginResult<Option<RegistrationId>> {
         let os = input
             .hostinfo
@@ -143,12 +146,22 @@ impl Pending {
         let id = RegistrationId::from_bytes(bytes);
 
         let mut entries = self.lock();
-        if let Some((id, entry)) = entries
+        if let Some((held, entry)) = entries
             .iter_mut()
             .find(|(_, e)| e.registration.machine_key == input.machine_key)
         {
-            entry.registration = registration;
-            return Ok(Some(id.clone()));
+            let same_tags = entry.registration.request_tags == registration.request_tags
+                && entry.registration.request_tags_cut == registration.request_tags_cut;
+            if same_tags {
+                entry.registration = registration;
+                return Ok(Some(held.clone()));
+            }
+            // Someone may be looking at the tags the earlier request
+            // asked for, about to confirm them. Other tags are another
+            // registration with another login URL: the earlier one is
+            // gone, so confirming it gives nothing.
+            let held = held.clone();
+            entries.remove(&held);
         }
         if entries.len() >= MAX_PENDING {
             return Ok(None);

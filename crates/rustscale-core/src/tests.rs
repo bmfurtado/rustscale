@@ -665,6 +665,59 @@ fn requested_tags_are_read_from_hostinfo_and_marked_when_not_kept_whole() {
 }
 
 #[tokio::test]
+async fn tags_changed_after_they_were_shown_cannot_be_confirmed() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let alice = store.list_users().await.unwrap()[0].id;
+
+    // Alice is shown a device that asks for no tags. Before she
+    // confirms, the same machine asks for one she happens to own.
+    let shown = pending(net.register(input(1, 1, None)).await.unwrap());
+    assert!(
+        net.pending_registration(&shown)
+            .unwrap()
+            .request_tags
+            .is_empty()
+    );
+    let changed = pending(
+        net.register(asking_for(&["tag:prod"], 1, 1, None))
+            .await
+            .unwrap(),
+    );
+    assert_ne!(changed, shown);
+    // What she was shown is gone, so her confirmation gives nothing.
+    assert!(net.pending_registration(&shown).is_none());
+    let refused = net
+        .complete_registration(&shown, Approval::Admin(alice))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CoreError::NoSuchRegistration),
+        "{refused:?}"
+    );
+    assert!(store.list_nodes().await.unwrap().is_empty());
+
+    // The same when tags are dropped or exchanged; asking again for the
+    // same tags, in any order, keeps the registration and its URL.
+    let two = |a, b| asking_for(&[a, b], 1, 2, None);
+    let first = pending(net.register(two("tag:a", "tag:b")).await.unwrap());
+    let again = pending(net.register(two("tag:b", "tag:a")).await.unwrap());
+    assert_eq!(again, first);
+    let other = pending(net.register(two("tag:a", "tag:c")).await.unwrap());
+    assert_ne!(other, first);
+    let none = pending(net.register(input(1, 2, None)).await.unwrap());
+    assert_ne!(none, other);
+    assert!(net.pending_registration(&other).is_none());
+
+    // The registration that is left gives exactly what it shows.
+    let (node, _) = net
+        .complete_registration(&none, Approval::Admin(alice))
+        .await
+        .unwrap();
+    assert!(node.tags.is_empty());
+}
+
+#[tokio::test]
 async fn a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;

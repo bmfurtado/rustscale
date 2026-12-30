@@ -372,6 +372,23 @@ async fn tags_a_device_asks_for_are_shown_and_refused_unless_the_user_owns_them(
 }
 
 #[tokio::test]
+async fn confirming_does_not_give_tags_asked_for_after_the_page_was_shown() {
+    let site = site("https://ts.example.com", Some(StubProvider::default()));
+    let id = site.device(1, "laptop").await;
+    let (path, cookie, page) = site.log_in(&id).await;
+    assert!(!page.body.contains("Tags it asks for"));
+
+    // The device now asks for a tag. That is another registration, with
+    // another URL, and the page that was shown confirms nothing.
+    let changed = site.device_asking_for(1, "laptop", &["tag:prod"]).await;
+    assert_ne!(changed, id);
+    let form = format!("csrf={}", page.csrf());
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::NOT_FOUND, "{}", done.body);
+    assert_eq!(site.nodes().await, 0);
+}
+
+#[tokio::test]
 async fn only_the_browser_that_logged_in_can_confirm() {
     let site = site("https://ts.example.com", Some(StubProvider::default()));
     let id = site.device(1, "laptop").await;

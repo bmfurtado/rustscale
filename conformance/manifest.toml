@@ -520,6 +520,8 @@ tests = [
     "rustscale-core::a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part",
     "rustscale-core::asking_for_tags_a_key_already_gives_changes_nothing",
     "rustscale-core::a_login_asking_for_tags_leaves_other_users_nodes_alone",
+    "rustscale-core::tags_changed_after_they_were_shown_cannot_be_confirmed",
+    "rustscale-server::confirming_does_not_give_tags_asked_for_after_the_page_was_shown",
     "rustscale-policy::a_tag_is_given_only_by_its_owners",
 ]
 
