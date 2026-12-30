@@ -12,7 +12,7 @@ use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Grant, NewAuthKey, PluginError, PluginResult, RegistrationRequest,
     StateCtx, Store, async_trait,
 };
-use rustscale_types::{AuthKey, UserId};
+use rustscale_types::{Actor, AuthKey, UserId};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -28,11 +28,13 @@ pub struct KeyOptions {
     pub expires_at: Option<SystemTime>,
 }
 
-/// Create a key for `user`. Returns the full key text, which is shown once
-/// and never stored, and the stored record.
+/// Create a key for `user` on behalf of `created_by`, whose right to the
+/// key's tags is asked again each time the key is used. Returns the full
+/// key text, which is shown once and never stored, and the stored record.
 pub async fn create_key(
     store: &dyn Store,
     user: UserId,
+    created_by: Actor,
     opts: KeyOptions,
 ) -> PluginResult<(String, AuthKey)> {
     let prefix = random_hex(PREFIX_LEN / 2)?;
@@ -42,6 +44,7 @@ pub async fn create_key(
             prefix: prefix.clone(),
             secret_hash: hash(&secret),
             user,
+            created_by,
             reusable: opts.reusable,
             ephemeral: opts.ephemeral,
             tags: opts.tags,
@@ -93,9 +96,11 @@ impl AuthProvider for PreAuthKeys {
         if key.expires_at.is_some_and(|t| t <= ctx.base().now()) {
             return deny("auth key expired");
         }
+        // The tags are the creator's to hand out, or not, under the
+        // policy of today: they may have lost a tag or their role since.
         // Asked before the key is spent: a single-use key whose tags the
         // policy refuses stays usable once the policy accepts them again.
-        match ctx.check_tags(&key.tags) {
+        match ctx.check_tags(key.created_by, &key.tags).await {
             Ok(()) => {}
             Err(PluginError::Invalid(reason)) => return deny(&reason),
             Err(e) => return Err(e),
@@ -111,6 +116,7 @@ impl AuthProvider for PreAuthKeys {
         Ok(AuthDecision::Authorized(Grant {
             user: key.user,
             tags: key.tags,
+            tags_by: key.created_by,
             ephemeral: key.ephemeral,
         }))
     }
@@ -185,14 +191,17 @@ mod tests {
     #[tokio::test]
     async fn single_use_key_works_once() {
         let (store, auth, user) = setup().await;
-        let (text, record) = create_key(&*store, user, KeyOptions::default())
+        let (text, record) = create_key(&*store, user, Actor::Admin, KeyOptions::default())
             .await
             .unwrap();
         assert!(text.starts_with("rskey-auth-"));
         assert_ne!(record.secret_hash, [0; 32]);
         assert_eq!(
             auth.authenticate(&request(Some(&text))).await.unwrap(),
-            AuthDecision::Authorized(Grant::user(user))
+            AuthDecision::Authorized(Grant {
+                tags_by: Actor::Admin,
+                ..Grant::user(user)
+            })
         );
         assert_eq!(
             auth.authenticate(&request(Some(&text))).await.unwrap(),
@@ -211,7 +220,7 @@ mod tests {
             tags: BTreeSet::from(["tag:ci".to_string()]),
             expires_at: None,
         };
-        let (text, _) = create_key(&*store, user, opts).await.unwrap();
+        let (text, _) = create_key(&*store, user, Actor::Admin, opts).await.unwrap();
         for _ in 0..2 {
             let AuthDecision::Authorized(grant) =
                 auth.authenticate(&request(Some(&text))).await.unwrap()
@@ -222,10 +231,12 @@ mod tests {
         }
     }
 
-    /// Refuses every tag while `closed` is set.
+    /// Refuses every tag while `closed` is set, and remembers who it
+    /// was last asked about.
     #[derive(Debug, Default)]
     struct TagGate {
         closed: std::sync::atomic::AtomicBool,
+        asked: std::sync::Mutex<Option<(Actor, usize)>>,
     }
 
     impl PolicyEngine for TagGate {
@@ -238,23 +249,20 @@ mod tests {
         fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
             Ok(())
         }
-        fn check_tags(&self, _: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()> {
+        fn check_tags(
+            &self,
+            _: &Ctx,
+            users: &[rustscale_types::User],
+            by: Actor,
+            tags: &BTreeSet<String>,
+        ) -> PluginResult<()> {
+            *self.asked.lock().unwrap() = Some((by, users.len()));
             match tags.first() {
                 Some(tag) if self.closed.load(std::sync::atomic::Ordering::SeqCst) => {
                     Err(PluginError::Invalid(format!("{tag} is not defined")))
                 }
                 _ => Ok(()),
             }
-        }
-        fn check_tag_owner(
-            &self,
-            _: &Ctx,
-            _: rustscale_plugin_api::TailnetView<'_>,
-            _: UserId,
-            _: &BTreeSet<String>,
-            _: &BTreeSet<String>,
-        ) -> PluginResult<()> {
-            Ok(())
         }
         fn filter_for(
             &self,
@@ -285,8 +293,8 @@ mod tests {
             tags: BTreeSet::from(["tag:ci".to_string()]),
             ..KeyOptions::default()
         };
-        let (tagged, record) = create_key(&*store, user, opts).await.unwrap();
-        let (plain, _) = create_key(&*store, user, KeyOptions::default())
+        let (tagged, record) = create_key(&*store, user, Actor::Admin, opts).await.unwrap();
+        let (plain, _) = create_key(&*store, user, Actor::Admin, KeyOptions::default())
             .await
             .unwrap();
 
@@ -330,9 +338,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_policy_is_asked_about_the_keys_creator_not_its_user() {
+        let (store, mut auth, alice) = setup().await;
+        let bob = store.create_user("bob").await.unwrap().id;
+        let gate = Arc::new(TagGate::default());
+        auth.policy = Some(gate.clone());
+        let tagged = || KeyOptions {
+            tags: BTreeSet::from(["tag:ci".to_string()]),
+            ..KeyOptions::default()
+        };
+
+        let (by_bob, record) = create_key(&*store, alice, Actor::User(bob), tagged())
+            .await
+            .unwrap();
+        assert_eq!((record.user, record.created_by), (alice, Actor::User(bob)));
+        let AuthDecision::Authorized(grant) =
+            auth.authenticate(&request(Some(&by_bob))).await.unwrap()
+        else {
+            panic!("expected authorization");
+        };
+        // The node is alice's; the tags come on bob's authority, and the
+        // policy was shown both users to judge that by.
+        assert_eq!((grant.user, grant.tags_by), (alice, Actor::User(bob)));
+        assert_eq!(*gate.asked.lock().unwrap(), Some((Actor::User(bob), 2)));
+
+        let (by_admin, _) = create_key(&*store, alice, Actor::Admin, tagged())
+            .await
+            .unwrap();
+        auth.authenticate(&request(Some(&by_admin))).await.unwrap();
+        assert_eq!(*gate.asked.lock().unwrap(), Some((Actor::Admin, 2)));
+    }
+
+    #[tokio::test]
     async fn wrong_secret_and_expired_keys_are_denied() {
         let (store, auth, user) = setup().await;
-        let (text, _) = create_key(&*store, user, KeyOptions::default())
+        let (text, _) = create_key(&*store, user, Actor::Admin, KeyOptions::default())
             .await
             .unwrap();
         let mut forged = text.clone();
@@ -348,7 +388,7 @@ mod tests {
             expires_at: Some(past),
             ..Default::default()
         };
-        let (expired, _) = create_key(&*store, user, opts).await.unwrap();
+        let (expired, _) = create_key(&*store, user, Actor::Admin, opts).await.unwrap();
         assert_eq!(
             auth.authenticate(&request(Some(&expired))).await.unwrap(),
             AuthDecision::Denied {
@@ -365,7 +405,7 @@ mod tests {
             expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
             ..Default::default()
         };
-        let (text, _) = create_key(&*store, user, opts).await.unwrap();
+        let (text, _) = create_key(&*store, user, Actor::Admin, opts).await.unwrap();
         assert!(matches!(
             auth.authenticate(&request(Some(&text))).await.unwrap(),
             AuthDecision::Authorized(_)

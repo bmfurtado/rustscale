@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustscale_types::{FilterRule, IpNet, Node, NodeId, User, UserId};
+use rustscale_types::{Actor, FilterRule, IpNet, Node, NodeId, User};
 
 use crate::{Ctx, PluginResult};
 
@@ -57,38 +57,18 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
     /// force untouched.
     fn set_policy(&self, ctx: &Ctx, text: Option<&str>) -> PluginResult<()>;
 
-    /// Whether a node may be given `tags` under the policy in force. A
-    /// tag the policy does not know gives
+    /// Whether `by` may give a node `tags` under the policy in force,
+    /// `users` being the users of the tailnet. A tag the policy does not
+    /// know, or one that is not `by`'s to hand out, gives
     /// [`PluginError::Invalid`](crate::PluginError::Invalid) naming it.
-    fn check_tags(&self, ctx: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()>;
-
-    /// Whether `user` may give `tags` to a node of theirs that carries
-    /// the tags `held` already, as a client asks with
-    /// `tailscale up --advertise-tags`. Unlike [`check_tags`], which asks
-    /// whether tags exist, this asks whether this user owns them. If any
-    /// is not theirs to give, the answer is
-    /// [`PluginError::Invalid`](crate::PluginError::Invalid) made with
-    /// [`tags_not_permitted`], naming those tags. With no policy set
-    /// nobody owns any tag.
-    ///
-    /// An engine that knows no tag owners need not implement this: by
-    /// default every tag asked for is refused.
-    ///
-    /// [`check_tags`]: PolicyEngine::check_tags
-    fn check_tag_owner(
+    /// An engine with no notion of who owns a tag judges the tags alone.
+    fn check_tags(
         &self,
-        _ctx: &Ctx,
-        _view: TailnetView<'_>,
-        _user: UserId,
-        _held: &BTreeSet<String>,
+        ctx: &Ctx,
+        users: &[User],
+        by: Actor,
         tags: &BTreeSet<String>,
-    ) -> PluginResult<()> {
-        if tags.is_empty() {
-            Ok(())
-        } else {
-            Err(tags_not_permitted(tags))
-        }
-    }
+    ) -> PluginResult<()>;
 
     /// Packet-filter rules to send to `node`.
     fn filter_for(

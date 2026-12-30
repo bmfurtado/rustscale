@@ -84,6 +84,11 @@ pub struct OidcConfig {
     pub allowed_users: Vec<String>,
     /// If not empty, only users in at least one of these groups.
     pub allowed_groups: Vec<String>,
+    /// Which groups give which role. If not empty, every login sets the
+    /// user's role: the first role here, Owner first as in `Role::ALL`,
+    /// that has one of the user's groups, and `member` for a user in
+    /// none of them. If empty, logins leave roles alone.
+    pub role_groups: BTreeMap<rustscale_types::Role, Vec<String>>,
     /// Treat an email as present only if the provider says it is
     /// verified. Turn off only for providers that do not send
     /// `email_verified`.
@@ -458,6 +463,7 @@ impl InteractiveAuth for OidcLogin {
         Ok(LoginOutcome::Authenticated {
             registration: login.registration,
             identity: Identity {
+                role: claims.role(&self.config),
                 profile: claims.into_profile(&self.config),
                 key_expiry: self.config.use_expiry_from_token.then_some(token_expiry),
             },

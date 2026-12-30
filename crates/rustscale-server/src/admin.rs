@@ -20,7 +20,7 @@ use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
 use rustscale_core::{Approval, CoreError};
 use rustscale_plugin_api::{LocalProfile, PluginError, RegistrationId};
-use rustscale_types::{AuthKeyId, IpNet, NodeId};
+use rustscale_types::{Actor, AuthKeyId, IpNet, NodeId, Role};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -42,19 +42,35 @@ pub struct User {
     /// provider's issuer and its subject for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<rustscale_types::ProviderIdentity>,
+    /// What the user is known by to peers, in the policy and in the
+    /// commands that name a user. Two users share one only when a local
+    /// user is named as a provider user's identity is written out; such
+    /// a login is refused where it would decide who gets authority.
+    pub login: String,
+    pub role: Role,
 }
 
-impl From<rustscale_types::User> for User {
-    fn from(u: rustscale_types::User) -> Self {
+impl User {
+    /// `u` as shown among `everyone`, the users of the tailnet.
+    fn view(u: rustscale_types::User, everyone: &[rustscale_types::User]) -> Self {
         Self {
             id: u.id.0,
+            login: u.login_name(everyone).into_owned(),
             name: u.name,
             display_name: u.display_name,
             email: u.email,
             picture_url: u.profile_pic_url,
             provider: u.provider,
+            role: u.role,
         }
     }
+}
+
+/// Give the user known by the login name `user` the role `role`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetRole {
+    pub user: String,
+    pub role: String,
 }
 
 /// Approve the pending registration `key` and give its node to `user`.
@@ -147,6 +163,11 @@ pub struct CreatePreAuthKey {
     pub tags: Vec<String>,
     /// Seconds until the key expires; `None` means it never does.
     pub expires_in_secs: Option<u64>,
+    /// Login name of the user the key is made on behalf of: it may only
+    /// carry tags that user may apply, now and whenever it is used.
+    /// `None` makes it the administrator's own key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +178,10 @@ pub struct PreAuthKey {
     pub key: Option<String>,
     pub prefix: String,
     pub user: String,
+    /// Login name of the user the key was made on behalf of; absent
+    /// when the administrator made it as their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
     pub reusable: bool,
     pub ephemeral: bool,
     pub used: bool,
@@ -204,6 +229,7 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/users", get(list_users).post(create_user))
+        .route("/v1/users/role", post(set_role))
         .route("/v1/users/{id}", delete(delete_user))
         .route("/v1/users/{id}/rename", post(rename_user))
         .route("/v1/preauthkeys", get(list_keys).post(create_key))
@@ -282,7 +308,13 @@ async fn create_user(
         .create_user(name, profile)
         .await
         .map_err(core_error)?;
-    Ok(Json(user.into()))
+    shown(&state, user).await
+}
+
+/// `user` as listings show them, among the users there are now.
+async fn shown(state: &AppState, user: rustscale_types::User) -> ApiResult<User> {
+    let everyone = state.tailnet.plugins().store.list_users().await?;
+    Ok(Json(User::view(user, &everyone)))
 }
 
 /// A user name as an administrator typed it, without the space around it.
@@ -310,10 +342,11 @@ async fn rename_user(
         .rename_user(rustscale_types::UserId(id), name)
         .await
         .map_err(core_error)?;
-    Ok(Json(user.into()))
+    shown(&state, user).await
 }
 
-/// Remove a user who has no nodes, with their pre-auth keys.
+/// Remove a user who has no nodes, with their pre-auth keys and the
+/// keys they created for other users.
 async fn delete_user(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<u64>,
@@ -341,7 +374,7 @@ async fn list_users(
     Query(filter): Query<UserFilter>,
 ) -> ApiResult<Vec<User>> {
     let users = state.tailnet.plugins().store.list_users().await?;
-    let shown = |u: &rustscale_types::User| {
+    let wanted = |u: &rustscale_types::User| {
         filter.id.is_none_or(|id| u.id.0 == id)
             && filter.name.as_ref().is_none_or(|name| &u.name == name)
             && filter
@@ -349,9 +382,58 @@ async fn list_users(
                 .as_ref()
                 .is_none_or(|email| u.email.as_ref() == Some(email))
     };
-    Ok(Json(
-        users.into_iter().filter(shown).map(User::from).collect(),
-    ))
+    let views = users
+        .iter()
+        .filter(|u| wanted(u))
+        .cloned()
+        .map(|u| User::view(u, &users));
+    Ok(Json(views.collect()))
+}
+
+/// The user known by `login`: a local user's name, or what a user from
+/// an identity provider is listed under. Never the name such a user
+/// chose at the provider, which must not decide who is given a role or
+/// whose rights a key carries.
+async fn user_by_login(state: &AppState, login: &str) -> Result<rustscale_types::User, ApiError> {
+    let users = state.tailnet.plugins().store.list_users().await?;
+    let mut known = users.iter().filter(|user| user.login_name(&users) == login);
+    match (known.next(), known.next()) {
+        (Some(user), None) => Ok(user.clone()),
+        // A local user can be named exactly as a provider user's
+        // identity is written out. A login that fits two users names
+        // neither, as in the policy: authority is not handed to whoever
+        // happens to be listed first.
+        (Some(_), Some(_)) => Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "several users are known as {login:?}; rename the local one with `users rename`"
+            ),
+        )),
+        (None, _) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no user is known as {login:?}; see the LOGIN column of `users list`"),
+        )),
+    }
+}
+
+async fn set_role(State(state): State<AppState>, Json(req): Json<SetRole>) -> ApiResult<User> {
+    let role: Role = req
+        .role
+        .parse()
+        .map_err(|e: rustscale_types::UnknownRole| {
+            ApiError(StatusCode::BAD_REQUEST, e.to_string())
+        })?;
+    let user = user_by_login(&state, &req.user).await?;
+    state
+        .tailnet
+        .set_user_role(user.id, role)
+        .await
+        .map_err(core_error)?;
+    tracing::info!(user = user.id.0, %role, "user role changed");
+    let everyone = state.tailnet.plugins().store.list_users().await?;
+    let user = everyone.iter().find(|u| u.id == user.id).cloned();
+    let user = user.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "the user is gone".into()))?;
+    Ok(Json(User::view(user, &everyone)))
 }
 
 /// Owners as listings show them: the same account label peers see, so a
@@ -368,12 +450,20 @@ async fn user_names(
     })
 }
 
-fn key_view(key: rustscale_types::AuthKey, user: String, text: Option<String>) -> PreAuthKey {
+fn key_view(
+    key: rustscale_types::AuthKey,
+    name_of: impl Fn(rustscale_types::UserId) -> String,
+    text: Option<String>,
+) -> PreAuthKey {
     PreAuthKey {
         id: key.id.0,
         key: text,
         prefix: key.prefix,
-        user,
+        user: name_of(key.user),
+        created_by: match key.created_by {
+            Actor::Admin => None,
+            Actor::User(creator) => Some(name_of(creator)),
+        },
         reusable: key.reusable,
         ephemeral: key.ephemeral,
         used: key.used,
@@ -431,9 +521,14 @@ async fn create_key(
         ),
         None => None,
     };
-    // A key for a tag the policy does not define could never register a
-    // node, so it is refused here rather than at `tailscale up`.
-    if let Err(e) = state.tailnet.check_tags(&tags) {
+    let created_by = match &req.created_by {
+        Some(login) => Actor::User(user_by_login(&state, login).await?.id),
+        None => Actor::Admin,
+    };
+    // A key with a tag the policy does not define, or one its creator
+    // may not apply, could never register a node, so it is refused here
+    // rather than at `tailscale up`.
+    if let Err(e) = state.tailnet.check_tags(created_by, &tags).await {
         return Err(match e {
             CoreError::Plugin(PluginError::Invalid(reason)) => {
                 ApiError(StatusCode::BAD_REQUEST, reason)
@@ -448,8 +543,10 @@ async fn create_key(
         expires_at,
     };
     let store = &state.tailnet.plugins().store;
-    let (text, key) = rustscale_auth_preauth::create_key(&**store, user.id, opts).await?;
-    Ok(Json(key_view(key, user.name, Some(text))))
+    let (text, key) =
+        rustscale_auth_preauth::create_key(&**store, user.id, created_by, opts).await?;
+    let name_of = user_names(&state).await?;
+    Ok(Json(key_view(key, name_of, Some(text))))
 }
 
 async fn list_keys(State(state): State<AppState>) -> ApiResult<Vec<PreAuthKey>> {
@@ -457,10 +554,7 @@ async fn list_keys(State(state): State<AppState>) -> ApiResult<Vec<PreAuthKey>> 
     let keys = state.tailnet.plugins().store.list_auth_keys().await?;
     Ok(Json(
         keys.into_iter()
-            .map(|k| {
-                let user = name_of(k.user);
-                key_view(k, user, None)
-            })
+            .map(|k| key_view(k, &name_of, None))
             .collect(),
     ))
 }

@@ -34,6 +34,16 @@ async fn provider_user_profile_is_refreshed_on_login() {
 }
 
 #[tokio::test]
+async fn roles_are_set_by_hand_and_survive_logins() {
+    suite::roles_are_set_by_hand_and_survive_logins(&store()).await;
+}
+
+#[tokio::test]
+async fn auth_keys_record_who_created_them() {
+    suite::auth_keys_record_who_created_them(&store()).await;
+}
+
+#[tokio::test]
 async fn names_shared_by_provider_users_are_ambiguous() {
     suite::names_shared_by_provider_users_are_ambiguous(&store()).await;
 }

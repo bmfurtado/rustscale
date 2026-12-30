@@ -82,6 +82,7 @@ impl InteractiveAuth for StubProvider {
                     profile_pic_url: None,
                 },
                 key_expiry: None,
+                role: None,
             },
         })
     }

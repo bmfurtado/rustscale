@@ -359,6 +359,8 @@ impl Policy {
                 id,
                 email: name.contains('@').then(|| name.clone()),
                 name,
+                // Users the policy only names hold no role.
+                role: rustscale_types::Role::Member,
             })
             .collect();
         // Counted up from the start of Tailscale's ranges, past whatever
@@ -428,6 +430,7 @@ mod tests {
             id,
             name: name.to_owned(),
             email: None,
+            role: rustscale_types::Role::Member,
         }
     }
 

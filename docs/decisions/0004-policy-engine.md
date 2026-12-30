@@ -69,10 +69,9 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   a key outlived by its tag registers nothing. The refused attempt does
   not use up a single-use key: it works again if the tag comes back. A
   registration is one transaction (see `0007-transactions.md`), so this
-  holds whenever the refusal comes. Tailscale also asks that
-  whoever creates the key owns the tag; rustscale has no such person yet,
-  since every key is made by the administrator, who may apply any tag
-  (#30). Without a policy nothing defines tags and none is refused.
+  holds whenever the refusal comes. Whoever creates the key must also
+  own the tag (see `0011-user-roles.md`). Without a policy nothing
+  defines tags and none is refused.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no
@@ -180,12 +179,10 @@ registration is refused with Headscale's message and nothing is stored.
 The node is then a tagged node like one joined with a tagged key: it
 keeps the user as the one who tagged it and its key does not expire.
 
-- A user owns a tag when its owners name them, a group they are in, or
-  `autogroup:member`. The role groups own nothing until users have roles
-  (#30).
-- An owner that is itself a tag stands for the devices that carry it, not
-  for that tag's owners: such a tag is given only to a machine whose
-  tagged node carries the owning tag already.
+- Who owns a tag is the rule of decision 0011, the one that holds for
+  the creator of a pre-auth key: the tag's owners name the user, a group
+  they are in, `autogroup:member` or a role they hold, or their role
+  applies any tag. Owning a tag does not give the tags that tag owns.
 - Without a policy, or without a policy engine, nobody owns a tag. This
   is so even where no policy means everyone reaches everyone: giving a
   tag is a privilege a policy grants, not a default.
@@ -208,9 +205,10 @@ keeps the user as the one who tagged it and its key does not expire.
   else put the machine's tagged node there, it is refused: only a key an
   administrator made takes over a node whoever it belongs to.
 
-The check is a new `PolicyEngine` method, `check_tag_owner`, because only
-the engine can read `tagOwners`. It runs inside the registration's
-transaction, against the users and nodes of that transaction.
+The check is `PolicyEngine::check_tags`, asked on behalf of that user. It
+runs inside the registration's transaction, against the users of that
+transaction. A tag the policy does not define is refused to a user in the
+same words as one they do not own.
 
 ## Not decided here
 

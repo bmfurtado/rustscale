@@ -98,6 +98,7 @@ fn identity(sub: &str, name: &str) -> Identity {
             profile_pic_url: None,
         },
         key_expiry: None,
+        role: None,
     }
 }
 
@@ -450,6 +451,7 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let alice = store.list_users().await.unwrap()[0].id;
+    net.set_policy("open").await.unwrap();
     let stored = async || net.plugins().store.list_nodes().await.unwrap();
 
     // The login page is told which tags the device asks for.
@@ -485,24 +487,6 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
     assert_eq!((plain.id, plain.user), (node.id, alice));
     assert!(plain.tags.is_empty() && plain.key_expiry.is_some());
 
-    // A tag owned by another tag goes only to a device carrying that
-    // one already.
-    let request = asking_for(&["tag:held"], 1, 3, None);
-    let id = pending(net.register(request).await.unwrap());
-    let refused = net
-        .complete_registration(&id, Approval::Admin(alice))
-        .await
-        .unwrap_err();
-    assert!(refused.to_string().contains("[tag:held]"), "{refused}");
-    for (key, tag) in [(4, "tag:owning"), (5, "tag:held")] {
-        let request = asking_for(&[tag], 1, key, None);
-        let id = pending(net.register(request).await.unwrap());
-        let (node, _) = net
-            .complete_registration(&id, Approval::Admin(alice))
-            .await
-            .unwrap();
-        assert_eq!(node.tags, [tag.to_owned()].into());
-    }
     assert_eq!(stored().await.len(), 1);
 }
 
@@ -511,6 +495,7 @@ async fn a_login_asking_for_tags_leaves_other_users_nodes_alone() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let alice = store.list_users().await.unwrap()[0].id;
+    net.set_policy("open").await.unwrap();
     let bob = store.create_user("bob").await.unwrap().id;
     let approve = async |request: RegisterInput, user| {
         let id = pending(net.register(request).await.unwrap());
@@ -578,10 +563,21 @@ async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() 
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let alice = store.list_users().await.unwrap()[0].id;
-    net.set_policy("closed").await.unwrap();
+    // With no policy set nobody owns a tag, though the engine would
+    // refuse nobody.
+    let request = asking_for(&["tag:server"], 1, 1, None);
+    let id = pending(net.register(request).await.unwrap());
+    let refused = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap_err();
+    let words = "requested tags [tag:server] are invalid or not permitted";
+    assert!(refused.to_string().contains(words), "{refused}");
+
+    net.set_policy("open").await.unwrap();
     let generation = store.generation().await.unwrap();
 
-    let request = asking_for(&["tag:server"], 1, 1, None);
+    let request = asking_for(&["tag:notyours"], 1, 1, None);
     let id = pending(net.register(request).await.unwrap());
     let waiter = tokio::spawn({
         let (net, id) = (net.clone(), id.clone());
@@ -592,14 +588,14 @@ async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() 
         .complete_registration(&id, Approval::Admin(alice))
         .await
         .unwrap_err();
-    let words = "requested tags [tag:server] are invalid or not permitted";
+    let not_yours = "requested tags [tag:notyours] are invalid or not permitted";
     assert!(
-        matches!(&refused, CoreError::Plugin(PluginError::Invalid(reason)) if reason == words),
+        matches!(&refused, CoreError::Plugin(PluginError::Invalid(reason)) if reason == not_yours),
         "{refused:?}"
     );
     // The client is told so instead of being sent to log in again, and
     // nothing was stored.
-    assert_eq!(refusal(waiter.await.unwrap()), words);
+    assert_eq!(refusal(waiter.await.unwrap()), not_yours);
     assert!(net.pending_registration(&id).is_none());
     assert!(store.list_nodes().await.unwrap().is_empty());
     assert_eq!(store.generation().await.unwrap(), generation);
@@ -669,6 +665,7 @@ async fn tags_changed_after_they_were_shown_cannot_be_confirmed() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let alice = store.list_users().await.unwrap()[0].id;
+    net.set_policy("open").await.unwrap();
 
     // Alice is shown a device that asks for no tags. Before she
     // confirms, the same machine asks for one she happens to own.
@@ -722,6 +719,7 @@ async fn a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part() 
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let alice = store.list_users().await.unwrap()[0].id;
+    net.set_policy("open").await.unwrap();
     // Every tag is alice's to give under this policy, and still the
     // device is refused: 33 were asked for and 32 kept.
     let many: Vec<String> = (0..33).map(|n| format!("tag:{n:02}")).collect();
@@ -1870,34 +1868,23 @@ impl PolicyEngine for WordPolicy {
         Ok(())
     }
 
-    fn check_tags(&self, _: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(
+        &self,
+        _: &Ctx,
+        _: &[User],
+        by: Actor,
+        tags: &BTreeSet<String>,
+    ) -> PluginResult<()> {
+        // `tag:notyours` is nobody's to give; while the policy is
+        // `closed` no tag is defined at all.
+        if let (Some(tag), Actor::User(_)) = (tags.get("tag:notyours"), by) {
+            return Err(rustscale_plugin_api::tags_not_permitted([tag]));
+        }
         match tags.first() {
             Some(tag) if *self.closed.lock().unwrap() => {
                 Err(PluginError::Invalid(format!("{tag} is not defined")))
             }
             _ => Ok(()),
-        }
-    }
-
-    /// Every tag is its user's to give while the policy is `open`, and
-    /// `tag:held` only to a device that carries `tag:owning`.
-    fn check_tag_owner(
-        &self,
-        _: &Ctx,
-        _: rustscale_plugin_api::TailnetView<'_>,
-        _: UserId,
-        held: &BTreeSet<String>,
-        tags: &BTreeSet<String>,
-    ) -> PluginResult<()> {
-        let closed = *self.closed.lock().unwrap();
-        let refused: Vec<&String> = tags
-            .iter()
-            .filter(|tag| closed || (*tag == "tag:held" && !held.contains("tag:owning")))
-            .collect();
-        if refused.is_empty() {
-            Ok(())
-        } else {
-            Err(rustscale_plugin_api::tags_not_permitted(refused))
         }
     }
 
@@ -2189,6 +2176,7 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
             prefix: "one".into(),
             secret_hash: [0; 32],
             user: alice,
+            created_by: Actor::Admin,
             reusable: false,
             ephemeral: false,
             tags: BTreeSet::new(),
@@ -2385,16 +2373,16 @@ async fn the_engine_never_goes_back_to_an_older_policy() {
     net.set_policy("closed").await.unwrap();
     let engine = net.policy_engine().unwrap();
     let tags = BTreeSet::from(["tag:ci".to_owned()]);
-    assert!(net.check_tags(&tags).is_err());
+    assert!(net.check_tags(Actor::Admin, &tags).await.is_err());
 
     // The first change, arriving after the second.
     net.give_engine(&net.ctx(), engine, 1, Some("open"))
         .unwrap();
-    assert!(net.check_tags(&tags).is_err());
+    assert!(net.check_tags(Actor::Admin, &tags).await.is_err());
     // A newer one is taken.
     net.give_engine(&net.ctx(), engine, 3, Some("open"))
         .unwrap();
-    assert!(net.check_tags(&tags).is_ok());
+    assert!(net.check_tags(Actor::Admin, &tags).await.is_ok());
 }
 
 /// Policy changes made at once leave the engine enforcing the one the
@@ -2421,7 +2409,7 @@ async fn policy_changes_at_once_leave_the_engine_and_the_store_agreeing() {
         }
         let stored = store.policy().await.unwrap();
         assert_eq!(
-            net.check_tags(&tags).is_err(),
+            net.check_tags(Actor::Admin, &tags).await.is_err(),
             stored.as_deref() == Some("closed"),
             "round {round}: the store holds {stored:?}"
         );
@@ -2639,6 +2627,7 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
             prefix: prefix.into(),
             secret_hash: [0; 32],
             user,
+            created_by: Actor::Admin,
             reusable: true,
             ephemeral: false,
             tags: BTreeSet::new(),
@@ -2648,14 +2637,21 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
         store.create_auth_key(key(alice, "a1")).await.unwrap();
         store.create_auth_key(key(alice, "a2")).await.unwrap();
         let bobs = store.create_auth_key(key(bob, "b1")).await.unwrap();
+        // A key alice made for bob's nodes: it carries her right to its
+        // tags, so it goes when she does.
+        let by_alice = rustscale_plugin_api::NewAuthKey {
+            created_by: Actor::User(alice),
+            ..key(bob, "b2")
+        };
+        store.create_auth_key(by_alice).await.unwrap();
         let mut plugins = Plugins::with_store(Arc::clone(&store));
         // A tagged node: it still belongs to the user who registered it.
         plugins.auth.push(Arc::new(KeyAuth {
             key: "good",
             grant: Grant {
-                user: alice,
                 tags: ["tag:server".to_owned()].into(),
-                ephemeral: false,
+                tags_by: Actor::Admin,
+                ..Grant::user(alice)
             },
         }));
         let net = Tailnet::new(plugins);
@@ -2670,7 +2666,7 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
             matches!(&refused, CoreError::Plugin(PluginError::Conflict(why)) if why.contains("1 node")),
             "{refused}"
         );
-        assert_eq!(store.list_auth_keys().await.unwrap().len(), 3);
+        assert_eq!(store.list_auth_keys().await.unwrap().len(), 4);
         assert!(store.get_user(alice).await.unwrap().is_some());
         assert_eq!(store.generation().await.unwrap(), before);
         assert!(!woken.has_changed().unwrap());
@@ -2680,7 +2676,8 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
         let before = store.generation().await.unwrap();
         assert!(net.delete_user(alice).await.unwrap());
         assert!(store.get_user(alice).await.unwrap().is_none());
-        // Their keys went with them; nobody else's did.
+        // Their keys went with them, the one they made for bob
+        // included; nobody else's did.
         assert_eq!(store.list_auth_keys().await.unwrap(), vec![bobs]);
         assert!(store.generation().await.unwrap() > before);
         assert!(woken.has_changed().unwrap());
@@ -2733,6 +2730,7 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
             prefix: "one".into(),
             secret_hash: [0; 32],
             user: alice,
+            created_by: Actor::Admin,
             reusable: false,
             ephemeral: false,
             tags: BTreeSet::new(),
@@ -2878,6 +2876,36 @@ async fn a_netmap_waits_out_a_busy_store() {
     assert_eq!(building.await.unwrap().unwrap().unwrap().node, node);
 }
 
+/// A role decides who is in the policy's role autogroups, so changing
+/// one is a change every node has to hear about.
+#[tokio::test]
+async fn changing_a_role_moves_the_generation_and_wakes_map_streams() {
+    let store = Arc::new(MemoryStore::new());
+    let net = Tailnet::new(Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>));
+    let alice = net
+        .create_user("alice", LocalProfile::default())
+        .await
+        .unwrap();
+    assert_eq!(alice.role, Role::Member);
+    let before = store.generation().await.unwrap();
+    let mut rx = net.subscribe();
+
+    net.set_user_role(alice.id, Role::Admin).await.unwrap();
+    assert_eq!(
+        store.get_user(alice.id).await.unwrap().unwrap().role,
+        Role::Admin
+    );
+    assert!(store.generation().await.unwrap() > before);
+    assert!(rx.has_changed().unwrap());
+    rx.borrow_and_update();
+
+    // A user who does not exist changes nothing and wakes nobody.
+    let before = store.generation().await.unwrap();
+    assert!(net.set_user_role(UserId(42), Role::Admin).await.is_err());
+    assert_eq!(store.generation().await.unwrap(), before);
+    assert!(!rx.has_changed().unwrap());
+}
+
 #[tokio::test]
 async fn nodes_missing_an_address_are_given_the_next_free_one() {
     for store in both_stores() {
@@ -2942,6 +2970,46 @@ async fn nodes_missing_an_address_are_given_the_next_free_one() {
         let peer = &map.peers.iter().find(|(n, _)| n.id == b.id).unwrap().0;
         assert_eq!((peer.ipv4, peer.ipv6), (b.ipv4, b.ipv6));
         assert!(net.backfill_addresses().await.unwrap().is_empty());
+    }
+}
+
+/// Where the identity provider decides roles, each login sets the role
+/// in the transaction that admits the node; where it does not, a login
+/// leaves the role an administrator set.
+#[tokio::test]
+async fn a_login_sets_the_role_the_provider_gives_and_otherwise_keeps_it() {
+    for store in both_stores() {
+        let net = Tailnet::new(Plugins::with_store(Arc::clone(&store)));
+        let role = async || store.list_users().await.unwrap()[0].role;
+        let log_in = async |node_key: u8, role: Option<Role>| {
+            let id = pending(net.register(input(1, node_key, None)).await.unwrap());
+            let identity = Identity {
+                role,
+                ..identity("sub-1", "alice")
+            };
+            let (_, user) = net
+                .complete_registration(&id, Approval::Login(identity))
+                .await
+                .unwrap();
+            user
+        };
+
+        // A first login without a word on the role: a member.
+        assert_eq!(log_in(1, None).await.role, Role::Member);
+        // The provider's word is stored, and the answer to the client
+        // already carries it.
+        assert_eq!(log_in(2, Some(Role::Admin)).await.role, Role::Admin);
+        assert_eq!(role().await, Role::Admin);
+        // No word: what is stored stays, as it does for a role set by hand.
+        assert_eq!(log_in(3, None).await.role, Role::Admin);
+        let user = store.list_users().await.unwrap()[0].id;
+        net.set_user_role(user, Role::Auditor).await.unwrap();
+        assert_eq!(log_in(4, None).await.role, Role::Auditor);
+        // The provider's word replaces a role set by hand, and takes a
+        // role away by saying member.
+        assert_eq!(log_in(5, Some(Role::Member)).await.role, Role::Member);
+        assert_eq!(role().await, Role::Member);
+        assert_eq!(store.list_users().await.unwrap().len(), 1);
     }
 }
 
@@ -3341,7 +3409,7 @@ impl PolicyEngine for RouteApprover {
         *self.exits.lock().unwrap() = text == Some("exits");
         Ok(())
     }
-    fn check_tags(&self, _: &Ctx, _: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
         Ok(())
     }
     fn filter_for(
@@ -3489,7 +3557,7 @@ impl PolicyEngine for Steerer {
         *self.through.lock().unwrap() = text.map(|id| id.parse().unwrap());
         Ok(())
     }
-    fn check_tags(&self, _: &Ctx, _: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
         Ok(())
     }
     fn filter_for(
