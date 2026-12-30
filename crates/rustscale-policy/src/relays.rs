@@ -528,7 +528,7 @@ mod tests {
             );
         }
         for malformed in [
-            r#"[]"#.to_owned(),
+            r#"[1]"#.to_owned(),
             r#"{"Regions": {"nyc": null}}"#.to_owned(),
             r#"{"Regions": {"900": 1}}"#.to_owned(),
             r#"{"OmitDefaultRegions": "yes"}"#.to_owned(),

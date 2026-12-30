@@ -376,6 +376,14 @@ impl Policy {
                     };
                 }
                 "ssh" => ssh = Some(value),
+                // While the section was not supported, an empty array or
+                // `false` was accepted for it, and may be in a stored
+                // policy. Neither is a relay map.
+                "derpMap"
+                    if matches!(value, Value::Array(_) | Value::Bool(false)) && is_empty(value) =>
+                {
+                    refuse(tolerated, "derpMap must be an object".to_owned())?;
+                }
                 "derpMap" => policy.relays = Relays::parse(value)?,
                 "$schema" => {}
                 section if UNSUPPORTED_SECTIONS.contains(&section) => {
@@ -1872,6 +1880,18 @@ mod tests {
         assert_eq!(policy.groups["group:a"], ["user:*@example.com"]);
         assert_eq!(policy.acls[0].destinations.len(), 3);
         assert!(policy.tag_owners.contains_key("tag:1web"));
+        // An empty `derpMap` of the wrong type was accepted while the
+        // section was not read, and changes no relays.
+        for empty in ["[]", "false"] {
+            let text = format!(r#"{{"derpMap": {empty}}}"#);
+            assert_eq!(
+                Policy::parse(&text).unwrap_err().to_string(),
+                "derpMap must be an object"
+            );
+            let (policy, notes) = Policy::parse_stored(&text).unwrap();
+            assert_eq!(notes, ["derpMap must be an object"]);
+            assert!(policy.relays.is_empty());
+        }
         // Everything else is refused as for a new policy, and a policy
         // without such forms has nothing noted.
         assert!(Policy::parse_stored(r#"{"ssh": [{"action": "accept"}]}"#).is_err());
