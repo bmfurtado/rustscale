@@ -4247,7 +4247,8 @@ fn a_tagged_key_without_a_user_joins_a_tagged_device_as_on_headscale() {
 /// approve them: one who owns the tag, one who does not, and the owner
 /// for a tag the policy does not define. `approve` says whether the
 /// server let the user approve the device at the login URL. A last
-/// client asks for the tag beside `key`, a pre-auth key without tags.
+/// client asks for the tag beside `key`, a pre-auth key without tags
+/// of the user who does not own it.
 fn ask_for_tags(
     net: &Network,
     login_server: &str,
@@ -4313,7 +4314,7 @@ fn clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale() {
     let ours = ask_for_tags(
         &net,
         &server.login_server(),
-        &server.create_auth_key("alice", &[]).unwrap(),
+        &server.create_auth_key("bob", &[]).unwrap(),
         &|user, url| match server.register_node(user, url) {
             Ok(_) => true,
             Err(e) => {
@@ -4349,18 +4350,85 @@ fn clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale() {
     let status = same.status().unwrap();
     assert_eq!(status["Self"]["Tags"], serde_json::json!(["tag:server"]));
 
+    // Tags a key may give take the place of the key's own, as on
+    // Tailscale and Headscale's development branch; the Headscale
+    // release refuses every one of these. A key without tags gives the
+    // tags its user owns, a tagged key the tags its own tags own.
+    server
+        .set_policy(
+            r#"{
+                "tagOwners": {
+                    "tag:server": ["alice@"],
+                    "tag:ci": ["alice@"],
+                    "tag:deploy": ["tag:ci"],
+                },
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+            }"#,
+        )
+        .unwrap();
+    let alices_key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let ci_key = server
+        .create_auth_key("alice", &["--reusable", "--tag", "tag:ci"])
+        .unwrap();
+    let join = |hostname: &str, key: &str, tag: &str| {
+        let node = TailscaleNode::start(&net, hostname).unwrap();
+        let up = node
+            .up_asking_for_tags(&server.login_server(), key, &[tag], Duration::from_secs(60))
+            .unwrap();
+        (node, up)
+    };
+    for (hostname, key, tag) in [
+        ("owned", &alices_key, "tag:server"),
+        ("deploy", &ci_key, "tag:deploy"),
+    ] {
+        let (node, up) = join(hostname, key, tag);
+        assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
+        let status = node.status().unwrap();
+        assert_eq!(status["Self"]["Tags"], serde_json::json!([tag]));
+    }
+    // What the user behind a tagged key owns does not count: alice owns
+    // `tag:server`, `tag:ci` does not.
+    let (_refused, up) = join("refused", &ci_key, "tag:server");
+    assert!(!up.success, "{}", up.output);
+    assert!(
+        up.output
+            .contains("requested tags [tag:server] are invalid or not permitted"),
+        "{}",
+        up.output
+    );
+    let tagged: Vec<(String, serde_json::Value)> = server
+        .nodes()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            (
+                node["hostname"].as_str().unwrap().to_owned(),
+                node["tags"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tagged,
+        [
+            ("server".to_owned(), serde_json::json!(["tag:server"])),
+            ("same".to_owned(), serde_json::json!(["tag:server"])),
+            ("owned".to_owned(), serde_json::json!(["tag:server"])),
+            ("deploy".to_owned(), serde_json::json!(["tag:deploy"])),
+        ]
+    );
+
     let net = Network::create().unwrap();
     let setup = rustscale_harness::HeadscaleSetup {
         policy: Some(POLICY),
         ..Default::default()
     };
     let hs = Headscale::start_with(&net, &setup).unwrap();
-    let alice = hs.create_user("alice").unwrap();
-    hs.create_user("bob").unwrap();
+    hs.create_user("alice").unwrap();
+    let bob = hs.create_user("bob").unwrap();
     let theirs = ask_for_tags(
         &net,
         &hs.login_server(),
-        &hs.create_auth_key(alice).unwrap(),
+        &hs.create_auth_key(bob).unwrap(),
         &|user, url| match hs.register_node(user, url) {
             Ok(()) => true,
             Err(e) => {
