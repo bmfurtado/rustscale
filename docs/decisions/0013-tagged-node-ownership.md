@@ -1,6 +1,7 @@
 # 0013: Tagged nodes belong to their tags, also to clients
 
-Status: proposed (2026-12-29). Not yet discussed with the maintainer.
+Status: accepted (2026-12-30). The maintainer chose that only a user's own
+devices send each other files, as on Tailscale's own service.
 
 ## Decision
 
@@ -14,6 +15,9 @@ Status: proposed (2026-12-29). Not yet discussed with the maintainer.
   to say what the policy engine already says: a tagged node is not one of
   its user's own devices. `tailscale status` and `whois` report tagged
   nodes accordingly.
+  The core keeps recording which user registered a tagged node, because
+  the admin commands list and remove nodes by that user. That record
+  stays as it is; only what clients are told changes.
 - **Tagged nodes do not get Taildrop.** With one account for all of them,
   a client takes any two tagged nodes for the same owner's. Given the
   file-sharing capability, a node tagged `tag:web` could then send files
@@ -25,7 +29,9 @@ Status: proposed (2026-12-29). Not yet discussed with the maintainer.
 
 Headscale shows tagged nodes under the same account, and gives the
 file-sharing capability to every node, tagged ones included. The second
-is where rustscale is stricter.
+is where rustscale is stricter. Tailscale's own service is strict in the
+same way: its documentation says Taildrop does not send files to or from
+tagged nodes.
 
 ## Alternatives
 

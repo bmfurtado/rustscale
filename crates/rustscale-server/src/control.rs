@@ -352,7 +352,9 @@ async fn map(
         let start = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
         let mut keepalive = tokio::time::interval_at(start, KEEPALIVE_INTERVAL);
         let mut last_sent: Option<NetMap> = None;
-        // TODO(#13): every change resends the full map; send deltas instead.
+        // The map as the client holds it: what it was sent first, with
+        // every change sent since.
+        let mut sent_whole: Option<tailcfg::MapResponse> = None;
         loop {
             let until_expiry = last_sent
                 .as_ref()
@@ -380,9 +382,18 @@ async fn map(
                     match tailnet.netmap(node.id).await {
                         Ok(Some(netmap)) if last_sent.as_ref() == Some(&netmap) => continue,
                         Ok(Some(netmap)) => {
-                            let frame = encode_frame(&req.compress, &map_response(&netmap, last_sent.as_ref()));
+                            let whole = map_response(&netmap, None);
+                            let response = match (&last_sent, &sent_whole) {
+                                (Some(_), Some(sent)) if req.version >= MIN_VERSION_FOR_CHANGES => {
+                                    map_changes(&whole, sent)
+                                }
+                                (previous, _) => Some(map_response(&netmap, previous.as_ref())),
+                            };
                             last_sent = Some(netmap);
-                            frame
+                            sent_whole = Some(whole);
+                            // Nothing a client is told of changed.
+                            let Some(response) = response else { continue };
+                            encode_frame(&req.compress, &response)
                         }
                         Ok(None) => {
                             let _ = tx.send(encode_frame(&req.compress, &deleted_node(&node_key))).await;
@@ -473,7 +484,8 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         netmap.fqdn(&netmap.node),
         &netmap.own_routes,
         routes_of(netmap, &netmap.node),
-        None,
+        // The node asking is connected, or it would not be asking.
+        Some(true),
     );
     node.cap_map = netmap.capabilities.clone();
     // The accounts of the nodes in this map: the users of the untagged
@@ -527,6 +539,73 @@ fn tagged_devices() -> tailcfg::UserProfile {
         display_name: "Tagged Devices".into(),
         profile_pic_url: String::new(),
     }
+}
+
+/// The capability version from which a client is sent changes to the
+/// map it holds instead of the whole map again: the first to understand
+/// every field [`map_changes`] uses. Patches to a peer came with version
+/// 33 for its relay and endpoints, and with 36 for its keys, expiry and
+/// online state; the other fields are older.
+const MIN_VERSION_FOR_CHANGES: u32 = 36;
+
+/// What turns `old`, the whole map as a client holds it, into `new`:
+/// only the parts that differ, and of the peers only those that are
+/// new, changed or gone. `None` if the client would be told nothing.
+///
+/// Both are whole maps as [`map_response`] writes them, so whatever the
+/// answer leaves out is exactly what the client already holds.
+fn map_changes(
+    new: &tailcfg::MapResponse,
+    old: &tailcfg::MapResponse,
+) -> Option<tailcfg::MapResponse> {
+    let changed = |differs: bool| differs.then_some(());
+    let no_peers = Vec::new();
+    let old_peers = old.peers.as_ref().unwrap_or(&no_peers);
+    let new_peers = new.peers.as_ref().unwrap_or(&no_peers);
+    let mut peers_changed = Vec::new();
+    let mut peers_changed_patch = Vec::new();
+    for peer in new_peers {
+        match old_peers.iter().find(|old| old.id == peer.id) {
+            Some(old) if old == peer => {}
+            Some(old) => match tailcfg::PeerChange::between(old, peer) {
+                Some(patch) => peers_changed_patch.push(patch),
+                None => peers_changed.push(peer.clone()),
+            },
+            None => peers_changed.push(peer.clone()),
+        }
+    }
+    let peers_removed: Vec<u64> = old_peers
+        .iter()
+        .map(|old| old.id)
+        .filter(|id| !new_peers.iter().any(|peer| peer.id == *id))
+        .collect();
+    // Clients add the profiles they are sent to those they hold.
+    let user_profiles: Vec<tailcfg::UserProfile> = new
+        .user_profiles
+        .iter()
+        .filter(|profile| !old.user_profiles.contains(profile))
+        .cloned()
+        .collect();
+    let response = tailcfg::MapResponse {
+        node: changed(old.node != new.node).and(new.node.clone()),
+        derp_map: changed(old.derp_map != new.derp_map).and(new.derp_map.clone()),
+        peers_changed,
+        peers_changed_patch,
+        peers_removed,
+        domain: changed(old.domain != new.domain)
+            .map(|()| new.domain.clone())
+            .unwrap_or_default(),
+        packet_filter: changed(old.packet_filter != new.packet_filter)
+            .and(new.packet_filter.clone()),
+        user_profiles,
+        dns_config: changed(old.dns_config != new.dns_config).and(new.dns_config.clone()),
+        ..Default::default()
+    };
+    (response != tailcfg::MapResponse::default()).then(|| tailcfg::MapResponse {
+        control_time: new.control_time,
+        debug: new.debug.clone(),
+        ..response
+    })
 }
 
 fn dns_config(dns: &rustscale_core::DnsConfig) -> tailcfg::DnsConfig {
