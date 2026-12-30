@@ -243,11 +243,12 @@ fn groups_at_the_provider_give_roles_the_policy_follows() {
     assert_eq!(role_of("alice@example.com"), "admin", "{}", context());
     assert_eq!(role_of("bob@example.com"), "member", "{}", context());
     // The devices that were already connected follow, without logging
-    // in again themselves.
+    // in again themselves. Each also sees its user's new device: a
+    // user's own devices are listed to each other whatever the rules.
     laptop
-        .wait_for_peer_names(&["web"], wait)
+        .wait_for_peer_names(&["tablet", "web"], wait)
         .unwrap_or_else(|e| panic!("{e}\n{}", context()));
-    phone.wait_for_peer_names(&[], wait).unwrap();
+    phone.wait_for_peer_names(&["watch"], wait).unwrap();
     assert!(reach(&phone).is_err());
     assert_eq!(
         reach(&tablet).unwrap_or_else(|e| panic!("{e}\n{}", context())),
