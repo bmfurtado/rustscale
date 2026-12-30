@@ -48,6 +48,11 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # Tailscale's Go API client, which the API tests call the server with.
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: crates/rustscale-harness/apiclient/go.mod
+          cache-dependency-path: crates/rustscale-harness/apiclient/go.sum
       - run: docker pull tailscale/tailscale:${{ matrix.tailscale }}
       - name: Official clients against reference Headscale and against rustscale
         run: cargo test -p rustscale-harness -p rustscale-server -- --ignored --test-threads=2

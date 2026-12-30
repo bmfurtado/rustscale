@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
-    Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, Role, User,
-    UserId, UserProfile,
+    Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, OAuthClientId,
+    ProviderIdentity, Role, User, UserId, UserProfile,
 };
 
-use crate::{LocalProfile, NewAuthKey, NewNode, PluginError, SshCheckProof, Store};
+use crate::{LocalProfile, NewAuthKey, NewNode, NewOAuthClient, PluginError, SshCheckProof, Store};
 
 /// A node for `user` whose keys are all `byte`.
 pub fn new_node(user: UserId, byte: u8) -> NewNode {
@@ -47,6 +47,7 @@ pub fn new_key(user: UserId, prefix: &str) -> NewAuthKey {
         created_at: SystemTime::UNIX_EPOCH,
         expires_at: None,
         preapproved: false,
+        description: String::new(),
     }
 }
 
@@ -679,6 +680,161 @@ pub async fn tagged_nodes_and_keys_need_no_user(store: &dyn Store) {
         Err(PluginError::Invalid(_))
     ));
     assert_eq!(store.auth_key_by_prefix("bbb").await.unwrap(), None);
+}
+
+/// An OAuth client that holds `tags`, with the scope `auth_keys`.
+pub fn new_client(client_id: &str, tags: &[&str]) -> NewOAuthClient {
+    NewOAuthClient {
+        client_id: client_id.into(),
+        secret_hash: [7; 32],
+        scopes: ["auth_keys".to_owned()].into(),
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        description: "ci".into(),
+        created_at: SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 9),
+    }
+}
+
+/// OAuth clients are kept whole, found by either id, and take what they
+/// issued with them when they go: their access tokens and the pre-auth
+/// keys they created, and nothing else.
+pub async fn oauth_clients_take_their_tokens_and_keys_with_them(store: &dyn Store) {
+    let ci = store
+        .create_oauth_client(new_client("aaa", &["tag:ci", "tag:b"]))
+        .await
+        .unwrap();
+    let other = store
+        .create_oauth_client(new_client("bbb", &[]))
+        .await
+        .unwrap();
+    assert_eq!((ci.id, other.id), (OAuthClientId(1), OAuthClientId(2)));
+    let made = new_client("aaa", &["tag:ci", "tag:b"]);
+    assert_eq!(
+        (&ci.client_id, ci.secret_hash, &ci.scopes, &ci.tags),
+        (&made.client_id, made.secret_hash, &made.scopes, &made.tags)
+    );
+    assert_eq!(
+        (&ci.description, ci.created_at),
+        (&made.description, made.created_at)
+    );
+    assert!(matches!(
+        store.create_oauth_client(new_client("aaa", &[])).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert_eq!(
+        store.get_oauth_client(ci.id).await.unwrap(),
+        Some(ci.clone())
+    );
+    assert_eq!(
+        store.get_oauth_client(OAuthClientId(9)).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store.oauth_client_by_client_id("bbb").await.unwrap(),
+        Some(other.clone())
+    );
+    assert_eq!(store.oauth_client_by_client_id("ccc").await.unwrap(), None);
+    assert_eq!(
+        store.list_oauth_clients().await.unwrap(),
+        vec![ci.clone(), other.clone()]
+    );
+
+    // Tokens: kept whole, found by prefix, and gone once expired.
+    let at = |secs| SystemTime::UNIX_EPOCH + Duration::new(secs, 3);
+    let token = |prefix: &str, client, expires| ApiToken {
+        prefix: prefix.into(),
+        secret_hash: [9; 32],
+        client,
+        scopes: ["auth_keys".to_owned()].into(),
+        tags: ["tag:ci".to_owned()].into(),
+        created_at: at(100),
+        expires_at: at(expires),
+    };
+    let first = token("t1", ci.id, 200);
+    store.create_api_token(first.clone()).await.unwrap();
+    store
+        .create_api_token(token("t2", ci.id, 300))
+        .await
+        .unwrap();
+    store
+        .create_api_token(token("t3", other.id, 300))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.create_api_token(token("t1", other.id, 300)).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .create_api_token(token("t4", OAuthClientId(9), 300))
+            .await,
+        Err(PluginError::NotFound(_))
+    ));
+    assert_eq!(store.api_token_by_prefix("t1").await.unwrap(), Some(first));
+    assert_eq!(store.api_token_by_prefix("t4").await.unwrap(), None);
+    assert_eq!(
+        store.delete_api_tokens_expired_by(at(199)).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        store.delete_api_tokens_expired_by(at(200)).await.unwrap(),
+        1
+    );
+    assert_eq!(store.api_token_by_prefix("t1").await.unwrap(), None);
+    assert!(store.api_token_by_prefix("t2").await.unwrap().is_some());
+
+    // Keys: a client creates them for no user, and has to exist.
+    let alice = store.create_user("alice").await.unwrap();
+    let tagged = |prefix: &str, created_by| NewAuthKey {
+        user: None,
+        created_by,
+        tags: ["tag:ci".to_owned()].into(),
+        description: "runner".into(),
+        ..new_key(alice.id, prefix)
+    };
+    let by_ci = store
+        .create_auth_key(tagged("k1", Actor::OAuthClient(ci.id)))
+        .await
+        .unwrap();
+    assert_eq!(
+        (by_ci.created_by, by_ci.description.as_str()),
+        (Actor::OAuthClient(ci.id), "runner")
+    );
+    assert_eq!(
+        store.auth_key_by_prefix("k1").await.unwrap(),
+        Some(by_ci.clone())
+    );
+    let by_other = store
+        .create_auth_key(tagged("k2", Actor::OAuthClient(other.id)))
+        .await
+        .unwrap();
+    let by_admin = store
+        .create_auth_key(tagged("k3", Actor::Admin))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .create_auth_key(tagged("k4", Actor::OAuthClient(OAuthClientId(9))))
+            .await,
+        Err(PluginError::NotFound(_))
+    ));
+
+    // A client goes with its tokens and keys; the rest stays.
+    assert!(store.delete_oauth_client(ci.id).await.unwrap());
+    assert!(!store.delete_oauth_client(ci.id).await.unwrap());
+    assert_eq!(store.get_oauth_client(ci.id).await.unwrap(), None);
+    assert_eq!(store.list_oauth_clients().await.unwrap(), vec![other]);
+    assert_eq!(store.api_token_by_prefix("t2").await.unwrap(), None);
+    assert!(store.api_token_by_prefix("t3").await.unwrap().is_some());
+    assert_eq!(
+        store.list_auth_keys().await.unwrap(),
+        vec![by_other, by_admin]
+    );
+    // Ids are not handed out again.
+    let next = store
+        .create_oauth_client(new_client("ddd", &[]))
+        .await
+        .unwrap();
+    assert_eq!(next.id, OAuthClientId(3));
 }
 
 /// A machine holds a node for each user who logged in on it: its key is

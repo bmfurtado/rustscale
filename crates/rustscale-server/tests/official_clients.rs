@@ -4569,6 +4569,18 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
         .ping("fd7a:115c:a1e0::2")
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     assert!(out.contains("pong"), "{out}");
+
+    // The administrator is shown the address the web server keeps, and
+    // that it is switched off.
+    let nodes = server.nodes().unwrap();
+    let listed = |hostname: &str| nodes.iter().find(|n| n["hostname"] == hostname).unwrap();
+    assert_eq!(listed("web")["ipv4"], "100.64.0.2");
+    assert_eq!(listed("web")["ipv4_disabled"], true);
+    assert_eq!(listed("laptop")["ipv4"], "100.64.0.1");
+    assert!(listed("laptop").get("ipv4_disabled").is_none());
+    let table = server.admin_text(&["nodes", "list"]).unwrap();
+    assert!(table.contains("100.64.0.2 (off)"), "{table}");
+    assert!(!table.contains("100.64.0.1 (off)"), "{table}");
 }
 
 #[test]

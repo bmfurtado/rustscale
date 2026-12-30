@@ -230,7 +230,34 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         SELECT 'auth_keys_new', seq FROM sqlite_sequence WHERE name = 'auth_keys';
     DROP TABLE auth_keys;
     ALTER TABLE auth_keys_new RENAME TO auth_keys;",
-    // 13: whether a device is part of the tailnet or waits for an
+    // 13: OAuth clients of the API and the access tokens they are
+    // given, and for each pre-auth key the client that created it, if
+    // one did, and what its creator wrote about it. Deleting a client
+    // deletes its tokens and the keys it created.
+    "CREATE TABLE oauth_clients (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_id   TEXT NOT NULL UNIQUE,
+        secret_hash BLOB NOT NULL CHECK (length(secret_hash) = 32),
+        scopes      TEXT NOT NULL,
+        tags        TEXT NOT NULL,
+        description TEXT NOT NULL,
+        created_at  INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE api_tokens (
+        prefix      TEXT PRIMARY KEY,
+        secret_hash BLOB NOT NULL CHECK (length(secret_hash) = 32),
+        client      INTEGER NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE,
+        scopes      TEXT NOT NULL,
+        tags        TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
+        expires_at  INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX api_tokens_by_client ON api_tokens(client);
+    CREATE INDEX api_tokens_by_expiry ON api_tokens(expires_at);
+    ALTER TABLE auth_keys ADD COLUMN created_by_client INTEGER
+        REFERENCES oauth_clients(id) ON DELETE CASCADE;
+    ALTER TABLE auth_keys ADD COLUMN description TEXT NOT NULL DEFAULT '';",
+    // 14: whether a device is part of the tailnet or waits for an
     // administrator's approval, and whether a key approves the devices
     // that join with it. Every node from before was let in without
     // waiting and stays so; no key from before approves.
@@ -386,9 +413,11 @@ mod tests {
         assert_eq!(
             tables(&conn),
             [
+                "api_tokens",
                 "auth_keys",
                 "counters",
                 "nodes",
+                "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
                 "users"
@@ -564,9 +593,11 @@ mod tests {
         assert_eq!(
             tables(&conn),
             [
+                "api_tokens",
                 "auth_keys",
                 "counters",
                 "nodes",
+                "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
                 "users"
@@ -672,9 +703,11 @@ mod tests {
         assert_eq!(
             tables(&conn),
             [
+                "api_tokens",
                 "auth_keys",
                 "counters",
                 "nodes",
+                "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
                 "users"
@@ -723,7 +756,7 @@ mod tests {
     #[test]
     fn devices_from_before_approval_existed_stay_approved_and_no_key_approves() {
         let mut conn = Connection::open_in_memory().unwrap();
-        migrate(&mut conn, &MIGRATIONS[..12]).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..13]).unwrap();
         conn.execute_batch(
             "INSERT INTO users (name) VALUES ('alice');
              INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, tags, \
@@ -872,9 +905,11 @@ mod tests {
         assert_eq!(
             tables(&conn),
             [
+                "api_tokens",
                 "auth_keys",
                 "counters",
                 "nodes",
+                "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
                 "users"

@@ -42,6 +42,17 @@ pub async fn create_key(
     created_by: Actor,
     opts: KeyOptions,
 ) -> PluginResult<(String, AuthKey)> {
+    create_described_key(store, user, created_by, opts, String::new()).await
+}
+
+/// [`create_key`], with what the creator wrote about the key.
+pub async fn create_described_key(
+    store: &dyn Store,
+    user: Option<UserId>,
+    created_by: Actor,
+    opts: KeyOptions,
+    description: String,
+) -> PluginResult<(String, AuthKey)> {
     let prefix = random_hex(PREFIX_LEN / 2)?;
     let secret = random_hex(32)?;
     let record = store
@@ -56,6 +67,7 @@ pub async fn create_key(
             created_at: SystemTime::now(),
             expires_at: opts.expires_at,
             preapproved: opts.preapproved,
+            description,
         })
         .await?;
     Ok((format!("{KEY_PREFIX}{prefix}-{secret}"), record))
@@ -153,7 +165,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, TailnetView};
+    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, TagGiver, TailnetView};
     use rustscale_store_memory::MemoryStore;
     use rustscale_types::{MachineKey, NodeKey};
 
@@ -246,7 +258,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct TagGate {
         closed: std::sync::atomic::AtomicBool,
-        asked: std::sync::Mutex<Option<(Actor, usize)>>,
+        asked: std::sync::Mutex<Option<(String, usize)>>,
     }
 
     impl PolicyEngine for TagGate {
@@ -263,10 +275,10 @@ mod tests {
             &self,
             _: &Ctx,
             users: &[rustscale_types::User],
-            by: Actor,
+            by: TagGiver<'_>,
             tags: &BTreeSet<String>,
         ) -> PluginResult<()> {
-            *self.asked.lock().unwrap() = Some((by, users.len()));
+            *self.asked.lock().unwrap() = Some((format!("{by:?}"), users.len()));
             match tags.first() {
                 Some(tag) if self.closed.load(std::sync::atomic::Ordering::SeqCst) => {
                     Err(PluginError::Invalid(format!("{tag} is not defined")))
@@ -383,13 +395,14 @@ mod tests {
         // The node is alice's; the tags come on bob's authority, and the
         // policy was shown both users to judge that by.
         assert_eq!((grant.user, grant.tags_by), (Some(alice), Actor::User(bob)));
-        assert_eq!(*gate.asked.lock().unwrap(), Some((Actor::User(bob), 2)));
+        let asked = |by: TagGiver<'_>| Some((format!("{by:?}"), 2));
+        assert_eq!(*gate.asked.lock().unwrap(), asked(TagGiver::User(bob)));
 
         let (by_admin, _) = create_key(&*store, Some(alice), Actor::Admin, tagged())
             .await
             .unwrap();
         auth.authenticate(&request(Some(&by_admin))).await.unwrap();
-        assert_eq!(*gate.asked.lock().unwrap(), Some((Actor::Admin, 2)));
+        assert_eq!(*gate.asked.lock().unwrap(), asked(TagGiver::Admin));
     }
 
     #[tokio::test]

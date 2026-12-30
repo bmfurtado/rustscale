@@ -7,6 +7,7 @@
 //! listener of its own. [`tls`] serves the public router over HTTPS.
 
 pub mod admin;
+pub mod api;
 pub mod config;
 mod control;
 #[cfg(feature = "derp-server")]
@@ -44,6 +45,8 @@ pub struct AppState {
     /// trailing slash. Login URLs handed to clients are built on it.
     pub server_url: Arc<str>,
     pub metrics: Arc<Metrics>,
+    /// Whether the public listener serves the API under `/api/v2`.
+    pub api_enabled: bool,
     logins: Arc<login::Confirmations>,
     /// The relay this server runs itself, if any.
     #[cfg(feature = "derp-server")]
@@ -66,6 +69,7 @@ impl AppState {
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
             metrics,
+            api_enabled: true,
             logins: Arc::default(),
             #[cfg(feature = "derp-server")]
             relay: None,
@@ -84,12 +88,9 @@ impl AppState {
     pub async fn build(config: &Config, control_key: Arc<ControlKey>) -> anyhow::Result<Self> {
         let metrics = Arc::new(Metrics::new());
         let tailnet = tailnet_from(config, Some(&metrics)).await?;
-        Ok(Self::with_metrics(
-            tailnet,
-            control_key,
-            &config.server_url,
-            metrics,
-        ))
+        let mut state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
+        state.api_enabled = config.api.enabled;
+        Ok(state)
     }
 }
 
@@ -406,6 +407,10 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(control::routes())
         .merge(login::routes());
+    let router = match state.api_enabled {
+        true => router.merge(api::routes()),
+        false => router,
+    };
     #[cfg(feature = "derp-server")]
     let router = router.merge(derp::routes());
     router
@@ -918,6 +923,64 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (_, theirs) = call(&app, "GET", "/v1/nodes?user=tagged-devices", None).await;
         assert_eq!(theirs, json!([]));
+    }
+
+    #[tokio::test]
+    async fn admin_oauth_clients_create_list_and_delete() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let path = "/v1/oauth-clients";
+
+        for refused in [
+            json!({"scopes": []}),
+            json!({"scopes": ["nonsense"], "tags": ["tag:ci"]}),
+            json!({"scopes": ["auth_keys"]}),
+            json!({"scopes": ["auth_keys"], "tags": ["ci"]}),
+        ] {
+            let (status, body) = call(&app, "POST", path, Some(refused.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        }
+        let (_, none) = call(&app, "GET", path, None).await;
+        assert_eq!(none, json!([]));
+
+        let req = json!({
+            "scopes": ["devices:core", "auth_keys"],
+            "tags": ["tag:ci"],
+            "description": "the operator",
+        });
+        let (status, made) = call(&app, "POST", path, Some(req)).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        let client_id = made["client_id"].as_str().unwrap();
+        let secret = made["secret"].as_str().unwrap();
+        assert!(secret.starts_with(&format!("tskey-client-{client_id}-")));
+        assert_eq!(made["scopes"], json!(["auth_keys", "devices:core"]));
+        assert_eq!(made["tags"], json!(["tag:ci"]));
+        assert_eq!(made["description"], "the operator");
+
+        // Listing never shows the secret again.
+        let (_, listed) = call(&app, "GET", path, None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["client_id"], client_id);
+        assert!(listed[0].get("secret").is_none());
+        assert!(
+            !listed
+                .to_string()
+                .contains(secret.rsplit('-').next().unwrap())
+        );
+
+        // The secret is the client's, until the client is deleted.
+        let store = &state.tailnet.plugins().store;
+        let found = api::auth::client_for_secret(&**store, secret).await;
+        assert_eq!(found.unwrap().unwrap().client_id, client_id);
+        let one = format!("{path}/{}", made["id"]);
+        let (status, _) = call(&app, "DELETE", &one, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let found = api::auth::client_for_secret(&**store, secret).await;
+        assert_eq!(found.unwrap(), None);
+        let (status, _) = call(&app, "DELETE", &one, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, none) = call(&app, "GET", path, None).await;
+        assert_eq!(none, json!([]));
     }
 
     #[tokio::test]

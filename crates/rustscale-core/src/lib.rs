@@ -26,7 +26,7 @@ use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
     PostureProvider, RegistrationId, RegistrationRequest, RequestId, RouterRoutes, StateCtx, Store,
-    TailnetView, Transaction, tags_not_permitted,
+    TagGiver, TailnetView, Transaction, tags_not_permitted,
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
@@ -1349,6 +1349,29 @@ impl Tailnet {
         Ok(true)
     }
 
+    /// Remove an OAuth client of the API, with its access tokens and
+    /// the pre-auth keys it created. The nodes those keys registered
+    /// stay. Returns whether the client existed.
+    pub async fn delete_oauth_client(
+        &self,
+        id: rustscale_types::OAuthClientId,
+    ) -> CoreResult<bool> {
+        let deleted = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            Ok(tx.delete_oauth_client(id).await?.then_some(tx))
+        })
+        .await?;
+        let Some(tx) = deleted else {
+            return Ok(false);
+        };
+        tx.commit().await?;
+        tracing::info!(
+            client = id.0,
+            "OAuth client deleted with its tokens and keys"
+        );
+        Ok(true)
+    }
+
     /// What `user` is known by to peers and in listings; see
     /// [`User::login_name`].
     pub async fn login_name(&self, user: &User) -> CoreResult<String> {
@@ -1539,6 +1562,13 @@ impl Tailnet {
         Ok(())
     }
 
+    /// The nodes whose IPv4 address is switched off by the policy's
+    /// `disable-ipv4` attribute: each keeps the address, unused, and
+    /// gets it back when the attribute goes.
+    pub async fn nodes_without_ipv4(&self) -> CoreResult<BTreeSet<NodeId>> {
+        netmap::without_ipv4(self).await
+    }
+
     /// The routes each node is serving now: the subnet routes it was
     /// chosen for among the nodes that could serve them, and its exit
     /// routes. Nodes serving none are left out.
@@ -1712,6 +1742,18 @@ impl Tailnet {
         id: NodeId,
         tags: BTreeSet<String>,
     ) -> CoreResult<Option<Node>> {
+        self.set_node_tags_by(id, Actor::Admin, tags).await
+    }
+
+    /// [`Tailnet::set_node_tags`], on behalf of `by`: it also fails with
+    /// [`PluginError::Invalid`] if one of the tags is not theirs to
+    /// give.
+    pub async fn set_node_tags_by(
+        &self,
+        id: NodeId,
+        by: Actor,
+        tags: BTreeSet<String>,
+    ) -> CoreResult<Option<Node>> {
         if tags.is_empty() {
             return Err(PluginError::Invalid(
                 "a node's tags cannot all be removed: name at least one tag".into(),
@@ -1733,7 +1775,7 @@ impl Tailnet {
             // transaction that writes the tags.
             self.follow_stored_policy(&ctx, &*tx).await?;
             StateCtx::new(&ctx, &*tx, self.plugins.policy.as_deref())
-                .check_tags(Actor::Admin, &tags)
+                .check_tags(by, &tags)
                 .await?;
             if node.tags == tags {
                 return Ok(Some((None, node)));
@@ -1766,7 +1808,7 @@ impl Tailnet {
         };
         if let Some(tx) = tx {
             commit_change(tx).await?;
-            tracing::info!(node = id.0, tags = ?node.tags, "node tags set by an administrator");
+            tracing::info!(node = id.0, tags = ?node.tags, ?by, "node tags set");
             self.notify_changed();
         }
         Ok(Some(node))
@@ -2231,6 +2273,26 @@ impl Tailnet {
         let store = self.store();
         let asked = StateCtx::new(&ctx, store, self.plugins.policy.as_deref());
         Ok(asked.check_tags(by, tags).await?)
+    }
+
+    /// Whether the policy in force lets someone who holds the tags
+    /// `held`, and is nobody else, give a node `tags`; see
+    /// [`TagGiver::Holding`]. Without a policy engine they give what
+    /// they hold.
+    pub async fn check_tags_held(
+        &self,
+        held: &BTreeSet<String>,
+        tags: &BTreeSet<String>,
+    ) -> CoreResult<()> {
+        let Some(engine) = &self.plugins.policy else {
+            return match tags.is_subset(held) {
+                true => Ok(()),
+                false => Err(tags_not_permitted(tags.difference(held)).into()),
+            };
+        };
+        let ctx = self.ctx();
+        let users = self.store().list_users().await?;
+        Ok(engine.check_tags(&ctx, &users, TagGiver::Holding(held), tags)?)
     }
 
     /// Replaces the policy and has every connected node told what it now

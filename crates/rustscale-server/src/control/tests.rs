@@ -3122,6 +3122,10 @@ async fn the_policys_node_attributes_reach_the_nodes_they_target() {
     assert_eq!(web["Addresses"], json!(["fd7a:115c:a1e0::2/128"]));
     assert_eq!(web["AllowedIPs"], json!(["fd7a:115c:a1e0::2/128"]));
     assert_eq!(web["CapMap"], Value::Null);
+    // The web server keeps the address it is not told of, and an
+    // administrator's listing can say so.
+    let without_ipv4 = server.state.tailnet.nodes_without_ipv4().await.unwrap();
+    assert_eq!(without_ipv4, [NodeId(2)].into());
 
     // Attributes go when the policy that gave them does.
     server

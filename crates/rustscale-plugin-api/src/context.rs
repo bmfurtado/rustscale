@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime};
 
 use rustscale_types::Actor;
 
-use crate::{PluginResult, PolicyEngine, Store};
+use crate::{PluginResult, PolicyEngine, Store, TagGiver, tags_not_permitted};
 
 /// Names one operation of the core in logs, across every plugin it calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,9 +114,33 @@ impl<'a> StateCtx<'a> {
             // No tags, nothing to ask: most registrations carry none.
             Some(policy) if !tags.is_empty() => {
                 let users = self.store.list_users().await?;
+                let client = match by {
+                    // A client that is gone gives nothing.
+                    Actor::OAuthClient(id) => match self.store.get_oauth_client(id).await? {
+                        Some(client) => Some(client),
+                        None => return Err(tags_not_permitted(tags)),
+                    },
+                    Actor::Admin | Actor::User(_) => None,
+                };
+                let by = match (by, &client) {
+                    (Actor::User(user), _) => TagGiver::User(user),
+                    (_, Some(client)) => TagGiver::Holding(&client.tags),
+                    (_, None) => TagGiver::Admin,
+                };
                 policy.check_tags(self.base, &users, by, tags)
             }
-            _ => Ok(()),
+            // Without a policy nothing says who owns a tag. A client
+            // still gives only what it holds, and one that is gone
+            // gives nothing.
+            _ => match by {
+                Actor::OAuthClient(id) if !tags.is_empty() => {
+                    match self.store.get_oauth_client(id).await? {
+                        Some(client) if tags.is_subset(&client.tags) => Ok(()),
+                        _ => Err(tags_not_permitted(tags)),
+                    }
+                }
+                _ => Ok(()),
+            },
         }
     }
 }

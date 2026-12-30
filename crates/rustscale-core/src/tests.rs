@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use rustscale_plugin_api::{Grant, StaticDerpSource, TailnetView, async_trait};
+use rustscale_plugin_api::{Grant, StaticDerpSource, TagGiver, TailnetView, async_trait};
 use rustscale_store_memory::MemoryStore;
 use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId, UserProfile};
 
@@ -2111,12 +2111,12 @@ impl PolicyEngine for WordPolicy {
         &self,
         _: &Ctx,
         _: &[User],
-        by: Actor,
+        by: TagGiver<'_>,
         tags: &BTreeSet<String>,
     ) -> PluginResult<()> {
         // `tag:notyours` is nobody's to give; while the policy is
         // `closed` no tag is defined at all.
-        if let (Some(tag), Actor::User(_)) = (tags.get("tag:notyours"), by) {
+        if let (Some(tag), TagGiver::User(_)) = (tags.get("tag:notyours"), by) {
             return Err(rustscale_plugin_api::tags_not_permitted([tag]));
         }
         match tags.first() {
@@ -2549,6 +2549,7 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
             created_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
             preapproved: false,
+            description: String::new(),
         })
         .await
         .unwrap();
@@ -3004,6 +3005,7 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
             created_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
             preapproved: false,
+            description: String::new(),
         };
         store.create_auth_key(key(alice, "a1")).await.unwrap();
         store.create_auth_key(key(alice, "a2")).await.unwrap();
@@ -3108,6 +3110,7 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
             created_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
             preapproved: false,
+            description: String::new(),
         })
         .await
         .unwrap();
@@ -4015,7 +4018,13 @@ impl PolicyEngine for RouteApprover {
         *self.exits.lock().unwrap() = text == Some("exits");
         Ok(())
     }
-    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(
+        &self,
+        _: &Ctx,
+        _: &[User],
+        _: TagGiver<'_>,
+        _: &BTreeSet<String>,
+    ) -> PluginResult<()> {
         Ok(())
     }
     fn filter_for(
@@ -4171,7 +4180,13 @@ impl PolicyEngine for Steerer {
         *self.through.lock().unwrap() = text.map(|id| id.parse().unwrap());
         Ok(())
     }
-    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(
+        &self,
+        _: &Ctx,
+        _: &[User],
+        _: TagGiver<'_>,
+        _: &BTreeSet<String>,
+    ) -> PluginResult<()> {
         Ok(())
     }
     fn filter_for(
@@ -4663,7 +4678,13 @@ impl PolicyEngine for Attributor {
     fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
         Ok(())
     }
-    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(
+        &self,
+        _: &Ctx,
+        _: &[User],
+        _: TagGiver<'_>,
+        _: &BTreeSet<String>,
+    ) -> PluginResult<()> {
         Ok(())
     }
     fn filter_for(

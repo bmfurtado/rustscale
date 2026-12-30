@@ -1,0 +1,217 @@
+//! Devices through the API: `/api/v2/tailnet/{tailnet}/devices` and
+//! `/api/v2/device/{id}`.
+
+use std::collections::BTreeSet;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use rustscale_types::{Node, NodeId, User};
+use serde::{Deserialize, Serialize};
+
+use super::auth::{Action, Caller};
+use super::{ApiError, ApiResult, allow, check_tailnet};
+use crate::AppState;
+use crate::control::TAGGED_DEVICES_LOGIN;
+use crate::tailcfg::format_time;
+
+/// What Tailscale writes for a time that is not set.
+const NO_TIME: &str = "0001-01-01T00:00:00Z";
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Device {
+    addresses: Vec<String>,
+    /// The device's name in MagicDNS.
+    name: String,
+    /// Tailscale has two ids for a device, an older numeric one and
+    /// `nodeId`. Here they are the same, and either names the device.
+    id: String,
+    node_id: String,
+    authorized: bool,
+    user: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    key_expiry_disabled: bool,
+    blocks_incoming_connections: bool,
+    client_version: String,
+    created: String,
+    expires: String,
+    hostname: String,
+    is_ephemeral: bool,
+    is_external: bool,
+    connected_to_control: bool,
+    machine_key: String,
+    node_key: String,
+    os: String,
+    update_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advertised_routes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled_routes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct Devices {
+    devices: Vec<Device>,
+}
+
+/// `?fields=all` adds the routes to each device; the default leaves
+/// them out, as on Tailscale.
+#[derive(Debug, Deserialize)]
+pub(super) struct Fields {
+    #[serde(default)]
+    fields: Option<String>,
+}
+
+impl Fields {
+    fn all(&self) -> bool {
+        self.fields.as_deref() == Some("all")
+    }
+}
+
+fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
+    let hostinfo = |field: &str| node.hostinfo.as_ref().and_then(|info| info.get(field));
+    let text = |field: &str| {
+        hostinfo(field)
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let user = match node.user {
+        Some(id) => users.iter().find(|user| user.id == id).map_or_else(
+            || format!("#{}", id.0),
+            |user| user.login_name(users).into_owned(),
+        ),
+        None => TAGGED_DEVICES_LOGIN.to_owned(),
+    };
+    let routes = |routes: &[ipnet::IpNet]| routes.iter().map(ToString::to_string).collect();
+    let advertised = node.advertised_routes();
+    let enabled: Vec<_> = node
+        .approved_routes
+        .iter()
+        .filter(|route| advertised.contains(route))
+        .copied()
+        .collect();
+    Device {
+        addresses: (node.ipv4.map(|a| a.to_string()).into_iter())
+            .chain(node.ipv6.map(|a| a.to_string()))
+            .collect(),
+        name: format!("{}.{}", node.given_name, state.tailnet.config().base_domain),
+        id: node.id.0.to_string(),
+        node_id: node.id.0.to_string(),
+        authorized: node.approved,
+        user,
+        key_expiry_disabled: node.key_expiry.is_none(),
+        blocks_incoming_connections: hostinfo("ShieldsUp")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false),
+        client_version: rustscale_core::client_version(&node)
+            .unwrap_or_default()
+            .to_owned(),
+        created: format_time(node.created_at),
+        expires: node
+            .key_expiry
+            .map_or_else(|| NO_TIME.to_owned(), format_time),
+        hostname: node.hostname.clone(),
+        is_ephemeral: node.ephemeral,
+        is_external: false,
+        connected_to_control: state.tailnet.is_online(node.id),
+        machine_key: node.machine_key.to_string(),
+        node_key: node.node_key.to_string(),
+        os: text("OS"),
+        update_available: false,
+        advertised_routes: all.then(|| routes(&advertised)),
+        enabled_routes: all.then(|| routes(&enabled)),
+        tags: node.tags.into_iter().collect(),
+    }
+}
+
+/// `GET /api/v2/tailnet/{tailnet}/devices`
+pub(super) async fn list(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    Query(fields): Query<Fields>,
+) -> ApiResult<Json<Devices>> {
+    check_tailnet(&state, &tailnet)?;
+    allow(&caller, Action::ReadDevices)?;
+    let store = &state.tailnet.plugins().store;
+    let users = store.list_users().await?;
+    let nodes = store.list_nodes().await?;
+    Ok(Json(Devices {
+        devices: nodes
+            .into_iter()
+            .map(|node| view(&state, &users, node, fields.all()))
+            .collect(),
+    }))
+}
+
+fn device_id(text: &str) -> ApiResult<NodeId> {
+    // An id that is not a number is the id of no device.
+    let id = text.parse().map_err(|_| ApiError::not_found("device"))?;
+    Ok(NodeId(id))
+}
+
+/// `GET /api/v2/device/{id}`
+pub(super) async fn get(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Query(fields): Query<Fields>,
+) -> ApiResult<Json<Device>> {
+    allow(&caller, Action::ReadDevices)?;
+    let store = &state.tailnet.plugins().store;
+    let node = store.get_node(device_id(&id)?).await?;
+    let node = node.ok_or_else(|| ApiError::not_found("device"))?;
+    let users = store.list_users().await?;
+    Ok(Json(view(&state, &users, node, fields.all())))
+}
+
+/// `DELETE /api/v2/device/{id}`: remove the device from the tailnet.
+pub(super) async fn delete(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    match state.tailnet.delete_node(id).await? {
+        true => {
+            tracing::info!(node = id.0, by = ?caller.actor(), "node deleted through the API");
+            Ok(())
+        }
+        false => Err(ApiError::not_found("device")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SetTags {
+    tags: Vec<String>,
+}
+
+/// `POST /api/v2/device/{id}/tags`: give the device these tags in place
+/// of those it has, and of its user. An OAuth client gives only tags
+/// its token holds or that these own in the policy.
+pub(super) async fn set_tags(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Json(request): Json<SetTags>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    let tags: BTreeSet<String> = request.tags.into_iter().collect();
+    if let Caller::OAuthClient { tags: held, .. } = &caller {
+        // By what this token carries, which may be less than its
+        // client holds.
+        state.tailnet.check_tags_held(held, &tags).await?;
+    }
+    let tagged = state
+        .tailnet
+        .set_node_tags_by(id, caller.actor(), tags)
+        .await?;
+    match tagged {
+        Some(_) => Ok(()),
+        None => Err(ApiError::not_found("device")),
+    }
+}
