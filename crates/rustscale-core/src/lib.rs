@@ -5,6 +5,7 @@
 //! nodes are connected, and builds each node's [`NetMap`]. Every change bumps
 //! a generation counter that map streams subscribe to.
 
+mod c2n;
 pub mod dns;
 mod health;
 mod ipalloc;
@@ -32,6 +33,10 @@ use rustscale_types::{
 };
 use tokio::sync::watch;
 
+pub use c2n::{
+    ANSWER_PATH as C2N_ANSWER_PATH, ClientUpdate, MAX_ANSWER_BYTES as MAX_C2N_ANSWER_BYTES,
+    UPDATE_WINDOW as CLIENT_UPDATE_WINDOW, clean_client_text, client_version,
+};
 pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
@@ -78,6 +83,9 @@ impl Plugins {
 /// Settings the core needs from the server configuration.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
+    /// The URL clients reach this server at, as they are given it to
+    /// log in. A request to a client names it as where to answer.
+    pub server_url: String,
     pub ipv4_prefix: Ipv4Net,
     pub ipv6_prefix: Ipv6Net,
     /// How a new node's addresses are chosen from the prefixes.
@@ -127,6 +135,7 @@ impl CoreConfig {
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
+            server_url: String::new(),
             ipv4_prefix: "100.64.0.0/10".parse().expect("valid"),
             ipv6_prefix: "fd7a:115c:a1e0::/48".parse().expect("valid"),
             ip_allocation: IpAllocation::Sequential,
@@ -370,6 +379,8 @@ struct Inner {
     connections: Mutex<HashMap<NodeId, usize>>,
     /// The open map streams, to send a node a request; see [`ping`].
     pings: ping::Streams,
+    /// Requests to clients that wait for an answer; see [`c2n`].
+    c2n: c2n::Requests,
     /// Which node serves each subnet route; see [`routes::elect`]. Kept
     /// so that a route stays with the node serving it for as long as
     /// that node can.
@@ -417,6 +428,7 @@ impl Tailnet {
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
                 pings: ping::Streams::default(),
+                c2n: c2n::Requests::default(),
                 primaries: Mutex::new(BTreeMap::new()),
                 health: Mutex::new(health::Health::default()),
                 inactive: Mutex::new(Inactive::default()),

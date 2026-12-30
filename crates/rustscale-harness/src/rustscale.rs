@@ -200,8 +200,8 @@ impl RustscaleProcess {
             .with_context(|| format!("parsing output of rustscale {args:?}"))
     }
 
-    /// Run an admin CLI command against this server and return what it
-    /// prints for people to read.
+    /// Run an admin CLI command and return what it prints for a person
+    /// to read.
     pub fn admin_text(&self, args: &[&str]) -> anyhow::Result<String> {
         let out = Command::new(&self.bin)
             .arg("--socket")
@@ -215,7 +215,7 @@ impl RustscaleProcess {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        String::from_utf8(out.stdout).context("output that is not text")
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     pub fn create_user(&self, name: &str) -> anyhow::Result<()> {
