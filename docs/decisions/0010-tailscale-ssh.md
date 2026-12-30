@@ -1,6 +1,6 @@
 # 0010: Tailscale SSH rules
 
-Status: proposed (2026-12-29).
+Status: accepted (2026-12-30). The maintainer agreed to the choices below.
 
 ## Decision
 
