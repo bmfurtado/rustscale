@@ -650,6 +650,7 @@ description = "SSH check rules: a device holds a connection until the person beh
 status = "implemented"
 tests = [
     "rustscale-policy::a_compiled_check_rule_carries_the_period_the_policy_names",
+    "rustscale-core::an_ssh_check_rule_never_lets_in_a_node_without_a_user",
     "rustscale-server::a_check_rule_holds_a_connection_until_someone_vouches_for_it",
     "rustscale-server::a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login",
     "rustscale-server::a_proof_for_an_ssh_check_outlasts_a_restart",

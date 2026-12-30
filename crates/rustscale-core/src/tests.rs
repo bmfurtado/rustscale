@@ -178,7 +178,11 @@ async fn a_tagged_node_needs_no_user() {
             grant: nobodys(&BTreeSet::new()),
         }),
     ];
+    // A policy under which anyone may give `tag:server`, so that what
+    // is refused below is refused for whose the node is.
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
     let net = Tailnet::new(plugins);
+    net.set_policy("open").await.unwrap();
     let stored = async || net.plugins().store.list_nodes().await.unwrap();
 
     let outcome = net.register(input(1, 1, Some("tagged"))).await.unwrap();
@@ -212,6 +216,68 @@ async fn a_tagged_node_needs_no_user() {
     assert_ne!(hers.id, node.id);
     assert_eq!((hers.user, hers.tags.is_empty()), (Some(alice), true));
     assert_eq!(stored().await.len(), 3);
+
+    // Nor does a login on that machine. Asking for tags would need the
+    // machine's tagged node, which is not hers: she is refused. Without
+    // tags her login renews her own node. The tagged node stays as it
+    // is, with no user, through both.
+    let untouched = net.plugins().store.get_node(node.id).await.unwrap();
+    let id = pending(
+        net.register(asking_for(&["tag:server"], 1, 6, None))
+            .await
+            .unwrap(),
+    );
+    let refused = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CoreError::MachineTaggedByAnother),
+        "{refused:?}"
+    );
+    let id = pending(net.register(input(1, 7, None)).await.unwrap());
+    let (renewed, _) = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    assert_eq!((renewed.id, renewed.user), (hers.id, Some(alice)));
+    assert!(renewed.tags.is_empty());
+    assert_eq!(
+        net.plugins().store.get_node(node.id).await.unwrap(),
+        untouched
+    );
+    assert_eq!(untouched.unwrap().user, None);
+    assert_eq!(stored().await.len(), 3);
+
+    // A person with no node on such a machine gets one of their own,
+    // not the tagged one.
+    let bob = net.plugins().store.create_user("bob").await.unwrap().id;
+    let tagged_only = authorized(net.register(input(4, 8, Some("tagged"))).await.unwrap());
+    let id = pending(net.register(input(4, 9, None)).await.unwrap());
+    let (his, _) = net
+        .complete_registration(&id, Approval::Admin(bob))
+        .await
+        .unwrap();
+    assert_ne!(his.id, tagged_only.id);
+    assert_eq!((his.user, his.tags.is_empty()), (Some(bob), true));
+    let id = pending(
+        net.register(asking_for(&["tag:server"], 4, 10, None))
+            .await
+            .unwrap(),
+    );
+    let refused = net
+        .complete_registration(&id, Approval::Admin(bob))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CoreError::MachineTaggedByAnother),
+        "{refused:?}"
+    );
+    let kept = net.plugins().store.get_node(tagged_only.id).await.unwrap();
+    assert_eq!(kept.unwrap().user, None);
+    net.delete_node(his.id).await.unwrap();
+    net.delete_node(tagged_only.id).await.unwrap();
+    assert!(net.delete_user(bob).await.unwrap());
 
     // Neither a user nor tags: nobody would own the node.
     let refused = net.register(input(3, 5, Some("neither"))).await;
@@ -2014,6 +2080,9 @@ async fn an_expired_node_must_log_in_again_and_is_cut_off_meanwhile() {
 #[derive(Debug, Default)]
 struct WordPolicy {
     closed: Mutex<bool>,
+    /// Whether the SSH rule holds connections for a check instead of
+    /// letting them in: the policy `checking`.
+    checking: Mutex<bool>,
 }
 
 impl PolicyEngine for WordPolicy {
@@ -2023,7 +2092,7 @@ impl PolicyEngine for WordPolicy {
 
     fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
         match text {
-            "open" | "closed" => Ok(()),
+            "open" | "closed" | "checking" => Ok(()),
             other => Err(PluginError::Invalid(format!("unknown word {other:?}"))),
         }
     }
@@ -2033,6 +2102,7 @@ impl PolicyEngine for WordPolicy {
             self.check(ctx, None, text)?;
         }
         *self.closed.lock().unwrap() = text == Some("closed");
+        *self.checking.lock().unwrap() = text == Some("checking");
         Ok(())
     }
 
@@ -2065,7 +2135,8 @@ impl PolicyEngine for WordPolicy {
         Ok(Vec::new())
     }
 
-    /// While open, every other node may log in as root.
+    /// While open, every other node may log in as root; while
+    /// `checking`, after a check.
     fn ssh_rules_for(
         &self,
         _: &Ctx,
@@ -2083,7 +2154,10 @@ impl PolicyEngine for WordPolicy {
                 .filter_map(|n| n.ipv4.map(std::net::IpAddr::V4))
                 .collect(),
             ssh_users: [("root".to_owned(), "root".to_owned())].into(),
-            action: rustscale_types::SshAction::Accept,
+            action: match *self.checking.lock().unwrap() {
+                true => rustscale_types::SshAction::Check,
+                false => rustscale_types::SshAction::Accept,
+            },
             check_period: None,
             accept_env: Vec::new(),
         }])
@@ -2163,6 +2237,75 @@ async fn a_netmap_carries_the_ssh_rules_of_the_policy_in_force() {
     net.plugins().store.bump_generation().await.unwrap();
     assert!(net.netmap(a.id).await.unwrap().unwrap().ssh.is_empty());
     assert_eq!(net.netmap(b.id).await.unwrap().unwrap().ssh.len(), 1);
+}
+
+/// A check asks the person behind the connecting node to sign in. A
+/// tagged node without a user has nobody behind it, so a check rule
+/// that covers it neither lets it in nor opens a sign-in for anyone.
+#[tokio::test]
+async fn an_ssh_check_rule_never_lets_in_a_node_without_a_user() {
+    let store = Arc::new(MemoryStore::new());
+    let alice = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(alice),
+        }),
+        Arc::new(KeyAuth {
+            key: "tagged",
+            grant: Grant {
+                user: None,
+                tags: ["tag:server".to_owned()].into(),
+                tags_by: Actor::Admin,
+                ephemeral: false,
+            },
+        }),
+    ];
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+    net.set_policy("checking").await.unwrap();
+    let hers = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let nobodys = authorized(net.register(input(2, 2, Some("tagged"))).await.unwrap());
+    let server = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    assert_eq!((hers.user, nobodys.user), (Some(alice), None));
+
+    // The rule covers both sources, as the server's device is told.
+    let map = net.netmap(server.id).await.unwrap().unwrap();
+    assert_eq!(map.ssh[0].action, rustscale_types::SshAction::Check);
+    for source in [&hers, &nobodys] {
+        let address = std::net::IpAddr::V4(source.ipv4.unwrap());
+        assert!(map.ssh[0].principals.contains(&address));
+    }
+
+    let ask = async |source: &Node| {
+        let connection = SshConnection {
+            source: source.id,
+            destination: server.id,
+            ssh_user: "root".into(),
+            local_user: "root".into(),
+        };
+        let answer = net.ssh_check(&server.machine_key, &connection, None);
+        answer.await.unwrap().unwrap()
+    };
+    assert_eq!(
+        ask(&nobodys).await,
+        SshCheckAnswer::Refuse(SshCheckRefusal::NoRule)
+    );
+    assert_eq!(net.pending_ssh_checks().await.unwrap(), []);
+
+    // The same rule holds her node's connection for her to sign in.
+    let held = ask(&hers).await;
+    assert!(matches!(held, SshCheckAnswer::SignIn(_)), "{held:?}");
+    let waiting = net.pending_ssh_checks().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].source.id, hers.id);
+    // Still nothing for the node without a user, whoever is waiting.
+    assert_eq!(
+        ask(&nobodys).await,
+        SshCheckAnswer::Refuse(SshCheckRefusal::NoRule)
+    );
+    assert_eq!(net.pending_ssh_checks().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
