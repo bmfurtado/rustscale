@@ -63,6 +63,8 @@ pub(crate) enum MapResponse {
     KeepAlive,
     /// Word that the server no longer knows the node.
     NodeGone,
+    /// A request for the node to call the server back.
+    Ping,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
@@ -187,6 +189,7 @@ impl Metrics {
             MapResponse::Changes => "changes",
             MapResponse::KeepAlive => "keepalive",
             MapResponse::NodeGone => "node_gone",
+            MapResponse::Ping => "ping",
         };
         self.map_responses.get_or_create(&KindLabels { kind }).inc();
     }
