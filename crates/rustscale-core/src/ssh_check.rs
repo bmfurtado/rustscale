@@ -161,22 +161,23 @@ impl SshChecks {
         let same_pair = |c: &SshConnection| {
             c.source == connection.source && c.destination == connection.destination
         };
-        if waiting
+        // A pair at its limit gives up its oldest sign-in for the new
+        // one, but only if the new one is then let in: the limits below
+        // count as if the oldest were gone already.
+        let replaced = (waiting
             .values()
             .filter(|e| same_pair(&e.connection))
             .count()
-            >= MAX_WAITING_PER_PAIR
-        {
-            // Dropping it ends the wait of whoever still holds on to it.
-            let oldest = waiting
-                .iter()
-                .filter(|(_, e)| same_pair(&e.connection))
-                .min_by_key(|(_, e)| e.expires)
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                waiting.remove(&oldest);
-            }
-        }
+            >= MAX_WAITING_PER_PAIR)
+            .then(|| {
+                waiting
+                    .iter()
+                    .filter(|(_, e)| same_pair(&e.connection))
+                    .min_by_key(|(_, e)| e.expires)
+                    .map(|(id, _)| id.clone())
+            })
+            .flatten();
+        let freed = usize::from(replaced.is_some());
         let to_device = waiting
             .values()
             .filter(|e| e.connection.destination == connection.destination)
@@ -185,11 +186,15 @@ impl SshChecks {
             .values()
             .filter(|e| e.connection.source == connection.source)
             .count();
-        if waiting.len() >= MAX_WAITING
-            || to_device >= MAX_WAITING_PER_DEVICE
-            || from_source >= MAX_WAITING_PER_SOURCE
+        if waiting.len() - freed >= MAX_WAITING
+            || to_device - freed >= MAX_WAITING_PER_DEVICE
+            || from_source - freed >= MAX_WAITING_PER_SOURCE
         {
             return Ok(None);
+        }
+        if let Some(oldest) = replaced {
+            // Dropping it ends the wait of whoever still holds on to it.
+            waiting.remove(&oldest);
         }
         waiting.insert(
             id.clone(),

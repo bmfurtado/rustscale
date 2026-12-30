@@ -1990,6 +1990,19 @@ async fn one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server() {
     );
     // Everyone else is still asked.
     assert!(devices[4].get(&root_login(7, 6)).await.1["holdAndDelegate"].is_string());
+    // At its limit the laptop can still try again where it already
+    // waits: the new connection takes the place of its oldest there.
+    let from_laptop = async || {
+        let waiting = tailnet.pending_ssh_checks().await.unwrap();
+        waiting
+            .iter()
+            .filter(|check| check.source.id == NodeId(1))
+            .count()
+    };
+    assert_eq!(from_laptop().await, 16);
+    let (_, action) = devices[1].get(&root_login(1, 3)).await;
+    assert!(action["holdAndDelegate"].is_string(), "{action}");
+    assert_eq!(from_laptop().await, 16);
 }
 
 #[tokio::test(start_paused = true)]

@@ -611,6 +611,7 @@ tests = [
     "rustscale-server::one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server",
     "rustscale-server::admin_ssh_checks_list_approve_and_deny",
     "rustscale-server::a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it",
+    "rustscale-server::ssh_check_rules_hold_and_let_in_the_same_logins_as_on_headscale",
 ]
 
 [[feature]]

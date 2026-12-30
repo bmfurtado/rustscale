@@ -86,6 +86,14 @@ an administrator otherwise. The rest is up for discussion.
 A `check` rule has the device hold a connection and ask the server
 whether the person behind it has proved who they are lately.
 
+Which logins are held, let in after an approval, let in unasked within
+the period and refused after a rejection is compared with Headscale by a
+test with real clients. rustscale differs from Headscale on purpose in
+three places, each explained below: a proof under a rule without a
+`checkPeriod` counts for every device, not for one pair; the device also
+tells the server the login name asked for; and an approval is tied
+to the node as it was when the connection was held.
+
 - **How long a proof counts is Tailscale's documented behaviour.** Under
   a rule that names no `checkPeriod`, a proof counts for twelve hours
   and for every device: having proved themselves for one, the person

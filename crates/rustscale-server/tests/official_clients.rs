@@ -1364,6 +1364,154 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
 /// whom must not depend on which server handed out the rules.
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn ssh_check_rules_hold_and_let_in_the_same_logins_as_on_headscale() {
+    require_docker!();
+    // Root is checked for the default period, builder every time, and
+    // deploy not at all.
+    let policy = r#"{
+        "tagOwners": {"tag:web": ["alice@"]},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+        "ssh": [
+            {"action": "check", "src": ["alice@"], "dst": ["tag:web"], "users": ["root"]},
+            {"action": "check", "src": ["alice@"], "dst": ["tag:web"], "users": ["builder"],
+             "checkPeriod": "always"},
+            {"action": "accept", "src": ["alice@"], "dst": ["tag:web"], "users": ["deploy"]},
+        ],
+    }"#;
+
+    // Each login tried, as (user, what the administrator answers if
+    // asked), and what came of it: whether the login was held for an
+    // answer, and who it ran as if it went through.
+    type Outcomes = Vec<((&'static str, bool), (bool, Option<String>))>;
+    let outcomes = |laptop: &TailscaleNode,
+                    web: &TailscaleNode,
+                    decide: &dyn Fn(&str, bool),
+                    context: &dyn Fn() -> String|
+     -> Outcomes {
+        let wait = Duration::from_secs(30);
+        web.add_local_user("deploy").unwrap();
+        web.add_local_user("builder").unwrap();
+        web.enable_ssh()
+            .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+        laptop
+            .wait_for_peer_names(&["web"], wait)
+            .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+        // The login nobody is asked about goes through once the SSH
+        // server is up and has its rules.
+        let deadline = Instant::now() + wait;
+        loop {
+            match laptop.ssh("deploy", "web", "whoami", Duration::from_secs(20)) {
+                Ok(SshLogin::In(_)) => break,
+                other if Instant::now() >= deadline => panic!("{other:?}\n{}", context()),
+                _ => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+        let mut seen = Vec::new();
+        for (user, approve) in [
+            // Held, then let in.
+            ("root", true),
+            // Within the period: not asked again.
+            ("root", true),
+            // Asked every time, whatever was answered before.
+            ("builder", true),
+            ("builder", false),
+            ("deploy", true),
+        ] {
+            let login = laptop
+                .ssh_held(user, "web", "whoami", Duration::from_secs(60), &|link| {
+                    decide(link, approve)
+                })
+                .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+            let held = login.link.is_some();
+            assert!(
+                login.success || held,
+                "a login that neither ran nor was held: {login:?}\n{}",
+                context()
+            );
+            seen.push((
+                (user, approve),
+                (held, login.success.then_some(login.stdout)),
+            ));
+        }
+        seen
+    };
+
+    let on_rustscale = {
+        let (net, _relay, server) = setup();
+        server.set_policy(policy).unwrap();
+        server.create_user("alice").unwrap();
+        let alice = server.create_auth_key("alice", &[]).unwrap();
+        let tagged = server
+            .create_auth_key("alice", &["--tag", "tag:web"])
+            .unwrap();
+        let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+        let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+        join(&server, &laptop, &alice);
+        join(&server, &web, &tagged);
+        outcomes(
+            &laptop,
+            &web,
+            &|link, approve| {
+                let id = link.rsplit('/').next().unwrap();
+                let verb = if approve { "approve" } else { "deny" };
+                server.admin(&["ssh-checks", verb, id]).unwrap();
+            },
+            &|| format!("Server log:\n{}", server.logs()),
+        )
+    };
+
+    let on_headscale = {
+        let net = Network::create().unwrap();
+        let headscale = Headscale::start_with(
+            &net,
+            &HeadscaleSetup {
+                policy: Some(policy),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let alice = headscale.create_user("alice").unwrap();
+        let alice_key = headscale.create_auth_key(alice).unwrap();
+        let tagged = headscale
+            .create_tagged_auth_key(alice, &["tag:web"])
+            .unwrap();
+        let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+        let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+        for (node, key) in [(&laptop, &alice_key), (&web, &tagged)] {
+            let up = node
+                .up(&headscale.login_server(), key, Duration::from_secs(60))
+                .unwrap();
+            assert!(up.success, "{}\n{}", up.output, headscale.logs());
+        }
+        outcomes(
+            &laptop,
+            &web,
+            &|link, approve| {
+                headscale
+                    .decide_auth(link, approve)
+                    .unwrap_or_else(|e| panic!("{e}\n{}", headscale.logs()));
+            },
+            &|| format!("Headscale log:\n{}", headscale.logs()),
+        )
+    };
+
+    assert_eq!(on_rustscale, on_headscale);
+    // And what both did is what the policy says.
+    let ran_as = |user: &str| Some(user.to_owned());
+    assert_eq!(
+        on_rustscale,
+        [
+            (("root", true), (true, ran_as("root"))),
+            (("root", true), (false, ran_as("root"))),
+            (("builder", true), (true, ran_as("builder"))),
+            (("builder", false), (true, None)),
+            (("deploy", true), (false, ran_as("deploy"))),
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn ssh_rules_let_in_the_same_logins_as_on_headscale() {
     require_docker!();
     let policy = r#"{
