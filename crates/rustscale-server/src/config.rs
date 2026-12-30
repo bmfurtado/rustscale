@@ -62,6 +62,8 @@ pub struct Config {
     pub policy: PolicyConfig,
     #[serde(default)]
     pub logtail: Logtail,
+    #[serde(default)]
+    pub taildrop: Taildrop,
     /// How long one operation (a registration, a policy change, ...) may
     /// take before it is abandoned and undone, so that a stuck one
     /// cannot stall the others.
@@ -414,6 +416,24 @@ pub struct Logtail {
     /// Whether clients are left to upload their logs to Tailscale.
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Taildrop: nodes send files to the other nodes of their user.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Taildrop {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for Taildrop {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -898,6 +918,7 @@ mod tests {
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
         assert!(cfg.dns.magic_dns);
         assert!(!cfg.logtail.enabled);
+        assert!(cfg.taildrop.enabled);
         #[cfg(feature = "derp-url")]
         assert_eq!(
             cfg.derp.urls,
@@ -1161,6 +1182,15 @@ mod tests {
             Config::from_toml("server_url = \"https://ts.example.com\"\n[logtail]\nenabled = true")
                 .unwrap();
         assert!(cfg.logtail.enabled);
+    }
+
+    #[test]
+    fn taildrop_can_be_turned_off() {
+        let cfg = Config::from_toml(
+            "server_url = \"https://ts.example.com\"\n[taildrop]\nenabled = false",
+        )
+        .unwrap();
+        assert!(!cfg.taildrop.enabled);
     }
 
     #[test]

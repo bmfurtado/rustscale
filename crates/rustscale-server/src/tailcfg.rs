@@ -262,6 +262,10 @@ pub struct Node {
     pub machine_authorized: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+    /// Capabilities of the node, each with its values. Only set on the
+    /// node a map is for.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cap_map: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
 /// The fields of `tailcfg.DNSConfig` this server sets.

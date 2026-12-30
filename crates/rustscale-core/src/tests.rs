@@ -192,7 +192,7 @@ async fn known_machine_reattaches_without_credentials_but_others_cannot() {
 
 #[tokio::test]
 async fn a_new_node_key_takes_a_new_login_even_on_a_known_machine() {
-    let (net, _) = tailnet_with_user(Grant::user).await;
+    let (net, alice) = tailnet_with_user(Grant::user).await;
     let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
 
     // `tailscale up --force-reauth`: a new node key and no credential.
@@ -203,7 +203,7 @@ async fn a_new_node_key_takes_a_new_login_even_on_a_known_machine() {
 
     // The login gives the same node the new key.
     let (node, _) = net
-        .complete_registration(&id, Approval::Login(identity("sub-1", "bob")))
+        .complete_registration(&id, Approval::Admin(alice))
         .await
         .unwrap();
     assert_eq!((node.id, node.ipv4), (first.id, first.ipv4));
@@ -286,6 +286,140 @@ async fn reauth_with_new_key_keeps_addresses() {
     let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let second = authorized(net.register(input(1, 5, Some("good"))).await.unwrap());
     assert_eq!((second.id, second.ipv4), (first.id, first.ipv4));
+}
+
+/// Logs in on machine `machine` under node key `key` as the provider
+/// user `sub`.
+async fn log_in(net: &Tailnet, machine: u8, key: u8, sub: &str) -> Node {
+    let id = pending(net.register(input(machine, key, None)).await.unwrap());
+    let (node, _) = net
+        .complete_registration(&id, Approval::Login(identity(sub, sub)))
+        .await
+        .unwrap();
+    node
+}
+
+#[tokio::test]
+async fn another_user_on_the_same_machine_gets_a_node_of_their_own() {
+    let net = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    let alices = log_in(&net, 1, 1, "alice").await;
+
+    // Bob logs in on the machine: a new node, under his name, with its
+    // own addresses and name. Alice's is as it was.
+    let bobs = log_in(&net, 1, 2, "bob").await;
+    assert_ne!(bobs.id, alices.id);
+    assert_ne!(bobs.user, alices.user);
+    assert_ne!((bobs.ipv4, bobs.ipv6), (alices.ipv4, alices.ipv6));
+    assert_eq!(
+        (&*alices.given_name, &*bobs.given_name),
+        ("host-1", "host-1-1")
+    );
+    let stored = async || net.plugins().store.list_nodes().await.unwrap();
+    assert_eq!(stored().await, vec![alices.clone(), bobs.clone()]);
+
+    // Switching back needs no login: each node answers to its own key.
+    let back = authorized(net.register(input(1, 1, None)).await.unwrap());
+    assert_eq!(back.id, alices.id);
+    let back = authorized(net.register(input(1, 2, None)).await.unwrap());
+    assert_eq!(back.id, bobs.id);
+
+    // Each logging in again renews their own node.
+    let again = log_in(&net, 1, 3, "alice").await;
+    assert_eq!((again.id, again.ipv4), (alices.id, alices.ipv4));
+    let again = log_in(&net, 1, 4, "bob").await;
+    assert_eq!((again.id, again.ipv4), (bobs.id, bobs.ipv4));
+    assert_eq!(stored().await.len(), 2);
+
+    // Logging out ends one login, not the other.
+    let logout = RegisterInput {
+        expiry: Some(SystemTime::UNIX_EPOCH),
+        ..input(1, 4, None)
+    };
+    net.register(logout).await.unwrap();
+    let now = SystemTime::now();
+    let expired: Vec<bool> = stored()
+        .await
+        .iter()
+        .map(|node| key_expired(node, now))
+        .collect();
+    assert_eq!(expired, [false, true]);
+}
+
+#[tokio::test]
+async fn a_node_key_cannot_be_claimed_for_another_node_of_the_machine() {
+    let net = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    let alices = log_in(&net, 1, 1, "alice").await;
+
+    // Bob logs in on the machine under the key of Alice's node: he gets
+    // neither her node nor one of his own.
+    let id = pending(net.register(input(1, 5, None)).await.unwrap());
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move { net.register(followup(1, 1, &id)).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let result = net
+        .complete_registration(&id, Approval::Login(identity("bob", "bob")))
+        .await;
+    assert!(matches!(result, Err(CoreError::NodeKeyInUse)), "{result:?}");
+    waiter.abort();
+    let nodes = net.plugins().store.list_nodes().await.unwrap();
+    assert_eq!(nodes, vec![alices]);
+}
+
+#[tokio::test]
+async fn a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which() {
+    let store = Arc::new(MemoryStore::new());
+    let ops = store.create_user("ops").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "tagged",
+            grant: Grant {
+                tags: ["tag:server".to_owned()].into(),
+                ..Grant::user(ops)
+            },
+        }),
+        Arc::new(KeyAuth {
+            key: "plain",
+            grant: Grant::user(ops),
+        }),
+    ];
+    let net = Tailnet::new(plugins);
+    let stored = async || net.plugins().store.list_nodes().await.unwrap();
+
+    // One user's node becomes the tagged node, keeping its addresses
+    // and losing its expiry.
+    let alices = log_in(&net, 1, 1, "alice").await;
+    let tagged = authorized(net.register(input(1, 2, Some("tagged"))).await.unwrap());
+    assert_eq!((tagged.id, tagged.ipv4), (alices.id, alices.ipv4));
+    assert_eq!((tagged.user, tagged.key_expiry), (ops, None));
+    assert!(!tagged.tags.is_empty());
+
+    // Someone logging in beside it gets a node of their own, and the
+    // tagged key goes on renewing the tagged one.
+    let bobs = log_in(&net, 1, 3, "bob").await;
+    assert_ne!(bobs.id, tagged.id);
+    let again = authorized(net.register(input(1, 4, Some("tagged"))).await.unwrap());
+    assert_eq!(again.id, tagged.id);
+    assert_eq!(stored().await.len(), 2);
+
+    // Whoever tagged it can take it back as their own.
+    let plain = authorized(net.register(input(1, 5, Some("plain"))).await.unwrap());
+    assert_eq!((plain.id, plain.user), (tagged.id, ops));
+    assert!(plain.tags.is_empty() && plain.key_expiry.is_some());
+
+    // Now the machine has nodes of two users and none that is tagged:
+    // a tagged key cannot know which to take over.
+    let before = stored().await;
+    let outcome = net.register(input(1, 6, Some("tagged"))).await.unwrap();
+    match outcome {
+        RegisterOutcome::Denied { reason } => {
+            assert!(reason.contains("nodes of several users"), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(stored().await, before);
 }
 
 #[tokio::test]
@@ -2727,32 +2861,39 @@ async fn approvals_do_not_follow_a_machine_to_another_user_or_other_tags() {
     let net = Tailnet::new(plugins);
     let routes = nets(&["0.0.0.0/0", "10.0.0.0/8", "::/0"]);
     let offer = serde_json::json!({"RoutableIPs": ["10.0.0.0/8", "0.0.0.0/0", "::/0"]});
-    let login = |node_key: u8, key: &'static str| RegisterInput {
+    let login = |machine: u8, node_key: u8, key: &'static str| RegisterInput {
         hostinfo: Some(offer.clone()),
-        ..input(1, node_key, Some(key))
+        ..input(machine, node_key, Some(key))
     };
 
-    let router = authorized(net.register(login(1, "alice")).await.unwrap());
+    let router = authorized(net.register(login(1, 1, "alice")).await.unwrap());
     net.set_approved_routes(router.id, &routes).await.unwrap();
     let _online = net.connect(router.id);
     assert_eq!(net.serving_routes().await.unwrap()[&router.id], routes);
 
     // The same user logs in again on the machine: the approvals stay.
-    let again = authorized(net.register(login(2, "alice")).await.unwrap());
+    let again = authorized(net.register(login(1, 2, "alice")).await.unwrap());
     assert_eq!((again.id, &again.approved_routes), (router.id, &routes));
 
-    // Another user does: nothing was approved for them.
-    let bobs = authorized(net.register(login(3, "bob")).await.unwrap());
-    assert_eq!((bobs.id, bobs.user), (router.id, bob));
+    // Another user does: they get a node of their own, for which nothing
+    // was approved, and the first user's goes on serving its routes.
+    let bobs = authorized(net.register(login(1, 3, "bob")).await.unwrap());
+    assert_ne!(bobs.id, router.id);
+    assert_eq!(bobs.user, bob);
     assert!(bobs.approved_routes.is_empty() && bobs.routes().is_empty());
-    assert!(net.serving_routes().await.unwrap().is_empty());
+    let serving = net.serving_routes().await.unwrap();
+    assert_eq!(serving.keys().collect::<Vec<_>>(), [&router.id]);
 
-    // Nor do approvals for a user's device carry over to a tagged one.
-    let alices = authorized(net.register(login(4, "alice")).await.unwrap());
+    // Approvals for a user's device do not carry over when the node
+    // becomes a tagged one.
+    let alices = authorized(net.register(login(2, 4, "alice")).await.unwrap());
     net.set_approved_routes(alices.id, &routes).await.unwrap();
-    let as_router = authorized(net.register(login(5, "tagged")).await.unwrap());
+    let _also_online = net.connect(alices.id);
+    assert!(net.serving_routes().await.unwrap().contains_key(&alices.id));
+    let as_router = authorized(net.register(login(2, 5, "tagged")).await.unwrap());
+    assert_eq!(as_router.id, alices.id);
     assert!(as_router.approved_routes.is_empty());
-    assert!(net.serving_routes().await.unwrap().is_empty());
+    assert!(!net.serving_routes().await.unwrap().contains_key(&alices.id));
 }
 
 #[tokio::test]
