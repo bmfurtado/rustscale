@@ -852,9 +852,9 @@ mod tests {
         let req = json!({"tags": ["tag:ci"], "reusable": true});
         let (status, key) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
         assert_eq!(status, StatusCode::OK, "{key}");
-        assert_eq!(key["user"], "tagged-devices");
+        assert_eq!(key["user"], Value::Null);
         let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
-        assert_eq!(keys[0]["user"], "tagged-devices");
+        assert_eq!(keys[0]["user"], Value::Null);
         let stored = state.tailnet.plugins().store.list_auth_keys().await;
         assert_eq!(stored.unwrap()[0].user, None);
 
@@ -871,10 +871,17 @@ mod tests {
         let nodes = state.tailnet.plugins().store.list_nodes().await.unwrap();
         assert_eq!((nodes.len(), nodes[0].user), (1, None));
         let (_, listed) = call(&app, "GET", "/v1/nodes", None).await;
-        assert_eq!(listed[0]["user"], "tagged-devices");
+        assert_eq!(listed[0]["user"], Value::Null);
         assert_eq!(listed[0]["tags"], json!(["tag:ci"]));
         let (_, none) = call(&app, "GET", "/v1/nodes?user=alice", None).await;
         assert_eq!(none, json!([]));
+        // Not even a user named like the account clients see tagged
+        // nodes under is listed with what belongs to nobody.
+        let named = json!({"name": "tagged-devices"});
+        let (status, _) = call(&app, "POST", "/v1/users", Some(named)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, theirs) = call(&app, "GET", "/v1/nodes?user=tagged-devices", None).await;
+        assert_eq!(theirs, json!([]));
     }
 
     #[tokio::test]

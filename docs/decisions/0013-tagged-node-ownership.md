@@ -28,7 +28,10 @@ devices send each other files, as on Tailscale's own service.
   2. A node joined with such a key has no user. It belongs to its tags.
   3. A key or a node with neither a user nor tags is refused, by the
      core and by every store.
-  4. Listings show what has no user under `tagged-devices`.
+  4. The command line's tables show what has no user under
+     `tagged-devices`. The admin API and `--output json` give `null`
+     for its user, because any name, that one included, can be a
+     user's, and `nodes list --user` must list that user's nodes only.
   5. Nobody takes such a node over by logging in on its machine, and
      an SSH `check` rule never lets it in: there is no person to sign
      in.

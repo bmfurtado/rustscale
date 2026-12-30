@@ -121,7 +121,10 @@ pub struct Node {
     /// the hostname and follows it.
     #[serde(default)]
     pub name_chosen: bool,
-    pub user: String,
+    /// Login name of the user the node belongs to. `None` for a tagged
+    /// node that belongs to no user: no name stands for that, since any
+    /// name could be a user's.
+    pub user: Option<String>,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
     pub tags: Vec<String>,
@@ -203,9 +206,9 @@ pub struct PreAuthKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub prefix: String,
-    /// The user the key's nodes belong to, or `tagged-devices` for a
-    /// key whose nodes belong to their tags alone.
-    pub user: String,
+    /// The user the key's nodes belong to. `None` for a key whose
+    /// nodes belong to their tags alone.
+    pub user: Option<String>,
     /// Login name of the user the key was made on behalf of; absent
     /// when the administrator made it as their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -511,24 +514,25 @@ async fn set_role(State(state): State<AppState>, Json(req): Json<SetRole>) -> Ap
 
 /// Owners as listings show them: the same account label peers see, so a
 /// provider user who chose a local user's name is not listed under it.
-/// What belongs to no user, a tagged node or the key for one, is listed
-/// under the account peers see tagged nodes under.
+/// What belongs to no user, a tagged node or the key for one, has no
+/// name here: a label in its place could be some user's name, and a
+/// listing must not mix the two.
 async fn user_names(
     state: &AppState,
-) -> Result<impl Fn(Option<rustscale_types::UserId>) -> String, ApiError> {
+) -> Result<impl Fn(Option<rustscale_types::UserId>) -> Option<String>, ApiError> {
     let users = state.tailnet.plugins().store.list_users().await?;
-    Ok(move |id: Option<rustscale_types::UserId>| match id {
-        Some(id) => users.iter().find(|u| u.id == id).map_or_else(
+    Ok(move |id: Option<rustscale_types::UserId>| {
+        let id = id?;
+        Some(users.iter().find(|u| u.id == id).map_or_else(
             || format!("#{}", id.0),
             |u| u.login_name(&users).into_owned(),
-        ),
-        None => crate::control::TAGGED_DEVICES_LOGIN.to_owned(),
+        ))
     })
 }
 
 fn key_view(
     key: rustscale_types::AuthKey,
-    name_of: impl Fn(Option<rustscale_types::UserId>) -> String,
+    name_of: impl Fn(Option<rustscale_types::UserId>) -> Option<String>,
     text: Option<String>,
 ) -> PreAuthKey {
     PreAuthKey {
@@ -538,7 +542,7 @@ fn key_view(
         user: name_of(key.user),
         created_by: match key.created_by {
             Actor::Admin => None,
-            Actor::User(creator) => Some(name_of(Some(creator))),
+            Actor::User(creator) => name_of(Some(creator)),
         },
         reusable: key.reusable,
         ephemeral: key.ephemeral,
@@ -757,7 +761,7 @@ async fn list_nodes(
                 let user = name_of(n.user);
                 node_view(&state, &serving, n, user)
             })
-            .filter(|n| filter.user.as_ref().is_none_or(|user| &n.user == user))
+            .filter(|n| filter.user.is_none() || n.user == filter.user)
             .collect(),
     ))
 }
@@ -770,7 +774,7 @@ fn node_view(
     state: &AppState,
     serving: &BTreeMap<NodeId, Vec<IpNet>>,
     n: rustscale_types::Node,
-    user: String,
+    user: Option<String>,
 ) -> Node {
     let expired = rustscale_core::key_expired(&n, SystemTime::now());
     Node {
@@ -816,7 +820,7 @@ async fn register_node(
         Ok((node, user)) => {
             let owner = state.tailnet.login_name(&user).await.map_err(core_error)?;
             let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-            Ok(Json(node_view(&state, &serving, node, owner)))
+            Ok(Json(node_view(&state, &serving, node, Some(owner))))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
         Err(
