@@ -170,6 +170,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         magic_dns: config.dns.magic_dns,
         dns: config.dns.settings()?,
         client_log_upload: config.logtail.enabled,
+        taildrop: config.taildrop.enabled,
         operation_timeout: config.operation_timeout,
         ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
     };

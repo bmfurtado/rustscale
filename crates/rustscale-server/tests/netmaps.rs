@@ -92,8 +92,9 @@ const fn known(viewer: &'static str, place: &'static [&'static str], why: &'stat
 const FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
 const SSH: &str = "https://tailscale.com/cap/ssh";
 const ADMIN: &str = "https://tailscale.com/cap/is-admin";
-const TAGGED: &str = "Headscale shows a tagged node under a `tagged-devices` user, rustscale under \
-                      the user who joined it (#53).";
+const NO_FILES: &str = "Headscale lets tagged nodes send each other files with Taildrop; \
+                        rustscale, as Tailscale's own service, only a user's own devices \
+                        (docs/decisions/0013-tagged-node-ownership.md).";
 const EXIT_ROUTES: &str = "Headscale offers an exit node to every peer of it; rustscale, as \
                            Tailscale's own service, only to devices a rule lets send to the \
                            internet (docs/decisions/0009-routes.md).";
@@ -113,12 +114,10 @@ const KNOWN: &[Known] = &[
     ),
     // The capabilities of the node itself, as the server sent them
     // (`CapMap`) and as the client lists them (`AllCaps`).
-    known(
-        "*",
-        &["SelfNode", "CapMap", FILE_SHARING],
-        "Taildrop (#68).",
-    ),
-    known("*", &["AllCaps", FILE_SHARING], "Taildrop (#68)."),
+    known("server", &["SelfNode", "CapMap", FILE_SHARING], NO_FILES),
+    known("server", &["AllCaps", FILE_SHARING], NO_FILES),
+    known("router", &["SelfNode", "CapMap", FILE_SHARING], NO_FILES),
+    known("router", &["AllCaps", FILE_SHARING], NO_FILES),
     known("*", &["SelfNode", "CapMap", SSH], "Tailscale SSH (#21)."),
     known("*", &["AllCaps", SSH], "Tailscale SSH (#21)."),
     known(
@@ -166,22 +165,6 @@ const KNOWN: &[Known] = &[
         "*",
         &["SSHPolicy", "rules"],
         "Tailscale SSH (#21): Headscale sends a policy with no rules, rustscale none.",
-    ),
-    known("server", &["SelfNode", "User"], TAGGED),
-    known("router", &["SelfNode", "User"], TAGGED),
-    known("*", &["Peers", "server", "User"], TAGGED),
-    known("*", &["Peers", "router", "User"], TAGGED),
-    known("*", &["UserProfiles", "tagged-devices"], TAGGED),
-    known(
-        "phone",
-        &["UserProfiles", "alice"],
-        "As for tagged nodes (#53): bob's phone sees alice only as the owner of the tagged \
-         server, so under Headscale it has no profile for her at all.",
-    ),
-    known(
-        "router",
-        &["UserProfiles", "alice"],
-        "As for the phone, before the router has the laptop as a peer.",
     ),
     known(
         "server",

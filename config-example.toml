@@ -104,6 +104,12 @@ base_domain = "rustscale.internal"
 # tells them not to. Set this to true to leave the uploads on.
 enabled = false
 
+[taildrop]
+# Taildrop: a node can send files to the other nodes of its user
+# (`tailscale file cp`). Tagged nodes belong to no user, and neither send
+# nor receive files. Set this to false to turn it off for everyone.
+enabled = true
+
 # Where users, nodes, keys and the policy are kept: a SQLite database file,
 # created on first start and readable by its owner only. Back it up together with the
 # Noise key. `backend = "memory"` keeps nothing across restarts.
