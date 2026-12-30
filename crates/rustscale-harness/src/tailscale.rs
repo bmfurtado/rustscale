@@ -564,6 +564,19 @@ impl TailscaleNode {
             .with_context(|| format!("{} has no peer {hostname}: {status:#}", self.hostname))
     }
 
+    /// `tailscale exit-node suggest`: the exit node the client would
+    /// pick by itself, as the command prints it, or an error when it has
+    /// none to suggest.
+    pub fn suggested_exit_node(&self) -> anyhow::Result<String> {
+        let text = self
+            .container
+            .exec_ok(&["tailscale", "exit-node", "suggest"])?;
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix("Suggested exit node: "))
+            .map(|name| name.trim().trim_end_matches('.').to_owned())
+            .with_context(|| format!("{} suggests no exit node: {text}", self.hostname))
+    }
+
     /// `tailscale status --json`, parsed.
     pub fn status(&self) -> anyhow::Result<serde_json::Value> {
         let text = self.container.exec_ok(&["tailscale", "status", "--json"])?;
