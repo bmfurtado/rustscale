@@ -24,24 +24,48 @@ pub(crate) const LIFETIME: Duration = Duration::from_secs(15 * 60);
 const MAX_PENDING: usize = 10_000;
 const MAX_HOSTNAME_CHARS: usize = 255;
 const MAX_OS_CHARS: usize = 64;
-/// Tags kept of those a client asks for. Policies define a handful; a
-/// request for more, or for a longer one, names tags nobody defined and
-/// is refused whatever is kept of it.
+/// Tags kept of those a client asks for, and how much of each. Policies
+/// define a handful of short ones.
 const MAX_TAGS: usize = 32;
 const MAX_TAG_CHARS: usize = 128;
 
 /// The tags a client asks to be given (`tailscale up --advertise-tags`),
 /// from the `RequestTags` of its `Hostinfo`.
-pub(crate) fn requested_tags(hostinfo: Option<&serde_json::Value>) -> BTreeSet<String> {
-    hostinfo
-        .and_then(|h| h.get("RequestTags"))
-        .and_then(|tags| tags.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|tag| tag.as_str())
-        .take(MAX_TAGS)
-        .map(|tag| tag.chars().take(MAX_TAG_CHARS).collect())
-        .collect()
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RequestedTags {
+    pub(crate) tags: BTreeSet<String>,
+    /// The request was not kept whole: it named more tags than are kept,
+    /// a longer one, or something that is not a tag's name. Such a
+    /// request is refused, never granted in part.
+    pub(crate) cut: bool,
+}
+
+pub(crate) fn requested_tags(hostinfo: Option<&serde_json::Value>) -> RequestedTags {
+    let mut requested = RequestedTags::default();
+    let asked = match hostinfo.and_then(|h| h.get("RequestTags")) {
+        None | Some(serde_json::Value::Null) => return requested,
+        Some(serde_json::Value::Array(asked)) => asked,
+        Some(_) => {
+            requested.cut = true;
+            return requested;
+        }
+    };
+    for tag in asked {
+        let Some(tag) = tag.as_str() else {
+            requested.cut = true;
+            continue;
+        };
+        let kept: String = tag.chars().take(MAX_TAG_CHARS).collect();
+        if kept.len() < tag.len() {
+            requested.cut = true;
+        }
+        if requested.tags.len() < MAX_TAGS || requested.tags.contains(&kept) {
+            requested.tags.insert(kept);
+        } else {
+            requested.cut = true;
+        }
+    }
+    requested
 }
 
 /// A device asking to join, as shown to whoever approves it. The text
@@ -56,6 +80,10 @@ pub struct PendingRegistration {
     /// Tags the client asks for. Whoever approves the device gives it
     /// these, and only if they are theirs to give.
     pub request_tags: BTreeSet<String>,
+    /// The client asked for more than `request_tags` holds: too many
+    /// tags, or names too long to keep. Approving such a device is
+    /// refused, so that nobody confirms tags other than those asked for.
+    pub request_tags_cut: bool,
 }
 
 #[derive(Debug)]
@@ -98,12 +126,14 @@ impl Pending {
             .and_then(|h| h.get("OS"))
             .and_then(|os| os.as_str())
             .unwrap_or_default();
+        let requested = requested_tags(input.hostinfo.as_ref());
         let registration = PendingRegistration {
             machine_key: input.machine_key,
             node_key: input.node_key,
             hostname: input.hostname.chars().take(MAX_HOSTNAME_CHARS).collect(),
             os: os.chars().take(MAX_OS_CHARS).collect(),
-            request_tags: requested_tags(input.hostinfo.as_ref()),
+            request_tags: requested.tags,
+            request_tags_cut: requested.cut,
         };
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {

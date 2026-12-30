@@ -516,7 +516,9 @@ tests = [
     "rustscale-server::tags_a_device_asks_for_are_shown_and_refused_unless_the_user_owns_them",
     "rustscale-core::a_client_gets_the_tags_it_asks_for_when_its_user_owns_them",
     "rustscale-core::tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client",
-    "rustscale-core::requested_tags_are_read_from_hostinfo_within_bounds",
+    "rustscale-core::requested_tags_are_read_from_hostinfo_and_marked_when_not_kept_whole",
+    "rustscale-core::a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part",
+    "rustscale-core::asking_for_tags_a_key_already_gives_changes_nothing",
     "rustscale-policy::a_tag_is_given_only_by_its_owners",
 ]
 

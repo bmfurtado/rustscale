@@ -561,20 +561,113 @@ async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() 
 }
 
 #[test]
-fn requested_tags_are_read_from_hostinfo_within_bounds() {
+fn requested_tags_are_read_from_hostinfo_and_marked_when_not_kept_whole() {
     let read = |hostinfo: serde_json::Value| crate::pending::requested_tags(Some(&hostinfo));
-    assert!(crate::pending::requested_tags(None).is_empty());
-    assert!(read(serde_json::json!({ "RequestTags": null })).is_empty());
-    assert!(read(serde_json::json!({ "RequestTags": "tag:a" })).is_empty());
+    let whole = |tags: &[&str]| crate::pending::RequestedTags {
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        cut: false,
+    };
+    assert_eq!(crate::pending::requested_tags(None), whole(&[]));
+    assert_eq!(read(serde_json::json!({ "OS": "linux" })), whole(&[]));
+    assert_eq!(read(serde_json::json!({ "RequestTags": null })), whole(&[]));
+    assert_eq!(read(serde_json::json!({ "RequestTags": [] })), whole(&[]));
+    // Repeats are one tag, however many there are.
+    let mut repeated = vec!["tag:a"; 40];
+    repeated.push("tag:b");
     assert_eq!(
-        read(serde_json::json!({ "RequestTags": ["tag:b", 7, "tag:a", "tag:b"] })),
-        ["tag:a".to_owned(), "tag:b".to_owned()].into()
+        read(serde_json::json!({ "RequestTags": repeated })),
+        whole(&["tag:a", "tag:b"])
     );
-    let many: Vec<String> = (0..100).map(|n| format!("tag:{n}")).collect();
-    assert_eq!(read(serde_json::json!({ "RequestTags": many })).len(), 32);
-    let long = format!("tag:{}", "x".repeat(500));
+    let most: Vec<String> = (0..32).map(|n| format!("tag:{n}")).collect();
+    assert!(!read(serde_json::json!({ "RequestTags": most })).cut);
+
+    // What is not kept whole is marked, so that it is refused and never
+    // granted in part: too many tags, a name too long, not a name.
+    let many: Vec<String> = (0..33).map(|n| format!("tag:{n}")).collect();
+    let kept = read(serde_json::json!({ "RequestTags": many }));
+    assert_eq!((kept.tags.len(), kept.cut), (32, true));
+    let long = format!("tag:{}", "x".repeat(125));
     let kept = read(serde_json::json!({ "RequestTags": [long] }));
-    assert_eq!(kept.first().unwrap().chars().count(), 128);
+    assert_eq!(kept.tags.first().unwrap().chars().count(), 128);
+    assert!(kept.cut);
+    let fits = format!("tag:{}", "x".repeat(124));
+    assert!(!read(serde_json::json!({ "RequestTags": [fits] })).cut);
+    let kept = read(serde_json::json!({ "RequestTags": ["tag:a", 7] }));
+    assert_eq!((kept.tags.len(), kept.cut), (1, true));
+    assert!(read(serde_json::json!({ "RequestTags": "tag:a" })).cut);
+}
+
+#[tokio::test]
+async fn a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let alice = store.list_users().await.unwrap()[0].id;
+    // Every tag is alice's to give under this policy, and still the
+    // device is refused: 33 were asked for and 32 kept.
+    let many: Vec<String> = (0..33).map(|n| format!("tag:{n:02}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let id = pending(net.register(asking_for(&many, 1, 1, None)).await.unwrap());
+    let shown = net.pending_registration(&id).unwrap();
+    assert_eq!(
+        (shown.request_tags.len(), shown.request_tags_cut),
+        (32, true)
+    );
+    let refused = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("are invalid or not permitted"),
+        "{refused}"
+    );
+    assert!(store.list_nodes().await.unwrap().is_empty());
+
+    // The same beside a key.
+    let outcome = net
+        .register(asking_for(&many, 1, 1, Some("good")))
+        .await
+        .unwrap();
+    assert!(refusal(outcome).contains("are invalid or not permitted"));
+    assert!(store.list_nodes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn asking_for_tags_a_key_already_gives_changes_nothing() {
+    let store = Arc::new(MemoryStore::new());
+    let ops = store.create_user("ops").await.unwrap().id;
+    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "tagged",
+        grant: Grant {
+            tags: ["tag:db".to_owned(), "tag:server".to_owned()].into(),
+            ..Grant::user(ops)
+        },
+    }));
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+
+    // Some of the key's own tags: the node gets what the key gives.
+    let outcome = net
+        .register(asking_for(&["tag:server"], 1, 1, Some("tagged")))
+        .await
+        .unwrap();
+    let node = authorized(outcome);
+    assert_eq!(
+        node.tags,
+        ["tag:db".to_owned(), "tag:server".to_owned()].into()
+    );
+
+    // Any tag beyond them refuses the registration and names that tag,
+    // though the policy would let a user give it.
+    let outcome = net
+        .register(asking_for(&["tag:server", "tag:web"], 2, 2, Some("tagged")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:web] are invalid or not permitted"
+    );
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

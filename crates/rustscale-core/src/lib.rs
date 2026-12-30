@@ -632,12 +632,21 @@ impl Tailnet {
             }
             Some(AuthDecision::NotHandled) | None => return Ok(Registered::NeedsLogin),
         };
-        // A credential says which tags its nodes get; a client that asks
-        // for tags of its own choosing beside it is refused, as Headscale
-        // refuses it.
+        // A credential says which tags its nodes get. A client that
+        // asks for some of those same tags beside it asks for nothing
+        // new, and gets what the credential gives. One that asks for
+        // any other tag is refused.
+        // TODO(#109): let tags the credential's own tags or user own
+        // replace the credential's, as Tailscale does.
         let requested = pending::requested_tags(input.hostinfo.as_ref());
-        if !requested.is_empty() {
-            return refused(invalid_reason(tags_not_permitted(&requested)));
+        let beyond: BTreeSet<String> = requested.tags.difference(&grant.tags).cloned().collect();
+        if requested.cut || !beyond.is_empty() {
+            let refused_tags = if beyond.is_empty() {
+                &requested.tags
+            } else {
+                &beyond
+            };
+            return refused(invalid_reason(tags_not_permitted(refused_tags)));
         }
         // The policy may have changed since the credential was issued.
         // Refusing here undoes what the provider wrote: a single-use key
@@ -746,6 +755,7 @@ impl Tailnet {
                     user,
                     &pending.machine_key,
                     pending.request_tags,
+                    pending.request_tags_cut,
                 )
                 .await?;
             let grant = Grant {
@@ -806,7 +816,13 @@ impl Tailnet {
         user: UserId,
         machine_key: &MachineKey,
         requested: BTreeSet<String>,
+        cut: bool,
     ) -> CoreResult<BTreeSet<String>> {
+        // More was asked for than was kept: whoever approves would be
+        // giving tags other than those the client named.
+        if cut {
+            return Err(tags_not_permitted(&requested).into());
+        }
         if requested.is_empty() {
             return Ok(requested);
         }

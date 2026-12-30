@@ -246,12 +246,18 @@ fn device_details(device: &PendingRegistration) -> String {
     };
     // Whoever approves the device gives it these, so they are shown
     // what it asks for.
-    let tags = if device.request_tags.is_empty() {
+    let tags = if device.request_tags.is_empty() && !device.request_tags_cut {
         String::new()
     } else {
         let tags: Vec<&str> = device.request_tags.iter().map(String::as_str).collect();
+        // Asking for more than is kept is refused whoever approves.
+        let cut = if device.request_tags_cut {
+            " and more: too many or too long, so this device will be refused"
+        } else {
+            ""
+        };
         format!(
-            "<dt>Tags it asks for</dt><dd>{}</dd>",
+            "<dt>Tags it asks for</dt><dd>{}{cut}</dd>",
             escape(&tags.join(", "))
         )
     };

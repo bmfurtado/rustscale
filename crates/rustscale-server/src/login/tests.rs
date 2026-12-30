@@ -358,6 +358,17 @@ async fn tags_a_device_asks_for_are_shown_and_refused_unless_the_user_owns_them(
     // The user who logged in was not added for a device that was refused.
     let store = &site.state.tailnet.plugins().store;
     assert!(store.list_users().await.unwrap().is_empty());
+
+    // A device that asks for more tags than are kept is shown as such.
+    let many: Vec<String> = (0..40).map(|n| format!("tag:{n}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let greedy = site.device_asking_for(3, "greedy", &many).await;
+    let (_, _, page) = site.log_in(&greedy).await;
+    assert!(
+        page.body.contains("so this device will be refused"),
+        "{}",
+        page.body
+    );
 }
 
 #[tokio::test]

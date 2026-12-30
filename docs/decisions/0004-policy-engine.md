@@ -189,8 +189,15 @@ keeps the user as the one who tagged it and its key does not expire.
 - Without a policy, or without a policy engine, nobody owns a tag. This
   is so even where no policy means everyone reaches everyone: giving a
   tag is a privilege a policy grants, not a default.
-- A pre-auth key says which tags its nodes get, so a client that asks for
-  tags beside a key is refused, as on Headscale.
+- A pre-auth key says which tags its nodes get. A client that asks
+  beside a key for tags the key gives anyway gets what the key gives; one
+  that asks for any other tag is refused. Headscale's releases refuse
+  both; Tailscale and Headscale's development branch accept the first,
+  which is what clients joining with an OAuth-made key always do, and
+  also let owned tags replace the key's (#109).
+- A request is granted whole or refused. One that names more tags than
+  the server keeps (32, of 128 characters) is refused whoever approves
+  it, so that nobody confirms tags other than those asked for.
 - The login and approval pages show the tags a device asks for, since
   confirming gives them.
 

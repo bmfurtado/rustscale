@@ -180,6 +180,41 @@ impl TailscaleNode {
             .map(drop)
     }
 
+    /// `tailscale up` with a key and `--advertise-tags`: join with a
+    /// credential while asking for `tags`.
+    pub fn up_asking_for_tags(
+        &self,
+        login_server: &str,
+        auth_key: &str,
+        tags: &[&str],
+        timeout: Duration,
+    ) -> anyhow::Result<UpOutcome> {
+        let timeout = format!("{}s", timeout.as_secs());
+        let tags = tags.join(",");
+        let out = self.container.exec(&[
+            "tailscale",
+            "up",
+            "--login-server",
+            login_server,
+            "--authkey",
+            auth_key,
+            "--advertise-tags",
+            &tags,
+            "--hostname",
+            &self.hostname,
+            "--timeout",
+            &timeout,
+        ])?;
+        Ok(UpOutcome {
+            success: out.status.success(),
+            output: format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        })
+    }
+
     /// `tailscale up --force-reauth` with a key: log in anew on a client
     /// that may be logged in already.
     pub fn up_again(
