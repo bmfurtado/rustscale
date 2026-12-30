@@ -94,7 +94,9 @@ impl IntoResponse for ApiError {
 /// A request's body, read as JSON whatever content type the request
 /// names: Tailscale's own examples post JSON with `curl --data-binary`,
 /// which calls it a form. A body that is not the JSON asked for is
-/// refused as Tailscale refuses it, with 400 and a message.
+/// refused like everything else the API refuses, with a message in
+/// Tailscale's error object, and with 400, its status for a bad
+/// request.
 pub(crate) struct ApiJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for ApiJson<T>

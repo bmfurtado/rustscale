@@ -185,44 +185,54 @@ fn check_request(path: &str, method: &str, body: &Value) {
     assert!(found.is_empty(), "{method} {path} takes {body}: {found:#?}");
 }
 
-/// Hold an answer against the schema: a success must be one the
-/// operation declares, with a body of the declared shape (or none where
-/// none is declared), and a refusal must be Tailscale's error object.
+/// Refusals this server gives that Tailscale's schema does not declare
+/// for the operation: the schema declares 401 nowhere, and for creating
+/// a key neither a 400 for a body that cannot be used nor a 403 for a
+/// caller that may not. They are held to the schema's error object,
+/// which is all the schema says about them.
+const UNDECLARED: [(&str, &str, StatusCode); 3] = [
+    ("GET", KEYS, StatusCode::UNAUTHORIZED),
+    ("POST", KEYS, StatusCode::BAD_REQUEST),
+    ("POST", KEYS, StatusCode::FORBIDDEN),
+];
+
+/// Hold an answer against the schema. Its status must be one the
+/// operation declares, or a refusal listed in [`UNDECLARED`]. Its body
+/// must have the declared shape, or be absent where none is declared;
+/// an undeclared refusal must be Tailscale's error object.
 fn check_answer(path: &str, method: &str, status: StatusCode, answered: &Answered) {
-    let responses = &operation(path, method)["responses"];
-    let body = &answered.0;
-    if !status.is_success() {
-        let body = body
-            .as_ref()
-            .unwrap_or_else(|| panic!("{method} {path} answered {status} with no body"));
-        let found = problems("/components/schemas/Error", body);
+    let declared = &operation(path, method)["responses"][status.as_str()];
+    let pointer = if let Some(shared) = declared["$ref"].as_str() {
+        // One of the answers the schema writes once for all operations.
+        let shared = shared
+            .strip_prefix('#')
+            .expect("a reference into the schema");
+        format!("{shared}/content/application~1json/schema")
+    } else if declared.is_object() {
+        if declared["content"]["application/json"]["schema"].is_null() {
+            assert!(
+                answered.0.is_none(),
+                "{method} {path} answers {status} with no body on Tailscale, here with {answered}"
+            );
+            return;
+        }
+        format!(
+            "/paths/{}/{}/responses/{}/content/application~1json/schema",
+            escaped(path),
+            method.to_lowercase(),
+            status.as_str()
+        )
+    } else {
         assert!(
-            found.is_empty(),
-            "{method} {path} answered {status} with {body}: {found:#?}"
+            UNDECLARED.contains(&(method, path, status)),
+            "Tailscale's schema has no {status} for {method} {path}"
         );
-        return;
-    }
-    let declared = &responses[status.as_str()];
-    assert!(
-        declared.is_object(),
-        "Tailscale's schema has no {status} for {method} {path}"
-    );
-    if declared["content"]["application/json"]["schema"].is_null() {
-        assert!(
-            body.is_none(),
-            "{method} {path} answers {status} with no body on Tailscale, here with {answered}"
-        );
-        return;
-    }
-    let body = body
+        "/components/schemas/Error".to_owned()
+    };
+    let body = answered
+        .0
         .as_ref()
         .unwrap_or_else(|| panic!("{method} {path} answered {status} with no body"));
-    let pointer = format!(
-        "/paths/{}/{}/responses/{}/content/application~1json/schema",
-        escaped(path),
-        method.to_lowercase(),
-        status.as_str()
-    );
     let found = problems(&pointer, body);
     assert!(
         found.is_empty(),
