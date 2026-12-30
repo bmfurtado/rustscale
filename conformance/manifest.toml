@@ -1424,6 +1424,17 @@ tests = [
 ]
 
 [[feature]]
+id = "ext.web-ui.console"
+area = "web-ui"
+source = "rustscale"
+description = "The admin console as a single-page app embedded in the server and served at /admin from its own origin only: it signs a person in and out and shows who they are and what their role may do"
+status = "implemented"
+tests = [
+    "rustscale-server::a_person_signs_in_to_the_console_and_out_again_in_a_browser",
+    "rustscale-server::the_console_page_answers_its_addresses_and_loads_only_from_this_server",
+]
+
+[[feature]]
 id = "ext.web-ui"
 area = "web-ui"
 source = "rustscale"

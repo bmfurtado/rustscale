@@ -15,11 +15,16 @@ rules, with the console on by default (2026-12-31).
    `/admin` on `listen_addr`. It knows nothing of the tailnet. The server
    takes it behind a feature.
 4. `cargo build` never runs npm. CI and release jobs build the console
-   first; a build without it says so at `/admin`.
-5. The console holds no rights. Every action is a call to the API,
+   first; a build without it says so at `/admin`. Release builds name
+   the built files with `RUSTSCALE_WEB_DIST`, which makes a missing
+   console a build error.
+5. The console loads nothing from anywhere but the server: its page's
+   content security policy allows scripts, styles, images and requests
+   from its own origin only, and no inline script.
+6. The console holds no rights. Every action is a call to the API,
    which authorizes the signed-in person by their role (note 0011's
    table). The console only hides what would be refused.
-6. Where the Tailscale API v2 has an endpoint the console uses it.
+7. Where the Tailscale API v2 has an endpoint the console uses it.
    `/admin/api/` holds what the API v2 lacks: who is signed in, and
    actions only rustscale has. It is private to the console and may
    change without notice.
@@ -135,6 +140,12 @@ ready components).
   administrator by the provider's groups signs in, a member is refused,
   a session is revoked from the command line, and a link signs a local
   user in.
+- The console itself runs in Chromium against the `rustscale` binary
+  serving HTTPS: a person signs in with a link, sees who they are, and
+  signs out. That is where the browser's own behaviour is checked: the
+  cookie's attributes as the browser stores them, the anti-forgery
+  header and `Origin` on the sign-out request, and that the page's
+  content security policy refuses nothing the console needs.
 
 Headscale has no console, so there is nothing to compare against
 there. No Tailscale client sees any of this.

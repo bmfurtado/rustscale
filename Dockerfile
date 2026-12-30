@@ -11,16 +11,29 @@
 # version.
 ARG RUST_VERSION=1.97
 
+# Keep in step with the Node version CI builds the console with.
+ARG NODE_VERSION=22
+
+# The admin console's files, which the server binary embeds. They are the
+# same on every platform, so this stage runs on the builder's own.
+FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS console
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
+COPY web/ ./
+RUN npm run build
+
 # Alpine, so the binary links against musl and needs no shared libraries.
 FROM rust:${RUST_VERSION}-alpine AS build
 WORKDIR /src
 COPY . .
+COPY --from=console /web/dist /console
 # The image names its toolchain by the full version in RUST_VERSION, which
 # rust-toolchain.toml's shorter one does not match: without this, rustup
 # would download the toolchain a second time.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,sharing=locked \
-    RUSTUP_TOOLCHAIN="$RUST_VERSION" \
+    RUSTUP_TOOLCHAIN="$RUST_VERSION" RUSTSCALE_WEB_DIST=/console \
     cargo build --release --locked --package rustscale-server --bin rustscale \
     && install -D target/release/rustscale /out/rustscale
 # The directories the default config writes to, owned by the user the

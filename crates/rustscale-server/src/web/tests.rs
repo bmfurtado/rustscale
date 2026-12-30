@@ -527,7 +527,7 @@ async fn turned_off_the_console_serves_nothing_and_makes_no_links() {
         page.body
     );
     assert!(!page.body.contains("/admin/login"), "{}", page.body);
-    for path in ["/admin/login", "/admin/api/session"] {
+    for path in ["/admin/machines", "/admin/login", "/admin/api/session"] {
         assert_eq!(
             off.get(path, "").await.status,
             StatusCode::NOT_FOUND,
@@ -551,7 +551,7 @@ async fn sign_in_pages_cannot_be_framed_cached_or_load_anything() {
     let site = site("https://rs.example", None);
     site.local_user("erin", Role::Admin).await;
     let path = site.link_for("erin").await;
-    for path in ["/admin", "/admin/login", path.as_str()] {
+    for path in ["/admin/login", path.as_str()] {
         let page = site.get(path, "").await;
         assert_eq!(page.status, StatusCode::OK, "{path}");
         assert_eq!(page.headers[header::CACHE_CONTROL], "no-store");
@@ -614,4 +614,82 @@ fn sign_ins_under_way_take_a_bounded_share_of_the_providers_logins() {
 async fn the_stand_in_provider_keeps_one_login_per_registration() {
     let provider = StubProvider::default();
     rustscale_plugin_api::testing::auth::a_registration_has_one_login_in_progress(&provider).await;
+}
+
+/// The console's page is served for every address under `/admin` that
+/// is not a file or part of the API, and may load only what this server
+/// serves. In a build without the console's files the address says how
+/// to get them.
+#[tokio::test]
+async fn the_console_page_answers_its_addresses_and_loads_only_from_this_server() {
+    let site = site("https://rs.example", None);
+    // The API's addresses are never pages.
+    for path in [
+        "/admin/api",
+        "/admin/api/no-such-thing",
+        "/admin/assets/gone-1a2b.js",
+    ] {
+        assert_eq!(
+            site.get(path, "").await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let page = site.get("/admin", "").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(page.headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(page.headers[header::X_FRAME_OPTIONS], "DENY");
+    let csp = page.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert!(
+        !csp.contains("unsafe-eval") && !csp.contains("http"),
+        "{csp}"
+    );
+    #[cfg(feature = "web-ui")]
+    if rustscale_web_ui::is_built() {
+        assert!(
+            csp.contains("script-src 'self'") && csp.contains("connect-src 'self'"),
+            "{csp}"
+        );
+        assert!(!csp.contains("unsafe-inline"), "{csp}");
+        // A browser must name the console's origin on its requests.
+        assert_eq!(page.headers[header::REFERRER_POLICY], "same-origin");
+        assert!(page.body.contains("<div id=\"root\">"), "{}", page.body);
+        // Nothing inline for the policy to refuse.
+        assert!(!page.body.contains("<style") && !page.body.contains("onclick"));
+        // Every page of the console is this page.
+        for path in ["/admin/", "/admin/machines", "/admin/machines/12"] {
+            let same = site.get(path, "").await;
+            assert_eq!(
+                (same.status, &same.body),
+                (StatusCode::OK, &page.body),
+                "{path}"
+            );
+        }
+        // What the page loads is served, to be kept: its name changes
+        // with its contents.
+        let script = page.body.split("src=\"").nth(1).unwrap();
+        let script = script.split('"').next().unwrap();
+        let file = site.get(script, "").await;
+        assert_eq!(file.status, StatusCode::OK, "{script}");
+        assert_eq!(
+            file.headers[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            file.headers[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(file.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        return;
+    }
+    assert!(
+        page.body.contains("built without the console"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("href=\"/admin/login\""), "{}", page.body);
 }
