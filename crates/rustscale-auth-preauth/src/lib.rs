@@ -32,11 +32,13 @@ pub struct KeyOptions {
 }
 
 /// Create a key for `user` on behalf of `created_by`, whose right to the
-/// key's tags is asked again each time the key is used. Returns the full
-/// key text, which is shown once and never stored, and the stored record.
+/// key's tags is asked again each time the key is used. A key that
+/// gives tags needs no user: its nodes belong to their tags alone.
+/// Returns the full key text, which is shown once and never stored, and
+/// the stored record.
 pub async fn create_key(
     store: &dyn Store,
-    user: UserId,
+    user: Option<UserId>,
     created_by: Actor,
     opts: KeyOptions,
 ) -> PluginResult<(String, AuthKey)> {
@@ -196,7 +198,7 @@ mod tests {
     #[tokio::test]
     async fn single_use_key_works_once() {
         let (store, auth, user) = setup().await;
-        let (text, record) = create_key(&*store, user, Actor::Admin, KeyOptions::default())
+        let (text, record) = create_key(&*store, Some(user), Actor::Admin, KeyOptions::default())
             .await
             .unwrap();
         assert!(text.starts_with("rskey-auth-"));
@@ -226,7 +228,9 @@ mod tests {
             expires_at: None,
             preapproved: false,
         };
-        let (text, _) = create_key(&*store, user, Actor::Admin, opts).await.unwrap();
+        let (text, _) = create_key(&*store, Some(user), Actor::Admin, opts)
+            .await
+            .unwrap();
         for _ in 0..2 {
             let AuthDecision::Authorized(grant) =
                 auth.authenticate(&request(Some(&text))).await.unwrap()
@@ -307,8 +311,10 @@ mod tests {
             tags: BTreeSet::from(["tag:ci".to_string()]),
             ..KeyOptions::default()
         };
-        let (tagged, record) = create_key(&*store, user, Actor::Admin, opts).await.unwrap();
-        let (plain, _) = create_key(&*store, user, Actor::Admin, KeyOptions::default())
+        let (tagged, record) = create_key(&*store, Some(user), Actor::Admin, opts)
+            .await
+            .unwrap();
+        let (plain, _) = create_key(&*store, Some(user), Actor::Admin, KeyOptions::default())
             .await
             .unwrap();
 
@@ -362,10 +368,13 @@ mod tests {
             ..KeyOptions::default()
         };
 
-        let (by_bob, record) = create_key(&*store, alice, Actor::User(bob), tagged())
+        let (by_bob, record) = create_key(&*store, Some(alice), Actor::User(bob), tagged())
             .await
             .unwrap();
-        assert_eq!((record.user, record.created_by), (alice, Actor::User(bob)));
+        assert_eq!(
+            (record.user, record.created_by),
+            (Some(alice), Actor::User(bob))
+        );
         let AuthDecision::Authorized(grant) =
             auth.authenticate(&request(Some(&by_bob))).await.unwrap()
         else {
@@ -373,10 +382,10 @@ mod tests {
         };
         // The node is alice's; the tags come on bob's authority, and the
         // policy was shown both users to judge that by.
-        assert_eq!((grant.user, grant.tags_by), (alice, Actor::User(bob)));
+        assert_eq!((grant.user, grant.tags_by), (Some(alice), Actor::User(bob)));
         assert_eq!(*gate.asked.lock().unwrap(), Some((Actor::User(bob), 2)));
 
-        let (by_admin, _) = create_key(&*store, alice, Actor::Admin, tagged())
+        let (by_admin, _) = create_key(&*store, Some(alice), Actor::Admin, tagged())
             .await
             .unwrap();
         auth.authenticate(&request(Some(&by_admin))).await.unwrap();
@@ -386,7 +395,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_secret_and_expired_keys_are_denied() {
         let (store, auth, user) = setup().await;
-        let (text, _) = create_key(&*store, user, Actor::Admin, KeyOptions::default())
+        let (text, _) = create_key(&*store, Some(user), Actor::Admin, KeyOptions::default())
             .await
             .unwrap();
         let mut forged = text.clone();
@@ -402,7 +411,9 @@ mod tests {
             expires_at: Some(past),
             ..Default::default()
         };
-        let (expired, _) = create_key(&*store, user, Actor::Admin, opts).await.unwrap();
+        let (expired, _) = create_key(&*store, Some(user), Actor::Admin, opts)
+            .await
+            .unwrap();
         assert_eq!(
             auth.authenticate(&request(Some(&expired))).await.unwrap(),
             AuthDecision::Denied {
@@ -419,7 +430,9 @@ mod tests {
             expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
             ..Default::default()
         };
-        let (text, _) = create_key(&*store, user, Actor::Admin, opts).await.unwrap();
+        let (text, _) = create_key(&*store, Some(user), Actor::Admin, opts)
+            .await
+            .unwrap();
         assert!(matches!(
             auth.authenticate(&request(Some(&text))).await.unwrap(),
             AuthDecision::Authorized(_)

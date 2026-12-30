@@ -130,7 +130,9 @@ struct Entry {
 /// person vouched for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Holder {
-    user: UserId,
+    /// `None` for a tagged node nobody logged in on: there is nobody
+    /// to prove themselves, and no proof was ever given from it.
+    user: Option<UserId>,
     node_key: NodeKey,
     key_expiry: Option<SystemTime>,
 }
@@ -146,7 +148,7 @@ impl Holder {
 
     /// Whether `proof` was given from the node as this describes it.
     fn gave(&self, proof: &SshCheckProof) -> bool {
-        self.user == proof.user
+        self.user == Some(proof.user)
             && self.node_key == proof.node_key
             && self.key_expiry == proof.key_expiry
     }
@@ -374,6 +376,11 @@ impl Tailnet {
         if key_expired(&source, self.ctx().now()) || !source.approved {
             return Ok(None);
         }
+        // A check asks a person to sign in. A node that belongs to its
+        // tags alone has nobody behind it, so no check lets it in.
+        if source.user.is_none() {
+            return Ok(None);
+        }
         let Some(netmap) = self.netmap(connection.destination).await? else {
             return Ok(None);
         };
@@ -548,6 +555,10 @@ impl Tailnet {
         period: Duration,
         wide: bool,
     ) -> CoreResult<()> {
+        // Nobody is behind a node without a user; see `checked`.
+        let Some(user) = holder.user else {
+            return Ok(());
+        };
         let now = SystemTime::now();
         let tx = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
@@ -578,7 +589,7 @@ impl Tailnet {
             tx.put_ssh_check_proof(SshCheckProof {
                 source: connection.source,
                 destination: connection.destination,
-                user: holder.user,
+                user,
                 node_key: holder.node_key,
                 key_expiry: holder.key_expiry,
                 at,
@@ -624,9 +635,12 @@ impl Tailnet {
         if Holder::of(&source) != holder {
             return Ok(None);
         }
+        let Some(user) = user_of(store, &source).await? else {
+            return Ok(None);
+        };
         Ok(Some(PendingSshCheck {
             id,
-            user: user_of(store, &source).await?,
+            user,
             source,
             destination,
             ssh_user: connection.ssh_user,

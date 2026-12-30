@@ -295,6 +295,25 @@ fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
 
 const USER_COLUMNS: &str = "id, name, issuer, subject, display_name, email, profile_pic_url, role";
 
+/// What is wrong with whom a node or a pre-auth key is to belong to:
+/// a user who does not exist, or neither a user nor tags.
+fn check_owner(
+    conn: &Connection,
+    what: &str,
+    user: Option<UserId>,
+    tags: &BTreeSet<String>,
+) -> PluginResult<()> {
+    match user {
+        Some(user) if !user_exists(conn, user)? => {
+            Err(PluginError::NotFound(format!("user {}", user.0)))
+        }
+        None if tags.is_empty() => Err(PluginError::Invalid(format!(
+            "a {what} without tags needs a user"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
         id: UserId(row.get::<_, i64>(0)? as u64),
@@ -327,7 +346,7 @@ const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_
 /// A node row as SQLite returns it, before validation.
 struct RawNode {
     id: i64,
-    user: i64,
+    user: Option<i64>,
     hostname: String,
     given_name: String,
     machine_key: Vec<u8>,
@@ -375,7 +394,7 @@ impl RawNode {
     fn into_node(self) -> PluginResult<Node> {
         Ok(Node {
             id: NodeId(self.id as u64),
-            user: UserId(self.user as u64),
+            user: self.user.map(|user| UserId(user as u64)),
             hostname: self.hostname,
             given_name: self.given_name,
             machine_key: MachineKey::from_bytes(key32("machine key", self.machine_key)?),
@@ -425,7 +444,7 @@ fn query_nodes(
 /// The values of a node's mutable columns, in the order both INSERT and
 /// UPDATE bind them.
 struct NodeColumns {
-    user: i64,
+    user: Option<i64>,
     hostname: String,
     given_name: String,
     machine_key: [u8; 32],
@@ -446,7 +465,7 @@ struct NodeColumns {
 impl NodeColumns {
     fn encode(node: &NewNode) -> PluginResult<Self> {
         Ok(Self {
-            user: node.user.0 as i64,
+            user: node.user.map(|user| user.0 as i64),
             hostname: node.hostname.clone(),
             given_name: node.given_name.clone(),
             machine_key: *node.machine_key.as_bytes(),
@@ -498,7 +517,7 @@ struct RawAuthKey {
     id: i64,
     prefix: String,
     secret_hash: Vec<u8>,
-    user: i64,
+    user: Option<i64>,
     reusable: bool,
     ephemeral: bool,
     used: bool,
@@ -534,7 +553,7 @@ impl RawAuthKey {
             id: AuthKeyId(self.id as u64),
             prefix: self.prefix,
             secret_hash: key32("key hash", self.secret_hash)?,
-            user: UserId(self.user as u64),
+            user: self.user.map(|user| UserId(user as u64)),
             created_by: match self.created_by {
                 Some(id) => Actor::User(UserId(id as u64)),
                 None => Actor::Admin,
@@ -789,9 +808,7 @@ impl Store for SqliteStore {
             let c = NodeColumns::encode(&new)?;
             // A savepoint, not a transaction: this may run inside one.
             let tx = conn.savepoint().map_err(backend)?;
-            if !user_exists(&tx, new.user)? {
-                return Err(PluginError::NotFound(format!("user {}", new.user.0)));
-            }
+            check_owner(&tx, "node", new.user, &new.tags)?;
             let inserted = tx.execute(
                 "INSERT INTO nodes (user_id, hostname, machine_key, node_key, disco_key, ipv4, \
                  ipv6, tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name, \
@@ -854,6 +871,13 @@ impl Store for SqliteStore {
     async fn update_node(&self, node: Node) -> PluginResult<()> {
         self.with(move |conn| {
             let c = NodeColumns::encode(&node_fields(&node))?;
+            if node.user.is_none() && node.tags.is_empty() {
+                let exists = !query_nodes(conn, "WHERE id = ?1", [node.id.0 as i64])?.is_empty();
+                return Err(match exists {
+                    true => PluginError::Invalid("a node without tags needs a user".into()),
+                    false => PluginError::NotFound(format!("node {}", node.id.0)),
+                });
+            }
             let updated = conn.execute(
                 "UPDATE nodes SET user_id = ?1, hostname = ?2, machine_key = ?3, node_key = ?4, \
                  disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
@@ -938,9 +962,7 @@ impl Store for SqliteStore {
             let expires_at = new.expires_at.map(to_nanos).transpose()?;
             // A savepoint, not a transaction: this may run inside one.
             let tx = conn.savepoint().map_err(backend)?;
-            if !user_exists(&tx, new.user)? {
-                return Err(PluginError::NotFound(format!("user {}", new.user.0)));
-            }
+            check_owner(&tx, "pre-auth key", new.user, &new.tags)?;
             let created_by = match new.created_by {
                 Actor::Admin => None,
                 Actor::User(creator) if user_exists(&tx, creator)? => Some(creator.0 as i64),
@@ -955,7 +977,7 @@ impl Store for SqliteStore {
                 params![
                     new.prefix,
                     new.secret_hash,
-                    new.user.0 as i64,
+                    new.user.map(|user| user.0 as i64),
                     new.reusable,
                     new.ephemeral,
                     tags,

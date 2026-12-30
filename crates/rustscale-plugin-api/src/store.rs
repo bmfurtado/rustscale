@@ -12,7 +12,8 @@ use crate::{PluginResult, async_trait};
 /// Fields needed to create a node; the store assigns the id.
 #[derive(Debug, Clone)]
 pub struct NewNode {
-    pub user: UserId,
+    /// See [`Node::user`].
+    pub user: Option<UserId>,
     pub hostname: String,
     pub given_name: String,
     pub machine_key: MachineKey,
@@ -36,7 +37,8 @@ pub struct NewNode {
 pub struct NewAuthKey {
     pub prefix: String,
     pub secret_hash: [u8; 32],
-    pub user: UserId,
+    /// See [`AuthKey::user`].
+    pub user: Option<UserId>,
     pub created_by: Actor,
     pub reusable: bool,
     pub ephemeral: bool,
@@ -143,13 +145,17 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn delete_user(&self, id: UserId) -> PluginResult<bool>;
 
     /// Fails with [`crate::PluginError::Conflict`] if another node has
-    /// the given name or one of the addresses. A machine may hold several
+    /// the given name or one of the addresses, and with
+    /// [`crate::PluginError::Invalid`] for a node with neither a user
+    /// nor tags. A machine may hold several
     /// nodes, one for each user who logged in on it, so its key is not
     /// unique among nodes; which of them a registration is for is the
     /// core's to decide.
     async fn create_node(&self, node: NewNode) -> PluginResult<Node>;
     /// Fails with [`crate::PluginError::Conflict`] if another node has the
-    /// given name or one of the addresses.
+    /// given name or one of the addresses, and with
+    /// [`crate::PluginError::Invalid`] for a node with neither a user
+    /// nor tags.
     async fn update_node(&self, node: Node) -> PluginResult<()>;
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>>;
     /// Every node of the machine with this key, oldest first.
@@ -159,7 +165,9 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// Returns whether a node was deleted.
     async fn delete_node(&self, id: NodeId) -> PluginResult<bool>;
 
-    /// Fails with [`crate::PluginError::Conflict`] if the prefix is taken.
+    /// Fails with [`crate::PluginError::Conflict`] if the prefix is
+    /// taken, and with [`crate::PluginError::Invalid`] for a key with
+    /// neither a user nor tags.
     async fn create_auth_key(&self, key: NewAuthKey) -> PluginResult<AuthKey>;
     async fn auth_key_by_prefix(&self, prefix: &str) -> PluginResult<Option<AuthKey>>;
     async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>>;

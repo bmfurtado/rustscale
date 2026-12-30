@@ -20,9 +20,10 @@ pub struct RegistrationRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     /// The user the node belongs to. For a tagged node this is the user
-    /// (or service identity) that minted the credential, kept for audit;
-    /// policy treats the node as owned by its tags.
-    pub user: UserId,
+    /// behind the credential, if there is one, kept for audit; policy
+    /// treats the node as owned by its tags. The core refuses a grant
+    /// with neither a user nor tags.
+    pub user: Option<UserId>,
     /// ACL tags the node receives, e.g. from a tagged pre-auth key.
     pub tags: BTreeSet<String>,
     /// On whose authority the node gets `tags`, such as the creator of
@@ -40,7 +41,7 @@ pub struct Grant {
 impl Grant {
     pub fn user(user: UserId) -> Self {
         Self {
-            user,
+            user: Some(user),
             tags: BTreeSet::new(),
             tags_by: Actor::User(user),
             ephemeral: false,

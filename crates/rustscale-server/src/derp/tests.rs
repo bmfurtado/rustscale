@@ -119,7 +119,7 @@ impl Server {
         };
         let (auth_key, _) = rustscale_auth_preauth::create_key(
             &**store,
-            user.id,
+            Some(user.id),
             rustscale_types::Actor::Admin,
             Default::default(),
         )

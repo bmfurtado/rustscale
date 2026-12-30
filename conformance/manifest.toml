@@ -271,6 +271,36 @@ tests = [
 ]
 
 [[feature]]
+id = "protocol.c2n"
+area = "protocol"
+source = "tailscale-client"
+description = "Requests to a node's client over its map stream (`PingRequest`), answered on the node's own Noise session (`/machine/c2n-response`); only the request to update is sent"
+status = "partial"
+tests = [
+    "rustscale-server::a_client_asked_to_update_starts_updating_itself",
+    "rustscale-server::a_client_answers_a_request_to_update_on_its_own_noise_session",
+    "rustscale-server::a_ping_goes_out_at_once_in_a_response_of_its_own",
+    "rustscale-core::an_answer_counts_only_from_the_machine_that_was_asked",
+    "rustscale-core::a_ping_reaches_every_open_stream_of_its_node_and_no_other",
+]
+
+[[feature]]
+id = "cli.nodes.update-client"
+area = "nodes"
+source = "headscale"
+description = "Ask a node to update its Tailscale client (`nodes update-client`), and show the client version and a running update in `nodes list`; whether a newer client exists is not shown"
+status = "partial"
+tests = [
+    "rustscale-server::a_client_asked_to_update_starts_updating_itself",
+    "rustscale-server::admin_update_client_says_why_a_node_was_not_asked",
+    "rustscale-core::a_client_that_starts_updating_is_updating_until_its_version_changes",
+    "rustscale-core::an_update_that_never_shows_stops_counting_as_under_way",
+    "rustscale-core::only_a_connected_device_that_allows_updates_is_asked",
+    "rustscale-core::a_refusal_a_bad_answer_and_silence_are_told_apart",
+    "rustscale-core::a_node_is_asked_once_however_many_ask_at_the_same_time",
+]
+
+[[feature]]
 id = "cli.nodes.approve-routes"
 area = "nodes"
 source = "headscale"
@@ -648,6 +678,9 @@ tests = [
     "rustscale-server::the_policy_decides_who_reaches_what",
     "rustscale-server::a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale",
     "rustscale-server::a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_files",
+    "rustscale-core::a_tagged_node_needs_no_user",
+    "rustscale-server::admin_preauthkeys_for_tagged_nodes_need_no_user",
+    "rustscale-server::a_tagged_key_without_a_user_joins_a_tagged_device_as_on_headscale",
     "rustscale-policy::a_tag_is_handed_out_only_by_its_owners",
     "rustscale-policy::the_administrator_and_three_roles_apply_any_defined_tag",
     "rustscale-policy::tags_are_checked_against_who_asks_and_their_role_today",
@@ -692,6 +725,7 @@ description = "SSH check rules: a device holds a connection until the person beh
 status = "implemented"
 tests = [
     "rustscale-policy::a_compiled_check_rule_carries_the_period_the_policy_names",
+    "rustscale-core::an_ssh_check_rule_never_lets_in_a_node_without_a_user",
     "rustscale-server::a_check_rule_holds_a_connection_until_someone_vouches_for_it",
     "rustscale-server::a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login",
     "rustscale-server::a_proof_for_an_ssh_check_outlasts_a_restart",

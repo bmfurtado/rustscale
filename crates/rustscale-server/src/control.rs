@@ -160,6 +160,12 @@ fn noise_routes() -> Router<AppState> {
             &format!("{SSH_ACTION_PATH}/{{source}}/to/{{destination}}"),
             get(ssh_action),
         )
+        // The limit of its own goes on first, so that it is the one
+        // that holds for this route.
+        .route(
+            rustscale_core::C2N_ANSWER_PATH,
+            post(c2n_answer).layer(DefaultBodyLimit::max(rustscale_core::MAX_C2N_ANSWER_BYTES)),
+        )
         .route(PING_RESPONSE_PATH, get(ping_response))
         .fallback(unknown_noise_endpoint)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
@@ -324,6 +330,38 @@ async fn ssh_action(
     Json(action).into_response()
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct C2nAnswerQuery {
+    #[serde(default)]
+    id: String,
+}
+
+/// `POST /machine/c2n-response?id=`: a client posts the HTTP response
+/// it made for a request the server sent it. The id is one nobody can
+/// guess, and the answer counts only on the Noise session of the
+/// machine that was asked. An answer that is not taken is not found,
+/// whatever the reason, so that the id of a waiting request cannot be
+/// told from any other.
+async fn c2n_answer(
+    State(state): State<AppState>,
+    Extension(session): Extension<Session>,
+    Query(query): Query<C2nAnswerQuery>,
+    body: Bytes,
+) -> StatusCode {
+    let taken = state
+        .tailnet
+        .answer_c2n(&session.machine_key, &query.id, body.to_vec())
+        .await;
+    match taken {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(e) => {
+            tracing::error!(error = %e, "taking a client's answer failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
 async fn unknown_noise_endpoint(req: Request) -> StatusCode {
     tracing::debug!(method = %req.method(), path = %req.uri().path(), "unhandled noise endpoint");
     StatusCode::NOT_FOUND
@@ -399,7 +437,15 @@ async fn register_response(
             };
             (resp, Registration::Authorized)
         }
-        RegisterOutcome::Authorized { user, node } => {
+        // Only a tagged node has no user, and those were answered above.
+        RegisterOutcome::Authorized { user: None, .. } => {
+            tracing::error!("a node without tags was registered without a user");
+            (register_error("internal error"), Registration::Error)
+        }
+        RegisterOutcome::Authorized {
+            user: Some(user),
+            node,
+        } => {
             let login_name = match state.tailnet.login_name(&user).await {
                 Ok(name) => name,
                 Err(e) => {
@@ -741,7 +787,7 @@ fn map_response(
     let mut user_profiles: Vec<tailcfg::UserProfile> = netmap
         .users
         .iter()
-        .filter(|u| shown().any(|n| n.tags.is_empty() && n.user == u.id))
+        .filter(|u| shown().any(|n| n.tags.is_empty() && n.user == Some(u.id)))
         .map(|u| tailcfg::UserProfile {
             id: u.id.0,
             login_name: netmap.login_names.get(&u.id).cloned().unwrap_or_default(),
@@ -818,6 +864,9 @@ fn ssh_rule(rule: &rustscale_types::SshRule, server_url: &str) -> tailcfg::SshRu
 /// below it.
 const TAGGED_DEVICES_USER_ID: u64 = 2_147_455_555;
 
+/// The login name of that account.
+pub(crate) const TAGGED_DEVICES_LOGIN: &str = "tagged-devices";
+
 /// The account tagged nodes are shown under. A tagged node belongs to its
 /// tags, not to the user who registered it, and clients must not take
 /// the two for the same owner: they let a user's own nodes do things to
@@ -825,7 +874,7 @@ const TAGGED_DEVICES_USER_ID: u64 = 2_147_455_555;
 fn tagged_devices() -> tailcfg::UserProfile {
     tailcfg::UserProfile {
         id: TAGGED_DEVICES_USER_ID,
-        login_name: "tagged-devices".into(),
+        login_name: TAGGED_DEVICES_LOGIN.into(),
         display_name: "Tagged Devices".into(),
         profile_pic_url: String::new(),
     }
@@ -980,10 +1029,9 @@ fn ts_node(
         id: node.id.0,
         stable_id: node.id.0.to_string(),
         name: format!("{fqdn}."),
-        user: if node.tags.is_empty() {
-            node.user.0
-        } else {
-            TAGGED_DEVICES_USER_ID
+        user: match node.user {
+            Some(user) if node.tags.is_empty() => user.0,
+            _ => TAGGED_DEVICES_USER_ID,
         },
         key: node.node_key.to_string(),
         key_expiry: node.key_expiry,

@@ -5,7 +5,7 @@
 //! One gate serialises transactions with each other and with every other
 //! call, so the copy cannot go stale.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -242,10 +242,10 @@ impl Store for MemoryStore {
 
     async fn delete_user(&self, id: UserId) -> PluginResult<bool> {
         let mut s = self.lock().await;
-        if s.nodes.values().any(|n| n.user == id)
+        if s.nodes.values().any(|n| n.user == Some(id))
             || s.auth_keys
                 .values()
-                .any(|k| k.user == id || k.created_by == Actor::User(id))
+                .any(|k| k.user == Some(id) || k.created_by == Actor::User(id))
         {
             return Err(PluginError::Conflict(format!(
                 "user {} still has nodes or pre-auth keys",
@@ -257,9 +257,7 @@ impl Store for MemoryStore {
 
     async fn create_node(&self, new: NewNode) -> PluginResult<Node> {
         let mut s = self.lock().await;
-        if !s.users.contains_key(&new.user) {
-            return Err(PluginError::NotFound(format!("user {}", new.user.0)));
-        }
+        check_owner("node", new.user, &new.tags, &s.users)?;
         if s.nodes.values().any(|n| n.given_name == new.given_name) {
             return Err(name_taken(&new.given_name));
         }
@@ -297,6 +295,9 @@ impl Store for MemoryStore {
 
     async fn update_node(&self, node: Node) -> PluginResult<()> {
         let mut s = self.lock().await;
+        if s.nodes.contains_key(&node.id) {
+            check_owner("node", node.user, &node.tags, &s.users)?;
+        }
         let taken = |n: &Node| n.id != node.id && n.given_name == node.given_name;
         if s.nodes.contains_key(&node.id) && s.nodes.values().any(taken) {
             return Err(name_taken(&node.given_name));
@@ -354,9 +355,7 @@ impl Store for MemoryStore {
 
     async fn create_auth_key(&self, new: NewAuthKey) -> PluginResult<AuthKey> {
         let mut s = self.lock().await;
-        if !s.users.contains_key(&new.user) {
-            return Err(PluginError::NotFound(format!("user {}", new.user.0)));
-        }
+        check_owner("pre-auth key", new.user, &new.tags, &s.users)?;
         if let Actor::User(creator) = new.created_by
             && !s.users.contains_key(&creator)
         {
@@ -484,6 +483,25 @@ impl Transaction for MemoryStore {
     }
 }
 
+/// What is wrong with whom a node or a pre-auth key is to belong to:
+/// a user who does not exist, or neither a user nor tags.
+fn check_owner(
+    what: &str,
+    user: Option<UserId>,
+    tags: &BTreeSet<String>,
+    users: &BTreeMap<UserId, User>,
+) -> PluginResult<()> {
+    match user {
+        Some(user) if !users.contains_key(&user) => {
+            Err(PluginError::NotFound(format!("user {}", user.0)))
+        }
+        None if tags.is_empty() => Err(PluginError::Invalid(format!(
+            "a {what} without tags needs a user"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn name_taken(name: &str) -> PluginError {
     PluginError::Conflict(format!("another node is named {name:?}"))
 }
@@ -582,6 +600,11 @@ mod tests {
     #[tokio::test]
     async fn node_creation_validates_user_and_name() {
         suite::node_creation_validates_user_and_name(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn tagged_nodes_and_keys_need_no_user() {
+        suite::tagged_nodes_and_keys_need_no_user(&MemoryStore::new()).await;
     }
 
     #[tokio::test]
