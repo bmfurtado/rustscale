@@ -1894,7 +1894,7 @@ impl Tailnet {
     }
 
     pub(crate) async fn derp_map_in(&self, ctx: &Ctx) -> PluginResult<DerpMap> {
-        let configured = self.configured_derp_map(ctx).await?;
+        let configured = self.configured_derp_map_in(ctx).await?;
         // The policy has the last word: it can add relays of the
         // tailnet's own and take configured ones out.
         match &self.plugins.policy {
@@ -1903,8 +1903,13 @@ impl Tailnet {
         }
     }
 
-    /// The relays of the server's sources, before the policy.
-    async fn configured_derp_map(&self, ctx: &Ctx) -> PluginResult<DerpMap> {
+    /// The relays of the server's sources, before the policy changes
+    /// them.
+    pub async fn configured_derp_map(&self) -> PluginResult<DerpMap> {
+        self.configured_derp_map_in(&self.ctx()).await
+    }
+
+    async fn configured_derp_map_in(&self, ctx: &Ctx) -> PluginResult<DerpMap> {
         let mut maps = Vec::with_capacity(self.plugins.derp.len());
         for source in &self.plugins.derp {
             maps.push(source.derp_map(ctx).await?);
@@ -1915,21 +1920,24 @@ impl Tailnet {
     /// Says so in the log when the policy in force takes every
     /// configured relay away and adds none. Clients do not finish
     /// connecting without a relay, and nothing else would tell the
-    /// administrator why.
-    async fn warn_if_policy_leaves_no_relays(&self, ctx: &Ctx) {
+    /// administrator why. Returns whether that is the case.
+    pub async fn warn_if_policy_leaves_no_relays(&self) -> bool {
+        let ctx = self.ctx();
         let (Ok(configured), Ok(sent)) = (
-            self.configured_derp_map(ctx).await,
-            self.derp_map_in(ctx).await,
+            self.configured_derp_map_in(&ctx).await,
+            self.derp_map_in(&ctx).await,
         ) else {
-            return;
+            return false;
         };
-        if sent.regions.is_empty() && !configured.regions.is_empty() {
+        let none_left = sent.regions.is_empty() && !configured.regions.is_empty();
+        if none_left {
             tracing::warn!(
                 configured = configured.regions.len(),
                 "the policy's derpMap removes every DERP relay this server is configured \
                  with: clients need one to finish connecting"
             );
         }
+        none_left
     }
 
     fn policy_engine(&self) -> PluginResult<&dyn PolicyEngine> {
@@ -2057,7 +2065,7 @@ impl Tailnet {
         if let Err(e) = self.approve_all_by_policy().await {
             tracing::warn!(error = %e, "approving routes under the new policy");
         }
-        self.warn_if_policy_leaves_no_relays(&ctx).await;
+        self.warn_if_policy_leaves_no_relays().await;
         self.notify_changed();
         tracing::info!(bytes = text.len(), version, "policy replaced");
         Ok(())

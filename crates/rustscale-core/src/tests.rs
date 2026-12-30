@@ -4426,8 +4426,23 @@ async fn the_policy_engine_has_the_last_word_on_the_relays_nodes_are_sent() {
 
     let ids = |map: &DerpMap| map.regions.iter().map(|r| r.id).collect::<Vec<_>>();
     assert_eq!(ids(&net.derp_map().await.unwrap()), [1]);
+    // What the configuration yields can still be told apart from what
+    // the policy leaves of it.
+    assert_eq!(ids(&net.configured_derp_map().await.unwrap()), [1, 2]);
+    assert!(!net.warn_if_policy_leaves_no_relays().await);
     // A node's netmap carries the same map.
     let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let map = net.netmap(node.id).await.unwrap().unwrap();
     assert_eq!(ids(&map.derp), [1]);
+
+    // An engine that takes the only configured relay away leaves
+    // clients without one, which is reported as the policy's doing.
+    let mut plugins = Plugins::with_store(Arc::new(MemoryStore::default()));
+    plugins.derp = vec![Arc::new(StaticDerpSource(DerpMap {
+        regions: vec![region(2)],
+    }))];
+    plugins.policy = Some(Arc::new(RelayRemover(2)));
+    let net = Tailnet::new(plugins);
+    assert!(net.derp_map().await.unwrap().regions.is_empty());
+    assert!(net.warn_if_policy_leaves_no_relays().await);
 }

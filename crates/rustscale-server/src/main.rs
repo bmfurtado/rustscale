@@ -386,7 +386,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         state.with_relay(relay)
     };
 
-    if state.tailnet.derp_map().await?.regions.is_empty() {
+    // The stored policy can take relays away too; that is said apart
+    // from what the configuration lacks, which only the configuration
+    // can mend.
+    state.tailnet.warn_if_policy_leaves_no_relays().await;
+    if state
+        .tailnet
+        .configured_derp_map()
+        .await?
+        .regions
+        .is_empty()
+    {
         if config.derp.urls.is_empty() {
             tracing::warn!(
                 "no DERP relays configured: clients need one to finish connecting. \
