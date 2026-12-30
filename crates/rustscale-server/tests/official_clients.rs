@@ -4146,14 +4146,17 @@ fn taildrop_looks_the_same_to_clients_as_on_headscale() {
     assert_eq!(ours.1, "hello");
 }
 
+type Accounts = ((String, String), std::collections::BTreeMap<String, String>);
+
 /// The account a tagged node reports for itself, and the accounts its
 /// user's laptop shows its peers under, after both join a server.
+/// `None` when the laptop is never told its peer's account.
 fn accounts_with_a_tagged_node(
     net: &Network,
     login_server: &str,
     user_key: &str,
     tagged_key: &str,
-) -> ((String, String), std::collections::BTreeMap<String, String>) {
+) -> Option<Accounts> {
     let laptop = TailscaleNode::start(net, "laptop").unwrap();
     let web = TailscaleNode::start(net, "web").unwrap();
     for (node, key) in [(&laptop, user_key), (&web, tagged_key)] {
@@ -4161,22 +4164,44 @@ fn accounts_with_a_tagged_node(
         assert!(up.success, "{}", up.output);
     }
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
-    // Under Headscale a client knows a new peer for most of a second
-    // before it knows the peer's account, and shows none meanwhile.
-    // What is compared is the account once the client has it.
+    // A client can know a new peer for a moment before it knows the
+    // peer's account, and shows none meanwhile. What is compared is
+    // the account once the client has it.
     let deadline = Instant::now() + Duration::from_secs(30);
-    let accounts = loop {
+    loop {
         let accounts = laptop.peer_accounts().unwrap();
         if accounts.values().all(|account| !account.is_empty()) {
-            break accounts;
+            return Some((web.account().unwrap(), accounts));
         }
         if Instant::now() >= deadline {
             eprintln!("the laptop never learned its peer's account: {accounts:?}");
-            break accounts;
+            return None;
         }
         std::thread::sleep(Duration::from_millis(250));
-    };
-    (web.account().unwrap(), accounts)
+    }
+}
+
+/// [`accounts_with_a_tagged_node`] under Headscale.
+///
+/// Now and then (about one start in twenty on a busy machine, with
+/// Headscale 0.29.8) Headscale gives the laptop its tagged peer but
+/// never the account the peer is under, not even after the laptop
+/// reconnects. Such a Headscale shows nothing to compare with, so a new
+/// one is started. rustscale gets no second try.
+fn accounts_with_a_tagged_node_on_headscale() -> Accounts {
+    for _ in 0..3 {
+        let net = Network::create().unwrap();
+        let hs = Headscale::start(&net).unwrap();
+        let user = hs.create_user("alice").unwrap();
+        let alice = hs.create_auth_key(user).unwrap();
+        let tagged = hs.create_tagged_auth_key(user, &["tag:web"]).unwrap();
+        if let Some(accounts) =
+            accounts_with_a_tagged_node(&net, &hs.login_server(), &alice, &tagged)
+        {
+            return accounts;
+        }
+    }
+    panic!("three Headscales in a row never told the laptop its tagged peer's account");
 }
 
 #[test]
@@ -4189,14 +4214,10 @@ fn a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale() {
     let tagged = server
         .create_auth_key("alice", &["--tag", "tag:web"])
         .unwrap();
-    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged);
+    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged)
+        .expect("rustscale never told the laptop its tagged peer's account");
 
-    let net = Network::create().unwrap();
-    let hs = Headscale::start(&net).unwrap();
-    let user = hs.create_user("alice").unwrap();
-    let alice = hs.create_auth_key(user).unwrap();
-    let tagged = hs.create_tagged_auth_key(user, &["tag:web"]).unwrap();
-    let theirs = accounts_with_a_tagged_node(&net, &hs.login_server(), &alice, &tagged);
+    let theirs = accounts_with_a_tagged_node_on_headscale();
 
     assert_eq!(ours, theirs);
     // Not alice, whose key registered it.
@@ -4216,7 +4237,8 @@ fn a_tagged_key_without_a_user_joins_a_tagged_device_as_on_headscale() {
     server.create_user("alice").unwrap();
     let alice = server.create_auth_key("alice", &[]).unwrap();
     let tagged = server.create_tagged_auth_key(&["tag:web"]).unwrap();
-    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged);
+    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged)
+        .expect("rustscale never told the laptop its tagged peer's account");
     let owners: std::collections::BTreeMap<String, serde_json::Value> = server
         .nodes()
         .unwrap()
@@ -4227,12 +4249,7 @@ fn a_tagged_key_without_a_user_joins_a_tagged_device_as_on_headscale() {
         })
         .collect();
 
-    let net = Network::create().unwrap();
-    let hs = Headscale::start(&net).unwrap();
-    let user = hs.create_user("alice").unwrap();
-    let alice = hs.create_auth_key(user).unwrap();
-    let tagged = hs.create_tagged_auth_key(user, &["tag:web"]).unwrap();
-    let theirs = accounts_with_a_tagged_node(&net, &hs.login_server(), &alice, &tagged);
+    let theirs = accounts_with_a_tagged_node_on_headscale();
 
     assert_eq!(ours, theirs);
     let (web, as_laptop_sees) = ours;
