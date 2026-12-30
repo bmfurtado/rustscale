@@ -10,6 +10,7 @@ mod health;
 mod ipalloc;
 mod netmap;
 mod pending;
+mod ping;
 mod routes;
 mod ssh_check;
 
@@ -36,6 +37,7 @@ pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
 pub use pending::PendingRegistration;
 use pending::{Pending, Wait};
+pub use ping::Ping;
 use ssh_check::SshChecks;
 pub use ssh_check::{
     DEFAULT_CHECK_PERIOD, PendingSshCheck, SshCheckAnswer, SshCheckDecision, SshCheckRefusal,
@@ -366,6 +368,8 @@ struct Inner {
     requests: AtomicU64,
     /// Open map streams per node.
     connections: Mutex<HashMap<NodeId, usize>>,
+    /// The open map streams, to send a node a request; see [`ping`].
+    pings: ping::Streams,
     /// Which node serves each subnet route; see [`routes::elect`]. Kept
     /// so that a route stays with the node serving it for as long as
     /// that node can.
@@ -412,6 +416,7 @@ impl Tailnet {
                 changes,
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
+                pings: ping::Streams::default(),
                 primaries: Mutex::new(BTreeMap::new()),
                 health: Mutex::new(health::Health::default()),
                 inactive: Mutex::new(Inactive::default()),
@@ -1696,11 +1701,23 @@ impl Tailnet {
             .or_default() += 1;
         self.health().connected(node);
         self.stop_inactivity_timeout(node);
+        let pings = self.inner.pings.add(node);
         self.notify_changed();
         Connection {
             tailnet: self.clone(),
             node,
+            pings,
         }
+    }
+
+    /// Send a connected node a request to call the server back. It goes
+    /// out on every map stream the node has open, at once and in a map
+    /// response of its own. Returns false, and sends nothing later, when
+    /// the node has no open stream or its streams have stopped taking
+    /// requests. The answer is the caller's to wait for, at the URL the
+    /// request names.
+    pub fn send_ping(&self, node: NodeId, ping: Ping) -> bool {
+        self.inner.pings.send(node, &ping)
     }
 
     pub fn is_online(&self, node: NodeId) -> bool {
@@ -2188,10 +2205,21 @@ pub(crate) struct Snapshot {
 pub struct Connection {
     tailnet: Tailnet,
     node: NodeId,
+    pings: ping::Inbox,
+}
+
+impl Connection {
+    /// The next request to send the node on this stream; see
+    /// [`Tailnet::send_ping`]. Waits until there is one, and loses none
+    /// when it is dropped before that.
+    pub async fn next_ping(&mut self) -> Ping {
+        self.pings.next().await
+    }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.tailnet.inner.pings.remove(self.node, &self.pings);
         self.tailnet.disconnect(self.node);
     }
 }
