@@ -1409,6 +1409,15 @@ impl Tailnet {
             .is_some_and(|n| *n > 0)
     }
 
+    /// How many nodes have a map stream open.
+    pub fn connected_nodes(&self) -> usize {
+        self.inner
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     fn disconnect(&self, node: NodeId) {
         let now_offline = {
             let mut conns = self

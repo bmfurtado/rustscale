@@ -830,8 +830,20 @@ status = "planned"
 id = "server.metrics"
 area = "server"
 source = "headscale"
-description = "Prometheus metrics"
-status = "planned"
+description = "Prometheus metrics on a listener of their own (`metrics_listen_addr`)"
+status = "implemented"
+tests = [
+    "rustscale-server::metrics_time_the_store_calls_of_a_running_server",
+    "rustscale-server::calls_are_timed_under_their_own_names_in_and_out_of_transactions",
+    "rustscale-server::a_timed_store_behaves_like_the_store_it_wraps",
+    "rustscale-server::a_timed_store_behaves_like_the_store_it_wraps_under_concurrency",
+    "rustscale-server::metrics_show_what_official_clients_did",
+    "rustscale-server::metrics_are_served_by_the_metrics_router_only",
+    "rustscale-server::metrics_count_and_time_requests_by_route_and_status",
+    "rustscale-server::metrics_count_registrations_map_responses_and_connected_nodes",
+    "rustscale-server::metrics_count_logouts_failed_registrations_and_keep_alives",
+    "rustscale-server::metrics_listen_addr_is_an_address_and_port",
+]
 
 [[feature]]
 id = "server.logtail"

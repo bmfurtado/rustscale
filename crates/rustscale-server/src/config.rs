@@ -38,6 +38,11 @@ pub struct Config {
     /// it administers the server.
     #[serde(default = "default_admin_socket")]
     pub admin_socket: PathBuf,
+    /// Address Prometheus metrics are served on, at `/metrics`. Left
+    /// out, no metrics are served. They are never served on
+    /// `listen_addr`.
+    #[serde(default)]
+    pub metrics_listen_addr: Option<SocketAddr>,
     /// File mode of the admin socket, in octal.
     #[serde(default)]
     pub admin_socket_permission: SocketMode,
@@ -914,6 +919,7 @@ mod tests {
         let default_db = Path::new("/var/lib/rustscale/db.sqlite").to_owned();
         assert_eq!(cfg.store, StoreConfig::Sqlite { path: default_db });
         assert_eq!(cfg.admin_socket, Path::new(DEFAULT_ADMIN_SOCKET));
+        assert_eq!(cfg.metrics_listen_addr, None);
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
         assert!(cfg.dns.magic_dns);
@@ -1660,6 +1666,26 @@ mod tests {
         let tls = Config::from_toml(&both).unwrap().tls().unwrap();
         assert_eq!(tls.cert, Path::new("/c.pem"));
         assert_eq!(tls.key, Path::new("/k.pem"));
+    }
+
+    #[test]
+    fn metrics_listen_addr_is_an_address_and_port() {
+        let with = |value: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://rs.example.com\"\nmetrics_listen_addr = {value}"
+            ))
+        };
+        assert_eq!(
+            with("\"127.0.0.1:9090\"").unwrap().metrics_listen_addr,
+            Some(SocketAddr::from(([127, 0, 0, 1], 9090)))
+        );
+        assert_eq!(
+            with("\"[::1]:9090\"").unwrap().metrics_listen_addr,
+            Some("[::1]:9090".parse().unwrap())
+        );
+        for bad in ["\"\"", "\"localhost\"", "\":9090\"", "9090", "true"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -2922,3 +2922,120 @@ fn a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale() {
     assert_eq!(web.0, "tagged-devices");
     assert_eq!(as_laptop_sees["web"], "tagged-devices");
 }
+
+/// The value of one series in a scrape, written as it appears there.
+fn sample(scrape: &str, series: &str) -> Option<f64> {
+    scrape
+        .lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+        .map(|value| value.parse().unwrap())
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn metrics_show_what_official_clients_did() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let metrics_port = rustscale_harness::free_port().unwrap();
+    let config = format!(
+        "metrics_listen_addr = \"127.0.0.1:{metrics_port}\"\n{}",
+        relay.rustscale_config()
+    );
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    let scrape = || {
+        let (status, body) = rustscale_harness::http_get(metrics_port, "/metrics")
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let wait_for_connected = |nodes: f64| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let body = scrape();
+            if sample(&body, "rustscale_nodes_connected") == Some(nodes) {
+                return body;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never saw {nodes} connected nodes:\n{body}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+
+    // The port clients use does not serve the metrics.
+    let (status, _) = rustscale_harness::http_get(server.port(), "/metrics").unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(sample(&scrape(), "rustscale_nodes_connected"), Some(0.0));
+
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    let c = TailscaleNode::start(&net, "node-c").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    let up = c
+        .up(
+            &server.login_server(),
+            "rskey-auth-000000000000-0000000000000000000000000000000000000000000000000000000000000000",
+            Duration::from_secs(15),
+        )
+        .unwrap();
+    assert!(!up.success, "an unknown key was accepted: {}", up.output);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    let body = wait_for_connected(2.0);
+    let count = |series: &str| sample(&body, series).unwrap_or(0.0);
+    assert_eq!(
+        count("rustscale_registrations_total{outcome=\"authorized\"}"),
+        2.0,
+        "{body}"
+    );
+    assert!(
+        count("rustscale_registrations_total{outcome=\"denied\"}") >= 1.0,
+        "{body}"
+    );
+    // Each node got its own whole map, and what changed when the other
+    // joined.
+    assert!(
+        count("rustscale_map_responses_sent_total{kind=\"full\"}") >= 2.0,
+        "{body}"
+    );
+    assert!(
+        count("rustscale_map_responses_sent_total{kind=\"changes\"}") >= 1.0,
+        "{body}"
+    );
+    // Requests are counted where clients make them: the upgrade on the
+    // public listener, the rest inside the Noise session.
+    for route in [
+        "method=\"POST\",path=\"/ts2021\",code=\"101\"",
+        "method=\"POST\",path=\"/machine/register\",code=\"200\"",
+        "method=\"POST\",path=\"/machine/map\",code=\"200\"",
+    ] {
+        assert!(
+            count(&format!("rustscale_http_requests_total{{{route}}}")) >= 2.0,
+            "{route}:\n{body}"
+        );
+    }
+    // What the store was asked to do was timed: a node created for each
+    // client that got in, in a transaction that was committed.
+    let timed = |operation: &str| {
+        let name = "rustscale_store_operation_duration_seconds_count";
+        count(&format!("{name}{{operation=\"{operation}\"}}"))
+    };
+    assert_eq!(timed("create_node"), 2.0, "{body}");
+    assert!(timed("commit") >= 2.0, "{body}");
+    assert!(timed("list_nodes") >= 1.0, "{body}");
+    // No node's name, address or key is in what is served.
+    for secret in ["node-a", "100.64.0.", "nodekey:", "mkey:", "rskey", &key] {
+        assert!(!body.contains(secret), "{secret} in:\n{body}");
+    }
+
+    // A node that goes offline is no longer counted.
+    b.container().exec_ok(&["tailscale", "down"]).unwrap();
+    wait_for_connected(1.0);
+}

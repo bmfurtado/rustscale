@@ -63,6 +63,10 @@ client prints a login URL; after signing in at the provider you confirm
 the device and it joins. Without `[oidc]`, the page behind that URL shows
 a `rustscale nodes register` command for an administrator to run.
 
+With `metrics_listen_addr` set, the server serves Prometheus metrics at
+`/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists
+them.
+
 ## Layout
 
 | Path | What |

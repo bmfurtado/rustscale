@@ -29,6 +29,12 @@ admin_socket = "/var/run/rustscale/rustscale.sock"
 # server.
 admin_socket_permission = "0660"
 
+# Address Prometheus metrics are served on, at /metrics. Left out, as here,
+# no metrics are served. The endpoint has no authentication and is never
+# served on `listen_addr`: bind it to an address only your Prometheus can
+# reach.
+# metrics_listen_addr = "127.0.0.1:9090"
+
 # How long one operation (a registration, a policy change, a node's update)
 # may take before the server abandons it and undoes what it wrote. Other
 # operations wait while one runs, so this bounds how long a stuck one can

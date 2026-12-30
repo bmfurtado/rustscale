@@ -20,6 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::AppState;
+use crate::metrics::{self, MapResponse, Registration};
 use crate::tailcfg::{self, parse_key};
 
 /// How often an idle map stream gets a keep-alive. Clients treat a stream
@@ -134,7 +135,13 @@ where
     app.write_all(&rustscale_noise::early_payload(&early))
         .await?;
 
-    let router = noise_routes().with_state(state).layer(Extension(session));
+    let router = noise_routes()
+        .layer(axum::middleware::from_fn_with_state(
+            state.metrics.clone(),
+            metrics::track_http,
+        ))
+        .with_state(state)
+        .layer(Extension(session));
     hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .serve_connection(TokioIo::new(app), TowerToHyperService::new(router))
         .await?;
@@ -188,17 +195,28 @@ async fn register(
         followup: crate::login::registration_in_url(&req.followup),
     };
 
+    let (resp, outcome) = register_response(&state, &session, input).await;
+    state.metrics.registration(outcome);
+    Json(resp).into_response()
+}
+
+/// Run a registration, and say how it ended along with the answer.
+async fn register_response(
+    state: &AppState,
+    session: &Session,
+    input: RegisterInput,
+) -> (tailcfg::RegisterResponse, Registration) {
     let outcome = match state.tailnet.register(input).await {
         Ok(o) => o,
         Err(e) => {
             tracing::error!(error = %e, "registration failed");
-            return Json(register_error("internal error")).into_response();
+            return (register_error("internal error"), Registration::Error);
         }
     };
-    let resp = match outcome {
+    match outcome {
         RegisterOutcome::Authorized { node, .. } if !node.tags.is_empty() => {
             let tagged = tagged_devices();
-            tailcfg::RegisterResponse {
+            let resp = tailcfg::RegisterResponse {
                 user: tailcfg::TsUser {
                     id: tagged.id,
                     display_name: tagged.display_name.clone(),
@@ -211,17 +229,18 @@ async fn register(
                 },
                 machine_authorized: true,
                 ..Default::default()
-            }
+            };
+            (resp, Registration::Authorized)
         }
         RegisterOutcome::Authorized { user, .. } => {
             let login_name = match state.tailnet.login_name(&user).await {
                 Ok(name) => name,
                 Err(e) => {
                     tracing::error!(error = %e, "registration failed");
-                    return Json(register_error("internal error")).into_response();
+                    return (register_error("internal error"), Registration::Error);
                 }
             };
-            tailcfg::RegisterResponse {
+            let resp = tailcfg::RegisterResponse {
                 user: tailcfg::TsUser {
                     id: user.id.0,
                     display_name: display_name(&user).to_owned(),
@@ -238,26 +257,35 @@ async fn register(
                 },
                 machine_authorized: true,
                 ..Default::default()
-            }
+            };
+            (resp, Registration::Authorized)
         }
-        RegisterOutcome::Pending { registration } => tailcfg::RegisterResponse {
-            auth_url: crate::login::register_url(&state.server_url, &registration),
-            ..Default::default()
-        },
-        RegisterOutcome::LoggedOut => tailcfg::RegisterResponse {
-            node_key_expired: true,
-            ..Default::default()
-        },
-        RegisterOutcome::Interactive { url } => tailcfg::RegisterResponse {
-            auth_url: url,
-            ..Default::default()
-        },
+        RegisterOutcome::Pending { registration } => (
+            tailcfg::RegisterResponse {
+                auth_url: crate::login::register_url(&state.server_url, &registration),
+                ..Default::default()
+            },
+            Registration::LoginRequired,
+        ),
+        RegisterOutcome::LoggedOut => (
+            tailcfg::RegisterResponse {
+                node_key_expired: true,
+                ..Default::default()
+            },
+            Registration::LoggedOut,
+        ),
+        RegisterOutcome::Interactive { url } => (
+            tailcfg::RegisterResponse {
+                auth_url: url,
+                ..Default::default()
+            },
+            Registration::LoginRequired,
+        ),
         RegisterOutcome::Denied { reason } => {
             tracing::info!(machine_key = %session.machine_key, %reason, "registration denied");
-            register_error(&reason)
+            (register_error(&reason), Registration::Denied)
         }
-    };
-    Json(resp).into_response()
+    }
 }
 
 /// Clients show `Error` to the user; the HTTP status must stay 200.
@@ -301,6 +329,7 @@ async fn map(
             // The client does not know its node is gone. Clients only leave
             // the map loop for a self node with an expired key.
             let frame = encode_frame(&req.compress, &deleted_node(&node_key));
+            state.metrics.map_response(MapResponse::NodeGone);
             return stream_body(vec![frame]);
         }
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
@@ -330,10 +359,13 @@ async fn map(
             return StatusCode::OK.into_response();
         }
         return match tailnet.netmap(node.id).await {
-            Ok(Some(netmap)) => stream_body(vec![encode_frame(
-                &req.compress,
-                &map_response(&netmap, None),
-            )]),
+            Ok(Some(netmap)) => {
+                state.metrics.map_response(MapResponse::Full);
+                stream_body(vec![encode_frame(
+                    &req.compress,
+                    &map_response(&netmap, None),
+                )])
+            }
             Ok(None) => StatusCode::NOT_FOUND.into_response(),
             Err(e) => {
                 tracing::error!(error = %e, "building netmap");
@@ -344,6 +376,7 @@ async fn map(
 
     let (tx, rx) = mpsc::channel::<Bytes>(4);
     let tailnet = tailnet.clone();
+    let metrics = state.metrics.clone();
     tokio::spawn(async move {
         // Held for the life of the stream: the node is online while it lives.
         let _connection = tailnet.connect(node.id);
@@ -368,7 +401,7 @@ async fn map(
                     None => std::future::pending().await,
                 }
             };
-            let frame = tokio::select! {
+            let (frame, kind) = tokio::select! {
                 () = tx.closed() => break,
                 changed = async {
                     tokio::select! {
@@ -383,20 +416,26 @@ async fn map(
                         Ok(Some(netmap)) if last_sent.as_ref() == Some(&netmap) => continue,
                         Ok(Some(netmap)) => {
                             let whole = map_response(&netmap, None);
-                            let response = match (&last_sent, &sent_whole) {
+                            let (response, kind) = match (&last_sent, &sent_whole) {
                                 (Some(_), Some(sent)) if req.version >= MIN_VERSION_FOR_CHANGES => {
-                                    map_changes(&whole, sent)
+                                    (map_changes(&whole, sent), MapResponse::Changes)
                                 }
-                                (previous, _) => Some(map_response(&netmap, previous.as_ref())),
+                                (previous, _) => (
+                                    Some(map_response(&netmap, previous.as_ref())),
+                                    MapResponse::Full,
+                                ),
                             };
                             last_sent = Some(netmap);
                             sent_whole = Some(whole);
                             // Nothing a client is told of changed.
                             let Some(response) = response else { continue };
-                            encode_frame(&req.compress, &response)
+                            (encode_frame(&req.compress, &response), kind)
                         }
                         Ok(None) => {
-                            let _ = tx.send(encode_frame(&req.compress, &deleted_node(&node_key))).await;
+                            let frame = encode_frame(&req.compress, &deleted_node(&node_key));
+                            if tx.send(frame).await.is_ok() {
+                                metrics.map_response(MapResponse::NodeGone);
+                            }
                             break;
                         }
                         Err(e) => {
@@ -406,12 +445,14 @@ async fn map(
                     }
                 }
                 _ = keepalive.tick(), if req.keep_alive => {
-                    encode_frame(&req.compress, &tailcfg::MapResponse { keep_alive: true, ..Default::default() })
+                    let frame = encode_frame(&req.compress, &tailcfg::MapResponse { keep_alive: true, ..Default::default() });
+                    (frame, MapResponse::KeepAlive)
                 }
             };
             if tx.send(frame).await.is_err() {
                 break;
             }
+            metrics.map_response(kind);
         }
         tracing::debug!(node = node.id.0, "map stream closed");
     });

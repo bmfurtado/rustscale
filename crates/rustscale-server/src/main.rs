@@ -320,11 +320,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let key_path = &config.noise_private_key_path;
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
-    let state = AppState::new(
-        rustscale_server::build_tailnet(&config).await?,
-        Arc::new(control_key),
-        &config.server_url,
-    );
+    let state = AppState::build(&config, Arc::new(control_key)).await?;
 
     if state.tailnet.derp_map().await?.regions.is_empty() {
         if config.derp.urls.is_empty() {
@@ -351,11 +347,25 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         Some(files) => Public::Tls(TlsListener::new(listener, files, RELOAD_INTERVAL)?),
         None => Public::Plain(listener),
     };
+    // Likewise a metrics address that cannot be bound.
+    let metrics_listener = match config.metrics_listen_addr {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding metrics_listen_addr {addr}"))?,
+        ),
+        None => None,
+    };
+    let metrics_addr = match &metrics_listener {
+        Some(listener) => listener.local_addr()?.to_string(),
+        None => "off".to_owned(),
+    };
     tracing::info!(
         %addr,
         server_url = %config.server_url,
         admin_socket = %config.admin_socket.display(),
         tls = config.tls().is_some(),
+        metrics = %metrics_addr,
         "listening"
     );
 
@@ -373,6 +383,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         rustscale_server::admin_router(state.clone()),
     )
     .with_graceful_shutdown(stopped(shutdown_rx.clone()));
+    let metrics = metrics_listener.map(|listener| {
+        axum::serve(listener, rustscale_server::metrics_router(state.clone()))
+            .with_graceful_shutdown(stopped(shutdown_rx.clone()))
+    });
     let router = rustscale_server::router(state);
     let stop_public = stopped(shutdown_rx);
     let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match listener {
@@ -387,7 +401,12 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 .await
         }),
     };
-    let result = tokio::try_join!(async { admin.await }, public);
+    let result = tokio::try_join!(async { admin.await }, public, async {
+        match metrics {
+            Some(metrics) => metrics.await,
+            None => Ok(()),
+        }
+    });
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())
