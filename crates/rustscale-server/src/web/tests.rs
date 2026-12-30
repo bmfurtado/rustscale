@@ -556,13 +556,44 @@ async fn sign_in_pages_cannot_be_framed_cached_or_load_anything() {
 }
 
 #[test]
-fn the_origin_is_the_server_url_without_a_path() {
+fn the_origin_is_the_server_url_as_browsers_write_it() {
     for (url, origin) in [
         ("https://rs.example", "https://rs.example"),
         ("https://rs.example:8443", "https://rs.example:8443"),
         ("http://localhost:8080", "http://localhost:8080"),
+        ("https://rs.example/", "https://rs.example"),
+        // Browsers leave out the port a scheme has by itself, and write
+        // the host in lower case.
+        ("https://rs.example:443", "https://rs.example"),
+        ("http://rs.example:80", "http://rs.example"),
+        ("https://rs.example:80", "https://rs.example:80"),
+        ("https://RS.Example:8443", "https://rs.example:8443"),
+        ("http://[::1]:8080", "http://[::1]:8080"),
     ] {
         let site = site(url, None);
-        assert_eq!(super::own_origin(&site.state), origin);
+        assert_eq!(super::own_origin(&site.state).as_deref(), Some(origin));
     }
+}
+
+#[test]
+fn sign_ins_under_way_take_a_bounded_share_of_the_providers_logins() {
+    let sign_ins = super::SignIns::default();
+    let first = sign_ins.login_id(3).unwrap();
+    let second = sign_ins.login_id(3).unwrap();
+    let third = sign_ins.login_id(3).unwrap();
+    assert!(first != second && second != third && first != third);
+    // A fourth takes the name of one of those waiting, so the provider,
+    // which keeps one login per name, never holds more than three for
+    // the console however many are started.
+    let mut seen = std::collections::HashSet::from([first, second, third]);
+    for _ in 0..50 {
+        assert!(!seen.insert(sign_ins.login_id(3).unwrap()));
+    }
+    // Each is still a sign-in to the console, once.
+    for id in &seen {
+        assert!(sign_ins.take_login(id));
+        assert!(!sign_ins.take_login(id));
+    }
+    // With room again, a new sign-in gets a name of its own.
+    assert!(seen.insert(sign_ins.login_id(3).unwrap()));
 }

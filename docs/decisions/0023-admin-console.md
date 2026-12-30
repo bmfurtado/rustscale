@@ -74,6 +74,12 @@ ready components).
 - These checks are made where the session is read, so a handler cannot
   leave them out.
 - Sign-in pages may not be framed or cached and load nothing.
+- Starting a sign-in needs no credential, and the provider's table of
+  logins in progress is shared with devices joining and SSH checks. The
+  console keeps to 1,000 of them: past that, a new sign-in takes the
+  place of the oldest one still waiting, at the provider too. A flood
+  of sign-in attempts can so delay other console sign-ins, never a
+  device.
 - Sign-ins, refusals and sign-outs are logged with the user and the
   session's number, never a token.
 

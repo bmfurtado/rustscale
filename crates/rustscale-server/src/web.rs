@@ -54,7 +54,12 @@ const LOGIN_LIFETIME: Duration = Duration::from_secs(15 * 60);
 pub(crate) const LINK_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// Sign-ins under way at once. Starting one takes no credential, so the
 /// number has to be bounded; the oldest make room.
-const MAX_LOGINS: usize = 10_000;
+/// How many sign-ins may be under way at the provider at once. Anyone
+/// can start one without a credential, and the provider's table of
+/// logins in progress is shared with devices joining and SSH checks, so
+/// the console keeps to a small part of it: past this, a new sign-in
+/// takes the place of the oldest one still waiting.
+const MAX_LOGINS: usize = 1_000;
 const MAX_LINKS: usize = 1_000;
 /// The link's form posts nothing.
 const MAX_FORM_BYTES: usize = 1024;
@@ -95,20 +100,32 @@ impl std::fmt::Debug for SignIns {
 }
 
 impl SignIns {
-    /// Remember that the login named `id` is a sign-in to the console.
-    fn add_login(&self, id: RegistrationId) {
+    /// The name for a new sign-in at the provider, remembered as one to
+    /// the console. `None` if no random name could be made.
+    ///
+    /// While fewer than `max` are waiting the name is new. Past that it
+    /// is the name of the oldest one waiting: a provider keeps one login
+    /// per name, so starting a login under it ends that sign-in at the
+    /// provider too, and the console never holds more than `max` of the
+    /// provider's logins in progress.
+    fn login_id(&self, max: usize) -> Option<RegistrationId> {
         let mut logins = self.logins.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         logins.retain(|_, expires| *expires > now);
-        if logins.len() >= MAX_LOGINS
-            && let Some(oldest) = logins
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(id, _)| id.clone())
-        {
-            logins.remove(&oldest);
-        }
-        logins.insert(id, now + LOGIN_LIFETIME);
+        let oldest = logins
+            .iter()
+            .min_by_key(|(_, expires)| **expires)
+            .map(|(id, _)| id.clone());
+        let id = match oldest {
+            Some(oldest) if logins.len() >= max => oldest,
+            _ => {
+                let mut bytes = [0u8; 32];
+                getrandom::fill(&mut bytes).ok()?;
+                RegistrationId::from_bytes(bytes)
+            }
+        };
+        logins.insert(id.clone(), now + LOGIN_LIFETIME);
+        Some(id)
     }
 
     /// Whether the login named `id` is a sign-in to the console that is
@@ -196,14 +213,25 @@ fn token_hash(token: &str) -> [u8; 32] {
     hash(token)
 }
 
-/// The origin browsers know this server by: `scheme://host[:port]`.
-fn own_origin(state: &AppState) -> &str {
-    let url: &str = &state.server_url;
-    let after_scheme = url.find("://").map_or(0, |at| at + 3);
-    match url[after_scheme..].find('/') {
-        Some(path) => &url[..after_scheme + path],
-        None => url,
-    }
+/// The origin browsers know this server by, written as they write it
+/// in `Origin`: `scheme://host[:port]` in lower case, without the port
+/// where it is the scheme's own. `None` for a `server_url` that is not
+/// an address of that kind.
+fn own_origin(state: &AppState) -> Option<String> {
+    let url: axum::http::Uri = state.server_url.parse().ok()?;
+    let scheme = url.scheme_str()?.to_ascii_lowercase();
+    // The host as the address has it, brackets of an IPv6 address
+    // included.
+    let host = url.host()?.to_ascii_lowercase();
+    let own_port = match scheme.as_str() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    };
+    Some(match url.port_u16() {
+        Some(port) if Some(port) != own_port => format!("{scheme}://{host}:{port}"),
+        _ => format!("{scheme}://{host}"),
+    })
 }
 
 /// Whether a request may have been started by a page of another site,
@@ -211,8 +239,11 @@ fn own_origin(state: &AppState) -> &str {
 /// is not held to it: the anti-forgery token still is required.
 fn from_elsewhere(state: &AppState, headers: &HeaderMap) -> bool {
     let text = |name: &str| headers.get(name).map(|value| value.to_str().unwrap_or(""));
-    let foreign_origin =
-        text("origin").is_some_and(|origin| !origin.eq_ignore_ascii_case(own_origin(state)));
+    // With no origin of its own to compare with, the server takes no
+    // browser's word that a request is its own.
+    let foreign_origin = text("origin").is_some_and(|origin| {
+        own_origin(state).is_none_or(|own| !origin.eq_ignore_ascii_case(&own))
+    });
     let foreign_site = text("sec-fetch-site").is_some_and(|site| site != "same-origin");
     foreign_origin || foreign_site
 }
@@ -401,12 +432,9 @@ async fn login(State(state): State<AppState>) -> Response {
                     <p><code>rustscale web login --user LOGIN</code></p>";
         return page(StatusCode::OK, "Sign in to the console", body);
     };
-    let mut bytes = [0u8; 32];
-    if getrandom::fill(&mut bytes).is_err() {
+    let Some(id) = state.console.login_id(MAX_LOGINS) else {
         return failed();
-    }
-    let id = RegistrationId::from_bytes(bytes);
-    state.console.add_login(id.clone());
+    };
     // Who the person is matters here, as when a device joins; a session
     // the provider already has with this browser will do.
     begin_login(&state, provider.as_ref(), &id, LoginPurpose::Join).await

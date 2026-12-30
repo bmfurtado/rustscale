@@ -216,6 +216,11 @@ pub trait InteractiveAuth: Send + Sync + fmt::Debug {
     fn name(&self) -> &'static str;
 
     /// Start a login for `registration`, which is for `purpose`.
+    ///
+    /// There is one login per registration: starting again for the same
+    /// one ends the login started before, whose callback is then
+    /// `Denied`. Callers rely on it to bound how many logins they keep
+    /// in progress.
     async fn begin(
         &self,
         ctx: &Ctx,
