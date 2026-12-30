@@ -142,6 +142,17 @@ impl NoiseClient {
         self.sender.send_request(req).await.unwrap()
     }
 
+    /// `GET path`: the status, and the body if it is JSON.
+    async fn get(&mut self, path: &str) -> (u16, Value) {
+        let req = hyper::Request::get(format!("http://localhost{path}"))
+            .body(Full::default())
+            .unwrap();
+        let res = self.sender.send_request(req).await.unwrap();
+        let status = res.status().as_u16();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
     async fn register(&mut self, node: u8, hostname: &str, auth_key: Option<&str>) -> Value {
         self.register_with(node, hostname, auth_key, "").await
     }
@@ -1643,19 +1654,291 @@ async fn ssh_rules_reach_the_device_they_open_and_leave_with_the_policy() {
     stream_b
         .until("no ssh rules", |m| m["SSHPolicy"] == json!({"rules": []}))
         .await;
+}
 
-    // A rule that wants a check is refused until the server can answer
-    // one, and the policy in force stays.
-    let check = r#"{
-        "tagOwners": {"tag:web": ["alice@"]},
-        "ssh": [{"action": "check", "src": ["alice@"], "dst": ["tag:web"], "users": ["root"]}],
-    }"#;
-    let err = server.state.tailnet.set_policy(check).await.unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("ssh action \"check\" is not supported yet"),
-        "{err}"
+#[test]
+fn a_device_is_asked_to_use_the_name_it_already_knows_this_server_by() {
+    use super::{query_value, ssh_action_url};
+    for (server_url, asked_at) in [
+        (
+            "https://control.example.com",
+            "https://control.example.com/machine/ssh/action",
+        ),
+        (
+            "https://control.example.com:8443/",
+            "https://control.example.com:8443/machine/ssh/action",
+        ),
+        // A device writes `https` for `http` and keeps the port.
+        (
+            "http://192.0.2.1:8080",
+            "https://192.0.2.1:8080/machine/ssh/action",
+        ),
+    ] {
+        assert_eq!(ssh_action_url(server_url), asked_at);
+    }
+    // Nothing of a login name is left for the device to expand or to
+    // read as another parameter.
+    assert_eq!(
+        query_value("a b&c=$LOCAL_USER/é"),
+        "a%20b%26c%3D%24LOCAL_USER%2F%C3%A9"
     );
+    assert_eq!(query_value("deploy-1.x_y~"), "deploy-1.x_y~");
+}
+
+/// The sign-in a device was told to wait for, and the path it asks under
+/// while it waits.
+fn sign_in(action: &Value) -> (rustscale_plugin_api::RegistrationId, String) {
+    let url = action["holdAndDelegate"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not a held action: {action}"));
+    let path = url
+        .strip_prefix("https://localhost")
+        .expect("this server by the name its clients use");
+    let (_, id) = path.rsplit_once("auth_id=").expect("a sign-in id");
+    let id = rustscale_plugin_api::RegistrationId::parse(id).expect("a well-formed id");
+    (id, path.to_owned())
+}
+
+#[tokio::test]
+async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let web_key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                tags: ["tag:web".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut laptop = server.connect(1).await;
+    laptop.register(1, "laptop", Some(&key)).await;
+    let mut web = server.connect(2).await;
+    web.register(2, "web", Some(&web_key)).await;
+    let mut stream = web.map_stream(2, "").await;
+    let tailnet = &server.state.tailnet;
+
+    let policy = |period: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:web": ["alice@"]}},
+                "ssh": [
+                    {{"action": "check", "src": ["alice@"], "dst": ["tag:web"],
+                      "users": ["root"]{period}}},
+                    {{"action": "accept", "src": ["alice@"], "dst": ["tag:web"],
+                      "users": ["deploy"]}},
+                ],
+            }}"#
+        )
+    };
+    tailnet.set_policy(&policy("")).await.unwrap();
+
+    // The device is told to hold a connection as root and ask.
+    let map = stream
+        .until("the ssh rules", |m| m["SSHPolicy"]["rules"][0].is_object())
+        .await;
+    assert_eq!(
+        map["SSHPolicy"]["rules"][0]["action"],
+        json!({
+            "holdAndDelegate": "https://localhost/machine/ssh/action/$SRC_NODE_ID/to/$DST_NODE_ID\
+                                ?ssh_user=$SSH_USER&local_user=$LOCAL_USER",
+        })
+    );
+    assert_eq!(map["SSHPolicy"]["rules"][1]["action"]["accept"], true);
+
+    // Only the device that holds the connection may ask about it.
+    let ask = "/machine/ssh/action/1/to/2?ssh_user=root&local_user=root";
+    assert_eq!(laptop.get(ask).await.0, 401);
+    assert_eq!(
+        web.get("/machine/ssh/action/1/to/9?ssh_user=root&local_user=root")
+            .await
+            .0,
+        401
+    );
+
+    // Nobody has vouched for alice yet: the device is to keep holding
+    // the connection, show her where to go, and ask again.
+    let (status, held) = web.get(ask).await;
+    assert_eq!(status, 200);
+    let (id, wait) = sign_in(&held);
+    assert_eq!(
+        wait,
+        format!("/machine/ssh/action/1/to/2?ssh_user=root&local_user=root&auth_id={id}")
+    );
+    assert_eq!(
+        held["message"],
+        format!(
+            "# This connection needs you to confirm that it is you.\n\
+             # To continue, open: {}/ssh/check/{id}\n",
+            server.state.server_url
+        )
+    );
+    assert_eq!(held.as_object().unwrap().len(), 2, "{held}");
+    let pending = tailnet.pending_ssh_check(&id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            pending.source.given_name.as_str(),
+            pending.user.name.as_str(),
+            pending.destination.given_name.as_str(),
+            pending.local_user.as_str()
+        ),
+        ("laptop", "alice", "web", "root")
+    );
+
+    // The sign-in is for that connection: asked about under another
+    // login name, it decides nothing.
+    let other =
+        format!("/machine/ssh/action/1/to/2?ssh_user=deploy&local_user=deploy&auth_id={id}");
+    let (_, action) = web.get(&other).await;
+    assert_eq!(action["reject"], true, "{action}");
+
+    // The device waits until an administrator vouches for her.
+    let mut waiting = NoiseClient {
+        sender: web.sender.clone(),
+    };
+    let asked = wait.clone();
+    let answer = tokio::spawn(async move { waiting.get(&asked).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!answer.is_finished());
+    assert!(tailnet.decide_ssh_check(&id, true));
+    assert_eq!(
+        answer.await.unwrap(),
+        (
+            200,
+            json!({
+                "accept": true,
+                "allowAgentForwarding": true,
+                "allowLocalPortForwarding": true,
+                "allowRemotePortForwarding": true,
+            })
+        )
+    );
+    // A sign-in lets one connection in: it cannot be decided or used
+    // again.
+    assert!(!tailnet.decide_ssh_check(&id, true));
+    assert!(tailnet.pending_ssh_check(&id).await.unwrap().is_none());
+
+    // For the rule's period, her laptop is let in to that device
+    // without being asked again, also when the device asks under the
+    // spent sign-in.
+    assert_eq!(web.get(ask).await.1["accept"], true);
+    assert_eq!(web.get(&wait).await.1["accept"], true);
+
+    // A rule that asks every time does.
+    tailnet
+        .set_policy(&policy(r#", "checkPeriod": "always""#))
+        .await
+        .unwrap();
+    let (_, held) = web.get(ask).await;
+    let (id, wait) = sign_in(&held);
+    // Turned away by the administrator, the connection is refused.
+    assert!(tailnet.decide_ssh_check(&id, false));
+    let (status, action) = web.get(&wait).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        action,
+        json!({"reject": true, "message": "# The connection was not approved.\n"})
+    );
+
+    // A sign-in that is completed after the policy dropped the rule
+    // lets nothing in.
+    let (_, held) = web.get(ask).await;
+    let (id, wait) = sign_in(&held);
+    tailnet
+        .set_policy(r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
+        .await
+        .unwrap();
+    assert!(tailnet.decide_ssh_check(&id, true));
+    let (_, action) = web.get(&wait).await;
+    assert_eq!(action["reject"], true, "{action}");
+    assert_eq!(action["accept"], Value::Null);
+    // Nor does the device get anything for a rule it should not have.
+    let (status, action) = web.get(ask).await;
+    assert_eq!((status, &action["reject"]), (200, &json!(true)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut laptop = server.connect(1).await;
+    laptop.register(1, "laptop", Some(&key)).await;
+    let mut desk = server.connect(2).await;
+    let desk_key = server.auth_key("alice", Default::default()).await;
+    desk.register(2, "desk", Some(&desk_key)).await;
+    let mut tower = server.connect(3).await;
+    let tower_key = server.auth_key("alice", Default::default()).await;
+    tower.register(3, "tower", Some(&tower_key)).await;
+    let tailnet = &server.state.tailnet;
+    let policy = |period: &str| {
+        format!(
+            r#"{{"ssh": [{{"action": "check", "src": ["alice@"], "dst": ["autogroup:self"],
+                           "users": ["autogroup:nonroot"]{period}}}]}}"#
+        )
+    };
+    let hourly = policy(r#", "checkPeriod": "1h""#);
+    tailnet.set_policy(&hourly).await.unwrap();
+
+    let ask = "/machine/ssh/action/1/to/2?ssh_user=alice&local_user=alice";
+    let vouch = async |desk: &mut NoiseClient| {
+        let (_, held) = desk.get(ask).await;
+        let (id, wait) = sign_in(&held);
+        assert!(tailnet.decide_ssh_check(&id, true));
+        assert_eq!(desk.get(&wait).await.1["accept"], true);
+    };
+    vouch(&mut desk).await;
+    assert_eq!(desk.get(ask).await.1["accept"], true);
+    // Under a rule that names a period the proof is for that device, as
+    // on Tailscale. Under one that names none, a proof given for one
+    // device counts for the others too.
+    let to_tower = "/machine/ssh/action/1/to/3?ssh_user=alice&local_user=alice";
+    assert!(tower.get(to_tower).await.1["holdAndDelegate"].is_string());
+    tailnet.set_policy(&policy("")).await.unwrap();
+    assert_eq!(tower.get(to_tower).await.1["accept"], true);
+    tailnet.set_policy(&hourly).await.unwrap();
+    // The proof was for connections from the laptop to the desk, not
+    // the other way round, and not as root, which the rule refuses.
+    let back = "/machine/ssh/action/2/to/1?ssh_user=alice&local_user=alice";
+    assert!(laptop.get(back).await.1["holdAndDelegate"].is_string());
+    let root = "/machine/ssh/action/1/to/2?ssh_user=root&local_user=root";
+    assert_eq!(desk.get(root).await.1["reject"], true);
+    // What the device says the rule made of the login name is checked.
+    let forged = "/machine/ssh/action/1/to/2?ssh_user=alice&local_user=root";
+    assert_eq!(desk.get(forged).await.1["reject"], true);
+
+    // After the period she is asked again.
+    tokio::time::advance(Duration::from_secs(3601)).await;
+    assert!(desk.get(ask).await.1["holdAndDelegate"].is_string());
+    // A rule without a period gives a proof twelve hours.
+    tailnet.set_policy(&policy("")).await.unwrap();
+    assert_eq!(desk.get(ask).await.1["accept"], true);
+    tokio::time::advance(Duration::from_secs(11 * 3600)).await;
+    assert!(desk.get(ask).await.1["holdAndDelegate"].is_string());
+    tailnet.set_policy(&hourly).await.unwrap();
+    vouch(&mut desk).await;
+
+    // A sign-in nobody completes is refused when its time is up.
+    let (_, held) = laptop.get(back).await;
+    let (_, wait) = sign_in(&held);
+    let (status, action) = laptop.get(&wait).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        action,
+        json!({"reject": true, "message": "# Nobody confirmed the connection in time.\n"})
+    );
+
+    // Expiring the laptop's key ends what she vouched for, also once
+    // the laptop has logged in again.
+    assert_eq!(desk.get(ask).await.1["accept"], true);
+    tailnet
+        .set_node_expiry(NodeId(1), Some(SystemTime::now()))
+        .await
+        .unwrap();
+    assert_eq!(desk.get(ask).await.1["reject"], true);
+    let again = server.auth_key("alice", Default::default()).await;
+    laptop.register(1, "laptop", Some(&again)).await;
+    assert!(desk.get(ask).await.1["holdAndDelegate"].is_string());
 }
 
 #[tokio::test]

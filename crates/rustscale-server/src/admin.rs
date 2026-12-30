@@ -210,6 +210,25 @@ pub struct PreAuthKey {
     pub expires_at: Option<String>,
 }
 
+/// An SSH connection a device holds until someone confirms who is behind
+/// it, as `/v1/ssh/checks` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshCheck {
+    /// What `ssh-checks approve` takes, and what the link shown to the
+    /// person connecting ends in.
+    pub id: String,
+    /// Login name of the user the connecting node belongs to.
+    pub user: String,
+    /// Name of the node connecting.
+    pub source: String,
+    /// Name of the node holding the connection.
+    pub destination: String,
+    /// The login name asked for.
+    pub ssh_user: String,
+    /// The local user the connection would log in as.
+    pub local_user: String,
+}
+
 /// The policy file, in requests and responses of `/v1/policy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
@@ -263,6 +282,9 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/{id}", delete(delete_node))
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
+        .route("/v1/ssh/checks", get(list_ssh_checks))
+        .route("/v1/ssh/checks/{id}/approve", post(approve_ssh_check))
+        .route("/v1/ssh/checks/{id}/deny", post(deny_ssh_check))
         .route("/v1/policy", get(get_policy).put(set_policy))
 }
 
@@ -608,6 +630,61 @@ async fn delete_key(
         Ok(false) => Err(no_such_key(id)),
         Err(e) => Err(core_error(e)),
     }
+}
+
+async fn list_ssh_checks(State(state): State<AppState>) -> ApiResult<Vec<SshCheck>> {
+    let pending = state
+        .tailnet
+        .pending_ssh_checks()
+        .await
+        .map_err(core_error)?;
+    let mut checks = Vec::with_capacity(pending.len());
+    for check in pending {
+        checks.push(SshCheck {
+            id: check.id.to_string(),
+            user: state
+                .tailnet
+                .login_name(&check.user)
+                .await
+                .map_err(core_error)?,
+            source: check.source.given_name,
+            destination: check.destination.given_name,
+            ssh_user: check.ssh_user,
+            local_user: check.local_user,
+        });
+    }
+    Ok(Json(checks))
+}
+
+fn decide_ssh_check(state: &AppState, id: &str, allow: bool) -> Result<StatusCode, ApiError> {
+    let id = RegistrationId::parse(id.trim());
+    if let Some(id) = id.filter(|id| state.tailnet.decide_ssh_check(id, allow)) {
+        tracing::info!(check = ?id, allow, "an administrator decided an SSH check");
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "no SSH connection is waiting under that id; it may have expired or been decided"
+                .into(),
+        ))
+    }
+}
+
+/// Vouch for the person behind a held SSH connection: the device lets it
+/// in, and for the rule's check period lets that node in again unasked.
+async fn approve_ssh_check(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<StatusCode, ApiError> {
+    decide_ssh_check(&state, &id, true)
+}
+
+/// Have the device turn a held SSH connection away.
+async fn deny_ssh_check(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<StatusCode, ApiError> {
+    decide_ssh_check(&state, &id, false)
 }
 
 /// Which nodes a listing is to show.

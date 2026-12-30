@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -671,11 +671,8 @@ impl TailscaleNode {
         command: &str,
         timeout: Duration,
     ) -> anyhow::Result<SshLogin> {
-        let secs = timeout.as_secs().max(1).to_string();
         let target = format!("{user}@{host}");
-        let out = self
-            .container
-            .exec(&["timeout", &secs, "tailscale", "ssh", &target, command])?;
+        let out = self.ssh_output(user, host, command, timeout)?;
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if out.status.success() {
             return Ok(SshLogin::In(stdout));
@@ -689,6 +686,23 @@ impl TailscaleNode {
             self.hostname,
             out.status
         );
+    }
+
+    /// `tailscale ssh <user>@<host> <command>` from this node, as it
+    /// ended: what the command and the SSH server printed, and the exit
+    /// status. For sessions where what the person is shown matters;
+    /// [`ssh`](Self::ssh) reads a login or a refusal out of it.
+    pub fn ssh_output(
+        &self,
+        user: &str,
+        host: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Output> {
+        let secs = timeout.as_secs().max(1).to_string();
+        let target = format!("{user}@{host}");
+        self.container
+            .exec(&["timeout", &secs, "tailscale", "ssh", &target, command])
     }
 
     /// `tailscale netcheck --format=json`: what the client finds out

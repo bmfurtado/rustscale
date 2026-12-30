@@ -252,6 +252,12 @@ pub struct SshAction {
     pub reject: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub accept: bool,
+    /// A URL the device fetches from this server over its Noise channel
+    /// to learn what to do with the connection, which it holds meanwhile.
+    /// The device fills in `$SRC_NODE_ID`, `$DST_NODE_ID`, `$SSH_USER`
+    /// and `$LOCAL_USER`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hold_and_delegate: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_agent_forwarding: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]

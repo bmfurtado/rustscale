@@ -65,10 +65,7 @@ local user, and the device's own SSH server applies them.
   or `autogroup:self` and then sends no device anything for that rule,
   its other destinations included. The engine does the same, so that a
   policy Tailscale takes is taken here; Headscale refuses such a rule.
-- **`check` rules are refused for now** (#49), like every part of a
-  policy that would not be enforced as written. The engine already works
-  out their rules and matches the captures; what is missing is the
-  server's answer when a device asks whether to let a session in.
+- **`check` rules** are covered under [Check rules](#check-rules).
 
 ## Changes to the plugin traits
 
@@ -76,10 +73,67 @@ local user, and the device's own SSH server applies them.
 default: an engine has to say that it lets nobody in. `SshRule` and
 `SshAction` in `rustscale-types` are what an engine returns; the server
 turns them into the wire form, so an engine never deals in URLs.
+`SshRule` carries the period a `check` rule names, so that the server
+can answer a device from the rules it sent it, without a second
+question to the engine that could disagree with them.
+
+## Check rules
+
+Status of this section: proposed. Who vouches for a person was decided
+by the maintainer (2026-12-30): the login provider where there is one,
+an administrator otherwise. The rest is up for discussion.
+
+A `check` rule has the device hold a connection and ask the server
+whether the person behind it has proved who they are lately.
+
+- **How long a proof counts is Tailscale's documented behaviour.** Under
+  a rule that names no `checkPeriod`, a proof counts for twelve hours
+  and for every device: having proved themselves for one, the person
+  reaches the others unasked. Under a rule that names a period, a proof
+  counts for that device only and for that long; `always` asks on every
+  connection. Headscale counts every proof per pair of devices.
+- **A proof belongs to the node it was given from.** It stops counting
+  when that node goes to another user, logs in again or has its key
+  expired, so that expiring a node's key also ends what its user
+  vouched for from it.
+- **An administrator can vouch for the person.** `rustscale ssh-checks
+  list`, `approve` and `deny` decide the connections that wait; the
+  person connecting is shown a link to a page that says which command to
+  ask for. By approving, the administrator says that the user the
+  connecting node belongs to is the person at its keyboard, which they
+  have to find out some other way. This is the only way for users the
+  administrator created, who have no provider to sign in at. Signing
+  in at the login provider, as on Tailscale, is not built yet (#49);
+  until it is, an administrator answers for those users too.
+- **Proofs and waiting connections are kept in memory**, as in
+  Headscale. After a restart everyone is asked once more, and a
+  connection held across the restart is given a new link. Keeping them
+  in the store would spare people that, at the price of a record that
+  outlives the process and lets connections in on the strength of it.
+- **One approval lets one connection in.** Every held connection has its
+  own link, good for fifteen minutes; a device holds at most 64 at a
+  time. Two connections waiting side by side need two approvals, so
+  that under `always` nobody slips in beside a person who is being
+  vouched for. Where the proof counts for a period, the second can
+  simply be opened again.
+- **The server works out the rule again when a device asks.** It is told
+  the login name asked for and the local user, finds the first rule the
+  device would have used, and refuses when that is not a `check` rule
+  giving that local user. A device acting on rules it should no longer
+  have gets nothing. Tailscale's URL carries only the local user;
+  rustscale's also carries the login name, to find the same rule the
+  device found.
+- **The device is given this server's own URL to ask at**, where
+  Tailscale sends a placeholder host. A client keeps its control
+  connections by host, so a placeholder makes it open a second one,
+  which right after the first it only tries on port 443. A server
+  reached over plain HTTP on another port, as in a test setup, never
+  hears the question.
+- **Every answer a device is to act on is a `200`**, a refusal included,
+  as in Headscale: a client asks again for half an hour after any other
+  status.
 
 ## Not decided here
 
-- How a person proves who they are for a `check` rule on a server
-  without a login provider (#49).
 - A record of the domains a tailnet owns, which Tailscale's stricter
   reading of `user:*@<domain>` and `localpart:` needs.

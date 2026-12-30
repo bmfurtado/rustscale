@@ -1081,6 +1081,152 @@ fn grants_open_ports_and_hand_out_capabilities() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let policy = |period: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:web": ["alice@"]}},
+                "acls": [{{"action": "accept", "src": ["*"], "dst": ["tag:web:*"]}}],
+                "ssh": [
+                    {{"action": "check", "src": ["alice@"], "dst": ["tag:web"],
+                      "users": ["root"]{period}}},
+                    {{"action": "accept", "src": ["alice@"], "dst": ["tag:web"],
+                      "users": ["deploy"]}},
+                ],
+            }}"#
+        )
+    };
+    server.set_policy(&policy("")).unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+    let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &web, &tagged);
+    web.add_local_user("deploy").unwrap();
+    web.enable_ssh()
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let wait = Duration::from_secs(30);
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    let context = || {
+        format!(
+            "Server log:\n{}\nweb log:\n{}",
+            server.logs(),
+            web.container().logs()
+        )
+    };
+
+    // The rule without a check lets the laptop in as soon as the web
+    // server's SSH server is up and has its rules.
+    let deadline = Instant::now() + wait;
+    loop {
+        match laptop.ssh("deploy", "web", "whoami", Duration::from_secs(20)) {
+            Ok(SshLogin::In(name)) => break assert_eq!(name, "deploy"),
+            other if Instant::now() >= deadline => panic!("{other:?}\n{}", context()),
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+
+    let waiting = || -> Vec<serde_json::Value> {
+        let listed = server.admin(&["ssh-checks", "list"]).unwrap();
+        listed.as_array().cloned().unwrap_or_default()
+    };
+    // Log in as root, and decide the connection once the web server has
+    // asked about it. Gives how the login ended.
+    let login_as_root = |decision: &str| {
+        std::thread::scope(|scope| {
+            let login =
+                scope.spawn(|| laptop.ssh_output("root", "web", "whoami", Duration::from_secs(60)));
+            let deadline = Instant::now() + wait;
+            let check = loop {
+                if let [check] = waiting().as_slice() {
+                    break check.clone();
+                }
+                assert!(
+                    Instant::now() < deadline && !login.is_finished(),
+                    "the web server never asked about the connection\n{}",
+                    context()
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            assert_eq!(
+                (&check["user"], &check["source"], &check["destination"]),
+                (
+                    &serde_json::json!("alice"),
+                    &serde_json::json!("laptop"),
+                    &serde_json::json!("web")
+                ),
+                "{check}"
+            );
+            assert_eq!(check["local_user"], "root");
+            let id = check["id"].as_str().unwrap().to_owned();
+            // The page the person is sent to tells them what to ask an
+            // administrator for.
+            let (status, page) =
+                rustscale_harness::http_get(server.port(), &format!("/ssh/check/{id}")).unwrap();
+            assert_eq!(status, 200, "{page}");
+            assert!(
+                page.contains(&format!("rustscale ssh-checks approve {id}")),
+                "{page}"
+            );
+            // Held means held: the login has not gone through yet.
+            assert!(!login.is_finished());
+            server.admin(&["ssh-checks", decision, &id]).unwrap();
+            let out = login.join().unwrap().unwrap();
+            (
+                id,
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        })
+    };
+
+    // Root needs a check. The person connecting is shown where to go,
+    // and gets in once an administrator has vouched for them.
+    let (id, success, stdout, stderr) = login_as_root("approve");
+    assert!(success, "{stderr}\n{}", context());
+    assert_eq!(stdout, "root");
+    let link = format!("{}/ssh/check/{id}", server.login_server());
+    assert!(stderr.contains(&link), "{stderr:?} does not show {link}");
+
+    // Within the rule's period the laptop is let in without being asked
+    // again.
+    assert_eq!(
+        laptop
+            .ssh("root", "web", "whoami", Duration::from_secs(20))
+            .unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        SshLogin::In("root".to_owned())
+    );
+    assert_eq!(waiting(), Vec::<serde_json::Value>::new());
+
+    // A rule that asks every time does, and a connection the
+    // administrator turns away is refused.
+    server
+        .set_policy(&policy(r#", "checkPeriod": "always""#))
+        .unwrap();
+    let (_, success, stdout, stderr) = login_as_root("deny");
+    assert!(!success, "logged in as {stdout:?}\n{}", context());
+    assert!(
+        stderr.contains("The connection was not approved."),
+        "{stderr:?}"
+    );
+    // The login without a check still works.
+    assert_eq!(
+        laptop
+            .ssh("deploy", "web", "whoami", Duration::from_secs(20))
+            .unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        SshLogin::In("deploy".to_owned())
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn ssh_rules_decide_who_logs_in_as_whom() {
     require_docker!();
     let (net, _relay, server) = setup();

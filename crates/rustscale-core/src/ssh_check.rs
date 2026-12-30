@@ -1,0 +1,403 @@
+//! Checks a device's SSH server asks the control server for.
+//!
+//! A `check` rule makes a device hold a connection and ask whether the
+//! person behind it has proved who they are lately. If not, the person is
+//! sent off to prove it and the device waits for the outcome.
+//!
+//! Everything here lives in memory: after a restart a held connection is
+//! handed a new sign-in, and everyone proves themselves once more.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use rustscale_plugin_api::{PluginError, PluginResult, RegistrationId};
+use rustscale_types::{MachineKey, Node, NodeId, NodeKey, SshAction, SshRule, User, UserId};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::{CoreResult, Tailnet, key_expired, pending, user_of};
+
+/// Sign-ins waiting at once, over all devices. Each is under a kilobyte.
+const MAX_WAITING: usize = 10_000;
+/// Sign-ins waiting at once for connections to one device, so that one
+/// device cannot take every slot.
+const MAX_WAITING_PER_DEVICE: usize = 64;
+/// Login names are short everywhere; anything longer is not one.
+const MAX_USER_CHARS: usize = 255;
+/// How long a proof stands for a check rule that names no period, as on
+/// Tailscale.
+const DEFAULT_PERIOD: Duration = Duration::from_secs(12 * 60 * 60);
+/// No check period is longer, so an older proof is of no use.
+const PROOF_LIFETIME: Duration = Duration::from_secs(168 * 60 * 60);
+
+/// A connection a device's SSH server is holding, as the device
+/// describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConnection {
+    /// The node connecting.
+    pub source: NodeId,
+    /// The node holding the connection, the one that asks.
+    pub destination: NodeId,
+    /// The login name the connection asked for.
+    pub ssh_user: String,
+    /// The local user the device's rule turned that name into.
+    pub local_user: String,
+}
+
+/// What a device is told to do with a connection it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshCheckAnswer {
+    /// Let it in.
+    Accept,
+    /// Turn it away.
+    Refuse(SshCheckRefusal),
+    /// Keep holding it and ask again, naming this sign-in, which the
+    /// person connecting has to complete.
+    SignIn(RegistrationId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshCheckRefusal {
+    /// The policy has no check rule for the connection: the device acts
+    /// on rules it has since been told to drop, or the source's key has
+    /// expired.
+    NoRule,
+    /// The sign-in was refused.
+    Denied,
+    /// Nobody completed the sign-in while it was open.
+    TimedOut,
+    /// Too many sign-ins are waiting.
+    Busy,
+}
+
+/// A sign-in that is waiting, as shown to whoever is to complete it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSshCheck {
+    pub id: RegistrationId,
+    pub source: Node,
+    /// The user the source belongs to, the one who has to sign in.
+    pub user: User,
+    pub destination: Node,
+    pub ssh_user: String,
+    pub local_user: String,
+}
+
+#[derive(Debug)]
+struct Entry {
+    connection: SshConnection,
+    expires: Instant,
+    /// `Some` once decided: whether to let the connection in.
+    verdict: watch::Sender<Option<bool>>,
+}
+
+/// What a source node was when its user proved themselves. A proof stops
+/// counting when any of it changes: the node went to someone else, or
+/// logged in again, or was expired by hand, each of which ends what the
+/// person vouched for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Holder {
+    user: UserId,
+    node_key: NodeKey,
+    key_expiry: Option<SystemTime>,
+}
+
+impl Holder {
+    fn of(node: &Node) -> Self {
+        Self {
+            user: node.user,
+            node_key: node.node_key,
+            key_expiry: node.key_expiry,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SshChecks {
+    waiting: Mutex<HashMap<RegistrationId, Entry>>,
+    /// When the person behind a source last proved themselves, by the
+    /// destination they did it for.
+    proved: Mutex<HashMap<(NodeId, NodeId), (Instant, Holder)>>,
+}
+
+impl SshChecks {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<RegistrationId, Entry>> {
+        // Every change is a single insert or remove; a poisoned lock
+        // still guards a consistent map.
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        waiting.retain(|_, e| e.expires > now);
+        waiting
+    }
+
+    fn proved(&self) -> std::sync::MutexGuard<'_, HashMap<(NodeId, NodeId), (Instant, Holder)>> {
+        self.proved.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Open a sign-in for `connection`. `None` when too many are waiting.
+    fn open(&self, connection: &SshConnection) -> PluginResult<Option<RegistrationId>> {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {
+            plugin: "core",
+            source: e.to_string().into(),
+        })?;
+        let id = RegistrationId::from_bytes(bytes);
+        let mut waiting = self.waiting();
+        let for_device = waiting
+            .values()
+            .filter(|e| e.connection.destination == connection.destination)
+            .count();
+        if waiting.len() >= MAX_WAITING || for_device >= MAX_WAITING_PER_DEVICE {
+            return Ok(None);
+        }
+        waiting.insert(
+            id.clone(),
+            Entry {
+                connection: connection.clone(),
+                expires: Instant::now() + pending::LIFETIME,
+                verdict: watch::channel(None).0,
+            },
+        );
+        Ok(Some(id))
+    }
+
+    /// Wait on the sign-in `id`, if it was opened for `connection`.
+    fn wait(
+        &self,
+        id: &RegistrationId,
+        connection: &SshConnection,
+    ) -> Option<(watch::Receiver<Option<bool>>, Instant)> {
+        let waiting = self.waiting();
+        let entry = waiting.get(id)?;
+        (&entry.connection == connection).then(|| (entry.verdict.subscribe(), entry.expires))
+    }
+
+    /// Remove a decided sign-in, so that it lets one connection in.
+    fn take(&self, id: &RegistrationId) -> Option<bool> {
+        let mut waiting = self.waiting();
+        let verdict = (*waiting.get(id)?.verdict.borrow())?;
+        waiting.remove(id);
+        Some(verdict)
+    }
+
+    fn get(&self, id: &RegistrationId) -> Option<SshConnection> {
+        let waiting = self.waiting();
+        let entry = waiting.get(id)?;
+        // Decided once: after that it only waits to be collected.
+        entry
+            .verdict
+            .borrow()
+            .is_none()
+            .then(|| entry.connection.clone())
+    }
+
+    fn undecided(&self) -> Vec<(RegistrationId, SshConnection)> {
+        self.waiting()
+            .iter()
+            .filter(|(_, e)| e.verdict.borrow().is_none())
+            .map(|(id, e)| (id.clone(), e.connection.clone()))
+            .collect()
+    }
+
+    /// Decide the sign-in `id`. `false` if it is not waiting any more.
+    fn decide(&self, id: &RegistrationId, allow: bool) -> bool {
+        self.waiting().get(id).is_some_and(|entry| {
+            entry.verdict.send_if_modified(|verdict| {
+                let undecided = verdict.is_none();
+                if undecided {
+                    *verdict = Some(allow);
+                }
+                undecided
+            })
+        })
+    }
+}
+
+/// The local user `rule` turns the login name `ssh_user` into, as a
+/// device's SSH server works it out. `None` if the rule refuses the name.
+fn local_user<'a>(rule: &'a SshRule, ssh_user: &'a str) -> Option<&'a str> {
+    let local = rule
+        .ssh_users
+        .get(ssh_user)
+        .or_else(|| rule.ssh_users.get("*"))?;
+    match local.as_str() {
+        "" => None,
+        "=" => Some(ssh_user),
+        local => Some(local),
+    }
+}
+
+/// A connection the policy wants checked.
+struct Checked {
+    /// The period the rule names, if it names one; zero asks every time.
+    period: Option<Duration>,
+    holder: Holder,
+}
+
+impl Tailnet {
+    /// The check the policy asks of `connection` now, if any. The device
+    /// tries its rules in order and acts on the first that covers the
+    /// source and the login name, so the same is done here: what the
+    /// device says about the rule it used is never taken on trust.
+    async fn checked(&self, connection: &SshConnection) -> CoreResult<Option<Checked>> {
+        let Some(source) = self.store().get_node(connection.source).await? else {
+            return Ok(None);
+        };
+        if key_expired(&source, self.ctx().now()) {
+            return Ok(None);
+        }
+        let Some(netmap) = self.netmap(connection.destination).await? else {
+            return Ok(None);
+        };
+        let from_source = |rule: &&SshRule| {
+            rule.principals.iter().any(|ip| match ip {
+                std::net::IpAddr::V4(ip) => source.ipv4 == Some(*ip),
+                std::net::IpAddr::V6(ip) => source.ipv6 == Some(*ip),
+            })
+        };
+        let rule = netmap
+            .ssh
+            .iter()
+            .filter(from_source)
+            .find(|rule| local_user(rule, &connection.ssh_user).is_some());
+        Ok(rule
+            .filter(|rule| {
+                rule.action == SshAction::Check
+                    && local_user(rule, &connection.ssh_user) == Some(&connection.local_user)
+            })
+            .map(|rule| Checked {
+                period: rule.check_period,
+                holder: Holder::of(&source),
+            }))
+    }
+
+    /// Answer a device that holds `connection` under a check rule.
+    /// `machine_key` is the key that authenticated the asking session; it
+    /// has to be the destination's, since the answer lets a connection
+    /// into that device and a proof given for it counts from then on.
+    /// `None` if it is not.
+    ///
+    /// `waiting_on` is the sign-in the device was told to wait for, when
+    /// it asks again. The call then returns once that sign-in is decided
+    /// or has run out of time.
+    pub async fn ssh_check(
+        &self,
+        machine_key: &MachineKey,
+        connection: &SshConnection,
+        waiting_on: Option<&RegistrationId>,
+    ) -> CoreResult<Option<SshCheckAnswer>> {
+        let destination = self.store().get_node(connection.destination).await?;
+        if !destination.is_some_and(|node| &node.machine_key == machine_key) {
+            return Ok(None);
+        }
+        let refuse = |why| Ok(Some(SshCheckAnswer::Refuse(why)));
+        if connection.ssh_user.chars().count() > MAX_USER_CHARS
+            || connection.local_user.chars().count() > MAX_USER_CHARS
+        {
+            return refuse(SshCheckRefusal::NoRule);
+        }
+        let checks = &self.inner.ssh_checks;
+        let pair = (connection.source, connection.destination);
+
+        if let Some((mut verdict, deadline)) = waiting_on.and_then(|id| checks.wait(id, connection))
+        {
+            let decided = tokio::time::timeout_at(deadline, verdict.wait_for(Option::is_some))
+                .await
+                .is_ok_and(|seen| seen.is_ok());
+            if !decided {
+                return refuse(SshCheckRefusal::TimedOut);
+            }
+            // Whoever takes the verdict acts on it. Anyone else who
+            // waited on the same sign-in starts over below.
+            match waiting_on.and_then(|id| checks.take(id)) {
+                Some(true) => {
+                    // The policy may have changed while the person
+                    // signed in.
+                    let Some(checked) = self.checked(connection).await? else {
+                        return refuse(SshCheckRefusal::NoRule);
+                    };
+                    let mut proved = checks.proved();
+                    let now = Instant::now();
+                    proved.retain(|_, (at, _)| now.duration_since(*at) < PROOF_LIFETIME);
+                    proved.insert(pair, (now, checked.holder));
+                    return Ok(Some(SshCheckAnswer::Accept));
+                }
+                Some(false) => return refuse(SshCheckRefusal::Denied),
+                None => {}
+            }
+        }
+
+        let Some(checked) = self.checked(connection).await? else {
+            return refuse(SshCheckRefusal::NoRule);
+        };
+        // As on Tailscale: under a rule that names a period, a proof
+        // counts for the device it was given for, and for that long.
+        // Under a rule that names none, a proof the person gave for any
+        // device counts for all of them, for the default period.
+        let recently = checks.proved().iter().any(|((source, to), (at, holder))| {
+            *source == connection.source
+                && holder == &checked.holder
+                && match checked.period {
+                    Some(period) => *to == connection.destination && at.elapsed() < period,
+                    None => at.elapsed() < DEFAULT_PERIOD,
+                }
+        });
+        if recently {
+            return Ok(Some(SshCheckAnswer::Accept));
+        }
+        match checks.open(connection)? {
+            Some(id) => Ok(Some(SshCheckAnswer::SignIn(id))),
+            None => refuse(SshCheckRefusal::Busy),
+        }
+    }
+
+    async fn describe_ssh_check(
+        &self,
+        id: RegistrationId,
+        connection: SshConnection,
+    ) -> CoreResult<Option<PendingSshCheck>> {
+        let store = self.store();
+        let (Some(source), Some(destination)) = (
+            store.get_node(connection.source).await?,
+            store.get_node(connection.destination).await?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(PendingSshCheck {
+            id,
+            user: user_of(store, &source).await?,
+            source,
+            destination,
+            ssh_user: connection.ssh_user,
+            local_user: connection.local_user,
+        }))
+    }
+
+    /// The sign-in `id`, while it waits to be decided.
+    pub async fn pending_ssh_check(
+        &self,
+        id: &RegistrationId,
+    ) -> CoreResult<Option<PendingSshCheck>> {
+        match self.inner.ssh_checks.get(id) {
+            Some(connection) => self.describe_ssh_check(id.clone(), connection).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Every sign-in waiting to be decided.
+    pub async fn pending_ssh_checks(&self) -> CoreResult<Vec<PendingSshCheck>> {
+        let mut pending = Vec::new();
+        for (id, connection) in self.inner.ssh_checks.undecided() {
+            pending.extend(self.describe_ssh_check(id, connection).await?);
+        }
+        pending.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        Ok(pending)
+    }
+
+    /// Decide the sign-in `id` for the person connecting: an
+    /// administrator vouches for them, or turns them away. `false` if no
+    /// such sign-in is waiting.
+    pub fn decide_ssh_check(&self, id: &RegistrationId, allow: bool) -> bool {
+        self.inner.ssh_checks.decide(id, allow)
+    }
+}

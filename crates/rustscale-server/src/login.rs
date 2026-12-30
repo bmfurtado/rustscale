@@ -48,6 +48,7 @@ const COOKIE_SUFFIX_LEN: usize = 16;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/register/{id}", get(start))
+        .route("/ssh/check/{id}", get(ssh_check))
         .route(CALLBACK_PATH, get(callback))
         .route(
             "/register/{id}/confirm",
@@ -60,6 +61,12 @@ pub(crate) fn routes() -> Router<AppState> {
 /// The login URL handed to a client for a pending registration.
 pub(crate) fn register_url(server_url: &str, id: &RegistrationId) -> String {
     format!("{server_url}/register/{id}")
+}
+
+/// The page a person is sent to when an SSH connection of theirs needs a
+/// check.
+pub(crate) fn ssh_check_url(server_url: &str, id: &RegistrationId) -> String {
+    format!("{server_url}/ssh/check/{id}")
 }
 
 /// The registration a client's `Followup` URL refers to, if it is one of
@@ -293,6 +300,40 @@ async fn start(State(state): State<AppState>, Path(id): Path<String>) -> Respons
             failed()
         }
     }
+}
+
+/// `GET /ssh/check/{id}`: where a device's SSH server sends the person
+/// whose connection it holds under a check rule.
+// TODO(#49): let the person sign in at the identity provider here.
+async fn ssh_check(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let gone = || {
+        message(
+            StatusCode::NOT_FOUND,
+            "Link expired",
+            "This link is no longer valid. Connect again to get a new one.",
+        )
+    };
+    let Some(id) = RegistrationId::parse(&id) else {
+        return gone();
+    };
+    let check = match state.tailnet.pending_ssh_check(&id).await {
+        Ok(Some(check)) => check,
+        Ok(None) => return gone(),
+        Err(e) => {
+            tracing::error!(error = %e, "reading an SSH check failed");
+            return failed();
+        }
+    };
+    let body = format!(
+        "<p>An SSH connection is waiting for an administrator to confirm who is behind it:</p>\
+         <dl><dt>From</dt><dd>{}</dd><dt>To</dt><dd>{}</dd><dt>Logging in as</dt><dd>{}</dd></dl>\
+         <p>An administrator can let it in by running, on the server:</p>\
+         <p><code>rustscale ssh-checks approve {id}</code></p>",
+        escape(&check.source.given_name),
+        escape(&check.destination.given_name),
+        escape(&check.local_user),
+    );
+    page(StatusCode::OK, "SSH connection check", &body)
 }
 
 #[derive(Debug, Deserialize)]
