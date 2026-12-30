@@ -74,7 +74,10 @@ Headscale can serve both itself (`derp.server`); so can rustscale now.
   left open** until it ends by itself. `derper` instead marks both as
   duplicates and stops serving a key whose connections keep fighting.
   Leaving the old one alone gives the same end (two machines sharing a
-  key do not throw each other out in a loop) with far less state.
+  key do not throw each other out in a loop) with far less state. The
+  older connection gets the key's packets again if the newer one ends
+  first, and a key holds at most four connections: a fifth closes the
+  oldest, so one node cannot pile up connections.
 - **STUN answers from whichever address the system picks.** On a host
   with several addresses, bind `stun_listen_addr` to the public one.
 - **Admission is asked once a minute per connected client:** one indexed

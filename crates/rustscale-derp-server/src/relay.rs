@@ -51,6 +51,10 @@ const NOTICE_DEPTH: usize = 64;
 /// server hold. Clients send about a hundred bytes; Tailscale's relay
 /// allows 256 KiB.
 pub(crate) const MAX_CLIENT_INFO: usize = 4 << 10;
+/// How many connections one key may hold at a time. Two cover a client
+/// that reconnects before its old connection has died; a few more leave
+/// room for machines that share a key by mistake.
+pub(crate) const MAX_CONNECTIONS_PER_KEY: usize = 4;
 /// Largest frame of a kind this server does not know that is skipped
 /// rather than ending the connection.
 const MAX_UNKNOWN_FRAME: usize = MAX_PACKET_SIZE + frame::KEY_LEN;
@@ -313,10 +317,17 @@ impl Relay {
         // share a key would otherwise throw each other out forever, each
         // reconnecting as soon as it is dropped. It is kept, so that it
         // gets the key's packets again if the newer one ends first.
-        lock(&self.clients)
-            .entry(key)
-            .or_default()
-            .push(Arc::clone(&client));
+        // Only so many are kept, or one key could hold connections
+        // without end: past that, the oldest is closed.
+        let displaced = {
+            let mut clients = lock(&self.clients);
+            let connections = clients.entry(key).or_default();
+            connections.push(Arc::clone(&client));
+            (connections.len() > MAX_CONNECTIONS_PER_KEY).then(|| connections.remove(0))
+        };
+        if let Some(oldest) = displaced {
+            oldest.close();
+        }
 
         let mut sent_to = HashSet::new();
         let error = tokio::select! {

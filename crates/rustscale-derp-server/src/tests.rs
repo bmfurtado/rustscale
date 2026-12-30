@@ -9,6 +9,7 @@ use rustscale_types::NodeKey;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
+use crate::relay::MAX_CONNECTIONS_PER_KEY;
 use crate::relay::looks_like_disco_for_tests as looks_like_disco;
 use crate::testing::{Client, Frame};
 use crate::{Admission, AdmitAll, PeerGone, Relay, RelayError, RelayKey, async_trait, frame};
@@ -351,6 +352,29 @@ async fn a_second_connection_with_the_same_key_takes_over() {
 
     new.hang_up().await;
     assert!(!relay.is_connected(&node_key));
+}
+
+#[tokio::test]
+async fn a_key_holds_only_a_few_connections_and_the_oldest_makes_room() {
+    let relay = relay();
+    let key = RelayKey::generate().unwrap();
+    let node_key = NodeKey::from_bytes(key.public());
+    let mut connections = Vec::new();
+    for _ in 0..=MAX_CONNECTIONS_PER_KEY {
+        connections.push(TestClient::connect_as(&relay, key.clone()).await);
+    }
+
+    // The first one was closed by the relay to make room.
+    let oldest = connections.remove(0);
+    assert!(matches!(oldest.ended().await, RelayError::Protocol(_)));
+    // The others are still served, and the newest gets the packets.
+    let mut peer = TestClient::connect(&relay).await;
+    peer.send(&node_key, b"hello").await;
+    let mut newest = connections.pop().unwrap();
+    assert!(matches!(newest.recv().await, Frame::Packet { .. }));
+    for mut other in connections {
+        other.settle().await;
+    }
 }
 
 #[tokio::test]
