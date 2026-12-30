@@ -128,7 +128,7 @@ them.
 ```sh
 cargo test --workspace                 # unit tests
 cargo xtask conformance                # coverage manifest summary
-cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker
+cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker, Go, kind, kubectl, helm
 ```
 
 `RUSTSCALE_TS_VERSION` picks the `tailscale/tailscale` image tag for

@@ -114,6 +114,13 @@ const KNOWN: &[Known] = &[
         "Headscale names the tailnet after the host in its own URL, rustscale after the base \
          domain. Clients only show it.",
     ),
+    known(
+        "*",
+        &["DNS", "ExitNodeFilteredSet", ".ts.test"],
+        "The Headscale release compared with does not yet tell exit nodes to refuse the \
+         tailnet's names. Tailscale's service and Headscale's development branch do, as \
+         rustscale does.",
+    ),
     // The capabilities of the node itself, as the server sent them
     // (`CapMap`) and as the client lists them (`AllCaps`).
     known("server", &["SelfNode", "CapMap", FILE_SHARING], NO_FILES),

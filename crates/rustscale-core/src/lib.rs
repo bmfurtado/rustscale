@@ -266,8 +266,9 @@ async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
 /// Tailscale's fast user switching, and at most one tagged node, which
 /// belongs to its tags whoever put it there. `by_login` says the grant
 /// comes from a user logging in, whose tags, if any, are ones the client
-/// asked for; otherwise it comes from a credential such as a pre-auth
-/// key, which an administrator made for that purpose:
+/// asked for, or from a user's credential without tags beside which the
+/// client asked for them; otherwise it comes from a credential such as
+/// a pre-auth key, which an administrator made for that purpose:
 ///
 /// - A login never touches another user's node. Without tags it renews
 ///   that user's node; failing that it takes back the tagged node, if
@@ -703,22 +704,6 @@ impl Tailnet {
             }
             Some(AuthDecision::NotHandled) | None => return Ok(Registered::NeedsLogin),
         };
-        // A credential says which tags its nodes get. A client that
-        // asks for some of those same tags beside it asks for nothing
-        // new, and gets what the credential gives. One that asks for
-        // any other tag is refused.
-        // TODO(#109): let tags the credential's own tags or user own
-        // replace the credential's, as Tailscale does.
-        let requested = pending::requested_tags(input.hostinfo.as_ref());
-        let beyond: BTreeSet<String> = requested.tags.difference(&grant.tags).cloned().collect();
-        if requested.cut || !beyond.is_empty() {
-            let refused_tags = if beyond.is_empty() {
-                &requested.tags
-            } else {
-                &beyond
-            };
-            return refused(invalid_reason(tags_not_permitted(refused_tags)));
-        }
         // The policy, or the standing of whoever the tags come from, may
         // have changed since the credential was issued. Refusing here
         // undoes what the provider wrote: a single-use key is not used up.
@@ -727,6 +712,34 @@ impl Tailnet {
             Ok(()) => {}
             Err(PluginError::Invalid(reason)) => return refused(reason),
             Err(e) => return Err(e.into()),
+        }
+        // A credential says which tags its nodes get. A client that
+        // asks for some of those same tags beside it asks for nothing
+        // new, and gets what the credential gives. One that asks for
+        // any other tag gets the tags it asked for in place of the
+        // credential's, where the credential may give every one of
+        // them, and is refused otherwise.
+        let mut grant = grant;
+        let requested = pending::requested_tags(input.hostinfo.as_ref());
+        if requested.cut {
+            return refused(invalid_reason(tags_not_permitted(&requested.tags)));
+        }
+        // Tags a user's credential gives because the client asked are
+        // that user's choice, as at a login, and reach no further on
+        // the machine than a login would.
+        let mut as_login = false;
+        if !requested.tags.is_subset(&grant.tags) {
+            match self
+                .tags_in_place_of(ctx, state, &grant, &requested.tags)
+                .await
+            {
+                Ok(()) => {
+                    as_login = grant.tags.is_empty();
+                    grant.tags = requested.tags;
+                }
+                Err(CoreError::Plugin(PluginError::Invalid(reason))) => return refused(reason),
+                Err(e) => return Err(e),
+            }
         }
 
         let admitted = self
@@ -738,14 +751,18 @@ impl Tailnet {
                 &input.hostname,
                 input.hostinfo.clone(),
                 grant,
-                false,
+                as_login,
                 None,
             )
             .await;
         let node = match admitted {
             Ok(node) => node,
             // For the user to see and act on, like a refused credential.
-            Err(e @ (CoreError::NodeKeyInUse | CoreError::AmbiguousMachine)) => {
+            Err(
+                e @ (CoreError::NodeKeyInUse
+                | CoreError::AmbiguousMachine
+                | CoreError::MachineTaggedByAnother),
+            ) => {
                 return refused(e.to_string());
             }
             Err(e) => return Err(e),
@@ -935,6 +952,52 @@ impl Tailnet {
             .check_tags(Actor::User(user), &requested)
             .await?;
         Ok(requested)
+    }
+
+    /// Whether a client that registers with a credential may have the
+    /// tags it asked for, `requested`, in place of the tags the
+    /// credential gives. As on Tailscale: a credential that gives tags
+    /// may give those and the tags the policy lets one of them own; one
+    /// that gives none may give the tags its user owns, and that the
+    /// user who made it owns if that is someone else. A tag it may not
+    /// give refuses the whole request with [`PluginError::Invalid`].
+    /// `store` is the caller's transaction.
+    async fn tags_in_place_of(
+        &self,
+        ctx: &Ctx,
+        store: &dyn Store,
+        grant: &Grant,
+        requested: &BTreeSet<String>,
+    ) -> CoreResult<()> {
+        // As for a login: without a policy nobody owns a tag, and a
+        // credential gives only its own.
+        let beyond = || tags_not_permitted(requested.difference(&grant.tags));
+        let Some(engine) = self.plugins.policy.as_deref() else {
+            return Err(beyond().into());
+        };
+        if store.policy().await?.is_none() {
+            return Err(beyond().into());
+        }
+        if !grant.tags.is_empty() {
+            let users = store.list_users().await?;
+            engine.check_tags(ctx, &users, TagGiver::Holding(&grant.tags), requested)?;
+            return Ok(());
+        }
+        match grant.user {
+            Some(user) => {
+                let asked = StateCtx::new(ctx, store, Some(engine));
+                asked.check_tags(Actor::User(user), requested).await?;
+                // A key made by one user for another gives nothing its
+                // maker could not give.
+                if let Actor::User(maker) = grant.tags_by
+                    && maker != user
+                {
+                    asked.check_tags(Actor::User(maker), requested).await?;
+                }
+                Ok(())
+            }
+            None => Err(beyond().into()),
+        }
     }
 
     /// Tell everyone about a node just admitted.
