@@ -14,9 +14,9 @@ device posture checks.
 > `tagOwners`, `ssh`) decides who may reach what and who may log in over
 > Tailscale SSH, and nodes resolve each other by name (MagicDNS) and can
 > be given nameservers, split DNS and extra records. Nodes relay through
-> Tailscale's public DERP relays unless you configure your own. SSH check
-> mode and subnet routes are not there yet. Not ready for real
-> use; see
+> Tailscale's public DERP relays unless you configure your own or turn on
+> the relay and STUN server built into rustscale. SSH check mode is not
+> there yet. Not ready for real use; see
 > [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.
@@ -80,10 +80,11 @@ them.
 | `crates/rustscale-store-memory` | In-memory `Store` plugin, for tests |
 | `crates/rustscale-auth-preauth` | Pre-auth key `AuthProvider` plugin |
 | `crates/rustscale-auth-oidc` | OpenID Connect `InteractiveAuth` plugin |
+| `crates/rustscale-derp-server` | The DERP relay and STUN server rustscale can run itself |
 | `crates/rustscale-derp-url` | `DerpSource` plugin: DERP maps fetched from URLs, by default Tailscale's public relays |
 | `crates/rustscale-policy` | Policy file parser and packet-filter compiler, and the `PolicyEngine` plugin built on them |
 | `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
-| `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a DERP relay and a Dex identity provider in Docker |
+| `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a relay that is not rustscale's and a Dex identity provider in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
 | `Dockerfile`, `packaging` | The container image, the systemd unit, the Debian package, and the checks that the image and the package work |

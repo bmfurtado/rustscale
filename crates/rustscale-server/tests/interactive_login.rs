@@ -7,26 +7,30 @@
 //!
 //! Run with: cargo test -p rustscale-server -- --ignored
 
+// The clients relay through the server's own relay.
+#![cfg(feature = "derp-server")]
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    Browser, DerpRelay, Dex, Headscale, Network, Page, RustscaleProcess, TailscaleNode, free_port,
-    require_docker,
+    Browser, Dex, EmbeddedRelay, Headscale, Network, Page, RustscaleProcess, TailscaleNode,
+    free_port, require_docker,
 };
 
 struct Setup {
     net: Network,
-    _relay: DerpRelay,
+    _relay: EmbeddedRelay,
     dex: Dex,
     server: RustscaleProcess,
 }
 
-/// A relay, Dex, and a rustscale server that logs users in through it.
+/// Dex, and a rustscale server with its own relay that logs users in
+/// through Dex.
 /// `config` is extra server configuration; `oidc` extends `[oidc]`.
 fn setup(config: &str, oidc: &str) -> Setup {
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let port = free_port().unwrap();
     let callback = format!("http://host.docker.internal:{port}/oidc/callback");
     // rustscale runs on this machine, so Dex's issuer is a loopback URL.
@@ -375,7 +379,7 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
 fn without_a_provider_an_administrator_approves_the_login() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.create_user("alice").unwrap();
@@ -415,7 +419,7 @@ fn without_a_provider_an_administrator_approves_the_login() {
 fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Nobody listens at the issuer.
     let oidc = |extra: &str| {

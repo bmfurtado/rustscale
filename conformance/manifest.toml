@@ -732,8 +732,23 @@ tests = [
 id = "derp.embedded"
 area = "derp"
 source = "headscale"
-description = "Embedded DERP relay and STUN"
-status = "planned"
+description = "Embedded DERP relay and STUN, for the server's own nodes only"
+status = "partial"
+tests = [
+    "rustscale-server::nodes_reach_each_other_through_the_embedded_relay_as_under_headscale",
+    "rustscale-server::clients_use_the_embedded_relay_over_the_servers_own_tls",
+    "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
+    "rustscale-server::nodes_of_the_tailnet_relay_packets_through_the_server",
+    "rustscale-server::only_current_nodes_of_the_tailnet_may_use_the_relay",
+    "rustscale-server::the_relay_endpoints_answer_as_clients_expect",
+    "rustscale-server::the_relay_is_announced_to_nodes_at_the_servers_address",
+    "rustscale-derp-server::a_client_that_cannot_prove_its_key_gets_nothing",
+    "rustscale-derp-server::only_admitted_keys_are_served",
+    "rustscale-derp-server::a_connected_client_is_dropped_once_its_key_is_no_longer_admitted",
+    "rustscale-derp-server::a_client_that_does_not_read_is_dropped_without_stalling_others",
+    "rustscale-derp-server::sealing_matches_nacls_own_test_vector",
+    "rustscale-derp-server::a_tailscale_clients_request_is_recognised",
+]
 
 [[feature]]
 id = "derp.urls"

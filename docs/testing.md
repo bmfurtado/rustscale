@@ -67,12 +67,20 @@ Plugins of the same kind are held to one behaviour by shared suites in
 of `testing::store` from a test of its own; add new store behaviour there,
 not to one backend's tests.
 
-rustscale has no DERP relay of its own yet, so the harness starts one for
-the tests that run clients against rustscale (`DerpRelay`, the embedded
-relay of a Headscale container that no client registers with). Tests
-never use Tailscale's public relays or fetch their list: test configs
-set `[derp] urls = []`, and fetching is tested against a map the test
-serves itself (`DerpRelay::serve_map`).
+Tests that run clients against rustscale turn on its own relay and
+STUN server (`EmbeddedRelay` in the harness), so the relay is exercised
+by official clients in every scenario.
+`nodes_reach_each_other_through_the_embedded_relay_as_under_headscale`
+runs clients that are forbidden any direct path and compares what they
+report with the same clients under Headscale's embedded relay. A relay
+that is not rustscale's (`DerpRelay`, the embedded relay of a Headscale
+container that no client registers with) stands in for other people's
+relays. Tests never use Tailscale's public relays or fetch their list:
+test configs set `[derp] urls = []`, and fetching is tested against a
+map the test serves itself (`DerpRelay::serve_map`). Relays in tests
+speak plain HTTP, which clients accept with `TS_DEBUG_USE_DERP_HTTP`;
+`clients_use_the_embedded_relay_over_the_servers_own_tls` runs clients
+without it against a server that serves HTTPS itself.
 
 Browser logins are tested against a real identity provider:
 [Dex](https://dexidp.io) in a container (`Dex`, image from

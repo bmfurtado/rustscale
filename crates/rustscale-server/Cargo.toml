@@ -12,7 +12,9 @@ name = "rustscale"
 path = "src/main.rs"
 
 [features]
-default = ["derp-url", "oidc"]
+default = ["derp-server", "derp-url", "oidc"]
+# A DERP relay and STUN server inside rustscale.
+derp-server = ["dep:rustscale-derp-server"]
 # DERP maps fetched from URLs, such as Tailscale's public relay list.
 derp-url = ["dep:rustscale-derp-url"]
 # Login through an OpenID Connect provider.
@@ -32,6 +34,7 @@ ipnet.workspace = true
 rustscale-auth-oidc = { workspace = true, optional = true }
 rustscale-auth-preauth.workspace = true
 rustscale-core.workspace = true
+rustscale-derp-server = { workspace = true, optional = true }
 rustscale-derp-url = { workspace = true, optional = true }
 rustscale-noise.workspace = true
 rustscale-plugin-api.workspace = true
@@ -55,6 +58,7 @@ tracing-subscriber.workspace = true
 prometheus-client = "0.26"
 
 [dev-dependencies]
+rustscale-derp-server = { workspace = true, features = ["test-client"] }
 rustscale-harness.workspace = true
 rustscale-plugin-api = { workspace = true, features = ["testing"] }
 rustscale-noise = { workspace = true, features = ["test-client"] }
