@@ -35,7 +35,7 @@ const MAX_WAITING_PER_PAIR: usize = 4;
 const MAX_USER_CHARS: usize = 255;
 /// How long a proof stands for a check rule that names no period, as on
 /// Tailscale.
-const DEFAULT_PERIOD: Duration = Duration::from_secs(12 * 60 * 60);
+pub const DEFAULT_CHECK_PERIOD: Duration = Duration::from_secs(12 * 60 * 60);
 /// No check period is longer, so an older proof is of no use.
 const PROOF_LIFETIME: Duration = Duration::from_secs(168 * 60 * 60);
 
@@ -91,6 +91,11 @@ pub struct PendingSshCheck {
     pub destination: Node,
     pub ssh_user: String,
     pub local_user: String,
+    /// The period the rule named when the connection was held, which
+    /// says how far an approval reaches. `None` if it named none: the
+    /// approval then also lets the source in to other devices under
+    /// such rules, for [`DEFAULT_CHECK_PERIOD`].
+    pub period: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -99,6 +104,8 @@ struct Entry {
     /// What the source node was when the connection was held: who is
     /// shown as the person to vouch for.
     holder: Holder,
+    /// The period the rule named when the connection was held.
+    period: Option<Duration>,
     expires: Instant,
     /// `Some` once decided: whether to let the connection in.
     verdict: watch::Sender<Option<bool>>,
@@ -130,7 +137,17 @@ pub(crate) struct SshChecks {
     waiting: Mutex<HashMap<RegistrationId, Entry>>,
     /// When the person behind a source last proved themselves, by the
     /// destination they did it for.
-    proved: Mutex<HashMap<(NodeId, NodeId), (Instant, Holder)>>,
+    proved: Mutex<HashMap<(NodeId, NodeId), Proof>>,
+}
+
+#[derive(Debug)]
+struct Proof {
+    at: Instant,
+    holder: Holder,
+    /// When the person last proved themselves under a rule that names
+    /// no period. Only such a proof counts for other devices: whoever
+    /// vouched under a rule with a period was shown one device.
+    for_every_device: Option<Instant>,
 }
 
 impl SshChecks {
@@ -143,7 +160,7 @@ impl SshChecks {
         waiting
     }
 
-    fn proved(&self) -> std::sync::MutexGuard<'_, HashMap<(NodeId, NodeId), (Instant, Holder)>> {
+    fn proved(&self) -> std::sync::MutexGuard<'_, HashMap<(NodeId, NodeId), Proof>> {
         self.proved.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -153,6 +170,7 @@ impl SshChecks {
         &self,
         connection: &SshConnection,
         holder: Holder,
+        period: Option<Duration>,
     ) -> PluginResult<Option<RegistrationId>> {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {
@@ -222,6 +240,7 @@ impl SshChecks {
             Entry {
                 connection: connection.clone(),
                 holder,
+                period,
                 expires: Instant::now() + pending::LIFETIME,
                 verdict: watch::channel(None).0,
             },
@@ -247,15 +266,16 @@ impl SshChecks {
     }
 
     /// Remove a decided sign-in, so that it lets one connection in.
-    /// Gives the verdict and what the source was when it was opened.
-    fn take(&self, id: &RegistrationId) -> Option<(bool, Holder)> {
+    /// Gives the verdict, what the source was when it was opened and
+    /// the period the rule named then.
+    fn take(&self, id: &RegistrationId) -> Option<(bool, Holder, Option<Duration>)> {
         let mut waiting = self.waiting();
         let verdict = (*waiting.get(id)?.verdict.borrow())?;
         let entry = waiting.remove(id)?;
-        Some((verdict, entry.holder))
+        Some((verdict, entry.holder, entry.period))
     }
 
-    fn get(&self, id: &RegistrationId) -> Option<(SshConnection, Holder)> {
+    fn get(&self, id: &RegistrationId) -> Option<Held> {
         let waiting = self.waiting();
         let entry = waiting.get(id)?;
         // Decided once: after that it only waits to be collected.
@@ -263,14 +283,14 @@ impl SshChecks {
             .verdict
             .borrow()
             .is_none()
-            .then(|| (entry.connection.clone(), entry.holder.clone()))
+            .then(|| Held::of(id, entry))
     }
 
-    fn undecided(&self) -> Vec<(RegistrationId, SshConnection, Holder)> {
+    fn undecided(&self) -> Vec<Held> {
         self.waiting()
             .iter()
             .filter(|(_, e)| e.verdict.borrow().is_none())
-            .map(|(id, e)| (id.clone(), e.connection.clone(), e.holder.clone()))
+            .map(|(id, e)| Held::of(id, e))
             .collect()
     }
 
@@ -285,6 +305,25 @@ impl SshChecks {
                 undecided
             })
         })
+    }
+}
+
+/// A waiting sign-in, as kept.
+struct Held {
+    id: RegistrationId,
+    connection: SshConnection,
+    holder: Holder,
+    period: Option<Duration>,
+}
+
+impl Held {
+    fn of(id: &RegistrationId, entry: &Entry) -> Self {
+        Self {
+            id: id.clone(),
+            connection: entry.connection.clone(),
+            holder: entry.holder.clone(),
+            period: entry.period,
+        }
     }
 }
 
@@ -414,7 +453,7 @@ impl Tailnet {
             // Whoever takes the verdict acts on it. Anyone else who
             // waited on the same sign-in starts over below.
             match waiting_on.and_then(|id| checks.take(id)) {
-                Some((true, vouched_for)) => {
+                Some((true, vouched_for, shown)) => {
                     // The policy may have changed while the person
                     // signed in.
                     let Some(checked) = self.checked(connection).await? else {
@@ -428,12 +467,29 @@ impl Tailnet {
                     if checked.holder == vouched_for {
                         let mut proved = checks.proved();
                         let now = Instant::now();
-                        proved.retain(|_, (at, _)| now.duration_since(*at) < PROOF_LIFETIME);
-                        proved.insert(pair, (now, checked.holder));
+                        proved.retain(|_, proof| now.duration_since(proof.at) < PROOF_LIFETIME);
+                        // It reaches other devices only if whoever
+                        // vouched was shown that it would, and the rule
+                        // still says so.
+                        let wide = shown.is_none() && checked.period.is_none();
+                        let for_every_device = wide.then_some(now).or_else(|| {
+                            let before = proved.get(&pair)?;
+                            (before.holder == checked.holder)
+                                .then_some(before.for_every_device)
+                                .flatten()
+                        });
+                        proved.insert(
+                            pair,
+                            Proof {
+                                at: now,
+                                holder: checked.holder,
+                                for_every_device,
+                            },
+                        );
                         return Ok(Some(SshCheckAnswer::Accept));
                     }
                 }
-                Some((false, _)) => return refuse(SshCheckRefusal::Denied),
+                Some((false, ..)) => return refuse(SshCheckRefusal::Denied),
                 None => {}
             }
         }
@@ -443,20 +499,27 @@ impl Tailnet {
         };
         // As on Tailscale: under a rule that names a period, a proof
         // counts for the device it was given for, and for that long.
-        // Under a rule that names none, a proof the person gave for any
-        // device counts for all of them, for the default period.
-        let recently = checks.proved().iter().any(|((source, to), (at, holder))| {
+        // Under a rule that names none, a proof counts for the default
+        // period, and one the person gave under such a rule for any
+        // device counts for all of them.
+        let recently = checks.proved().iter().any(|((source, to), proof)| {
+            let here = *to == connection.destination;
             *source == connection.source
-                && holder == &checked.holder
+                && proof.holder == checked.holder
                 && match checked.period {
-                    Some(period) => *to == connection.destination && at.elapsed() < period,
-                    None => at.elapsed() < DEFAULT_PERIOD,
+                    Some(period) => here && proof.at.elapsed() < period,
+                    None => {
+                        here && proof.at.elapsed() < DEFAULT_CHECK_PERIOD
+                            || proof
+                                .for_every_device
+                                .is_some_and(|at| at.elapsed() < DEFAULT_CHECK_PERIOD)
+                    }
                 }
         });
         if recently {
             return Ok(Some(SshCheckAnswer::Accept));
         }
-        match checks.open(connection, checked.holder)? {
+        match checks.open(connection, checked.holder, checked.period)? {
             Some(id) => Ok(Some(SshCheckAnswer::SignIn(id))),
             None => refuse(SshCheckRefusal::Busy),
         }
@@ -476,12 +539,13 @@ impl Tailnet {
     /// A waiting sign-in as shown to whoever decides it. `None` once
     /// the source is no longer the node it was when the connection was
     /// held: approving it would let nothing in.
-    async fn describe_ssh_check(
-        &self,
-        id: RegistrationId,
-        connection: SshConnection,
-        holder: Holder,
-    ) -> CoreResult<Option<PendingSshCheck>> {
+    async fn describe_ssh_check(&self, held: Held) -> CoreResult<Option<PendingSshCheck>> {
+        let Held {
+            id,
+            connection,
+            holder,
+            period,
+        } = held;
         let store = self.store();
         let (Some(source), Some(destination)) = (
             store.get_node(connection.source).await?,
@@ -499,6 +563,7 @@ impl Tailnet {
             destination,
             ssh_user: connection.ssh_user,
             local_user: connection.local_user,
+            period,
         }))
     }
 
@@ -508,10 +573,7 @@ impl Tailnet {
         id: &RegistrationId,
     ) -> CoreResult<Option<PendingSshCheck>> {
         match self.inner.ssh_checks.get(id) {
-            Some((connection, holder)) => {
-                self.describe_ssh_check(id.clone(), connection, holder)
-                    .await
-            }
+            Some(held) => self.describe_ssh_check(held).await,
             None => Ok(None),
         }
     }
@@ -519,8 +581,8 @@ impl Tailnet {
     /// Every sign-in waiting to be decided.
     pub async fn pending_ssh_checks(&self) -> CoreResult<Vec<PendingSshCheck>> {
         let mut pending = Vec::new();
-        for (id, connection, holder) in self.inner.ssh_checks.undecided() {
-            pending.extend(self.describe_ssh_check(id, connection, holder).await?);
+        for held in self.inner.ssh_checks.undecided() {
+            pending.extend(self.describe_ssh_check(held).await?);
         }
         pending.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
         Ok(pending)

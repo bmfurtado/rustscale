@@ -71,7 +71,10 @@ enum SshChecksCommand {
     /// The connections waiting now.
     List,
     /// Let a connection in. You vouch that the user the connecting node
-    /// belongs to is the person at its keyboard.
+    /// belongs to is the person at its keyboard. Under a check rule
+    /// that names no period, that also lets the node in to other
+    /// devices under such rules for twelve hours; `ssh-checks list`
+    /// shows what an approval covers.
     Approve {
         /// The connection's id, as `ssh-checks list` shows it and as the
         /// link shown to the person connecting ends in.
@@ -719,9 +722,28 @@ async fn ssh_checks(
             }
             let rows: Vec<_> = checks
                 .into_iter()
-                .map(|c| vec![c.id, c.user, c.source, c.destination, c.local_user])
+                .map(|c| {
+                    vec![
+                        c.id,
+                        c.user,
+                        c.source,
+                        c.destination,
+                        c.local_user,
+                        c.approval_covers,
+                    ]
+                })
                 .collect();
-            print_table(&["ID", "USER", "FROM", "TO", "LOGGING IN AS"], &rows);
+            print_table(
+                &[
+                    "ID",
+                    "USER",
+                    "FROM",
+                    "TO",
+                    "LOGGING IN AS",
+                    "AN APPROVAL COVERS",
+                ],
+                &rows,
+            );
         }
         SshChecksCommand::Approve { id } => {
             client

@@ -2068,6 +2068,12 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
     let mut tower = server.connect(3).await;
     let tower_key = server.auth_key("alice", Default::default()).await;
     tower.register(3, "tower", Some(&tower_key)).await;
+    let mut cellar = server.connect(4).await;
+    let cellar_key = server.auth_key("alice", Default::default()).await;
+    cellar.register(4, "cellar", Some(&cellar_key)).await;
+    let mut attic = server.connect(5).await;
+    let attic_key = server.auth_key("alice", Default::default()).await;
+    attic.register(5, "attic", Some(&attic_key)).await;
     let tailnet = &server.state.tailnet;
     let policy = |period: &str| {
         format!(
@@ -2088,12 +2094,28 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
     vouch(&mut desk).await;
     assert_eq!(desk.get(ask).await.1["accept"], true);
     // Under a rule that names a period the proof is for that device, as
-    // on Tailscale. Under one that names none, a proof given for one
-    // device counts for the others too.
+    // on Tailscale, and whoever vouched was told so: it opens no other
+    // device, whatever the rule says later.
     let to_tower = "/machine/ssh/action/1/to/3?ssh_user=alice&local_user=alice";
-    assert!(tower.get(to_tower).await.1["holdAndDelegate"].is_string());
+    let (under_period, wait) = sign_in(&tower.get(to_tower).await.1);
+    let shown = tailnet.pending_ssh_check(&under_period).await.unwrap();
+    assert_eq!(shown.unwrap().period, Some(Duration::from_secs(3600)));
     tailnet.set_policy(&policy("")).await.unwrap();
-    assert_eq!(tower.get(to_tower).await.1["accept"], true);
+    assert!(tower.get(to_tower).await.1["holdAndDelegate"].is_string());
+    // Nor does an approval asked for while the rule named a period,
+    // although the rule names none by the time it is given.
+    assert!(tailnet.decide_ssh_check(&under_period, true).await.unwrap());
+    assert_eq!(tower.get(&wait).await.1["accept"], true);
+    let to_cellar = "/machine/ssh/action/1/to/4?ssh_user=alice&local_user=alice";
+    let (id, wait) = sign_in(&cellar.get(to_cellar).await.1);
+    // Under a rule that names none, a proof given for one device counts
+    // for the others too, and whoever vouches is shown that.
+    let shown = tailnet.pending_ssh_check(&id).await.unwrap();
+    assert_eq!(shown.unwrap().period, None);
+    assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
+    assert_eq!(cellar.get(&wait).await.1["accept"], true);
+    let to_attic = "/machine/ssh/action/1/to/5?ssh_user=alice&local_user=alice";
+    assert_eq!(attic.get(to_attic).await.1["accept"], true);
     tailnet.set_policy(&hourly).await.unwrap();
     // The proof was for connections from the laptop to the desk, not
     // the other way round, and not as root, which the rule refuses.

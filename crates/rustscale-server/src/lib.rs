@@ -2088,6 +2088,7 @@ mod tests {
             listed,
             json!([{
                 "id": id.to_string(),
+                "approval_covers": "this connection only",
                 "user": "alice",
                 "source": "laptop",
                 "destination": "desk",

@@ -227,6 +227,26 @@ pub struct SshCheck {
     pub ssh_user: String,
     /// The local user the connection would log in as.
     pub local_user: String,
+    /// What an approval lets in besides this connection, in words: it
+    /// depends on the period the check rule names.
+    pub approval_covers: String,
+}
+
+/// What approving a held connection lets in, for whoever is asked to.
+pub(crate) fn approval_covers(check: &rustscale_core::PendingSshCheck) -> String {
+    let span = |period: std::time::Duration| match period.as_secs() {
+        secs if secs % 3600 == 0 => format!("{}h", secs / 3600),
+        secs if secs % 60 == 0 => format!("{}m", secs / 60),
+        secs => format!("{secs}s"),
+    };
+    match check.period {
+        Some(period) if period.is_zero() => "this connection only".into(),
+        Some(period) => format!("this device to that device for {}", span(period)),
+        None => format!(
+            "this device to every device under a check rule without a period, for {}",
+            span(rustscale_core::DEFAULT_CHECK_PERIOD)
+        ),
+    }
 }
 
 /// The policy file, in requests and responses of `/v1/policy`.
@@ -641,6 +661,7 @@ async fn list_ssh_checks(State(state): State<AppState>) -> ApiResult<Vec<SshChec
     let mut checks = Vec::with_capacity(pending.len());
     for check in pending {
         checks.push(SshCheck {
+            approval_covers: approval_covers(&check),
             id: check.id.to_string(),
             user: state
                 .tailnet

@@ -100,6 +100,13 @@ to the node as it was when the connection was held.
   reaches the others unasked. Under a rule that names a period, a proof
   counts for that device only and for that long; `always` asks on every
   connection. Headscale counts every proof per pair of devices.
+- **A proof reaches no further than whoever gave it was shown.** Only a
+  proof given under a rule without a period opens other devices, and
+  only under such rules. One given under a rule with a period, or under
+  `always`, stays with its device even where another rule names no
+  period, and so does one asked for under such a rule and given after
+  the policy changed. `ssh-checks list` and the page the person is sent
+  to say what an approval covers.
 - **A proof belongs to the node it was given from.** It stops counting
   when that node goes to another user, logs in again or has its key
   expired, so that expiring a node's key also ends what its user

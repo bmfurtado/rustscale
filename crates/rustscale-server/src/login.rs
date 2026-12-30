@@ -328,10 +328,12 @@ async fn ssh_check(State(state): State<AppState>, Path(id): Path<String>) -> Res
         "<p>An SSH connection is waiting for an administrator to confirm who is behind it:</p>\
          <dl><dt>From</dt><dd>{}</dd><dt>To</dt><dd>{}</dd><dt>Logging in as</dt><dd>{}</dd></dl>\
          <p>An administrator can let it in by running, on the server:</p>\
-         <p><code>rustscale ssh-checks approve {id}</code></p>",
+         <p><code>rustscale ssh-checks approve {id}</code></p>\
+         <p>An approval covers: {}.</p>",
         escape(&check.source.given_name),
         escape(&check.destination.given_name),
         escape(&check.local_user),
+        escape(&crate::admin::approval_covers(&check)),
     );
     page(StatusCode::OK, "SSH connection check", &body)
 }
