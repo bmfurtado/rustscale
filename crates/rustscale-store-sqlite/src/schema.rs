@@ -230,6 +230,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         SELECT 'auth_keys_new', seq FROM sqlite_sequence WHERE name = 'auth_keys';
     DROP TABLE auth_keys;
     ALTER TABLE auth_keys_new RENAME TO auth_keys;",
+    // 13: the capability version of each node's client, unknown until
+    // the node next asks for a map.
+    "ALTER TABLE nodes ADD COLUMN cap_version INTEGER;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -710,6 +713,24 @@ mod tests {
                 .unwrap();
             assert!(plan.contains(&format!("nodes_by_{column}")), "{plan}");
         }
+    }
+
+    #[test]
+    fn nodes_from_before_client_versions_were_kept_have_none() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..12]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('alice');
+             INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, tags, \
+                                endpoints, ephemeral, created_at) \
+             VALUES (1, 'h', 'h', zeroblob(32), zeroblob(32), '[]', '[]', 0, 0);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let version: Option<u32> = conn
+            .query_row("SELECT cap_version FROM nodes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, None);
     }
 
     #[test]

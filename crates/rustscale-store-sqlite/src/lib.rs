@@ -341,7 +341,8 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
 
 const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, \
                             tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, \
-                            given_name, approved_routes, name_chosen, tags_given";
+                            given_name, approved_routes, name_chosen, tags_given, \
+                            cap_version";
 
 /// A node row as SQLite returns it, before validation.
 struct RawNode {
@@ -363,6 +364,7 @@ struct RawNode {
     approved_routes: String,
     name_chosen: bool,
     tags_given: bool,
+    cap_version: Option<u32>,
 }
 
 fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
@@ -385,6 +387,7 @@ fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
         approved_routes: row.get(15)?,
         name_chosen: row.get(16)?,
         tags_given: row.get(17)?,
+        cap_version: row.get(18)?,
     })
 }
 
@@ -423,6 +426,7 @@ impl RawNode {
                 .map_err(|e| corrupt("approved routes", e))?,
             name_chosen: self.name_chosen,
             tags_given: self.tags_given,
+            cap_version: self.cap_version,
         })
     }
 }
@@ -852,6 +856,7 @@ impl Store for SqliteStore {
                 approved_routes: new.approved_routes,
                 name_chosen: false,
                 tags_given: false,
+                cap_version: None,
             })
         })
         .await
@@ -871,7 +876,8 @@ impl Store for SqliteStore {
                 "UPDATE nodes SET user_id = ?1, hostname = ?2, machine_key = ?3, node_key = ?4, \
                  disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
                  ephemeral = ?11, created_at = ?12, key_expiry = ?13, given_name = ?14, \
-                 approved_routes = ?15, name_chosen = ?16, tags_given = ?17 WHERE id = ?18",
+                 approved_routes = ?15, name_chosen = ?16, tags_given = ?17, cap_version = ?18 \
+                 WHERE id = ?19",
                 params![
                     c.user,
                     c.hostname,
@@ -890,6 +896,7 @@ impl Store for SqliteStore {
                     c.approved_routes,
                     node.name_chosen,
                     node.tags_given,
+                    node.cap_version,
                     node.id.0 as i64
                 ],
             );

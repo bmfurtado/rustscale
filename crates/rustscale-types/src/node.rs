@@ -264,6 +264,11 @@ pub struct Node {
     /// effect while the node advertises the route; see [`Node::routes`].
     #[serde(default)]
     pub approved_routes: Vec<IpNet>,
+    /// The capability version of the node's client, as it gave it in its
+    /// last map request: which protocol features the client has. `None`
+    /// until the node has asked for a map.
+    #[serde(default)]
+    pub cap_version: Option<u32>,
 }
 
 /// Whether `route` is one of the two routes that make a node an exit

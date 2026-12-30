@@ -1036,6 +1036,41 @@ tests = [
 ]
 
 [[feature]]
+id = "protocol.node-cap-version"
+area = "protocol"
+source = "tailscale-client"
+description = "Each node's own client capability version in `Node.Cap`, as it last gave it in a map request, sent to peers whole or as a patch"
+status = "partial"
+tests = [
+    "rustscale-server::nodes_are_told_each_others_client_versions_and_who_administers",
+    "rustscale-server::an_open_stream_is_sent_only_what_changed",
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
+]
+
+[[feature]]
+id = "protocol.is-admin"
+area = "protocol"
+source = "tailscale-client"
+description = "The `is-admin` capability for the untagged devices of Owners, Admins, Network admins and IT admins"
+status = "partial"
+tests = [
+    "rustscale-server::nodes_are_told_each_others_client_versions_and_who_administers",
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
+]
+
+[[feature]]
+id = "server.auto-update-default"
+area = "server"
+source = "headscale"
+description = "The `default-auto-update` capability, from `auto_update.enabled`: what clients do about updating themselves where their user has not chosen"
+status = "partial"
+tests = [
+    "rustscale-server::a_node_is_given_the_file_sharing_capability_unless_taildrop_is_off",
+    "rustscale-server::clients_can_be_told_to_update_themselves_by_default",
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
+]
+
+[[feature]]
 id = "api.oauth-token"
 area = "api-v2"
 source = "tailscale-api"

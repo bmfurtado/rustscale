@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
-use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId, is_exit_route};
+use rustscale_types::{
+    DerpMap, FilterRule, Node, NodeId, Role, SshRule, User, UserId, is_exit_route,
+};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
@@ -26,6 +28,13 @@ pub const CAP_SSH: &str = "https://tailscale.com/cap/ssh";
 
 /// Lets a node's SSH server honour a rule's `acceptEnv`.
 pub const CAP_SSH_ENV_VARS: &str = "ssh-env-vars";
+
+/// Tells the client that the person using it administers the tailnet.
+pub const CAP_ADMIN: &str = "https://tailscale.com/cap/is-admin";
+
+/// What a client takes for its own setting to update itself, until its
+/// user chooses: the one value is `true` or `false`.
+pub const CAP_DEFAULT_AUTO_UPDATE: &str = "default-auto-update";
 
 /// Marks a peer as an exit node the client may pick by itself: what
 /// `tailscale exit-node suggest` chooses among, and without which Apple
@@ -107,6 +116,16 @@ pub(crate) async fn without_ipv4(tailnet: &Tailnet) -> CoreResult<BTreeSet<NodeI
         .filter(|node| ipv4_switched_off(node, attributes.get(&node.id)))
         .map(|node| node.id)
         .collect())
+}
+
+/// Whether a user with `role` changes anything in the tailnet: its
+/// policy and network settings, or its users and devices. Billing admins
+/// and Auditors only read, and Members administer nothing.
+fn administers(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Owner | Role::Admin | Role::NetworkAdmin | Role::ItAdmin
+    )
 }
 
 pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<NetMap>> {
@@ -240,6 +259,15 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     if config.taildrop && node.tags.is_empty() {
         capabilities.insert(CAP_FILE_SHARING.to_owned(), Vec::new());
     }
+    // A tagged node has no person behind it to be an administrator.
+    let role = user.as_ref().map(|user| user.role);
+    if node.tags.is_empty() && role.is_some_and(administers) {
+        capabilities.insert(CAP_ADMIN.to_owned(), Vec::new());
+    }
+    capabilities.insert(
+        CAP_DEFAULT_AUTO_UPDATE.to_owned(),
+        vec![serde_json::Value::Bool(config.auto_update)],
+    );
     // Capabilities in Tailscale's own namespace are for the server to
     // give, as above. Whatever an engine answers, a policy attribute
     // never adds one.

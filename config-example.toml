@@ -115,6 +115,12 @@ enabled = false
 # nor receive files. Set this to false to turn it off for everyone.
 enabled = true
 
+[auto_update]
+# What a Tailscale client does about updating itself when its user has not
+# chosen: true makes clients that can update themselves do so. A client
+# reads this when it first connects, and a choice made on the device wins.
+enabled = false
+
 # Where users, nodes, keys and the policy are kept: a SQLite database file,
 # created on first start and readable by its owner only. Back it up together with the
 # Noise key. `backend = "memory"` keeps nothing across restarts.
