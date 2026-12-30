@@ -288,9 +288,11 @@ service gives the same warning when HTTPS is turned on.
 **Keep the base domain for the tailnet alone.** A device picks its own
 name. If the base domain were `example.com`, a device named `www` would
 ask for a certificate for `www.example.com`. rustscale refuses when the
-name, or any name below it, already exists in the public DNS with
-anything but addresses of the tailnet, but a name you start using later
-is not protected from a device that already has it.
+name already exists in the public DNS, with records of its own or with
+names below it. That is a safety net and not a fence: a name you start
+using later is not protected from a device that already has it. It also
+means a node gets no certificate if you put its tailnet address in the
+public DNS yourself.
 
 What to expect:
 

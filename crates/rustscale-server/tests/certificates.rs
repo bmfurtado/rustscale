@@ -333,7 +333,7 @@ fn published_records_are_removed_when_the_server_stops() {
 fn a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it() {
     require_docker!();
     // The base domain is shared with a web server, and a node of the
-    // same name comes along. A third name points at tailnet addresses.
+    // same name comes along.
     let setup = setup(
         None,
         "www.ts IN A 192.0.2.80\nnas.ts IN A 100.64.0.99\nmail.ts IN MX 10 www.ts\n\
@@ -349,12 +349,20 @@ fn a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it() {
     // Nothing is at this name, but a host is below it, and the record
     // that proves a name proves the wildcard under it too.
     let apps = setup.client("apps");
+    // This name points into the tailnet. Whether hosts are below a name
+    // that holds records cannot be seen, so it is refused as well.
     let nas = setup.client("nas");
-    for node in [&www, &mail, &apps, &nas] {
+    let free = setup.client("laptop");
+    for node in [&www, &mail, &apps, &nas, &free] {
         setup.join(node, &key);
     }
 
-    for (node, hostname) in [(&www, "www"), (&mail, "mail"), (&apps, "apps")] {
+    for (node, hostname) in [
+        (&www, "www"),
+        (&mail, "mail"),
+        (&apps, "apps"),
+        (&nas, "nas"),
+    ] {
         let said = get_certificate(node, hostname).expect_err("the name is someone else's");
         assert!(said.contains("403"), "{said}\n{}", setup.logs(node));
         let challenge = format!("_acme-challenge.{}", name_of(hostname));
@@ -368,8 +376,8 @@ fn a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it() {
         "{}",
         setup.server.logs()
     );
-    // A name that points into the tailnet is the node's own.
-    if let Err(said) = get_certificate(&nas, "nas") {
-        panic!("tailscale cert failed: {said}\n{}", setup.logs(&nas));
+    // A name the zone knows nothing of is the node's own.
+    if let Err(said) = get_certificate(&free, "laptop") {
+        panic!("tailscale cert failed: {said}\n{}", setup.logs(&free));
     }
 }

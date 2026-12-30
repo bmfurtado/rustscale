@@ -8,7 +8,6 @@
 //! `docs/decisions/0018-node-certificates.md`.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -353,15 +352,17 @@ impl Tailnet {
     }
 
     /// Refuse `domain` when the public DNS already holds something at
-    /// it or below it, other than addresses of this tailnet. Below it
-    /// too, because the record that proves a name also proves the
-    /// wildcard for every name under it.
+    /// it, or exists there because of names below it. Below it too,
+    /// because the record that proves a name also proves the wildcard
+    /// for every name under it.
     ///
     /// A node picks its hostname. Where the base domain is shared with
     /// other hosts, a node named `www` would otherwise get a certificate
-    /// the whole world trusts for the web server of that name. An
-    /// address inside the tailnet's own ranges is no such host: it is
-    /// the node, published by its administrator.
+    /// the whole world trusts for the web server of that name.
+    ///
+    /// Any record at the name refuses, also an address of the tailnet's
+    /// own that an administrator put there: a name that holds records
+    /// hides from this question whether there are names below it.
     ///
     /// `ours` says that this server has a challenge published below the
     /// name, so that the name's mere existence is its own doing.
@@ -374,11 +375,8 @@ impl Tailnet {
             .await
             .unwrap_or_else(|_| Err(PluginError::Invalid("timed out".into())))
             .map_err(ChallengeError::NameUnchecked)?;
-        let config = &self.inner.config;
         let foreign = records.iter().find(|record| match record {
-            PublicRecord::Address(IpAddr::V4(a)) => !config.ipv4_prefix.contains(a),
-            PublicRecord::Address(IpAddr::V6(a)) => !config.ipv6_prefix.contains(a),
-            PublicRecord::Other(_) => true,
+            PublicRecord::Address(_) | PublicRecord::Other(_) => true,
             PublicRecord::Exists => !ours,
         });
         if let Some(record) = foreign {
@@ -918,7 +916,10 @@ mod tests {
             // Nothing at the name, but hosts below it, which a wildcard
             // certificate would cover.
             vec![PublicRecord::Exists],
-            vec![address("100.64.0.1"), address("192.0.2.80")],
+            // The tailnet's own address, put there by the administrator.
+            // A name that holds records could have hosts below it that
+            // nobody can see from here.
+            vec![address("100.64.0.1")],
         ] {
             let Setup { net, zone } = setup_with(config(), Some(Holding(Some(held.clone())))).await;
             join(&net, 1, "www").await;
@@ -941,10 +942,8 @@ mod tests {
         assert!(!refused.to_string().contains("ns1"), "{refused}");
         assert!(zone.changes().is_empty());
 
-        // The tailnet's own addresses are the node itself, published by
-        // its administrator.
-        let own = vec![address("100.64.0.1"), address("fd7a:115c:a1e0::1")];
-        let Setup { net, zone } = setup_with(config(), Some(Holding(Some(own)))).await;
+        // A name nothing exists at or below is the node's to prove.
+        let Setup { net, zone } = setup_with(config(), Some(Holding(Some(Vec::new())))).await;
         join(&net, 1, "www").await;
         publish(&net, 1, &challenge("www"), &value('a'))
             .await

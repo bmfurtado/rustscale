@@ -90,10 +90,10 @@ against a real DNS server and Let's Encrypt's test CA.
    to a service. (0006 already keeps new devices off such names; this
    covers a device that had the name first.)
 4. A node whose name already holds something in the public DNS gets no
-   record either: an address outside the tailnet's ranges, an alias, a
-   mail exchanger or any other record, also when a wildcard makes it
-   up, and also when the name is empty but has names below it, since
-   the same record proves the wildcard under the name. Tailscale's
+   record either: an address, an alias, a mail exchanger or any other
+   record, also when a wildcard makes it up, and also when the name is
+   empty but has names below it, since the same record proves the
+   wildcard under the name. Tailscale's
    service needs no such rule, because nothing but tailnets lives under
    `ts.net`. Here the base domain may be shared with real hosts, and a
    device named `www` would get a certificate the world trusts for the
@@ -101,9 +101,13 @@ against a real DNS server and Let's Encrypt's test CA.
    While the server has a record of its own under the name, the name
    existing with nothing at it is that record's doing and is let
    through; anything at the name still refuses.
-   If they cannot be asked, the request is refused. An address inside
-   the tailnet's ranges does not count: that is the node itself, put in
-   the public DNS by its administrator.
+   If they cannot be asked, the request is refused. A node's tailnet
+   address that its administrator put in the public DNS refuses too: a
+   name that holds records hides whether there are names below it.
+   What this cannot see: a host created below a node's name while the
+   server holds a record of its own there, which is at most ten minutes
+   after the node last asked, and a name put to use after its node got
+   a certificate. The base domain is to be kept for the tailnet alone.
 5. The `https` attribute in a policy's `nodeAttrs` is accepted again. It
    decides nothing: a node is given the `https` capability by the rules
    above and by nothing else, so that a client is never told of
