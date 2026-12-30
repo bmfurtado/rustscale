@@ -354,8 +354,9 @@ pub struct Node {
     pub machine_authorized: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
-    /// Capabilities of the node, each with its values. Only set on the
-    /// node a map is for.
+    /// Capabilities of the node, each with its values: the node's own on
+    /// the node a map is for, and on a peer the few a client reads from
+    /// it, such as `suggest-exit-node`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub cap_map: BTreeMap<String, Vec<serde_json::Value>>,
 }

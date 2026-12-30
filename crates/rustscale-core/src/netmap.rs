@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
-use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId};
+use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId, is_exit_route};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
@@ -30,6 +30,11 @@ pub const CAP_HTTPS: &str = "https";
 
 /// Lets a node's SSH server honour a rule's `acceptEnv`.
 pub const CAP_SSH_ENV_VARS: &str = "ssh-env-vars";
+
+/// Marks a peer as an exit node the client may pick by itself: what
+/// `tailscale exit-node suggest` chooses among, and without which Apple
+/// clients show no list of exit nodes.
+pub const CAP_SUGGEST_EXIT_NODE: &str = "suggest-exit-node";
 
 /// A node's view of the tailnet at one moment.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +69,9 @@ pub struct NetMap {
     /// peers, by Tailscale's capability name (`tailcfg.NodeCapMap`). Each
     /// comes with a list of values, empty for most.
     pub capabilities: BTreeMap<String, Vec<serde_json::Value>>,
+    /// The few capabilities a client reads from a peer rather than from
+    /// itself, for the peers that have any.
+    pub peer_capabilities: BTreeMap<NodeId, BTreeMap<String, Vec<serde_json::Value>>>,
 }
 
 impl NetMap {
@@ -224,6 +232,16 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     if cert_domain.is_some() {
         capabilities.insert(CAP_HTTPS.to_owned(), Vec::new());
     }
+    // Every exit node this node is offered is one its client may
+    // suggest, as on Tailscale's service.
+    let peer_capabilities = serving
+        .iter()
+        .filter(|(peer, routes)| **peer != id && routes.iter().any(is_exit_route))
+        .map(|(peer, _)| {
+            let suggest = (CAP_SUGGEST_EXIT_NODE.to_owned(), Vec::new());
+            (*peer, BTreeMap::from([suggest]))
+        })
+        .collect();
     let mut dns = DnsConfig::for_node(
         config.magic_dns,
         &config.base_domain,
@@ -249,5 +267,6 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,
         capabilities,
+        peer_capabilities,
     }))
 }
