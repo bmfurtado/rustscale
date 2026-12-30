@@ -37,6 +37,7 @@ cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata
 | `nodeattrs.jsonl.zst` | `nodeattrs_results/` | 101 policies: 66 using `nodeAttrs` or `randomizeClientPort` (62 accepted, 4 rejected) and 35 about the `derpMap` section, which the tests leave out |
 | `policytest.jsonl.zst` | `policytest_results/` | 72 policies with a `tests` section: 13 accepted, 59 refused over their tests |
 | `routes.jsonl.zst` | `routes_results/` | 153 policies on tailnets with subnet routers and exit nodes, most with `autoApprovers` |
+| `sshtest.jsonl.zst` | `sshtest_results/` | 53 policies with an `sshTests` section: 23 accepted, 18 refused over their tests, 12 refused as written |
 | `ssh.jsonl.zst` | `ssh_results/` | 147 policies using `ssh`: 89 accepted, 58 rejected with an error message |
 | `ssh-forwarding.jsonl.zst` | `ssh_results/forwarding/` | 8 policies trying port-forwarding fields in `ssh`: 2 accepted, 6 rejected for a field that does not exist |
 
@@ -50,12 +51,16 @@ Fields of a capture:
 - `users`, `nodes`: the tailnet. A node's `approved_routes` is taken from
   what the control plane served for it, because the capture tool's own
   record of approvals is sometimes written before auto-approval settles.
-- `failures`: for a policy refused over its `tests`, the entries that
-  failed (`user` is the entry's `src`) and what Tailscale said of each.
+- `failures`: for a policy refused over its `tests` or `sshTests`, the
+  entries that failed (`user` is the entry's `src`) and what Tailscale
+  said of each. The addresses in a line about `sshTests` are stand-ins
+  Tailscale makes up, not those of any device.
 - `devices.<name>.packet_filter_rules`: the filter sent to that device.
 - `devices.<name>.peers`: the devices in its netmap.
 - `devices.<name>.ssh_rules`: in the `ssh` files, in place of the two
-  above, the SSH rules sent to that device. The address a `check` rule
+  above, the SSH rules sent to that device. The few in `sshtest.jsonl.zst`
+  were recorded in May 2026, before Tailscale began to spell out the
+  login name `0`, and are not compared. The address a `check` rule
   tells the device to ask is a placeholder.
 
 The `nodeAttrs` captures record something else about each device, and

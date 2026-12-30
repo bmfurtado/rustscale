@@ -66,7 +66,7 @@ impl PolicyNode {
     }
 
     /// The owning user of an untagged device.
-    fn owner(&self) -> Option<u64> {
+    pub(crate) fn owner(&self) -> Option<u64> {
         if self.is_tagged() { None } else { self.user }
     }
 
@@ -249,7 +249,7 @@ impl Policy {
             })
     }
 
-    fn user_id(&self, tailnet: Tailnet<'_>, name: &str) -> Option<u64> {
+    pub(crate) fn user_id(&self, tailnet: Tailnet<'_>, name: &str) -> Option<u64> {
         // A name that fits two users identifies neither.
         fn only<'a>(mut matches: impl Iterator<Item = &'a PolicyUser>) -> Option<Option<u64>> {
             let found = matches.next()?;

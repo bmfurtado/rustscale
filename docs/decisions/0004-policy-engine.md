@@ -53,20 +53,20 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   exception: it is validated and stored but approves nothing until nodes
   can advertise routes (#19), which cannot widen access.
 - **Node attributes go to the client as written, except those that
-  cannot work here.** (Proposed 2026-12-29, not yet discussed with the
-  maintainer.) An attribute in `nodeAttrs` is a name the client
-  interprets, such as `drive:share`; Tailscale hands out any name,
-  including ones it does not know, and so does this engine, as Headscale
-  does. Refused, by the rule above, are the ones that need a part of the
-  server that does not exist: `funnel` (Tailscale's ingress relays),
-  `https` (certificates for nodes, #107), `nextdns:` (rewriting resolvers
-  per node, #64) and `ipPool` (address pools). Refused too are names under `https://tailscale.com/cap/`:
-  those capabilities, such as file sharing, are the server's to give by
-  its own rules, and the core drops them from any engine's answer.
-  `disable-ipv4` is acted on by the core, which leaves the IPv4
-  address out of what the node and its peers are told. The alternative,
-  a fixed list of allowed names, would have to follow every client
-  release.
+  cannot work here.** (Accepted by the maintainer, 2026-12-30.) An
+  attribute in `nodeAttrs` is a name the client interprets, such as
+  `drive:share`; Tailscale hands out any name, including ones it does not
+  know, and so does this engine, as Headscale does. Refused, by the rule
+  above, are the ones that need a part of the server that does not exist:
+  `funnel` (Tailscale's ingress relays), `https` (certificates for nodes,
+  #107), `nextdns:` (rewriting resolvers per node, #64) and `ipPool`
+  (address pools). Refused too are names under
+  `https://tailscale.com/cap/`: those capabilities, such as file sharing,
+  are the server's to give by its own rules, and the core drops them from
+  any engine's answer. `disable-ipv4` is acted on by the core, which
+  leaves the IPv4 address out of what the node and its peers are told.
+  The alternative, a fixed list of allowed names, would have to follow
+  every client release.
 - **Fail closed at startup.** If the stored policy is not one this version
   can enforce, the server does not start. Upgrading must not turn a
   working policy into such a one: forms an earlier version accepted and
@@ -162,7 +162,7 @@ packet filter and peer list of every node. `Policy` in that crate is pure
 - **A policy that fails its `tests` is refused**, by `policy set` and
   `policy check`, with one line for every expectation that does not hold,
   in Tailscale's words. All 72 of Headscale's captures of Tailscale's
-  answers are replayed; the one that also has `sshTests` waits for SSH.
+  answers are replayed.
 - **Decided as Headscale decides them**: on the rules every device is
   offered, so `autogroup:self` and `via` access cannot be tested. An
   `accept` needs every source device to reach every destination device.
@@ -180,6 +180,19 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   fails; `policy set` is the judgement that counts.
 - `PolicyEngine::check` takes the tailnet (`Option<TailnetView>`, `None`
   away from a server) for this.
+- **`sshTests` is judged the same way and at the same moments**, on the
+  SSH rules each destination device would be sent: an `accept` needs
+  every source device to get in on every device a destination names, a
+  `deny` none of them on any, and a `check` every one through a rule
+  that asks for a check. All 53 of Headscale's captures of Tailscale's
+  answers are replayed; a failure names the same entries, users and
+  destinations in Tailscale's words, without the addresses Tailscale
+  puts in each line, which are stand-ins of its own. Three points no
+  capture settles: an autogroup is refused as a test's source, as
+  `tests` refuses it; a user without devices logs in nowhere, so an
+  `accept` for them fails; and an entry with the same user under
+  `accept` and `deny`, which Tailscale refuses without saying why, is
+  refused saying so.
 
 ## Changes to the plugin traits
 

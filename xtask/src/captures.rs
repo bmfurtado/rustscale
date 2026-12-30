@@ -33,6 +33,7 @@ const CATEGORIES: &[(&str, &str, Keep)] = &[
     ("nodeattrs_results", "nodeattrs", Keep::Capabilities),
     ("policytest_results", "policytest", Keep::Filters),
     ("routes_results", "routes", Keep::Filters),
+    ("sshtest_results", "sshtest", Keep::SshRules),
     ("ssh_results", "ssh", Keep::SshRules),
     ("ssh_results/forwarding", "ssh-forwarding", Keep::SshRules),
 ];

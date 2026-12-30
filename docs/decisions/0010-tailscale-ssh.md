@@ -69,7 +69,6 @@ local user, and the device's own SSH server applies them.
   policy that would not be enforced as written. The engine already works
   out their rules and matches the captures; what is missing is the
   server's answer when a device asks whether to let a session in.
-  `sshTests` is refused too (#50).
 
 ## Changes to the plugin traits
 

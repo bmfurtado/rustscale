@@ -14,6 +14,7 @@ mod compile;
 mod engine;
 mod model;
 mod ssh;
+mod ssh_tests;
 
 pub use checks::{FailedTest, TestsFailed};
 pub use compile::{Evaluation, PolicyNode, PolicyUser, Router, TagsRefused, Tailnet};
@@ -23,3 +24,4 @@ pub use model::{
     PolicyTest, ProtocolPorts,
 };
 pub use ssh::{CheckPeriod, Ssh};
+pub use ssh_tests::SshTest;

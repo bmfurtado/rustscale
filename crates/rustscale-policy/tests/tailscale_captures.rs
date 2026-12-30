@@ -449,75 +449,136 @@ fn grant_policies_tailscale_rejects_are_rejected_with_its_message() {
     check_against_known_gaps(refusal_failures("grant", 40), &[]);
 }
 
-/// Policy-test captures the engine is known to answer differently.
-const POLICY_TEST_GAPS: &[(&str, &str)] = &[(
-    "policytest-report-both-blocks",
-    "the ssh and sshTests sections are refused as unsupported",
-)];
-
-/// Every policy with a `tests` section must be accepted exactly when
-/// Tailscale accepted it, and a refusal must name the same entries with
-/// the same words.
-#[test]
-fn policy_tests_pass_and_fail_as_on_tailscale() {
-    let captures = load::<CapturedDevice>("policytest");
-    assert!(captures.len() >= 72);
-    let mut failures = BTreeMap::new();
-    for capture in &captures {
-        let want: Vec<(String, Vec<String>)> = capture
-            .failures
-            .iter()
-            .map(|failure| {
-                let errors = failure
-                    .errors
-                    .iter()
-                    .map(|error| {
+/// What Tailscale said of the entries of `tests` and `sshTests` that
+/// failed, without the label in front of each line and without the
+/// addresses, which are stand-ins of its own (`100.64.0.0`, `100.64.0.1`,
+/// ...) and belong to no device.
+fn captured_failures<D>(capture: &Capture<D>) -> Vec<(String, Vec<String>)> {
+    fn without_addresses(line: &str) -> String {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some((before, after)) = rest.split_once(" at \"") {
+            out.push_str(before);
+            rest = after.split_once('"').map_or("", |(_, rest)| rest);
+        }
+        out + rest
+    }
+    capture
+        .failures
+        .iter()
+        .map(|failure| {
+            let errors = failure
+                .errors
+                .iter()
+                .map(|error| {
+                    if let Some(line) = error.strip_prefix("[ssh test error]: ") {
+                        without_addresses(line)
+                    } else {
                         error
                             .strip_prefix("[acl test error]: ")
                             .unwrap_or(error)
                             .to_owned()
-                    })
-                    .collect();
-                (failure.user.clone(), errors)
-            })
-            .collect();
-        assert_eq!(
-            capture.accepted,
-            want.is_empty(),
-            "{}: a refusal lists what failed",
+                    }
+                })
+                .collect();
+            (failure.user.clone(), errors)
+        })
+        .collect()
+}
+
+/// Replays captures of policies with `tests` or `sshTests`: each must be
+/// accepted exactly when Tailscale accepted it, a policy refused as
+/// written must be refused with Tailscale's message, and one refused
+/// over its tests must name the same entries with the same words.
+fn test_failures<D: DeserializeOwned>(category: &str, at_least: usize) -> BTreeMap<String, String> {
+    let captures = load::<D>(category);
+    assert!(captures.len() >= at_least);
+    let mut failures = BTreeMap::new();
+    let (mut passed, mut failed, mut refused) = (0, 0, 0);
+    for capture in &captures {
+        let want = captured_failures(capture);
+        let over_tests = capture.error.as_deref() == Some("test(s) failed");
+        assert!(
+            want.is_empty() || over_tests,
+            "{}: only a refusal over tests lists what failed",
             capture.test_id
         );
         let policy = match Policy::parse(&capture.policy) {
             Ok(policy) => policy,
             Err(e) => {
-                failures.insert(capture.test_id.clone(), format!("rejected: {e}"));
+                refused += 1;
+                if over_tests || capture.error != Some(e.to_string()) {
+                    failures.insert(
+                        capture.test_id.clone(),
+                        format!(
+                            "\n  tailscale: {:?}\n  engine:    rejected: {e}",
+                            capture.error
+                        ),
+                    );
+                }
                 continue;
             }
         };
         let (users, nodes, _) = tailnet(capture);
-        let got = match policy.run_tests(Tailnet {
+        let got = match policy.run_all_tests(Tailnet {
             users: &users,
             nodes: &nodes,
         }) {
-            Ok(()) => Vec::new(),
-            Err(failed) => {
-                assert!(failed.to_string().starts_with("test(s) failed"));
-                assert_eq!(capture.error.as_deref(), Some("test(s) failed"));
-                failed
-                    .0
-                    .into_iter()
-                    .map(|test| (test.src, test.errors))
-                    .collect()
+            Ok(()) => {
+                passed += 1;
+                None
+            }
+            Err(tests) => {
+                failed += 1;
+                assert!(tests.to_string().starts_with("test(s) failed"));
+                Some(
+                    tests
+                        .0
+                        .into_iter()
+                        .map(|test| (test.src, test.errors))
+                        .collect::<Vec<_>>(),
+                )
             }
         };
-        if got != want {
+        let differs = match &got {
+            None => !capture.accepted,
+            // Tailscale refuses some policies over their tests without
+            // saying which entry failed.
+            Some(got) => !over_tests || (!want.is_empty() && *got != want),
+        };
+        if differs {
             failures.insert(
                 capture.test_id.clone(),
-                format!("\n  tailscale: {want:?}\n  engine:    {got:?}"),
+                format!(
+                    "\n  tailscale: {:?} {want:?}\n  engine:    {got:?}",
+                    capture.error
+                ),
             );
         }
     }
-    check_against_known_gaps(failures, POLICY_TEST_GAPS);
+    // Each kind of answer is in the captures, so each is compared.
+    assert!(passed > 0 && failed > 0, "{passed} passed, {failed} failed");
+    println!("{category}: {passed} passed, {failed} failed their tests, {refused} refused");
+    failures
+}
+
+/// Policy-test captures the engine is known to answer differently.
+const POLICY_TEST_GAPS: &[(&str, &str)] = &[];
+
+#[test]
+fn policy_tests_pass_and_fail_as_on_tailscale() {
+    check_against_known_gaps(
+        test_failures::<CapturedDevice>("policytest", 72),
+        POLICY_TEST_GAPS,
+    );
+}
+
+/// `sshTests` captures the engine is known to answer differently.
+const SSH_TEST_GAPS: &[(&str, &str)] = &[];
+
+#[test]
+fn ssh_tests_pass_and_fail_as_on_tailscale() {
+    check_against_known_gaps(test_failures::<SshDevice>("sshtest", 53), SSH_TEST_GAPS);
 }
 
 /// Route captures the engine is known to answer differently.
