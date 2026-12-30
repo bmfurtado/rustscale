@@ -14,11 +14,73 @@
 use std::process::Command;
 use std::sync::OnceLock;
 
-use axum::http::StatusCode;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use serde_json::{Map, Value, json};
+use tower::ServiceExt;
 
-use super::tests::{call, join, key_request, state, token};
+use super::tests::{join, key_request, state, token};
 use crate::router;
+
+/// An answer's body: `None` for an empty one, which is not the same as
+/// a body saying `null`.
+struct Answered(Option<Value>);
+
+impl std::ops::Deref for Answered {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        self.0.as_ref().unwrap_or(&Value::Null)
+    }
+}
+
+impl std::fmt::Display for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(body) => body.fmt(f),
+            None => f.write_str("no body"),
+        }
+    }
+}
+
+/// Send a request and give the answer's status and body. A body that
+/// is there has to be JSON.
+async fn call(
+    app: &Router,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Answered) {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(json) => {
+            request = request.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let res = app
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    if bytes.is_empty() {
+        return (status, Answered(None));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("{method} {path} answered {status} with {text:?}: {e}"));
+    (status, Answered(Some(json)))
+}
 
 const SCHEMA_URL: &str = "https://api.tailscale.com/api/v2?outputOpenapiSchema=true";
 
@@ -126,9 +188,13 @@ fn check_request(path: &str, method: &str, body: &Value) {
 /// Hold an answer against the schema: a success must be one the
 /// operation declares, with a body of the declared shape (or none where
 /// none is declared), and a refusal must be Tailscale's error object.
-fn check_answer(path: &str, method: &str, status: StatusCode, body: &Value) {
+fn check_answer(path: &str, method: &str, status: StatusCode, answered: &Answered) {
     let responses = &operation(path, method)["responses"];
+    let body = &answered.0;
     if !status.is_success() {
+        let body = body
+            .as_ref()
+            .unwrap_or_else(|| panic!("{method} {path} answered {status} with no body"));
         let found = problems("/components/schemas/Error", body);
         assert!(
             found.is_empty(),
@@ -143,11 +209,14 @@ fn check_answer(path: &str, method: &str, status: StatusCode, body: &Value) {
     );
     if declared["content"]["application/json"]["schema"].is_null() {
         assert!(
-            body.is_null(),
-            "{method} {path} answers {status} with no body on Tailscale, here with {body}"
+            body.is_none(),
+            "{method} {path} answers {status} with no body on Tailscale, here with {answered}"
         );
         return;
     }
+    let body = body
+        .as_ref()
+        .unwrap_or_else(|| panic!("{method} {path} answered {status} with no body"));
     let pointer = format!(
         "/paths/{}/{}/responses/{}/content/application~1json/schema",
         escaped(path),

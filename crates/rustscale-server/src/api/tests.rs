@@ -105,7 +105,7 @@ pub(super) async fn token(state: &AppState, scopes: &[&str], tags: &[&str]) -> S
     answer.body["access_token"].as_str().unwrap().to_owned()
 }
 
-pub(super) async fn call(
+async fn call(
     app: &Router,
     token: Option<&str>,
     method: &str,
