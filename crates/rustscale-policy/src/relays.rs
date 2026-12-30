@@ -77,6 +77,15 @@ impl Relays {
             by_id.push((id, region));
         }
         by_id.sort_by_key(|(id, _)| *id);
+        // "900" and "0900" name one region. Tailscale would take
+        // whichever is written last; here it is said rather than
+        // guessed.
+        if let Some(pair) = by_id.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return invalid(format!(
+                "derpMap.Regions names region {} more than once",
+                pair[0].0
+            ));
+        }
         for (id, region) in by_id {
             if region.is_null() {
                 // Removing a region that cannot exist removes nothing.
@@ -495,6 +504,19 @@ mod tests {
             rejected(r#"{"OmitDefaultRegions": true, "Regions": {"1": null}}"#),
             "OmitDefaultRegions specified but no custom DERP regions specified"
         );
+        // One region under two spellings of its id is neither both
+        // regions nor a guess at which one was meant.
+        for twice in [
+            format!(r#"{{"Regions": {{{OWN}, "0900": null}}}}"#),
+            format!(r#"{{"Regions": {{{OWN}, "+900": {{"RegionID": 900}}}}}}"#),
+            r#"{"Regions": {"1": null, "01": null}}"#.to_owned(),
+        ] {
+            assert!(
+                rejected(&twice).ends_with("more than once"),
+                "{twice}: {}",
+                rejected(&twice)
+            );
+        }
         for name in ["HostName", "CertName"] {
             for host in ["tailscale.com", "derp1.tailscale.com"] {
                 let node = format!(r#"{{"RegionID": 900, "{name}": "{host}"}}"#);
