@@ -72,6 +72,9 @@ struct CapturedDevice {
     /// captures about `nodeAttrs`.
     #[serde(default)]
     capabilities: BTreeSet<String>,
+    /// The device's own addresses, recorded with its capabilities.
+    #[serde(default)]
+    addresses: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -808,7 +811,8 @@ const NOT_FROM_NODE_ATTRS: &[&str] = &[
 
 const FUNNEL: &str = "Funnel needs Tailscale's ingress relays; the attribute is refused";
 const IP_POOL: &str = "addresses are not handed out from pools; ipPool is refused";
-const ROLES: &str = "autogroup:admin and autogroup:owner need user roles (#30)";
+const ROLES: &str =
+    "Tailscale counts the Owner among autogroup:admin; here it is the users with that role (#111)";
 const NEXTDNS: &str = "nextdns: attributes are refused until resolvers can be rewritten (#64)";
 
 /// Captures filed with the `nodeAttrs` ones that are about the policy's
@@ -834,7 +838,6 @@ const NODE_ATTR_GAPS: &[(&str, &str)] = &[
     ("nodeattrs-ippool-g2-group", IP_POOL),
     ("nodeattrs-ippool-g3-mixed", IP_POOL),
     ("nodeattrs-target-a10-autogroup-admin", ROLES),
-    ("nodeattrs-target-a11-autogroup-owner", ROLES),
     ("nodeattrs-merge-b5-multiple-nextdns", NEXTDNS),
     ("nodeattrs-nextdns-d1-profile", NEXTDNS),
     ("nodeattrs-nextdns-d2-no-device-info", NEXTDNS),
@@ -864,7 +867,15 @@ fn node_attributes_match_tailscale() {
                 continue;
             }
         };
-        let (users, nodes, ids) = tailnet(capture);
+        let (mut users, nodes, ids) = tailnet(capture);
+        // The roles the three users held in the tailnet the captures
+        // were taken in, as the captures of role targets show them.
+        for user in &mut users {
+            user.role = match user.name.as_str() {
+                "odin" => rustscale_types::Role::Owner,
+                _ => rustscale_types::Role::Admin,
+            };
+        }
         let evaluation = policy.evaluate(Tailnet {
             users: &users,
             nodes: &nodes,
@@ -885,6 +896,22 @@ fn node_attributes_match_tailscale() {
                 failures
                     .entry(capture.test_id.clone())
                     .or_insert_with(|| format!("{name}:\n   want {want:?}\n    got {got:?}"));
+            }
+            // Tailscale leaves the IPv4 address out of what a device
+            // with `disable-ipv4` is told of itself, which is what the
+            // core does with the attribute.
+            let has_ipv4 = device
+                .addresses
+                .iter()
+                .any(|address| !address.contains(':'));
+            if has_ipv4
+                == got
+                    .iter()
+                    .any(|attribute| attribute.as_str() == "disable-ipv4")
+            {
+                failures
+                    .entry(capture.test_id.clone())
+                    .or_insert_with(|| format!("{name}: addresses {:?}", device.addresses));
             }
         }
     }
