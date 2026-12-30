@@ -199,6 +199,13 @@ pub struct OidcConfig {
     /// Only admit members of at least one of these groups.
     #[serde(default)]
     pub allowed_groups: Vec<String>,
+    /// Give users a role by their groups at the provider, at every
+    /// login: `admin = ["netops"]`. A user in the groups of several
+    /// roles gets the highest (owner first, as `users set-role` lists
+    /// them); one in none of them becomes a member. Left out, roles are
+    /// set only with `users set-role`.
+    #[serde(default)]
+    pub role_groups: BTreeMap<rustscale_types::Role, Vec<String>>,
     /// Use an email only if the provider reports it as verified.
     #[serde(default = "yes")]
     pub require_verified_email: bool,
@@ -904,6 +911,7 @@ mod tests {
             allowed_groups = ["vpn"]
             require_verified_email = false
             use_expiry_from_token = true
+            role_groups = { network-admin = ["netops"], owner = ["founders", "board"] }
             [oidc.extra_params]
             domain_hint = "example.com"
             "#,
@@ -912,6 +920,23 @@ mod tests {
         .oidc
         .unwrap();
         assert_eq!(full.allowed_groups, ["vpn"]);
+        // Kept highest role first, whatever order the file has them in.
+        let roles: Vec<_> = full.role_groups.iter().collect();
+        assert_eq!(
+            roles[0],
+            (
+                &rustscale_types::Role::Owner,
+                &vec!["founders".into(), "board".into()]
+            )
+        );
+        assert_eq!(
+            roles[1],
+            (&rustscale_types::Role::NetworkAdmin, &vec!["netops".into()])
+        );
+        assert!(oidc.role_groups.is_empty());
+        let unknown = "server_url = \"x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\n\
+                       role_groups = { root = [\"wheel\"] }";
+        assert!(Config::from_toml(unknown).is_err());
         assert_eq!(full.extra_params["domain_hint"], "example.com");
         assert!(!full.require_verified_email && full.use_expiry_from_token);
         assert!(full.read_client_secret().is_err());

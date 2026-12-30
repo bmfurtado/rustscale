@@ -98,6 +98,7 @@ fn identity(sub: &str, name: &str) -> Identity {
             profile_pic_url: None,
         },
         key_expiry: None,
+        role: None,
     }
 }
 
@@ -2464,6 +2465,46 @@ async fn nodes_missing_an_address_are_given_the_next_free_one() {
         let peer = &map.peers.iter().find(|(n, _)| n.id == b.id).unwrap().0;
         assert_eq!((peer.ipv4, peer.ipv6), (b.ipv4, b.ipv6));
         assert!(net.backfill_addresses().await.unwrap().is_empty());
+    }
+}
+
+/// Where the identity provider decides roles, each login sets the role
+/// in the transaction that admits the node; where it does not, a login
+/// leaves the role an administrator set.
+#[tokio::test]
+async fn a_login_sets_the_role_the_provider_gives_and_otherwise_keeps_it() {
+    for store in both_stores() {
+        let net = Tailnet::new(Plugins::with_store(Arc::clone(&store)));
+        let role = async || store.list_users().await.unwrap()[0].role;
+        let log_in = async |node_key: u8, role: Option<Role>| {
+            let id = pending(net.register(input(1, node_key, None)).await.unwrap());
+            let identity = Identity {
+                role,
+                ..identity("sub-1", "alice")
+            };
+            let (_, user) = net
+                .complete_registration(&id, Approval::Login(identity))
+                .await
+                .unwrap();
+            user
+        };
+
+        // A first login without a word on the role: a member.
+        assert_eq!(log_in(1, None).await.role, Role::Member);
+        // The provider's word is stored, and the answer to the client
+        // already carries it.
+        assert_eq!(log_in(2, Some(Role::Admin)).await.role, Role::Admin);
+        assert_eq!(role().await, Role::Admin);
+        // No word: what is stored stays, as it does for a role set by hand.
+        assert_eq!(log_in(3, None).await.role, Role::Admin);
+        let user = store.list_users().await.unwrap()[0].id;
+        net.set_user_role(user, Role::Auditor).await.unwrap();
+        assert_eq!(log_in(4, None).await.role, Role::Auditor);
+        // The provider's word replaces a role set by hand, and takes a
+        // role away by saying member.
+        assert_eq!(log_in(5, Some(Role::Member)).await.role, Role::Member);
+        assert_eq!(role().await, Role::Member);
+        assert_eq!(store.list_users().await.unwrap().len(), 1);
     }
 }
 

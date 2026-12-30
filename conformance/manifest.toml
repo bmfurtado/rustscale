@@ -187,6 +187,19 @@ tests = [
 ]
 
 [[feature]]
+id = "auth.oidc.role-groups"
+area = "auth"
+source = "rustscale"
+description = "Roles from the identity provider's groups at each login (`[oidc] role_groups`)"
+status = "implemented"
+tests = [
+    "rustscale-server::groups_at_the_provider_give_roles_the_policy_follows",
+    "rustscale-auth-oidc::groups_give_roles_only_where_the_administrator_said_which",
+    "rustscale-core::a_login_sets_the_role_the_provider_gives_and_otherwise_keeps_it",
+    "rustscale-server::oidc_section_parses_with_defaults_and_hides_its_secret",
+]
+
+[[feature]]
 id = "cli.users.set-role"
 area = "users"
 source = "tailscale-api"

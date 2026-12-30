@@ -1,6 +1,6 @@
 # 0011: User roles, and keys that remember who made them
 
-Status: proposed (2026-12-29)
+Status: accepted (2026-12-30)
 
 ## Decision
 
@@ -18,9 +18,10 @@ every pre-auth key a creator, and checks tags against the creator.
   it can do what `auditor` can. A new user is a `member`.
 - **The admin socket is the root of authority, not a user.** Whoever can
   open the socket can already replace the policy and the database, so the
-  socket acts with the rights of an Owner and is the only place roles are
-  changed until the API v2 exists: `rustscale users set-role <user>
-  <role>`, and `users list` shows the role.
+  socket acts with the rights of an Owner. Until the API v2 exists roles
+  are changed there, with `rustscale users set-role <user> <role>`, or
+  by the identity provider's groups where the configuration says so
+  (below); `users list` shows the role.
 - **The first Owner is made on the socket; nobody becomes one by logging
   in first.** Promoting the first provider login is convenient and is a
   race anyone who can reach the login page may win. A server with no
@@ -29,12 +30,30 @@ every pre-auth key a creator, and checks tags against the creator.
   a transfer procedure, because the Owner is the account holder and the
   last resort. Here the socket is the last resort, so the rule would only
   add a way to be stuck. To the API v2 an Owner is still an `owner`.
-- **Roles are kept by rustscale and not read from the identity
-  provider.** A login refreshes name, e-mail and picture and leaves the
-  role alone. Mapping a claim or a provider group to a role would make
-  the provider the authority over who administers the tailnet, re-decided
-  at every login and in conflict with `set-role`; it can be added later
-  as an explicit option without changing what is stored.
+- **The identity provider's groups give roles only where the
+  configuration says which.** `[oidc] role_groups = { admin =
+  ["netops"] }` names, per role, the provider groups that give it.
+  Without it a login refreshes name, e-mail and picture and leaves the
+  role alone. With it the provider is the authority over the roles of
+  the users it logs in, which is what an administrator who writes the
+  mapping is asking for:
+  - Every login sets the role, in the transaction that admits the node.
+    A user in the groups of several roles gets the highest in Tailscale's
+    order, Owner first. A user in none of them becomes a `member`, so
+    leaving a group takes the role away.
+  - `users set-role` still works for such a user and lasts until their
+    next login. Refusing it would leave no way to act at once on someone
+    whose group membership is about to change.
+  - A role follows the groups when the user next logs in, not when the
+    group changes at the provider: there is nothing to ask the provider
+    in between. Node key expiry bounds how long that is, and `set-role`
+    is the way to act sooner.
+  - The groups are the `groups` claim the `allowed_groups` list already
+    reads, from the verified ID token or from userinfo about the same
+    subject, compared exactly. Nothing a user can type at the provider
+    counts unless the provider puts it in that claim.
+  - Local users and the socket are untouched: the first-Owner rule above
+    stands unless the mapping names a group for `owner`.
 - **Role autogroups name exactly the holders of that role.**
   `autogroup:owner`, `autogroup:admin`, `autogroup:network-admin`,
   `autogroup:it-admin`, `autogroup:billing-admin` and `autogroup:auditor`

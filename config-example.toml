@@ -123,6 +123,11 @@ inactivity_timeout = "30m"
 # allowed_domains = ["example.com"]
 # allowed_users = ["alice@example.com"]
 # allowed_groups = ["vpn-users"]        # needs a scope that returns groups
+# # Roles by group, set at every login; a user in none of these groups
+# # becomes a member, whatever `users set-role` said. Leave out to set
+# # roles only with `users set-role`. Roles: owner, admin, network-admin,
+# # it-admin, billing-admin, auditor.
+# role_groups = { admin = ["netops"], auditor = ["security"] }
 # # Set to false to accept emails the provider does not mark as verified.
 # # The policy and peers then know users by addresses nobody checked.
 # require_verified_email = true

@@ -213,6 +213,7 @@ async fn oidc_login(
         allowed_domains: oidc.allowed_domains.clone(),
         allowed_users: oidc.allowed_users.clone(),
         allowed_groups: oidc.allowed_groups.clone(),
+        role_groups: oidc.role_groups.clone(),
         require_verified_email: oidc.require_verified_email,
         use_expiry_from_token: oidc.use_expiry_from_token,
     };
@@ -1770,6 +1771,7 @@ mod tests {
                 profile_pic_url: None,
             },
             key_expiry: None,
+            role: None,
         };
         let login = rustscale_core::Approval::Login(identity);
         let tailnet = &state.tailnet;

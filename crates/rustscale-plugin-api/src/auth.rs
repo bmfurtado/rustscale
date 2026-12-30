@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::SystemTime;
 
-use rustscale_types::{Actor, MachineKey, NodeKey, UserId, UserProfile};
+use rustscale_types::{Actor, MachineKey, NodeKey, Role, UserId, UserProfile};
 
 use crate::{Ctx, PluginResult, StateCtx, async_trait};
 
@@ -131,6 +131,10 @@ pub struct Identity {
     /// When the node's key should expire, if the provider decides that
     /// (e.g. the lifetime of its token). `None` uses the server default.
     pub key_expiry: Option<SystemTime>,
+    /// The role this login gives the user, where the provider decides
+    /// roles. `None` leaves the user's role as it is: `member` for a
+    /// user seen for the first time.
+    pub role: Option<Role>,
 }
 
 /// Where to send the user's browser to log in.

@@ -41,8 +41,9 @@ pub struct User {
     pub email: Option<String>,
     pub profile_pic_url: Option<String>,
     /// What the user may administer, and which role autogroup of the
-    /// policy they are in. Set by an administrator, never by the
-    /// identity provider.
+    /// policy they are in. Set by an administrator, or at each login
+    /// from the identity provider's groups where the administrator
+    /// configured which groups give which role.
     #[serde(default)]
     pub role: Role,
 }

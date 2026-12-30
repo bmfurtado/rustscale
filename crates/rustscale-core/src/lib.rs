@@ -635,9 +635,10 @@ impl Tailnet {
         // In the transaction every admission runs in: a machine admitted
         // some other way since it asked has had its registration removed,
         // and none can be admitted between here and the commit below.
-        let (tx, node, user, done) = within(&ctx, async {
+        let (tx, node, user, done, role_changed) = within(&ctx, async {
             let tx = self.store().begin().await?;
             let state: &dyn Store = &*tx;
+            let mut role_changed = false;
             // Taken out first, so two completions cannot both admit a node.
             // If admitting fails the waiting client finds the registration
             // gone and is handed a new login URL.
@@ -649,6 +650,14 @@ impl Tailnet {
             let (user, key_expiry) = match approval {
                 Approval::Login(identity) => {
                     let user = state.upsert_provider_user(identity.profile).await?;
+                    // The provider's word on the role, where it has one,
+                    // replaces what was stored: in the same transaction,
+                    // so the node is never admitted under the old role.
+                    if let Some(role) = identity.role.filter(|role| *role != user.role) {
+                        state.set_user_role(user.id, role).await?;
+                        tracing::info!(user = user.id.0, from = %user.role, to = %role, "role changed at login");
+                        role_changed = true;
+                    }
                     (user.id, identity.key_expiry)
                 }
                 Approval::Admin(user) => {
@@ -671,10 +680,18 @@ impl Tailnet {
                 )
                 .await?;
             let user = user_of(state, &node).await?;
-            Ok((tx, node, user, done))
+            Ok((tx, node, user, done, role_changed))
         })
         .await?;
         commit_change(tx).await?;
+        if role_changed {
+            // The user's other nodes may now have routes approved for
+            // them. The login stands either way; a failure here leaves
+            // those routes to be approved when the nodes next report them.
+            if let Err(e) = self.approve_all_by_policy().await {
+                tracing::warn!(error = %e, "approving routes under the new role");
+            }
+        }
         self.announce(&node);
         let _ = done.send(Some(RegisterOutcome::Authorized {
             node: Box::new(node.clone()),

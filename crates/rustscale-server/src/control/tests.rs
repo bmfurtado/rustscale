@@ -870,6 +870,7 @@ fn alice() -> rustscale_plugin_api::Identity {
             profile_pic_url: Some("https://idp.example/alice.png".into()),
         },
         key_expiry: None,
+        role: None,
     }
 }
 

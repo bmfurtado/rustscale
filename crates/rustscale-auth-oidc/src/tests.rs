@@ -13,7 +13,7 @@ use axum::{Form, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ed25519_dalek::{Signer, SigningKey};
-use rustscale_types::{ProviderIdentity, UserProfile};
+use rustscale_types::{ProviderIdentity, Role, UserProfile};
 use serde_json::{Value, json};
 
 use super::*;
@@ -109,6 +109,7 @@ impl Idp {
             allowed_domains: vec![],
             allowed_users: vec![],
             allowed_groups: vec![],
+            role_groups: BTreeMap::new(),
             require_verified_email: true,
             use_expiry_from_token: false,
         }
@@ -557,6 +558,50 @@ async fn userinfo_extends_the_token_only_for_the_same_subject() {
 }
 
 #[tokio::test]
+async fn groups_give_roles_only_where_the_administrator_said_which() {
+    let idp = Idp::start().await;
+    let role = async |config: OidcConfig, tamper: Tamper| {
+        let oidc = OidcLogin::discover(config).await.unwrap();
+        identity(login(&oidc, &idp, "alice", tamper).await).role
+    };
+    let groups = |groups: &[&str]| claims(json!({"groups": groups}));
+
+    // Nothing configured: a login says nothing about the role, whatever
+    // the provider calls its groups.
+    assert_eq!(role(idp.config(), groups(&["admin", "owner"])).await, None);
+
+    let mut config = idp.config();
+    config.role_groups = BTreeMap::from([
+        (Role::Admin, vec!["netops".into(), "sre".into()]),
+        (Role::Owner, vec!["founders".into()]),
+        (Role::Auditor, vec!["security".into()]),
+    ]);
+    let role = async |tamper: Tamper| role(config.clone(), tamper).await;
+    assert_eq!(role(groups(&["staff", "sre"])).await, Some(Role::Admin));
+    // In the groups of several roles: the highest.
+    let several = ["security", "netops", "founders"];
+    assert_eq!(role(groups(&several)).await, Some(Role::Owner));
+    assert_eq!(role(groups(&["security", "sre"])).await, Some(Role::Admin));
+    // In none of them, or in no group at all: a member, said outright,
+    // so that leaving a group takes the role away.
+    assert_eq!(role(groups(&["staff"])).await, Some(Role::Member));
+    assert_eq!(role(Tamper::default()).await, Some(Role::Member));
+    // Group names are compared exactly, and a role's name is no group.
+    assert_eq!(
+        role(groups(&["Founders", "owner"])).await,
+        Some(Role::Member)
+    );
+
+    // Groups from userinfo count only when it is about the same user.
+    let from_userinfo = |sub: &str| Tamper {
+        userinfo: Some(json!({"sub": sub, "groups": ["founders"]})),
+        ..Tamper::default()
+    };
+    assert_eq!(role(from_userinfo("alice")).await, Some(Role::Owner));
+    assert_eq!(role(from_userinfo("root")).await, Some(Role::Member));
+}
+
+#[tokio::test]
 async fn an_unverified_email_from_userinfo_does_not_count_as_verified() {
     let idp = Idp::start().await;
     let mut config = idp.config();
@@ -719,6 +764,7 @@ mod claim_rules {
             allowed_domains: vec![],
             allowed_users: vec![],
             allowed_groups: vec![],
+            role_groups: BTreeMap::new(),
             require_verified_email: true,
             use_expiry_from_token: false,
         }
