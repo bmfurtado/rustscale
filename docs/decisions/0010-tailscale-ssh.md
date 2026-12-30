@@ -126,15 +126,48 @@ when the connection was held.
   when that node goes to another user, logs in again or has its key
   expired, so that expiring a node's key also ends what its user
   vouched for from it.
-- **An administrator can vouch for the person.** `rustscale ssh-checks
-  list`, `approve` and `deny` decide the connections that wait; the
-  person connecting is shown a link to a page that says which command to
-  ask for. By approving, the administrator says that the user the
-  connecting node belongs to is the person at its keyboard, which they
-  have to find out some other way. This is the only way for users the
-  administrator created, who have no provider to sign in at. Signing
-  in at the login provider, as on Tailscale, is not built yet (#49);
-  until it is, an administrator answers for those users too.
+- **A user of the login provider signs in again**, as on Tailscale. The
+  link sends their browser to the provider and back to a page that
+  shows the connection: from which device, to which, as which local
+  user. Only there, with a button, do they let it in or refuse it.
+  Signing in alone decides nothing, for the reason a device that asks
+  to join is confirmed (`0005`): the link may come from someone who got
+  hold of one of their devices and hopes for exactly that sign-in. Only
+  the user the connecting node belongs to can decide; anyone else who
+  signs in is told that the connection is not theirs and is shown
+  nothing about it. The provider's own rules on who may log in apply as
+  for any login.
+- **The provider is asked for a new sign-in** (the maintainer chose
+  this over accepting a session, 2026-12-30).
+  A check asks whether the person is at the keyboard now, and a session
+  the provider still has with their browser does not say so: whoever
+  holds the unlocked device would come back from the provider without
+  typing anything. So a login for a check asks the provider to have the
+  person sign in again (`prompt=login` and `max_age=0`, OpenID Connect
+  Core 3.1.2.1), whatever prompt the configuration asks for otherwise,
+  and the provider has to say when the person signed in (`auth_time`,
+  which `max_age` obliges it to send): a login is refused when that was
+  before it started, or when the provider does not say. Some providers
+  never say (Dex is one); for those the administrator sets
+  `require_auth_time = false` under `[oidc]`, and the provider is then
+  taken at its word. A device joining is not held to any of this.
+  Tailscale's documentation says the person signs in again and does
+  not say whether a session they already have is enough. Headscale
+  sends the same request as for a device joining
+  (`hscontrol/oidc.go` at `69349bdc`: the configured `extra_params`
+  only, and `auth_time` is not read), so there a session is enough. The
+  cost of asking: one more password entry per check period, and a
+  setting to get right for providers without `auth_time`, whose users
+  are otherwise refused and left to an administrator's approval. This
+  needs `InteractiveAuth::begin` to be told what a login is for
+  (`LoginPurpose`).
+- **An administrator vouches for everyone else.** `rustscale ssh-checks
+  list`, `approve` and `deny` decide the connections that wait. A user
+  the administrator created has no provider to sign in at; their link
+  leads to a page that says which command to ask for. By approving, the
+  administrator says that the user the connecting node belongs to is
+  the person at its keyboard, which they have to find out some other
+  way. The commands work for provider users too.
 - **Proofs are kept in the store**, so that a restart does not make
   everyone prove themselves again. Tailscale's service remembers a
   person's sign-in in the same way; Headscale keeps proofs in memory. A

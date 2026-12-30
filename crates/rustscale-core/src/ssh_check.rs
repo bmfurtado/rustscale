@@ -13,7 +13,9 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use rustscale_plugin_api::{PluginError, PluginResult, RegistrationId, SshCheckProof};
-use rustscale_types::{MachineKey, Node, NodeId, NodeKey, SshAction, SshRule, User, UserId};
+use rustscale_types::{
+    MachineKey, Node, NodeId, NodeKey, ProviderIdentity, SshAction, SshRule, User, UserId,
+};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -80,6 +82,16 @@ pub enum SshCheckRefusal {
     Replaced,
     /// Too many sign-ins are waiting.
     Busy,
+}
+
+/// What came of a person deciding a sign-in themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshCheckDecision {
+    Decided,
+    /// The sign-in is not waiting any more.
+    Gone,
+    /// The connection is from a node of another user.
+    NotTheirs,
 }
 
 /// A sign-in that is waiting, as shown to whoever is to complete it.
@@ -652,5 +664,27 @@ impl Tailnet {
             return Ok(false);
         }
         Ok(self.inner.ssh_checks.decide(id, allow))
+    }
+
+    /// Decide the sign-in `id` as the person a login provider says is
+    /// `identity`. Only the user the connecting node belongs to may: a
+    /// check asks for the person behind that node, and someone else
+    /// signing in proves nothing about them.
+    pub async fn decide_ssh_check_as(
+        &self,
+        id: &RegistrationId,
+        identity: &ProviderIdentity,
+        allow: bool,
+    ) -> CoreResult<SshCheckDecision> {
+        let Some(check) = self.pending_ssh_check(id).await? else {
+            return Ok(SshCheckDecision::Gone);
+        };
+        if check.user.provider.as_ref() != Some(identity) {
+            return Ok(SshCheckDecision::NotTheirs);
+        }
+        Ok(match self.inner.ssh_checks.decide(id, allow) {
+            true => SshCheckDecision::Decided,
+            false => SshCheckDecision::Gone,
+        })
     }
 }

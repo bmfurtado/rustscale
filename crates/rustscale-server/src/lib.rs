@@ -297,6 +297,7 @@ fn oidc_settings(
         allowed_groups: oidc.allowed_groups.clone(),
         role_groups: oidc.role_groups.clone(),
         require_verified_email: oidc.require_verified_email,
+        require_auth_time: oidc.require_auth_time,
         use_expiry_from_token: oidc.use_expiry_from_token,
     })
 }

@@ -463,6 +463,277 @@ fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_login
     assert_eq!(a.account().unwrap().0, "alice");
 }
 
+/// A login held under a check rule goes through once the owner of the
+/// connecting device has signed in at the provider and confirmed it.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_ssh_check_is_answered_by_signing_in_again_as_the_devices_owner() {
+    require_docker!();
+    // Dex does not say when a person signed in.
+    let s = setup("", "require_auth_time = false");
+    s.server
+        .set_policy(
+            r#"{
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+                "ssh": [{
+                    "action": "check", "src": ["autogroup:member"],
+                    "dst": ["autogroup:self"], "users": ["root"], "checkPeriod": "always",
+                }],
+            }"#,
+        )
+        .unwrap();
+    let laptop = TailscaleNode::start_with_ssh(&s.net, "laptop").unwrap();
+    let desk = TailscaleNode::start_with_ssh(&s.net, "desk").unwrap();
+    s.log_in(&laptop, "alice@example.com");
+    s.log_in(&desk, "alice@example.com");
+    desk.enable_ssh()
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
+    let wait = Duration::from_secs(30);
+    laptop.wait_for_peer_names(&["desk"], wait).unwrap();
+    let context = || {
+        format!(
+            "Server log:\n{}\ndesk log:\n{}",
+            s.server.logs(),
+            desk.container().logs()
+        )
+    };
+
+    // Log in as root on the desk. `decide` is handed the link the
+    // person is shown once the desk holds the connection.
+    let login = |decide: &dyn Fn(&str)| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let out = std::thread::scope(|scope| {
+                let login = scope
+                    .spawn(|| laptop.ssh_output("root", "desk", "whoami", Duration::from_secs(60)));
+                // The desk's SSH server may not be up yet, or not have
+                // its rules: then the login ends by itself and is tried
+                // again.
+                let id = loop {
+                    let listed = s.server.admin(&["ssh-checks", "list"]).unwrap();
+                    if let Some(check) = listed.as_array().and_then(|checks| checks.first()) {
+                        assert_eq!(check["user"], "alice@example.com", "{check}");
+                        break Some(check["id"].as_str().unwrap().to_owned());
+                    }
+                    if login.is_finished() {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                };
+                if let Some(id) = &id {
+                    decide(&format!("{}/ssh/check/{id}", s.server.login_server()));
+                }
+                (id, login.join().unwrap().unwrap())
+            });
+            match out {
+                (Some(id), out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                    assert!(stderr.contains(&id), "{stderr:?} does not show the link");
+                    break (
+                        out.status.success(),
+                        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                        stderr,
+                    );
+                }
+                (None, out) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the desk never asked about the connection: {out:?}\n{}",
+                        context()
+                    );
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    };
+    let answer = |page: &Page, browser: &Browser, decision: &str| {
+        let csrf = page.field("csrf").unwrap();
+        let done = browser
+            .post_form(&page.url, &[("csrf", &csrf), ("decision", decision)])
+            .unwrap();
+        assert_eq!(done.status, 200, "{}", done.body);
+    };
+
+    // Alice signs in again, is shown the connection, and lets it in.
+    let (success, stdout, stderr) = login(&|link| {
+        let browser = browser();
+        let page = s.sign_in(&browser, link, "alice@example.com");
+        assert_eq!(page.status, 200, "{}", page.body);
+        assert!(page.url.ends_with("/confirm"), "{}", page.url);
+        for shown in ["alice@example.com", "laptop", "desk", "root"] {
+            assert!(page.body.contains(shown), "{shown}: {}", page.body);
+        }
+        answer(&page, &browser, "allow");
+    });
+    assert!(success, "{stderr}\n{}", context());
+    assert_eq!(stdout, "root");
+
+    // Bob signing in for her connection decides nothing: he is told it
+    // is not his, and the connection keeps waiting until she refuses it.
+    let (success, stdout, stderr) = login(&|link| {
+        let page = s.sign_in(&browser(), link, "bob@example.com");
+        assert_eq!(page.status, 403, "{}", page.body);
+        assert!(!page.body.contains("laptop"), "{}", page.body);
+        let waiting = s.server.admin(&["ssh-checks", "list"]).unwrap();
+        assert_eq!(waiting.as_array().map(Vec::len), Some(1), "{waiting}");
+
+        let browser = browser();
+        let page = s.sign_in(&browser, link, "alice@example.com");
+        answer(&page, &browser, "refuse");
+    });
+    assert!(!success, "logged in as {stdout:?}\n{}", context());
+    assert!(
+        stderr.contains("The connection was not approved."),
+        "{stderr:?}"
+    );
+}
+
+/// A login held under a check rule is let in once the device's owner has
+/// signed in at the provider and confirmed, and turned away once it is
+/// refused, on each server. Headscale has no page to refuse on, so
+/// there the refusal is its administrator's.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_ssh_check_answered_at_the_provider_ends_as_on_headscale() {
+    require_docker!();
+    let policy = r#"{
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+        "ssh": [{
+            "action": "check", "src": ["autogroup:member"],
+            "dst": ["autogroup:self"], "users": ["root"], "checkPeriod": "always",
+        }],
+    }"#;
+    // Each login as root on the desk, by whether it is to be let in:
+    // whether it was held for an answer, and who it ran as if it went
+    // through.
+    type Outcomes = Vec<(bool, (bool, Option<String>))>;
+    let outcomes = |laptop: &TailscaleNode,
+                    desk: &TailscaleNode,
+                    decide: &dyn Fn(&str, bool),
+                    context: &dyn Fn() -> String|
+     -> Outcomes {
+        let wait = Duration::from_secs(30);
+        desk.enable_ssh()
+            .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+        laptop
+            .wait_for_peer_names(&["desk"], wait)
+            .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+        let mut seen = Vec::new();
+        for allow in [true, false] {
+            // The desk's SSH server may not be up yet, or not have its
+            // rules: then the login ends by itself, neither held nor
+            // let in, and is tried again.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let login = loop {
+                let login = laptop
+                    .ssh_held("root", "desk", "whoami", Duration::from_secs(60), &|link| {
+                        decide(link, allow)
+                    })
+                    .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+                if login.link.is_some() || login.success {
+                    break login;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the desk never held the login: {login:?}\n{}",
+                    context()
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            };
+            seen.push((
+                allow,
+                (
+                    login.link.is_some(),
+                    login.success.then(|| login.stdout.trim().to_owned()),
+                ),
+            ));
+        }
+        seen
+    };
+
+    let on_rustscale = {
+        // Dex does not say when a person signed in.
+        let s = setup("", "require_auth_time = false");
+        s.server.set_policy(policy).unwrap();
+        let laptop = TailscaleNode::start_with_ssh(&s.net, "laptop").unwrap();
+        let desk = TailscaleNode::start_with_ssh(&s.net, "desk").unwrap();
+        s.log_in(&laptop, "alice@example.com");
+        s.log_in(&desk, "alice@example.com");
+        outcomes(
+            &laptop,
+            &desk,
+            &|link, allow| {
+                let browser = browser();
+                let page = s.sign_in(&browser, link, "alice@example.com");
+                assert_eq!(page.status, 200, "{}", page.body);
+                let csrf = page.field("csrf").unwrap();
+                let decision = if allow { "allow" } else { "refuse" };
+                let done = browser
+                    .post_form(&page.url, &[("csrf", &csrf), ("decision", decision)])
+                    .unwrap();
+                assert_eq!(done.status, 200, "{}", done.body);
+            },
+            &|| format!("Server log:\n{}", s.server.logs()),
+        )
+    };
+
+    let on_headscale = {
+        let net = Network::create().unwrap();
+        let port = Headscale::oidc_port().unwrap();
+        let dex = Dex::start(&net, Dex::ALIAS, &Headscale::oidc_callback(port)).unwrap();
+        let hs = Headscale::start_with_oidc_and_policy(&net, port, &dex, Some(policy)).unwrap();
+        let browser = || Browser::new(&[Headscale::ALIAS, Dex::ALIAS]).unwrap();
+        let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+        let desk = TailscaleNode::start_with_ssh(&net, "desk").unwrap();
+        for node in [&laptop, &desk] {
+            let url = node
+                .start_login(&hs.login_server(), Duration::from_secs(30))
+                .unwrap();
+            let browser = browser();
+            let page = dex.log_in(&browser, &url, "alice@example.com").unwrap();
+            let done = hs.confirm_device(&browser, &page).unwrap();
+            assert_eq!(done.status, 200, "{}", done.body);
+            node.wait_running(Duration::from_secs(60))
+                .unwrap_or_else(|e| panic!("{e}\n{}", hs.logs()));
+        }
+        outcomes(
+            &laptop,
+            &desk,
+            &|link, allow| {
+                if !allow {
+                    hs.decide_auth(link, false)
+                        .unwrap_or_else(|e| panic!("{e}\n{}", hs.logs()));
+                    return;
+                }
+                let browser = browser();
+                let page = dex
+                    .log_in(&browser, link, "alice@example.com")
+                    .unwrap_or_else(|e| panic!("{e:#}\n{}", hs.logs()));
+                // Headscale's release takes the sign-in itself as the
+                // answer; later versions ask on a page first.
+                let done = if page.url.contains("/register/confirm/") {
+                    hs.confirm_device(&browser, &page)
+                        .unwrap_or_else(|e| panic!("{e:#}\n{}", hs.logs()))
+                } else {
+                    page
+                };
+                assert_eq!(done.status, 200, "{}\n{}", done.body, hs.logs());
+            },
+            &|| format!("Headscale log:\n{}", hs.logs()),
+        )
+    };
+
+    assert_eq!(on_rustscale, on_headscale);
+    // And what both did is what the policy says.
+    assert_eq!(
+        on_rustscale,
+        [
+            (true, (true, Some("root".to_owned()))),
+            (false, (true, None)),
+        ]
+    );
+}
+
 /// What a client reports about itself after an OIDC login, in a form
 /// that can be compared between control servers.
 fn observed(node: &TailscaleNode) -> serde_json::Value {

@@ -221,6 +221,12 @@ pub struct OidcConfig {
     /// Use an email only if the provider reports it as verified.
     #[serde(default = "yes")]
     pub require_verified_email: bool,
+    /// For an SSH `check` rule the provider is asked to have the person
+    /// sign in again, and has to say when they did (`auth_time`). Set
+    /// to false only for a provider that does not send it; whether the
+    /// person really signed in again is then the provider's word.
+    #[serde(default = "default_true")]
+    pub require_auth_time: bool,
     /// Expire a node when the ID token of its login expires, instead of
     /// after `node.expiry`.
     #[serde(default)]
@@ -1171,6 +1177,7 @@ mod tests {
         let oidc = cfg.oidc.clone().unwrap();
         assert_eq!(oidc.scope, ["openid", "profile", "email"]);
         assert!(oidc.require_verified_email && !oidc.use_expiry_from_token);
+        assert!(oidc.require_auth_time);
         assert!(oidc.only_start_if_oidc_is_available);
         assert!(oidc.allowed_domains.is_empty() && oidc.allowed_groups.is_empty());
         assert_eq!(oidc.read_client_secret().unwrap(), "hunter2-secret");
@@ -1188,6 +1195,7 @@ mod tests {
             allowed_users = ["alice@example.com"]
             allowed_groups = ["vpn"]
             require_verified_email = false
+            require_auth_time = false
             use_expiry_from_token = true
             role_groups = { network-admin = ["netops"], owner = ["founders", "board"] }
             [oidc.extra_params]
@@ -1217,6 +1225,7 @@ mod tests {
         assert!(Config::from_toml(unknown).is_err());
         assert_eq!(full.extra_params["domain_hint"], "example.com");
         assert!(!full.require_verified_email && full.use_expiry_from_token);
+        assert!(!full.require_auth_time);
         assert!(full.read_client_secret().is_err());
 
         let typo =

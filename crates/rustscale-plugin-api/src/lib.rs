@@ -35,7 +35,7 @@ pub use async_trait::async_trait;
 
 pub use auth::{
     AuthDecision, AuthProvider, Grant, Identity, InteractiveAuth, LoginCallback, LoginOutcome,
-    LoginStart, RegistrationId, RegistrationRequest,
+    LoginPurpose, LoginStart, RegistrationId, RegistrationRequest,
 };
 pub use context::{Ctx, RequestId, StateCtx};
 pub use derp::{DerpSource, StaticDerpSource};
