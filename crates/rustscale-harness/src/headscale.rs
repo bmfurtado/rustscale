@@ -184,6 +184,28 @@ impl Headscale {
         Self::run(net, port, PLAIN_DNS, &oidc, &["-p", &publish], None)
     }
 
+    /// A port for [`start_with_oidc`](Self::start_with_oidc): free on
+    /// this machine, and below the range the kernel takes source ports
+    /// from. Headscale connects to the provider before it listens, and
+    /// inside its container such a connection can be given the very
+    /// port it is about to listen on, which then fails with "address
+    /// already in use".
+    pub fn oidc_port() -> anyhow::Result<u16> {
+        use std::hash::{BuildHasher, Hasher};
+        const RANGE: std::ops::Range<u16> = 20000..30000;
+        let random = std::collections::hash_map::RandomState::new();
+        for attempt in 0..100u64 {
+            let mut hasher = random.build_hasher();
+            hasher.write_u64(attempt);
+            let span = u64::from(RANGE.end - RANGE.start);
+            let port = RANGE.start + u16::try_from(hasher.finish() % span)?;
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return Ok(port);
+            }
+        }
+        bail!("no free port between {} and {}", RANGE.start, RANGE.end)
+    }
+
     /// The redirect URI of a Headscale started on `port`.
     pub fn oidc_callback(port: u16) -> String {
         format!("http://{}:{port}/oidc/callback", Self::ALIAS)
