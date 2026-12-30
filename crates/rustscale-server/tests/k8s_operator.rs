@@ -99,7 +99,7 @@ fn node_named(server: &RustscaleProcess, hostname: &str) -> Option<Value> {
 /// another key for a Service that asks to be exposed, and deletes the
 /// proxy's device when the Service goes.
 #[test]
-#[ignore = "needs docker, kind, kubectl and helm; run in the integration CI job"]
+#[ignore = "needs docker, kind, kubectl and helm; run in the kubernetes operator CI job"]
 fn tailscales_kubernetes_operator_exposes_a_service_on_the_tailnet() {
     require_docker!();
     let cluster = KindCluster::create().unwrap();
