@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
-use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId};
+use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId, is_exit_route};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
@@ -27,11 +27,17 @@ pub const CAP_SSH: &str = "https://tailscale.com/cap/ssh";
 /// Lets a node's SSH server honour a rule's `acceptEnv`.
 pub const CAP_SSH_ENV_VARS: &str = "ssh-env-vars";
 
+/// Marks a peer as an exit node the client may pick by itself: what
+/// `tailscale exit-node suggest` chooses among, and without which Apple
+/// clients show no list of exit nodes.
+pub const CAP_SUGGEST_EXIT_NODE: &str = "suggest-exit-node";
+
 /// A node's view of the tailnet at one moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetMap {
     pub node: Node,
-    pub user: User,
+    /// The user the node belongs to, if it has one; see [`Node::user`].
+    pub user: Option<User>,
     /// Peers this node may see, each with whether it is currently online.
     pub peers: Vec<(Node, bool)>,
     /// Every user owning this node or one of its peers.
@@ -60,6 +66,9 @@ pub struct NetMap {
     /// peers, by Tailscale's capability name (`tailcfg.NodeCapMap`). Each
     /// comes with a list of values, empty for most.
     pub capabilities: BTreeMap<String, Vec<serde_json::Value>>,
+    /// The few capabilities a client reads from a peer rather than from
+    /// itself, for the peers that have any.
+    pub peer_capabilities: BTreeMap<NodeId, BTreeMap<String, Vec<serde_json::Value>>>,
 }
 
 impl NetMap {
@@ -172,8 +181,8 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
 
     let mut user_ids: Vec<_> = peers
         .iter()
-        .map(|(n, _)| n.user)
-        .chain([node.user])
+        .filter_map(|(n, _)| n.user)
+        .chain(node.user)
         .collect();
     user_ids.sort();
     user_ids.dedup();
@@ -182,8 +191,12 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .filter(|u| user_ids.contains(&u.id))
         .cloned()
         .collect();
-    let Some(user) = users.iter().find(|u| u.id == node.user).cloned() else {
-        return Ok(None);
+    let user = match node.user {
+        Some(id) => match users.iter().find(|u| u.id == id) {
+            Some(user) => Some(user.clone()),
+            None => return Ok(None),
+        },
+        None => None,
     };
     let login_names = users
         .iter()
@@ -207,6 +220,16 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     for attribute in from_policy.filter(|name| !name.starts_with(SERVER_CAPABILITIES)) {
         capabilities.entry(attribute.clone()).or_default();
     }
+    // Every exit node this node is offered is one its client may
+    // suggest, as on Tailscale's service.
+    let peer_capabilities = serving
+        .iter()
+        .filter(|(peer, routes)| **peer != id && routes.iter().any(is_exit_route))
+        .map(|(peer, _)| {
+            let suggest = (CAP_SUGGEST_EXIT_NODE.to_owned(), Vec::new());
+            (*peer, BTreeMap::from([suggest]))
+        })
+        .collect();
     let dns = DnsConfig::for_node(
         config.magic_dns,
         &config.base_domain,
@@ -231,5 +254,6 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,
         capabilities,
+        peer_capabilities,
     }))
 }

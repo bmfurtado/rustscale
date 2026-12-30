@@ -200,6 +200,24 @@ impl RustscaleProcess {
             .with_context(|| format!("parsing output of rustscale {args:?}"))
     }
 
+    /// Run an admin CLI command and return what it prints for a person
+    /// to read.
+    pub fn admin_text(&self, args: &[&str]) -> anyhow::Result<String> {
+        let out = Command::new(&self.bin)
+            .arg("--socket")
+            .arg(&self.socket)
+            .args(args)
+            .output()
+            .with_context(|| format!("running {}", self.bin.display()))?;
+        if !out.status.success() {
+            bail!(
+                "rustscale {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     pub fn create_user(&self, name: &str) -> anyhow::Result<()> {
         self.admin(&["users", "create", name]).map(drop)
     }
@@ -210,6 +228,16 @@ impl RustscaleProcess {
         let mut args = vec!["preauthkeys", "create", "--user", user];
         args.extend_from_slice(flags);
         let out = self.admin(&args)?;
+        out["key"]
+            .as_str()
+            .map(str::to_owned)
+            .context("no key in preauthkeys create output")
+    }
+
+    /// Create a pre-auth key that gives `tags` and belongs to no user.
+    pub fn create_tagged_auth_key(&self, tags: &[&str]) -> anyhow::Result<String> {
+        let tags = tags.join(",");
+        let out = self.admin(&["preauthkeys", "create", "--tag", &tags])?;
         out["key"]
             .as_str()
             .map(str::to_owned)

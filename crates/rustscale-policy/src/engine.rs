@@ -27,7 +27,7 @@ impl Snapshot {
                 .iter()
                 .map(|node| PolicyNode {
                     id: node.id.0,
-                    user: Some(node.user.0),
+                    user: node.user.map(|user| user.0),
                     tags: node.tags.clone(),
                     ips: node
                         .ipv4
@@ -404,7 +404,7 @@ mod tests {
     fn node(id: u8, user: u64, tags: &[&str]) -> Node {
         Node {
             id: NodeId(u64::from(id)),
-            user: UserId(user),
+            user: Some(UserId(user)),
             hostname: format!("node-{id}"),
             given_name: format!("node-{id}"),
             machine_key: MachineKey::from_bytes([id; 32]),

@@ -209,9 +209,10 @@ enum KeysCommand {
 
 #[derive(Debug, Args)]
 struct CreateKey {
-    /// User the nodes registered with this key belong to.
+    /// User the nodes registered with this key belong to. A key that
+    /// gives tags needs none: its nodes then belong to their tags alone.
     #[arg(short, long)]
-    user: String,
+    user: Option<String>,
     /// Allow the key to register more than one node.
     #[arg(long)]
     reusable: bool,
@@ -287,6 +288,17 @@ enum NodesCommand {
         /// The node's key never expires.
         #[arg(short, long)]
         disable: bool,
+    },
+    /// Ask a connected node to update its Tailscale client, as
+    /// `tailscale update` on the device does. The command ends when the
+    /// client has started the update, not when it is done; `nodes list`
+    /// shows the client as updating until it reports its new version.
+    ///
+    /// A device is only asked if it allows remote updates, which
+    /// `tailscale set --auto-update` on the device turns on.
+    UpdateClient {
+        /// The node's id, as `nodes list` shows it.
+        id: u64,
     },
     /// Approve a node waiting at its login URL and assign it to a user.
     Register {
@@ -551,6 +563,11 @@ fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
 fn print_table(header: &[&str], rows: &[Vec<String>]) {
     let mut widths: Vec<usize> = header.iter().map(|h| h.len()).collect();
     for row in rows {
+        debug_assert_eq!(
+            row.len(),
+            header.len(),
+            "a row of {header:?} has other columns"
+        );
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(cell.len());
         }
@@ -591,7 +608,11 @@ fn print_routes(nodes: Vec<admin::Node>) {
                 n.name,
                 n.advertised_routes.join(", "),
                 n.approved_routes.join(", "),
-                n.serving_routes.join(", "),
+                if n.unresponsive {
+                    "(not answering)".to_owned()
+                } else {
+                    n.serving_routes.join(", ")
+                },
             ]
         })
         .collect();
@@ -651,7 +672,10 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
             let keys: Vec<admin::PreAuthKey> = client.get("/v1/preauthkeys").await?;
             let for_others = keys
                 .iter()
-                .filter(|k| k.created_by.as_ref() == Some(&user.login) && k.user != user.login)
+                .filter(|k| {
+                    k.created_by.as_ref() == Some(&user.login)
+                        && k.user.as_ref() != Some(&user.login)
+                })
                 .count();
             let mut question = format!(
                 "Remove user {:?} (id {}) and their pre-auth keys",
@@ -779,6 +803,12 @@ async fn ssh_checks(
     Ok(())
 }
 
+/// The owner column of a table: the user, or for what belongs to no
+/// user the account clients see tagged devices under.
+fn owner(user: Option<String>) -> String {
+    user.unwrap_or_else(|| "tagged-devices".into())
+}
+
 async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyhow::Result<()> {
     match cmd {
         KeysCommand::Create(args) => {
@@ -830,7 +860,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                     vec![
                         k.id.to_string(),
                         k.prefix,
-                        k.user,
+                        owner(k.user),
                         k.created_by.unwrap_or_else(|| "-".into()),
                         yes_no(k.reusable),
                         yes_no(k.ephemeral),
@@ -972,6 +1002,15 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                 None => println!("node {id} ({}) never expires", node.hostname),
             }
         }
+        NodesCommand::UpdateClient { id } => {
+            let node: admin::Node = client
+                .post(&format!("/v1/nodes/{id}/update-client"), &())
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("client update started on node {id} ({})", node.hostname);
+        }
         NodesCommand::Register { user, key } => {
             let node: admin::Node = client
                 .post("/v1/nodes/register", &admin::RegisterNode { user, key })
@@ -1025,7 +1064,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         n.id.to_string(),
                         n.name,
                         n.hostname,
-                        n.user,
+                        owner(n.user),
                         n.ipv4.unwrap_or_default(),
                         n.ipv6.unwrap_or_default(),
                         yes_no(n.online),
@@ -1034,6 +1073,12 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                             Some(_) if n.expired => "expired".into(),
                             Some(at) => at,
                             None => "never".into(),
+                        },
+                        match (n.client_version, n.client_updating) {
+                            (Some(version), true) => format!("{version} (updating)"),
+                            (Some(version), false) => version,
+                            (None, true) => "(updating)".into(),
+                            (None, false) => String::new(),
                         },
                         n.tags.join(","),
                     ]
@@ -1050,6 +1095,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                     "ONLINE",
                     "EPHEMERAL",
                     "EXPIRES",
+                    "CLIENT",
                     "TAGS",
                 ],
                 &rows,
