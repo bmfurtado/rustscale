@@ -514,6 +514,21 @@ tests = [
 ]
 
 [[feature]]
+id = "policy.node-attrs"
+area = "policy"
+source = "headscale"
+description = "Node attributes (`nodeAttrs`, `randomizeClientPort`), without `nextdns:` (#64), `https` (#107), `funnel` and `ipPool`"
+status = "partial"
+tests = [
+    "rustscale-policy::node_attributes_match_tailscale",
+    "rustscale-policy::node_attribute_policies_tailscale_rejects_are_rejected",
+    "rustscale-policy::node_attributes_that_cannot_work_here_are_refused",
+    "rustscale-server::the_policys_node_attributes_reach_the_nodes_they_target",
+    "rustscale-core::no_policy_engine_can_give_a_node_the_servers_own_capabilities",
+    "rustscale-server::clients_are_given_the_attributes_the_policy_targets_at_them",
+]
+
+[[feature]]
 id = "policy.grants"
 area = "policy"
 source = "headscale"

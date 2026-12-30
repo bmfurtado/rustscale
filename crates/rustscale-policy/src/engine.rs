@@ -347,6 +347,24 @@ impl PolicyEngine for AclPolicyEngine {
             },
         })
     }
+
+    fn node_attributes(
+        &self,
+        _ctx: &Ctx,
+        view: TailnetView<'_>,
+    ) -> PluginResult<BTreeMap<NodeId, BTreeSet<String>>> {
+        // Without a policy no node is given any, under either default.
+        Ok(self
+            .evaluation(view)
+            .map(|evaluation| {
+                evaluation
+                    .attributes()
+                    .iter()
+                    .map(|(node, attributes)| (NodeId(*node), attributes.clone()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
 }
 
 #[cfg(test)]
