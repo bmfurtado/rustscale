@@ -103,9 +103,15 @@ ready components).
   `touch_web_session`, `delete_web_session` and
   `delete_web_sessions_expiring_by`. Deleting a user deletes their
   sessions.
-- `InteractiveAuth` is unchanged. A console sign-in is a login with
-  `LoginPurpose::Join`: who the person is matters, and a session the
-  provider already has with the browser will do.
+- `InteractiveAuth` has no new method. A console sign-in is a login
+  with `LoginPurpose::Join`: who the person is matters, and a session
+  the provider already has with the browser will do.
+- `InteractiveAuth::begin` gains a rule every provider must keep:
+  starting again for a registration ends the login started before. The
+  console's bound on its sign-ins at the provider rests on it, since it
+  takes a waiting sign-in's place by reusing its registration. The OIDC
+  provider already kept the rule; a check any provider can run is in
+  `rustscale_plugin_api::testing::auth`.
 - SQLite: one migration adding `web_sessions`.
 
 ## How it is checked

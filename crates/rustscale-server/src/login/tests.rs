@@ -31,6 +31,8 @@ use crate::{AppState, router};
 #[derive(Debug, Default)]
 pub(crate) struct StubProvider {
     logins: Mutex<HashMap<String, (RegistrationId, String)>>,
+    /// How many logins were started, which names the next one.
+    started: std::sync::atomic::AtomicU8,
     pub(crate) deny: Option<String>,
     /// When the provider says the login runs out.
     pub(crate) key_expiry: Option<std::time::SystemTime>,
@@ -52,7 +54,12 @@ impl InteractiveAuth for StubProvider {
         purpose: LoginPurpose,
     ) -> PluginResult<LoginStart> {
         let mut logins = self.logins.lock().unwrap();
-        let n = logins.len() as u8 + 1;
+        // One login per registration, as the trait asks.
+        logins.retain(|_, (started_for, _)| started_for != registration);
+        let n = self
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         let state = format!("{n:02x}").repeat(32);
         let browser_secret = format!("{:02x}", n + 100).repeat(32);
         logins.insert(

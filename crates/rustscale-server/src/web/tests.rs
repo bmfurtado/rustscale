@@ -597,3 +597,11 @@ fn sign_ins_under_way_take_a_bounded_share_of_the_providers_logins() {
     // With room again, a new sign-in gets a name of its own.
     assert!(seen.insert(sign_ins.login_id(3).unwrap()));
 }
+
+/// The stand-in provider these tests sign in at keeps the rule the
+/// console's bound rests on, as a real one must.
+#[tokio::test]
+async fn the_stand_in_provider_keeps_one_login_per_registration() {
+    let provider = StubProvider::default();
+    rustscale_plugin_api::testing::auth::a_registration_has_one_login_in_progress(&provider).await;
+}
