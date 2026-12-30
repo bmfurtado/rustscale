@@ -22,6 +22,16 @@ pub struct RouterRoutes {
     pub standby: Vec<IpNet>,
 }
 
+/// The refusal of tags a client asked for and may not have, in the words
+/// Headscale uses for it.
+pub fn tags_not_permitted<'a>(tags: impl IntoIterator<Item = &'a String>) -> crate::PluginError {
+    let tags: Vec<&str> = tags.into_iter().map(String::as_str).collect();
+    crate::PluginError::Invalid(format!(
+        "requested tags [{}] are invalid or not permitted",
+        tags.join(" ")
+    ))
+}
+
 /// Turns the tailnet policy (ACLs, grants, tags, SSH rules) into what each
 /// node is told. Synchronous on purpose: compilation is pure and runs on
 /// every map rebuild, so it must not do I/O, and its context gives it

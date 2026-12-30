@@ -568,6 +568,64 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_is_given_only_by_its_owners() {
+        let tags = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|t| (*t).to_owned()).collect()
+        };
+        let users = users();
+        let engine = AclPolicyEngine::new();
+        let may = |user: u64, wanted: &[&str]| {
+            engine.check_tags(&ctx(), &users, Actor::User(UserId(user)), &tags(wanted))
+        };
+        engine
+            .set_policy(
+                &ctx(),
+                Some(
+                    r#"{
+                        "groups": {"group:ops": ["bob@example.com"]},
+                        "tagOwners": {
+                            "tag:web": ["alice@"],
+                            "tag:db": ["group:ops"],
+                            "tag:any": ["autogroup:member"],
+                            "tag:child": ["tag:web"],
+                            "tag:nobodys": [],
+                            "tag:admins": ["autogroup:admin"],
+                        },
+                        "acls": [],
+                    }"#,
+                ),
+            )
+            .unwrap();
+        // By name, through a group, and as any member of the tailnet.
+        may(1, &["tag:web", "tag:any"]).unwrap();
+        may(2, &["tag:db", "tag:any"]).unwrap();
+        // Every tag refused is named, one that is not defined among
+        // them, and one is enough to refuse.
+        let err = may(2, &["tag:any", "tag:web", "tag:nobodys", "tag:undefined"]).unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Invalid(m) if m == "requested tags [tag:nobodys tag:undefined tag:web] are invalid or not permitted"),
+            "{err}"
+        );
+        assert!(may(1, &["tag:db"]).is_err());
+        assert!(may(1, &["tag:admins"]).is_err());
+        // Someone the tailnet does not know owns nothing.
+        assert!(may(9, &["tag:web"]).is_err());
+        assert!(may(9, &["tag:any"]).is_err());
+        // Owning a tag does not give the tags that tag owns.
+        assert!(may(1, &["tag:child"]).is_err());
+        // The administrator is told which tag is not defined.
+        let err = engine
+            .check_tags(&ctx(), &users, Actor::Admin, &tags(&["tag:undefined"]))
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Invalid(m) if m == "tag:undefined is not defined in the policy's tagOwners"),
+            "{err}"
+        );
+        // Asking for nothing is refused nobody.
+        may(9, &[]).unwrap();
+    }
+
+    #[test]
     fn users_are_matched_by_name_and_tagged_nodes_by_tag() {
         let (users, nodes) = (
             users(),

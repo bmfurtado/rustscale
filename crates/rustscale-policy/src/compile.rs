@@ -198,15 +198,18 @@ impl Policy {
         by: Option<u64>,
         tags: &BTreeSet<String>,
     ) -> Result<(), TagsRefused> {
-        if let Some(tag) = tags.iter().find(|tag| !self.tag_owners.contains_key(*tag)) {
-            return Err(TagsRefused::Undefined(tag.clone()));
-        }
+        let undefined = || {
+            let tag = tags.iter().find(|tag| !self.tag_owners.contains_key(*tag));
+            tag.map_or(Ok(()), |tag| Err(TagsRefused::Undefined(tag.clone())))
+        };
         let Some(id) = by else {
-            return Ok(());
+            return undefined();
         };
         let user = users.iter().find(|user| user.id == id);
+        // To someone who has to own a tag, one that is not defined is one
+        // more they do not own, and is named with the others.
         let refused: Vec<String> = match user {
-            Some(user) if user.role.applies_any_tag() => Vec::new(),
+            Some(user) if user.role.applies_any_tag() => return undefined(),
             Some(user) => tags
                 .iter()
                 .filter(|tag| !self.owns_tag(users, user, tag))

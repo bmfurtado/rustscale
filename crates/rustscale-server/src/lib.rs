@@ -2215,6 +2215,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_nodes_register_gives_requested_tags_only_for_their_owner() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        for name in ["alice", "bob"] {
+            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+        }
+        let policy = r#"{"tagOwners": {"tag:server": ["alice@"]}, "acls": []}"#;
+        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": policy}))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let asking = async |node_key: u8, tags: serde_json::Value| {
+            let input = rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([node_key; 32]),
+                hostname: "server".into(),
+                hostinfo: Some(json!({"RequestTags": tags})),
+                auth_key: None,
+                expiry: None,
+                followup: None,
+            };
+            match state.tailnet.register(input).await.unwrap() {
+                rustscale_core::RegisterOutcome::Pending { registration } => {
+                    registration.to_string()
+                }
+                other => panic!("expected a pending registration, got {other:?}"),
+            }
+        };
+
+        // Someone who does not own the tag, then a tag nobody defined.
+        for (user, tags, refused) in [
+            ("bob", json!(["tag:server"]), "[tag:server]"),
+            ("alice", json!(["tag:server", "tag:other"]), "[tag:other]"),
+        ] {
+            let req = json!({"user": user, "key": asking(2, tags).await});
+            let (status, body) = call(&app, "POST", "/v1/nodes/register", Some(req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            let error = body["error"].as_str().unwrap();
+            assert!(
+                error.contains(&format!(
+                    "requested tags {refused} are invalid or not permitted"
+                )),
+                "{error}"
+            );
+        }
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes, json!([]));
+
+        let req = json!({"user": "alice", "key": asking(2, json!(["tag:server"])).await});
+        let (status, node) = call(&app, "POST", "/v1/nodes/register", Some(req)).await;
+        assert_eq!(status, StatusCode::OK, "{node}");
+        assert_eq!(node["tags"], json!(["tag:server"]));
+        // Tagged nodes do not expire.
+        assert!(node.get("key_expiry").is_none(), "{node}");
+    }
+
+    #[tokio::test]
     async fn admin_node_lists_do_not_show_a_provider_users_chosen_name() {
         let state = state().await;
         let app = admin_router(state.clone());

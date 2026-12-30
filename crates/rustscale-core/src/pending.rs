@@ -4,7 +4,7 @@
 //! gets a new login URL. Anyone who can reach the server can create one,
 //! so each is small and their number and lifetime are bounded.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -24,6 +24,49 @@ pub(crate) const LIFETIME: Duration = Duration::from_secs(15 * 60);
 const MAX_PENDING: usize = 10_000;
 const MAX_HOSTNAME_CHARS: usize = 255;
 const MAX_OS_CHARS: usize = 64;
+/// Tags kept of those a client asks for, and how much of each. Policies
+/// define a handful of short ones.
+const MAX_TAGS: usize = 32;
+const MAX_TAG_CHARS: usize = 128;
+
+/// The tags a client asks to be given (`tailscale up --advertise-tags`),
+/// from the `RequestTags` of its `Hostinfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RequestedTags {
+    pub(crate) tags: BTreeSet<String>,
+    /// The request was not kept whole: it named more tags than are kept,
+    /// a longer one, or something that is not a tag's name. Such a
+    /// request is refused, never granted in part.
+    pub(crate) cut: bool,
+}
+
+pub(crate) fn requested_tags(hostinfo: Option<&serde_json::Value>) -> RequestedTags {
+    let mut requested = RequestedTags::default();
+    let asked = match hostinfo.and_then(|h| h.get("RequestTags")) {
+        None | Some(serde_json::Value::Null) => return requested,
+        Some(serde_json::Value::Array(asked)) => asked,
+        Some(_) => {
+            requested.cut = true;
+            return requested;
+        }
+    };
+    for tag in asked {
+        let Some(tag) = tag.as_str() else {
+            requested.cut = true;
+            continue;
+        };
+        let kept: String = tag.chars().take(MAX_TAG_CHARS).collect();
+        if kept.len() < tag.len() {
+            requested.cut = true;
+        }
+        if requested.tags.len() < MAX_TAGS || requested.tags.contains(&kept) {
+            requested.tags.insert(kept);
+        } else {
+            requested.cut = true;
+        }
+    }
+    requested
+}
 
 /// A device asking to join, as shown to whoever approves it. The text
 /// fields come from the client unverified.
@@ -34,6 +77,13 @@ pub struct PendingRegistration {
     pub hostname: String,
     /// Operating system the client reports, e.g. `linux`. May be empty.
     pub os: String,
+    /// Tags the client asks for. Whoever approves the device gives it
+    /// these, and only if they are theirs to give.
+    pub request_tags: BTreeSet<String>,
+    /// The client asked for more than `request_tags` holds: too many
+    /// tags, or names too long to keep. Approving such a device is
+    /// refused, so that nobody confirms tags other than those asked for.
+    pub request_tags_cut: bool,
 }
 
 #[derive(Debug)]
@@ -68,7 +118,10 @@ impl Pending {
     /// Remember a registration. A machine that already has one waiting
     /// gets that one back, with what it now reports: one machine key holds
     /// one slot however often it asks, and a login URL it was given
-    /// earlier keeps working. `None` when too many machines are waiting.
+    /// earlier keeps working. Unless it now asks for other tags: those
+    /// replace the earlier registration with a new one, so that nobody
+    /// confirms tags other than the ones they were shown. `None` when too
+    /// many machines are waiting.
     pub fn insert(&self, input: &RegisterInput) -> PluginResult<Option<RegistrationId>> {
         let os = input
             .hostinfo
@@ -76,11 +129,14 @@ impl Pending {
             .and_then(|h| h.get("OS"))
             .and_then(|os| os.as_str())
             .unwrap_or_default();
+        let requested = requested_tags(input.hostinfo.as_ref());
         let registration = PendingRegistration {
             machine_key: input.machine_key,
             node_key: input.node_key,
             hostname: input.hostname.chars().take(MAX_HOSTNAME_CHARS).collect(),
             os: os.chars().take(MAX_OS_CHARS).collect(),
+            request_tags: requested.tags,
+            request_tags_cut: requested.cut,
         };
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {
@@ -90,12 +146,22 @@ impl Pending {
         let id = RegistrationId::from_bytes(bytes);
 
         let mut entries = self.lock();
-        if let Some((id, entry)) = entries
+        if let Some((held, entry)) = entries
             .iter_mut()
             .find(|(_, e)| e.registration.machine_key == input.machine_key)
         {
-            entry.registration = registration;
-            return Ok(Some(id.clone()));
+            let same_tags = entry.registration.request_tags == registration.request_tags
+                && entry.registration.request_tags_cut == registration.request_tags_cut;
+            if same_tags {
+                entry.registration = registration;
+                return Ok(Some(held.clone()));
+            }
+            // Someone may be looking at the tags the earlier request
+            // asked for, about to confirm them. Other tags are another
+            // registration with another login URL: the earlier one is
+            // gone, so confirming it gives nothing.
+            let held = held.clone();
+            entries.remove(&held);
         }
         if entries.len() >= MAX_PENDING {
             return Ok(None);

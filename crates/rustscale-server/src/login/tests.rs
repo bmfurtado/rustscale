@@ -28,6 +28,8 @@ use crate::{AppState, router};
 struct StubProvider {
     logins: Mutex<HashMap<String, (RegistrationId, String)>>,
     deny: Option<String>,
+    /// When the provider says the login runs out.
+    key_expiry: Option<std::time::SystemTime>,
 }
 
 #[async_trait]
@@ -81,7 +83,7 @@ impl InteractiveAuth for StubProvider {
                     email: Some("alice@example.com".into()),
                     profile_pic_url: None,
                 },
-                key_expiry: None,
+                key_expiry: self.key_expiry,
                 role: None,
             },
         })
@@ -177,11 +179,21 @@ impl Site {
 
     /// A device asks to join; returns its registration id.
     async fn device(&self, machine: u8, hostname: &str) -> RegistrationId {
+        self.device_asking_for(machine, hostname, &[]).await
+    }
+
+    /// A device asks to join and to be given `tags`.
+    async fn device_asking_for(
+        &self,
+        machine: u8,
+        hostname: &str,
+        tags: &[&str],
+    ) -> RegistrationId {
         let input = RegisterInput {
             machine_key: MachineKey::from_bytes([machine; 32]),
             node_key: NodeKey::from_bytes([machine; 32]),
             hostname: hostname.into(),
-            hostinfo: Some(serde_json::json!({"OS": "linux"})),
+            hostinfo: Some(serde_json::json!({"OS": "linux", "RequestTags": tags})),
             auth_key: None,
             expiry: None,
             followup: None,
@@ -315,6 +327,136 @@ async fn login_confirm_and_join() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(site.nodes().await, 1);
+}
+
+#[tokio::test]
+async fn tags_a_device_asks_for_are_shown_and_refused_unless_the_user_owns_them() {
+    // No policy says who owns a tag here, so nobody does.
+    let site = site("https://ts.example.com", Some(StubProvider::default()));
+    let id = site
+        .device_asking_for(1, "laptop", &["tag:server", "tag:<b>"])
+        .await;
+    let (path, cookie, page) = site.log_in(&id).await;
+    assert!(
+        page.body
+            .contains("<dt>Tags it asks for</dt><dd>tag:&lt;b&gt;, tag:server</dd>"),
+        "{}",
+        page.body
+    );
+    // A device that asks for none is shown without the line.
+    let plain = site.device(2, "phone").await;
+    let (_, _, other) = site.log_in(&plain).await;
+    assert!(!other.body.contains("Tags it asks for"));
+
+    let form = format!("csrf={}", page.csrf());
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::FORBIDDEN, "{}", done.body);
+    assert!(
+        done.body
+            .contains("requested tags [tag:&lt;b&gt; tag:server] are invalid or not permitted"),
+        "{}",
+        done.body
+    );
+    assert_eq!(site.nodes().await, 0);
+    // The user who logged in was not added for a device that was refused.
+    let store = &site.state.tailnet.plugins().store;
+    assert!(store.list_users().await.unwrap().is_empty());
+
+    // A device that asks for more tags than are kept is shown as such.
+    let many: Vec<String> = (0..40).map(|n| format!("tag:{n}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let greedy = site.device_asking_for(3, "greedy", &many).await;
+    let (_, _, page) = site.log_in(&greedy).await;
+    assert!(
+        page.body.contains("so this device will be refused"),
+        "{}",
+        page.body
+    );
+}
+
+#[tokio::test]
+async fn a_user_who_logs_in_gives_the_tags_they_own_under_the_policy() {
+    // The provider says the login runs out in an hour.
+    let provider = StubProvider {
+        key_expiry: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
+        ..StubProvider::default()
+    };
+    let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));
+    plugins.interactive = Some(Arc::new(provider));
+    plugins.policy = Some(Arc::new(rustscale_policy::AclPolicyEngine::new()));
+    let state = AppState::new(
+        Tailnet::new(plugins),
+        Arc::new(ControlKey::generate().unwrap()),
+        "https://ts.example.com",
+    );
+    let site = Site {
+        app: router(state.clone()),
+        state,
+    };
+    // The policy names alice by the address her provider gives; nobody
+    // has logged in yet, so no such user exists.
+    let policy = r#"{
+        "tagOwners": {"tag:server": ["alice@example.com"], "tag:db": ["bob@example.com"]},
+        "acls": [],
+    }"#;
+    site.state.tailnet.set_policy(policy).await.unwrap();
+    let store = &site.state.tailnet.plugins().store;
+    assert!(store.list_users().await.unwrap().is_empty());
+
+    // A tag that is not hers refuses the device and leaves no user.
+    let id = site.device_asking_for(1, "db", &["tag:db"]).await;
+    let (path, cookie, page) = site.log_in(&id).await;
+    let form = format!("csrf={}", page.csrf());
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::FORBIDDEN, "{}", done.body);
+    assert!(store.list_users().await.unwrap().is_empty());
+
+    // Her own tag is given on her first login: the user made in that
+    // login is the one the policy is asked about.
+    let id = site.device_asking_for(2, "server", &["tag:server"]).await;
+    let (path, cookie, page) = site.log_in(&id).await;
+    assert!(
+        page.body
+            .contains("<dt>Tags it asks for</dt><dd>tag:server</dd>")
+    );
+    let form = format!("csrf={}", page.csrf());
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    let users = store.list_users().await.unwrap();
+    let nodes = store.list_nodes().await.unwrap();
+    assert_eq!((users.len(), nodes.len()), (1, 1));
+    assert_eq!(nodes[0].tags, ["tag:server".to_owned()].into());
+    assert_eq!(nodes[0].user, users[0].id);
+    // A tagged node's key does not expire, whatever the provider said
+    // about the login.
+    assert_eq!(nodes[0].key_expiry, None);
+
+    // Without tags the same login gives a node that does expire.
+    let id = site.device(3, "laptop").await;
+    let (path, cookie, page) = site.log_in(&id).await;
+    let form = format!("csrf={}", page.csrf());
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    let nodes = store.list_nodes().await.unwrap();
+    let laptop = nodes.iter().find(|node| node.tags.is_empty()).unwrap();
+    assert!(laptop.key_expiry.is_some());
+}
+
+#[tokio::test]
+async fn confirming_does_not_give_tags_asked_for_after_the_page_was_shown() {
+    let site = site("https://ts.example.com", Some(StubProvider::default()));
+    let id = site.device(1, "laptop").await;
+    let (path, cookie, page) = site.log_in(&id).await;
+    assert!(!page.body.contains("Tags it asks for"));
+
+    // The device now asks for a tag. That is another registration, with
+    // another URL, and the page that was shown confirms nothing.
+    let changed = site.device_asking_for(1, "laptop", &["tag:prod"]).await;
+    assert_ne!(changed, id);
+    let form = format!("csrf={}", page.csrf());
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::NOT_FOUND, "{}", done.body);
+    assert_eq!(site.nodes().await, 0);
 }
 
 #[tokio::test]

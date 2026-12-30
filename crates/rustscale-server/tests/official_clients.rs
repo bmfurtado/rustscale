@@ -4071,6 +4071,152 @@ fn a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale() {
     assert_eq!(as_laptop_sees["web"], "tagged-devices");
 }
 
+/// Clients ask for tags with `tailscale up --advertise-tags` and users
+/// approve them: one who owns the tag, one who does not, and the owner
+/// for a tag the policy does not define. `approve` says whether the
+/// server let the user approve the device at the login URL. A last
+/// client asks for the tag beside `key`, a pre-auth key without tags.
+fn ask_for_tags(
+    net: &Network,
+    login_server: &str,
+    key: &str,
+    approve: &dyn Fn(&str, &str) -> bool,
+    nodes: &dyn Fn() -> Vec<Listed>,
+    logs: &dyn Fn() -> String,
+) -> serde_json::Value {
+    let ask = |hostname: &str, tag: &str, user: &str| {
+        let node = TailscaleNode::start(net, hostname).unwrap();
+        let url = node
+            .start_login_asking_for_tags(login_server, &[tag], Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+        (approve(user, &url), node)
+    };
+
+    let (approved, server) = ask("server", "tag:server", "alice");
+    assert!(approved, "Server log:\n{}", logs());
+    server
+        .wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
+    let status = server.status().unwrap();
+    let expiry = status["Self"]["KeyExpiry"].as_str().unwrap_or_default();
+
+    let (by_another_user, rogue) = ask("rogue", "tag:server", "bob");
+    let (undefined_tag, other) = ask("other", "tag:undefined", "alice");
+    // Neither is let in, however long it waits.
+    std::thread::sleep(Duration::from_secs(10));
+    let states = (
+        rogue.backend_state().unwrap(),
+        other.backend_state().unwrap(),
+    );
+    assert!(!states.0.contains("Running") && !states.1.contains("Running"));
+
+    let keyed = TailscaleNode::start(net, "keyed").unwrap();
+    let with_key = keyed
+        .up_asking_for_tags(login_server, key, &["tag:server"], Duration::from_secs(30))
+        .unwrap();
+    let listed: Vec<String> = nodes().into_iter().map(|node| node.hostname).collect();
+    serde_json::json!({
+        "tags the client reports": status["Self"]["Tags"],
+        "key of the tagged node expires": !expiry.is_empty() && !expiry.starts_with("0001-"),
+        "a user who does not own the tag may approve": by_another_user,
+        "a tag the policy does not define is given": undefined_tag,
+        "a key without the tag gives it": with_key.success,
+        "nodes": listed,
+    })
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale() {
+    require_docker!();
+    const POLICY: &str = r#"{
+        "tagOwners": {"tag:server": ["alice@"]},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+    }"#;
+
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    server.set_policy(POLICY).unwrap();
+    let ours = ask_for_tags(
+        &net,
+        &server.login_server(),
+        &server.create_auth_key("alice", &[]).unwrap(),
+        &|user, url| match server.register_node(user, url) {
+            Ok(_) => true,
+            Err(e) => {
+                let e = format!("{e:#}");
+                assert!(e.contains("are invalid or not permitted"), "{e}");
+                false
+            }
+        },
+        &|| rustscale_nodes(&server),
+        &|| server.logs(),
+    );
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
+    assert_eq!(nodes[0]["tags"], serde_json::json!(["tag:server"]));
+    assert!(nodes[0].get("key_expiry").is_none(), "{nodes:?}");
+
+    // Asking for a tag the key gives anyway is not asking for more. The
+    // Headscale release compared with here refuses it; Tailscale and
+    // Headscale's development branch let it through, as rustscale does.
+    let tagged_key = server
+        .create_auth_key("alice", &["--tag", "tag:server"])
+        .unwrap();
+    let same = TailscaleNode::start(&net, "same").unwrap();
+    let up = same
+        .up_asking_for_tags(
+            &server.login_server(),
+            &tagged_key,
+            &["tag:server"],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
+    let status = same.status().unwrap();
+    assert_eq!(status["Self"]["Tags"], serde_json::json!(["tag:server"]));
+
+    let net = Network::create().unwrap();
+    let setup = rustscale_harness::HeadscaleSetup {
+        policy: Some(POLICY),
+        ..Default::default()
+    };
+    let hs = Headscale::start_with(&net, &setup).unwrap();
+    let alice = hs.create_user("alice").unwrap();
+    hs.create_user("bob").unwrap();
+    let theirs = ask_for_tags(
+        &net,
+        &hs.login_server(),
+        &hs.create_auth_key(alice).unwrap(),
+        &|user, url| match hs.register_node(user, url) {
+            Ok(()) => true,
+            Err(e) => {
+                let e = format!("{e:#}");
+                assert!(e.contains("are invalid or not permitted"), "{e}");
+                false
+            }
+        },
+        &|| headscale_nodes(&hs),
+        &|| hs.logs(),
+    );
+    assert_eq!(
+        ours,
+        serde_json::json!({
+            "tags the client reports": ["tag:server"],
+            "key of the tagged node expires": false,
+            "a user who does not own the tag may approve": false,
+            "a tag the policy does not define is given": false,
+            "a key without the tag gives it": false,
+            "nodes": ["server"],
+        })
+    );
+    assert_eq!(
+        ours, theirs,
+        "rustscale (left) and Headscale (right) differ"
+    );
+}
+
 /// The value of one series in a scrape, written as it appears there.
 fn sample(scrape: &str, series: &str) -> Option<f64> {
     scrape
