@@ -702,7 +702,8 @@ impl Tailnet {
     /// `key_expiry` is when whoever vouched for the node wants its key
     /// to expire, if they said; otherwise the configured lifetime
     /// applies. Either way only to a node that belongs to a user: the
-    /// key of a tagged node does not expire.
+    /// key of a node that logs in with tags does not expire. A node an
+    /// administrator tags later keeps the expiry it had.
     #[allow(clippy::too_many_arguments)]
     async fn admit(
         &self,
@@ -806,9 +807,11 @@ impl Tailnet {
     /// The node is kept with its key expired, so that it has its name and
     /// addresses back when someone logs in on the machine again; until
     /// then it is cut off like any node whose key ran out. An ephemeral
-    /// node is removed instead. A tagged node is left as it is: it
-    /// belongs to its tags and its key does not expire, so there is no
-    /// login to end; the client forgets its key all the same.
+    /// node is removed instead. A node whose key does not expire is
+    /// left as it is, as one that logged in with tags is: it belongs to
+    /// its tags, so there is no login to end, and the client forgets
+    /// its key all the same. A node an administrator tagged after a
+    /// login still has that login's expiry, and logging out ends it.
     async fn logout(&self, input: &RegisterInput) -> CoreResult<RegisterOutcome> {
         let ctx = self.ctx();
         let changed = within(&ctx, async {
@@ -822,7 +825,9 @@ impl Tailnet {
             };
             if node.ephemeral {
                 tx.delete_node(node.id).await?;
-            } else if node.tags.is_empty() && !key_expired(&node, ctx.now()) {
+            } else if (node.tags.is_empty() || node.key_expiry.is_some())
+                && !key_expired(&node, ctx.now())
+            {
                 node.key_expiry = Some(ctx.now());
                 tx.update_node(node.clone()).await?;
             } else {

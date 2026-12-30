@@ -3317,6 +3317,20 @@ async fn tagging_a_node_leaves_its_key_expiry_alone() {
     let web: BTreeSet<String> = ["tag:web".to_owned()].into();
     let tagged = net.set_node_tags(node.id, web).await.unwrap().unwrap();
     assert_eq!(tagged.key_expiry, expiry);
+
+    // The login it still has is ended by logging out, as before it was
+    // tagged.
+    let logout = RegisterInput {
+        expiry: Some(SystemTime::UNIX_EPOCH),
+        ..input(2, 2, None)
+    };
+    assert_eq!(
+        net.register(logout).await.unwrap(),
+        RegisterOutcome::LoggedOut
+    );
+    let stored = net.store().get_node(node.id).await.unwrap().unwrap();
+    assert!(stored.key_expiry.unwrap() <= SystemTime::now());
+    assert_eq!(stored.tags, tagged.tags);
 }
 
 #[tokio::test]
