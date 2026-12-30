@@ -18,12 +18,39 @@ devices send each other files, as on Tailscale's own service.
   The core keeps recording which user registered a tagged node, because
   the admin commands list and remove nodes by that user. That record
   stays as it is; only what clients are told changes.
+- **A tagged node may have no user at all.** The maintainer chose
+  (2026-12-30) that credentials of the API (#8) stand alone, as on
+  Tailscale's own service, where an OAuth client outlives whoever made
+  it. Its keys and the nodes they join then have nobody to be recorded
+  under. So:
+  1. A pre-auth key that gives tags may name no user
+     (`preauthkeys create --tag tag:ci`, without `--user`).
+  2. A node joined with such a key has no user. It belongs to its tags.
+  3. A key or a node with neither a user nor tags is refused, by the
+     core and by every store.
+  4. The command line's tables show what has no user under
+     `tagged-devices`. The admin API and `--output json` give `null`
+     for its user, because any name, that one included, can be a
+     user's, and `nodes list --user` must list that user's nodes only.
+  5. Nobody takes such a node over by logging in on its machine, and
+     an SSH `check` rule never lets it in: there is no person to sign
+     in.
+  6. A tagged node that a user's login or a user's key registered
+     keeps that user, as before (#53).
 - **Tagged nodes do not get Taildrop.** With one account for all of them,
   a client takes any two tagged nodes for the same owner's. Given the
   file-sharing capability, a node tagged `tag:web` could then send files
   to one tagged `tag:db`, whatever the policy says about the two. So the
   capability goes to untagged nodes only: a user's own devices send each
   other files, and tagged nodes neither send nor receive.
+
+## Changes to the plugin traits
+
+`Node::user`, `NewNode::user`, `AuthKey::user`, `NewAuthKey::user` and
+`Grant::user` are optional. `RegisterOutcome::Authorized` and `NetMap`
+carry an optional user. SQLite: one migration that rebuilds `nodes` and
+`auth_keys` with a nullable `user_id` and a check that what has no user
+has tags.
 
 ## Differences from Headscale
 

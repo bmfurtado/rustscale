@@ -121,7 +121,10 @@ pub struct Node {
     /// the hostname and follows it.
     #[serde(default)]
     pub name_chosen: bool,
-    pub user: String,
+    /// Login name of the user the node belongs to. `None` for a tagged
+    /// node that belongs to no user: no name stands for that, since any
+    /// name could be a user's.
+    pub user: Option<String>,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
     pub tags: Vec<String>,
@@ -189,7 +192,10 @@ pub struct Backfill {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreatePreAuthKey {
-    pub user: String,
+    /// The local user the key's nodes belong to. A key with tags may
+    /// name none: its nodes then belong to their tags alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     #[serde(default)]
     pub reusable: bool,
     #[serde(default)]
@@ -212,7 +218,9 @@ pub struct PreAuthKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub prefix: String,
-    pub user: String,
+    /// The user the key's nodes belong to. `None` for a key whose
+    /// nodes belong to their tags alone.
+    pub user: Option<String>,
     /// Login name of the user the key was made on behalf of; absent
     /// when the administrator made it as their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -519,21 +527,25 @@ async fn set_role(State(state): State<AppState>, Json(req): Json<SetRole>) -> Ap
 
 /// Owners as listings show them: the same account label peers see, so a
 /// provider user who chose a local user's name is not listed under it.
+/// What belongs to no user, a tagged node or the key for one, has no
+/// name here: a label in its place could be some user's name, and a
+/// listing must not mix the two.
 async fn user_names(
     state: &AppState,
-) -> Result<impl Fn(rustscale_types::UserId) -> String, ApiError> {
+) -> Result<impl Fn(Option<rustscale_types::UserId>) -> Option<String>, ApiError> {
     let users = state.tailnet.plugins().store.list_users().await?;
-    Ok(move |id| {
-        users.iter().find(|u| u.id == id).map_or_else(
+    Ok(move |id: Option<rustscale_types::UserId>| {
+        let id = id?;
+        Some(users.iter().find(|u| u.id == id).map_or_else(
             || format!("#{}", id.0),
             |u| u.login_name(&users).into_owned(),
-        )
+        ))
     })
 }
 
 fn key_view(
     key: rustscale_types::AuthKey,
-    name_of: impl Fn(rustscale_types::UserId) -> String,
+    name_of: impl Fn(Option<rustscale_types::UserId>) -> Option<String>,
     text: Option<String>,
 ) -> PreAuthKey {
     PreAuthKey {
@@ -543,7 +555,7 @@ fn key_view(
         user: name_of(key.user),
         created_by: match key.created_by {
             Actor::Admin => None,
-            Actor::User(creator) => Some(name_of(creator)),
+            Actor::User(creator) => name_of(Some(creator)),
         },
         reusable: key.reusable,
         ephemeral: key.ephemeral,
@@ -575,7 +587,16 @@ async fn create_key(
     State(state): State<AppState>,
     Json(req): Json<CreatePreAuthKey>,
 ) -> ApiResult<PreAuthKey> {
-    let user = local_user(&state, &req.user).await?;
+    let user = match &req.user {
+        Some(name) => Some(local_user(&state, name).await?.id),
+        None => None,
+    };
+    if user.is_none() && req.tags.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "a key without tags needs a user: name one with --user".into(),
+        ));
+    }
     let mut tags = BTreeSet::new();
     for tag in req.tags {
         if !rustscale_core::is_tag(&tag) {
@@ -621,8 +642,7 @@ async fn create_key(
         expires_at,
     };
     let store = &state.tailnet.plugins().store;
-    let (text, key) =
-        rustscale_auth_preauth::create_key(&**store, user.id, created_by, opts).await?;
+    let (text, key) = rustscale_auth_preauth::create_key(&**store, user, created_by, opts).await?;
     let name_of = user_names(&state).await?;
     Ok(Json(key_view(key, name_of, Some(text))))
 }
@@ -754,7 +774,7 @@ async fn list_nodes(
                 let user = name_of(n.user);
                 node_view(&state, &serving, n, user)
             })
-            .filter(|n| filter.user.as_ref().is_none_or(|user| &n.user == user))
+            .filter(|n| filter.user.is_none() || n.user == filter.user)
             .collect(),
     ))
 }
@@ -767,7 +787,7 @@ fn node_view(
     state: &AppState,
     serving: &BTreeMap<NodeId, Vec<IpNet>>,
     n: rustscale_types::Node,
-    user: String,
+    user: Option<String>,
 ) -> Node {
     let expired = rustscale_core::key_expired(&n, SystemTime::now());
     Node {
@@ -819,7 +839,7 @@ async fn register_node(
         Ok((node, user)) => {
             let owner = state.tailnet.login_name(&user).await.map_err(core_error)?;
             let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-            Ok(Json(node_view(&state, &serving, node, owner)))
+            Ok(Json(node_view(&state, &serving, node, Some(owner))))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
         Err(

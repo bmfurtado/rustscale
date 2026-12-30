@@ -4161,7 +4161,22 @@ fn accounts_with_a_tagged_node(
         assert!(up.success, "{}", up.output);
     }
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
-    (web.account().unwrap(), laptop.peer_accounts().unwrap())
+    // Under Headscale a client knows a new peer for most of a second
+    // before it knows the peer's account, and shows none meanwhile.
+    // What is compared is the account once the client has it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let accounts = loop {
+        let accounts = laptop.peer_accounts().unwrap();
+        if accounts.values().all(|account| !account.is_empty()) {
+            break accounts;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("the laptop never learned its peer's account: {accounts:?}");
+            break accounts;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    (web.account().unwrap(), accounts)
 }
 
 #[test]
@@ -4188,6 +4203,44 @@ fn a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale() {
     let (web, as_laptop_sees) = ours;
     assert_eq!(web.0, "tagged-devices");
     assert_eq!(as_laptop_sees["web"], "tagged-devices");
+}
+
+/// A key that gives tags and belongs to no user joins a node that is
+/// nobody's: clients see it as Headscale's clients see a tagged node,
+/// and the server lists it under no user.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_tagged_key_without_a_user_joins_a_tagged_device_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server.create_tagged_auth_key(&["tag:web"]).unwrap();
+    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged);
+    let owners: std::collections::BTreeMap<String, serde_json::Value> = server
+        .nodes()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            let hostname = node["hostname"].as_str().unwrap().to_owned();
+            (hostname, node["user"].clone())
+        })
+        .collect();
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let alice = hs.create_auth_key(user).unwrap();
+    let tagged = hs.create_tagged_auth_key(user, &["tag:web"]).unwrap();
+    let theirs = accounts_with_a_tagged_node(&net, &hs.login_server(), &alice, &tagged);
+
+    assert_eq!(ours, theirs);
+    let (web, as_laptop_sees) = ours;
+    assert_eq!(web.0, "tagged-devices");
+    assert_eq!(as_laptop_sees["web"], "tagged-devices");
+    assert_eq!(owners["laptop"], "alice");
+    // The administrator is shown that it has no user at all.
+    assert_eq!(owners["web"], serde_json::Value::Null);
 }
 
 /// Clients ask for tags with `tailscale up --advertise-tags` and users

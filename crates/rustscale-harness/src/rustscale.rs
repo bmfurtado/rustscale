@@ -234,6 +234,16 @@ impl RustscaleProcess {
             .context("no key in preauthkeys create output")
     }
 
+    /// Create a pre-auth key that gives `tags` and belongs to no user.
+    pub fn create_tagged_auth_key(&self, tags: &[&str]) -> anyhow::Result<String> {
+        let tags = tags.join(",");
+        let out = self.admin(&["preauthkeys", "create", "--tag", &tags])?;
+        out["key"]
+            .as_str()
+            .map(str::to_owned)
+            .context("no key in preauthkeys create output")
+    }
+
     /// The nodes the server knows, as the admin API reports them.
     pub fn nodes(&self) -> anyhow::Result<Vec<serde_json::Value>> {
         match self.admin(&["nodes", "list"])? {

@@ -209,9 +209,10 @@ enum KeysCommand {
 
 #[derive(Debug, Args)]
 struct CreateKey {
-    /// User the nodes registered with this key belong to.
+    /// User the nodes registered with this key belong to. A key that
+    /// gives tags needs none: its nodes then belong to their tags alone.
     #[arg(short, long)]
-    user: String,
+    user: Option<String>,
     /// Allow the key to register more than one node.
     #[arg(long)]
     reusable: bool,
@@ -663,7 +664,10 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
             let keys: Vec<admin::PreAuthKey> = client.get("/v1/preauthkeys").await?;
             let for_others = keys
                 .iter()
-                .filter(|k| k.created_by.as_ref() == Some(&user.login) && k.user != user.login)
+                .filter(|k| {
+                    k.created_by.as_ref() == Some(&user.login)
+                        && k.user.as_ref() != Some(&user.login)
+                })
                 .count();
             let mut question = format!(
                 "Remove user {:?} (id {}) and their pre-auth keys",
@@ -791,6 +795,12 @@ async fn ssh_checks(
     Ok(())
 }
 
+/// The owner column of a table: the user, or for what belongs to no
+/// user the account clients see tagged devices under.
+fn owner(user: Option<String>) -> String {
+    user.unwrap_or_else(|| "tagged-devices".into())
+}
+
 async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyhow::Result<()> {
     match cmd {
         KeysCommand::Create(args) => {
@@ -842,7 +852,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                     vec![
                         k.id.to_string(),
                         k.prefix,
-                        k.user,
+                        owner(k.user),
                         k.created_by.unwrap_or_else(|| "-".into()),
                         yes_no(k.reusable),
                         yes_no(k.ephemeral),
@@ -1046,7 +1056,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         n.id.to_string(),
                         n.name,
                         n.hostname,
-                        n.user,
+                        owner(n.user),
                         n.ipv4.unwrap_or_default(),
                         n.ipv6.unwrap_or_default(),
                         yes_no(n.online),
