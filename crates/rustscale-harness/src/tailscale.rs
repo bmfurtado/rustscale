@@ -327,6 +327,41 @@ impl TailscaleNode {
             .map(drop)
     }
 
+    /// `tailscale up` with a key and `--advertise-tags`: join with a
+    /// credential while asking for `tags`.
+    pub fn up_asking_for_tags(
+        &self,
+        login_server: &str,
+        auth_key: &str,
+        tags: &[&str],
+        timeout: Duration,
+    ) -> anyhow::Result<UpOutcome> {
+        let timeout = format!("{}s", timeout.as_secs());
+        let tags = tags.join(",");
+        let out = self.container.exec(&[
+            "tailscale",
+            "up",
+            "--login-server",
+            login_server,
+            "--authkey",
+            auth_key,
+            "--advertise-tags",
+            &tags,
+            "--hostname",
+            &self.hostname,
+            "--timeout",
+            &timeout,
+        ])?;
+        Ok(UpOutcome {
+            success: out.status.success(),
+            output: format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        })
+    }
+
     /// `tailscale up --force-reauth` with a key: log in anew on a client
     /// that may be logged in already.
     pub fn up_again(
@@ -381,6 +416,22 @@ impl TailscaleNode {
     /// login completes; follow up with [`wait_running`](Self::wait_running).
     pub fn start_login(&self, login_server: &str, timeout: Duration) -> anyhow::Result<String> {
         self.login_url_from(&["up", "--force-reauth"], login_server, timeout)
+    }
+
+    /// Like [`start_login`](Self::start_login), asking for `tags` with
+    /// `--advertise-tags`.
+    pub fn start_login_asking_for_tags(
+        &self,
+        login_server: &str,
+        tags: &[&str],
+        timeout: Duration,
+    ) -> anyhow::Result<String> {
+        let tags = tags.join(",");
+        self.login_url_from(
+            &["up", "--force-reauth", "--advertise-tags", &tags],
+            login_server,
+            timeout,
+        )
     }
 
     /// `tailscale login`: log in as one more account beside those the

@@ -56,7 +56,10 @@ fn policy_users(users: &[User]) -> Vec<PolicyUser> {
                 Some(identity) => identity.to_string(),
                 None => user.name.clone(),
             },
-            email: user.email.clone(),
+            // Only an address an identity provider vouched for names a
+            // user. One an administrator noted on a local user is for
+            // people to read.
+            email: user.provider.as_ref().and(user.email.clone()),
             role: user.role,
         })
         .collect()
@@ -565,6 +568,64 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_is_given_only_by_its_owners() {
+        let tags = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|t| (*t).to_owned()).collect()
+        };
+        let users = users();
+        let engine = AclPolicyEngine::new();
+        let may = |user: u64, wanted: &[&str]| {
+            engine.check_tags(&ctx(), &users, Actor::User(UserId(user)), &tags(wanted))
+        };
+        engine
+            .set_policy(
+                &ctx(),
+                Some(
+                    r#"{
+                        "groups": {"group:ops": ["bob@example.com"]},
+                        "tagOwners": {
+                            "tag:web": ["alice@"],
+                            "tag:db": ["group:ops"],
+                            "tag:any": ["autogroup:member"],
+                            "tag:child": ["tag:web"],
+                            "tag:nobodys": [],
+                            "tag:admins": ["autogroup:admin"],
+                        },
+                        "acls": [],
+                    }"#,
+                ),
+            )
+            .unwrap();
+        // By name, through a group, and as any member of the tailnet.
+        may(1, &["tag:web", "tag:any"]).unwrap();
+        may(2, &["tag:db", "tag:any"]).unwrap();
+        // Every tag refused is named, one that is not defined among
+        // them, and one is enough to refuse.
+        let err = may(2, &["tag:any", "tag:web", "tag:nobodys", "tag:undefined"]).unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Invalid(m) if m == "requested tags [tag:nobodys tag:undefined tag:web] are invalid or not permitted"),
+            "{err}"
+        );
+        assert!(may(1, &["tag:db"]).is_err());
+        assert!(may(1, &["tag:admins"]).is_err());
+        // Someone the tailnet does not know owns nothing.
+        assert!(may(9, &["tag:web"]).is_err());
+        assert!(may(9, &["tag:any"]).is_err());
+        // Owning a tag does not give the tags that tag owns.
+        assert!(may(1, &["tag:child"]).is_err());
+        // The administrator is told which tag is not defined.
+        let err = engine
+            .check_tags(&ctx(), &users, Actor::Admin, &tags(&["tag:undefined"]))
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Invalid(m) if m == "tag:undefined is not defined in the policy's tagOwners"),
+            "{err}"
+        );
+        // Asking for nothing is refused nobody.
+        may(9, &[]).unwrap();
+    }
+
+    #[test]
     fn users_are_matched_by_name_and_tagged_nodes_by_tag() {
         let (users, nodes) = (
             users(),
@@ -617,6 +678,46 @@ mod tests {
         engine.set_policy(&ctx(), Some(POLICY)).unwrap();
         assert_eq!(peers(&engine, view, 3), [2]);
         assert!(peers(&engine, view, 1).is_empty());
+    }
+
+    #[test]
+    fn an_address_noted_on_a_local_user_does_not_name_them() {
+        // The policy gives rights to bob@example.com. An administrator
+        // wrote that address on a local user; the provider says it of
+        // another.
+        let mut local = User::local(UserId(1), "robert");
+        local.email = Some("bob@example.com".into());
+        let mut bob = User::local(UserId(2), "bob");
+        bob.provider = Some(rustscale_types::ProviderIdentity::new(
+            "https://idp.example",
+            "sub-2",
+        ));
+        bob.email = Some("bob@example.com".into());
+        let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
+        let engine = AclPolicyEngine::new();
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
+
+        // The provider's user is still the one named, unambiguously.
+        let users = [local.clone(), bob];
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        assert_eq!(peers(&engine, view, 3), [2]);
+        assert!(peers(&engine, view, 1).is_empty());
+        // Alone, the local user is not named by the address at all.
+        let users = [local];
+        let nodes = [node(1, 1, &[]), node(3, 1, &["tag:web"])];
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        assert!(peers(&engine, view, 3).is_empty());
+        assert!(sources(&engine, view, 3).is_empty());
+        // Nothing the policy is judged by holds the address: not user
+        // aliases, and not the SSH logins made from a user's address.
+        let seen = policy_users(&users);
+        assert_eq!((&*seen[0].name, &seen[0].email), ("robert", &None));
     }
 
     #[test]

@@ -31,7 +31,8 @@ use axum::routing::get;
 use axum::{Form, Router};
 use rustscale_core::{Approval, CoreError, PendingRegistration, PendingSshCheck, SshCheckDecision};
 use rustscale_plugin_api::{
-    Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginPurpose, RegistrationId,
+    Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginPurpose, PluginError,
+    RegistrationId,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -265,9 +266,26 @@ fn device_details(device: &PendingRegistration) -> String {
     } else {
         &device.os
     };
+    // Whoever approves the device gives it these, so they are shown
+    // what it asks for.
+    let tags = if device.request_tags.is_empty() && !device.request_tags_cut {
+        String::new()
+    } else {
+        let tags: Vec<&str> = device.request_tags.iter().map(String::as_str).collect();
+        // Asking for more than is kept is refused whoever approves.
+        let cut = if device.request_tags_cut {
+            " and more: too many or too long, so this device will be refused"
+        } else {
+            ""
+        };
+        format!(
+            "<dt>Tags it asks for</dt><dd>{}{cut}</dd>",
+            escape(&tags.join(", "))
+        )
+    };
     format!(
         "<dl><dt>Device</dt><dd>{}</dd><dt>Operating system</dt><dd>{}</dd>\
-         <dt>Machine key</dt><dd><code>{}</code></dd></dl>",
+         <dt>Machine key</dt><dd><code>{}</code></dd>{tags}</dl>",
         escape(&device.hostname),
         escape(os),
         escape(&device.machine_key.to_string()),
@@ -612,6 +630,15 @@ async fn confirm(
             page(StatusCode::OK, "Device added", &body)
         }
         Err(CoreError::NoSuchRegistration) => expired(),
+        // The device asked for tags this user may not give, or the
+        // machine holds nodes that leave no single one to tag. The
+        // client has been told the same.
+        Err(CoreError::Plugin(PluginError::Invalid(reason))) => {
+            message(StatusCode::FORBIDDEN, "Device not added", &reason)
+        }
+        Err(e @ (CoreError::AmbiguousMachine | CoreError::MachineTaggedByAnother)) => {
+            message(StatusCode::CONFLICT, "Device not added", &e.to_string())
+        }
         Err(e) => {
             tracing::error!(error = %e, "completing a registration failed");
             failed()

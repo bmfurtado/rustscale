@@ -110,7 +110,14 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no
   devices. An e-mail address is looked at only when no user has the alias
-  as their name.
+  as their name, and only an address an identity provider gave: one an
+  administrator notes on a local user with `users create --email` is for
+  people to read and names nobody, in user aliases and in the SSH
+  logins made from a user's address alike. The maintainer decided this
+  on 2026-12-30. It keeps what was true before that option existed,
+  that a local user is named by their name alone, and is stricter than
+  Headscale, which also matches such an address. Tailscale's own
+  service has no users without an identity provider to compare with.
 - **Ported where Tailscale's behaviour had to be discovered.** The engine
   is written against the captures, but the order rules are emitted in, how
   sources are written, what subnet routers and exit nodes receive and who
@@ -217,10 +224,49 @@ change rather than once per node. One evaluation is quadratic in the
 number of nodes for peer visibility; revisit when tailnets of thousands of
 nodes are a target.
 
+## Tags a client asks for
+
+Agreed by the maintainer on 2026-12-30.
+
+A client can ask for tags itself (`tailscale up --advertise-tags`). It
+gets them when the user who logs it in, or the user an administrator
+approves it for, owns every one of them under `tagOwners`; otherwise the
+registration is refused with Headscale's message and nothing is stored.
+The node is then a tagged node like one joined with a tagged key: it
+keeps the user as the one who tagged it and its key does not expire.
+
+- Who owns a tag is the rule of decision 0011, the one that holds for
+  the creator of a pre-auth key: the tag's owners name the user, a group
+  they are in, `autogroup:member` or a role they hold, or their role
+  applies any tag. Owning a tag does not give the tags that tag owns.
+- Without a policy, or without a policy engine, nobody owns a tag. This
+  is so even where no policy means everyone reaches everyone: giving a
+  tag is a privilege a policy grants, not a default.
+- A pre-auth key says which tags its nodes get. A client that asks
+  beside a key for tags the key gives anyway gets what the key gives; one
+  that asks for any other tag is refused. Headscale's releases refuse
+  both; Tailscale and Headscale's development branch accept the first,
+  which is what clients joining with an OAuth-made key always do, and
+  also let owned tags replace the key's (#109).
+- A request is granted whole or refused. One that names more tags than
+  the server keeps (32, of 128 characters) is refused whoever approves
+  it, so that nobody confirms tags other than those asked for.
+- The login and approval pages show the tags a device asks for, since
+  confirming gives them. A device that asks again with other tags
+  starts a new registration with a new login URL, and the earlier one is
+  gone: a confirmation gives the tags that were on the page or nothing.
+- A login that asks for tags never touches another user's node on the
+  same machine (decision 0015). It renews the tagged node this user put
+  there, or tags this user's own node, or makes a new one. Where someone
+  else put the machine's tagged node there, it is refused: only a key an
+  administrator made takes over a node whoever it belongs to.
+
+The check is `PolicyEngine::check_tags`, asked on behalf of that user. It
+runs inside the registration's transaction, against the users of that
+transaction. A tag the policy does not define is refused to a user in the
+same words as one they do not own.
+
 ## Not decided here
 
-- Tags a client asks for with `--advertise-tags` (#22). Tags come only
-  from pre-auth keys and `nodes tag` today, both in an administrator's
-  hands.
 - Policy self-tests (#20), SSH rules (#21), subnet routes, exit nodes and
   auto-approval (#19).

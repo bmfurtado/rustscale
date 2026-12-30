@@ -195,6 +195,7 @@ status = "partial"
 tests = [
     "rustscale-server::clients_show_the_profile_a_user_was_created_with",
     "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
+    "rustscale-policy::an_address_noted_on_a_local_user_does_not_name_them",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::admin_users_create_and_list",
 ]
@@ -558,6 +559,29 @@ tests = [
     "rustscale-policy::policy_tests_pass_and_fail_as_on_tailscale",
     "rustscale-server::a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing",
     "rustscale-server::policy_check_accepts_and_refuses_files_without_a_server",
+]
+
+[[feature]]
+id = "protocol.request-tags"
+area = "protocol"
+source = "headscale"
+description = "Tags a client asks for (`tailscale up --advertise-tags`), given only by their owners"
+status = "partial"
+tests = [
+    "rustscale-server::clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale",
+    "rustscale-server::admin_nodes_register_gives_requested_tags_only_for_their_owner",
+    "rustscale-server::tags_a_device_asks_for_are_shown_and_refused_unless_the_user_owns_them",
+    "rustscale-core::a_client_gets_the_tags_it_asks_for_when_its_user_owns_them",
+    "rustscale-core::tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client",
+    "rustscale-core::requested_tags_are_read_from_hostinfo_and_marked_when_not_kept_whole",
+    "rustscale-core::a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part",
+    "rustscale-core::asking_for_tags_a_key_already_gives_changes_nothing",
+    "rustscale-core::a_first_login_gives_tags_to_the_user_it_creates",
+    "rustscale-server::a_user_who_logs_in_gives_the_tags_they_own_under_the_policy",
+    "rustscale-core::a_login_asking_for_tags_leaves_other_users_nodes_alone",
+    "rustscale-core::tags_changed_after_they_were_shown_cannot_be_confirmed",
+    "rustscale-server::confirming_does_not_give_tags_asked_for_after_the_page_was_shown",
+    "rustscale-policy::a_tag_is_given_only_by_its_owners",
 ]
 
 [[feature]]
