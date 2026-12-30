@@ -27,15 +27,10 @@ const POLICY: &str = r#"{
 }"#;
 
 async fn state() -> AppState {
-    state_from("").await
-}
-
-/// As [`state`], with `more` added to the configuration.
-async fn state_from(more: &str) -> AppState {
-    let cfg = Config::from_toml(&format!(
+    let cfg = Config::from_toml(
         "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\nbackend = \"memory\"\n\
-         [dns]\nbase_domain = \"ts.example.com\"\n{more}"
-    ))
+         [dns]\nbase_domain = \"ts.example.com\"",
+    )
     .unwrap();
     let tailnet = build_tailnet(&cfg).await.unwrap();
     tailnet.set_policy(POLICY).await.unwrap();
@@ -883,7 +878,8 @@ async fn devices_are_listed_tagged_and_deleted() {
 
 #[tokio::test]
 async fn a_key_and_a_device_say_whether_the_device_is_approved() {
-    let state = state_from("[node]\ndevice_approval = true").await;
+    let state = state().await;
+    state.tailnet.set_device_approval(true).await.unwrap();
     let app = router(state.clone());
     let token = token(&state, &["all"], &["tag:k8s-operator"]).await;
     let keys = "/api/v2/tailnet/-/keys";

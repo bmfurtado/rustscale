@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, OAuthClientId,
-    ProviderIdentity, Role, User, UserId, UserProfile,
+    ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
 };
 
 use crate::{LocalProfile, NewAuthKey, NewNode, NewOAuthClient, PluginError, SshCheckProof, Store};
@@ -1484,6 +1484,47 @@ pub async fn policy_version_counts_every_change(store: &dyn Store) {
     store.create_user("alice").await.unwrap();
     store.bump_generation().await.unwrap();
     assert_eq!(store.policy_version().await.unwrap(), 4);
+}
+
+/// The tailnet has the default settings until some are set, the last
+/// ones set are the ones read, and a transaction that is dropped sets
+/// none.
+pub async fn tailnet_settings_are_kept(store: &dyn Store) {
+    assert_eq!(
+        store.tailnet_settings().await.unwrap(),
+        TailnetSettings::default()
+    );
+    let waiting = TailnetSettings {
+        device_approval: true,
+    };
+    store.set_tailnet_settings(&waiting).await.unwrap();
+    assert_eq!(store.tailnet_settings().await.unwrap(), waiting);
+    store.set_tailnet_settings(&waiting).await.unwrap();
+    assert_eq!(store.tailnet_settings().await.unwrap(), waiting);
+
+    let tx = store.begin().await.unwrap();
+    tx.set_tailnet_settings(&TailnetSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        tx.tailnet_settings().await.unwrap(),
+        TailnetSettings::default()
+    );
+    drop(tx);
+    assert_eq!(store.tailnet_settings().await.unwrap(), waiting);
+
+    let tx = store.begin().await.unwrap();
+    tx.set_tailnet_settings(&TailnetSettings::default())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        store.tailnet_settings().await.unwrap(),
+        TailnetSettings::default()
+    );
+    // Nothing else moves with them.
+    assert_eq!(store.generation().await.unwrap(), 0);
+    assert_eq!(store.policy_version().await.unwrap(), 0);
 }
 
 /// The generation starts at 0 and moves only when asked to.

@@ -196,7 +196,6 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         auto_update: config.auto_update.enabled,
         operation_timeout: config.operation_timeout,
         ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
-        device_approval: config.node.device_approval,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -1709,15 +1708,43 @@ mod tests {
 
     /// A server where new devices wait for approval.
     async fn state_with_device_approval() -> AppState {
-        let cfg = Config::from_toml(&format!(
-            "{NO_FETCHING}[node]\ndevice_approval = true\n[store]\nbackend = \"memory\""
-        ))
-        .unwrap();
-        AppState::new(
-            build_tailnet(&cfg).await.unwrap(),
-            Arc::new(ControlKey::generate().unwrap()),
-            &cfg.server_url,
-        )
+        let state = state().await;
+        state.tailnet.set_device_approval(true).await.unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn admin_settings_are_shown_and_changed_while_running() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let settings = "/v1/settings";
+        let (status, shown) = call(&app, "GET", settings, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(shown, json!({"device_approval": false}));
+
+        let on = json!({"device_approval": true});
+        let (status, changed) = call(&app, "PUT", settings, Some(on.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(changed, on);
+        assert!(state.tailnet.device_approval().await.unwrap());
+        // A setting that is not named stays as it is.
+        let (status, kept) = call(&app, "PUT", settings, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(kept, on);
+        // One the server does not know, or a value that is no switch, is
+        // refused and changes nothing.
+        for bad in [
+            json!({"device_approval": "yes"}),
+            json!({"device_approval": false, "devices_approval": true}),
+        ] {
+            let (status, _) = call(&app, "PUT", settings, Some(bad.clone())).await;
+            assert!(status.is_client_error(), "{bad}: {status}");
+        }
+        assert_eq!(call(&app, "GET", settings, None).await.1, on);
+
+        let off = json!({"device_approval": false});
+        assert_eq!(call(&app, "PUT", settings, Some(off.clone())).await.1, off);
+        assert!(!state.tailnet.device_approval().await.unwrap());
     }
 
     #[tokio::test]

@@ -182,6 +182,22 @@ pub struct ApproveNode {
     pub approved: bool,
 }
 
+/// The tailnet's settings, as `/v1/settings` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// Whether a new device waits for an administrator's approval.
+    pub device_approval: bool,
+}
+
+/// The settings to change, for `/v1/settings`. One left out stays as it
+/// is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_approval: Option<bool>,
+}
+
 /// The routes a node is to be approved for, replacing the ones it has.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApproveRoutes {
@@ -386,6 +402,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
         .route("/v1/nodes/{id}/approval", put(approve_node))
+        .route("/v1/settings", get(settings).put(change_settings))
         .route("/v1/nodes/{id}/update-client", post(update_client))
         .route("/v1/ssh/checks", get(list_ssh_checks))
         .route("/v1/ssh/checks/{id}/approve", post(approve_ssh_check))
@@ -1082,6 +1099,29 @@ async fn approve_node(
         .set_node_approval(NodeId(id), req.approved)
         .await;
     changed_node(&state, id, result).await
+}
+
+/// The tailnet's settings.
+async fn settings(State(state): State<AppState>) -> ApiResult<Settings> {
+    Ok(Json(Settings {
+        device_approval: state.tailnet.device_approval().await.map_err(core_error)?,
+    }))
+}
+
+/// Change the tailnet's settings, and answer with all of them as they
+/// now are. They take effect at once and are kept across restarts.
+async fn change_settings(
+    State(state): State<AppState>,
+    Json(req): Json<ChangeSettings>,
+) -> ApiResult<Settings> {
+    if let Some(waits) = req.device_approval {
+        state
+            .tailnet
+            .set_device_approval(waits)
+            .await
+            .map_err(core_error)?;
+    }
+    settings(State(state)).await
 }
 
 /// Give nodes that lack an address one.

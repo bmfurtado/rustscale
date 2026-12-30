@@ -263,11 +263,17 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // 15: whether a device is part of the tailnet or waits for an
     // administrator's approval, and whether a key approves the devices
     // that join with it. Every node from before was let in without
-    // waiting and stays so; no key from before approves.
+    // waiting and stays so; no key from before approves. With them, the
+    // tailnet's settings, which say whether new devices wait: at most
+    // one row, and no row means the defaults.
     "ALTER TABLE nodes ADD COLUMN approved INTEGER NOT NULL DEFAULT 1
         CHECK (approved IN (0, 1));
     ALTER TABLE auth_keys ADD COLUMN preapproved INTEGER NOT NULL DEFAULT 0
-        CHECK (preapproved IN (0, 1));",
+        CHECK (preapproved IN (0, 1));
+    CREATE TABLE tailnet_settings (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        device_approval INTEGER NOT NULL DEFAULT 0 CHECK (device_approval IN (0, 1))
+    ) STRICT;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -423,6 +429,7 @@ mod tests {
                 "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
+                "tailnet_settings",
                 "users"
             ]
         );
@@ -603,6 +610,7 @@ mod tests {
                 "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
+                "tailnet_settings",
                 "users"
             ]
         );
@@ -713,6 +721,7 @@ mod tests {
                 "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
+                "tailnet_settings",
                 "users"
             ]
         );
@@ -933,6 +942,7 @@ mod tests {
                 "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
+                "tailnet_settings",
                 "users"
             ]
         );

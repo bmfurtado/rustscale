@@ -1098,7 +1098,9 @@ async fn removed_peers_and_deleted_nodes_are_signalled() {
 
 #[tokio::test]
 async fn a_device_that_waits_for_approval_is_told_so_and_joins_once_approved() {
-    let server = server_with("[node]\ndevice_approval = true").await;
+    let server = server().await;
+    let tailnet = &server.state.tailnet;
+    assert!(tailnet.set_device_approval(true).await.unwrap());
     let key = |preapproved| rustscale_auth_preauth::KeyOptions {
         reusable: true,
         preapproved,

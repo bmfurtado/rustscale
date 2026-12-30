@@ -68,6 +68,25 @@ enum Command {
     /// policy for someone to confirm who is behind them.
     #[command(subcommand)]
     SshChecks(SshChecksCommand),
+    /// Show or change the settings of the tailnet. They are kept in the
+    /// database and changed while the server runs.
+    #[command(subcommand)]
+    Settings(SettingsCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum SettingsCommand {
+    /// The settings as they are now.
+    Show,
+    /// Change settings. One that is not named stays as it is.
+    Set {
+        /// Whether a new device waits until an administrator approves
+        /// it (`nodes approve`) before it is part of the tailnet. It
+        /// changes no device that is already registered: switching it
+        /// off approves none of the devices that wait.
+        #[arg(long, value_name = "true|false")]
+        device_approval: Option<bool>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -267,7 +286,8 @@ struct CreateKey {
     #[arg(long = "as", value_name = "USER")]
     created_by: Option<String>,
     /// A device that joins with this key is approved by it: it does not
-    /// wait for `nodes approve` where `node.device_approval` is on.
+    /// wait for `nodes approve` where `settings set --device-approval true`
+    /// makes new devices wait.
     #[arg(long)]
     preapproved: bool,
 }
@@ -436,6 +456,9 @@ async fn main() -> anyhow::Result<()> {
             ssh_checks(&client(&cli.config, cli.socket)?, cli.output, cmd).await
         }
         Command::Nodes(cmd) => nodes(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
+        Command::Settings(cmd) => {
+            settings(&client(&cli.config, cli.socket)?, cli.output, cmd).await
+        }
         Command::Policy(cmd) => policy(&cli.config, cli.socket, cli.output, cmd).await,
     }
 }
@@ -799,6 +822,31 @@ fn ssh_check_id(text: &str) -> anyhow::Result<&str> {
         anyhow::bail!("{id:?} is not the id of a waiting SSH connection: expected 64 hex digits");
     }
     Ok(id)
+}
+
+async fn settings(
+    client: &admin::Client,
+    output: Output,
+    cmd: SettingsCommand,
+) -> anyhow::Result<()> {
+    let settings: admin::Settings = match cmd {
+        SettingsCommand::Show => client.get("/v1/settings").await?,
+        SettingsCommand::Set { device_approval } => {
+            let change = admin::ChangeSettings { device_approval };
+            client.put_for("/v1/settings", &change).await?
+        }
+    };
+    if output == Output::Json {
+        return print_json(&settings);
+    }
+    print_table(
+        &["SETTING", "VALUE"],
+        &[vec![
+            "device-approval".into(),
+            settings.device_approval.to_string(),
+        ]],
+    );
+    Ok(())
 }
 
 async fn ssh_checks(

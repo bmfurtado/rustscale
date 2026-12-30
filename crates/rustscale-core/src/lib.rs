@@ -119,10 +119,6 @@ pub struct CoreConfig {
     /// it is removed. A node that reconnects in that time is kept, with
     /// its addresses.
     pub ephemeral_inactivity_timeout: Duration,
-    /// Whether a new device waits for an administrator's approval
-    /// before it is part of the tailnet (see [`Node::approved`]).
-    /// Changing this changes no device that is already registered.
-    pub device_approval: bool,
 }
 
 impl CoreConfig {
@@ -155,7 +151,6 @@ impl Default for CoreConfig {
             auto_update: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
             ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
-            device_approval: false,
         }
     }
 }
@@ -1051,7 +1046,10 @@ impl Tailnet {
         } else {
             match on_machine.first() {
                 Some(known) => known.approved,
-                None => !self.inner.config.device_approval,
+                // Read with the registration, so that a device that
+                // registers as the setting is switched on is not let in
+                // by what the setting was a moment before.
+                None => !store.tailnet_settings().await?.device_approval,
             }
         };
         // A node key names one node. Checked here, in the transaction: a
@@ -1223,7 +1221,7 @@ impl Tailnet {
     /// such node.
     ///
     /// This holds whether or not new devices wait for approval
-    /// ([`CoreConfig::device_approval`]): that setting only says what
+    /// ([`Tailnet::device_approval`]): that setting only says what
     /// happens to a device when it first registers.
     pub async fn set_node_approval(
         &self,
@@ -1266,9 +1264,39 @@ impl Tailnet {
         Ok(Some(node))
     }
 
-    /// Whether a new device waits for an administrator's approval.
-    pub fn device_approval(&self) -> bool {
-        self.inner.config.device_approval
+    /// Whether a device that registers for the first time waits for an
+    /// administrator's approval before it is part of the tailnet (see
+    /// [`Node::approved`]).
+    pub async fn device_approval(&self) -> CoreResult<bool> {
+        within(&self.ctx(), async {
+            Ok(self.store().tailnet_settings().await?.device_approval)
+        })
+        .await
+    }
+
+    /// Say whether new devices wait for approval from now on. It is kept
+    /// in the store and holds across restarts. No device that is already
+    /// registered changes: the ones that wait keep waiting when it is
+    /// switched off, and the ones let in stay in when it is switched on.
+    /// Returns whether the setting changed.
+    pub async fn set_device_approval(&self, waits: bool) -> CoreResult<bool> {
+        let changed = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let mut settings = tx.tailnet_settings().await?;
+            if settings.device_approval == waits {
+                return Ok(false);
+            }
+            settings.device_approval = waits;
+            tx.set_tailnet_settings(&settings).await?;
+            // Nothing a client is told changes, so the generation stays.
+            tx.commit().await?;
+            Ok(true)
+        })
+        .await?;
+        if changed {
+            tracing::info!(waits, "device approval setting changed");
+        }
+        Ok(changed)
     }
 
     /// Create a local user, described by `profile`. A new user can change

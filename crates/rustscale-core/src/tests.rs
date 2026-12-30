@@ -1014,6 +1014,7 @@ async fn tags_a_key_may_give_replace_the_keys_own_when_asked_for() {
             tags: ["tag:ci".to_owned()].into(),
             tags_by: Actor::Admin,
             ephemeral: false,
+            approves_device: false,
         },
     }));
     // A key for `ops` made by another user.
@@ -4949,11 +4950,9 @@ async fn tailnet_with_device_approval(waits: bool) -> (Tailnet, UserId) {
             },
         }),
     ];
-    let config = CoreConfig {
-        device_approval: waits,
-        ..CoreConfig::default()
-    };
-    (Tailnet::with_config(plugins, config), user)
+    let net = Tailnet::new(plugins);
+    assert_eq!(net.set_device_approval(waits).await.unwrap(), waits);
+    (net, user)
 }
 
 /// The ids of the peers `viewer` is told about.
@@ -5021,6 +5020,42 @@ async fn a_new_device_waits_for_approval_and_is_told_about_nobody() {
     // There is no approving a node that does not exist.
     let missing = net.set_node_approval(NodeId(99), true).await.unwrap();
     assert!(missing.is_none());
+}
+
+#[tokio::test]
+async fn the_setting_is_switched_while_running_and_changes_no_registered_device() {
+    let (net, _) = tailnet_with_device_approval(false).await;
+    let store = net.plugins().store.clone();
+    assert!(!net.device_approval().await.unwrap());
+    let early = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert!(early.approved);
+
+    // Switched on, the next new device waits. The one let in before
+    // stays in, also when it comes back with a new node key.
+    // Switching tells no client anything, so the generation stays.
+    let generation = store.generation().await.unwrap();
+    assert!(net.set_device_approval(true).await.unwrap());
+    assert!(net.device_approval().await.unwrap());
+    assert!(!net.set_device_approval(true).await.unwrap());
+    assert_eq!(store.generation().await.unwrap(), generation);
+    let waiting = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    assert!(!waiting.approved);
+    let again = authorized(net.register(input(1, 11, Some("good"))).await.unwrap());
+    assert_eq!((again.id, again.approved), (early.id, true));
+
+    // The setting is the store's, so it holds for a server started on
+    // the same store.
+    let restarted = Tailnet::new(Plugins::with_store(store.clone()));
+    assert!(restarted.device_approval().await.unwrap());
+
+    // Switched off, new devices join at once, and the one that waits
+    // still waits for its approval.
+    assert!(net.set_device_approval(false).await.unwrap());
+    assert!(!restarted.device_approval().await.unwrap());
+    let late = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    assert!(late.approved);
+    assert_eq!(approvals(&net).await, [true, false, true]);
+    assert_eq!(peers_of(&net, early.id).await, [late.id]);
 }
 
 #[tokio::test]
@@ -5254,11 +5289,8 @@ async fn the_policy_approves_no_routes_for_a_device_until_the_device_is_approved
     // Approves a tagged node's routes inside 10.0.0.0/8, and fails the
     // test if asked about a node that is not in its view.
     plugins.policy = Some(Arc::new(RouteApprover::default()));
-    let config = CoreConfig {
-        device_approval: true,
-        ..CoreConfig::default()
-    };
-    let net = Tailnet::with_config(plugins, config);
+    let net = Tailnet::new(plugins);
+    net.set_device_approval(true).await.unwrap();
     let approved_routes = async |node: NodeId| {
         let node = store.get_node(node).await.unwrap().unwrap();
         node.approved_routes

@@ -547,13 +547,17 @@ tests = [
 id = "nodes.device-approval"
 area = "nodes"
 source = "tailscale-client"
-description = "Device approval (`node.device_approval`): a new device waits, told `MachineAuthorized` false and nothing of the tailnet, until an administrator approves it; set in the config file, not changeable while running"
+description = "Device approval: a new device waits, told `MachineAuthorized` false and nothing of the tailnet, until an administrator approves it; a setting of the tailnet kept in the store and switched while running (`settings set --device-approval`), where Headscale reads `node.device_approval` from its config file"
 status = "partial"
 tests = [
     "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
     "rustscale-server::a_device_that_waits_for_approval_is_told_so_and_joins_once_approved",
     "rustscale-server::a_device_that_waits_for_approval_may_not_use_the_relay",
-    "rustscale-server::new_devices_wait_for_approval_only_when_asked_to",
+    "rustscale-server::admin_settings_are_shown_and_changed_while_running",
+    "rustscale-server::the_config_file_does_not_say_whether_new_devices_wait",
+    "rustscale-core::the_setting_is_switched_while_running_and_changes_no_registered_device",
+    "rustscale-store-sqlite::tailnet_settings_are_kept",
+    "rustscale-store-memory::tailnet_settings_are_kept",
     "rustscale-core::a_new_device_waits_for_approval_and_is_told_about_nobody",
     "rustscale-core::devices_join_approved_unless_new_devices_are_to_wait",
     "rustscale-core::a_device_keeps_its_decision_when_it_comes_back_or_logs_in_again",

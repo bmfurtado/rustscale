@@ -33,7 +33,7 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
-    OAuthClientId, ProviderIdentity, Role, User, UserId, UserProfile,
+    OAuthClientId, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
 };
 
 const PLUGIN: &str = "sqlite";
@@ -1427,6 +1427,39 @@ impl Store for SqliteStore {
 
     async fn policy_version(&self) -> PluginResult<u64> {
         self.with(|conn| counter(conn, POLICY_VERSION)).await
+    }
+
+    async fn tailnet_settings(&self) -> PluginResult<TailnetSettings> {
+        self.with(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT device_approval FROM tailnet_settings WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok(TailnetSettings {
+                            device_approval: row.get(0)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(backend)?;
+            Ok(row.unwrap_or_default())
+        })
+        .await
+    }
+
+    async fn set_tailnet_settings(&self, settings: &TailnetSettings) -> PluginResult<()> {
+        let settings = settings.clone();
+        self.with(move |conn| {
+            conn.execute(
+                "INSERT INTO tailnet_settings (id, device_approval) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET device_approval = excluded.device_approval",
+                [settings.device_approval],
+            )
+            .map_err(backend)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn generation(&self) -> PluginResult<u64> {

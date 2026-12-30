@@ -1,7 +1,8 @@
 # 0019: Device approval
 
-Status: proposed. One choice is open for the maintainer: where the
-setting lives (see "The open choice").
+Status: accepted (2026-12-30): the maintainer chose to keep the setting
+in the database, changed while the server runs (see "Where the setting
+lives").
 
 ## What Tailscale's own service does
 
@@ -24,8 +25,8 @@ file (`node.device_approval`).
 
 ### Who waits
 
-`[node] device_approval = true` makes new devices wait. It is off by
-default. When a device registers:
+`rustscale settings set --device-approval true` makes new devices
+wait. It is off by default. When a device registers:
 
 1. It joins with a pre-approved key (`preauthkeys create
    --preapproved`): the device is approved.
@@ -93,25 +94,39 @@ behave the same way.
 `Tailnet::set_node_approval(node, approved)` is the operation behind
 `POST /device/{id}/authorized`. `Node.approved` is `authorized`,
 `AuthKey.preapproved` is `preauthorized`, and
-`Tailnet::device_approval()` is `devicesApprovalOn`.
+`Tailnet::device_approval()` is `devicesApprovalOn`, and
+`Tailnet::set_device_approval(on)` changes it.
 
-## The open choice
+## Where the setting lives
 
-Where the setting lives.
+In the database, as a setting of the tailnet, as on Tailscale. It is
+not in the configuration file.
 
-- **In the configuration file** (built here, recommended for now). It
-  is how every other setting of this server works today, key expiry
-  included, and how Headscale does it. Changing it takes a restart. The
-  API v2 can show `devicesApprovalOn` but not change it.
-- **In the database, changed while running**, as on Tailscale: by a
-  command now and by the API v2's `PATCH /tailnet/-/settings` later,
-  which is what Tailscale's Terraform provider uses. This needs a place
-  for tailnet settings in the `Store` trait, and the same question then
-  arises for key expiry and the other tailnet settings Tailscale has.
-  That is better decided once for all of them, with the API v2 (#8).
+- `rustscale settings show` shows it. `rustscale settings set
+  --device-approval true|false` changes it.
+- A change takes effect at once, without a restart, and holds across
+  restarts.
+- It is read inside the transaction that registers a device. A device
+  that registers while the setting is switched is judged by one value
+  or the other, never let in by a stale one.
+- Switching it changes no registered device and tells no client
+  anything.
+- `[node] device_approval` in the configuration file, Headscale's key,
+  is refused as an unknown key. The server does not start with a
+  setting it would ignore.
 
-Moving from the first to the second later changes where one boolean is
-read from. No stored device changes.
+The `Store` trait gains `tailnet_settings` and `set_tailnet_settings`,
+which read and replace one `TailnetSettings` value. Other settings of
+the tailnet that Tailscale lets an administrator change while running
+can join it there. Key expiry and the others that are in the
+configuration file today stay there until someone decides to move
+them.
+
+The other choice was the configuration file, as Headscale does and as
+every other setting of this server works. It was built first. It was
+not taken because changing it takes a restart, and because the API
+v2's `PATCH /tailnet/-/settings`, which Tailscale's Terraform provider
+uses, could then show `devicesApprovalOn` but not change it.
 
 ## Differences from Headscale that remain
 
@@ -119,13 +134,17 @@ read from. No stored device changes.
   gets none.
 - Headscale still hands waiting devices to its policy engine for
   filter rules. Here the engine does not see them.
+- Headscale keeps the setting in its configuration file. Here it is in
+  the database, as on Tailscale.
 
 ## How it is checked
 
 `a_new_device_waits_until_an_administrator_approves_it` runs two
 official clients: one joins with a pre-approved key, the other waits,
 shows the client's own "not yet approved" message, cannot reach the
-first, and starts working when approved, without a new login.
+first, and starts working when approved, without a new login. The test
+switches the setting on with the command while the server runs, and
+off again at the end, after which a third client joins at once.
 
 The pinned Headscale (0.29.8) has no device approval, so there is no
 automated comparison yet. Headscale 0.30.0-beta.1 was run by hand with

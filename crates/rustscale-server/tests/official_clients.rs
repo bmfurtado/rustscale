@@ -4738,11 +4738,13 @@ fn a_new_device_waits_until_an_administrator_approves_it() {
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let config = format!(
-        "{}\n[node]\ndevice_approval = true\n",
-        relay.rustscale_config()
-    );
-    let server = RustscaleProcess::start(bin, &config).unwrap();
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    // New devices are made to wait while the server runs.
+    let shown = server.admin_text(&["settings", "show"]).unwrap();
+    assert!(shown.contains("false"), "{shown}");
+    let set = ["settings", "set", "--device-approval", "true"];
+    let shown = server.admin_text(&set).unwrap();
+    assert!(shown.contains("true"), "{shown}");
     server.create_user("alice").unwrap();
     let plain = server.create_auth_key("alice", &["--reusable"]).unwrap();
     let approving = server
@@ -4826,6 +4828,20 @@ fn a_new_device_waits_until_an_administrator_approves_it() {
     member.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let out = member
         .ping(&newcomer.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
+    assert!(out.contains("pong"), "{out}");
+
+    // Switched off while the server runs, the next new device joins at
+    // once with the ordinary key.
+    let set = ["settings", "set", "--device-approval", "false"];
+    let shown = server.admin_text(&set).unwrap();
+    assert!(shown.contains("false"), "{shown}");
+    let late = TailscaleNode::start(&net, "late").unwrap();
+    join(&server, &late, &plain);
+    late.wait_for_peers(2, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
+    let out = late
+        .ping(&member_ip)
         .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
     assert!(out.contains("pong"), "{out}");
 }

@@ -90,10 +90,6 @@ pub struct NodeConfig {
     pub expiry: Expiry,
     #[serde(default)]
     pub ephemeral: EphemeralConfig,
-    /// Whether a new device waits for an administrator's approval
-    /// before it is part of the tailnet.
-    #[serde(default)]
-    pub device_approval: bool,
     #[serde(default)]
     pub routes: RoutesConfig,
 }
@@ -103,7 +99,6 @@ impl Default for NodeConfig {
         Self {
             expiry: default_node_expiry(),
             ephemeral: EphemeralConfig::default(),
-            device_approval: false,
             routes: RoutesConfig::default(),
         }
     }
@@ -1265,23 +1260,6 @@ mod tests {
     }
 
     #[test]
-    fn new_devices_wait_for_approval_only_when_asked_to() {
-        let with = |node: &str| {
-            Config::from_toml(&format!("server_url = \"https://rs.example.com\"\n{node}"))
-        };
-        assert!(!with("").unwrap().node.device_approval);
-        assert!(
-            !with("[node]\nexpiry = \"90d\"")
-                .unwrap()
-                .node
-                .device_approval
-        );
-        let on = with("[node]\ndevice_approval = true").unwrap();
-        assert!(on.node.device_approval);
-        assert!(with("[node]\ndevice_approval = \"yes\"").is_err());
-    }
-
-    #[test]
     fn operation_timeout_is_a_duration_longer_than_zero() {
         let with = |value: &str| {
             Config::from_toml(&format!(
@@ -2124,6 +2102,16 @@ mod tests {
         for bad in ["\"\"", "\"localhost\"", "\":9090\"", "9090", "true"] {
             assert!(with(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Whether new devices wait for approval is a setting of the
+    /// tailnet, kept in the store. Headscale's key for it is refused, so
+    /// that nobody runs a server believing it makes devices wait.
+    #[test]
+    fn the_config_file_does_not_say_whether_new_devices_wait() {
+        let config = "server_url = \"https://rs.example.com\"\n[node]\ndevice_approval = true";
+        let refused = Config::from_toml(config).unwrap_err().to_string();
+        assert!(refused.contains("device_approval"), "{refused}");
     }
 
     #[test]
