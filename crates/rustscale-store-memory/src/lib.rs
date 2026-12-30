@@ -291,6 +291,7 @@ impl Store for MemoryStore {
             approved: new.approved,
             name_chosen: false,
             tags_given: false,
+            cap_version: None,
         };
         s.nodes.insert(node.id, node.clone());
         Ok(node)

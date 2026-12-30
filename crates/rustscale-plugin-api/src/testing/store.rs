@@ -572,6 +572,15 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
         Some(approved.clone())
     );
 
+    // The version of the node's client is kept once it is known.
+    assert_eq!(approved.cap_version, None);
+    approved.cap_version = Some(130);
+    store.update_node(approved.clone()).await.unwrap();
+    assert_eq!(
+        store.get_node(approved.id).await.unwrap(),
+        Some(approved.clone())
+    );
+
     // That an administrator chose the name, or gave the tags, is
     // stored and taken back, each on its own.
     let mut named = approved;

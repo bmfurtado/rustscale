@@ -172,6 +172,7 @@ mod tests {
             name_chosen: false,
             tags_given: false,
             approved: true,
+            cap_version: None,
         }
     }
 

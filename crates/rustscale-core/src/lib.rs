@@ -107,6 +107,9 @@ pub struct CoreConfig {
     pub client_log_upload: bool,
     /// Whether nodes may send files to each other (Taildrop).
     pub taildrop: bool,
+    /// What a client takes for its own setting to update itself when its
+    /// user has chosen neither way.
+    pub auto_update: bool,
     /// How long an operation may take from its start to the point where
     /// it commits. One that takes longer is abandoned, which undoes what
     /// it wrote, so that a stuck operation cannot keep the store's
@@ -149,6 +152,7 @@ impl Default for CoreConfig {
             dns: DnsSettings::default(),
             client_log_upload: false,
             taildrop: true,
+            auto_update: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
             ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
             device_approval: false,
@@ -1402,6 +1406,7 @@ impl Tailnet {
         disco_key: Option<DiscoKey>,
         endpoints: Vec<SocketAddr>,
         hostinfo: Option<serde_json::Value>,
+        cap_version: u32,
     ) -> CoreResult<()> {
         // One transaction from reading the node to writing it back:
         // clients send map requests that overlap, and one working from an
@@ -1421,6 +1426,11 @@ impl Tailnet {
             current.endpoints = endpoints;
             if hostinfo.is_some() {
                 current.hostinfo = hostinfo;
+            }
+            // A request that gives no version says nothing about the
+            // client, and leaves what an earlier one said.
+            if cap_version != 0 {
+                current.cap_version = Some(cap_version);
             }
             let reported = current
                 .hostinfo

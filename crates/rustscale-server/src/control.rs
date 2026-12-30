@@ -560,6 +560,7 @@ async fn map(
             disco_key,
             std::mem::take(&mut req.endpoints),
             req.hostinfo.take(),
+            req.version,
         )
         .await
     {
@@ -1058,6 +1059,7 @@ fn ts_node(
         // is nobody's peer.
         machine_authorized: node.approved,
         expired: node.key_expiry.is_some_and(|t| t <= SystemTime::now()),
+        cap: node.cap_version.unwrap_or(0),
         cap_map: Default::default(),
     }
 }
