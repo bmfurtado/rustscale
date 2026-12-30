@@ -975,6 +975,7 @@ fn dns_config(dns: &rustscale_core::DnsConfig) -> tailcfg::DnsConfig {
                 value: record.addr.to_string(),
             })
             .collect(),
+        exit_node_filtered_set: dns.exit_node_filtered.clone(),
     }
 }
 

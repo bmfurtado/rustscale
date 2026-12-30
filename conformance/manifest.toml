@@ -1049,6 +1049,17 @@ tests = [
 ]
 
 [[feature]]
+id = "dns.exit-node-filter"
+area = "dns"
+source = "headscale"
+description = "With MagicDNS, `DNSConfig.ExitNodeFilteredSet` names the base domain, so an exit node looks up none of the tailnet's names for the devices using it"
+status = "partial"
+tests = [
+    "rustscale-server::an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users",
+    "rustscale-server::map_stream_sends_self_then_peer_updates",
+]
+
+[[feature]]
 id = "protocol.node-cap-version"
 area = "protocol"
 source = "tailscale-client"

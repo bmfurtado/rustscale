@@ -4457,6 +4457,52 @@ fn clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale() {
     );
 }
 
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let router = TailscaleNode::start(&net, "router").unwrap();
+    let client = TailscaleNode::start(&net, "client").unwrap();
+    join(&server, &router, &key);
+    join(&server, &client, &key);
+    router.set(&["--advertise-exit-node"]).unwrap();
+    eventually(&server, Duration::from_secs(30), || {
+        let nodes = server.nodes().unwrap();
+        let routes = nodes[0]["advertised_routes"].as_array().unwrap().len();
+        (routes == 2)
+            .then_some(())
+            .ok_or(format!("not advertised yet: {nodes:?}"))
+    });
+    server
+        .approve_routes(node_id(&server, "router"), &["0.0.0.0/0"])
+        .unwrap();
+    eventually(&server, Duration::from_secs(30), || {
+        let peer = client.known_peer("router").unwrap();
+        (peer["ExitNodeOption"] == true)
+            .then_some(())
+            .ok_or(format!("not an exit node yet: {peer:#}"))
+    });
+
+    // The exit node answers its users' lookups, but not for a name of
+    // the tailnet, its own included.
+    let name = router.status().unwrap()["Self"]["DNSName"]
+        .as_str()
+        .unwrap()
+        .trim_end_matches('.')
+        .to_owned();
+    let ask = |name: &str| client.ask_exit_node_for_name("router", name).unwrap();
+    let (ours, other) = (ask(&name), ask("elsewhere.example"));
+    assert!(ours.contains("RCodeRefused"), "{name}: {ours}");
+    // Any other name it tries to look up; there is nobody here to ask.
+    assert!(
+        other.contains("RCodeNameError"),
+        "elsewhere.example: {other}"
+    );
+}
+
 /// The value of one series in a scrape, written as it appears there.
 fn sample(scrape: &str, series: &str) -> Option<f64> {
     scrape

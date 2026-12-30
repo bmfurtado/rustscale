@@ -379,6 +379,9 @@ pub struct DnsConfig {
     /// Records the client answers itself.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_records: Vec<DnsRecord>,
+    /// Suffixes of names an exit node refuses to look up for others.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exit_node_filtered_set: Vec<String>,
 }
 
 /// `dnstype.Resolver`: an IP address for plain DNS, or an `https://` URL
