@@ -491,6 +491,55 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
 }
 
 #[tokio::test]
+async fn a_first_login_gives_tags_to_the_user_it_creates() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    net.set_policy("open").await.unwrap();
+    let users_before = store.list_users().await.unwrap().len();
+
+    // The provider's login runs out in an hour, and bob has never
+    // logged in before.
+    let mut bob = identity("bob", "bob");
+    bob.key_expiry = Some(SystemTime::now() + Duration::from_secs(3600));
+
+    // A tag that is not his refuses the device and does not create him.
+    let id = pending(
+        net.register(asking_for(&["tag:notyours"], 1, 1, None))
+            .await
+            .unwrap(),
+    );
+    net.complete_registration(&id, Approval::Login(bob.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(store.list_users().await.unwrap().len(), users_before);
+
+    // A tag he may give is given in the login that creates him, and the
+    // tagged node's key does not expire with his login.
+    let id = pending(
+        net.register(asking_for(&["tag:server"], 1, 1, None))
+            .await
+            .unwrap(),
+    );
+    let (node, user) = net
+        .complete_registration(&id, Approval::Login(bob.clone()))
+        .await
+        .unwrap();
+    assert_eq!(node.tags, ["tag:server".to_owned()].into());
+    assert_eq!((node.user, node.key_expiry), (user.id, None));
+    assert_eq!(store.list_users().await.unwrap().len(), users_before + 1);
+
+    // Without tags his login makes the node his own again, expiring
+    // when the provider says.
+    let id = pending(net.register(input(1, 2, None)).await.unwrap());
+    let (plain, _) = net
+        .complete_registration(&id, Approval::Login(bob.clone()))
+        .await
+        .unwrap();
+    assert_eq!((plain.id, plain.key_expiry), (node.id, bob.key_expiry));
+    assert!(plain.tags.is_empty());
+}
+
+#[tokio::test]
 async fn a_login_asking_for_tags_leaves_other_users_nodes_alone() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;

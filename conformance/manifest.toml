@@ -561,6 +561,8 @@ tests = [
     "rustscale-core::requested_tags_are_read_from_hostinfo_and_marked_when_not_kept_whole",
     "rustscale-core::a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part",
     "rustscale-core::asking_for_tags_a_key_already_gives_changes_nothing",
+    "rustscale-core::a_first_login_gives_tags_to_the_user_it_creates",
+    "rustscale-server::a_user_who_logs_in_gives_the_tags_they_own_under_the_policy",
     "rustscale-core::a_login_asking_for_tags_leaves_other_users_nodes_alone",
     "rustscale-core::tags_changed_after_they_were_shown_cannot_be_confirmed",
     "rustscale-server::confirming_does_not_give_tags_asked_for_after_the_page_was_shown",
