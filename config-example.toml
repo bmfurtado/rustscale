@@ -151,6 +151,20 @@ expiry = "180d"
 # at least a minute to connect.
 inactivity_timeout = "30m"
 
+# Probing the routers of a shared subnet. When several nodes are approved
+# for the same subnet, one serves it and the others stand by; the subnet
+# moves when the serving router's connection to the server closes. With
+# an interval set here, the server also asks those routers every interval
+# to call it back, and one that does not within the timeout loses its
+# subnets to a router that did, until it answers again. This catches a
+# router that hangs or freezes with its connection still open. It moves a
+# subnet after at most the interval plus the timeout. Absent or "0s",
+# routers are not probed. The interval is at least 2s; the timeout is at
+# least 1s and shorter than the interval.
+# [node.routes.ha]
+# probe_interval = "10s"
+# probe_timeout = "5s"
+
 # Log in through an OpenID Connect provider. `tailscale up` without an auth
 # key then prints a URL where the user signs in. Register
 # <server_url>/oidc/callback as the redirect URI at the provider. Without

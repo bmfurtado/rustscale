@@ -226,7 +226,11 @@ pub struct UserProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
-    pub user: UserId,
+    /// The user the node belongs to. A node without tags always has
+    /// one. A tagged node is owned by its tags and has a user only if
+    /// one was behind its credential: someone's login, or a pre-auth
+    /// key made for a user.
+    pub user: Option<UserId>,
     /// The name the device reports for itself, reduced to a DNS label.
     /// Several nodes may share one.
     pub hostname: String,
@@ -319,8 +323,9 @@ pub struct AuthKey {
     pub prefix: String,
     /// SHA-256 of the secret part.
     pub secret_hash: [u8; 32],
-    /// The user the key's nodes belong to.
-    pub user: UserId,
+    /// The user the key's nodes belong to. A key that gives tags may
+    /// have none: its nodes then belong to their tags alone.
+    pub user: Option<UserId>,
     /// Who created the key. Its tags are theirs to hand out or not,
     /// when it is created and each time it is used.
     pub created_by: Actor,

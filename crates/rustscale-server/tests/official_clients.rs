@@ -3060,6 +3060,14 @@ fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
             .ok_or(format!("not offered as an exit node: {peer:#}"))
     });
     assert!(greeting().is_err());
+    // It is also the one the client suggests when asked to choose.
+    eventually(&server, wait, || {
+        let suggested = client.suggested_exit_node().map_err(|e| e.to_string())?;
+        suggested
+            .starts_with("router.")
+            .then_some(())
+            .ok_or(format!("suggested {suggested}"))
+    });
     let exit_node = format!("--exit-node={}", router.ipv4().unwrap());
     client.set(&[&exit_node]).unwrap();
     eventually(&server, wait, || {
@@ -3140,6 +3148,115 @@ fn a_subnet_two_routers_share_fails_over_when_one_disconnects() {
         serde_json::json!([subnet]),
         "{listed:#}"
     );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_shared_subnet_moves_off_a_router_that_stays_connected_but_stops_answering() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "{}\n[node.routes.ha]\nprobe_interval = \"2s\"\nprobe_timeout = \"1s\"\n",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let lan = Network::create().unwrap();
+    let subnet = lan.subnet().unwrap();
+    let host = GreetingHost::start(&lan, 8080, "hello-from-the-lan").unwrap();
+    let host_ip = host.ip_on(&lan).unwrap();
+
+    let routers = [
+        TailscaleNode::start_on_networks(&[&net, &lan], "router-1").unwrap(),
+        TailscaleNode::start_on_networks(&[&net, &lan], "router-2").unwrap(),
+    ];
+    let client = TailscaleNode::start(&net, "client").unwrap();
+    let advertise = format!("--advertise-routes={subnet}");
+    for router in &routers {
+        join(&server, router, &key);
+        router.set(&[&advertise]).unwrap();
+    }
+    join(&server, &client, &key);
+    client.set(&["--accept-routes"]).unwrap();
+    client.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    let wait = Duration::from_secs(30);
+    eventually(&server, wait, || {
+        let nodes = server.nodes().unwrap();
+        let advertising =
+            |n: &&serde_json::Value| n["advertised_routes"] == serde_json::json!([subnet]);
+        (nodes.iter().filter(advertising).count() == 2)
+            .then_some(())
+            .ok_or(format!("not advertised yet: {nodes:?}"))
+    });
+    for router in ["router-1", "router-2"] {
+        server
+            .approve_routes(node_id(&server, router), &[&subnet])
+            .unwrap();
+    }
+    let serving = |hostname: &str| {
+        client.known_peer(hostname).unwrap()["PrimaryRoutes"] == serde_json::json!([subnet])
+    };
+    let greeting = || client.read_greeting(&host_ip, host.port(), Duration::from_secs(5));
+    let on_server = |hostname: &str| listed(&server, hostname).unwrap();
+    eventually(&server, wait, || {
+        greeting().map(drop).map_err(|e| e.to_string())
+    });
+    assert!(serving("router-1") && !serving("router-2"));
+
+    // Both routers are probed every two seconds from here on. Were their
+    // answers not coming in, both would have lost the subnet by now.
+    std::thread::sleep(Duration::from_secs(10));
+    for router in ["router-1", "router-2"] {
+        assert_eq!(on_server(router)["unresponsive"], false, "{router}");
+    }
+    assert!(serving("router-1") && !serving("router-2"));
+    greeting().unwrap();
+
+    // The serving router freezes. Its connection to the server stays
+    // open, so it still counts as connected, but it answers nothing:
+    // the other takes the subnet over and traffic flows on.
+    let [first, _second] = &routers;
+    first.container().pause().unwrap();
+    eventually(&server, wait, || {
+        serving("router-2")
+            .then_some(())
+            .ok_or("router-2 has not taken over".to_owned())
+    });
+    let frozen = on_server("router-1");
+    assert_eq!(frozen["online"], true, "{frozen:#}");
+    assert_eq!(frozen["unresponsive"], true, "{frozen:#}");
+    assert_eq!(
+        frozen["serving_routes"],
+        serde_json::json!([]),
+        "{frozen:#}"
+    );
+    assert_eq!(
+        on_server("router-2")["serving_routes"],
+        serde_json::json!([subnet])
+    );
+    assert!(!serving("router-1"));
+    eventually(&server, wait, || {
+        greeting().map(drop).map_err(|e| e.to_string())
+    });
+
+    // It thaws and answers again: it stands by, and the subnet stays
+    // with the router that took it over.
+    first.container().unpause().unwrap();
+    eventually(&server, wait, || {
+        (on_server("router-1")["unresponsive"] == false)
+            .then_some(())
+            .ok_or("router-1 still counts as not answering".to_owned())
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(serving("router-2") && !serving("router-1"));
+    assert_eq!(
+        on_server("router-1")["serving_routes"],
+        serde_json::json!([])
+    );
+    greeting().unwrap();
 }
 
 #[test]
@@ -4044,7 +4161,22 @@ fn accounts_with_a_tagged_node(
         assert!(up.success, "{}", up.output);
     }
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
-    (web.account().unwrap(), laptop.peer_accounts().unwrap())
+    // Under Headscale a client knows a new peer for most of a second
+    // before it knows the peer's account, and shows none meanwhile.
+    // What is compared is the account once the client has it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let accounts = loop {
+        let accounts = laptop.peer_accounts().unwrap();
+        if accounts.values().all(|account| !account.is_empty()) {
+            break accounts;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("the laptop never learned its peer's account: {accounts:?}");
+            break accounts;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    (web.account().unwrap(), accounts)
 }
 
 #[test]
@@ -4071,6 +4203,44 @@ fn a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale() {
     let (web, as_laptop_sees) = ours;
     assert_eq!(web.0, "tagged-devices");
     assert_eq!(as_laptop_sees["web"], "tagged-devices");
+}
+
+/// A key that gives tags and belongs to no user joins a node that is
+/// nobody's: clients see it as Headscale's clients see a tagged node,
+/// and the server lists it under no user.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_tagged_key_without_a_user_joins_a_tagged_device_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server.create_tagged_auth_key(&["tag:web"]).unwrap();
+    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged);
+    let owners: std::collections::BTreeMap<String, serde_json::Value> = server
+        .nodes()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            let hostname = node["hostname"].as_str().unwrap().to_owned();
+            (hostname, node["user"].clone())
+        })
+        .collect();
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let alice = hs.create_auth_key(user).unwrap();
+    let tagged = hs.create_tagged_auth_key(user, &["tag:web"]).unwrap();
+    let theirs = accounts_with_a_tagged_node(&net, &hs.login_server(), &alice, &tagged);
+
+    assert_eq!(ours, theirs);
+    let (web, as_laptop_sees) = ours;
+    assert_eq!(web.0, "tagged-devices");
+    assert_eq!(as_laptop_sees["web"], "tagged-devices");
+    assert_eq!(owners["laptop"], "alice");
+    // The administrator is shown that it has no user at all.
+    assert_eq!(owners["web"], serde_json::Value::Null);
 }
 
 /// Clients ask for tags with `tailscale up --advertise-tags` and users
@@ -4399,4 +4569,96 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
         .ping("fd7a:115c:a1e0::2")
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_client_asked_to_update_starts_updating_itself() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let plain = TailscaleNode::start(&net, "plain").unwrap();
+    let allows = TailscaleNode::start(&net, "allows").unwrap();
+    // The update itself is Tailscale's: the client fetches it from
+    // Tailscale's package server. The test is about being asked, so the
+    // client is kept from reaching that server and its update fails
+    // after it started.
+    allows.block_host("pkgs.tailscale.com").unwrap();
+    join(&server, &plain, &key);
+    join(&server, &allows, &key);
+    plain.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let update = |name: &str| {
+        let id = node_id(&server, name).to_string();
+        server.admin(&["nodes", "update-client", &id])
+    };
+    let asked = |node: &TailscaleNode| node.container().logs().contains("c2n: POST /update");
+
+    // Both report the version they run; neither is updating.
+    for name in ["plain", "allows"] {
+        let node = listed(&server, name).unwrap();
+        let version = node["client_version"].as_str().unwrap();
+        assert!(version.starts_with("1."), "{name} runs {version}");
+        assert_eq!(node["client_updating"], false);
+    }
+
+    // A device that has not allowed remote updates is not even asked.
+    for name in ["plain", "allows"] {
+        let refused = update(name).unwrap_err().to_string();
+        assert!(
+            refused.contains("does not allow remote updates"),
+            "{refused}"
+        );
+    }
+    assert!(!asked(&plain) && !asked(&allows));
+
+    // Its owner allows them on the device; the server learns of it from
+    // the client and then asks.
+    allows.set(&["--auto-update"]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let started = loop {
+        match update("allows") {
+            Ok(node) => break node,
+            Err(e) if Instant::now() < deadline => {
+                assert!(e.to_string().contains("does not allow"), "{e}");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => panic!("{e}\nServer log:\n{}", server.logs()),
+        }
+    };
+    assert_eq!(started["hostname"], "allows");
+    assert_eq!(started["client_updating"], true);
+    // The client ran its own update command, as `tailscale update` does.
+    wait_until(
+        "the client runs its update",
+        Duration::from_secs(30),
+        &server,
+        || allows.container().logs().contains("tailscale update --yes"),
+    );
+    assert!(asked(&allows) && !asked(&plain));
+    assert_eq!(listed(&server, "allows").unwrap()["client_updating"], true);
+    assert_eq!(listed(&server, "plain").unwrap()["client_updating"], false);
+    // The table a person reads says the same, each under its heading.
+    let table = server.admin_text(&["nodes", "list"]).unwrap();
+    let mut lines = table.lines();
+    let header = lines.next().unwrap();
+    let column = header.find("CLIENT").expect("a CLIENT column");
+    assert!(header.ends_with("TAGS"), "{table}");
+    let version = started["client_version"].as_str().unwrap();
+    for line in lines {
+        let (updating, plain) = (format!("{version} (updating)"), line.contains(" plain "));
+        assert_eq!(line[column..].starts_with(&updating), !plain, "{table}");
+        assert!(line[column..].starts_with(version), "{table}");
+    }
+
+    // A device that is not connected cannot be asked.
+    allows.down().unwrap();
+    wait_until(
+        "the node is offline",
+        Duration::from_secs(30),
+        &server,
+        || listed(&server, "allows").unwrap()["online"] == false,
+    );
+    let refused = update("allows").unwrap_err().to_string();
+    assert!(refused.contains("is not connected"), "{refused}");
 }

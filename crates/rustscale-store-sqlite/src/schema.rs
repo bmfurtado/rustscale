@@ -162,7 +162,75 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (source, destination)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX ssh_check_proofs_by_destination ON ssh_check_proofs(destination);",
-    // 12: the browsers signed in to the admin console. Only the hash of
+    // 12: a tagged node, and a pre-auth key that gives tags, may belong
+    // to no user. SQLite cannot drop the NOT NULL on `user_id` in place:
+    // both tables are rebuilt, keeping every id and the AUTOINCREMENT
+    // counters, and their indexes with them. One with neither a user
+    // nor tags is refused.
+    "CREATE TABLE nodes_new (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id     INTEGER REFERENCES users(id),
+        hostname    TEXT NOT NULL,
+        machine_key BLOB NOT NULL CHECK (length(machine_key) = 32),
+        node_key    BLOB NOT NULL CHECK (length(node_key) = 32),
+        disco_key   BLOB CHECK (disco_key IS NULL OR length(disco_key) = 32),
+        ipv4        TEXT,
+        ipv6        TEXT,
+        tags        TEXT NOT NULL,
+        endpoints   TEXT NOT NULL,
+        hostinfo    TEXT,
+        ephemeral   INTEGER NOT NULL CHECK (ephemeral IN (0, 1)),
+        created_at  INTEGER NOT NULL,
+        key_expiry  INTEGER,
+        given_name  TEXT NOT NULL DEFAULT '',
+        approved_routes TEXT NOT NULL DEFAULT '[]',
+        name_chosen INTEGER NOT NULL DEFAULT 0,
+        tags_given  INTEGER NOT NULL DEFAULT 0,
+        CHECK (user_id IS NOT NULL OR tags <> '[]')
+    ) STRICT;
+    INSERT INTO nodes_new (id, user_id, hostname, machine_key, node_key, disco_key, ipv4,
+                           ipv6, tags, endpoints, hostinfo, ephemeral, created_at,
+                           key_expiry, given_name, approved_routes, name_chosen, tags_given)
+        SELECT id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, tags,
+               endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name,
+               approved_routes, name_chosen, tags_given
+        FROM nodes;
+    DELETE FROM sqlite_sequence WHERE name = 'nodes_new';
+    INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'nodes_new', seq FROM sqlite_sequence WHERE name = 'nodes';
+    DROP TABLE nodes;
+    ALTER TABLE nodes_new RENAME TO nodes;
+    CREATE INDEX nodes_by_node_key ON nodes(node_key);
+    CREATE INDEX nodes_by_machine_key ON nodes(machine_key);
+    CREATE UNIQUE INDEX nodes_by_given_name ON nodes(given_name);
+    CREATE UNIQUE INDEX nodes_by_ipv4 ON nodes(ipv4) WHERE ipv4 IS NOT NULL;
+    CREATE UNIQUE INDEX nodes_by_ipv6 ON nodes(ipv6) WHERE ipv6 IS NOT NULL;
+
+    CREATE TABLE auth_keys_new (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        prefix      TEXT NOT NULL UNIQUE,
+        secret_hash BLOB NOT NULL CHECK (length(secret_hash) = 32),
+        user_id     INTEGER REFERENCES users(id),
+        reusable    INTEGER NOT NULL CHECK (reusable IN (0, 1)),
+        ephemeral   INTEGER NOT NULL CHECK (ephemeral IN (0, 1)),
+        used        INTEGER NOT NULL CHECK (used IN (0, 1)),
+        tags        TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
+        expires_at  INTEGER,
+        created_by  INTEGER REFERENCES users(id),
+        CHECK (user_id IS NOT NULL OR tags <> '[]')
+    ) STRICT;
+    INSERT INTO auth_keys_new (id, prefix, secret_hash, user_id, reusable, ephemeral, used,
+                               tags, created_at, expires_at, created_by)
+        SELECT id, prefix, secret_hash, user_id, reusable, ephemeral, used, tags,
+               created_at, expires_at, created_by
+        FROM auth_keys;
+    DELETE FROM sqlite_sequence WHERE name = 'auth_keys_new';
+    INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'auth_keys_new', seq FROM sqlite_sequence WHERE name = 'auth_keys';
+    DROP TABLE auth_keys;
+    ALTER TABLE auth_keys_new RENAME TO auth_keys;",
+    // 13: the browsers signed in to the admin console. Only the hash of
     // a session's token is kept. Never reusing an id keeps a revoked
     // session's id from naming a later one.
     "CREATE TABLE web_sessions (
@@ -525,6 +593,126 @@ mod tests {
         );
         assert!(orphan.is_err());
         // Lookups by either key use an index.
+        for column in ["machine_key", "node_key"] {
+            let plan: String = conn
+                .query_row(
+                    &format!(
+                        "EXPLAIN QUERY PLAN SELECT id FROM nodes WHERE {column} = zeroblob(32)"
+                    ),
+                    [],
+                    |r| r.get(3),
+                )
+                .unwrap();
+            assert!(plan.contains(&format!("nodes_by_{column}")), "{plan}");
+        }
+    }
+
+    #[test]
+    fn nodes_and_keys_from_before_keep_their_users_and_new_ones_need_none() {
+        let node = |conn: &Connection, user: Option<i64>, name: &str, byte: u8, tags: &str| {
+            conn.execute(
+                "INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, \
+                 tags, endpoints, ephemeral, created_at) \
+                 VALUES (?1, 'h', ?2, ?3, ?3, ?4, '[]', 0, 5)",
+                rusqlite::params![user, name, [byte; 32], tags],
+            )
+        };
+        let key = |conn: &Connection, user: Option<i64>, prefix: &str, tags: &str| {
+            conn.execute(
+                "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, \
+                 used, tags, created_at) VALUES (?1, zeroblob(32), ?2, 0, 0, 0, ?3, 0)",
+                rusqlite::params![prefix, user, tags],
+            )
+        };
+        let tagged = "[\"tag:a\"]";
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..11]).unwrap();
+        conn.execute_batch("INSERT INTO users (name) VALUES ('alice'), ('bob');")
+            .unwrap();
+        node(&conn, Some(1), "one", 1, "[]").unwrap();
+        node(&conn, Some(2), "two", 2, tagged).unwrap();
+        node(&conn, Some(1), "three", 3, "[]").unwrap();
+        // Until now everything belonged to a user.
+        node(&conn, None, "four", 4, tagged).unwrap_err();
+        key(&conn, None, "k0", tagged).unwrap_err();
+        key(&conn, Some(1), "k1", "[]").unwrap();
+        key(&conn, Some(2), "k2", tagged).unwrap();
+        // Rows removed before the upgrade: their ids stay retired.
+        conn.execute_batch(
+            "UPDATE nodes SET name_chosen = 1, tags_given = 1 WHERE id = 2;
+             UPDATE auth_keys SET created_by = 1, used = 1, expires_at = 9 WHERE id = 2;
+             INSERT INTO ssh_check_proofs
+                 (source, destination, user_id, node_key, proved_at, period)
+                 VALUES (1, 2, 1, zeroblob(32), 7, 8);
+             DELETE FROM nodes WHERE id = 3;
+             INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used,
+                 tags, created_at) VALUES ('k3', zeroblob(32), 1, 0, 0, 0, '[]', 0);
+             DELETE FROM auth_keys WHERE id = 3;",
+        )
+        .unwrap();
+        let rows = |conn: &Connection, sql: &str| -> Vec<String> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let nodes = "SELECT id || ' ' || user_id || ' ' || hostname || ' ' || given_name \
+            || ' ' || hex(machine_key) || ' ' || hex(node_key) || ' ' || tags || ' ' \
+            || endpoints || ' ' || ephemeral || ' ' || created_at || ' ' || approved_routes \
+            || ' ' || name_chosen || ' ' || tags_given FROM nodes ORDER BY id";
+        let keys = "SELECT id || ' ' || prefix || ' ' || hex(secret_hash) || ' ' || user_id \
+            || ' ' || reusable || ' ' || ephemeral || ' ' || used || ' ' || tags || ' ' \
+            || created_at || ' ' || ifnull(expires_at, '-') || ' ' || ifnull(created_by, '-') \
+            FROM auth_keys ORDER BY id";
+        let proofs = "SELECT source || ' ' || destination || ' ' || user_id || ' ' \
+            || proved_at || ' ' || period FROM ssh_check_proofs";
+        let before = (rows(&conn, nodes), rows(&conn, keys), rows(&conn, proofs));
+        assert_eq!((before.0.len(), before.1.len(), before.2.len()), (2, 2, 1));
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let after = (rows(&conn, nodes), rows(&conn, keys), rows(&conn, proofs));
+        assert_eq!(after, before);
+        assert_eq!(
+            tables(&conn),
+            [
+                "auth_keys",
+                "counters",
+                "nodes",
+                "policy",
+                "ssh_check_proofs",
+                "users",
+                "web_sessions"
+            ]
+        );
+
+        // What is tagged may belong to nobody now, with the next id.
+        node(&conn, None, "four", 4, tagged).unwrap();
+        assert_eq!(conn.last_insert_rowid(), 4);
+        key(&conn, None, "k4", tagged).unwrap();
+        assert_eq!(conn.last_insert_rowid(), 4);
+        // Nothing belongs to nobody without tags, or to a missing user.
+        node(&conn, None, "five", 5, "[]").unwrap_err();
+        key(&conn, None, "k5", "[]").unwrap_err();
+        node(&conn, Some(9), "five", 5, tagged).unwrap_err();
+        key(&conn, Some(9), "k5", tagged).unwrap_err();
+        conn.execute("UPDATE nodes SET user_id = NULL WHERE id = 1", [])
+            .unwrap_err();
+        // The other rules stand: names, addresses and prefixes are
+        // unique, users with nodes or keys cannot go, and a node takes
+        // its proofs with it.
+        node(&conn, Some(1), "one", 6, "[]").unwrap_err();
+        key(&conn, Some(1), "k1", "[]").unwrap_err();
+        conn.execute("UPDATE nodes SET ipv4 = '100.64.0.1' WHERE id = 1", [])
+            .unwrap();
+        conn.execute("UPDATE nodes SET ipv4 = '100.64.0.1' WHERE id = 2", [])
+            .unwrap_err();
+        conn.execute("DELETE FROM users WHERE id = 2", [])
+            .unwrap_err();
+        conn.execute("DELETE FROM nodes WHERE id = 2", []).unwrap();
+        assert!(rows(&conn, proofs).is_empty());
         for column in ["machine_key", "node_key"] {
             let plan: String = conn
                 .query_row(

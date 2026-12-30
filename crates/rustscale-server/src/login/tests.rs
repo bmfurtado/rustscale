@@ -337,7 +337,11 @@ async fn login_confirm_and_join() {
     let nodes = store.list_nodes().await.unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].machine_key, MachineKey::from_bytes([1; 32]));
-    let user = store.get_user(nodes[0].user).await.unwrap().unwrap();
+    let user = store
+        .get_user(nodes[0].user.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         user.provider,
         Some(rustscale_types::ProviderIdentity::new(
@@ -460,7 +464,7 @@ async fn a_user_who_logs_in_gives_the_tags_they_own_under_the_policy() {
     let nodes = store.list_nodes().await.unwrap();
     assert_eq!((users.len(), nodes.len()), (1, 1));
     assert_eq!(nodes[0].tags, ["tag:server".to_owned()].into());
-    assert_eq!(nodes[0].user, users[0].id);
+    assert_eq!(nodes[0].user, Some(users[0].id));
     // A tagged node's key does not expire, whatever the provider said
     // about the login.
     assert_eq!(nodes[0].key_expiry, None);

@@ -150,12 +150,156 @@ async fn auth_chain_denies_when_nothing_handles_request() {
     ));
 }
 
+/// A credential that gives tags and names no user: its node belongs to
+/// its tags alone, and to nobody who logs in on the machine.
+#[tokio::test]
+async fn a_tagged_node_needs_no_user() {
+    let store = Arc::new(MemoryStore::new());
+    let alice = store.create_user("alice").await.unwrap().id;
+    let tags: BTreeSet<String> = ["tag:server".to_owned()].into();
+    let nobodys = |tags: &BTreeSet<String>| Grant {
+        user: None,
+        tags: tags.clone(),
+        tags_by: Actor::Admin,
+        ephemeral: false,
+    };
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "tagged",
+            grant: nobodys(&tags),
+        }),
+        Arc::new(KeyAuth {
+            key: "plain",
+            grant: Grant::user(alice),
+        }),
+        Arc::new(KeyAuth {
+            key: "neither",
+            grant: nobodys(&BTreeSet::new()),
+        }),
+    ];
+    // A policy under which anyone may give `tag:server`, so that what
+    // is refused below is refused for whose the node is.
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+    net.set_policy("open").await.unwrap();
+    let stored = async || net.plugins().store.list_nodes().await.unwrap();
+
+    let outcome = net.register(input(1, 1, Some("tagged"))).await.unwrap();
+    let RegisterOutcome::Authorized { node, user } = outcome else {
+        panic!("expected authorization, got {outcome:?}");
+    };
+    assert_eq!(user, None);
+    assert_eq!(
+        (node.user, &node.tags, node.key_expiry),
+        (None, &tags, None)
+    );
+    assert_eq!(stored().await, vec![(*node).clone()]);
+
+    // It is told its map, and its peers are told about it, with only
+    // the users there are.
+    let peer = authorized(net.register(input(2, 2, Some("plain"))).await.unwrap());
+    let own = net.netmap(node.id).await.unwrap().unwrap();
+    assert_eq!(own.user, None);
+    let ids = |map: &NetMap| -> Vec<UserId> { map.users.iter().map(|u| u.id).collect() };
+    assert_eq!(ids(&own), [alice]);
+    assert_eq!(own.peers.len(), 1);
+    let theirs = net.netmap(peer.id).await.unwrap().unwrap();
+    assert_eq!(ids(&theirs), [alice]);
+    assert_eq!(theirs.peers[0].0.id, node.id);
+
+    // The credential renews its node. A user's key on the same machine
+    // does not take it over: nobody put it there for them to take back.
+    let again = authorized(net.register(input(1, 3, Some("tagged"))).await.unwrap());
+    assert_eq!((again.id, again.user), (node.id, None));
+    let hers = authorized(net.register(input(1, 4, Some("plain"))).await.unwrap());
+    assert_ne!(hers.id, node.id);
+    assert_eq!((hers.user, hers.tags.is_empty()), (Some(alice), true));
+    assert_eq!(stored().await.len(), 3);
+
+    // Nor does a login on that machine. Asking for tags would need the
+    // machine's tagged node, which is not hers: she is refused. Without
+    // tags her login renews her own node. The tagged node stays as it
+    // is, with no user, through both.
+    let untouched = net.plugins().store.get_node(node.id).await.unwrap();
+    let id = pending(
+        net.register(asking_for(&["tag:server"], 1, 6, None))
+            .await
+            .unwrap(),
+    );
+    let refused = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CoreError::MachineTaggedByAnother),
+        "{refused:?}"
+    );
+    let id = pending(net.register(input(1, 7, None)).await.unwrap());
+    let (renewed, _) = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    assert_eq!((renewed.id, renewed.user), (hers.id, Some(alice)));
+    assert!(renewed.tags.is_empty());
+    assert_eq!(
+        net.plugins().store.get_node(node.id).await.unwrap(),
+        untouched
+    );
+    assert_eq!(untouched.unwrap().user, None);
+    assert_eq!(stored().await.len(), 3);
+
+    // A person with no node on such a machine gets one of their own,
+    // not the tagged one.
+    let bob = net.plugins().store.create_user("bob").await.unwrap().id;
+    let tagged_only = authorized(net.register(input(4, 8, Some("tagged"))).await.unwrap());
+    let id = pending(net.register(input(4, 9, None)).await.unwrap());
+    let (his, _) = net
+        .complete_registration(&id, Approval::Admin(bob))
+        .await
+        .unwrap();
+    assert_ne!(his.id, tagged_only.id);
+    assert_eq!((his.user, his.tags.is_empty()), (Some(bob), true));
+    let id = pending(
+        net.register(asking_for(&["tag:server"], 4, 10, None))
+            .await
+            .unwrap(),
+    );
+    let refused = net
+        .complete_registration(&id, Approval::Admin(bob))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CoreError::MachineTaggedByAnother),
+        "{refused:?}"
+    );
+    let kept = net.plugins().store.get_node(tagged_only.id).await.unwrap();
+    assert_eq!(kept.unwrap().user, None);
+    net.delete_node(his.id).await.unwrap();
+    net.delete_node(tagged_only.id).await.unwrap();
+    assert!(net.delete_user(bob).await.unwrap());
+
+    // Neither a user nor tags: nobody would own the node.
+    let refused = net.register(input(3, 5, Some("neither"))).await;
+    assert!(
+        matches!(refused, Err(CoreError::Plugin(PluginError::Invalid(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(stored().await.len(), 3);
+
+    // A node that belongs to nobody keeps no user from being removed.
+    net.delete_node(peer.id).await.unwrap();
+    net.delete_node(hers.id).await.unwrap();
+    assert!(net.delete_user(alice).await.unwrap());
+    assert_eq!(stored().await.len(), 1);
+}
+
 #[tokio::test]
 async fn registration_allocates_addresses_and_sanitizes_hostname() {
     let (net, user) = tailnet_with_user(Grant::user).await;
     let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
-    assert_eq!(a.user, user);
+    assert_eq!(a.user, Some(user));
     assert_eq!(a.hostname, "host-1");
     assert_eq!(a.given_name, "host-1");
     assert_eq!(a.ipv4, Some("100.64.0.1".parse().unwrap()));
@@ -241,7 +385,7 @@ async fn a_login_url_stops_working_once_the_machine_joined_another_way() {
     assert_eq!(nodes, vec![node.clone()]);
     assert_eq!(
         (node.user, node.tags.iter().next().map(String::as_str)),
-        (alice, Some("tag:server"))
+        (Some(alice), Some("tag:server"))
     );
 
     // The same after the machine came back with the key it has: a
@@ -398,7 +542,7 @@ async fn a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which()
     let alices = log_in(&net, 1, 1, "alice").await;
     let tagged = authorized(net.register(input(1, 2, Some("tagged"))).await.unwrap());
     assert_eq!((tagged.id, tagged.ipv4), (alices.id, alices.ipv4));
-    assert_eq!((tagged.user, tagged.key_expiry), (ops, None));
+    assert_eq!((tagged.user, tagged.key_expiry), (Some(ops), None));
     assert!(!tagged.tags.is_empty());
 
     // Someone logging in beside it gets a node of their own, and the
@@ -411,7 +555,7 @@ async fn a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which()
 
     // Whoever tagged it can take it back as their own.
     let plain = authorized(net.register(input(1, 5, Some("plain"))).await.unwrap());
-    assert_eq!((plain.id, plain.user), (tagged.id, ops));
+    assert_eq!((plain.id, plain.user), (tagged.id, Some(ops)));
     assert!(plain.tags.is_empty() && plain.key_expiry.is_some());
 
     // Now the machine has nodes of two users and none that is tagged:
@@ -427,7 +571,7 @@ async fn a_tagged_key_takes_over_the_machines_node_unless_it_cannot_tell_which()
 
     // The key of a user who has one takes that one.
     let again = authorized(net.register(input(1, 7, Some("tagged"))).await.unwrap());
-    assert_eq!((again.id, again.user), (plain.id, ops));
+    assert_eq!((again.id, again.user), (plain.id, Some(ops)));
     assert!(!again.tags.is_empty());
     assert_eq!(stored().await.len(), 2);
 }
@@ -473,7 +617,7 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
         .unwrap();
     assert_eq!(
         (&node.tags, node.user, node.key_expiry),
-        (&wanted, alice, None)
+        (&wanted, Some(alice), None)
     );
     assert_eq!(authorized(waiter.await.unwrap()).tags, wanted);
 
@@ -484,7 +628,7 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
         .complete_registration(&id, Approval::Admin(alice))
         .await
         .unwrap();
-    assert_eq!((plain.id, plain.user), (node.id, alice));
+    assert_eq!((plain.id, plain.user), (node.id, Some(alice)));
     assert!(plain.tags.is_empty() && plain.key_expiry.is_some());
 
     assert_eq!(stored().await.len(), 1);
@@ -525,7 +669,7 @@ async fn a_first_login_gives_tags_to_the_user_it_creates() {
         .await
         .unwrap();
     assert_eq!(node.tags, ["tag:server".to_owned()].into());
-    assert_eq!((node.user, node.key_expiry), (user.id, None));
+    assert_eq!((node.user, node.key_expiry), (Some(user.id), None));
     assert_eq!(store.list_users().await.unwrap().len(), users_before + 1);
 
     // Without tags his login makes the node his own again, expiring
@@ -559,11 +703,19 @@ async fn a_login_asking_for_tags_leaves_other_users_nodes_alone() {
         .unwrap();
     assert_ne!(his.id, hers.id);
     assert_ne!(his.ipv4, hers.ipv4);
-    assert_eq!((his.user, &his.tags), (bob, &["tag:any".to_owned()].into()));
+    assert_eq!(
+        (his.user, &his.tags),
+        (Some(bob), &["tag:any".to_owned()].into())
+    );
     let kept = store.get_node(hers.id).await.unwrap().unwrap();
     assert_eq!(
         (kept.user, &kept.tags, kept.node_key, kept.key_expiry),
-        (alice, &BTreeSet::new(), hers.node_key, hers.key_expiry)
+        (
+            Some(alice),
+            &BTreeSet::new(),
+            hers.node_key,
+            hers.key_expiry
+        )
     );
 
     // The machine's tagged node is Bob's. Alice asking for a tag would
@@ -597,13 +749,13 @@ async fn a_login_asking_for_tags_leaves_other_users_nodes_alone() {
     let (again, _) = approve(asking_for(&["tag:server"], 1, 4, None), bob)
         .await
         .unwrap();
-    assert_eq!((again.id, again.user), (his.id, bob));
+    assert_eq!((again.id, again.user), (his.id, Some(bob)));
     assert_eq!(again.tags, ["tag:server".to_owned()].into());
     let (plain, _) = approve(input(2, 5, None), alice).await.unwrap();
     let (tagged, _) = approve(asking_for(&["tag:db"], 2, 6, None), alice)
         .await
         .unwrap();
-    assert_eq!((tagged.id, tagged.user), (plain.id, alice));
+    assert_eq!((tagged.id, tagged.user), (plain.id, Some(alice)));
     assert_eq!(store.list_nodes().await.unwrap().len(), 3);
 }
 
@@ -1633,7 +1785,7 @@ async fn registration_without_credentials_waits_for_a_login() {
     ));
     assert!(net.pending_registration(&id).is_none());
     let again = authorized(net.register(followup(1, 1, &id)).await.unwrap());
-    assert_eq!((again.id, again.user), (node.id, user.id));
+    assert_eq!((again.id, again.user), (node.id, Some(user.id)));
 }
 
 #[tokio::test]
@@ -1768,7 +1920,7 @@ async fn logins_are_matched_to_users_by_issuer_and_subject_only() {
         .unwrap();
     assert_eq!(same.id, user.id);
     assert_eq!(same.name, "alice.smith");
-    assert_eq!((first.user, second.user), (user.id, user.id));
+    assert_eq!((first.user, second.user), (Some(user.id), Some(user.id)));
     assert_eq!(net.plugins().store.list_users().await.unwrap().len(), 2);
 }
 
@@ -1787,7 +1939,7 @@ async fn an_administrator_can_approve_a_pending_registration() {
         .complete_registration(&id, Approval::Admin(alice))
         .await
         .unwrap();
-    assert_eq!((node.user, user.id), (alice, alice));
+    assert_eq!((node.user, user.id), (Some(alice), alice));
 }
 
 #[tokio::test]
@@ -1928,6 +2080,9 @@ async fn an_expired_node_must_log_in_again_and_is_cut_off_meanwhile() {
 #[derive(Debug, Default)]
 struct WordPolicy {
     closed: Mutex<bool>,
+    /// Whether the SSH rule holds connections for a check instead of
+    /// letting them in: the policy `checking`.
+    checking: Mutex<bool>,
 }
 
 impl PolicyEngine for WordPolicy {
@@ -1937,7 +2092,7 @@ impl PolicyEngine for WordPolicy {
 
     fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
         match text {
-            "open" | "closed" => Ok(()),
+            "open" | "closed" | "checking" => Ok(()),
             other => Err(PluginError::Invalid(format!("unknown word {other:?}"))),
         }
     }
@@ -1947,6 +2102,7 @@ impl PolicyEngine for WordPolicy {
             self.check(ctx, None, text)?;
         }
         *self.closed.lock().unwrap() = text == Some("closed");
+        *self.checking.lock().unwrap() = text == Some("checking");
         Ok(())
     }
 
@@ -1979,7 +2135,8 @@ impl PolicyEngine for WordPolicy {
         Ok(Vec::new())
     }
 
-    /// While open, every other node may log in as root.
+    /// While open, every other node may log in as root; while
+    /// `checking`, after a check.
     fn ssh_rules_for(
         &self,
         _: &Ctx,
@@ -1997,7 +2154,10 @@ impl PolicyEngine for WordPolicy {
                 .filter_map(|n| n.ipv4.map(std::net::IpAddr::V4))
                 .collect(),
             ssh_users: [("root".to_owned(), "root".to_owned())].into(),
-            action: rustscale_types::SshAction::Accept,
+            action: match *self.checking.lock().unwrap() {
+                true => rustscale_types::SshAction::Check,
+                false => rustscale_types::SshAction::Accept,
+            },
             check_period: None,
             accept_env: Vec::new(),
         }])
@@ -2077,6 +2237,75 @@ async fn a_netmap_carries_the_ssh_rules_of_the_policy_in_force() {
     net.plugins().store.bump_generation().await.unwrap();
     assert!(net.netmap(a.id).await.unwrap().unwrap().ssh.is_empty());
     assert_eq!(net.netmap(b.id).await.unwrap().unwrap().ssh.len(), 1);
+}
+
+/// A check asks the person behind the connecting node to sign in. A
+/// tagged node without a user has nobody behind it, so a check rule
+/// that covers it neither lets it in nor opens a sign-in for anyone.
+#[tokio::test]
+async fn an_ssh_check_rule_never_lets_in_a_node_without_a_user() {
+    let store = Arc::new(MemoryStore::new());
+    let alice = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(alice),
+        }),
+        Arc::new(KeyAuth {
+            key: "tagged",
+            grant: Grant {
+                user: None,
+                tags: ["tag:server".to_owned()].into(),
+                tags_by: Actor::Admin,
+                ephemeral: false,
+            },
+        }),
+    ];
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+    net.set_policy("checking").await.unwrap();
+    let hers = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let nobodys = authorized(net.register(input(2, 2, Some("tagged"))).await.unwrap());
+    let server = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    assert_eq!((hers.user, nobodys.user), (Some(alice), None));
+
+    // The rule covers both sources, as the server's device is told.
+    let map = net.netmap(server.id).await.unwrap().unwrap();
+    assert_eq!(map.ssh[0].action, rustscale_types::SshAction::Check);
+    for source in [&hers, &nobodys] {
+        let address = std::net::IpAddr::V4(source.ipv4.unwrap());
+        assert!(map.ssh[0].principals.contains(&address));
+    }
+
+    let ask = async |source: &Node| {
+        let connection = SshConnection {
+            source: source.id,
+            destination: server.id,
+            ssh_user: "root".into(),
+            local_user: "root".into(),
+        };
+        let answer = net.ssh_check(&server.machine_key, &connection, None);
+        answer.await.unwrap().unwrap()
+    };
+    assert_eq!(
+        ask(&nobodys).await,
+        SshCheckAnswer::Refuse(SshCheckRefusal::NoRule)
+    );
+    assert_eq!(net.pending_ssh_checks().await.unwrap(), []);
+
+    // The same rule holds her node's connection for her to sign in.
+    let held = ask(&hers).await;
+    assert!(matches!(held, SshCheckAnswer::SignIn(_)), "{held:?}");
+    let waiting = net.pending_ssh_checks().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].source.id, hers.id);
+    // Still nothing for the node without a user, whoever is waiting.
+    assert_eq!(
+        ask(&nobodys).await,
+        SshCheckAnswer::Refuse(SshCheckRefusal::NoRule)
+    );
+    assert_eq!(net.pending_ssh_checks().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2310,7 +2539,7 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
         .create_auth_key(rustscale_plugin_api::NewAuthKey {
             prefix: "one".into(),
             secret_hash: [0; 32],
-            user: alice,
+            user: Some(alice),
             created_by: Actor::Admin,
             reusable: false,
             ephemeral: false,
@@ -2706,7 +2935,10 @@ async fn renaming_a_user_renames_them_to_their_peers() {
         let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
         let known_as = async || {
             let map = net.netmap(node.id).await.unwrap().unwrap();
-            (map.user.name.clone(), map.login_names[&alice].clone())
+            (
+                map.user.unwrap().name.clone(),
+                map.login_names[&alice].clone(),
+            )
         };
         assert_eq!(known_as().await, ("alice".into(), "alice".into()));
         let mut woken = net.subscribe();
@@ -2761,7 +2993,7 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
         let key = |user, prefix: &str| rustscale_plugin_api::NewAuthKey {
             prefix: prefix.into(),
             secret_hash: [0; 32],
-            user,
+            user: Some(user),
             created_by: Actor::Admin,
             reusable: true,
             ephemeral: false,
@@ -2864,7 +3096,7 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
         .create_auth_key(rustscale_plugin_api::NewAuthKey {
             prefix: "one".into(),
             secret_hash: [0; 32],
-            user: alice,
+            user: Some(alice),
             created_by: Actor::Admin,
             reusable: false,
             ephemeral: false,
@@ -3416,7 +3648,7 @@ async fn approvals_do_not_follow_a_machine_to_another_user_or_other_tags() {
     // was approved, and the first user's goes on serving its routes.
     let bobs = authorized(net.register(login(1, 3, "bob")).await.unwrap());
     assert_ne!(bobs.id, router.id);
-    assert_eq!(bobs.user, bob);
+    assert_eq!(bobs.user, Some(bob));
     assert!(bobs.approved_routes.is_empty() && bobs.routes().is_empty());
     let serving = net.serving_routes().await.unwrap();
     assert_eq!(serving.keys().collect::<Vec<_>>(), [&router.id]);
@@ -3485,6 +3717,209 @@ async fn a_shared_subnet_is_served_by_one_connected_router_at_a_time() {
     net.set_approved_routes(first.id, &[]).await.unwrap();
     assert_eq!(seen().await, (vec![], subnet.clone()));
     drop(first_online);
+}
+
+/// Runs a round of probes that only the routers in `answering` answer.
+async fn probe(net: &Tailnet, answering: &[&Node]) {
+    let sent = Mutex::new(Vec::new());
+    let round = net.probe_routers(Duration::from_secs(5), |node, id| {
+        sent.lock().unwrap().push((node, id.to_owned()));
+        true
+    });
+    let answers = async {
+        // Once the round has told every router.
+        tokio::task::yield_now().await;
+        for (node, id) in sent.lock().unwrap().drain(..) {
+            if let Some(router) = answering.iter().find(|n| n.id == node) {
+                assert!(net.probe_answered(&id, &router.machine_key));
+            }
+        }
+    };
+    let (round, ()) = tokio::join!(round, answers);
+    round.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_subnet_moves_off_a_connected_router_that_stops_answering() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let client = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    let subnet = nets(&["10.2.0.0/16"]);
+    for router in [first.id, second.id] {
+        advertise(&net, router, &["10.2.0.0/16"]).await;
+        net.set_approved_routes(router, &subnet).await.unwrap();
+    }
+    let seen = async || {
+        (
+            routes_seen(&net, client.id, first.id).await,
+            routes_seen(&net, client.id, second.id).await,
+        )
+    };
+    let _first_online = net.connect(first.id);
+    let second_online = net.connect(second.id);
+    let _client_online = net.connect(client.id);
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+
+    // A router is not judged by the first probe of its connection.
+    probe(&net, &[]).await;
+    assert!(net.unhealthy_routers().is_empty());
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+
+    // Both answer: nothing changes and nobody is woken.
+    let mut changes = net.subscribe();
+    changes.borrow_and_update();
+    probe(&net, &[&first, &second]).await;
+    assert!(!changes.has_changed().unwrap());
+
+    // The serving router stays connected but stops answering: the
+    // subnet moves to the other, and every stream is woken.
+    probe(&net, &[&second]).await;
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([first.id]));
+    assert!(changes.has_changed().unwrap());
+    assert!(net.is_online(first.id));
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+    // It does not stand by for the subnet either.
+    assert_eq!(routes_seen(&net, first.id, second.id).await, subnet);
+
+    // It answers again: it stands by, and the subnet stays where it is.
+    probe(&net, &[&first, &second]).await;
+    assert!(net.unhealthy_routers().is_empty());
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+
+    // A connected router that cannot even be told of its probe, because
+    // it stopped reading its map stream, counts as not answering.
+    let told = Mutex::new(Vec::new());
+    let round = net.probe_routers(Duration::from_secs(5), |node, id| {
+        told.lock().unwrap().push(id.to_owned());
+        node != second.id
+    });
+    let answers = async {
+        tokio::task::yield_now().await;
+        assert!(net.probe_answered(&told.lock().unwrap()[0], &first.machine_key));
+    };
+    let (round, ()) = tokio::join!(round, answers);
+    round.unwrap();
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+    probe(&net, &[&second]).await;
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+    probe(&net, &[&first, &second]).await;
+
+    // Neither answers: nobody serves the subnet.
+    probe(&net, &[]).await;
+    assert_eq!(seen().await, (vec![], vec![]));
+    // The first to answer again takes it.
+    probe(&net, &[&first]).await;
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([second.id]));
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+
+    // A router left alone with the subnet while the other is marked is
+    // still probed, and loses the subnet too when it stops answering.
+    probe(&net, &[]).await;
+    assert_eq!(seen().await, (vec![], vec![]));
+
+    // Connecting anew clears the mark: the router has shown it is alive.
+    drop(second_online);
+    let _second_online = net.connect(second.id);
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([first.id]));
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_routers_sharing_a_subnet_are_probed() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let alone = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    let exit = authorized(net.register(input(4, 4, Some("good"))).await.unwrap());
+    let offline = authorized(net.register(input(5, 5, Some("good"))).await.unwrap());
+    for (router, routes) in [
+        (first.id, vec!["10.2.0.0/16", "10.3.0.0/16"]),
+        (second.id, vec!["10.2.0.0/16"]),
+        (alone.id, vec!["10.4.0.0/16"]),
+        (exit.id, vec!["0.0.0.0/0", "::/0"]),
+        (offline.id, vec!["10.2.0.0/16", "10.4.0.0/16"]),
+    ] {
+        advertise(&net, router, &routes).await;
+        net.set_approved_routes(router, &nets(&routes))
+            .await
+            .unwrap();
+    }
+    let _online: Vec<Connection> = [first.id, second.id, alone.id, exit.id]
+        .into_iter()
+        .map(|node| net.connect(node))
+        .collect();
+
+    let probed = Mutex::new(BTreeSet::new());
+    for _ in 0..2 {
+        probed.lock().unwrap().clear();
+        net.probe_routers(Duration::from_secs(5), |node, _| {
+            probed.lock().unwrap().insert(node);
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *probed.lock().unwrap(),
+            BTreeSet::from([first.id, second.id])
+        );
+    }
+    // Nobody answered the second round. A router that does not answer
+    // loses every subnet it shares and those it has alone.
+    assert_eq!(
+        net.unhealthy_routers(),
+        BTreeSet::from([first.id, second.id])
+    );
+    assert_eq!(
+        net.serving_routes().await.unwrap(),
+        BTreeMap::from([
+            (alone.id, nets(&["10.4.0.0/16"])),
+            (exit.id, nets(&["0.0.0.0/0", "::/0"])),
+        ])
+    );
+
+    // A marked router that gives up its subnets is forgotten.
+    net.set_approved_routes(second.id, &[]).await.unwrap();
+    probe(&net, &[]).await;
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([first.id]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_is_answered_only_by_the_machine_it_was_sent_to() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let subnet = nets(&["10.2.0.0/16"]);
+    for router in [first.id, second.id] {
+        advertise(&net, router, &["10.2.0.0/16"]).await;
+        net.set_approved_routes(router, &subnet).await.unwrap();
+    }
+    let _first_online = net.connect(first.id);
+    let _second_online = net.connect(second.id);
+    probe(&net, &[&first, &second]).await;
+
+    // The second router answers its own probe and the first one's.
+    let sent = Mutex::new(Vec::new());
+    let round = net.probe_routers(Duration::from_secs(5), |_, id| {
+        sent.lock().unwrap().push(id.to_owned());
+        true
+    });
+    let answers = async {
+        tokio::task::yield_now().await;
+        let answered: Vec<bool> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|id| net.probe_answered(id, &second.machine_key))
+            .collect();
+        assert_eq!(answered, [false, true]);
+    };
+    let (round, ()) = tokio::join!(round, answers);
+    round.unwrap();
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([first.id]));
+    // An answer that comes after the round is over counts for nothing.
+    let late = sent.into_inner().unwrap();
+    assert!(!net.probe_answered(&late[0], &first.machine_key));
 }
 
 #[tokio::test]
@@ -4070,7 +4505,7 @@ async fn tags_an_administrator_set_last_until_the_next_login() {
         net.set_node_tags(a.id, web.clone()).await.unwrap();
         let login = input(1, node_key, Some("good"));
         let again = authorized(net.register(login).await.unwrap());
-        assert_eq!((again.id, again.user), (a.id, user));
+        assert_eq!((again.id, again.user), (a.id, Some(user)));
         assert!(again.tags.is_empty(), "{:?}", again.tags);
     }
 }
@@ -4592,4 +5027,286 @@ async fn a_stream_that_stops_taking_pings_holds_only_a_few() {
         assert_eq!(stuck.next_ping().await.url, format!("https://control/{n}"));
     }
     assert!(net.send_ping(a.id, ping("https://control/again")));
+}
+
+/// A tailnet reached at `http://control:8080`, with two nodes of one
+/// user. The first reports a client version and whether its control
+/// server may update it; the second reports neither.
+async fn tailnet_to_update(allows_update: bool) -> (Tailnet, Node, Node) {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
+    let config = CoreConfig {
+        server_url: "http://control:8080".to_owned(),
+        ..CoreConfig::default()
+    };
+    let net = Tailnet::with_config(plugins, config);
+    let mut asked = input(1, 1, Some("good"));
+    asked.hostinfo = Some(serde_json::json!({
+        "IPNVersion": "1.90.1-t1",
+        "AllowsUpdate": allows_update,
+    }));
+    let asked = authorized(net.register(asked).await.unwrap());
+    let other = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    (net, asked, other)
+}
+
+/// The id a client answers `ping` under, after checking that the ping
+/// is a request to update, written as a client reads one.
+fn update_request_id(ping: &Ping) -> String {
+    assert_eq!(ping.types, "c2n");
+    assert!(ping.url_is_noise);
+    assert_eq!(
+        ping.payload,
+        b"POST /update HTTP/1.1\r\nHost: control\r\nContent-Length: 0\r\n\r\n"
+    );
+    let id = ping
+        .url
+        .strip_prefix("https://control:8080/machine/c2n-response?id=");
+    id.unwrap_or_else(|| panic!("unexpected answer URL {}", ping.url))
+        .to_owned()
+}
+
+/// The response a client writes for a request to update.
+fn update_response(json: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{json}\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn a_client_that_starts_updating_is_updating_until_its_version_changes() {
+    let (net, node, _) = tailnet_to_update(true).await;
+    let mut stream = net.connect(node.id);
+    assert!(!net.client_updating(&node));
+
+    let asking = tokio::spawn({
+        let net = net.clone();
+        async move { net.update_client(node.id).await.unwrap() }
+    });
+    let id = update_request_id(&stream.next_ping().await);
+    assert_eq!(id.len(), 32, "the id is 16 random bytes");
+    let started = update_response(r#"{"Enabled":true,"Supported":true,"Started":true}"#);
+    assert!(
+        net.answer_c2n(&node.machine_key, &id, started.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(asking.await.unwrap(), Some(ClientUpdate::Started));
+    // An answer is taken once.
+    assert!(
+        !net.answer_c2n(&node.machine_key, &id, started)
+            .await
+            .unwrap()
+    );
+
+    assert!(net.client_updating(&node));
+    // The updated client reports its new version when it is back.
+    let hostinfo = serde_json::json!({"IPNVersion": "1.92.0-t2", "AllowsUpdate": true});
+    net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo))
+        .await
+        .unwrap();
+    let updated = net
+        .plugins()
+        .store
+        .get_node(node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(client_version(&updated), Some("1.92.0-t2"));
+    assert!(!net.client_updating(&updated));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_that_never_shows_stops_counting_as_under_way() {
+    let (net, node, _) = tailnet_to_update(true).await;
+    let mut stream = net.connect(node.id);
+    let asking = tokio::spawn({
+        let net = net.clone();
+        async move { net.update_client(node.id).await.unwrap() }
+    });
+    let id = update_request_id(&stream.next_ping().await);
+    let started = update_response(r#"{"Started":true}"#);
+    assert!(
+        net.answer_c2n(&node.machine_key, &id, started)
+            .await
+            .unwrap()
+    );
+    assert_eq!(asking.await.unwrap(), Some(ClientUpdate::Started));
+
+    tokio::time::advance(CLIENT_UPDATE_WINDOW - Duration::from_secs(1)).await;
+    assert!(net.client_updating(&node));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!net.client_updating(&node));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_connected_device_that_allows_updates_is_asked() {
+    let (net, node, other) = tailnet_to_update(false).await;
+    assert_eq!(net.update_client(NodeId(99)).await.unwrap(), None);
+
+    // Not connected: nothing could carry the request.
+    assert_eq!(
+        net.update_client(node.id).await.unwrap(),
+        Some(ClientUpdate::NotConnected)
+    );
+    // Connected, but the device does not allow it, or does not say.
+    let mut stream = net.connect(node.id);
+    let mut other_stream = net.connect(other.id);
+    for id in [node.id, other.id] {
+        assert_eq!(
+            net.update_client(id).await.unwrap(),
+            Some(ClientUpdate::NotAllowed)
+        );
+    }
+    for stream in [&mut stream, &mut other_stream] {
+        let asked = tokio::time::timeout(Duration::from_secs(60), stream.next_ping());
+        assert!(
+            asked.await.is_err(),
+            "a device that does not allow it was asked"
+        );
+    }
+    assert!(!net.client_updating(&node));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_a_bad_answer_and_silence_are_told_apart() {
+    let (net, node, _) = tailnet_to_update(true).await;
+    let mut stream = net.connect(node.id);
+    let mut ask = async |answer: Option<Vec<u8>>| {
+        let asking = tokio::spawn({
+            let net = net.clone();
+            async move { net.update_client(node.id).await.unwrap() }
+        });
+        let id = update_request_id(&stream.next_ping().await);
+        if let Some(answer) = answer {
+            assert!(
+                net.answer_c2n(&node.machine_key, &id, answer)
+                    .await
+                    .unwrap()
+            );
+        }
+        let outcome = asking.await.unwrap().unwrap();
+        // Whatever the outcome, nothing waits under the id afterwards.
+        let late = update_response(r#"{"Started":true}"#);
+        assert!(!net.answer_c2n(&node.machine_key, &id, late).await.unwrap());
+        outcome
+    };
+
+    // The client's own reason is passed on, made safe to print.
+    let refused = update_response(r#"{"Enabled":true,"Err":"not\u001b[2K supported"}"#);
+    assert_eq!(
+        ask(Some(refused)).await,
+        ClientUpdate::Refused("not\u{fffd}[2K supported".to_owned())
+    );
+    // A client that says neither that it started nor why not.
+    assert_eq!(
+        ask(Some(update_response("{}"))).await,
+        ClientUpdate::Refused(String::new())
+    );
+    for bad in [
+        &b"HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\n\r\nnope"[..],
+        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nnot json",
+        b"not an HTTP response",
+    ] {
+        assert_eq!(ask(Some(bad.to_vec())).await, ClientUpdate::BadAnswer);
+    }
+    // No answer: the wait ends by itself.
+    let before = tokio::time::Instant::now();
+    assert_eq!(ask(None).await, ClientUpdate::NoAnswer);
+    assert_eq!(before.elapsed(), Duration::from_secs(10));
+    assert!(!net.client_updating(&node));
+}
+
+#[tokio::test]
+async fn an_answer_counts_only_from_the_machine_that_was_asked() {
+    let (net, node, other) = tailnet_to_update(true).await;
+    let mut stream = net.connect(node.id);
+    let _other_stream = net.connect(other.id);
+    let asking = tokio::spawn({
+        let net = net.clone();
+        async move { net.update_client(node.id).await.unwrap() }
+    });
+    let id = update_request_id(&stream.next_ping().await);
+
+    // Another node of the tailnet, a machine the server has never seen
+    // and a wrong id: none of them answers for the node asked.
+    let started = update_response(r#"{"Started":true}"#);
+    let stranger = MachineKey::from_bytes([9; 32]);
+    for (machine, id) in [
+        (&other.machine_key, id.as_str()),
+        (&stranger, id.as_str()),
+        (&node.machine_key, "0123456789abcdef0123456789abcdef"),
+        (&node.machine_key, ""),
+    ] {
+        assert!(!net.answer_c2n(machine, id, started.clone()).await.unwrap());
+    }
+    assert!(!asking.is_finished());
+    assert!(!net.client_updating(&node));
+
+    // The node's own answer still arrives after those.
+    let refused = update_response(r#"{"Err":"busy"}"#);
+    assert!(
+        net.answer_c2n(&node.machine_key, &id, refused)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        asking.await.unwrap(),
+        Some(ClientUpdate::Refused("busy".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn a_node_is_asked_once_however_many_ask_at_the_same_time() {
+    let (net, node, _) = tailnet_to_update(true).await;
+    let mut stream = net.connect(node.id);
+    let asking: Vec<_> = (0..5)
+        .map(|_| {
+            let net = net.clone();
+            tokio::spawn(async move { net.update_client(node.id).await.unwrap() })
+        })
+        .collect();
+    let id = update_request_id(&stream.next_ping().await);
+    // Every caller is waiting before the one answer comes.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = update_response(r#"{"Started":true}"#);
+    assert!(
+        net.answer_c2n(&node.machine_key, &id, started)
+            .await
+            .unwrap()
+    );
+    for asking in asking {
+        assert_eq!(asking.await.unwrap(), Some(ClientUpdate::Started));
+    }
+    let more = tokio::time::timeout(Duration::from_millis(100), stream.next_ping());
+    assert!(more.await.is_err(), "the node was asked more than once");
+
+    // A caller that gives up does not end the request for the others.
+    let gives_up = tokio::spawn({
+        let net = net.clone();
+        async move { net.update_client(node.id).await.unwrap() }
+    });
+    let id = update_request_id(&stream.next_ping().await);
+    gives_up.abort();
+    let stays = tokio::spawn({
+        let net = net.clone();
+        async move { net.update_client(node.id).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let refused = update_response(r#"{"Err":"later"}"#);
+    assert!(
+        net.answer_c2n(&node.machine_key, &id, refused)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        stays.await.unwrap(),
+        Some(ClientUpdate::Refused("later".to_owned()))
+    );
 }

@@ -7,7 +7,7 @@
 //! others stand by. Exit routes are served by every node approved for
 //! them, because each client picks its own exit node.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_types::{Node, NodeId, is_exit_route};
@@ -42,9 +42,47 @@ pub(crate) fn is_served(route: &IpNet, ipv4_prefix: Ipv4Net, ipv6_prefix: Ipv6Ne
     }
 }
 
+/// The subnet routes of `node` that are handed to clients.
+fn subnets<'a>(node: &'a Node, served: &'a impl Fn(&IpNet) -> bool) -> impl Iterator<Item = IpNet> {
+    node.routes()
+        .into_iter()
+        .filter(move |route| !is_exit_route(route) && served(route))
+}
+
+/// The nodes among `connected` that have a subnet route to serve.
+pub(crate) fn subnet_routers(
+    connected: &[&Node],
+    served: impl Fn(&IpNet) -> bool,
+) -> BTreeSet<NodeId> {
+    connected
+        .iter()
+        .filter(|node| subnets(node, &served).next().is_some())
+        .map(|node| node.id)
+        .collect()
+}
+
+/// The nodes among `connected` that have a subnet route another of them
+/// has too: the ones a subnet can move between.
+pub(crate) fn sharing_a_subnet(
+    connected: &[&Node],
+    served: impl Fn(&IpNet) -> bool,
+) -> BTreeSet<NodeId> {
+    let mut routers: BTreeMap<IpNet, Vec<NodeId>> = BTreeMap::new();
+    for node in connected {
+        for route in subnets(node, &served) {
+            routers.entry(route).or_default().push(node.id);
+        }
+    }
+    routers
+        .into_values()
+        .filter(|nodes| nodes.len() > 1)
+        .flatten()
+        .collect()
+}
+
 /// Choose the node serving each subnet route. `able` are the nodes that
-/// can serve now (connected, key not expired), and `previous` is the
-/// last choice.
+/// can serve now (connected, key not expired, answering the server's
+/// probes), and `previous` is the last choice.
 ///
 /// A route stays with the node that served it while that node is able
 /// and still has it, so that a node coming back does not move traffic a
@@ -58,10 +96,8 @@ pub(crate) fn elect(
 ) -> BTreeMap<IpNet, NodeId> {
     let mut candidates: BTreeMap<IpNet, Vec<NodeId>> = BTreeMap::new();
     for node in able {
-        for route in node.routes() {
-            if !is_exit_route(&route) && served(&route) {
-                candidates.entry(route).or_default().push(node.id);
-            }
+        for route in subnets(node, &served) {
+            candidates.entry(route).or_default().push(node.id);
         }
     }
     candidates

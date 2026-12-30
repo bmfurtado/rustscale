@@ -5,7 +5,9 @@
 //! nodes are connected, and builds each node's [`NetMap`]. Every change bumps
 //! a generation counter that map streams subscribe to.
 
+mod c2n;
 pub mod dns;
+mod health;
 mod ipalloc;
 mod netmap;
 mod pending;
@@ -32,8 +34,10 @@ use rustscale_types::{
 };
 use tokio::sync::watch;
 
-pub use web_session::ConsoleSignIn;
-
+pub use c2n::{
+    ANSWER_PATH as C2N_ANSWER_PATH, ClientUpdate, MAX_ANSWER_BYTES as MAX_C2N_ANSWER_BYTES,
+    UPDATE_WINDOW as CLIENT_UPDATE_WINDOW, clean_client_text, client_version,
+};
 pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
@@ -45,6 +49,7 @@ pub use ssh_check::{
     DEFAULT_CHECK_PERIOD, PendingSshCheck, SshCheckAnswer, SshCheckDecision, SshCheckRefusal,
     SshConnection,
 };
+pub use web_session::ConsoleSignIn;
 
 /// The plugins a running server uses, chosen from config at startup.
 #[derive(Debug, Clone)]
@@ -80,6 +85,9 @@ impl Plugins {
 /// Settings the core needs from the server configuration.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
+    /// The URL clients reach this server at, as they are given it to
+    /// log in. A request to a client names it as where to answer.
+    pub server_url: String,
     pub ipv4_prefix: Ipv4Net,
     pub ipv6_prefix: Ipv6Net,
     /// How a new node's addresses are chosen from the prefixes.
@@ -136,6 +144,7 @@ impl CoreConfig {
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
+            server_url: String::new(),
             ipv4_prefix: "100.64.0.0/10".parse().expect("valid"),
             ipv6_prefix: "fd7a:115c:a1e0::/48".parse().expect("valid"),
             ip_allocation: IpAllocation::Sequential,
@@ -195,11 +204,16 @@ async fn node_key_in_use(
     Ok(holder.is_some_and(|node| &node.machine_key != machine_key))
 }
 
-async fn user_of(store: &dyn Store, node: &Node) -> CoreResult<User> {
-    store
-        .get_user(node.user)
-        .await?
-        .ok_or_else(|| PluginError::NotFound(format!("user {}", node.user.0)).into())
+/// The user `node` belongs to; `None` for a tagged node that belongs
+/// to its tags alone.
+async fn user_of(store: &dyn Store, node: &Node) -> CoreResult<Option<User>> {
+    let Some(id) = node.user else {
+        return Ok(None);
+    };
+    match store.get_user(id).await? {
+        Some(user) => Ok(Some(user)),
+        None => Err(PluginError::NotFound(format!("user {}", id.0)).into()),
+    }
 }
 
 /// What a plugin's refusal says, without the words [`PluginError`] puts
@@ -284,12 +298,15 @@ fn node_for_grant<'a>(
         .iter()
         .find(|node| node.user == grant.user)
         .copied();
+    // A tagged node nobody put there is nobody's to take back or renew
+    // by logging in.
+    let put_there_by_them = |node: &&Node| grant.user.is_some() && node.user == grant.user;
     if grant.tags.is_empty() {
-        return Ok(own.or(tagged.filter(|node| node.user == grant.user)));
+        return Ok(own.or(tagged.filter(put_there_by_them)));
     }
     if by_login {
         return match tagged {
-            Some(tagged) if tagged.user == grant.user => Ok(Some(tagged)),
+            Some(tagged) if put_there_by_them(&tagged) => Ok(Some(tagged)),
             Some(_) => Err(CoreError::MachineTaggedByAnother),
             None => Ok(own),
         };
@@ -307,7 +324,7 @@ enum Registered {
     /// A node was stored; committing makes it so.
     Node {
         node: Box<Node>,
-        user: User,
+        user: Option<User>,
         /// A known machine came back, rather than one being admitted.
         reattached: bool,
     },
@@ -347,7 +364,9 @@ pub enum Approval {
 pub enum RegisterOutcome {
     Authorized {
         node: Box<Node>,
-        user: User,
+        /// The user the node belongs to, if it has one; see
+        /// [`Node::user`].
+        user: Option<User>,
     },
     Interactive {
         url: String,
@@ -381,10 +400,14 @@ struct Inner {
     connections: Mutex<HashMap<NodeId, usize>>,
     /// The open map streams, to send a node a request; see [`ping`].
     pings: ping::Streams,
+    /// Requests to clients that wait for an answer; see [`c2n`].
+    c2n: c2n::Requests,
     /// Which node serves each subnet route; see [`routes::elect`]. Kept
     /// so that a route stays with the node serving it for as long as
     /// that node can.
     primaries: Mutex<BTreeMap<IpNet, NodeId>>,
+    /// Which routers stopped answering the server's probes.
+    health: Mutex<health::Health>,
     /// Nodes without a map stream whose inactivity timeout is running.
     inactive: Mutex<Inactive>,
     pending: Pending,
@@ -426,7 +449,9 @@ impl Tailnet {
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
                 pings: ping::Streams::default(),
+                c2n: c2n::Requests::default(),
                 primaries: Mutex::new(BTreeMap::new()),
+                health: Mutex::new(health::Health::default()),
                 inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
                 ssh_checks: SshChecks::default(),
@@ -833,7 +858,10 @@ impl Tailnet {
                     key_expiry,
                 )
                 .await?;
-            let user = user_of(state, &node).await?;
+            // The approval named a user, whose node this is.
+            let user = user_of(state, &node)
+                .await?
+                .ok_or_else(|| PluginError::NotFound(format!("the user of node {}", node.id.0)))?;
             Ok((tx, node, user, done.clone(), role_changed))
         })
         .await;
@@ -867,7 +895,7 @@ impl Tailnet {
         self.announce(&node);
         let _ = done.send(Some(RegisterOutcome::Authorized {
             node: Box::new(node.clone()),
-            user: user.clone(),
+            user: Some(user.clone()),
         }));
         Ok((node, user))
     }
@@ -936,6 +964,9 @@ impl Tailnet {
         by_login: bool,
         key_expiry: Option<SystemTime>,
     ) -> CoreResult<Node> {
+        if grant.user.is_none() && grant.tags.is_empty() {
+            return Err(PluginError::Invalid("a node without tags needs a user".into()).into());
+        }
         let on_machine = store.nodes_by_machine_key(&machine_key).await?;
         let existing = node_for_grant(&on_machine, &grant, by_login)?.cloned();
         // A node key names one node. Checked here, in the transaction: a
@@ -1166,7 +1197,7 @@ impl Tailnet {
                 return Ok(None);
             }
             let nodes = tx.list_nodes().await?;
-            let owned = nodes.iter().filter(|n| n.user == id).count();
+            let owned = nodes.iter().filter(|n| n.user == Some(id)).count();
             if owned > 0 {
                 return Err(PluginError::Conflict(format!(
                     "user {} still has {owned} node(s); delete them first",
@@ -1176,7 +1207,7 @@ impl Tailnet {
             }
             let mut keys = 0;
             for key in tx.list_auth_keys().await? {
-                if key.user == id || key.created_by == Actor::User(id) {
+                if key.user == Some(id) || key.created_by == Actor::User(id) {
                     tx.delete_auth_key(key.id).await?;
                     keys += 1;
                 }
@@ -1442,10 +1473,14 @@ impl Tailnet {
     /// and those it stands by for. Nodes with neither are left out.
     pub(crate) fn routers(&self, nodes: &[Node], now: SystemTime) -> Vec<RouterRoutes> {
         let config = &self.inner.config;
-        let able: Vec<&Node> = nodes
-            .iter()
-            .filter(|n| self.is_online(n.id) && !key_expired(n, now))
-            .collect();
+        let able: Vec<&Node> = {
+            let health = self.health();
+            nodes
+                .iter()
+                .filter(|n| self.is_online(n.id) && !key_expired(n, now))
+                .filter(|n| !health.is_unhealthy(n.id))
+                .collect()
+        };
         let mut primaries = self
             .inner
             .primaries
@@ -1703,6 +1738,7 @@ impl Tailnet {
             .unwrap_or_else(|e| e.into_inner())
             .entry(node)
             .or_default() += 1;
+        self.health().connected(node);
         self.stop_inactivity_timeout(node);
         let pings = self.inner.pings.add(node);
         self.notify_changed();
@@ -1732,6 +1768,110 @@ impl Tailnet {
             .is_some_and(|n| *n > 0)
     }
 
+    fn health(&self) -> std::sync::MutexGuard<'_, health::Health> {
+        self.inner.health.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The routers that stopped answering the server's probes and serve
+    /// no subnet until they answer again.
+    pub fn unhealthy_routers(&self) -> BTreeSet<NodeId> {
+        self.health().unhealthy().clone()
+    }
+
+    /// Ask every router that shares a subnet with another to call the
+    /// server back, and wait up to `timeout` for the answers. A router
+    /// that does not answer serves no subnet until it does; its subnets
+    /// move to the routers that did.
+    ///
+    /// `send` hands a node the name of its probe and says whether the
+    /// node could be told. The node answers by having
+    /// [`Tailnet::probe_answered`] called with that name. A connected
+    /// node that cannot be told has stopped reading its map stream, and
+    /// counts as not answering.
+    ///
+    /// A router is not marked on the first probe of a connection: it may
+    /// not have taken in its first map yet. A router marked before is
+    /// probed again even when it is the only one left for its subnets,
+    /// so that it can take them back.
+    pub async fn probe_routers(
+        &self,
+        timeout: Duration,
+        send: impl Fn(NodeId, &str) -> bool,
+    ) -> CoreResult<()> {
+        let snapshot = self.snapshot().await?;
+        let now = self.ctx().now();
+        let config = &self.inner.config;
+        let served =
+            |route: &IpNet| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix);
+        let connected: Vec<&Node> = snapshot
+            .nodes
+            .iter()
+            .filter(|n| self.is_online(n.id) && !key_expired(n, now))
+            .collect();
+        let routers = routes::subnet_routers(&connected, served);
+        let mut probes = Vec::new();
+        let dropped = {
+            let mut health = self.health();
+            let dropped = health.keep_only(&routers);
+            let mut probed = routes::sharing_a_subnet(&connected, served);
+            probed.extend(health.unhealthy());
+            for node in connected.iter().filter(|n| probed.contains(&n.id)) {
+                let (Some(session), Some(id)) = (health.session(node.id), health::probe_id())
+                else {
+                    continue;
+                };
+                let seen_before = health.probing(node.id, session);
+                let answer = health.wait(id.clone(), node.id, node.machine_key);
+                probes.push((node.id, session, seen_before, id, answer));
+            }
+            dropped
+        };
+        // Every router is told before any answer is waited for, and all
+        // answers are due at the same moment and taken over at once, so
+        // that a subnet moves once per round however many of its routers
+        // changed.
+        let probes: Vec<_> = probes
+            .into_iter()
+            .map(|(node, session, seen_before, id, answer)| {
+                (node, session, seen_before, send(node, &id), id, answer)
+            })
+            .collect();
+        let due = tokio::time::Instant::now() + timeout;
+        let mut verdicts = Vec::new();
+        for (node, session, seen_before, told, id, answer) in probes {
+            let answered = told && matches!(tokio::time::timeout_at(due, answer).await, Ok(Ok(())));
+            self.health().give_up(&id);
+            let healthy = if answered {
+                true
+            } else if seen_before {
+                false
+            } else {
+                continue;
+            };
+            match (healthy, self.health().is_unhealthy(node)) {
+                (false, false) => tracing::warn!(
+                    node = node.0,
+                    ?timeout,
+                    "router did not answer its probe and serves no subnet until it does"
+                ),
+                (true, true) => tracing::info!(node = node.0, "router answers its probe again"),
+                _ => {}
+            }
+            verdicts.push((node, health::Verdict { healthy, session }));
+        }
+        if self.health().apply(&verdicts) || dropped {
+            self.notify_changed();
+        }
+        Ok(())
+    }
+
+    /// A probe was answered over a connection `machine` proved to be at
+    /// the other end of. Returns whether the server was waiting for that
+    /// answer from a node on that machine.
+    pub fn probe_answered(&self, id: &str, machine: &MachineKey) -> bool {
+        self.health().answered(id, machine).is_some()
+    }
+
     /// How many nodes have a map stream open.
     pub fn connected_nodes(&self) -> usize {
         self.inner
@@ -1757,6 +1897,7 @@ impl Tailnet {
             offline
         };
         if now_offline {
+            self.health().disconnected(node);
             self.start_inactivity_timeout(node, self.inner.config.ephemeral_inactivity_timeout);
         }
         self.notify_changed();

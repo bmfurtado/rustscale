@@ -102,8 +102,9 @@ the places where it does not are listed under trade-offs.
   cost of a write on every connect and disconnect; Headscale keeps it
   in memory too.
 - **A router counts as able to serve while its connection to the server
-  is open.** Headscale also probes routers and moves a subnet away from
-  one that stops answering; that is not built (#57).
+  is open,** unless probing is switched on: then one that stops
+  answering the server's probes is passed over too
+  ([0021](0021-router-probes.md)).
 - **`AllowedIPs` lists a node's addresses first, then its routes,** as
   Tailscale's own service does. Headscale sorts them together. Clients
   do not care about the order.

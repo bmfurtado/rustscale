@@ -243,6 +243,7 @@ mod tests {
         suite::node_fields_round_trip(&*store().0).await;
         suite::node_creation_validates_user_and_name(&*store().0).await;
         suite::a_machine_can_hold_several_nodes(&*store().0).await;
+        suite::tagged_nodes_and_keys_need_no_user(&*store().0).await;
         suite::addresses_are_unique(&*store().0).await;
         suite::given_names_are_unique(&*store().0).await;
         suite::node_ids_are_never_reused(&*store().0).await;
