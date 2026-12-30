@@ -7,7 +7,7 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, PluginResult, Store, Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, PluginResult, SshCheckProof, Store, Transaction, async_trait,
 };
 use rustscale_types::{
     AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role, User, UserId,
@@ -160,6 +160,9 @@ timed_store! {
     mark_auth_key_used(id: AuthKeyId) -> bool;
     set_auth_key_expiry(id: AuthKeyId, expires_at: SystemTime) -> bool;
     delete_auth_key(id: AuthKeyId) -> bool;
+    put_ssh_check_proof(proof: SshCheckProof) -> ();
+    ssh_check_proofs(source: NodeId) -> Vec<SshCheckProof>;
+    delete_ssh_check_proofs_before(at: SystemTime) -> u64;
     policy() -> Option<String>;
     set_policy(text: Option<&str>) -> ();
     policy_version() -> u64;
@@ -238,6 +241,7 @@ mod tests {
         suite::node_ids_are_never_reused(&*store().0).await;
         suite::auth_key_lifecycle(&*store().0).await;
         suite::auth_keys_are_expired_and_deleted(&*store().0).await;
+        suite::ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(&*store().0).await;
         suite::auth_key_can_be_marked_used_only_once(&*store().0).await;
         suite::transaction_commits_everything_together(store().0).await;
         suite::dropped_transaction_changes_nothing(&*store().0).await;

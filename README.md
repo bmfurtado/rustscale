@@ -11,12 +11,13 @@ device posture checks.
 > pre-auth key or by logging in through an OpenID Connect provider, see
 > each other and connect, the server keeps its state in SQLite across
 > restarts, a Tailscale policy file (`acls`, `grants`, `groups`, `hosts`,
-> `tagOwners`, `ssh`) decides who may reach what and who may log in over
+> `tagOwners`, `ssh`, `nodeAttrs`) decides who may reach what and who may log in over
 > Tailscale SSH, and nodes resolve each other by name (MagicDNS) and can
 > be given nameservers, split DNS and extra records. Nodes relay through
 > Tailscale's public DERP relays unless you configure your own or turn on
-> the relay and STUN server built into rustscale. SSH check mode is not
-> there yet. Not ready for real use; see
+> the relay and STUN server built into rustscale. An SSH `check` rule is
+> answered by an administrator for now, not yet by signing in again. Not
+> ready for real use; see
 > [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.
@@ -63,6 +64,11 @@ of the config and run `tailscale up --login-server <server_url>`. The
 client prints a login URL; after signing in at the provider you confirm
 the device and it joins. Without `[oidc]`, the page behind that URL shows
 a `rustscale nodes register` command for an administrator to run.
+
+An `ssh` rule with `"action": "check"` holds a connection until someone
+vouches for the person connecting. They are shown a link; the page behind
+it names the `rustscale ssh-checks approve` command for an administrator
+to run, and `rustscale ssh-checks list` shows the connections waiting.
 
 With `metrics_listen_addr` set, the server serves Prometheus metrics at
 `/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists

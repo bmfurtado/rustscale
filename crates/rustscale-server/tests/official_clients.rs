@@ -1081,6 +1081,246 @@ fn grants_open_ports_and_hand_out_capabilities() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let policy = |period: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:web": ["alice@"]}},
+                "acls": [{{"action": "accept", "src": ["*"], "dst": ["tag:web:*"]}}],
+                "ssh": [
+                    {{"action": "check", "src": ["alice@"], "dst": ["tag:web"],
+                      "users": ["root"]{period}}},
+                    {{"action": "accept", "src": ["alice@"], "dst": ["tag:web"],
+                      "users": ["deploy"]}},
+                ],
+            }}"#
+        )
+    };
+    server.set_policy(&policy("")).unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+    let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &web, &tagged);
+    web.add_local_user("deploy").unwrap();
+    web.enable_ssh()
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let wait = Duration::from_secs(30);
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    let context = || {
+        format!(
+            "Server log:\n{}\nweb log:\n{}",
+            server.logs(),
+            web.container().logs()
+        )
+    };
+
+    // The rule without a check lets the laptop in as soon as the web
+    // server's SSH server is up and has its rules.
+    let deadline = Instant::now() + wait;
+    loop {
+        match laptop.ssh("deploy", "web", "whoami", Duration::from_secs(20)) {
+            Ok(SshLogin::In(name)) => break assert_eq!(name, "deploy"),
+            other if Instant::now() >= deadline => panic!("{other:?}\n{}", context()),
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+
+    let waiting = || -> Vec<serde_json::Value> {
+        let listed = server.admin(&["ssh-checks", "list"]).unwrap();
+        listed.as_array().cloned().unwrap_or_default()
+    };
+    // Log in as root, and decide the connection once the web server has
+    // asked about it. Gives how the login ended.
+    let login_as_root = |decision: &str| {
+        std::thread::scope(|scope| {
+            let login =
+                scope.spawn(|| laptop.ssh_output("root", "web", "whoami", Duration::from_secs(60)));
+            let deadline = Instant::now() + wait;
+            let check = loop {
+                if let [check] = waiting().as_slice() {
+                    break check.clone();
+                }
+                assert!(
+                    Instant::now() < deadline && !login.is_finished(),
+                    "the web server never asked about the connection\n{}",
+                    context()
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            assert_eq!(
+                (&check["user"], &check["source"], &check["destination"]),
+                (
+                    &serde_json::json!("alice"),
+                    &serde_json::json!("laptop"),
+                    &serde_json::json!("web")
+                ),
+                "{check}"
+            );
+            assert_eq!(check["local_user"], "root");
+            let id = check["id"].as_str().unwrap().to_owned();
+            // The page the person is sent to tells them what to ask an
+            // administrator for.
+            let (status, page) =
+                rustscale_harness::http_get(server.port(), &format!("/ssh/check/{id}")).unwrap();
+            assert_eq!(status, 200, "{page}");
+            assert!(
+                page.contains(&format!("rustscale ssh-checks approve {id}")),
+                "{page}"
+            );
+            // Held means held: the login has not gone through yet.
+            assert!(!login.is_finished());
+            server.admin(&["ssh-checks", decision, &id]).unwrap();
+            let out = login.join().unwrap().unwrap();
+            (
+                id,
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        })
+    };
+
+    // Root needs a check. The person connecting is shown where to go,
+    // and gets in once an administrator has vouched for them.
+    let (id, success, stdout, stderr) = login_as_root("approve");
+    assert!(success, "{stderr}\n{}", context());
+    assert_eq!(stdout, "root");
+    let link = format!("{}/ssh/check/{id}", server.login_server());
+    assert!(stderr.contains(&link), "{stderr:?} does not show {link}");
+
+    // Within the rule's period the laptop is let in without being asked
+    // again.
+    assert_eq!(
+        laptop
+            .ssh("root", "web", "whoami", Duration::from_secs(20))
+            .unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        SshLogin::In("root".to_owned())
+    );
+    assert_eq!(waiting(), Vec::<serde_json::Value>::new());
+
+    // A rule that asks every time does, and a connection the
+    // administrator turns away is refused.
+    server
+        .set_policy(&policy(r#", "checkPeriod": "always""#))
+        .unwrap();
+    let (_, success, stdout, stderr) = login_as_root("deny");
+    assert!(!success, "logged in as {stdout:?}\n{}", context());
+    assert!(
+        stderr.contains("The connection was not approved."),
+        "{stderr:?}"
+    );
+    // The login without a check still works.
+    assert_eq!(
+        laptop
+            .ssh("deploy", "web", "whoami", Duration::from_secs(20))
+            .unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        SshLogin::In("deploy".to_owned())
+    );
+}
+
+/// A person who proved themselves is not asked again because the server
+/// was restarted: the proof is in the database.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_ssh_check_approval_outlasts_a_server_restart() {
+    require_docker!();
+    let (net, _relay, mut server) = setup();
+    server.create_user("alice").unwrap();
+    server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:web": ["alice@"]},
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["tag:web:*"]}],
+                "ssh": [
+                    {"action": "check", "src": ["alice@"], "dst": ["tag:web"], "users": ["root"]},
+                    {"action": "accept", "src": ["alice@"], "dst": ["tag:web"],
+                     "users": ["deploy"]},
+                ],
+            }"#,
+        )
+        .unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+    let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &web, &tagged);
+    web.add_local_user("deploy").unwrap();
+    web.enable_ssh()
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let wait = Duration::from_secs(30);
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    // The login nobody is asked about tells when the web server's SSH
+    // server is up and has its rules.
+    let deadline = Instant::now() + wait;
+    loop {
+        match laptop.ssh("deploy", "web", "whoami", Duration::from_secs(20)) {
+            Ok(SshLogin::In(_)) => break,
+            other if Instant::now() >= deadline => {
+                panic!("{other:?}\nServer log:\n{}", server.logs())
+            }
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+
+    // Root is held, and let in once an administrator vouches.
+    let approve = |link: &str| {
+        let id = link.rsplit('/').next().unwrap();
+        server.admin(&["ssh-checks", "approve", id]).unwrap();
+    };
+    let held = laptop
+        .ssh_held("root", "web", "whoami", Duration::from_secs(60), &approve)
+        .unwrap();
+    assert!(held.link.is_some(), "the login was not held: {held:?}");
+    assert!(held.success, "{held:?}\nServer log:\n{}", server.logs());
+
+    // See `nodes_survive_a_server_restart` for why the clients wait and
+    // are frozen across the restart.
+    std::thread::sleep(Duration::from_secs(125));
+    for node in [&laptop, &web] {
+        node.container().pause().unwrap();
+    }
+    server.restart().unwrap();
+    for node in [&laptop, &web] {
+        node.container().unpause().unwrap();
+    }
+
+    // Once both are back, root gets in without anyone being asked.
+    let waiting = || -> Vec<serde_json::Value> {
+        let listed = server.admin(&["ssh-checks", "list"]).unwrap();
+        listed.as_array().cloned().unwrap_or_default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let login = laptop.ssh("root", "web", "whoami", Duration::from_secs(20));
+        assert_eq!(
+            waiting(),
+            Vec::<serde_json::Value>::new(),
+            "the person was asked again after the restart"
+        );
+        match login {
+            Ok(SshLogin::In(name)) => break assert_eq!(name, "root"),
+            other if Instant::now() >= deadline => panic!(
+                "{other:?}\nServer log:\n{}\nweb log:\n{}",
+                server.logs(),
+                web.container().logs()
+            ),
+            _ => std::thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn ssh_rules_decide_who_logs_in_as_whom() {
     require_docker!();
     let (net, _relay, server) = setup();
@@ -1212,6 +1452,156 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
     server.set_policy(&policy("")).unwrap();
     refused(&phone, "deploy");
     refused(&laptop, "root");
+}
+
+/// Check rules hold the same logins on each server, and the answer an
+/// administrator gives decides them the same way.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn ssh_check_rules_hold_and_let_in_the_same_logins_as_on_headscale() {
+    require_docker!();
+    // Root is checked for the default period, builder every time, and
+    // deploy not at all.
+    let policy = r#"{
+        "tagOwners": {"tag:web": ["alice@"]},
+        "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+        "ssh": [
+            {"action": "check", "src": ["alice@"], "dst": ["tag:web"], "users": ["root"]},
+            {"action": "check", "src": ["alice@"], "dst": ["tag:web"], "users": ["builder"],
+             "checkPeriod": "always"},
+            {"action": "accept", "src": ["alice@"], "dst": ["tag:web"], "users": ["deploy"]},
+        ],
+    }"#;
+
+    // Each login tried, as (user, what the administrator answers if
+    // asked), and what came of it: whether the login was held for an
+    // answer, and who it ran as if it went through.
+    type Outcomes = Vec<((&'static str, bool), (bool, Option<String>))>;
+    let outcomes = |laptop: &TailscaleNode,
+                    web: &TailscaleNode,
+                    decide: &dyn Fn(&str, bool),
+                    context: &dyn Fn() -> String|
+     -> Outcomes {
+        let wait = Duration::from_secs(30);
+        web.add_local_user("deploy").unwrap();
+        web.add_local_user("builder").unwrap();
+        web.enable_ssh()
+            .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+        laptop
+            .wait_for_peer_names(&["web"], wait)
+            .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+        // The login nobody is asked about goes through once the SSH
+        // server is up and has its rules.
+        let deadline = Instant::now() + wait;
+        loop {
+            match laptop.ssh("deploy", "web", "whoami", Duration::from_secs(20)) {
+                Ok(SshLogin::In(_)) => break,
+                other if Instant::now() >= deadline => panic!("{other:?}\n{}", context()),
+                _ => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+        let mut seen = Vec::new();
+        for (user, approve) in [
+            // Held, then let in.
+            ("root", true),
+            // Within the period: not asked again.
+            ("root", true),
+            // Asked every time, whatever was answered before.
+            ("builder", true),
+            ("builder", false),
+            ("deploy", true),
+        ] {
+            let login = laptop
+                .ssh_held(user, "web", "whoami", Duration::from_secs(60), &|link| {
+                    decide(link, approve)
+                })
+                .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+            let held = login.link.is_some();
+            assert!(
+                login.success || held,
+                "a login that neither ran nor was held: {login:?}\n{}",
+                context()
+            );
+            seen.push((
+                (user, approve),
+                (held, login.success.then_some(login.stdout)),
+            ));
+        }
+        seen
+    };
+
+    let on_rustscale = {
+        let (net, _relay, server) = setup();
+        server.set_policy(policy).unwrap();
+        server.create_user("alice").unwrap();
+        let alice = server.create_auth_key("alice", &[]).unwrap();
+        let tagged = server
+            .create_auth_key("alice", &["--tag", "tag:web"])
+            .unwrap();
+        let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+        let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+        join(&server, &laptop, &alice);
+        join(&server, &web, &tagged);
+        outcomes(
+            &laptop,
+            &web,
+            &|link, approve| {
+                let id = link.rsplit('/').next().unwrap();
+                let verb = if approve { "approve" } else { "deny" };
+                server.admin(&["ssh-checks", verb, id]).unwrap();
+            },
+            &|| format!("Server log:\n{}", server.logs()),
+        )
+    };
+
+    let on_headscale = {
+        let net = Network::create().unwrap();
+        let headscale = Headscale::start_with(
+            &net,
+            &HeadscaleSetup {
+                policy: Some(policy),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let alice = headscale.create_user("alice").unwrap();
+        let alice_key = headscale.create_auth_key(alice).unwrap();
+        let tagged = headscale
+            .create_tagged_auth_key(alice, &["tag:web"])
+            .unwrap();
+        let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+        let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+        for (node, key) in [(&laptop, &alice_key), (&web, &tagged)] {
+            let up = node
+                .up(&headscale.login_server(), key, Duration::from_secs(60))
+                .unwrap();
+            assert!(up.success, "{}\n{}", up.output, headscale.logs());
+        }
+        outcomes(
+            &laptop,
+            &web,
+            &|link, approve| {
+                headscale
+                    .decide_auth(link, approve)
+                    .unwrap_or_else(|e| panic!("{e}\n{}", headscale.logs()));
+            },
+            &|| format!("Headscale log:\n{}", headscale.logs()),
+        )
+    };
+
+    assert_eq!(on_rustscale, on_headscale);
+    // And what both did is what the policy says.
+    let ran_as = |user: &str| Some(user.to_owned());
+    assert_eq!(
+        on_rustscale,
+        [
+            (("root", true), (true, ran_as("root"))),
+            (("root", true), (false, ran_as("root"))),
+            (("builder", true), (true, ran_as("builder"))),
+            (("builder", false), (true, None)),
+            (("deploy", true), (false, ran_as("deploy"))),
+        ]
+    );
 }
 
 /// One policy, the same three clients on each server: who gets in as
@@ -1899,6 +2289,104 @@ fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
         for node in [&our_node, &their_node] {
             assert_eq!(node.resolve("grafana.ts.test").unwrap(), ["100.64.0.9"]);
             assert_eq!(node.resolve("wiki.elsewhere.test").unwrap(), ["10.2.2.2"]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_ask_nextdns_as_the_policy_says_and_as_under_headscale() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let ours = r#"
+        [dns]
+        base_domain = "ts.test"
+        [dns.nameservers]
+        global = ["192.0.2.53", "https://dns.nextdns.io/abc123"]
+        [dns.nameservers.split]
+        "corp.test" = ["https://dns.nextdns.io/abc123"]
+        "#;
+    let theirs = r#"  nameservers:
+    global: [192.0.2.53, "https://dns.nextdns.io/abc123"]
+    split:
+      corp.test: ["https://dns.nextdns.io/abc123"]
+"#;
+    let config = format!("{ours}\n{}", relay.rustscale_config());
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &[]).unwrap();
+    let headscale = Headscale::start_with_dns(&net, theirs).unwrap();
+    let hs_user = headscale.create_user("alice").unwrap();
+    let hs_key = headscale.create_auth_key(hs_user).unwrap();
+
+    let our_node = TailscaleNode::start(&net, "box").unwrap();
+    let their_node = TailscaleNode::start(&net, "box").unwrap();
+    join(&server, &our_node, &key);
+    let up = their_node
+        .up(&headscale.login_server(), &hs_key, Duration::from_secs(60))
+        .unwrap();
+    assert!(up.success, "{}\n{}", up.output, headscale.logs());
+
+    // The client holds a NextDNS address that names it, the same one
+    // under both servers, wherever the nameserver is set.
+    let our_dns = our_node.dns_status().unwrap();
+    let told = "https://dns.nextdns.io/abc123?device_id=1&device_ip=100.64.0.1\
+                &device_model=linux&device_name=box";
+    // Tailscale also tells NextDNS the node's id, and so does rustscale.
+    // The Headscale release compared with does not yet, so the id is
+    // left out of the comparison, and only the id.
+    let without_id = our_dns.to_string().replace("?device_id=1&", "?");
+    assert_eq!(without_id.matches("device_").count(), 6, "{our_dns:#}");
+    let without_id: serde_json::Value = serde_json::from_str(&without_id).unwrap();
+    assert_eq!(without_id, their_node.dns_status().unwrap());
+    let nextdns = |dns: &serde_json::Value| {
+        assert_eq!(dns["Resolvers"][0]["Addr"], "192.0.2.53", "{dns:#}");
+        let global = dns["Resolvers"][1]["Addr"].clone();
+        assert_eq!(dns["SplitDNSRoutes"]["corp.test"][0]["Addr"], global);
+        global
+    };
+    assert_eq!(nextdns(&our_dns), told, "{our_dns:#}");
+
+    // The policy names another profile for the device; then it also
+    // keeps the device's details from NextDNS.
+    let policy = |attributes: &str| {
+        format!(
+            r#"{{
+                "acls": [{{"action": "accept", "src": ["*"], "dst": ["*:*"]}}],
+                "nodeAttrs": [{{"target": ["autogroup:member"], "attr": [{attributes}]}}],
+            }}"#
+        )
+    };
+    for (attributes, sent) in [
+        (
+            r#""nextdns:def456""#,
+            "https://dns.nextdns.io/def456?device_id=1&device_ip=100.64.0.1\
+             &device_model=linux&device_name=box",
+        ),
+        (
+            r#""nextdns:def456", "nextdns:no-device-info""#,
+            "https://dns.nextdns.io/def456",
+        ),
+        (
+            r#""nextdns:no-device-info""#,
+            "https://dns.nextdns.io/abc123",
+        ),
+    ] {
+        server.set_policy(&policy(attributes)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let dns = our_node.dns_status().unwrap();
+            if nextdns(&dns) == sent {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "with {attributes} the client holds {dns:#}\nServer log:\n{}",
+                server.logs()
+            );
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
 }
@@ -3840,4 +4328,69 @@ fn metrics_show_what_official_clients_did() {
     // A node that goes offline is no longer counted.
     b.container().exec_ok(&["tailscale", "down"]).unwrap();
     wait_for_connected(1.0);
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_are_given_the_attributes_the_policy_targets_at_them() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &web, &tagged);
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let has = |node: &TailscaleNode, attribute: &str| {
+        !node.status().unwrap()["Self"]["CapMap"][attribute].is_null()
+    };
+    assert!(!has(&web, "drive:share"));
+    assert_eq!(web.ipv4().unwrap(), "100.64.0.2");
+
+    server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:web": ["alice@"]},
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+                "nodeAttrs": [
+                    {"target": ["tag:web"], "attr": ["drive:share", "disable-ipv4"]},
+                    {"target": ["autogroup:member"], "attr": ["drive:access"]},
+                ],
+            }"#,
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(has(&web, "drive:share") && has(&laptop, "drive:access")) {
+        assert!(
+            Instant::now() < deadline,
+            "attributes did not arrive: {:#}\nServer log:\n{}",
+            web.status().unwrap()["Self"],
+            server.logs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Each client has what the policy aimed at it and no more.
+    assert!(!has(&web, "drive:access") && !has(&laptop, "drive:share"));
+    assert!(has(&web, "disable-ipv4") && !has(&laptop, "disable-ipv4"));
+
+    // The web server lost its IPv4 address, for itself and for its peer,
+    // and stays reachable over IPv6.
+    let addresses = |status: &serde_json::Value| status["TailscaleIPs"].clone();
+    let web_ips = serde_json::json!(["fd7a:115c:a1e0::2"]);
+    assert_eq!(addresses(&web.status().unwrap()["Self"]), web_ips);
+    let status = laptop.status().unwrap();
+    let peer = status["Peer"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(addresses(peer), web_ips);
+    assert_eq!(
+        addresses(&status["Self"]),
+        serde_json::json!(["100.64.0.1", "fd7a:115c:a1e0::1"])
+    );
+    let out = laptop
+        .ping("fd7a:115c:a1e0::2")
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
 }

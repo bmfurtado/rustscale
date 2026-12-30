@@ -10,6 +10,7 @@ mod ipalloc;
 mod netmap;
 mod pending;
 mod routes;
+mod ssh_check;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -34,6 +35,10 @@ pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
 pub use pending::PendingRegistration;
 use pending::{Pending, Wait};
+use ssh_check::SshChecks;
+pub use ssh_check::{
+    DEFAULT_CHECK_PERIOD, PendingSshCheck, SshCheckAnswer, SshCheckRefusal, SshConnection,
+};
 
 /// The plugins a running server uses, chosen from config at startup.
 #[derive(Debug, Clone)]
@@ -366,6 +371,7 @@ struct Inner {
     /// Nodes without a map stream whose inactivity timeout is running.
     inactive: Mutex<Inactive>,
     pending: Pending,
+    ssh_checks: SshChecks,
     /// The extra DNS records clients are sent now.
     extra_records: std::sync::RwLock<Vec<DnsRecord>>,
 }
@@ -405,6 +411,7 @@ impl Tailnet {
                 primaries: Mutex::new(BTreeMap::new()),
                 inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
+                ssh_checks: SshChecks::default(),
                 extra_records,
             }),
         }

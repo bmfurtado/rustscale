@@ -107,9 +107,35 @@ renaming turns off.
   end) that leaves room for the base domain in a 255-character name,
   that no other node has, and that is not the label of an extra record.
 
-## Not decided here
+## NextDNS
 
-Whether NextDNS is told which device is asking (#48).
+The maintainer decided on 2026-12-30 that this works as on Tailscale's
+own service.
+
+- **NextDNS is told which device asks, unless the policy says not to.**
+  A nameserver at `https://dns.nextdns.io` is sent to each node with
+  the node's id, name, operating system and first address in the URL's
+  query (`device_id`, `device_name`, `device_model`, `device_ip`), so
+  that NextDNS's logs name devices. That hands a third party a list of
+  the tailnet's devices, which is why it was put to the maintainer; a
+  node with the policy attribute `nextdns:no-device-info` is sent the
+  URL without them. The name is the one the node has in the tailnet.
+  Headscale sends the hostname the device reports, and its 0.29
+  releases leave out the id.
+- **A `nextdns:<profile>` attribute replaces the profile.** A node with
+  one is sent every NextDNS nameserver as
+  `https://dns.nextdns.io/<profile>`, whatever profile the configuration
+  names. Of several profiles, the first in alphabetical order is used,
+  as in Headscale, so that the choice does not change from one map to
+  the next. The policy accepts any `nextdns:` name, as Tailscale does,
+  but only 1 to 64 letters, digits, `.`, `_` and `-` are used as a
+  profile: the name goes into a URL, and anything else is passed to the
+  client as an attribute and otherwise ignored.
+- **Only NextDNS's own host counts**, compared whole, so a nameserver
+  that merely starts with the same letters is never sent device
+  details. Both rules apply wherever a nameserver is set: global,
+  fallback and split. Tailscale does not offer NextDNS for split DNS;
+  here it works the same in all three places, as in Headscale.
 
 ## Room for zones
 

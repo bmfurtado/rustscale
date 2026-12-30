@@ -464,6 +464,11 @@ impl<'p> CompiledSsh<'p> {
             principals: principals.to_vec(),
             ssh_users,
             action: self.rule.action,
+            check_period: match (self.rule.action, self.rule.check_period) {
+                (SshAction::Accept, _) | (SshAction::Check, None) => None,
+                (SshAction::Check, Some(CheckPeriod::Always)) => Some(Duration::ZERO),
+                (SshAction::Check, Some(CheckPeriod::Every(period))) => Some(period),
+            },
             accept_env: self.rule.accept_env.clone(),
         }
     }
@@ -969,6 +974,38 @@ mod tests {
         );
         // The same sources still reach tagged devices on their own.
         assert_eq!(rules(r#""alice@", "autogroup:tagged""#, r#""tag:web""#), 1);
+    }
+
+    #[test]
+    fn a_compiled_check_rule_carries_the_period_the_policy_names() {
+        let users = [user(1, "alice", None)];
+        let nodes = [node(1, 1, &[]), node(2, 1, &["tag:web"])];
+        let period = |rule: &str| {
+            let policy = parse(&format!(
+                r#"{{"src": ["alice@"], "dst": ["tag:web"], "users": ["root"], {rule}}}"#
+            ))
+            .unwrap();
+            let rules = policy
+                .evaluate(Tailnet {
+                    users: &users,
+                    nodes: &nodes,
+                })
+                .ssh(2)
+                .to_vec();
+            assert_eq!(rules.len(), 1);
+            (rules[0].action, rules[0].check_period)
+        };
+        // A rule that names no period leaves it to the server.
+        assert_eq!(period(r#""action": "check""#), (SshAction::Check, None));
+        assert_eq!(
+            period(r#""action": "check", "checkPeriod": "1h""#),
+            (SshAction::Check, Some(Duration::from_secs(3600)))
+        );
+        assert_eq!(
+            period(r#""action": "check", "checkPeriod": "always""#),
+            (SshAction::Check, Some(Duration::ZERO))
+        );
+        assert_eq!(period(r#""action": "accept""#), (SshAction::Accept, None));
     }
 
     #[test]

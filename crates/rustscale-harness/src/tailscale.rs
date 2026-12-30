@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -87,6 +87,20 @@ pub enum SshLogin {
     /// The SSH server turned the session away under the tailnet policy,
     /// with this complaint.
     Refused(String),
+}
+
+/// How an SSH session ended that the other side may have held for a
+/// check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldSsh {
+    /// Whether the command ran.
+    pub success: bool,
+    /// What the command printed.
+    pub stdout: String,
+    /// Everything the session was shown besides.
+    pub shown: String,
+    /// The link the session was shown, if it was held.
+    pub link: Option<String>,
 }
 
 impl SshLogin {
@@ -722,11 +736,8 @@ impl TailscaleNode {
         command: &str,
         timeout: Duration,
     ) -> anyhow::Result<SshLogin> {
-        let secs = timeout.as_secs().max(1).to_string();
         let target = format!("{user}@{host}");
-        let out = self
-            .container
-            .exec(&["timeout", &secs, "tailscale", "ssh", &target, command])?;
+        let out = self.ssh_output(user, host, command, timeout)?;
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if out.status.success() {
             return Ok(SshLogin::In(stdout));
@@ -740,6 +751,88 @@ impl TailscaleNode {
             self.hostname,
             out.status
         );
+    }
+
+    /// `tailscale ssh <user>@<host> <command>` from this node, as it
+    /// ended: what the command and the SSH server printed, and the exit
+    /// status. For sessions where what the person is shown matters;
+    /// [`ssh`](Self::ssh) reads a login or a refusal out of it.
+    pub fn ssh_output(
+        &self,
+        user: &str,
+        host: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Output> {
+        let secs = timeout.as_secs().max(1).to_string();
+        let target = format!("{user}@{host}");
+        self.container
+            .exec(&["timeout", &secs, "tailscale", "ssh", &target, command])
+    }
+
+    /// `tailscale ssh <user>@<host> <command>` from this node, for a
+    /// login the other side may hold until someone has decided it. As
+    /// soon as the session is shown a link, `decide` is called with it,
+    /// while the session waits. Gives how the session ended and whether
+    /// it was held.
+    pub fn ssh_held(
+        &self,
+        user: &str,
+        host: &str,
+        command: &str,
+        timeout: Duration,
+        decide: &dyn Fn(&str),
+    ) -> anyhow::Result<HeldSsh> {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // What the session is shown goes to a file, so that it can be
+        // read while the session still waits.
+        let shown = format!("/tmp/ssh-shown-{n}");
+        let script = format!(
+            "timeout {} tailscale ssh \"$1\" \"$2\" 2>{shown}",
+            timeout.as_secs().max(1)
+        );
+        let target = format!("{user}@{host}");
+        let read = || {
+            self.container
+                .exec(&["cat", &shown])
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        let link_in = |text: &str| {
+            text.split_whitespace()
+                .find(|word| word.starts_with("http://") || word.starts_with("https://"))
+                .map(str::to_owned)
+        };
+        std::thread::scope(|scope| {
+            let session = scope.spawn(|| {
+                self.container
+                    .exec(&["sh", "-c", &script, "sh", &target, command])
+            });
+            let link = loop {
+                if let Some(link) = link_in(&read()) {
+                    break Some(link);
+                }
+                if session.is_finished() {
+                    break link_in(&read());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            if let Some(link) = &link
+                && !session.is_finished()
+            {
+                decide(link);
+            }
+            let out = session
+                .join()
+                .map_err(|_| anyhow::anyhow!("the ssh session panicked"))??;
+            Ok(HeldSsh {
+                success: out.status.success(),
+                stdout: String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                shown: read(),
+                link,
+            })
+        })
     }
 
     /// `tailscale netcheck --format=json`: what the client finds out

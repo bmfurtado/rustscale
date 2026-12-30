@@ -130,4 +130,18 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
         view: TailnetView<'_>,
         node: NodeId,
     ) -> PluginResult<Vec<NodeId>>;
+
+    /// The attributes the policy gives each node (a policy file's
+    /// `nodeAttrs`), by Tailscale's name for them, such as `drive:share`.
+    /// A node the policy gives none may be left out. The core passes them
+    /// to the node, whose client decides what each means, and acts
+    /// itself on the few that change what the server sends.
+    /// An engine without such a notion gives none.
+    fn node_attributes(
+        &self,
+        _ctx: &Ctx,
+        _view: TailnetView<'_>,
+    ) -> PluginResult<BTreeMap<NodeId, BTreeSet<String>>> {
+        Ok(BTreeMap::new())
+    }
 }

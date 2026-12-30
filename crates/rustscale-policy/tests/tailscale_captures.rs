@@ -62,11 +62,21 @@ struct CapturedNode {
 
 #[derive(Debug, Deserialize)]
 struct CapturedDevice {
+    #[serde(default)]
     packet_filter_rules: Vec<WireRule>,
     /// Names of the devices in this device's netmap.
+    #[serde(default)]
     peers: BTreeSet<String>,
     /// By peer, the routes this device was told the peer serves.
+    #[serde(default)]
     peer_routes: BTreeMap<String, CapturedRoutes>,
+    /// The names in the device's own capability map. Only recorded for
+    /// captures about `nodeAttrs`.
+    #[serde(default)]
+    capabilities: BTreeSet<String>,
+    /// The device's own addresses, recorded with its capabilities.
+    #[serde(default)]
+    addresses: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -846,6 +856,163 @@ fn grants_steer_routes_to_the_routers_tailscale_steers_them_to() {
         "only {told} routes told and {withheld} withheld"
     );
     check_against_known_gaps(failures, &[]);
+}
+
+/// Capabilities Tailscale's service gives devices for reasons other than
+/// `nodeAttrs`: the tailnet's settings, the role of the device's owner,
+/// features every tailnet has. The policy engine has no say in them, so
+/// they are left out on both sides of the comparison.
+const NOT_FROM_NODE_ATTRS: &[&str] = &[
+    "default-auto-update",
+    "https://tailscale.com/cap/file-sharing",
+    "https://tailscale.com/cap/is-admin",
+    "https://tailscale.com/cap/is-owner",
+    "https://tailscale.com/cap/ssh",
+    "https://tailscale.com/cap/tailnet-lock",
+    "never-gso-equal-tail",
+    "probe-udp-lifetime",
+    "ssh-behavior-v1",
+    "ssh-env-vars",
+    "store-appc-routes",
+    "tailnet-display-name",
+];
+
+const FUNNEL: &str = "Funnel needs Tailscale's ingress relays; the attribute is refused";
+const IP_POOL: &str = "addresses are not handed out from pools; ipPool is refused";
+const ROLES: &str =
+    "Tailscale counts the Owner among autogroup:admin; here it is the users with that role (#111)";
+
+/// Captures filed with the `nodeAttrs` ones that are about the policy's
+/// `derpMap` section instead. Relays are set in the server's
+/// configuration, and the section is refused as unsupported, so these
+/// say nothing about node attributes.
+fn about_node_attrs(capture: &&Capture) -> bool {
+    !capture.test_id.starts_with("nodeattrs-derpmap-")
+}
+
+const SERVERS_OWN: &str = "Tailscale accepts its own capability names as attributes; here the \
+                           server alone decides those, so the policy is refused";
+
+/// `nodeAttrs` captures the engine is known to answer differently.
+const NODE_ATTR_GAPS: &[(&str, &str)] = &[
+    ("nodeattrs-attr-c7-file-sharing", SERVERS_OWN),
+    ("nodeattrs-attr-c8-admin", SERVERS_OWN),
+    ("nodeattrs-attr-c9-ssh", SERVERS_OWN),
+    ("nodeattrs-attr-c1-funnel", FUNNEL),
+    ("nodeattrs-funnel-f1-tag", FUNNEL),
+    ("nodeattrs-funnel-f2-user", FUNNEL),
+    ("nodeattrs-ippool-g1-admin", IP_POOL),
+    ("nodeattrs-ippool-g2-group", IP_POOL),
+    ("nodeattrs-ippool-g3-mixed", IP_POOL),
+    ("nodeattrs-target-a10-autogroup-admin", ROLES),
+];
+
+#[test]
+fn node_attributes_match_tailscale() {
+    let captures = load("nodeattrs");
+    let captures: Vec<&Capture> = captures.iter().filter(about_node_attrs).collect();
+    assert!(captures.len() >= 60, "only {} captures", captures.len());
+
+    let mut failures: BTreeMap<String, String> = BTreeMap::new();
+    let mut compared = 0;
+    for capture in captures.iter().filter(|c| c.accepted) {
+        let policy = match Policy::parse(&capture.policy) {
+            Ok(policy) => policy,
+            Err(e) => {
+                failures.insert(capture.test_id.clone(), format!("rejected: {e}"));
+                continue;
+            }
+        };
+        let (mut users, nodes, ids) = tailnet(capture);
+        // The roles the three users held in the tailnet the captures
+        // were taken in, as the captures of role targets show them.
+        for user in &mut users {
+            user.role = match user.name.as_str() {
+                "odin" => rustscale_types::Role::Owner,
+                _ => rustscale_types::Role::Admin,
+            };
+        }
+        let evaluation = policy.evaluate(Tailnet {
+            users: &users,
+            nodes: &nodes,
+        });
+        for (name, device) in &capture.devices {
+            let from_policy =
+                |attribute: &&String| !NOT_FROM_NODE_ATTRS.contains(&attribute.as_str());
+            let want: BTreeSet<&String> = device.capabilities.iter().filter(from_policy).collect();
+            let got: BTreeSet<&String> = evaluation
+                .attributes()
+                .get(&ids[name])
+                .into_iter()
+                .flatten()
+                .filter(from_policy)
+                .collect();
+            compared += 1;
+            if want != got {
+                failures
+                    .entry(capture.test_id.clone())
+                    .or_insert_with(|| format!("{name}:\n   want {want:?}\n    got {got:?}"));
+            }
+            // Tailscale leaves the IPv4 address out of what a device
+            // with `disable-ipv4` is told of itself, which is what the
+            // core does with the attribute.
+            let has_ipv4 = device
+                .addresses
+                .iter()
+                .any(|address| !address.contains(':'));
+            if has_ipv4
+                == got
+                    .iter()
+                    .any(|attribute| attribute.as_str() == "disable-ipv4")
+            {
+                failures
+                    .entry(capture.test_id.clone())
+                    .or_insert_with(|| format!("{name}: addresses {:?}", device.addresses));
+            }
+        }
+    }
+    assert!(compared >= 280, "only {compared} devices compared");
+    check_against_known_gaps(failures, NODE_ATTR_GAPS);
+}
+
+#[test]
+fn node_attribute_policies_tailscale_rejects_are_rejected() {
+    let captures = load("nodeattrs");
+    let rejected: Vec<_> = captures
+        .iter()
+        .filter(about_node_attrs)
+        .filter(|c| !c.accepted)
+        .collect();
+    assert!(rejected.len() >= 4, "only {} rejections", rejected.len());
+
+    let mut failures = BTreeMap::new();
+    for capture in rejected {
+        // Tailscale answered one of them with "internal server error",
+        // which is not a message to match.
+        let want = capture
+            .error
+            .as_deref()
+            .filter(|m| *m != "internal server error");
+        match (Policy::parse(&capture.policy), want) {
+            (Ok(_), _) => {
+                failures.insert(capture.test_id.clone(), "accepted".to_owned());
+            }
+            (Err(e), Some(want)) if e.to_string() != want => {
+                failures.insert(
+                    capture.test_id.clone(),
+                    format!("want {want:?}\n    got {:?}", e.to_string()),
+                );
+            }
+            (Err(_), _) => {}
+        }
+    }
+    check_against_known_gaps(
+        failures,
+        &[(
+            "nodeattrs-error-e4-reserved-ippool",
+            "refused as unsupported before the pool's range is looked at",
+        )],
+    );
 }
 
 fn check_against_known_gaps(mut failures: BTreeMap<String, String>, gaps: &[(&str, &str)]) {
