@@ -93,6 +93,11 @@ pub struct OidcConfig {
     /// verified. Turn off only for providers that do not send
     /// `email_verified`.
     pub require_verified_email: bool,
+    /// Take a new sign-in, asked for so that the person shows they are
+    /// there now, only from a provider that says when they signed in
+    /// (`auth_time`). Turn off only for providers that do not send
+    /// it: they are then taken at their word that they asked.
+    pub require_auth_time: bool,
     /// Expire a node's key when the ID token it logged in with expires,
     /// instead of after the server's default.
     pub use_expiry_from_token: bool,
@@ -479,27 +484,26 @@ impl InteractiveAuth for OidcLogin {
                 return denied("The login could not be verified with the identity provider.");
             }
         };
-        // Asked to have the person sign in again, a provider that says
-        // when they signed in is held to it. One that does not say is
-        // taken at its word that it did as asked.
-        if let Some(since) = login.fresh_since {
-            match signed_in {
-                Some(at) if at + CLOCK_LEEWAY < since => {
-                    tracing::info!(
-                        registration = ?login.registration,
-                        subject = %claims.subject,
-                        "the OIDC provider answered with an earlier sign-in where a new one was asked for"
-                    );
-                    return denied(
-                        "The identity provider did not have you sign in again. Start again from your device.",
-                    );
-                }
-                Some(_) => {}
-                None => tracing::debug!(
-                    registration = ?login.registration,
-                    "the OIDC provider does not say when the person signed in"
-                ),
-            }
+        // Asked to have the person sign in again, the provider has to
+        // say when they signed in (`max_age` obliges it to, OpenID
+        // Connect Core 3.1.2.1), and that has to be since the login
+        // started. A provider that does not say may have gone by the
+        // session it had, which is what was not to count, unless the
+        // administrator said to take such a provider at its word.
+        if let Some(since) = login.fresh_since
+            && signed_in.map_or(self.config.require_auth_time, |at| {
+                at + CLOCK_LEEWAY < since
+            })
+        {
+            tracing::info!(
+                registration = ?login.registration,
+                subject = %claims.subject,
+                reported = signed_in.is_some(),
+                "the OIDC provider did not show a new sign-in where one was asked for"
+            );
+            return denied(
+                "The identity provider did not show that you signed in again. Start again from your device, or ask an administrator to approve the connection.",
+            );
         }
         if let Err(reason) = claims.check_allowed(&self.config) {
             tracing::info!(

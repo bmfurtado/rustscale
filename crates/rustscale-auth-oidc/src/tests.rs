@@ -111,6 +111,7 @@ impl Idp {
             allowed_groups: vec![],
             role_groups: BTreeMap::new(),
             require_verified_email: true,
+            require_auth_time: true,
             use_expiry_from_token: false,
         }
     }
@@ -443,15 +444,31 @@ async fn a_login_to_show_the_person_is_there_now_has_them_sign_in_again() {
     assert_denied(outcome, "did not have you sign in again");
     let (_, outcome) = finish(LoginPurpose::ProveNow, signed_in(30)).await;
     identity(outcome);
-    // One that does not say when the person signed in is taken at its
-    // word.
+    // One that does not say when the person signed in may have gone by
+    // its session.
     let (_, outcome) = finish(LoginPurpose::ProveNow, Tamper::default()).await;
-    identity(outcome);
-
+    assert_denied(outcome, "did not show that you signed in again");
     // A device joining is not held to any of this.
     let (url, outcome) = finish(LoginPurpose::Join, signed_in(3600)).await;
     assert!(url.contains("prompt=select_account") && !url.contains("max_age"));
     identity(outcome);
+
+    // Unless the administrator said that the provider never says: then
+    // it is still asked, and still held to what it does say.
+    let mut config = idp.config();
+    config.require_auth_time = false;
+    let oidc = OidcLogin::discover(config).await.unwrap();
+    let finish = async |tamper: Tamper| {
+        let start = oidc
+            .begin(&ctx(), &registration(1), LoginPurpose::ProveNow)
+            .await
+            .unwrap();
+        assert!(start.url.contains("max_age=0"));
+        let code = idp.authorize(&start, "alice", tamper);
+        oidc.finish(&ctx(), callback(&start, &code)).await.unwrap()
+    };
+    identity(finish(Tamper::default()).await);
+    assert_denied(finish(signed_in(3600)).await, "an earlier sign-in");
 }
 
 #[tokio::test]
@@ -858,6 +875,7 @@ mod claim_rules {
             allowed_groups: vec![],
             role_groups: BTreeMap::new(),
             require_verified_email: true,
+            require_auth_time: true,
             use_expiry_from_token: false,
         }
     }

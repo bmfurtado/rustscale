@@ -144,18 +144,21 @@ when the connection was held.
   typing anything. So a login for a check asks the provider to have the
   person sign in again (`prompt=login` and `max_age=0`, OpenID Connect
   Core 3.1.2.1), whatever prompt the configuration asks for otherwise,
-  and a provider that says when the person signed in (`auth_time`) is
-  refused when that was before the login started. One that does not
-  say is taken at its word. A device joining is not held to this.
+  and the provider has to say when the person signed in (`auth_time`,
+  which `max_age` obliges it to send): a login is refused when that was
+  before it started, or when the provider does not say. Some providers
+  never say (Dex is one); for those the administrator sets
+  `require_auth_time = false` under `[oidc]`, and the provider is then
+  taken at its word. A device joining is not held to any of this.
   Tailscale's documentation says the person signs in again and does
   not say whether a session they already have is enough. Headscale
   sends the same request as for a device joining
   (`hscontrol/oidc.go` at `69349bdc`: the configured `extra_params`
   only, and `auth_time` is not read), so there a session is enough. The
   cost of asking: one more password entry per check period, and a
-  provider that ignores the request without reporting `auth_time`
-  cannot be told apart from one that honoured it. This needs
-  `InteractiveAuth::begin` to be told what a login is for
+  setting to get right for providers without `auth_time`, whose users
+  are otherwise refused and left to an administrator's approval. This
+  needs `InteractiveAuth::begin` to be told what a login is for
   (`LoginPurpose`).
 - **An administrator vouches for everyone else.** `rustscale ssh-checks
   list`, `approve` and `deny` decide the connections that wait. A user

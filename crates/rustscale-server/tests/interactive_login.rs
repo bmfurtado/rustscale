@@ -467,7 +467,8 @@ fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_login
 #[ignore = "needs docker; run in the integration CI job"]
 fn an_ssh_check_is_answered_by_signing_in_again_as_the_devices_owner() {
     require_docker!();
-    let s = setup("", "");
+    // Dex does not say when a person signed in.
+    let s = setup("", "require_auth_time = false");
     s.server
         .set_policy(
             r#"{
