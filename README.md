@@ -45,6 +45,9 @@ tailscale ping <name>                  # nodes reach each other by name
 rustscale policy check --file policy.hujson
 rustscale -c config.toml policy set --file policy.hujson
 
+# roles decide who is in `autogroup:admin` and the like, and who may tag
+rustscale -c config.toml users set-role alice admin
+
 # let a node route a subnet, or be an exit node, once it offers to
 tailscale set --advertise-routes=10.0.0.0/24 --advertise-exit-node
 rustscale -c config.toml nodes list-routes
@@ -60,6 +63,10 @@ of the config and run `tailscale up --login-server <server_url>`. The
 client prints a login URL; after signing in at the provider you confirm
 the device and it joins. Without `[oidc]`, the page behind that URL shows
 a `rustscale nodes register` command for an administrator to run.
+
+With `metrics_listen_addr` set, the server serves Prometheus metrics at
+`/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists
+them.
 
 ## Layout
 

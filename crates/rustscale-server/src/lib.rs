@@ -3,12 +3,14 @@
 //! [`router`] serves what Tailscale clients talk to: `/key`, and `/ts2021`,
 //! which upgrades to the Noise channel carrying registration and map
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
-//! on a Unix socket. [`tls`] serves the public router over HTTPS.
+//! on a Unix socket. [`metrics_router`] serves Prometheus metrics, on a
+//! listener of its own. [`tls`] serves the public router over HTTPS.
 
 pub mod admin;
 pub mod config;
 mod control;
 mod login;
+pub mod metrics;
 pub mod tailcfg;
 pub mod tls;
 
@@ -29,6 +31,7 @@ use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::DerpMap;
 
 use crate::config::{Config, StoreConfig};
+use crate::metrics::Metrics;
 
 /// What every request handler needs.
 #[derive(Debug, Clone)]
@@ -38,17 +41,41 @@ pub struct AppState {
     /// The URL clients and browsers reach this server at, without a
     /// trailing slash. Login URLs handed to clients are built on it.
     pub server_url: Arc<str>,
+    pub metrics: Arc<Metrics>,
     logins: Arc<login::Confirmations>,
 }
 
 impl AppState {
     pub fn new(tailnet: Tailnet, control_key: Arc<ControlKey>, server_url: &str) -> Self {
+        Self::with_metrics(tailnet, control_key, server_url, Arc::default())
+    }
+
+    fn with_metrics(
+        tailnet: Tailnet,
+        control_key: Arc<ControlKey>,
+        server_url: &str,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             tailnet,
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
+            metrics,
             logins: Arc::default(),
         }
+    }
+
+    /// The state of a server run from `config`: [`build_tailnet`], with
+    /// the store's calls timed in the state's metrics.
+    pub async fn build(config: &Config, control_key: Arc<ControlKey>) -> anyhow::Result<Self> {
+        let metrics = Arc::new(Metrics::new());
+        let tailnet = tailnet_from(config, Some(&metrics)).await?;
+        Ok(Self::with_metrics(
+            tailnet,
+            control_key,
+            &config.server_url,
+            metrics,
+        ))
     }
 }
 
@@ -56,6 +83,10 @@ impl AppState {
 /// and put the stored policy in force. With OIDC configured this contacts
 /// the provider, and fails if it cannot be reached.
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
+    tailnet_from(config, None).await
+}
+
+async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow::Result<Tailnet> {
     let store: Arc<dyn Store> = match &config.store {
         StoreConfig::Sqlite { path } => Arc::new(
             SqliteStore::open(path)
@@ -65,6 +96,10 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
             tracing::warn!("using the in-memory store: all state is lost on restart");
             Arc::new(MemoryStore::new())
         }
+    };
+    let store = match metrics {
+        Some(metrics) => metrics.timed_store(store),
+        None => store,
     };
     let mut plugins = Plugins::with_store(store.clone());
     if let Some(oidc) = &config.oidc {
@@ -240,6 +275,7 @@ fn oidc_settings(
         allowed_domains: oidc.allowed_domains.clone(),
         allowed_users: oidc.allowed_users.clone(),
         allowed_groups: oidc.allowed_groups.clone(),
+        role_groups: oidc.role_groups.clone(),
         require_verified_email: oidc.require_verified_email,
         use_expiry_from_token: oidc.use_expiry_from_token,
     })
@@ -314,12 +350,24 @@ pub fn router(state: AppState) -> Router {
         .merge(control::routes())
         .merge(login::routes())
         .fallback(unknown_endpoint)
+        .layer(axum::middleware::from_fn_with_state(
+            state.metrics.clone(),
+            metrics::track_http,
+        ))
         .with_state(state)
 }
 
 /// The admin API router, to be served on the admin socket only.
 pub fn admin_router(state: AppState) -> Router {
     admin::routes().with_state(state)
+}
+
+/// The metrics router, to be served on the metrics listener only: what
+/// it shows is for the operator, and it asks nobody who they are.
+pub fn metrics_router(state: AppState) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics::serve))
+        .with_state(state)
 }
 
 async fn unknown_endpoint(uri: Uri) -> StatusCode {
@@ -378,6 +426,9 @@ mod tests {
                 "/v1/users/1/rename",
                 Some(json!({"new_name": "bob"})),
             ),
+            ("POST", "/v1/nodes/1/rename", Some(json!({"new_name": "a"}))),
+            ("POST", "/v1/nodes/1/tags", Some(json!({"tags": ["tag:a"]}))),
+            ("POST", "/v1/nodes/backfillips", Some(json!(null))),
         ] {
             let (status, body) = call(&app, method, path, body).await;
             assert_eq!(
@@ -443,18 +494,137 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// What the metrics show is for the operator alone, so neither the
+    /// port clients reach nor the admin socket serves them.
+    #[tokio::test]
+    async fn metrics_are_served_by_the_metrics_router_only() {
+        let state = state().await;
+        for method in ["GET", "POST"] {
+            let (status, _) = call(&router(state.clone()), method, "/metrics", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let (status, _) = call(&admin_router(state.clone()), method, "/metrics", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        let scrape = metrics::scrape(&state).await;
+        assert!(
+            scrape.contains("# TYPE rustscale_nodes_connected gauge\n"),
+            "{scrape}"
+        );
+        assert!(scrape.ends_with("# EOF\n"), "{scrape}");
+        // Nothing else is on the metrics listener: not the admin API, not
+        // what clients use.
+        for path in ["/v1/users", "/key", "/health", "/"] {
+            let (status, _) = call(&metrics_router(state.clone()), "GET", path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_count_and_time_requests_by_route_and_status() {
+        let state = state().await;
+        let app = router(state.clone());
+        for _ in 0..3 {
+            call(&app, "GET", "/health", None).await;
+        }
+        call(&app, "GET", "/key", None).await;
+        call(&app, "POST", "/health", None).await;
+        // Paths and methods of a client's own making.
+        call(&app, "GET", "/wp-login.php", None).await;
+        call(&app, "GET", "/admin/secret-token-123", None).await;
+        call(&app, "BREW", "/coffee", None).await;
+
+        let scrape = metrics::scrape(&state).await;
+        let requests = |labels: &str| {
+            metrics::sample(
+                &scrape,
+                &format!("rustscale_http_requests_total{{{labels}}}"),
+            )
+        };
+        assert_eq!(
+            requests(r#"method="GET",path="/health",code="200""#),
+            Some(3.0),
+            "{scrape}"
+        );
+        assert_eq!(
+            requests(r#"method="GET",path="/key",code="200""#),
+            Some(1.0)
+        );
+        assert_eq!(
+            requests(r#"method="POST",path="/health",code="405""#),
+            Some(1.0)
+        );
+        // They are counted without becoming label values, or anyone could
+        // grow the server's metrics without bound, and put text in them.
+        assert_eq!(
+            requests(r#"method="GET",path="unmatched",code="404""#),
+            Some(2.0)
+        );
+        assert_eq!(
+            requests(r#"method="other",path="unmatched",code="404""#),
+            Some(1.0)
+        );
+        for made_up in ["wp-login", "secret-token", "BREW", "coffee"] {
+            assert!(!scrape.contains(made_up), "{scrape}");
+        }
+
+        // Every request is in the duration histogram of its route.
+        let timed = |labels: &str| {
+            metrics::sample(
+                &scrape,
+                &format!("rustscale_http_request_duration_seconds_count{{{labels}}}"),
+            )
+        };
+        assert_eq!(timed(r#"method="GET",path="/health""#), Some(3.0));
+        assert_eq!(timed(r#"method="GET",path="unmatched""#), Some(2.0));
+        let slowest_bucket = metrics::sample(
+            &scrape,
+            r#"rustscale_http_request_duration_seconds_bucket{le="+Inf",method="GET",path="/health"}"#,
+        );
+        assert_eq!(slowest_bucket, Some(3.0), "{scrape}");
+        // Scrapes are not requests from clients.
+        assert!(!scrape.contains("/metrics"), "{scrape}");
+    }
+
+    /// A server run from a config times what its operations do in the
+    /// store.
+    #[tokio::test]
+    async fn metrics_time_the_store_calls_of_a_running_server() {
+        let cfg =
+            Config::from_toml(&format!("{NO_FETCHING}[store]\nbackend = \"memory\"")).unwrap();
+        let key = Arc::new(ControlKey::generate().unwrap());
+        let state = AppState::build(&cfg, key).await.unwrap();
+        let app = admin_router(state.clone());
+        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let scrape = metrics::scrape(&state).await;
+        let timed = |operation: &str| {
+            let name = "rustscale_store_operation_duration_seconds_count";
+            metrics::sample(&scrape, &format!("{name}{{operation=\"{operation}\"}}"))
+        };
+        // Both attempts ran in a transaction of their own; one was kept.
+        assert_eq!(timed("create_user"), Some(2.0), "{scrape}");
+        assert_eq!(timed("commit"), Some(1.0), "{scrape}");
+        assert!(timed("begin") >= Some(2.0), "{scrape}");
+        assert_eq!(timed("delete_node"), None);
+        assert!(!scrape.contains("alice"), "{scrape}");
+    }
+
     #[tokio::test]
     async fn admin_users_create_and_list() {
         let app = admin_router(state().await);
         let (status, user) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(user, json!({"id": 1, "name": "alice"}));
+        let alice = json!({"id": 1, "name": "alice", "login": "alice", "role": "member"});
+        assert_eq!(user, alice);
         let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
         assert_eq!(status, StatusCode::CONFLICT);
         let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "  "}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (_, users) = call(&app, "GET", "/v1/users", None).await;
-        assert_eq!(users, json!([{"id": 1, "name": "alice"}]));
+        assert_eq!(users, json!([alice]));
     }
 
     #[tokio::test]
@@ -475,10 +645,15 @@ mod tests {
                 "name": "alice",
                 "display_name": "Alice Example",
                 "picture_url": "https://example.com/alice.png",
+                "login": "alice",
+                "role": "member",
             })
         );
         let (_, bob) = call(&app, "POST", "/v1/users", Some(json!({"name": "bob"}))).await;
-        assert_eq!(bob, json!({"id": 2, "name": "bob"}));
+        assert_eq!(
+            bob,
+            json!({"id": 2, "name": "bob", "login": "bob", "role": "member"})
+        );
         // Refused, and no user is left behind.
         for bad in [
             json!({"name": "carol", "display_name": ""}),
@@ -538,7 +713,10 @@ mod tests {
 
         let (status, user) = rename(1, " alicia ").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(user, json!({"id": 1, "name": "alicia"}));
+        assert_eq!(
+            user,
+            json!({"id": 1, "name": "alicia", "login": "alicia", "role": "member"})
+        );
         let (status, _) = rename(1, "bob").await;
         assert_eq!(status, StatusCode::CONFLICT);
         let (status, _) = rename(1, "  ").await;
@@ -985,9 +1163,14 @@ mod tests {
             tags: ["tag:old".to_owned()].into(),
             ..Default::default()
         };
-        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, opts)
-            .await
-            .unwrap();
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            opts,
+        )
+        .await
+        .unwrap();
         let attempt = |machine: u8| rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
@@ -1023,14 +1206,286 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_users_set_role_and_list_it() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        // A provider user who chose the local user's name at the provider.
+        let store = &state.tailnet.plugins().store;
+        let profile = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1"),
+            name: "alice".into(),
+            display_name: None,
+            email: Some("mallory@example.com".into()),
+            profile_pic_url: None,
+        };
+        store.upsert_provider_user(profile).await.unwrap();
+        let set = |user: &str, role: &str| {
+            call(
+                &app,
+                "POST",
+                "/v1/users/role",
+                Some(json!({"user": user, "role": role})),
+            )
+        };
+
+        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        assert_eq!(users[0]["role"], "member");
+        assert_eq!(users[1]["role"], "member");
+        assert_eq!(users[1]["login"], "mallory@example.com");
+
+        // "alice" is the local user, never the one who chose that name.
+        let (status, user) = set("alice", "network-admin").await;
+        assert_eq!(status, StatusCode::OK, "{user}");
+        assert_eq!(
+            (&user["id"], &user["role"]),
+            (&json!(1), &json!("network-admin"))
+        );
+        let (status, user) = set("mallory@example.com", "owner").await;
+        assert_eq!(status, StatusCode::OK, "{user}");
+        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        assert_eq!(users[0]["role"], "network-admin");
+        assert_eq!(users[1]["role"], "owner");
+
+        let (status, body) = set("alice", "root").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"].as_str().unwrap().contains("unknown role"),
+            "{body}"
+        );
+        let (status, _) = set("nobody", "admin").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A local user named exactly as a provider user without an
+        // e-mail is listed: the login fits both, so it names neither.
+        let profile = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-2"),
+            name: "eve".into(),
+            display_name: None,
+            email: None,
+            profile_pic_url: None,
+        };
+        store.upsert_provider_user(profile).await.unwrap();
+        let shared = "https://idp.example#sub-2";
+        call(&app, "POST", "/v1/users", Some(json!({"name": shared}))).await;
+        let (status, body) = set(shared, "owner").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let as_shared = json!({"user": "alice", "created_by": shared});
+        let (status, _) = call(&app, "POST", "/v1/preauthkeys", Some(as_shared)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        assert_eq!(
+            (&users[2]["role"], &users[3]["role"]),
+            (&json!("member"), &json!("member"))
+        );
+        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        assert_eq!(users[0]["role"], "network-admin");
+    }
+
+    #[tokio::test]
+    async fn a_key_made_for_a_user_carries_only_tags_that_user_may_apply() {
+        let app = admin_router(state().await);
+        for name in ["alice", "bob"] {
+            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+        }
+        let policy = r#"{"tagOwners": {"tag:web": ["alice@"], "tag:db": []}, "acls": []}"#;
+        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": policy}))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let key = |by: Option<&str>, tag: &str| {
+            call(
+                &app,
+                "POST",
+                "/v1/preauthkeys",
+                Some(json!({"user": "bob", "tags": [tag], "created_by": by})),
+            )
+        };
+        let refusal = |tag: &str| format!("requested tags [{tag}] are invalid or not permitted");
+
+        // The administrator applies any tag the policy defines.
+        let (status, made) = key(None, "tag:db").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(made.get("created_by"), None);
+        // Alice owns one tag and not the other; bob owns neither, though
+        // the nodes would be his.
+        let (status, made) = key(Some("alice"), "tag:web").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&made["user"], &made["created_by"]),
+            (&json!("bob"), &json!("alice"))
+        );
+        let (status, body) = key(Some("alice"), "tag:db").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], refusal("tag:db"));
+        let (status, body) = key(Some("bob"), "tag:web").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], refusal("tag:web"));
+        let (status, _) = key(Some("nobody"), "tag:web").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A role that applies any tag lifts the limit.
+        let role = json!({"user": "bob", "role": "admin"});
+        call(&app, "POST", "/v1/users/role", Some(role)).await;
+        assert_eq!(key(Some("bob"), "tag:db").await.0, StatusCode::OK);
+
+        // Only the keys that were allowed exist, each with its creator.
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        let creators: Vec<_> = keys
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.get("created_by").cloned())
+            .collect();
+        assert_eq!(creators, [None, Some(json!("alice")), Some(json!("bob"))]);
+    }
+
+    #[tokio::test]
+    async fn a_key_stops_working_when_its_creator_loses_the_tag() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let tailnet = &state.tailnet;
+        for name in ["alice", "bob"] {
+            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+        }
+        let owned = r#"{"tagOwners": {"tag:web": ["alice@"], "tag:db": ["autogroup:it-admin"]}, "acls": []}"#;
+        tailnet.set_policy(owned).await.unwrap();
+        let role = |user: &str, role: &str| {
+            call(
+                &app,
+                "POST",
+                "/v1/users/role",
+                Some(json!({"user": user, "role": role})),
+            )
+        };
+        role("bob", "it-admin").await;
+        let mut keys = Vec::new();
+        for (by, tag) in [("alice", "tag:web"), ("bob", "tag:db")] {
+            let request = json!({"user": "alice", "tags": [tag], "created_by": by});
+            let (status, made) = call(&app, "POST", "/v1/preauthkeys", Some(request)).await;
+            assert_eq!(status, StatusCode::OK, "{made}");
+            keys.push(made["key"].as_str().unwrap().to_owned());
+        }
+        let attempt = |machine: u8, key: &str| rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+            hostname: "node".into(),
+            hostinfo: None,
+            auth_key: Some(key.to_owned()),
+            expiry: None,
+            followup: None,
+        };
+        let denied = |tag: &str| rustscale_core::RegisterOutcome::Denied {
+            reason: format!("requested tags [{tag}] are invalid or not permitted"),
+        };
+
+        // The policy takes alice's tag away from her; bob is demoted out
+        // of the role that owned his.
+        let moved =
+            r#"{"tagOwners": {"tag:web": ["bob@"], "tag:db": ["autogroup:it-admin"]}, "acls": []}"#;
+        tailnet.set_policy(moved).await.unwrap();
+        role("bob", "member").await;
+        assert_eq!(
+            tailnet.register(attempt(1, &keys[0])).await.unwrap(),
+            denied("tag:web")
+        );
+        assert_eq!(
+            tailnet.register(attempt(2, &keys[1])).await.unwrap(),
+            denied("tag:db")
+        );
+        let store = &tailnet.plugins().store;
+        assert!(store.list_nodes().await.unwrap().is_empty());
+
+        // Neither single-use key was spent: each works once its creator
+        // has the tag back.
+        tailnet.set_policy(owned).await.unwrap();
+        role("bob", "it-admin").await;
+        for (machine, key) in [(1, &keys[0]), (2, &keys[1])] {
+            assert!(matches!(
+                tailnet.register(attempt(machine, key)).await.unwrap(),
+                rustscale_core::RegisterOutcome::Authorized { .. }
+            ));
+        }
+        let nodes = store.list_nodes().await.unwrap();
+        let tags: Vec<_> = nodes.iter().flat_map(|n| n.tags.iter().cloned()).collect();
+        assert_eq!(tags, ["tag:web", "tag:db"]);
+
+        // Nodes that carry a tag keep it when the creator loses it.
+        tailnet.set_policy(moved).await.unwrap();
+        assert_eq!(store.list_nodes().await.unwrap(), nodes);
+    }
+
+    #[tokio::test]
+    async fn a_role_approves_the_routes_its_autogroup_approves() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let tailnet = &state.tailnet;
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        tailnet
+            .set_policy(
+                r#"{"acls": [], "autoApprovers": {"routes": {"10.0.0.0/8": ["autogroup:admin"]}}}"#,
+            )
+            .await
+            .unwrap();
+        let (_, made) = call(
+            &app,
+            "POST",
+            "/v1/preauthkeys",
+            Some(json!({"user": "alice"})),
+        )
+        .await;
+        let outcome = tailnet
+            .register(rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([1; 32]),
+                hostname: "router".into(),
+                hostinfo: Some(json!({"RoutableIPs": ["10.1.0.0/16"]})),
+                auth_key: Some(made["key"].as_str().unwrap().to_owned()),
+                expiry: None,
+                followup: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            rustscale_core::RegisterOutcome::Authorized { .. }
+        ));
+        let store = &tailnet.plugins().store;
+        let approved = async || store.list_nodes().await.unwrap()[0].approved_routes.clone();
+        // A member's router: the policy approves nothing for it.
+        assert!(approved().await.is_empty());
+
+        let role = |role: &str| {
+            call(
+                &app,
+                "POST",
+                "/v1/users/role",
+                Some(json!({"user": "alice", "role": role})),
+            )
+        };
+        // Not for an Owner either: the group is exactly the admins.
+        role("owner").await;
+        assert!(approved().await.is_empty());
+        role("admin").await;
+        let subnet: Vec<rustscale_types::IpNet> = vec!["10.1.0.0/16".parse().unwrap()];
+        assert_eq!(approved().await, subnet);
+        // The policy only ever adds an approval.
+        role("member").await;
+        assert_eq!(approved().await, subnet);
+    }
+
+    #[tokio::test]
     async fn admin_nodes_list_and_delete() {
         let state = state().await;
         let app = admin_router(state.clone());
         let store = &state.tailnet.plugins().store;
         let user = store.create_user("alice").await.unwrap();
-        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, Default::default())
-            .await
-            .unwrap();
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let input = rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
@@ -1058,6 +1513,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_nodes_rename_and_tag() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let opts = rustscale_auth_preauth::KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            opts,
+        )
+        .await
+        .unwrap();
+        for (machine, hostname) in [(1, "laptop"), (2, "phone")] {
+            let input = rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+                hostname: hostname.into(),
+                hostinfo: None,
+                auth_key: Some(key.clone()),
+                expiry: None,
+                followup: None,
+            };
+            state.tailnet.register(input).await.unwrap();
+        }
+        let post = |path: &str, body: Value| {
+            let (app, path) = (app.clone(), path.to_owned());
+            async move { call(&app, "POST", &path, Some(body)).await }
+        };
+
+        let (status, node) = post("/v1/nodes/1/rename", json!({"new_name": "db"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&node["name"], &node["name_chosen"], &node["hostname"]),
+            (&json!("db"), &json!(true), &json!("laptop"))
+        );
+        assert_eq!(node["user"], "alice");
+        let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": "phone"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        for bad in ["My DB", ""] {
+            let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": bad})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+        }
+        let (status, _) = post("/v1/nodes/9/rename", json!({"new_name": "ghost"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // With no name, the node is named after its device again.
+        let (status, node) = post("/v1/nodes/1/rename", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&node["name"], &node["name_chosen"]),
+            (&json!("laptop"), &json!(false))
+        );
+        post("/v1/nodes/1/rename", json!({"new_name": "db"})).await;
+        // A misspelt field is refused, not read as no name at all.
+        for misspelt in [json!({"name": "web"}), json!({"newName": "web"})] {
+            let (status, body) = post("/v1/nodes/1/rename", misspelt.clone()).await;
+            assert!(status.is_client_error(), "{misspelt}: {status} {body}");
+        }
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        let named = nodes.as_array().unwrap().iter().find(|n| n["id"] == 1);
+        assert_eq!(
+            (&named.unwrap()["name"], &named.unwrap()["name_chosen"]),
+            (&json!("db"), &json!(true))
+        );
+
+        // Tags are checked against the policy in force.
+        let policy = r#"{"tagOwners": {"tag:web": [], "tag:db": []}, "acls": []}"#;
+        state.tailnet.set_policy(policy).await.unwrap();
+        let (status, node) = post("/v1/nodes/1/tags", json!({"tags": ["tag:web", "tag:db"]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(node["tags"], json!(["tag:db", "tag:web"]));
+        for refused in [json!([]), json!(["web"]), json!(["tag:web", "tag:nope"])] {
+            let (status, body) = post("/v1/nodes/1/tags", json!({"tags": refused})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        }
+        let (status, _) = post("/v1/nodes/9/tags", json!({"tags": ["tag:web"]})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0]["name"], "db");
+        assert_eq!(nodes[0]["tags"], json!(["tag:db", "tag:web"]));
+        assert_eq!(nodes[1]["tags"], json!([]));
+    }
+
+    #[tokio::test]
     async fn admin_nodes_list_by_user_and_backfill() {
         let state = state().await;
         let app = admin_router(state.clone());
@@ -1067,9 +1610,14 @@ mod tests {
             reusable: true,
             ..Default::default()
         };
-        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, opts)
-            .await
-            .unwrap();
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            opts,
+        )
+        .await
+        .unwrap();
         for (machine, hostname) in [(1, "laptop"), (2, "phone")] {
             let input = rustscale_core::RegisterInput {
                 machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
@@ -1124,9 +1672,14 @@ mod tests {
         let app = admin_router(state.clone());
         let store = &state.tailnet.plugins().store;
         let user = store.create_user("alice").await.unwrap();
-        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, Default::default())
-            .await
-            .unwrap();
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let input = rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
@@ -1384,9 +1937,14 @@ mod tests {
         let app = admin_router(state.clone());
         let store = &state.tailnet.plugins().store;
         let user = store.create_user("alice").await.unwrap();
-        let (key, _) = rustscale_auth_preauth::create_key(&**store, user.id, Default::default())
-            .await
-            .unwrap();
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let input = rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
@@ -1556,6 +2114,7 @@ mod tests {
                 profile_pic_url: None,
             },
             key_expiry: None,
+            role: None,
         };
         let login = rustscale_core::Approval::Login(identity);
         let tailnet = &state.tailnet;
@@ -1585,8 +2144,9 @@ mod tests {
         assert_eq!(
             users,
             json!([
-                {"id": 1, "name": "local"},
+                {"id": 1, "name": "local", "login": "local", "role": "member"},
                 {"id": 2, "name": "alice", "display_name": "Alice",
+                 "login": "alice@example.com", "role": "member",
                  "email": "alice@example.com",
                  "provider": {"issuer": "https://idp.example", "subject": "alice"}},
             ])

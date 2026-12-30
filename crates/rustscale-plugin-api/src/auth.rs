@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::SystemTime;
 
-use rustscale_types::{MachineKey, NodeKey, UserId, UserProfile};
+use rustscale_types::{Actor, MachineKey, NodeKey, Role, UserId, UserProfile};
 
 use crate::{Ctx, PluginResult, StateCtx, async_trait};
 
@@ -25,6 +25,10 @@ pub struct Grant {
     pub user: UserId,
     /// ACL tags the node receives, e.g. from a tagged pre-auth key.
     pub tags: BTreeSet<String>,
+    /// On whose authority the node gets `tags`, such as the creator of
+    /// the pre-auth key. The core refuses the registration unless the
+    /// policy lets them hand out every one of the tags.
+    pub tags_by: Actor,
     /// Remove the node once it disconnects.
     pub ephemeral: bool,
 }
@@ -34,6 +38,7 @@ impl Grant {
         Self {
             user,
             tags: BTreeSet::new(),
+            tags_by: Actor::User(user),
             ephemeral: false,
         }
     }
@@ -126,6 +131,10 @@ pub struct Identity {
     /// When the node's key should expire, if the provider decides that
     /// (e.g. the lifetime of its token). `None` uses the server default.
     pub key_expiry: Option<SystemTime>,
+    /// The role this login gives the user, where the provider decides
+    /// roles. `None` leaves the user's role as it is: `member` for a
+    /// user seen for the first time.
+    pub role: Option<Role>,
 }
 
 /// Where to send the user's browser to log in.

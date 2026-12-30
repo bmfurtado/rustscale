@@ -764,6 +764,7 @@ mod tests {
             id,
             name: name.to_owned(),
             email: email.map(str::to_owned),
+            role: rustscale_types::Role::Member,
         }
     }
 

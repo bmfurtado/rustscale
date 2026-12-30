@@ -226,6 +226,34 @@ tests = [
 ]
 
 [[feature]]
+id = "auth.oidc.role-groups"
+area = "auth"
+source = "rustscale"
+description = "Roles from the identity provider's groups at each login (`[oidc] role_groups`)"
+status = "implemented"
+tests = [
+    "rustscale-server::groups_at_the_provider_give_roles_the_policy_follows",
+    "rustscale-auth-oidc::groups_give_roles_only_where_the_administrator_said_which",
+    "rustscale-core::a_login_sets_the_role_the_provider_gives_and_otherwise_keeps_it",
+    "rustscale-server::oidc_section_parses_with_defaults_and_hides_its_secret",
+]
+
+[[feature]]
+id = "cli.users.set-role"
+area = "users"
+source = "tailscale-api"
+description = "Give a user a role (owner, admin, network-admin, it-admin, billing-admin, auditor, member)"
+status = "partial"
+tests = [
+    "rustscale-server::admin_users_set_role_and_list_it",
+    "rustscale-server::a_role_approves_the_routes_its_autogroup_approves",
+    "rustscale-server::role_autogroups_follow_the_roles_users_hold",
+    "rustscale-core::changing_a_role_moves_the_generation_and_wakes_map_streams",
+    "rustscale-store-memory::roles_are_set_by_hand_and_survive_logins",
+    "rustscale-store-sqlite::roles_are_set_by_hand_and_survive_logins",
+]
+
+[[feature]]
 id = "cli.users.rename"
 area = "users"
 source = "headscale"
@@ -314,14 +342,26 @@ id = "cli.nodes.rename"
 area = "nodes"
 source = "headscale"
 description = "Rename a node"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_node_renamed_by_an_administrator_is_found_under_that_name",
+    "rustscale-server::admin_nodes_rename_and_tag",
+    "rustscale-core::a_name_an_administrator_gives_a_node_is_kept",
+    "rustscale-core::node_names_are_checked_not_corrected",
+]
 
 [[feature]]
 id = "cli.nodes.tag"
 area = "nodes"
 source = "headscale"
 description = "Set node tags"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
+    "rustscale-server::admin_nodes_rename_and_tag",
+    "rustscale-core::an_administrator_sets_the_tags_the_policy_defines",
+    "rustscale-core::tags_an_administrator_set_last_until_the_next_login",
+]
 
 [[feature]]
 id = "cli.preauthkeys.create"
@@ -333,6 +373,8 @@ tests = [
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
     "rustscale-server::admin_preauthkeys_create_and_list",
+    "rustscale-server::a_key_carries_a_tag_only_while_its_creator_may_apply_it",
+    "rustscale-auth-preauth::the_policy_is_asked_about_the_keys_creator_not_its_user",
 ]
 
 [[feature]]
@@ -520,6 +562,26 @@ tests = [
     "rustscale-server::the_policy_decides_who_reaches_what",
     "rustscale-server::a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale",
     "rustscale-server::a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_files",
+    "rustscale-policy::a_tag_is_handed_out_only_by_its_owners",
+    "rustscale-policy::the_administrator_and_three_roles_apply_any_defined_tag",
+    "rustscale-policy::tags_are_checked_against_who_asks_and_their_role_today",
+    "rustscale-server::a_key_made_for_a_user_carries_only_tags_that_user_may_apply",
+    "rustscale-server::a_key_stops_working_when_its_creator_loses_the_tag",
+    "rustscale-server::a_key_carries_a_tag_only_while_its_creator_may_apply_it",
+]
+
+[[feature]]
+id = "policy.role-autogroups"
+area = "policy"
+source = "tailscale-api"
+description = "Role autogroups (`autogroup:admin`, `autogroup:owner`, ...) as tag owners, in rules and as auto-approvers"
+status = "partial"
+tests = [
+    "rustscale-policy::role_autogroups_are_the_untagged_devices_of_exactly_that_role",
+    "rustscale-policy::role_autogroups_are_destinations_and_reach_their_own_devices",
+    "rustscale-policy::a_tag_is_handed_out_only_by_its_owners",
+    "rustscale-policy::role_autogroups_approve_routes_for_the_devices_of_that_role",
+    "rustscale-server::role_autogroups_follow_the_roles_users_hold",
 ]
 
 [[feature]]
@@ -787,8 +849,20 @@ status = "planned"
 id = "server.metrics"
 area = "server"
 source = "headscale"
-description = "Prometheus metrics"
-status = "planned"
+description = "Prometheus metrics on a listener of their own (`metrics_listen_addr`)"
+status = "implemented"
+tests = [
+    "rustscale-server::metrics_time_the_store_calls_of_a_running_server",
+    "rustscale-server::calls_are_timed_under_their_own_names_in_and_out_of_transactions",
+    "rustscale-server::a_timed_store_behaves_like_the_store_it_wraps",
+    "rustscale-server::a_timed_store_behaves_like_the_store_it_wraps_under_concurrency",
+    "rustscale-server::metrics_show_what_official_clients_did",
+    "rustscale-server::metrics_are_served_by_the_metrics_router_only",
+    "rustscale-server::metrics_count_and_time_requests_by_route_and_status",
+    "rustscale-server::metrics_count_registrations_map_responses_and_connected_nodes",
+    "rustscale-server::metrics_count_logouts_failed_registrations_and_keep_alives",
+    "rustscale-server::metrics_listen_addr_is_an_address_and_port",
+]
 
 [[feature]]
 id = "server.logtail"

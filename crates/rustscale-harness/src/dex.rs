@@ -12,7 +12,7 @@ use crate::docker::{Container, Network, unique_name};
 use crate::rustscale::free_port;
 
 /// Pinned so results don't move under us; bump deliberately.
-const DEFAULT_IMAGE: &str = "dexidp/dex:v2.44.0";
+const DEFAULT_IMAGE: &str = "dexidp/dex:v2.45.0";
 
 /// bcrypt of [`Dex::PASSWORD`], from Dex's own example configuration.
 const PASSWORD_HASH: &str = "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W";
@@ -29,6 +29,9 @@ impl Dex {
     pub const CLIENT_SECRET: &'static str = "dex-test-client-secret";
     /// Users `alice@example.com` and `bob@example.com` share it.
     pub const PASSWORD: &'static str = "password";
+    /// The one group `alice@example.com` is in; bob is in none. Dex
+    /// reports groups to a client that asks for the `groups` scope.
+    pub const ALICE_GROUP: &'static str = "netops";
     /// Name other containers on the network reach Dex by.
     pub const ALIAS: &'static str = "dex";
 
@@ -64,6 +67,8 @@ staticPasswords:
     hash: "{hash}"
     username: alice
     userID: 08a8684b-db88-4b73-90a9-3cd1661f5466
+    groups:
+      - {alice_group}
   - email: bob@example.com
     hash: "{hash}"
     username: bob
@@ -72,6 +77,7 @@ staticPasswords:
             client_id = Self::CLIENT_ID,
             client_secret = Self::CLIENT_SECRET,
             hash = PASSWORD_HASH,
+            alice_group = Self::ALICE_GROUP,
         );
         let config_dir = tempfile::tempdir()?;
         std::fs::write(config_dir.path().join("config.yaml"), config)?;

@@ -221,6 +221,9 @@ pub(crate) fn sanitize_hostname(raw: &str) -> String {
 /// free if no node other than `own` has it and it is not `reserved`. A
 /// node that already holds a name of that form keeps it, also when the
 /// name was reserved after the node took it.
+///
+/// A name an administrator chose for `own` is kept whatever the device
+/// is called: it does not follow the hostname.
 pub(crate) fn given_name_for(
     hostname: &str,
     own: Option<&Node>,
@@ -235,7 +238,7 @@ pub(crate) fn given_name_for(
     };
     let taken = |name: &str| held(name) || reserved.iter().any(|r| r == name);
     if let Some(own) = own
-        && own.hostname == hostname
+        && (own.hostname == hostname || own.name_chosen)
         && !own.given_name.is_empty()
         && !held(&own.given_name)
     {
@@ -252,6 +255,37 @@ pub(crate) fn given_name_for(
         })
         .find(|name| !taken(name))
         .expect("fewer nodes than integers")
+}
+
+/// The longest name the DNS allows, dots included.
+const MAX_FQDN: usize = 255;
+
+/// Whether an administrator may name a node `name` under `base_domain`.
+/// The name is taken as typed or refused, never corrected: it must be a
+/// DNS label in lower case, and short enough for the full name to be one
+/// the DNS can carry. Returns what is wrong with it.
+pub(crate) fn check_given_name(name: &str, base_domain: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_LABEL {
+        return Err(format!(
+            "a node name has 1 to {MAX_LABEL} characters, {name:?} has {}",
+            name.len()
+        ));
+    }
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    if !name.chars().all(allowed) || name.starts_with('-') || name.ends_with('-') {
+        return Err(format!(
+            "{name:?} is not a DNS label: use lower-case letters, digits and hyphens, \
+             with no hyphen at either end"
+        ));
+    }
+    // With the dot between the two and the one at the end.
+    let fqdn = name.len() + base_domain.len() + 2;
+    if fqdn > MAX_FQDN {
+        return Err(format!(
+            "{name}.{base_domain} is {fqdn} characters long; a DNS name has at most {MAX_FQDN}"
+        ));
+    }
+    Ok(())
 }
 
 /// The node names `records` use up: the label of each record that sits
@@ -445,5 +479,32 @@ mod tests {
             nodes.push(node(n + 1, &name));
         }
         assert_eq!(nodes[10].given_name, format!("{}-10", "a".repeat(60)));
+    }
+
+    #[test]
+    fn node_names_are_checked_not_corrected() {
+        let base = "ts.example.com";
+        for good in ["a", "web-01", "0", &"a".repeat(63)] {
+            assert_eq!(check_given_name(good, base), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "Web",
+            "web_01",
+            "web.01",
+            "-web",
+            "web-",
+            "wéb",
+            "web 01",
+            &"a".repeat(64),
+        ] {
+            assert!(check_given_name(bad, base).is_err(), "{bad:?}");
+        }
+        // A label that fits can still make the whole name too long.
+        let base = format!("{}.example", "b".repeat(63)).repeat(3);
+        assert_eq!(base.len(), 213);
+        assert_eq!(check_given_name(&"a".repeat(40), &base), Ok(()));
+        let why = check_given_name(&"a".repeat(41), &base).unwrap_err();
+        assert!(why.contains("256 characters long"), "{why}");
     }
 }
