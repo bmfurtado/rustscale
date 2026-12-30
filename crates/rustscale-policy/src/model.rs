@@ -287,6 +287,9 @@ pub struct Policy {
     /// SSH logins the policy's author expects the `ssh` rules to allow
     /// and refuse. See [`Policy::run_ssh_tests`].
     pub ssh_tests: Vec<SshTest>,
+    /// Whether the text had neither `acls` nor `grants`, so that `acls`
+    /// holds the default rule and not anything the author wrote.
+    access_unstated: bool,
 }
 
 /// One entry of the `tests` section: connections from `src` that the
@@ -318,6 +321,14 @@ impl Policy {
     /// dangling references: every tag, group and host a rule names exists.
     pub fn parse(text: &str) -> Result<Self, PolicyError> {
         Self::parse_with(text, &mut None)
+    }
+
+    /// Whether the policy has neither an `acls` nor a `grants` section
+    /// and so allows everything in the tailnet to reach everything. An
+    /// operator is told, since a policy written only for its tag owners
+    /// or SSH rules may not be meant to open the tailnet.
+    pub fn states_no_access_rules(&self) -> bool {
+        self.access_unstated
     }
 
     /// Parses a policy that is already in force. Forms that were accepted
@@ -394,6 +405,7 @@ impl Policy {
         // statement, and then only what it lists is allowed.
         let unstated = |section: Option<&Value>| section.is_none_or(Value::is_null);
         if unstated(acls) && unstated(grants) {
+            policy.access_unstated = true;
             policy.acls = vec![Acl {
                 proto: None,
                 sources: vec![Alias::Wildcard],
@@ -2039,6 +2051,15 @@ mod tests {
                 policy.acls.is_empty() && policy.grants.is_empty(),
                 "{stated}"
             );
+        }
+        for (text, unstated) in [
+            (r#"{"tagOwners": {}}"#, true),
+            (r#"{"acls": null}"#, true),
+            (r#"{"acls": []}"#, false),
+            (r#"{"grants": []}"#, false),
+        ] {
+            let policy = Policy::parse(text).unwrap();
+            assert_eq!(policy.states_no_access_rules(), unstated, "{text}");
         }
     }
 }

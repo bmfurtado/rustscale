@@ -192,6 +192,13 @@ impl PolicyEngine for AclPolicyEngine {
                          correct it with `rustscale policy set`: {note}"
                     );
                 }
+                if policy.states_no_access_rules() {
+                    tracing::warn!(
+                        "the policy in force has neither acls nor grants: everything in \
+                         the tailnet may reach everything; add \"acls\": [] to it to \
+                         allow nothing"
+                    );
+                }
                 Some(Arc::new(policy))
             }
             None => None,
