@@ -1,6 +1,6 @@
 //! What one node is told: itself, its peers, the filter and the DERP map.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
@@ -78,6 +78,36 @@ impl NetMap {
     }
 }
 
+/// Whether `node`, given the policy `attributes` it holds, goes without
+/// its IPv4 address: the address stays the node's, but neither it nor
+/// its peers are told of it. A node with no IPv6 address keeps the one
+/// it has.
+fn ipv4_switched_off(node: &Node, attributes: Option<&BTreeSet<String>>) -> bool {
+    node.ipv4.is_some()
+        && node.ipv6.is_some()
+        && attributes.is_some_and(|attributes| attributes.contains(ATTR_DISABLE_IPV4))
+}
+
+/// The nodes that go without their IPv4 address now, by the policy's
+/// `disable-ipv4` attribute.
+pub(crate) async fn without_ipv4(tailnet: &Tailnet) -> CoreResult<BTreeSet<NodeId>> {
+    let Some(policy) = &tailnet.plugins.policy else {
+        return Ok(BTreeSet::new());
+    };
+    let snapshot = tailnet.snapshot().await?;
+    let view = TailnetView {
+        users: &snapshot.users,
+        nodes: &snapshot.nodes,
+    };
+    let attributes = policy.node_attributes(&tailnet.ctx(), view)?;
+    Ok(snapshot
+        .nodes
+        .iter()
+        .filter(|node| ipv4_switched_off(node, attributes.get(&node.id)))
+        .map(|node| node.id)
+        .collect())
+}
+
 pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<NetMap>> {
     let ctx = tailnet.ctx();
     let snapshot = tailnet.snapshot().await?;
@@ -147,10 +177,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     // address alone, to itself and to its peers.
     let as_told = |node: &Node| {
         let mut node = node.clone();
-        let disabled = attributes
-            .get(&node.id)
-            .is_some_and(|attributes| attributes.contains(ATTR_DISABLE_IPV4));
-        if disabled && node.ipv6.is_some() {
+        if ipv4_switched_off(&node, attributes.get(&node.id)) {
             node.ipv4 = None;
         }
         node

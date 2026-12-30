@@ -200,6 +200,24 @@ impl RustscaleProcess {
             .with_context(|| format!("parsing output of rustscale {args:?}"))
     }
 
+    /// Run an admin CLI command against this server and return what it
+    /// prints for people to read.
+    pub fn admin_text(&self, args: &[&str]) -> anyhow::Result<String> {
+        let out = Command::new(&self.bin)
+            .arg("--socket")
+            .arg(&self.socket)
+            .args(args)
+            .output()
+            .with_context(|| format!("running {}", self.bin.display()))?;
+        if !out.status.success() {
+            bail!(
+                "rustscale {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        String::from_utf8(out.stdout).context("output that is not text")
+    }
+
     pub fn create_user(&self, name: &str) -> anyhow::Result<()> {
         self.admin(&["users", "create", name]).map(drop)
     }

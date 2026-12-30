@@ -1018,7 +1018,11 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         n.name,
                         n.hostname,
                         n.user,
-                        n.ipv4.unwrap_or_default(),
+                        match n.ipv4 {
+                            // Kept for the node, and told to nobody.
+                            Some(address) if n.ipv4_disabled => format!("{address} (off)"),
+                            address => address.unwrap_or_default(),
+                        },
                         n.ipv6.unwrap_or_default(),
                         yes_no(n.online),
                         yes_no(n.ephemeral),
