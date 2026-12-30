@@ -170,7 +170,7 @@ impl PolicyEngine for AclPolicyEngine {
             Some(view) => {
                 let snapshot = Snapshot::of(view);
                 policy
-                    .run_tests(Tailnet {
+                    .run_all_tests(Tailnet {
                         users: &snapshot.users,
                         nodes: &snapshot.nodes,
                     })
@@ -181,7 +181,7 @@ impl PolicyEngine for AclPolicyEngine {
             None => {
                 let (users, nodes) = policy.stand_in_tailnet();
                 policy
-                    .run_tests(Tailnet {
+                    .run_all_tests(Tailnet {
                         users: &users,
                         nodes: &nodes,
                     })

@@ -16,6 +16,7 @@ use thiserror::Error;
 
 use crate::hujson;
 use crate::ssh::{Ssh, parse_ssh};
+use crate::ssh_tests::SshTest;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PolicyError {
@@ -261,6 +262,9 @@ pub struct Policy {
     /// What the policy's author expects it to allow and refuse. See
     /// [`Policy::run_tests`].
     pub tests: Vec<PolicyTest>,
+    /// SSH logins the policy's author expects the `ssh` rules to allow
+    /// and refuse. See [`Policy::run_ssh_tests`].
+    pub ssh_tests: Vec<SshTest>,
 }
 
 /// One entry of the `tests` section: connections from `src` that the
@@ -281,7 +285,6 @@ pub struct PolicyTest {
 /// Sections of a Tailscale policy file this engine does not act on.
 const UNSUPPORTED_SECTIONS: &[&str] = &[
     "nodeAttrs",
-    "sshTests",
     "postures",
     "ipsets",
     "derpMap",
@@ -328,6 +331,7 @@ impl Policy {
                     policy.auto_approvers = parse_auto_approvers(value, tolerated)?;
                 }
                 "tests" => policy.tests = parse_tests(value)?,
+                "sshTests" => policy.ssh_tests = parse_ssh_tests(value)?,
                 // Parsed after the loop: rules refer to the other sections.
                 "acls" => acls = Some(value),
                 "grants" => grants = Some(value),
@@ -386,6 +390,9 @@ impl Policy {
         }
         for rule in &self.ssh {
             self.validate_ssh(rule)?;
+        }
+        for test in &self.ssh_tests {
+            self.validate_ssh_test(test)?;
         }
         Ok(())
     }
@@ -845,6 +852,43 @@ fn parse_tests(value: &Value) -> Result<Vec<PolicyTest>, PolicyError> {
                 proto: text(entry.get("proto"), "tests proto")?.filter(|proto| !proto.is_empty()),
                 accept: strings(entry.get("accept"), "tests accept")?,
                 deny: strings(entry.get("deny"), "tests deny")?,
+            })
+        })
+        .collect()
+}
+
+fn parse_ssh_tests(value: &Value) -> Result<Vec<SshTest>, PolicyError> {
+    let strings = |value: Option<&Value>, what: &str| match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => array(value, what)?
+            .iter()
+            .map(|entry| string(entry, what).map(str::to_owned))
+            .collect(),
+    };
+    array(value, "sshTests")?
+        .iter()
+        .map(|entry| {
+            let Some(entry) = object(entry, "sshTests entry")? else {
+                return Ok(SshTest::default());
+            };
+            // A field that is not read would be an expectation nobody
+            // checks.
+            for field in entry.keys() {
+                match field.as_str() {
+                    "src" | "dst" | "accept" | "deny" | "check" => {}
+                    other => return invalid(format!("unknown sshTests field {other:?}")),
+                }
+            }
+            let src = match entry.get("src") {
+                None | Some(Value::Null) => String::new(),
+                Some(src) => string(src, "sshTests src")?.to_owned(),
+            };
+            Ok(SshTest {
+                src,
+                dst: strings(entry.get("dst"), "sshTests dst")?,
+                accept: strings(entry.get("accept"), "sshTests accept")?,
+                deny: strings(entry.get("deny"), "sshTests deny")?,
+                check: strings(entry.get("check"), "sshTests check")?,
             })
         })
         .collect()
@@ -1380,7 +1424,7 @@ mod tests {
 
     #[test]
     fn sections_that_are_not_enforced_are_refused_unless_empty() {
-        for section in ["nodeAttrs", "sshTests", "postures"] {
+        for section in ["nodeAttrs", "postures"] {
             let text = format!(r#"{{"{section}": [{{"x": 1}}]}}"#);
             assert_eq!(
                 Policy::parse(&text),
