@@ -342,14 +342,26 @@ id = "cli.nodes.rename"
 area = "nodes"
 source = "headscale"
 description = "Rename a node"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_node_renamed_by_an_administrator_is_found_under_that_name",
+    "rustscale-server::admin_nodes_rename_and_tag",
+    "rustscale-core::a_name_an_administrator_gives_a_node_is_kept",
+    "rustscale-core::node_names_are_checked_not_corrected",
+]
 
 [[feature]]
 id = "cli.nodes.tag"
 area = "nodes"
 source = "headscale"
 description = "Set node tags"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
+    "rustscale-server::admin_nodes_rename_and_tag",
+    "rustscale-core::an_administrator_sets_the_tags_the_policy_defines",
+    "rustscale-core::tags_an_administrator_set_last_until_the_next_login",
+]
 
 [[feature]]
 id = "cli.preauthkeys.create"

@@ -426,6 +426,9 @@ mod tests {
                 "/v1/users/1/rename",
                 Some(json!({"new_name": "bob"})),
             ),
+            ("POST", "/v1/nodes/1/rename", Some(json!({"new_name": "a"}))),
+            ("POST", "/v1/nodes/1/tags", Some(json!({"tags": ["tag:a"]}))),
+            ("POST", "/v1/nodes/backfillips", Some(json!(null))),
         ] {
             let (status, body) = call(&app, method, path, body).await;
             assert_eq!(
@@ -1505,6 +1508,94 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes, json!([]));
+    }
+
+    #[tokio::test]
+    async fn admin_nodes_rename_and_tag() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let opts = rustscale_auth_preauth::KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            opts,
+        )
+        .await
+        .unwrap();
+        for (machine, hostname) in [(1, "laptop"), (2, "phone")] {
+            let input = rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+                hostname: hostname.into(),
+                hostinfo: None,
+                auth_key: Some(key.clone()),
+                expiry: None,
+                followup: None,
+            };
+            state.tailnet.register(input).await.unwrap();
+        }
+        let post = |path: &str, body: Value| {
+            let (app, path) = (app.clone(), path.to_owned());
+            async move { call(&app, "POST", &path, Some(body)).await }
+        };
+
+        let (status, node) = post("/v1/nodes/1/rename", json!({"new_name": "db"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&node["name"], &node["name_chosen"], &node["hostname"]),
+            (&json!("db"), &json!(true), &json!("laptop"))
+        );
+        assert_eq!(node["user"], "alice");
+        let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": "phone"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        for bad in ["My DB", ""] {
+            let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": bad})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+        }
+        let (status, _) = post("/v1/nodes/9/rename", json!({"new_name": "ghost"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // With no name, the node is named after its device again.
+        let (status, node) = post("/v1/nodes/1/rename", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&node["name"], &node["name_chosen"]),
+            (&json!("laptop"), &json!(false))
+        );
+        post("/v1/nodes/1/rename", json!({"new_name": "db"})).await;
+        // A misspelt field is refused, not read as no name at all.
+        for misspelt in [json!({"name": "web"}), json!({"newName": "web"})] {
+            let (status, body) = post("/v1/nodes/1/rename", misspelt.clone()).await;
+            assert!(status.is_client_error(), "{misspelt}: {status} {body}");
+        }
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        let named = nodes.as_array().unwrap().iter().find(|n| n["id"] == 1);
+        assert_eq!(
+            (&named.unwrap()["name"], &named.unwrap()["name_chosen"]),
+            (&json!("db"), &json!(true))
+        );
+
+        // Tags are checked against the policy in force.
+        let policy = r#"{"tagOwners": {"tag:web": [], "tag:db": []}, "acls": []}"#;
+        state.tailnet.set_policy(policy).await.unwrap();
+        let (status, node) = post("/v1/nodes/1/tags", json!({"tags": ["tag:web", "tag:db"]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(node["tags"], json!(["tag:db", "tag:web"]));
+        for refused in [json!([]), json!(["web"]), json!(["tag:web", "tag:nope"])] {
+            let (status, body) = post("/v1/nodes/1/tags", json!({"tags": refused})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        }
+        let (status, _) = post("/v1/nodes/9/tags", json!({"tags": ["tag:web"]})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0]["name"], "db");
+        assert_eq!(nodes[0]["tags"], json!(["tag:db", "tag:web"]));
+        assert_eq!(nodes[1]["tags"], json!([]));
     }
 
     #[tokio::test]

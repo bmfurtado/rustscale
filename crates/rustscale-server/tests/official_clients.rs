@@ -381,6 +381,198 @@ fn clients_show_the_profile_a_user_was_created_with() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn a_node_renamed_by_an_administrator_is_found_under_that_name() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &key);
+    join(&server, &web, &key);
+    let wait = Duration::from_secs(30);
+    laptop.wait_for_peers(1, wait).unwrap();
+    let web_ip = web.ipv4().unwrap();
+    assert_eq!(
+        laptop.resolve("web.rustscale.internal").unwrap(),
+        [web_ip.as_str()]
+    );
+    let id = node_id(&server, "web").to_string();
+
+    // Names that cannot be used are refused and change nothing.
+    for (bad, why) in [
+        ("Web Server", "not a DNS label"),
+        ("laptop", "another node"),
+    ] {
+        let err = server
+            .admin(&["nodes", "rename", "--identifier", &id, bad])
+            .unwrap_err();
+        assert!(err.to_string().contains(why), "{bad}: {err}");
+    }
+    let renamed = server
+        .admin(&["nodes", "rename", "--identifier", &id, "intranet"])
+        .unwrap();
+    assert_eq!(renamed["name"], "intranet");
+    assert_eq!(renamed["name_chosen"], true);
+    assert_eq!(renamed["hostname"], "web");
+
+    // The peer finds the node under the new name and no longer under the
+    // old one, and the node itself reports the new name.
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + wait;
+        while !done() {
+            assert!(
+                Instant::now() < deadline,
+                "{what}\nServer log:\n{}",
+                server.logs()
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    until("the new name does not resolve", &|| {
+        laptop.resolve("intranet.rustscale.internal").unwrap() == [web_ip.as_str()]
+    });
+    assert_eq!(
+        laptop.resolve("web.rustscale.internal").unwrap(),
+        [] as [&str; 0]
+    );
+    until("the node does not report its new name", &|| {
+        web.status().unwrap()["Self"]["DNSName"] == "intranet.rustscale.internal."
+    });
+
+    // The device changing its hostname does not undo the administrator's
+    // choice: the server records the hostname and keeps the name.
+    web.set_hostname("build-box").unwrap();
+    until("the server did not learn the new hostname", &|| {
+        let nodes = server.nodes().unwrap();
+        nodes.iter().any(|n| n["hostname"] == "build-box")
+    });
+    let nodes = server.nodes().unwrap();
+    let node = nodes.iter().find(|n| n["hostname"] == "build-box").unwrap();
+    assert_eq!(node["name"], "intranet", "{nodes:?}");
+    assert_eq!(
+        laptop.resolve("intranet.rustscale.internal").unwrap(),
+        [web_ip.as_str()]
+    );
+    assert_eq!(
+        laptop.resolve("build-box.rustscale.internal").unwrap(),
+        [] as [&str; 0]
+    );
+
+    // Handed back to the device, the node is named after it again.
+    let auto = server
+        .admin(&["nodes", "rename", "--identifier", &id, "--from-hostname"])
+        .unwrap();
+    assert_eq!(auto["name"], "build-box");
+    assert_eq!(auto["name_chosen"], false);
+    until("the name made from the hostname does not resolve", &|| {
+        laptop.resolve("build-box.rustscale.internal").unwrap() == [web_ip.as_str()]
+    });
+    assert_eq!(
+        laptop.resolve("intranet.rustscale.internal").unwrap(),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(
+        &server,
+        &laptop,
+        &server.create_auth_key("alice", &[]).unwrap(),
+    );
+    join(&server, &web, &server.create_auth_key("bob", &[]).unwrap());
+    let joined = Instant::now();
+    let web_ip = web.ipv4().unwrap();
+    web.serve_greeting(8080, "open").unwrap();
+    let wait = Duration::from_secs(30);
+    let reach = |from: &TailscaleNode| from.read_greeting(&web_ip, 8080, Duration::from_secs(10));
+
+    // Only nodes tagged as web servers may be reached, and bob's node is
+    // not tagged: alice's laptop is told about nobody.
+    server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:web": ["alice@"], "tag:prod": ["alice@"]},
+                "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:8080"]}],
+            }"#,
+        )
+        .unwrap();
+    laptop.wait_for_peer_names(&[], wait).unwrap();
+    assert!(reach(&laptop).is_err());
+    let id = node_id(&server, "web").to_string();
+    let tag = |tags: &str| server.admin(&["nodes", "tag", "--identifier", &id, "--tags", tags]);
+
+    // A tag the policy does not define, or no tag at all, is refused.
+    let err = tag("tag:web,tag:nope").unwrap_err();
+    assert!(err.to_string().contains("tag:nope is not defined"), "{err}");
+    let err = tag("web").unwrap_err();
+    assert!(err.to_string().contains("tag:name"), "{err}");
+    assert_eq!(server.nodes().unwrap()[1]["tags"], serde_json::json!([]));
+
+    // Tagged, the node is what the rule is about: the laptop sees it and
+    // gets through, and the node reports its own tags.
+    let tagged = tag("tag:web,tag:prod").unwrap();
+    assert_eq!(tagged["tags"], serde_json::json!(["tag:prod", "tag:web"]));
+    laptop
+        .wait_for_peer_names(&["web"], wait)
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(
+        reach(&laptop).unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs())),
+        "open"
+    );
+    let deadline = Instant::now() + wait;
+    let own_tags = || web.status().unwrap()["Self"]["Tags"].clone();
+    while own_tags() != serde_json::json!(["tag:prod", "tag:web"]) {
+        assert!(Instant::now() < deadline, "web reports tags {}", own_tags());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let peer_tags = laptop.status().unwrap()["Peer"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()["Tags"]
+        .clone();
+    assert_eq!(peer_tags, serde_json::json!(["tag:prod", "tag:web"]));
+
+    // Tags are replaced, not added to: without the web tag the rule no
+    // longer covers the node.
+    let retagged = tag("tag:prod").unwrap();
+    assert_eq!(retagged["tags"], serde_json::json!(["tag:prod"]));
+    laptop.wait_for_peer_names(&[], wait).unwrap();
+    assert!(reach(&laptop).is_err());
+
+    // Someone logging in on the node again makes it that user's node:
+    // the tags an administrator set do not outlast the login.
+    // A client that dials the server again within two minutes insists
+    // on HTTPS on port 443, which the test servers do not offer.
+    std::thread::sleep(Duration::from_secs(125).saturating_sub(joined.elapsed()));
+    let key = server.create_auth_key("bob", &[]).unwrap();
+    let up = web
+        .up_again(&server.login_server(), &key, Duration::from_secs(60))
+        .unwrap();
+    assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
+    let nodes = server.nodes().unwrap();
+    let node = nodes.iter().find(|n| n["hostname"] == "web").unwrap();
+    assert_eq!(node["tags"], serde_json::json!([]), "{nodes:?}");
+    assert_eq!(node["user"], "bob");
+    let deadline = Instant::now() + wait;
+    while !own_tags().is_null() {
+        assert!(Instant::now() < deadline, "web reports tags {}", own_tags());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed() {
     require_docker!();
     let (net, _relay, server) = setup();
