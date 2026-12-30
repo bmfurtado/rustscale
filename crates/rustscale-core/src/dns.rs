@@ -86,8 +86,10 @@ pub struct DnsConfig {
     pub extra_records: Vec<DnsRecord>,
     /// Names an exit node does not look up for the clients using it:
     /// each is a suffix starting with a dot. With MagicDNS, the base
-    /// domain, so that a device let through an exit node cannot read
-    /// through it the names of nodes it may not see.
+    /// domain, so that a device let through an exit node cannot ask it
+    /// for the addresses behind the tailnet's names. Reverse lookups of
+    /// tailnet addresses are left open on purpose, as Tailscale's
+    /// service and Headscale leave them.
     pub exit_node_filtered: Vec<String>,
 }
 

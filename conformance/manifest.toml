@@ -1052,7 +1052,7 @@ tests = [
 id = "dns.exit-node-filter"
 area = "dns"
 source = "headscale"
-description = "With MagicDNS, `DNSConfig.ExitNodeFilteredSet` names the base domain, so an exit node looks up none of the tailnet's names for the devices using it"
+description = "With MagicDNS, `DNSConfig.ExitNodeFilteredSet` names the base domain, so an exit node looks up no name under it for the devices using it; reverse lookups stay open, as on Tailscale's service"
 status = "partial"
 tests = [
     "rustscale-server::an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users",
