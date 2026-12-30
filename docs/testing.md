@@ -23,8 +23,12 @@ equivalent. Five layers check this.
    (`tailscale.com/client/tailscale/v2`, the library its Kubernetes
    operator uses; a small Go program in
    `crates/rustscale-harness/apiclient`, so these tests need Go), and
-   official clients join with the keys it creates. Planned (#8):
-   Tailscale's OpenAPI schema, the Kubernetes operator in kind, and the
+   official clients join with the keys it creates.
+   `crates/rustscale-server/tests/k8s_operator.rs` installs Tailscale's
+   Kubernetes operator from its Helm chart into a kind cluster, with
+   rustscale as its control server, and reaches a Service it exposes
+   from a client on the tailnet (needs `kind`, `kubectl` and `helm`).
+   Not done yet: checks against Tailscale's OpenAPI schema, and the
    Terraform provider's acceptance tests.
 4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
    CLI command, config key and endpoint. `cargo xtask conformance` fails if a

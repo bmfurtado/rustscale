@@ -30,6 +30,8 @@ pub struct RustscaleProcess {
     config_path: PathBuf,
     socket: PathBuf,
     port: u16,
+    /// The URL clients are told to reach the server at.
+    url: String,
     /// The root certificate clients must trust, when serving HTTPS.
     ca_file: Option<PathBuf>,
     log: Arc<Mutex<String>>,
@@ -48,21 +50,37 @@ impl RustscaleProcess {
     /// [`free_port`], for when something else has to know the server's
     /// URL before it starts (an identity provider's redirect URI).
     pub fn start_on(bin: &Path, port: u16, extra_config: &str) -> anyhow::Result<Self> {
-        Self::start_inner(bin, port, extra_config, false)
+        Self::start_inner(bin, port, extra_config, false, None)
+    }
+
+    /// Like [`start`](Self::start), telling clients to reach the server
+    /// at `host`, an address or name of this machine, for clients that
+    /// do not know `host.docker.internal`: pods of a cluster.
+    pub fn start_at(bin: &Path, host: &str, extra_config: &str) -> anyhow::Result<Self> {
+        Self::start_inner(bin, free_port()?, extra_config, false, Some(host))
     }
 
     /// Like [`start`](Self::start), serving HTTPS itself with a certificate
     /// for `host.docker.internal` from a certificate authority made for
     /// this server. Clients have to trust [`ca_file`](Self::ca_file).
     pub fn start_with_tls(bin: &Path, extra_config: &str) -> anyhow::Result<Self> {
-        Self::start_inner(bin, free_port()?, extra_config, true)
+        Self::start_inner(bin, free_port()?, extra_config, true, None)
     }
 
-    fn start_inner(bin: &Path, port: u16, extra_config: &str, tls: bool) -> anyhow::Result<Self> {
+    fn start_inner(
+        bin: &Path,
+        port: u16,
+        extra_config: &str,
+        tls: bool,
+        host: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let config_dir = tempfile::tempdir()?;
         let config_path = config_dir.path().join("config.toml");
         let socket = config_dir.path().join("admin.sock");
-        let mut url = server_url(port);
+        let mut url = match host {
+            Some(host) => format!("http://{host}:{port}"),
+            None => server_url(port),
+        };
         let mut tls_config = String::new();
         let mut ca_file = None;
         if tls {
@@ -105,6 +123,7 @@ impl RustscaleProcess {
             config_path,
             socket,
             port,
+            url,
             ca_file,
             log,
             _config_dir: config_dir,
@@ -147,10 +166,7 @@ impl RustscaleProcess {
 
     /// URL for clients inside containers.
     pub fn login_server(&self) -> String {
-        match self.ca_file {
-            Some(_) => format!("https://host.docker.internal:{}", self.port),
-            None => server_url(self.port),
-        }
+        self.url.clone()
     }
 
     /// The root certificate (PEM file) of a server started with
