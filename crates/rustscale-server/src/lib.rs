@@ -1654,21 +1654,19 @@ mod tests {
         assert_eq!(ids(&waiting), [1]);
     }
 
-    /// `tailscale up` sends whoever runs a waiting device to `/admin`.
+    /// `tailscale up` sends whoever runs a waiting device to `/admin`. A
+    /// device can be made to wait whether or not new ones do, so the
+    /// page is there either way.
     #[tokio::test]
-    async fn the_page_clients_link_to_says_how_to_approve_only_where_devices_wait() {
-        let get = async |state: AppState| {
+    async fn the_page_clients_link_to_says_how_to_approve_a_device() {
+        for state in [state_with_device_approval().await, state().await] {
             let req = Request::builder().uri("/admin").body(Body::empty());
             let res = router(state).oneshot(req.unwrap()).await.unwrap();
-            let status = res.status();
+            assert_eq!(res.status(), StatusCode::OK);
             let body = axum::body::to_bytes(res.into_body(), usize::MAX).await;
-            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
-        };
-        let (status, page) = get(state_with_device_approval().await).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("rustscale nodes approve"), "{page}");
-        let (status, _) = get(state().await).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+            let page = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            assert!(page.contains("rustscale nodes approve"), "{page}");
+        }
     }
 
     #[tokio::test]

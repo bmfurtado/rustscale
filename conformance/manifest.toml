@@ -518,6 +518,7 @@ tests = [
     "rustscale-core::approval_belongs_to_the_device_and_all_its_nodes_share_it",
     "rustscale-core::an_administrator_who_registers_a_device_approves_it",
     "rustscale-core::a_router_that_waits_for_approval_serves_no_routes",
+    "rustscale-core::the_policy_approves_no_routes_for_a_device_until_the_device_is_approved",
     "rustscale-store-sqlite::devices_from_before_approval_existed_stay_approved_and_no_key_approves",
 ]
 
@@ -530,7 +531,7 @@ status = "partial"
 tests = [
     "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
     "rustscale-server::admin_nodes_approve_and_unapprove_and_keys_preapprove",
-    "rustscale-server::the_page_clients_link_to_says_how_to_approve_only_where_devices_wait",
+    "rustscale-server::the_page_clients_link_to_says_how_to_approve_a_device",
 ]
 
 [[feature]]

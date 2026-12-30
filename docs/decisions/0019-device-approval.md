@@ -68,12 +68,16 @@ it is, that it is not authorized, and the relay map. Nothing else:
 - the built-in relay refuses it;
 - an SSH check from it is refused.
 
-The policy engine does not see waiting devices at all.
+The policy engine does not see waiting devices at all. That includes
+`autoApprovers`: routes a waiting device advertises are not approved
+by the policy while it waits. They are judged when the device is
+approved.
 
 The client shows "Machine is not yet approved by tailnet admin" and
-prints a link to `<server_url>/admin`. With the setting on, that page
-says which command approves a device. With it off the page does not
-exist.
+prints a link to `<server_url>/admin`. That page says which command
+approves a device. It is there whether the setting is on or off,
+because `nodes unapprove` works either way, and it says nothing about
+any device.
 
 ### Taking approval back
 
@@ -128,5 +132,6 @@ automated comparison yet. Headscale 0.30.0-beta.1 was run by hand with
 the same two clients: the messages on the client and what the waiting
 client is told match, apart from the capabilities above.
 
-The rules for who waits are tested at the core, and what a waiting
+The rules for who waits are tested at the core, with a policy that
+approves routes in force for the waiting router, and what a waiting
 client is sent is tested over the control protocol.

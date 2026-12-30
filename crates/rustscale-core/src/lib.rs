@@ -940,8 +940,12 @@ impl Tailnet {
         // one, a device that has nodes keeps the decision made for it,
         // and a new device waits where new devices are to be approved.
         let approved = if grant.approves_device {
-            for mut sibling in on_machine.iter().filter(|node| !node.approved).cloned() {
+            let renewed = existing.as_ref().map(|node| node.id);
+            let others = on_machine.iter().filter(|node| Some(node.id) != renewed);
+            for mut sibling in others.filter(|node| !node.approved).cloned() {
                 sibling.approved = true;
+                // What it advertised while it waited is judged now.
+                self.approve_by_policy(ctx, store, &mut sibling).await?;
                 store.update_node(sibling).await?;
             }
             true
@@ -1127,20 +1131,27 @@ impl Tailnet {
         node: NodeId,
         approved: bool,
     ) -> CoreResult<Option<Node>> {
-        let found = within(&self.ctx(), async {
+        let ctx = self.ctx();
+        let found = within(&ctx, async {
             let tx = self.store().begin().await?;
             let Some(mut node) = tx.get_node(node).await? else {
                 return Ok(None);
             };
+            self.follow_stored_policy(&ctx, &*tx).await?;
             let mut changed = Vec::new();
             for mut sibling in tx.nodes_by_machine_key(&node.machine_key).await? {
                 if sibling.approved != approved {
                     sibling.approved = approved;
+                    // The routes it advertised while it waited are
+                    // judged by the policy now that it is let in.
+                    self.approve_by_policy(&ctx, &*tx, &mut sibling).await?;
                     changed.push(sibling.id);
+                    if sibling.id == node.id {
+                        node = sibling.clone();
+                    }
                     tx.update_node(sibling).await?;
                 }
             }
-            node.approved = approved;
             Ok(Some((tx, node, changed)))
         })
         .await?;
@@ -1425,6 +1436,11 @@ impl Tailnet {
     /// transaction, which has followed the stored policy. An approval
     /// is only ever added here: one the policy no longer gives stays
     /// until an administrator withdraws it.
+    ///
+    /// Nothing is approved for a node whose device waits for approval,
+    /// and the policy is not shown the waiting ones: they are not part
+    /// of the tailnet. What such a node advertises is judged when its
+    /// device is approved.
     async fn approve_by_policy(
         &self,
         ctx: &Ctx,
@@ -1434,6 +1450,9 @@ impl Tailnet {
         let Some(engine) = &self.plugins.policy else {
             return Ok(false);
         };
+        if !node.approved {
+            return Ok(false);
+        }
         let advertised = node.advertised_routes();
         if advertised
             .iter()
@@ -1443,6 +1462,7 @@ impl Tailnet {
         }
         let users = state.list_users().await?;
         let mut nodes = state.list_nodes().await?;
+        nodes.retain(|n| n.approved);
         match nodes.iter_mut().find(|n| n.id == node.id) {
             Some(stored) => *stored = node.clone(),
             None => nodes.push(node.clone()),

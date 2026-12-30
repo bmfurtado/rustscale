@@ -4599,3 +4599,73 @@ async fn a_stream_that_stops_taking_pings_holds_only_a_few() {
     }
     assert!(net.send_ping(a.id, ping("https://control/again")));
 }
+
+#[tokio::test]
+async fn the_policy_approves_no_routes_for_a_device_until_the_device_is_approved() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store.clone());
+    let router = |approves_device| Grant {
+        tags: ["tag:router".to_owned()].into(),
+        approves_device,
+        ..Grant::user(user)
+    };
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "good",
+            grant: router(false),
+        }),
+        Arc::new(KeyAuth {
+            key: "approving",
+            grant: router(true),
+        }),
+    ];
+    // Approves a tagged node's routes inside 10.0.0.0/8, and fails the
+    // test if asked about a node that is not in its view.
+    plugins.policy = Some(Arc::new(RouteApprover::default()));
+    let config = CoreConfig {
+        device_approval: true,
+        ..CoreConfig::default()
+    };
+    let net = Tailnet::with_config(plugins, config);
+    let approved_routes = async |node: NodeId| {
+        let node = store.get_node(node).await.unwrap().unwrap();
+        node.approved_routes
+    };
+    let offers = serde_json::json!({"RoutableIPs": ["10.1.0.0/16"]});
+    let join = |machine: u8, key: &'static str| {
+        net.register(RegisterInput {
+            hostinfo: Some(offers.clone()),
+            ..input(machine, machine, Some(key))
+        })
+    };
+
+    // A waiting router gets nothing approved: not as it registers, not
+    // as it advertises, not as it comes back, not as the policy changes.
+    let waiting = authorized(join(1, "good").await.unwrap());
+    assert!(!waiting.approved && waiting.approved_routes.is_empty());
+    advertise(&net, waiting.id, &["10.1.0.0/16", "10.2.0.0/16"]).await;
+    authorized(net.register(input(1, 1, None)).await.unwrap());
+    net.set_policy("exits").await.unwrap();
+    assert!(approved_routes(waiting.id).await.is_empty());
+
+    // The policy is asked once an administrator approves the device.
+    let let_in = net.set_node_approval(waiting.id, true).await.unwrap();
+    let expected = nets(&["10.1.0.0/16", "10.2.0.0/16"]);
+    assert_eq!(let_in.unwrap().approved_routes, expected);
+    assert_eq!(approved_routes(waiting.id).await, expected);
+
+    // And for a waiting device that a key approves.
+    let second = authorized(join(2, "good").await.unwrap());
+    assert!(second.approved_routes.is_empty());
+    let rejoined = authorized(
+        net.register(RegisterInput {
+            hostinfo: Some(offers.clone()),
+            ..input(2, 9, Some("approving"))
+        })
+        .await
+        .unwrap(),
+    );
+    assert_eq!((rejoined.id, rejoined.approved), (second.id, true));
+    assert_eq!(rejoined.approved_routes, nets(&["10.1.0.0/16"]));
+}
