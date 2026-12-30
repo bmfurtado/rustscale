@@ -770,7 +770,8 @@ impl Tailnet {
     /// `key_expiry` is when whoever vouched for the node wants its key
     /// to expire, if they said; otherwise the configured lifetime
     /// applies. Either way only to a node that belongs to a user: the
-    /// key of a tagged node does not expire.
+    /// key of a node that logs in with tags does not expire. A node an
+    /// administrator tags later keeps the expiry it had, if any.
     #[allow(clippy::too_many_arguments)]
     async fn admit(
         &self,
@@ -815,6 +816,7 @@ impl Tailnet {
                 }
                 node.user = grant.user;
                 node.tags = grant.tags;
+                node.tags_given = false;
                 node.ephemeral = grant.ephemeral;
                 node.node_key = node_key;
                 node.hostname = hostname;
@@ -879,9 +881,11 @@ impl Tailnet {
     /// The node is kept with its key expired, so that it has its name and
     /// addresses back when someone logs in on the machine again; until
     /// then it is cut off like any node whose key ran out. An ephemeral
-    /// node is removed instead. A tagged node is left as it is: it
-    /// belongs to its tags and its key does not expire, so there is no
-    /// login to end; the client forgets its key all the same.
+    /// node is removed instead. A node that logged in with tags is left
+    /// as it is: it belongs to its tags and its key does not expire, so
+    /// there is no login to end; the client forgets its key all the
+    /// same. A node an administrator tagged after it logged in as its
+    /// user still holds that login, and logging out ends it.
     async fn logout(&self, input: &RegisterInput) -> CoreResult<RegisterOutcome> {
         let ctx = self.ctx();
         let changed = within(&ctx, async {
@@ -895,7 +899,7 @@ impl Tailnet {
             };
             if node.ephemeral {
                 tx.delete_node(node.id).await?;
-            } else if node.tags.is_empty() && !key_expired(&node, ctx.now()) {
+            } else if (node.tags.is_empty() || node.tags_given) && !key_expired(&node, ctx.now()) {
                 node.key_expiry = Some(ctx.now());
                 tx.update_node(node.clone()).await?;
             } else {
@@ -1340,6 +1344,161 @@ impl Tailnet {
         Ok(true)
     }
 
+    /// Give a node the name an administrator chose, or with `None` let
+    /// its name follow the device's hostname again. Returns `None` if
+    /// there is no such node.
+    ///
+    /// A chosen name is taken exactly or refused: with
+    /// [`PluginError::Invalid`] if it is not a name the DNS can carry,
+    /// with [`PluginError::Conflict`] if another node or an extra DNS
+    /// record has it. It then stays when the device changes its
+    /// hostname, until an administrator hands the name back to the
+    /// device.
+    pub async fn rename_node(&self, id: NodeId, name: Option<&str>) -> CoreResult<Option<Node>> {
+        if let Some(name) = name {
+            dns::check_given_name(name, &self.inner.config.base_domain)
+                .map_err(PluginError::Invalid)?;
+        }
+        let renamed = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(id).await? else {
+                return Ok(None);
+            };
+            let before = (node.given_name.clone(), node.name_chosen);
+            let reserved = self.reserved_names();
+            let mut others = tx.list_nodes().await?;
+            others.retain(|n| n.id != id);
+            match name {
+                Some(name) => {
+                    // A node sharing a record's name would be sent part
+                    // of what was meant for the record.
+                    if name != node.given_name && reserved.iter().any(|r| r == name) {
+                        return Err(PluginError::Conflict(format!(
+                            "{name:?} is the name of an extra DNS record"
+                        ))
+                        .into());
+                    }
+                    if others.iter().any(|n| n.given_name == name) {
+                        return Err(PluginError::Conflict(format!(
+                            "another node is named {name:?}"
+                        ))
+                        .into());
+                    }
+                    name.clone_into(&mut node.given_name);
+                    node.name_chosen = true;
+                }
+                None if node.name_chosen => {
+                    node.name_chosen = false;
+                    node.given_name = dns::given_name_for(&node.hostname, None, &others, &reserved);
+                }
+                None => {}
+            }
+            if before == (node.given_name.clone(), node.name_chosen) {
+                return Ok(Some((None, node)));
+            }
+            tx.update_node(node.clone()).await?;
+            Ok(Some((Some(tx), node)))
+        })
+        .await?;
+        let Some((tx, node)) = renamed else {
+            return Ok(None);
+        };
+        if let Some(tx) = tx {
+            commit_change(tx).await?;
+            tracing::info!(
+                node = id.0,
+                name = %node.given_name,
+                chosen = node.name_chosen,
+                "node renamed by an administrator"
+            );
+            self.notify_changed();
+        }
+        Ok(Some(node))
+    }
+
+    /// Replace a node's tags with `tags`, which makes it a tagged node:
+    /// one the policy treats as owned by its tags rather than its user.
+    /// Returns `None` if there is no such node.
+    ///
+    /// The tags last until a login renews the node (see
+    /// [`node_for_grant`]): a login carries its own tags, or none, and
+    /// those replace these. The node still holds the login it had, with
+    /// its key expiry, and logging out ends it. Its approved routes are
+    /// not kept:
+    /// as at a login that changes its tags, it keeps only those the
+    /// policy approves for the tags it now has.
+    ///
+    /// Fails with [`PluginError::Invalid`] if `tags` is empty, since
+    /// tags are not taken off a node this way; if one of them is not of
+    /// the form `tag:name`; or if the policy in force does not define
+    /// one of them. Fails with [`PluginError::Conflict`] if the machine
+    /// already has a tagged node other than this one: a machine has at
+    /// most one.
+    pub async fn set_node_tags(
+        &self,
+        id: NodeId,
+        tags: BTreeSet<String>,
+    ) -> CoreResult<Option<Node>> {
+        if tags.is_empty() {
+            return Err(PluginError::Invalid(
+                "a node's tags cannot all be removed: name at least one tag".into(),
+            )
+            .into());
+        }
+        if let Some(tag) = tags.iter().find(|tag| !is_tag(tag)) {
+            return Err(
+                PluginError::Invalid(format!("tag {tag:?} must look like tag:name")).into(),
+            );
+        }
+        let ctx = self.ctx();
+        let tagged = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(id).await? else {
+                return Ok(None);
+            };
+            // Judged by the policy the store holds now, in the
+            // transaction that writes the tags.
+            self.follow_stored_policy(&ctx, &*tx).await?;
+            StateCtx::new(&ctx, &*tx, self.plugins.policy.as_deref())
+                .check_tags(Actor::Admin, &tags)
+                .await?;
+            if node.tags == tags {
+                return Ok(Some((None, node)));
+            }
+            if node.tags.is_empty() {
+                let on_machine = tx.nodes_by_machine_key(&node.machine_key).await?;
+                if let Some(other) = on_machine.iter().find(|n| !n.tags.is_empty()) {
+                    return Err(PluginError::Conflict(format!(
+                        "node {} on the same machine is tagged already, and a machine has \
+                         one tagged node at most",
+                        other.id.0
+                    ))
+                    .into());
+                }
+            }
+            // A node that logged in as its user holds that login still.
+            node.tags_given = node.tags.is_empty() || node.tags_given;
+            node.tags = tags;
+            // As at a login that changes them: routes were approved for
+            // the node as it was, and under other tags it starts with
+            // those the policy approves for it now.
+            node.approved_routes.clear();
+            self.approve_by_policy(&ctx, &*tx, &mut node).await?;
+            tx.update_node(node.clone()).await?;
+            Ok(Some((Some(tx), node)))
+        })
+        .await?;
+        let Some((tx, node)) = tagged else {
+            return Ok(None);
+        };
+        if let Some(tx) = tx {
+            commit_change(tx).await?;
+            tracing::info!(node = id.0, tags = ?node.tags, "node tags set by an administrator");
+            self.notify_changed();
+        }
+        Ok(Some(node))
+    }
+
     /// Give every node that lacks an IPv4 or an IPv6 address the next
     /// free one, as a node gets when it registers. Addresses nodes
     /// already have are left alone. Returns one line per address given.
@@ -1407,6 +1566,15 @@ impl Tailnet {
             .unwrap_or_else(|e| e.into_inner())
             .get(&node)
             .is_some_and(|n| *n > 0)
+    }
+
+    /// How many nodes have a map stream open.
+    pub fn connected_nodes(&self) -> usize {
+        self.inner
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     fn disconnect(&self, node: NodeId) {
@@ -1779,6 +1947,12 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.tailnet.disconnect(self.node);
     }
+}
+
+/// Whether `tag` has the form of an ACL tag, `tag:name`.
+pub fn is_tag(tag: &str) -> bool {
+    tag.strip_prefix("tag:")
+        .is_some_and(|name| !name.is_empty())
 }
 
 /// Whether the node's key has expired, so that it has to log in again

@@ -140,6 +140,11 @@ impl RustscaleProcess {
         bail!("rustscale did not become healthy:\n{}", self.logs())
     }
 
+    /// The port of this machine the server listens on for clients.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// URL for clients inside containers.
     pub fn login_server(&self) -> String {
         match self.ca_file {
@@ -297,11 +302,25 @@ fn capture(stream: Option<impl Read + Send + 'static>, log: &Arc<Mutex<String>>)
 /// Minimal HTTP/1.0 GET returning the status code, to avoid an HTTP client
 /// dependency in the harness.
 fn http_get_status(port: u16, path: &str) -> Option<u16> {
+    http_get(port, path).ok().map(|(status, _)| status)
+}
+
+/// GET `path` from a server on `port` of this machine: the status code
+/// and the body.
+pub fn http_get(port: u16, path: &str) -> anyhow::Result<(u16, String)> {
     use std::io::Write;
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    write!(stream, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    line.split_whitespace().nth(1)?.parse().ok()
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    write!(stream, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    let mut response = String::new();
+    BufReader::new(stream).read_to_string(&mut response)?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .context("no end of headers in the response")?;
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .with_context(|| format!("no status code in {head:?}"))?;
+    Ok((status, body.to_owned()))
 }
