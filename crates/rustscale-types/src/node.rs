@@ -144,6 +144,11 @@ pub struct Node {
     /// when the device reports another hostname.
     #[serde(default)]
     pub name_chosen: bool,
+    /// Whether an administrator gave the node its tags after it logged
+    /// in as its user, rather than a login bringing them. Such a node
+    /// still holds that user's login, which logging out ends.
+    #[serde(default)]
+    pub tags_given: bool,
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
     pub disco_key: Option<DiscoKey>,

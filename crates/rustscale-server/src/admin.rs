@@ -137,6 +137,7 @@ pub struct ApproveRoutes {
 /// The name a node is to have. With no name, the node's name is made
 /// from the device's hostname again and follows it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenameNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_name: Option<String>,
@@ -144,6 +145,7 @@ pub struct RenameNode {
 
 /// The tags a node is to carry from now on, in place of those it has.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TagNode {
     pub tags: Vec<String>,
 }

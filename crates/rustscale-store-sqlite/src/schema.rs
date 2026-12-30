@@ -100,8 +100,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // prefixes. Nodes from before have none.
     "ALTER TABLE nodes ADD COLUMN approved_routes TEXT NOT NULL DEFAULT '[]';",
     // 8: whether an administrator chose a node's name, which then stops
-    // following the device's hostname. No name from before was chosen.
-    "ALTER TABLE nodes ADD COLUMN name_chosen INTEGER NOT NULL DEFAULT 0;",
+    // following the device's hostname, and whether one gave it its
+    // tags after a login. No node from before had either done to it.
+    "ALTER TABLE nodes ADD COLUMN name_chosen INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN tags_given INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -365,10 +367,12 @@ mod tests {
         )
         .unwrap();
         migrate(&mut conn, MIGRATIONS).unwrap();
-        let chosen: bool = conn
-            .query_row("SELECT name_chosen FROM nodes", [], |row| row.get(0))
+        let done: (bool, bool) = conn
+            .query_row("SELECT name_chosen, tags_given FROM nodes", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .unwrap();
-        assert!(!chosen);
+        assert_eq!(done, (false, false));
     }
 
     #[test]

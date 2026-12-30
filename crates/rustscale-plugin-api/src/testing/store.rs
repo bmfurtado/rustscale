@@ -415,6 +415,7 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     assert_eq!(node.key_expiry, full.key_expiry);
     assert!(node.ephemeral);
     assert!(!node.name_chosen);
+    assert!(!node.tags_given);
     assert_eq!(store.get_node(node.id).await.unwrap(), Some(node.clone()));
     assert_eq!(store.list_nodes().await.unwrap(), vec![node.clone()]);
 
@@ -442,10 +443,12 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
         Some(approved.clone())
     );
 
-    // That an administrator chose the name is stored, and taken back.
+    // That an administrator chose the name, or gave the tags, is
+    // stored and taken back, each on its own.
     let mut named = approved;
-    for chosen in [true, false] {
+    for (chosen, given) in [(true, false), (false, true), (false, false)] {
         named.name_chosen = chosen;
+        named.tags_given = given;
         store.update_node(named.clone()).await.unwrap();
         assert_eq!(store.get_node(named.id).await.unwrap(), Some(named.clone()));
         assert_eq!(store.list_nodes().await.unwrap(), vec![named.clone()]);

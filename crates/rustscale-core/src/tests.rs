@@ -3234,6 +3234,7 @@ async fn an_administrator_sets_the_tags_the_policy_defines() {
     assert_eq!(
         tagged,
         Node {
+            tags_given: true,
             tags: tags(&["tag:prod", "tag:web"]),
             ..a.clone()
         }
@@ -3377,4 +3378,43 @@ async fn tagging_a_node_approves_its_routes_anew() {
         let other = net.set_node_tags(node.id, tags("tag:edge")).await.unwrap();
         assert_eq!(other.unwrap().approved_routes, nets(&["10.1.0.0/16"]));
     }
+}
+
+#[tokio::test]
+async fn logging_out_ends_the_login_of_a_node_an_administrator_tagged() {
+    let tags = |name: &str| -> BTreeSet<String> { [name.to_owned()].into() };
+    let logout = |n: u8| RegisterInput {
+        expiry: Some(SystemTime::UNIX_EPOCH),
+        ..input(n, n, None)
+    };
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let stored = async |id| net.store().get_node(id).await.unwrap().unwrap();
+
+    // A user's node whose key never expires, tagged and tagged again:
+    // it still holds its user's login, and logging out ends that.
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    net.set_node_expiry(node.id, None).await.unwrap();
+    net.set_node_tags(node.id, tags("tag:web")).await.unwrap();
+    let tagged = net.set_node_tags(node.id, tags("tag:db")).await.unwrap();
+    assert_eq!(tagged.unwrap().key_expiry, None);
+    assert_eq!(
+        net.register(logout(1)).await.unwrap(),
+        RegisterOutcome::LoggedOut
+    );
+    let out = stored(node.id).await;
+    assert!(out.key_expiry.unwrap() <= SystemTime::now());
+    assert_eq!(out.tags, tags("tag:db"));
+
+    // A node that logged in with tags holds no user's login, also when
+    // an administrator has changed its tags since.
+    let (net, _) = tailnet_with_user(|user| Grant {
+        tags: tags("tag:web"),
+        ..Grant::user(user)
+    })
+    .await;
+    let stored = async |id| net.store().get_node(id).await.unwrap().unwrap();
+    let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    net.set_node_tags(node.id, tags("tag:db")).await.unwrap();
+    net.register(logout(2)).await.unwrap();
+    assert_eq!(stored(node.id).await.key_expiry, None);
 }

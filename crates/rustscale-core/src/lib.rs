@@ -703,7 +703,7 @@ impl Tailnet {
     /// to expire, if they said; otherwise the configured lifetime
     /// applies. Either way only to a node that belongs to a user: the
     /// key of a node that logs in with tags does not expire. A node an
-    /// administrator tags later keeps the expiry it had.
+    /// administrator tags later keeps the expiry it had, if any.
     #[allow(clippy::too_many_arguments)]
     async fn admit(
         &self,
@@ -743,6 +743,7 @@ impl Tailnet {
                 }
                 node.user = grant.user;
                 node.tags = grant.tags;
+                node.tags_given = false;
                 node.ephemeral = grant.ephemeral;
                 node.node_key = node_key;
                 node.hostname = hostname;
@@ -807,11 +808,11 @@ impl Tailnet {
     /// The node is kept with its key expired, so that it has its name and
     /// addresses back when someone logs in on the machine again; until
     /// then it is cut off like any node whose key ran out. An ephemeral
-    /// node is removed instead. A node whose key does not expire is
-    /// left as it is, as one that logged in with tags is: it belongs to
-    /// its tags, so there is no login to end, and the client forgets
-    /// its key all the same. A node an administrator tagged after a
-    /// login still has that login's expiry, and logging out ends it.
+    /// node is removed instead. A node that logged in with tags is left
+    /// as it is: it belongs to its tags and its key does not expire, so
+    /// there is no login to end; the client forgets its key all the
+    /// same. A node an administrator tagged after it logged in as its
+    /// user still holds that login, and logging out ends it.
     async fn logout(&self, input: &RegisterInput) -> CoreResult<RegisterOutcome> {
         let ctx = self.ctx();
         let changed = within(&ctx, async {
@@ -825,9 +826,7 @@ impl Tailnet {
             };
             if node.ephemeral {
                 tx.delete_node(node.id).await?;
-            } else if (node.tags.is_empty() || node.key_expiry.is_some())
-                && !key_expired(&node, ctx.now())
-            {
+            } else if (node.tags.is_empty() || node.tags_given) && !key_expired(&node, ctx.now()) {
                 node.key_expiry = Some(ctx.now());
                 tx.update_node(node.clone()).await?;
             } else {
@@ -1365,6 +1364,8 @@ impl Tailnet {
             if node.tags == tags {
                 return Ok(Some((None, node)));
             }
+            // A node that logged in as its user holds that login still.
+            node.tags_given = node.tags.is_empty() || node.tags_given;
             node.tags = tags;
             // As at a login that changes them: routes were approved for
             // the node as it was, and under other tags it starts with

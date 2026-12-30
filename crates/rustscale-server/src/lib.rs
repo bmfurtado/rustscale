@@ -1111,6 +1111,17 @@ mod tests {
             (&json!("laptop"), &json!(false))
         );
         post("/v1/nodes/1/rename", json!({"new_name": "db"})).await;
+        // A misspelt field is refused, not read as no name at all.
+        for misspelt in [json!({"name": "web"}), json!({"newName": "web"})] {
+            let (status, body) = post("/v1/nodes/1/rename", misspelt.clone()).await;
+            assert!(status.is_client_error(), "{misspelt}: {status} {body}");
+        }
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        let named = nodes.as_array().unwrap().iter().find(|n| n["id"] == 1);
+        assert_eq!(
+            (&named.unwrap()["name"], &named.unwrap()["name_chosen"]),
+            (&json!("db"), &json!(true))
+        );
 
         // Tags are checked against the policy in force.
         let policy = r#"{"tagOwners": {"tag:web": [], "tag:db": []}, "acls": []}"#;

@@ -170,6 +170,7 @@ mod tests {
             key_expiry: None,
             approved_routes: Vec::new(),
             name_chosen: false,
+            tags_given: false,
         }
     }
 
