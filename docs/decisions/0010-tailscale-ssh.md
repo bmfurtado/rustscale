@@ -49,8 +49,14 @@ local user, and the device's own SSH server applies them.
 - **The login name `0` is refused unless a rule names it**, next to
   `root`, as on Tailscale, since some systems read `0` as root's user id.
   Only that exact name is covered, as on Tailscale: under
-  `autogroup:nonroot` another spelling a device reads as zero, such as
-  `00`, is still passed to the device as written.
+  `autogroup:nonroot` every other name is passed to the device as
+  written, and the device decides. Tailscale's Linux client turns away
+  `00`, `000` and `+0` itself, which a test with real clients checks.
+  What a name such as `toor` on a BSD or `Root` on macOS comes to under
+  `autogroup:nonroot` is likewise the device's answer, there as on
+  Tailscale: the user map has no way to refuse a kind of name, only
+  names one by one. A tailnet with such devices should name the logins
+  it wants instead of using `autogroup:nonroot` for them.
 - **A user's own devices open only to that user.** A user as a
   destination needs sources that come down to that one user, by name
   or as the only member of a group, and `autogroup:member` is not a

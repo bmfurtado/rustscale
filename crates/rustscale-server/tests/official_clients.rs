@@ -1007,6 +1007,11 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
         .unwrap();
     assert_eq!(eventually(&phone, "deploy"), "deploy");
     refused(&phone, "root");
+    // Nor under a number: the web server looks a name up with `getent`,
+    // which reads a number as a user id, and zero is root's.
+    for number in ["0", "00", "000", "+0"] {
+        refused(&phone, number);
+    }
 
     // Taking the rules out of the policy shuts everyone out again.
     server.set_policy(&policy("")).unwrap();
