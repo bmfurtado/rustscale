@@ -554,6 +554,11 @@ fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
 fn print_table(header: &[&str], rows: &[Vec<String>]) {
     let mut widths: Vec<usize> = header.iter().map(|h| h.len()).collect();
     for row in rows {
+        debug_assert_eq!(
+            row.len(),
+            header.len(),
+            "a row of {header:?} has other columns"
+        );
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(cell.len());
         }
@@ -853,7 +858,6 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                     "EPHEMERAL",
                     "USED",
                     "EXPIRES",
-                    "CLIENT",
                     "TAGS",
                 ],
                 &rows,
@@ -1069,6 +1073,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                     "ONLINE",
                     "EPHEMERAL",
                     "EXPIRES",
+                    "CLIENT",
                     "TAGS",
                 ],
                 &rows,

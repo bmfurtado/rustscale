@@ -1605,6 +1605,24 @@ mod tests {
         assert_eq!(nodes[1]["client_version"], "1.88.0");
         assert_eq!(nodes[0]["client_updating"], false);
 
+        // A version is the device's own text. One that is not made like
+        // a version, such as one that would rewrite the line it is
+        // printed on, is not listed at all.
+        for forged in [
+            "1.90.1\u{1b}[2K\rspoofed",
+            "1.90.1 yes tag:prod",
+            "1.90.1\n9",
+        ] {
+            let hostinfo = json!({"IPNVersion": forged, "AllowsUpdate": true});
+            let id = rustscale_types::NodeId(1);
+            let reported = state
+                .tailnet
+                .update_endpoints(id, None, Vec::new(), Some(hostinfo));
+            reported.await.unwrap();
+            let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+            assert!(nodes[0].get("client_version").is_none(), "{forged:?}");
+        }
+
         let update = async |id: u64| {
             let path = format!("/v1/nodes/{id}/update-client");
             let (status, body) = call(&app, "POST", &path, None).await;

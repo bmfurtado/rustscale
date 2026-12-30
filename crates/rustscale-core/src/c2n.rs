@@ -105,11 +105,25 @@ impl Drop for Forget<'_> {
     }
 }
 
+/// The longest client version taken for one.
+const MAX_VERSION_BYTES: usize = 64;
+
 /// The version of the Tailscale client a node last reported, as the
 /// client writes it, such as `1.90.4-t0a1b2c3d4`.
+///
+/// The device chooses this text, and it is shown to administrators and
+/// logged. So it is a version only if it is made of what versions are
+/// made of: ASCII letters, digits, `.`, `-` and `+`, and not many of
+/// them. Anything else is no version at all.
 pub fn client_version(node: &Node) -> Option<&str> {
-    let version = node.hostinfo.as_ref()?.get("IPNVersion")?.as_str()?;
-    (!version.is_empty()).then_some(version)
+    reported_version(node.hostinfo.as_ref()?)
+}
+
+fn reported_version(hostinfo: &serde_json::Value) -> Option<&str> {
+    let version = hostinfo.get("IPNVersion")?.as_str()?;
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+');
+    let fits = !version.is_empty() && version.len() <= MAX_VERSION_BYTES;
+    (fits && version.bytes().all(plain)).then_some(version)
 }
 
 /// Whether the device said it lets its control server update it.
@@ -420,6 +434,31 @@ mod tests {
         );
         let long = clean_client_text(&"é".repeat(1000));
         assert_eq!(long, format!("{}…", "é".repeat(MAX_CLIENT_TEXT_BYTES / 2)));
+    }
+
+    #[test]
+    fn a_client_version_is_only_what_a_version_is_made_of() {
+        let reporting = |version: serde_json::Value| {
+            let hostinfo = serde_json::json!({"IPNVersion": version});
+            reported_version(&hostinfo).map(str::to_owned)
+        };
+        for version in ["1.90.4-t0a1b2c3d4", "1.91.12-pre+dev", "1.90"] {
+            assert_eq!(reporting(version.into()).as_deref(), Some(version));
+        }
+        // Text that would rewrite an administrator's terminal line, or
+        // run on, is not shown in part: it is no version.
+        for version in [
+            "1.90.4\u{1b}[2K\r",
+            "1.90.4\u{1b}]52;c;aGk=\u{7}",
+            "1.90.4 (fake)  yes  tag:prod",
+            "1.90.4\n2  admin",
+            "1.90\u{202e}4",
+            "",
+        ] {
+            assert_eq!(reporting(version.into()), None, "{version:?}");
+        }
+        assert_eq!(reporting("1".repeat(MAX_VERSION_BYTES + 1).into()), None);
+        assert_eq!(reporting(serde_json::json!(190)), None);
     }
 
     #[test]

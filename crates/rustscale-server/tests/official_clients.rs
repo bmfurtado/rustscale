@@ -4468,6 +4468,20 @@ fn a_client_asked_to_update_starts_updating_itself() {
     assert!(asked(&allows) && !asked(&plain));
     assert_eq!(listed(&server, "allows").unwrap()["client_updating"], true);
     assert_eq!(listed(&server, "plain").unwrap()["client_updating"], false);
+    // The table a person reads says the same, each under its heading.
+    let table = server.admin_text(&["nodes", "list"]).unwrap();
+    let mut lines = table.lines();
+    let header = lines.next().unwrap();
+    let column = header.find("CLIENT").expect("a CLIENT column");
+    assert!(header.ends_with("TAGS"), "{table}");
+    let version = started["client_version"].as_str().unwrap();
+    for line in lines {
+        let (updating, plain) = (format!("{version} (updating)"), line.contains(" plain "));
+        assert_eq!(line[column..].starts_with(&updating), !plain, "{table}");
+        assert!(line[column..].starts_with(version), "{table}");
+    }
+
+    // A device that is not connected    assert_eq!(listed(&server, "plain").unwrap()["client_updating"], false);
 
     // A device that is not connected cannot be asked.
     allows.down().unwrap();
