@@ -203,6 +203,14 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     for attribute in from_policy.filter(|name| !name.starts_with(SERVER_CAPABILITIES)) {
         capabilities.entry(attribute.clone()).or_default();
     }
+    let dns = DnsConfig::for_node(
+        config.magic_dns,
+        &config.base_domain,
+        (config.ipv4_prefix, config.ipv6_prefix),
+        &config.dns,
+        &tailnet.extra_records(),
+    )
+    .asked_by(&node, attributes.get(&id));
     Ok(Some(NetMap {
         node,
         user,
@@ -215,13 +223,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         routes: serving,
         own_routes,
         derp: tailnet.derp_map_in(&ctx).await?,
-        dns: DnsConfig::for_node(
-            config.magic_dns,
-            &config.base_domain,
-            (config.ipv4_prefix, config.ipv6_prefix),
-            &config.dns,
-            &tailnet.extra_records(),
-        ),
+        dns,
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,
         capabilities,

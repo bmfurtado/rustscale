@@ -517,7 +517,7 @@ tests = [
 id = "policy.node-attrs"
 area = "policy"
 source = "headscale"
-description = "Node attributes (`nodeAttrs`, `randomizeClientPort`), without `nextdns:` (#64), `https` (#107), `funnel` and `ipPool`"
+description = "Node attributes (`nodeAttrs`, `randomizeClientPort`), without `https` (#107), `funnel` and `ipPool`"
 status = "partial"
 tests = [
     "rustscale-policy::node_attributes_match_tailscale",
@@ -670,8 +670,7 @@ id = "dns.nameservers"
 area = "dns"
 source = "headscale"
 description = "Global and split nameservers"
-# Also `override_local_dns` and extra search domains. Not done: device
-# details appended to NextDNS URLs (#48).
+# Also `override_local_dns` and extra search domains.
 status = "partial"
 tests = [
     "rustscale-server::clients_ask_the_configured_nameservers_and_answer_extra_records",
@@ -681,6 +680,20 @@ tests = [
     "rustscale-server::nameservers_search_domains_and_records_are_read",
     "rustscale-server::dns_settings_clients_could_not_use_are_refused",
     "rustscale-core::nameservers_override_local_dns_or_stand_in_for_it",
+]
+
+[[feature]]
+id = "dns.nextdns"
+area = "dns"
+source = "headscale"
+description = "NextDNS: device details in the nameserver URL, `nextdns:<profile>` and `nextdns:no-device-info` node attributes"
+status = "implemented"
+tests = [
+    "rustscale-server::clients_ask_nextdns_as_the_policy_says_and_as_under_headscale",
+    "rustscale-server::nextdns_is_told_the_device_and_asked_the_profile_the_policy_names",
+    "rustscale-core::nextdns_is_told_which_device_asks_unless_the_policy_says_not_to",
+    "rustscale-core::a_nextdns_attribute_names_the_profile_a_node_asks",
+    "rustscale-policy::node_attributes_match_tailscale",
 ]
 
 [[feature]]
