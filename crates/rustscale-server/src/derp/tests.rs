@@ -117,10 +117,14 @@ impl Server {
                 .await
                 .unwrap(),
         };
-        let (auth_key, _) =
-            rustscale_auth_preauth::create_key(&**store, user.id, Default::default())
-                .await
-                .unwrap();
+        let (auth_key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let outcome = self
             .tailnet
             .register(RegisterInput {
