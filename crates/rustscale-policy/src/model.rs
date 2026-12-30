@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use ipnet::IpNet;
-use rustscale_types::{CapMap, PortRange};
+use rustscale_types::{CapMap, PortRange, Role};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -57,6 +57,9 @@ pub enum AutoGroup {
     SelfDevices,
     /// Every address, including ones outside the tailnet.
     DangerAll,
+    /// The untagged devices of the users holding a role:
+    /// `autogroup:admin` and the like, each exactly its own role.
+    Role(Role),
 }
 
 impl AutoGroup {
@@ -67,7 +70,10 @@ impl AutoGroup {
             "autogroup:tagged" => Self::Tagged,
             "autogroup:self" => Self::SelfDevices,
             "autogroup:danger-all" => Self::DangerAll,
-            other => return invalid(format!("unknown autogroup {other:?}")),
+            other => match role_autogroup(other) {
+                Some(role) => Self::Role(role),
+                None => return invalid(format!("unknown autogroup {other:?}")),
+            },
         })
     }
 
@@ -78,8 +84,24 @@ impl AutoGroup {
             Self::Tagged => "autogroup:tagged",
             Self::SelfDevices => "autogroup:self",
             Self::DangerAll => "autogroup:danger-all",
+            Self::Role(Role::Owner) => "autogroup:owner",
+            Self::Role(Role::Admin) => "autogroup:admin",
+            Self::Role(Role::NetworkAdmin) => "autogroup:network-admin",
+            Self::Role(Role::ItAdmin) => "autogroup:it-admin",
+            Self::Role(Role::BillingAdmin) => "autogroup:billing-admin",
+            Self::Role(Role::Auditor) => "autogroup:auditor",
+            Self::Role(Role::Member) => "autogroup:member",
         }
     }
+}
+
+/// The role an autogroup such as `autogroup:it-admin` stands for.
+/// `autogroup:member` is not one of them: it is every user.
+pub(crate) fn role_autogroup(text: &str) -> Option<Role> {
+    text.strip_prefix("autogroup:")?
+        .parse()
+        .ok()
+        .filter(|role| *role != Role::Member)
 }
 
 /// Something a rule can name as a source or destination.
@@ -514,7 +536,7 @@ impl Policy {
                 Alias::User(_)
                     | Alias::UserDomain(_)
                     | Alias::Group(_)
-                    | Alias::AutoGroup(AutoGroup::Member)
+                    | Alias::AutoGroup(AutoGroup::Member | AutoGroup::Role(_))
             )
         });
         if to_self && !sources_are_users {
@@ -638,7 +660,7 @@ impl Policy {
                     | Alias::UserDomain(_)
                     | Alias::Group(_)
                     | Alias::Wildcard
-                    | Alias::AutoGroup(AutoGroup::Member)
+                    | Alias::AutoGroup(AutoGroup::Member | AutoGroup::Role(_))
             )
         });
         if to_self && !sources_are_users {
@@ -1365,7 +1387,14 @@ mod tests {
             );
             assert_eq!(rejected(&acl), wrong, "{source}");
         }
-        for source in ["*", "alice@example.com", "group:dev", "autogroup:member"] {
+        for source in [
+            "*",
+            "alice@example.com",
+            "group:dev",
+            "autogroup:member",
+            "autogroup:admin",
+            "autogroup:it-admin",
+        ] {
             let acl =
                 format!(r#"{{"action":"accept","src":["{source}"],"dst":["autogroup:self:*"]}}"#);
             assert!(policy(&acl).is_ok(), "{source}");
@@ -1654,6 +1683,10 @@ mod tests {
             "alice@",
             "group:dev",
             "autogroup:member",
+            // The holders of a role are users, as members are. Tailscale's
+            // captures hold no case of this either way.
+            "autogroup:admin",
+            "autogroup:owner",
             "user:*@example.com",
         ] {
             let grant = format!(r#"{{"src":["{src}"],"dst":["autogroup:self"],"ip":["*"]}}"#);

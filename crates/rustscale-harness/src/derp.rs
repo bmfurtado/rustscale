@@ -1,10 +1,10 @@
-//! A DERP relay and STUN server for tests of rustscale, which has no
-//! relay of its own yet.
+//! Relays for tests.
 //!
-//! This is the embedded relay of a Headscale container used purely as a
-//! relay: no client registers with that Headscale.
-//!
-//! TODO(#12): use rustscale's embedded relay instead.
+//! [`EmbeddedRelay`] turns on the relay and STUN server of the rustscale
+//! under test, which is what most tests use. [`DerpRelay`] is a relay
+//! that is not rustscale's: the embedded relay of a Headscale container
+//! no client registers with, for tests of relays rustscale only
+//! announces, such as a DERP map fetched from a URL.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -17,6 +17,54 @@ use crate::headscale::{DEFAULT_IMAGE, config, wait_ready};
 
 /// Region id the relay is announced under.
 pub const REGION_ID: u32 = 900;
+
+/// The relay and STUN server inside the rustscale under test, announced
+/// to clients as region 999 with the code `test`. Clients reach the
+/// relay at the server's own address and STUN on a UDP port of the host.
+#[derive(Debug)]
+pub struct EmbeddedRelay {
+    stun_port: u16,
+    key_dir: tempfile::TempDir,
+}
+
+impl EmbeddedRelay {
+    /// Region id of rustscale's own relay unless the config changes it.
+    pub const REGION_ID: u32 = 999;
+    /// Region code [`rustscale_config`](Self::rustscale_config) sets,
+    /// which clients show as their relay.
+    pub const REGION_CODE: &'static str = "test";
+
+    /// Pick a free UDP port for STUN and a place for the relay's key.
+    pub fn new() -> anyhow::Result<Self> {
+        let stun_port = std::net::UdpSocket::bind("0.0.0.0:0")?.local_addr()?.port();
+        Ok(Self {
+            stun_port,
+            key_dir: tempfile::tempdir()?,
+        })
+    }
+
+    /// The `[derp]` config that makes rustscale run its relay, as the
+    /// only relay it announces.
+    pub fn rustscale_config(&self) -> String {
+        format!(
+            "[derp]\n\
+             urls = []\n\
+             [derp.server]\n\
+             enabled = true\n\
+             region_code = \"{}\"\n\
+             stun_listen_addr = \"0.0.0.0:{}\"\n\
+             private_key_path = {:?}\n",
+            Self::REGION_CODE,
+            self.stun_port,
+            self.key_dir.path().join("derp.key"),
+        )
+    }
+
+    /// The UDP port the STUN server listens on.
+    pub fn stun_port(&self) -> u16 {
+        self.stun_port
+    }
+}
 
 #[derive(Debug)]
 pub struct DerpRelay {

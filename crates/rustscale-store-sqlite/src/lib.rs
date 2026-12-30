@@ -31,8 +31,8 @@ use rustscale_plugin_api::{
     LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
 };
 use rustscale_types::{
-    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User,
-    UserId, UserProfile,
+    Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role,
+    User, UserId, UserProfile,
 };
 
 const PLUGIN: &str = "sqlite";
@@ -284,7 +284,7 @@ fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
     .map_err(backend)
 }
 
-const USER_COLUMNS: &str = "id, name, issuer, subject, display_name, email, profile_pic_url";
+const USER_COLUMNS: &str = "id, name, issuer, subject, display_name, email, profile_pic_url, role";
 
 fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
@@ -298,12 +298,22 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
         display_name: row.get(4)?,
         email: row.get(5)?,
         profile_pic_url: row.get(6)?,
+        role: {
+            let role: String = row.get(7)?;
+            role.parse().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    7,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?
+        },
     })
 }
 
 const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, \
                             tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, \
-                            given_name, approved_routes";
+                            given_name, approved_routes, name_chosen, tags_given";
 
 /// A node row as SQLite returns it, before validation.
 struct RawNode {
@@ -323,6 +333,8 @@ struct RawNode {
     created_at: i64,
     key_expiry: Option<i64>,
     approved_routes: String,
+    name_chosen: bool,
+    tags_given: bool,
 }
 
 fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
@@ -343,6 +355,8 @@ fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
         key_expiry: row.get(13)?,
         given_name: row.get(14)?,
         approved_routes: row.get(15)?,
+        name_chosen: row.get(16)?,
+        tags_given: row.get(17)?,
     })
 }
 
@@ -379,6 +393,8 @@ impl RawNode {
             key_expiry: self.key_expiry.map(from_nanos),
             approved_routes: serde_json::from_str(&self.approved_routes)
                 .map_err(|e| corrupt("approved routes", e))?,
+            name_chosen: self.name_chosen,
+            tags_given: self.tags_given,
         })
     }
 }
@@ -460,8 +476,8 @@ fn node_fields(node: &Node) -> NewNode {
     }
 }
 
-const AUTH_KEY_COLUMNS: &str =
-    "id, prefix, secret_hash, user_id, reusable, ephemeral, used, tags, created_at, expires_at";
+const AUTH_KEY_COLUMNS: &str = "id, prefix, secret_hash, user_id, reusable, ephemeral, used, tags, created_at, expires_at, \
+     created_by";
 
 struct RawAuthKey {
     id: i64,
@@ -474,6 +490,7 @@ struct RawAuthKey {
     tags: String,
     created_at: i64,
     expires_at: Option<i64>,
+    created_by: Option<i64>,
 }
 
 fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
@@ -488,6 +505,7 @@ fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
         tags: row.get(7)?,
         created_at: row.get(8)?,
         expires_at: row.get(9)?,
+        created_by: row.get(10)?,
     })
 }
 
@@ -500,6 +518,10 @@ impl RawAuthKey {
             prefix: self.prefix,
             secret_hash: key32("key hash", self.secret_hash)?,
             user: UserId(self.user as u64),
+            created_by: match self.created_by {
+                Some(id) => Actor::User(UserId(id as u64)),
+                None => Actor::Admin,
+            },
             reusable: self.reusable,
             ephemeral: self.ephemeral,
             used: self.used,
@@ -652,6 +674,22 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()> {
+        self.with(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE users SET role = ?2 WHERE id = ?1",
+                    params![id.0 as i64, role.as_str()],
+                )
+                .map_err(backend)?;
+            match changed {
+                0 => Err(PluginError::NotFound(format!("user {}", id.0))),
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
     async fn rename_user(&self, id: UserId, name: &str) -> PluginResult<User> {
         let name = name.to_owned();
         self.with(move |conn| {
@@ -707,7 +745,8 @@ impl Store for SqliteStore {
                 .execute(
                     "DELETE FROM users WHERE id = ?1 \
                      AND NOT EXISTS (SELECT 1 FROM nodes WHERE user_id = ?1) \
-                     AND NOT EXISTS (SELECT 1 FROM auth_keys WHERE user_id = ?1)",
+                     AND NOT EXISTS (SELECT 1 FROM auth_keys \
+                                     WHERE user_id = ?1 OR created_by = ?1)",
                     [id.0 as i64],
                 )
                 .map_err(backend)?;
@@ -759,12 +798,6 @@ impl Store for SqliteStore {
                     return Err(name_taken(&new.given_name));
                 }
                 Err(e) if is_address_violation(&e) => return Err(address_taken()),
-                Err(e) if is_unique_violation(&e) => {
-                    return Err(PluginError::Conflict(format!(
-                        "{} already registered",
-                        new.machine_key
-                    )));
-                }
                 Err(e) => return Err(backend(e)),
             }
             let id = NodeId(tx.last_insert_rowid() as u64);
@@ -786,6 +819,8 @@ impl Store for SqliteStore {
                 created_at: new.created_at,
                 key_expiry: new.key_expiry,
                 approved_routes: new.approved_routes,
+                name_chosen: false,
+                tags_given: false,
             })
         })
         .await
@@ -798,7 +833,7 @@ impl Store for SqliteStore {
                 "UPDATE nodes SET user_id = ?1, hostname = ?2, machine_key = ?3, node_key = ?4, \
                  disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
                  ephemeral = ?11, created_at = ?12, key_expiry = ?13, given_name = ?14, \
-                 approved_routes = ?15 WHERE id = ?16",
+                 approved_routes = ?15, name_chosen = ?16, tags_given = ?17 WHERE id = ?18",
                 params![
                     c.user,
                     c.hostname,
@@ -815,6 +850,8 @@ impl Store for SqliteStore {
                     c.key_expiry,
                     c.given_name,
                     c.approved_routes,
+                    node.name_chosen,
+                    node.tags_given,
                     node.id.0 as i64
                 ],
             );
@@ -838,9 +875,9 @@ impl Store for SqliteStore {
             .await
     }
 
-    async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>> {
+    async fn nodes_by_machine_key(&self, key: &MachineKey) -> PluginResult<Vec<Node>> {
         let key = *key.as_bytes();
-        self.with(move |conn| Ok(query_nodes(conn, "WHERE machine_key = ?1", [key])?.pop()))
+        self.with(move |conn| query_nodes(conn, "WHERE machine_key = ?1", [key]))
             .await
     }
 
@@ -877,9 +914,17 @@ impl Store for SqliteStore {
             if !user_exists(&tx, new.user)? {
                 return Err(PluginError::NotFound(format!("user {}", new.user.0)));
             }
+            let created_by = match new.created_by {
+                Actor::Admin => None,
+                Actor::User(creator) if user_exists(&tx, creator)? => Some(creator.0 as i64),
+                Actor::User(creator) => {
+                    return Err(PluginError::NotFound(format!("user {}", creator.0)));
+                }
+            };
             let inserted = tx.execute(
                 "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used, \
-                 tags, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+                 tags, created_at, expires_at, created_by) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
                 params![
                     new.prefix,
                     new.secret_hash,
@@ -888,7 +933,8 @@ impl Store for SqliteStore {
                     new.ephemeral,
                     tags,
                     created_at,
-                    expires_at
+                    expires_at,
+                    created_by
                 ],
             );
             match inserted {
@@ -905,6 +951,7 @@ impl Store for SqliteStore {
                 prefix: new.prefix,
                 secret_hash: new.secret_hash,
                 user: new.user,
+                created_by: new.created_by,
                 reusable: new.reusable,
                 ephemeral: new.ephemeral,
                 used: false,

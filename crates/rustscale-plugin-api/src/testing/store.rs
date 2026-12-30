@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
-    AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, User, UserId,
-    UserProfile,
+    Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, ProviderIdentity, Role, User,
+    UserId, UserProfile,
 };
 
 use crate::{LocalProfile, NewAuthKey, NewNode, PluginError, Store};
@@ -39,6 +39,7 @@ pub fn new_key(user: UserId, prefix: &str) -> NewAuthKey {
         prefix: prefix.into(),
         secret_hash: [0; 32],
         user,
+        created_by: Actor::Admin,
         reusable: false,
         ephemeral: false,
         tags: BTreeSet::new(),
@@ -180,6 +181,17 @@ pub async fn users_are_renamed_and_deleted(store: &dyn Store) {
     assert_eq!(store.get_user(bob.id).await.unwrap(), Some(bob.clone()));
     assert_eq!(store.list_auth_keys().await.unwrap(), vec![key.clone()]);
     assert!(store.delete_auth_key(key.id).await.unwrap());
+    // Nor is the creator of a key that is for someone else.
+    let made = NewAuthKey {
+        created_by: Actor::User(bob.id),
+        ..new_key(alice.id, "made")
+    };
+    let made = store.create_auth_key(made).await.unwrap();
+    assert!(matches!(
+        store.delete_user(bob.id).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(store.delete_auth_key(made.id).await.unwrap());
 
     assert!(store.delete_user(bob.id).await.unwrap());
     assert!(!store.delete_user(bob.id).await.unwrap());
@@ -292,6 +304,90 @@ pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
     assert_eq!(store.list_users().await.unwrap(), vec![again]);
 }
 
+pub async fn roles_are_set_by_hand_and_survive_logins(store: &dyn Store) {
+    let local = store.create_user("alice").await.unwrap();
+    let provider = store
+        .upsert_provider_user(profile("sub-1", "bob"))
+        .await
+        .unwrap();
+    assert_eq!((local.role, provider.role), (Role::Member, Role::Member));
+
+    for role in Role::ALL {
+        store.set_user_role(local.id, role).await.unwrap();
+        assert_eq!(store.get_user(local.id).await.unwrap().unwrap().role, role);
+    }
+    store
+        .set_user_role(provider.id, Role::NetworkAdmin)
+        .await
+        .unwrap();
+    // Logging in again refreshes the profile and leaves the role.
+    let again = store
+        .upsert_provider_user(profile("sub-1", "robert"))
+        .await
+        .unwrap();
+    assert_eq!((again.id, again.role), (provider.id, Role::NetworkAdmin));
+    assert_eq!(again.name, "robert");
+    let roles: Vec<Role> = store
+        .list_users()
+        .await
+        .unwrap()
+        .iter()
+        .map(|user| user.role)
+        .collect();
+    assert_eq!(roles, [Role::Member, Role::NetworkAdmin]);
+    let by_identity = store
+        .user_by_provider_identity(&identity("sub-1"))
+        .await
+        .unwrap();
+    assert_eq!(by_identity.unwrap().role, Role::NetworkAdmin);
+
+    assert!(matches!(
+        store.set_user_role(UserId(42), Role::Admin).await,
+        Err(PluginError::NotFound(_))
+    ));
+}
+
+pub async fn auth_keys_record_who_created_them(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let by_admin = store
+        .create_auth_key(new_key(alice.id, "aaa"))
+        .await
+        .unwrap();
+    assert_eq!(by_admin.created_by, Actor::Admin);
+    // Made by one user for another: the two are kept apart.
+    let by_bob = store
+        .create_auth_key(NewAuthKey {
+            created_by: Actor::User(bob.id),
+            ..new_key(alice.id, "bbb")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (by_bob.user, by_bob.created_by),
+        (alice.id, Actor::User(bob.id))
+    );
+    assert_eq!(
+        store.auth_key_by_prefix("bbb").await.unwrap(),
+        Some(by_bob.clone())
+    );
+    assert_eq!(
+        store.list_auth_keys().await.unwrap(),
+        vec![by_admin, by_bob]
+    );
+    // A creator has to exist.
+    assert!(matches!(
+        store
+            .create_auth_key(NewAuthKey {
+                created_by: Actor::User(UserId(42)),
+                ..new_key(alice.id, "ccc")
+            })
+            .await,
+        Err(PluginError::NotFound(_))
+    ));
+    assert_eq!(store.auth_key_by_prefix("ccc").await.unwrap(), None);
+}
+
 pub async fn names_shared_by_provider_users_are_ambiguous(store: &dyn Store) {
     let only = store
         .upsert_provider_user(profile("sub-1", "bob"))
@@ -337,10 +433,10 @@ pub async fn node_lifecycle(store: &dyn Store) {
     assert_eq!(node.id, NodeId(1));
 
     let by_machine = store
-        .node_by_machine_key(&MachineKey::from_bytes([1; 32]))
+        .nodes_by_machine_key(&MachineKey::from_bytes([1; 32]))
         .await
         .unwrap();
-    assert_eq!(by_machine.as_ref(), Some(&node));
+    assert_eq!(by_machine, vec![node.clone()]);
     let by_node_key = store
         .node_by_node_key(&NodeKey::from_bytes([1; 32]))
         .await
@@ -414,6 +510,8 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     assert_eq!(node.created_at, created_at);
     assert_eq!(node.key_expiry, full.key_expiry);
     assert!(node.ephemeral);
+    assert!(!node.name_chosen);
+    assert!(!node.tags_given);
     assert_eq!(store.get_node(node.id).await.unwrap(), Some(node.clone()));
     assert_eq!(store.list_nodes().await.unwrap(), vec![node.clone()]);
 
@@ -436,10 +534,24 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     let mut approved = cleared;
     approved.approved_routes = vec!["192.168.7.0/24".parse().unwrap()];
     store.update_node(approved.clone()).await.unwrap();
-    assert_eq!(store.get_node(approved.id).await.unwrap(), Some(approved));
+    assert_eq!(
+        store.get_node(approved.id).await.unwrap(),
+        Some(approved.clone())
+    );
+
+    // That an administrator chose the name, or gave the tags, is
+    // stored and taken back, each on its own.
+    let mut named = approved;
+    for (chosen, given) in [(true, false), (false, true), (false, false)] {
+        named.name_chosen = chosen;
+        named.tags_given = given;
+        store.update_node(named.clone()).await.unwrap();
+        assert_eq!(store.get_node(named.id).await.unwrap(), Some(named.clone()));
+        assert_eq!(store.list_nodes().await.unwrap(), vec![named.clone()]);
+    }
 }
 
-pub async fn node_creation_validates_user_and_machine_key(store: &dyn Store) {
+pub async fn node_creation_validates_user_and_name(store: &dyn Store) {
     assert!(matches!(
         store.create_node(new_node(UserId(42), 1)).await,
         Err(PluginError::NotFound(_))
@@ -451,6 +563,49 @@ pub async fn node_creation_validates_user_and_machine_key(store: &dyn Store) {
         Err(PluginError::Conflict(_))
     ));
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+/// A machine holds a node for each user who logged in on it: its key is
+/// shared by them, and looking it up gives all of them, oldest first.
+pub async fn a_machine_can_hold_several_nodes(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let machine = MachineKey::from_bytes([1; 32]);
+    let on_machine = |user: UserId, byte: u8| NewNode {
+        machine_key: machine,
+        ..new_node(user, byte)
+    };
+    let first = store.create_node(on_machine(alice.id, 1)).await.unwrap();
+    let second = store.create_node(on_machine(bob.id, 2)).await.unwrap();
+    let elsewhere = store.create_node(new_node(alice.id, 3)).await.unwrap();
+    assert_eq!(
+        store.nodes_by_machine_key(&machine).await.unwrap(),
+        vec![first.clone(), second.clone()]
+    );
+    assert_eq!(
+        store
+            .nodes_by_machine_key(&elsewhere.machine_key)
+            .await
+            .unwrap(),
+        vec![elsewhere]
+    );
+    let unknown = MachineKey::from_bytes([9; 32]);
+    assert!(
+        store
+            .nodes_by_machine_key(&unknown)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Each is found by its own node key, and removing one leaves the other.
+    let by_key = store.node_by_node_key(&second.node_key).await.unwrap();
+    assert_eq!(by_key, Some(second.clone()));
+    assert!(store.delete_node(first.id).await.unwrap());
+    assert_eq!(
+        store.nodes_by_machine_key(&machine).await.unwrap(),
+        vec![second]
+    );
 }
 
 /// An address reaches one node, so no two nodes may hold one at the same

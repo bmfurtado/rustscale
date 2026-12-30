@@ -7,26 +7,30 @@
 //!
 //! Run with: cargo test -p rustscale-server -- --ignored
 
+// The clients relay through the server's own relay.
+#![cfg(feature = "derp-server")]
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    Browser, DerpRelay, Dex, Headscale, Network, Page, RustscaleProcess, TailscaleNode, free_port,
-    require_docker,
+    Browser, Dex, EmbeddedRelay, Headscale, Network, Page, RustscaleProcess, TailscaleNode,
+    free_port, require_docker,
 };
 
 struct Setup {
     net: Network,
-    _relay: DerpRelay,
+    _relay: EmbeddedRelay,
     dex: Dex,
     server: RustscaleProcess,
 }
 
-/// A relay, Dex, and a rustscale server that logs users in through it.
+/// Dex, and a rustscale server with its own relay that logs users in
+/// through Dex.
 /// `config` is extra server configuration; `oidc` extends `[oidc]`.
 fn setup(config: &str, oidc: &str) -> Setup {
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let port = free_port().unwrap();
     let callback = format!("http://host.docker.internal:{port}/oidc/callback");
     // rustscale runs on this machine, so Dex's issuer is a loopback URL.
@@ -160,6 +164,99 @@ fn oidc_login_registers_a_node_that_reaches_its_peers() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn groups_at_the_provider_give_roles_the_policy_follows() {
+    require_docker!();
+    let oidc = format!(
+        "scope = [\"openid\", \"profile\", \"email\", \"groups\"]\n\
+         role_groups = {{ admin = [\"{}\"] }}",
+        Dex::ALICE_GROUP
+    );
+    let s = setup("", &oidc);
+    s.server.create_user("ops").unwrap();
+    s.server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:web": []},
+                "acls": [
+                    {"action": "accept", "src": ["autogroup:admin"], "dst": ["tag:web:8080"]},
+                ],
+            }"#,
+        )
+        .unwrap();
+    let key = s
+        .server
+        .create_auth_key("ops", &["--tag", "tag:web"])
+        .unwrap();
+    let web = TailscaleNode::start(&s.net, "web").unwrap();
+    let up = web
+        .up(&s.server.login_server(), &key, Duration::from_secs(60))
+        .unwrap();
+    assert!(up.success, "{}", up.output);
+    let web_ip = web.ipv4().unwrap();
+    web.serve_greeting(8080, "open").unwrap();
+    let wait = Duration::from_secs(30);
+    let reach = |from: &TailscaleNode| from.read_greeting(&web_ip, 8080, Duration::from_secs(10));
+    let context = || format!("Server log:\n{}", s.server.logs());
+    let role_of = |email: &str| {
+        let users = s.server.users().unwrap();
+        let user = users.iter().find(|u| u["email"] == email);
+        user.unwrap_or_else(|| panic!("{users:?}"))["role"].clone()
+    };
+
+    // Alice is in the group that makes an admin, bob in none: her
+    // laptop reaches what the policy opens to admins, his does not.
+    let laptop = TailscaleNode::start(&s.net, "laptop").unwrap();
+    let phone = TailscaleNode::start(&s.net, "phone").unwrap();
+    s.log_in(&laptop, "alice@example.com");
+    s.log_in(&phone, "bob@example.com");
+    assert_eq!(role_of("alice@example.com"), "admin", "{}", context());
+    assert_eq!(role_of("bob@example.com"), "member", "{}", context());
+    laptop
+        .wait_for_peer_names(&["web"], wait)
+        .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+    assert_eq!(
+        reach(&laptop).unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        "open"
+    );
+    phone.wait_for_peer_names(&[], wait).unwrap();
+    assert!(reach(&phone).is_err());
+
+    // Roles set by hand last until the next login, which sets them
+    // from the groups again: bob's promotion and alice's demotion both
+    // end when each logs in on another device.
+    for (user, role) in [
+        ("alice@example.com", "member"),
+        ("bob@example.com", "admin"),
+    ] {
+        s.server
+            .admin(&["users", "set-role", user, role])
+            .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+    }
+    phone
+        .wait_for_peer_names(&["web"], wait)
+        .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+    laptop.wait_for_peer_names(&[], wait).unwrap();
+    let tablet = TailscaleNode::start(&s.net, "tablet").unwrap();
+    let watch = TailscaleNode::start(&s.net, "watch").unwrap();
+    s.log_in(&tablet, "alice@example.com");
+    s.log_in(&watch, "bob@example.com");
+    assert_eq!(role_of("alice@example.com"), "admin", "{}", context());
+    assert_eq!(role_of("bob@example.com"), "member", "{}", context());
+    // The devices that were already connected follow, without logging
+    // in again themselves.
+    laptop
+        .wait_for_peer_names(&["web"], wait)
+        .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+    phone.wait_for_peer_names(&[], wait).unwrap();
+    assert!(reach(&phone).is_err());
+    assert_eq!(
+        reach(&tablet).unwrap_or_else(|e| panic!("{e}\n{}", context())),
+        "open"
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn signing_in_is_not_enough_without_being_allowed_and_confirming() {
     require_docker!();
     let s = setup("", "allowed_users = [\"alice@example.com\"]");
@@ -282,7 +379,7 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
 fn without_a_provider_an_administrator_approves_the_login() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.create_user("alice").unwrap();
@@ -322,7 +419,7 @@ fn without_a_provider_an_administrator_approves_the_login() {
 fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = DerpRelay::start(&net).unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Nobody listens at the issuer.
     let oidc = |extra: &str| {

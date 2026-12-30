@@ -219,6 +219,7 @@ fn tailnet(capture: &Capture) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeMap<Str
             id: user.id,
             name: user.name.clone(),
             email: Some(user.email.clone()),
+            role: rustscale_types::Role::Member,
         })
         .collect();
     // Every capture was taken in the same tailnet of three users. Some
@@ -233,6 +234,7 @@ fn tailnet(capture: &Capture) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeMap<Str
                 id: 100 + id,
                 name: name.to_owned(),
                 email: Some(email.to_owned()),
+                role: rustscale_types::Role::Member,
             });
         }
     }

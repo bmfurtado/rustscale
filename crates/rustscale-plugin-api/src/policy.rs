@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustscale_types::{FilterRule, IpNet, Node, NodeId, User};
+use rustscale_types::{Actor, FilterRule, IpNet, Node, NodeId, User};
 
 use crate::{Ctx, PluginResult};
 
@@ -47,10 +47,18 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
     /// force untouched.
     fn set_policy(&self, ctx: &Ctx, text: Option<&str>) -> PluginResult<()>;
 
-    /// Whether a node may be given `tags` under the policy in force. A
-    /// tag the policy does not know gives
+    /// Whether `by` may give a node `tags` under the policy in force,
+    /// `users` being the users of the tailnet. A tag the policy does not
+    /// know, or one that is not `by`'s to hand out, gives
     /// [`PluginError::Invalid`](crate::PluginError::Invalid) naming it.
-    fn check_tags(&self, ctx: &Ctx, tags: &BTreeSet<String>) -> PluginResult<()>;
+    /// An engine with no notion of who owns a tag judges the tags alone.
+    fn check_tags(
+        &self,
+        ctx: &Ctx,
+        users: &[User],
+        by: Actor,
+        tags: &BTreeSet<String>,
+    ) -> PluginResult<()>;
 
     /// Packet-filter rules to send to `node`.
     fn filter_for(

@@ -85,10 +85,26 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   a key outlived by its tag registers nothing. The refused attempt does
   not use up a single-use key: it works again if the tag comes back. A
   registration is one transaction (see `0007-transactions.md`), so this
-  holds whenever the refusal comes. Tailscale also asks that
-  whoever creates the key owns the tag; rustscale has no such person yet,
-  since every key is made by the administrator, who may apply any tag
-  (#30). Without a policy nothing defines tags and none is refused.
+  holds whenever the refusal comes. Whoever creates the key must also
+  own the tag (see `0011-user-roles.md`). Without a policy nothing
+  defines tags and none is refused.
+- **An administrator can tag a node; the next login decides again.**
+  The maintainer decided on 2026-12-30 that this works as on
+  Tailscale's own service. `nodes tag` replaces a node's tags with a
+  set the policy defines. It cannot leave the node without tags, as the
+  admin console cannot. A login that renews the node afterwards (see
+  note 0015 for which node of a machine a login renews) makes it what
+  that login says: its user logging in without tags makes it the
+  user's node again, which is how tags are taken off. A device that
+  only comes back under the key it has is not logging in and keeps its
+  tags. Tagging does not touch the node's key expiry; that too is
+  settled at the next login. Until then the node still holds the login
+  it had, so logging out on the device ends it as before, whereas a
+  node that logged in with tags has no login to end. The node's
+  approved routes are judged anew, as at a login that changes its
+  tags: it keeps only those the policy approves for the new tags. A
+  machine has one tagged node at most, so a second node of the same
+  machine is not tagged.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
   `alice@example.com` matches a user with that name, and `alice@` matches
   the user `alice`. A name that fits no user, or more than one, matches no
@@ -190,6 +206,7 @@ nodes are a target.
 ## Not decided here
 
 - Tags a client asks for with `--advertise-tags` (#22). Tags come only
-  from pre-auth keys today, which an administrator creates.
+  from pre-auth keys and `nodes tag` today, both in an administrator's
+  hands.
 - Policy self-tests (#20), SSH rules (#21), subnet routes, exit nodes and
   auto-approval (#19).

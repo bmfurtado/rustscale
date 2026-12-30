@@ -33,13 +33,13 @@ mod tailscale;
 
 pub use browser::{Browser, Page};
 pub use certs::{IssuedCert, TestCa};
-pub use derp::{DerpMapServer, DerpRelay};
+pub use derp::{DerpMapServer, DerpRelay, EmbeddedRelay};
 pub use dex::Dex;
 pub use docker::{Container, Network, docker_available, unique_name};
 pub use headscale::{Headscale, HeadscaleSetup};
 pub use logsink::LogSink;
 pub use nameserver::Nameserver;
-pub use rustscale::{RustscaleProcess, free_port};
+pub use rustscale::{RustscaleProcess, free_port, http_get};
 pub use tailscale::{GreetingHost, TailscaleNode, UpOutcome, tailscale_version};
 
 /// Skip a test with a message when Docker is not reachable. Integration tests

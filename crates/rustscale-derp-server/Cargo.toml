@@ -1,0 +1,39 @@
+[package]
+name = "rustscale-derp-server"
+description = "A DERP relay and STUN server that rustscale can run itself"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+# CRC-32 for the fingerprint that ends a STUN request.
+crc32fast = "1"
+getrandom = "0.3"
+# NaCl's crypto_box, which seals the two handshake frames of DERP, is
+# X25519 with XSalsa20 and Poly1305. `crypto_box` itself has no release
+# that builds against the curve25519-dalek the workspace uses.
+poly1305 = "0.9"
+salsa20 = "0.11"
+rustscale-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+zeroize = "1"
+
+[features]
+# A minimal DERP client for tests of servers that embed the relay.
+test-client = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

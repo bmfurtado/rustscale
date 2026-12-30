@@ -3,8 +3,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
 use rustscale_types::{
-    AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User,
-    UserId, UserProfile,
+    Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role,
+    User, UserId, UserProfile,
 };
 
 use crate::{PluginResult, async_trait};
@@ -35,6 +35,7 @@ pub struct NewAuthKey {
     pub prefix: String,
     pub secret_hash: [u8; 32],
     pub user: UserId,
+    pub created_by: Actor,
     pub reusable: bool,
     pub ephemeral: bool,
     pub tags: BTreeSet<String>,
@@ -93,6 +94,10 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// matches an existing user by name or email.
     async fn upsert_provider_user(&self, profile: UserProfile) -> PluginResult<User>;
     async fn list_users(&self) -> PluginResult<Vec<User>>;
+    /// Give a user a role. A new user is a [`Role::Member`], and a login
+    /// never changes the role. Fails with
+    /// [`crate::PluginError::NotFound`] if there is no such user.
+    async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()>;
     /// Give a local user another name. Fails with
     /// [`crate::PluginError::NotFound`] if there is no such user, with
     /// [`crate::PluginError::Conflict`] if another local user has the
@@ -106,18 +111,21 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn set_user_profile(&self, id: UserId, profile: LocalProfile) -> PluginResult<User>;
     /// Returns whether a user was deleted. Fails with
     /// [`crate::PluginError::Conflict`] while a node or a pre-auth key
-    /// belongs to the user.
+    /// belongs to the user, or a pre-auth key was created by them.
     async fn delete_user(&self, id: UserId) -> PluginResult<bool>;
 
-    /// Fails with [`crate::PluginError::Conflict`] if the machine key is
-    /// already registered, or another node has the given name or one of
-    /// the addresses.
+    /// Fails with [`crate::PluginError::Conflict`] if another node has
+    /// the given name or one of the addresses. A machine may hold several
+    /// nodes, one for each user who logged in on it, so its key is not
+    /// unique among nodes; which of them a registration is for is the
+    /// core's to decide.
     async fn create_node(&self, node: NewNode) -> PluginResult<Node>;
     /// Fails with [`crate::PluginError::Conflict`] if another node has the
     /// given name or one of the addresses.
     async fn update_node(&self, node: Node) -> PluginResult<()>;
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>>;
-    async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>>;
+    /// Every node of the machine with this key, oldest first.
+    async fn nodes_by_machine_key(&self, key: &MachineKey) -> PluginResult<Vec<Node>>;
     async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>>;
     async fn list_nodes(&self) -> PluginResult<Vec<Node>>;
     /// Returns whether a node was deleted.

@@ -14,8 +14,8 @@ use rustscale_plugin_api::{
     LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
 };
 use rustscale_types::{
-    AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User, UserId,
-    UserProfile,
+    Actor, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role, User,
+    UserId, UserProfile,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -171,6 +171,7 @@ impl Store for MemoryStore {
             .values()
             .find(|u| u.provider.as_ref() == Some(&profile.identity))
             .map(|u| u.id);
+        let role = existing.map_or(Role::Member, |id| s.users[&id].role);
         let id = existing.unwrap_or_else(|| {
             s.next_user += 1;
             UserId(s.next_user)
@@ -182,6 +183,7 @@ impl Store for MemoryStore {
             display_name: profile.display_name,
             email: profile.email,
             profile_pic_url: profile.profile_pic_url,
+            role,
         };
         s.users.insert(id, user.clone());
         Ok(user)
@@ -189,6 +191,16 @@ impl Store for MemoryStore {
 
     async fn list_users(&self) -> PluginResult<Vec<User>> {
         Ok(self.lock().await.users.values().cloned().collect())
+    }
+
+    async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()> {
+        match self.lock().await.users.get_mut(&id) {
+            Some(user) => {
+                user.role = role;
+                Ok(())
+            }
+            None => Err(PluginError::NotFound(format!("user {}", id.0))),
+        }
     }
 
     async fn rename_user(&self, id: UserId, name: &str) -> PluginResult<User> {
@@ -227,7 +239,11 @@ impl Store for MemoryStore {
 
     async fn delete_user(&self, id: UserId) -> PluginResult<bool> {
         let mut s = self.lock().await;
-        if s.nodes.values().any(|n| n.user == id) || s.auth_keys.values().any(|k| k.user == id) {
+        if s.nodes.values().any(|n| n.user == id)
+            || s.auth_keys
+                .values()
+                .any(|k| k.user == id || k.created_by == Actor::User(id))
+        {
             return Err(PluginError::Conflict(format!(
                 "user {} still has nodes or pre-auth keys",
                 id.0
@@ -240,12 +256,6 @@ impl Store for MemoryStore {
         let mut s = self.lock().await;
         if !s.users.contains_key(&new.user) {
             return Err(PluginError::NotFound(format!("user {}", new.user.0)));
-        }
-        if s.nodes.values().any(|n| n.machine_key == new.machine_key) {
-            return Err(PluginError::Conflict(format!(
-                "{} already registered",
-                new.machine_key
-            )));
         }
         if s.nodes.values().any(|n| n.given_name == new.given_name) {
             return Err(name_taken(&new.given_name));
@@ -274,6 +284,8 @@ impl Store for MemoryStore {
             created_at: new.created_at,
             key_expiry: new.key_expiry,
             approved_routes: new.approved_routes,
+            name_chosen: false,
+            tags_given: false,
         };
         s.nodes.insert(node.id, node.clone());
         Ok(node)
@@ -302,14 +314,17 @@ impl Store for MemoryStore {
         Ok(self.lock().await.nodes.get(&id).cloned())
     }
 
-    async fn node_by_machine_key(&self, key: &MachineKey) -> PluginResult<Option<Node>> {
-        Ok(self
+    async fn nodes_by_machine_key(&self, key: &MachineKey) -> PluginResult<Vec<Node>> {
+        let mut nodes: Vec<Node> = self
             .lock()
             .await
             .nodes
             .values()
-            .find(|n| &n.machine_key == key)
-            .cloned())
+            .filter(|n| &n.machine_key == key)
+            .cloned()
+            .collect();
+        nodes.sort_by_key(|n| n.id);
+        Ok(nodes)
     }
 
     async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>> {
@@ -335,6 +350,11 @@ impl Store for MemoryStore {
         if !s.users.contains_key(&new.user) {
             return Err(PluginError::NotFound(format!("user {}", new.user.0)));
         }
+        if let Actor::User(creator) = new.created_by
+            && !s.users.contains_key(&creator)
+        {
+            return Err(PluginError::NotFound(format!("user {}", creator.0)));
+        }
         if s.auth_keys.values().any(|k| k.prefix == new.prefix) {
             return Err(PluginError::Conflict("auth key prefix exists".into()));
         }
@@ -344,6 +364,7 @@ impl Store for MemoryStore {
             prefix: new.prefix,
             secret_hash: new.secret_hash,
             user: new.user,
+            created_by: new.created_by,
             reusable: new.reusable,
             ephemeral: new.ephemeral,
             used: false,
@@ -496,6 +517,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn roles_are_set_by_hand_and_survive_logins() {
+        suite::roles_are_set_by_hand_and_survive_logins(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn auth_keys_record_who_created_them() {
+        suite::auth_keys_record_who_created_them(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
     async fn names_shared_by_provider_users_are_ambiguous() {
         suite::names_shared_by_provider_users_are_ambiguous(&MemoryStore::new()).await;
     }
@@ -516,8 +547,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn node_creation_validates_user_and_machine_key() {
-        suite::node_creation_validates_user_and_machine_key(&MemoryStore::new()).await;
+    async fn node_creation_validates_user_and_name() {
+        suite::node_creation_validates_user_and_name(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn a_machine_can_hold_several_nodes() {
+        suite::a_machine_can_hold_several_nodes(&MemoryStore::new()).await;
     }
 
     #[tokio::test]
