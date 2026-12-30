@@ -138,6 +138,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX nodes_by_given_name ON nodes(given_name);
     CREATE UNIQUE INDEX nodes_by_ipv4 ON nodes(ipv4) WHERE ipv4 IS NOT NULL;
     CREATE UNIQUE INDEX nodes_by_ipv6 ON nodes(ipv6) WHERE ipv6 IS NOT NULL;",
+    // 9: a role for every user, and for every key the user who created
+    // it. Null is the server's administrator, who made every key so far.
+    "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member';
+    ALTER TABLE auth_keys ADD COLUMN created_by INTEGER REFERENCES users(id);",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -343,6 +347,29 @@ mod tests {
         migrate(&mut conn, &MIGRATIONS[..4]).unwrap();
         migrate(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(version(&conn), None);
+    }
+
+    #[test]
+    fn users_and_keys_from_before_roles_are_members_and_the_administrators() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..8]).unwrap();
+        conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used, \
+             tags, created_at) VALUES ('abc', ?1, 1, 0, 0, 0, '[]', 0)",
+            [[0u8; 32]],
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let role: String = conn
+            .query_row("SELECT role FROM users", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(role, "member");
+        let creator: Option<i64> = conn
+            .query_row("SELECT created_by FROM auth_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(creator, None);
     }
 
     #[test]

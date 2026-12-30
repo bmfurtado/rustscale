@@ -14,6 +14,7 @@ pub use derp::{DerpMap, DerpNode, DerpRegion};
 pub use ipnet::IpNet;
 pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey};
 pub use node::{
-    AuthKey, AuthKeyId, Node, NodeId, ProviderIdentity, User, UserId, UserProfile, is_exit_route,
+    Actor, AuthKey, AuthKeyId, Node, NodeId, ProviderIdentity, Role, UnknownRole, User, UserId,
+    UserProfile, is_exit_route,
 };
 pub use policy::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange};

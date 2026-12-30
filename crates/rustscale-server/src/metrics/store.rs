@@ -10,7 +10,7 @@ use rustscale_plugin_api::{
     LocalProfile, NewAuthKey, NewNode, PluginResult, Store, Transaction, async_trait,
 };
 use rustscale_types::{
-    AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User, UserId,
+    AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role, User, UserId,
     UserProfile,
 };
 
@@ -143,6 +143,7 @@ timed_store! {
     user_by_provider_identity(identity: &ProviderIdentity) -> Option<User>;
     upsert_provider_user(profile: UserProfile) -> User;
     list_users() -> Vec<User>;
+    set_user_role(id: UserId, role: Role) -> ();
     set_user_profile(id: UserId, profile: LocalProfile) -> User;
     rename_user(id: UserId, name: &str) -> User;
     delete_user(id: UserId) -> bool;
@@ -222,6 +223,8 @@ mod tests {
         suite::versions_follow_their_transaction(&*store().0).await;
         suite::users_get_sequential_ids_and_unique_names(&*store().0).await;
         suite::users_are_renamed_and_deleted(&*store().0).await;
+        suite::roles_are_set_by_hand_and_survive_logins(&*store().0).await;
+        suite::auth_keys_record_who_created_them(&*store().0).await;
         suite::local_users_are_given_a_profile(&*store().0).await;
         suite::provider_users_are_matched_only_by_issuer_and_subject(&*store().0).await;
         suite::provider_user_profile_is_refreshed_on_login(&*store().0).await;
