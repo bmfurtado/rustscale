@@ -1360,8 +1360,8 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
     refused(&laptop, "root");
 }
 
-/// One policy, the same three clients on each server: who gets in as
-/// whom must not depend on which server handed out the rules.
+/// Check rules hold the same logins on each server, and the answer an
+/// administrator gives decides them the same way.
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn ssh_check_rules_hold_and_let_in_the_same_logins_as_on_headscale() {
@@ -1510,6 +1510,8 @@ fn ssh_check_rules_hold_and_let_in_the_same_logins_as_on_headscale() {
     );
 }
 
+/// One policy, the same three clients on each server: who gets in as
+/// whom must not depend on which server handed out the rules.
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn ssh_rules_let_in_the_same_logins_as_on_headscale() {
