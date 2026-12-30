@@ -503,6 +503,8 @@ tests = [
     "rustscale-server::a_single_use_key_survives_a_refusal_over_its_tag",
     "rustscale-server::keys_for_tags_the_policy_does_not_define_register_nothing",
     "rustscale-server::the_policy_decides_who_reaches_what",
+    "rustscale-server::a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale",
+    "rustscale-server::a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_files",
 ]
 
 [[feature]]
@@ -781,8 +783,15 @@ tests = [
 id = "server.taildrop"
 area = "server"
 source = "headscale"
-description = "Taildrop file sharing"
-status = "planned"
+description = "Taildrop file sharing between a user's untagged nodes, unless `taildrop.enabled` is off (docs/decisions/0013)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_node_sends_files_to_its_users_other_nodes_with_taildrop",
+    "rustscale-server::with_taildrop_turned_off_no_node_can_send_files",
+    "rustscale-server::taildrop_looks_the_same_to_clients_as_on_headscale",
+    "rustscale-server::a_node_is_given_the_file_sharing_capability_unless_taildrop_is_off",
+    "rustscale-server::a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_files",
+]
 
 [[feature]]
 id = "api.oauth-token"
