@@ -69,6 +69,10 @@ enum UsersCommand {
         /// How the user is shown to people, in place of the name.
         #[arg(short, long)]
         display_name: Option<String>,
+        /// The user's address, for people to read. A policy names a user
+        /// created here by name, not by this.
+        #[arg(short, long)]
+        email: Option<String>,
         /// Where clients fetch the user's picture.
         #[arg(short, long)]
         picture_url: Option<String>,
@@ -567,11 +571,13 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
         UsersCommand::Create {
             name,
             display_name,
+            email,
             picture_url,
         } => {
             let req = admin::CreateUser {
                 name,
                 display_name,
+                email,
                 picture_url,
             };
             let user: admin::User = client.post("/v1/users", &req).await?;

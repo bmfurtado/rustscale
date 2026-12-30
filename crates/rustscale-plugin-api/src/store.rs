@@ -48,6 +48,7 @@ pub struct NewAuthKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalProfile {
     pub display_name: Option<String>,
+    pub email: Option<String>,
     pub profile_pic_url: Option<String>,
 }
 
@@ -104,7 +105,7 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// name, and with [`crate::PluginError::Invalid`] for a user from an
     /// identity provider, whose name is the provider's to say.
     async fn rename_user(&self, id: UserId, name: &str) -> PluginResult<User>;
-    /// Replace a local user's display name and picture with
+    /// Replace a local user's display name, email and picture with
     /// `profile`, absent fields included. Fails like
     /// [`Store::rename_user`] for a missing user and for one from an
     /// identity provider.

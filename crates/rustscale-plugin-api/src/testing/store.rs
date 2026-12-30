@@ -72,6 +72,7 @@ pub async fn local_users_are_given_a_profile(store: &dyn Store) {
         .unwrap();
     let full = LocalProfile {
         display_name: Some("Alice Example".into()),
+        email: Some("alice@example.com".into()),
         profile_pic_url: Some("https://example.com/alice.png".into()),
     };
     let described = store
@@ -82,6 +83,7 @@ pub async fn local_users_are_given_a_profile(store: &dyn Store) {
         described,
         User {
             display_name: full.display_name.clone(),
+            email: full.email.clone(),
             profile_pic_url: full.profile_pic_url.clone(),
             ..alice.clone()
         }
@@ -89,18 +91,18 @@ pub async fn local_users_are_given_a_profile(store: &dyn Store) {
     assert_eq!(store.get_user(alice.id).await.unwrap(), Some(described));
     // The whole profile is replaced: what is left out is gone.
     let partial = LocalProfile {
-        display_name: Some("Al".into()),
+        email: Some("a@example.com".into()),
         ..LocalProfile::default()
     };
     let replaced = store.set_user_profile(alice.id, partial).await.unwrap();
     assert_eq!(
         replaced,
         User {
-            display_name: Some("Al".into()),
+            email: Some("a@example.com".into()),
             ..alice.clone()
         }
     );
-    // Two local users may be described alike.
+    // Two local users may be given one address.
     store.set_user_profile(bob.id, full.clone()).await.unwrap();
     store
         .set_user_profile(alice.id, full.clone())

@@ -720,10 +720,15 @@ impl Store for SqliteStore {
         self.with(move |conn| {
             let updated = conn.query_row(
                 &format!(
-                    "UPDATE users SET display_name = ?2, profile_pic_url = ?3 \
+                    "UPDATE users SET display_name = ?2, email = ?3, profile_pic_url = ?4 \
                      WHERE id = ?1 AND issuer IS NULL RETURNING {USER_COLUMNS}"
                 ),
-                params![id.0 as i64, profile.display_name, profile.profile_pic_url],
+                params![
+                    id.0 as i64,
+                    profile.display_name,
+                    profile.email,
+                    profile.profile_pic_url
+                ],
                 user_from,
             );
             match updated.optional().map_err(backend)? {
