@@ -37,7 +37,8 @@ pub use pending::PendingRegistration;
 use pending::{Pending, Wait};
 use ssh_check::SshChecks;
 pub use ssh_check::{
-    DEFAULT_CHECK_PERIOD, PendingSshCheck, SshCheckAnswer, SshCheckRefusal, SshConnection,
+    DEFAULT_CHECK_PERIOD, PendingSshCheck, SshCheckAnswer, SshCheckDecision, SshCheckRefusal,
+    SshConnection,
 };
 
 /// The plugins a running server uses, chosen from config at startup.

@@ -1,4 +1,5 @@
-//! The pages a user's browser visits to log a device in.
+//! The pages a user's browser visits to log a device in, or to confirm
+//! an SSH connection.
 //!
 //! `tailscale up` prints `<server_url>/register/<id>`. With an identity
 //! provider configured, that page sends the browser to the provider; the
@@ -12,6 +13,11 @@
 //! The confirmation step exists because the person who logs in may not
 //! be the person who ran `tailscale up`: an attacker can send someone a
 //! login link for the attacker's own device.
+//!
+//! The same steps answer an SSH connection held under a `check` rule,
+//! from `<server_url>/ssh/check/<id>`: sign in, then confirm the
+//! connection. Here the link may come from someone using a device of the
+//! person's own.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -23,8 +29,10 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Form, Router};
-use rustscale_core::{Approval, CoreError, PendingRegistration};
-use rustscale_plugin_api::{Identity, LoginCallback, LoginOutcome, RegistrationId};
+use rustscale_core::{Approval, CoreError, PendingRegistration, PendingSshCheck, SshCheckDecision};
+use rustscale_plugin_api::{
+    Identity, InteractiveAuth, LoginCallback, LoginOutcome, RegistrationId,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -49,6 +57,12 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/register/{id}", get(start))
         .route("/ssh/check/{id}", get(ssh_check))
+        .route(
+            "/ssh/check/{id}/confirm",
+            get(ssh_check_confirm_page)
+                .post(ssh_check_confirm)
+                .layer(DefaultBodyLimit::max(MAX_FORM_BYTES)),
+        )
         .route(CALLBACK_PATH, get(callback))
         .route(
             "/register/{id}/confirm",
@@ -277,11 +291,84 @@ async fn start(State(state): State<AppState>, Path(id): Path<String>) -> Respons
         );
         return page(StatusCode::OK, "Device registration", &body);
     };
-    match provider.begin(&state.tailnet.ctx(), &id).await {
+    begin_login(&state, provider.as_ref(), &id).await
+}
+
+fn ssh_check_gone() -> Response {
+    message(
+        StatusCode::NOT_FOUND,
+        "Link expired",
+        "This link is no longer valid. Connect again to get a new one.",
+    )
+}
+
+fn ssh_check_details(check: &PendingSshCheck) -> String {
+    format!(
+        "<dl><dt>From</dt><dd>{}</dd><dt>To</dt><dd>{}</dd><dt>Logging in as</dt><dd>{}</dd>\
+         <dt>Letting it in covers</dt><dd>{}</dd></dl>",
+        escape(&check.source.given_name),
+        escape(&check.destination.given_name),
+        escape(&check.local_user),
+        escape(&crate::admin::approval_covers(check)),
+    )
+}
+
+/// The waiting SSH check `id` names, or the page to show instead.
+async fn pending_ssh_check(state: &AppState, id: &str) -> Result<PendingSshCheck, Response> {
+    let Some(id) = RegistrationId::parse(id) else {
+        return Err(ssh_check_gone());
+    };
+    match state.tailnet.pending_ssh_check(&id).await {
+        Ok(Some(check)) => Ok(check),
+        Ok(None) => Err(ssh_check_gone()),
+        Err(e) => {
+            tracing::error!(error = %e, "reading an SSH check failed");
+            Err(failed())
+        }
+    }
+}
+
+/// `GET /ssh/check/{id}`: where a device's SSH server sends the person
+/// whose connection it holds under a check rule.
+///
+/// A user who logs in through the identity provider is sent there to
+/// sign in again. A user the administrator created has nowhere to sign
+/// in, and is shown what to ask an administrator for.
+async fn ssh_check(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let check = match pending_ssh_check(&state, &id).await {
+        Ok(check) => check,
+        Err(page) => return page,
+    };
+    let provider = state
+        .tailnet
+        .plugins()
+        .interactive
+        .as_ref()
+        .filter(|_| check.user.provider.is_some());
+    let Some(provider) = provider else {
+        let body = format!(
+            "<p>An SSH connection is waiting for an administrator to confirm who is behind \
+             it:</p>{}<p>An administrator can let it in by running, on the server:</p>\
+             <p><code>rustscale ssh-checks approve {}</code></p>",
+            ssh_check_details(&check),
+            check.id,
+        );
+        return page(StatusCode::OK, "SSH connection check", &body);
+    };
+    begin_login(&state, provider.as_ref(), &check.id).await
+}
+
+/// Send the browser to the identity provider to sign in for `id`.
+async fn begin_login(
+    state: &AppState,
+    provider: &dyn InteractiveAuth,
+    id: &RegistrationId,
+) -> Response {
+    match provider.begin(&state.tailnet.ctx(), id).await {
         Ok(login) if is_token(&login.state) => with_cookie(
             redirect(StatusCode::FOUND, &login.url),
             &set_cookie(
-                &state,
+                state,
                 &login_cookie_name(&login.state),
                 &login.browser_secret,
                 CALLBACK_PATH,
@@ -300,42 +387,6 @@ async fn start(State(state): State<AppState>, Path(id): Path<String>) -> Respons
             failed()
         }
     }
-}
-
-/// `GET /ssh/check/{id}`: where a device's SSH server sends the person
-/// whose connection it holds under a check rule.
-// TODO(#49): let the person sign in at the identity provider here.
-async fn ssh_check(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let gone = || {
-        message(
-            StatusCode::NOT_FOUND,
-            "Link expired",
-            "This link is no longer valid. Connect again to get a new one.",
-        )
-    };
-    let Some(id) = RegistrationId::parse(&id) else {
-        return gone();
-    };
-    let check = match state.tailnet.pending_ssh_check(&id).await {
-        Ok(Some(check)) => check,
-        Ok(None) => return gone(),
-        Err(e) => {
-            tracing::error!(error = %e, "reading an SSH check failed");
-            return failed();
-        }
-    };
-    let body = format!(
-        "<p>An SSH connection is waiting for an administrator to confirm who is behind it:</p>\
-         <dl><dt>From</dt><dd>{}</dd><dt>To</dt><dd>{}</dd><dt>Logging in as</dt><dd>{}</dd></dl>\
-         <p>An administrator can let it in by running, on the server:</p>\
-         <p><code>rustscale ssh-checks approve {id}</code></p>\
-         <p>An approval covers: {}.</p>",
-        escape(&check.source.given_name),
-        escape(&check.destination.given_name),
-        escape(&check.local_user),
-        escape(&crate::admin::approval_covers(&check)),
-    );
-    page(StatusCode::OK, "SSH connection check", &body)
 }
 
 #[derive(Debug, Deserialize)]
@@ -387,9 +438,16 @@ async fn callback(
             return with_cookie(failed(), &spent_cookie);
         }
     };
-    if state.tailnet.pending_registration(&id).is_none() {
-        return with_cookie(expired(), &spent_cookie);
-    }
+    // The login was for a device asking to join, or for an SSH
+    // connection waiting for a check.
+    let confirm_path = if state.tailnet.pending_registration(&id).is_some() {
+        format!("/register/{id}/confirm")
+    } else {
+        match pending_ssh_check(&state, id.as_str()).await {
+            Ok(_) => format!("/ssh/check/{id}/confirm"),
+            Err(_) => return with_cookie(expired(), &spent_cookie),
+        }
+    };
     let (Some(cookie_value), Some(csrf)) = (random_token(), random_token()) else {
         return with_cookie(failed(), &spent_cookie);
     };
@@ -419,7 +477,6 @@ async fn callback(
     }
     // 303 so the browser fetches the confirmation page with a fresh GET
     // and the URL carrying the authorization code is not kept around.
-    let confirm_path = format!("/register/{id}/confirm");
     let response = redirect(StatusCode::SEE_OTHER, &confirm_path);
     let response = with_cookie(response, &spent_cookie);
     with_cookie(
@@ -538,6 +595,136 @@ async fn confirm(
         Err(CoreError::NoSuchRegistration) => expired(),
         Err(e) => {
             tracing::error!(error = %e, "completing a registration failed");
+            failed()
+        }
+    };
+    with_cookie(response, &spent_cookie)
+}
+
+fn not_their_connection(account: &str) -> Response {
+    let body = format!(
+        "<p>You are signed in as <strong>{}</strong>, but this connection comes from a device \
+         that belongs to someone else. Only its owner can confirm it.</p>",
+        escape(account),
+    );
+    page(StatusCode::FORBIDDEN, "Not your connection", &body)
+}
+
+fn account_of(identity: &Identity) -> String {
+    let profile = &identity.profile;
+    profile
+        .email
+        .clone()
+        .unwrap_or_else(|| profile.name.clone())
+}
+
+/// `GET /ssh/check/{id}/confirm`: show the signed-in user the connection
+/// that waits for them.
+///
+/// As with a device that asks to join, signing in is not yet a yes: the
+/// link may have been sent by someone who opened the connection from a
+/// device of this user's that they got hold of, hoping for exactly this
+/// sign-in.
+async fn ssh_check_confirm_page(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let check = match pending_ssh_check(&state, &id).await {
+        Ok(check) => check,
+        Err(page) => return page,
+    };
+    let (csrf, identity) = {
+        let confirmations = state.logins.lock();
+        match confirmations.get(&check.id) {
+            Some(c) if holds_confirmation(c, &headers, &check.id) => {
+                (c.csrf.clone(), c.identity.clone())
+            }
+            _ => return ssh_check_gone(),
+        }
+    };
+    if check.user.provider.as_ref() != Some(&identity.profile.identity) {
+        return not_their_connection(&account_of(&identity));
+    }
+    let body = format!(
+        "<p>You are signed in as <strong>{}</strong>. An SSH connection from one of your \
+         devices is waiting for you to confirm that it is yours:</p>{}\
+         <p>Only let it in if you opened this connection yourself, just now. If someone sent \
+         you this link, refuse it.</p>\
+         <form method=\"post\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <button type=\"submit\" name=\"decision\" value=\"allow\">Let it in</button> \
+         <button type=\"submit\" name=\"decision\" value=\"refuse\">Refuse</button></form>",
+        escape(&account_of(&identity)),
+        ssh_check_details(&check),
+        escape(&csrf),
+    );
+    page(StatusCode::OK, "Is this your SSH connection?", &body)
+}
+
+#[derive(Debug, Deserialize)]
+struct SshCheckForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    decision: String,
+}
+
+/// `POST /ssh/check/{id}/confirm`: the user decided.
+async fn ssh_check_confirm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<SshCheckForm>,
+) -> Response {
+    let Some(id) = RegistrationId::parse(&id) else {
+        return ssh_check_gone();
+    };
+    let allow = match form.decision.as_str() {
+        "allow" => true,
+        "refuse" => false,
+        _ => return ssh_check_gone(),
+    };
+    let confirm_path = format!("/ssh/check/{id}/confirm");
+    let spent_cookie = clear_cookie(&state, &confirm_cookie_name(&id), &confirm_path);
+    let identity = {
+        let mut confirmations = state.logins.lock();
+        let authorised = confirmations
+            .get(&id)
+            .is_some_and(|c| holds_confirmation(c, &headers, &id) && same(&c.csrf, &form.csrf));
+        if !authorised {
+            return ssh_check_gone();
+        }
+        // Taken out, so the form cannot be submitted twice.
+        match confirmations.remove(&id) {
+            Some(confirmation) => confirmation.identity,
+            None => return ssh_check_gone(),
+        }
+    };
+    let decided = state
+        .tailnet
+        .decide_ssh_check_as(&id, &identity.profile.identity, allow)
+        .await;
+    let response = match decided {
+        Ok(SshCheckDecision::Decided) => {
+            tracing::info!(check = ?id, allow, "a user decided their SSH check");
+            if allow {
+                message(
+                    StatusCode::OK,
+                    "Connection confirmed",
+                    "The connection is let in. You can close this page.",
+                )
+            } else {
+                message(
+                    StatusCode::OK,
+                    "Connection refused",
+                    "The connection is turned away. You can close this page.",
+                )
+            }
+        }
+        Ok(SshCheckDecision::Gone) => ssh_check_gone(),
+        Ok(SshCheckDecision::NotTheirs) => not_their_connection(&account_of(&identity)),
+        Err(e) => {
+            tracing::error!(error = %e, "deciding an SSH check failed");
             failed()
         }
     };

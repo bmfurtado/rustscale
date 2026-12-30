@@ -126,15 +126,27 @@ when the connection was held.
   when that node goes to another user, logs in again or has its key
   expired, so that expiring a node's key also ends what its user
   vouched for from it.
-- **An administrator can vouch for the person.** `rustscale ssh-checks
-  list`, `approve` and `deny` decide the connections that wait; the
-  person connecting is shown a link to a page that says which command to
-  ask for. By approving, the administrator says that the user the
-  connecting node belongs to is the person at its keyboard, which they
-  have to find out some other way. This is the only way for users the
-  administrator created, who have no provider to sign in at. Signing
-  in at the login provider, as on Tailscale, is not built yet (#49);
-  until it is, an administrator answers for those users too.
+- **A user of the login provider signs in again**, as on Tailscale. The
+  link sends their browser to the provider and back to a page that
+  shows the connection: from which device, to which, as which local
+  user. Only there, with a button, do they let it in or refuse it.
+  Signing in alone decides nothing, for the reason a device that asks
+  to join is confirmed (`0005`): the link may come from someone who got
+  hold of one of their devices and hopes for exactly that sign-in. Only
+  the user the connecting node belongs to can decide; anyone else who
+  signs in is told that the connection is not theirs and is shown
+  nothing about it. The provider's own rules on who may log in apply as
+  for any login. The provider is not asked to make the person type
+  their password again: whether a session it already has with their
+  browser is enough is the provider's to say, as in Headscale, which
+  also has the person confirm on a page of its own.
+- **An administrator vouches for everyone else.** `rustscale ssh-checks
+  list`, `approve` and `deny` decide the connections that wait. A user
+  the administrator created has no provider to sign in at; their link
+  leads to a page that says which command to ask for. By approving, the
+  administrator says that the user the connecting node belongs to is
+  the person at its keyboard, which they have to find out some other
+  way. The commands work for provider users too.
 - **Proofs are kept in the store**, so that a restart does not make
   everyone prove themselves again. Tailscale's service remembers a
   person's sign-in in the same way; Headscale keeps proofs in memory. A

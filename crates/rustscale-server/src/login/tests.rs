@@ -9,14 +9,17 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use rustscale_core::{Plugins, RegisterInput, RegisterOutcome, Tailnet};
+use rustscale_core::{
+    Plugins, RegisterInput, RegisterOutcome, SshCheckAnswer, SshCheckRefusal, SshConnection,
+    Tailnet,
+};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{
     Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginStart, PluginResult,
     RegistrationId, async_trait,
 };
 use rustscale_store_memory::MemoryStore;
-use rustscale_types::{MachineKey, NodeKey, UserProfile};
+use rustscale_types::{MachineKey, NodeId, NodeKey, UserProfile};
 use tower::ServiceExt;
 
 use crate::{AppState, router};
@@ -95,6 +98,9 @@ struct Site {
 
 fn site(server_url: &str, provider: Option<StubProvider>) -> Site {
     let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));
+    plugins.policy = Some(Arc::new(rustscale_policy::AclPolicyEngine::with_default(
+        rustscale_policy::DefaultPolicy::AllowAll,
+    )));
     plugins.interactive = provider.map(|p| Arc::new(p) as Arc<dyn InteractiveAuth>);
     let state = AppState::new(
         Tailnet::new(plugins),
@@ -499,6 +505,246 @@ async fn oversized_confirmation_forms_are_rejected() {
     let res = site.send("POST", &path, &cookie, Some(&huge)).await;
     assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(site.nodes().await, 0);
+}
+
+fn identity(subject: &str) -> Identity {
+    Identity {
+        profile: UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", subject),
+            name: subject.into(),
+            display_name: None,
+            email: Some(format!("{subject}@example.com")),
+            profile_pic_url: None,
+        },
+        key_expiry: None,
+        role: None,
+    }
+}
+
+impl Site {
+    /// A node of the provider user `subject`, on machine `machine`.
+    async fn node_of(&self, machine: u8, hostname: &str, subject: &str) -> NodeId {
+        let id = self.device(machine, hostname).await;
+        let approval = rustscale_core::Approval::Login(identity(subject));
+        let (node, _) = self
+            .state
+            .tailnet
+            .complete_registration(&id, approval)
+            .await
+            .unwrap();
+        node.id
+    }
+
+    /// The device `to` holds a connection from `from` as `ops` and asks
+    /// about it, naming the sign-in it waits on if it has one.
+    async fn ask(
+        &self,
+        from: NodeId,
+        to: (u8, NodeId),
+        waiting_on: Option<&RegistrationId>,
+    ) -> SshCheckAnswer {
+        let connection = SshConnection {
+            source: from,
+            destination: to.1,
+            ssh_user: "ops".into(),
+            local_user: "ops".into(),
+        };
+        let machine = MachineKey::from_bytes([to.0; 32]);
+        self.state
+            .tailnet
+            .ssh_check(&machine, &connection, waiting_on)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn held(&self, from: NodeId, to: (u8, NodeId)) -> RegistrationId {
+        match self.ask(from, to, None).await {
+            SshCheckAnswer::SignIn(id) => id,
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+    }
+
+    /// Follow the link a held connection shows through the sign-in at the
+    /// provider, which says the person is alice. Returns the confirmation
+    /// path, its cookie and the page.
+    async fn sign_in_for(&self, id: &RegistrationId) -> (String, String, Page) {
+        let start = self.get(&format!("/ssh/check/{id}"), "").await;
+        assert_eq!(start.status, StatusCode::FOUND, "{}", start.body);
+        let state = start.location().rsplit('=').next().unwrap().to_owned();
+        let back = self
+            .get(
+                &format!("/oidc/callback?state={state}&code=c"),
+                &start.cookie(),
+            )
+            .await;
+        assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+        let path = back.location().to_owned();
+        assert_eq!(path, format!("/ssh/check/{id}/confirm"));
+        let cookie = back.cookie();
+        let page = self.get(&path, &cookie).await;
+        (path, cookie, page)
+    }
+}
+
+const CHECK_OWN_DEVICES: &str = r#"{"ssh": [{
+    "action": "check", "src": ["autogroup:member"], "dst": ["autogroup:self"],
+    "users": ["autogroup:nonroot"], "checkPeriod": "always",
+}]}"#;
+
+#[tokio::test]
+async fn signing_in_again_lets_a_held_ssh_connection_in() {
+    let site = site("https://ts.example.com", Some(StubProvider::default()));
+    let laptop = site.node_of(1, "laptop", "alice").await;
+    let desk = (2, site.node_of(2, "desk", "alice").await);
+    site.state
+        .tailnet
+        .set_policy(CHECK_OWN_DEVICES)
+        .await
+        .unwrap();
+
+    // The link sends alice to the provider and back to a page that
+    // shows her what is waiting.
+    let id = site.held(laptop, desk).await;
+    let (path, cookie, page) = site.sign_in_for(&id).await;
+    assert_eq!(page.status, StatusCode::OK);
+    for shown in ["alice@example.com", "laptop", "desk", "ops"] {
+        assert!(page.body.contains(shown), "{shown}: {}", page.body);
+    }
+    // Signing in decides nothing yet, and neither does someone who
+    // knows the link but is not in the browser that signed in.
+    assert!(
+        site.state
+            .tailnet
+            .pending_ssh_check(&id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(site.get(&path, "").await.status, StatusCode::NOT_FOUND);
+    let form = format!("csrf={}&decision=allow", page.csrf());
+    let stranger = site.send("POST", &path, "", Some(&form)).await;
+    assert_eq!(stranger.status, StatusCode::NOT_FOUND);
+    let forged = site
+        .send("POST", &path, &cookie, Some("csrf=0000&decision=allow"))
+        .await;
+    assert_eq!(forged.status, StatusCode::NOT_FOUND);
+    assert!(
+        site.state
+            .tailnet
+            .pending_ssh_check(&id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Her yes lets the connection in.
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert!(done.body.contains("let in"), "{}", done.body);
+    assert_eq!(
+        site.ask(laptop, desk, Some(&id)).await,
+        SshCheckAnswer::Accept
+    );
+    // The form cannot be sent twice.
+    let again = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+
+    // Her no turns the next one away.
+    let id = site.held(laptop, desk).await;
+    let (path, cookie, page) = site.sign_in_for(&id).await;
+    let form = format!("csrf={}&decision=refuse", page.csrf());
+    let done = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(
+        site.ask(laptop, desk, Some(&id)).await,
+        SshCheckAnswer::Refuse(SshCheckRefusal::Denied)
+    );
+}
+
+#[tokio::test]
+async fn only_the_owner_of_the_connecting_device_can_confirm_an_ssh_check() {
+    let site = site("https://ts.example.com", Some(StubProvider::default()));
+    let laptop = site.node_of(1, "laptop", "carol").await;
+    let desk = (2, site.node_of(2, "desk", "carol").await);
+    site.state
+        .tailnet
+        .set_policy(CHECK_OWN_DEVICES)
+        .await
+        .unwrap();
+
+    // The connection is carol's. Alice signs in for it.
+    let id = site.held(laptop, desk).await;
+    let (path, cookie, page) = site.sign_in_for(&id).await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    assert!(
+        page.body.contains("belongs to someone else"),
+        "{}",
+        page.body
+    );
+    // She is shown nothing about it and given no form to send.
+    for hidden in ["laptop", "desk", "csrf"] {
+        assert!(!page.body.contains(hidden), "{hidden}: {}", page.body);
+    }
+    // Sending one anyway changes nothing, whatever token it carries.
+    let csrf = {
+        let logins = site.state.logins.lock();
+        logins[&id].csrf.clone()
+    };
+    let form = format!("csrf={csrf}&decision=allow");
+    let sent = site.send("POST", &path, &cookie, Some(&form)).await;
+    assert_eq!(sent.status, StatusCode::FORBIDDEN, "{}", sent.body);
+    assert!(
+        site.state
+            .tailnet
+            .pending_ssh_check(&id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_user_without_a_provider_is_shown_what_to_ask_an_administrator() {
+    let site = site("https://ts.example.com", Some(StubProvider::default()));
+    let store = &site.state.tailnet.plugins().store;
+    let bob = store.create_user("bob").await.unwrap();
+    let mut nodes = Vec::new();
+    for (machine, name) in [(1, "laptop"), (2, "desk")] {
+        let id = site.device(machine, name).await;
+        let approval = rustscale_core::Approval::Admin(bob.id);
+        let (node, _) = site
+            .state
+            .tailnet
+            .complete_registration(&id, approval)
+            .await
+            .unwrap();
+        nodes.push(node.id);
+    }
+    site.state
+        .tailnet
+        .set_policy(CHECK_OWN_DEVICES)
+        .await
+        .unwrap();
+
+    let id = site.held(nodes[0], (2, nodes[1])).await;
+    let page = site.get(&format!("/ssh/check/{id}"), "").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body
+            .contains(&format!("rustscale ssh-checks approve {id}")),
+        "{}",
+        page.body
+    );
+    // A link that names nothing waiting shows nothing.
+    let unknown = "0".repeat(64);
+    for path in [
+        format!("/ssh/check/{unknown}"),
+        format!("/ssh/check/{unknown}/confirm"),
+        "/ssh/check/nonsense".to_owned(),
+    ] {
+        assert_eq!(site.get(&path, "").await.status, StatusCode::NOT_FOUND);
+    }
 }
 
 #[test]

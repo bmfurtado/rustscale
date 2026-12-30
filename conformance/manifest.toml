@@ -616,8 +616,8 @@ tests = [
 id = "policy.ssh_check"
 area = "policy"
 source = "headscale"
-description = "SSH check rules: a device holds a connection until the person behind it is vouched for (by an administrator; signing in at the login provider is not there yet)"
-status = "partial"
+description = "SSH check rules: a device holds a connection until the person behind it signs in again at the login provider, or an administrator vouches for them"
+status = "implemented"
 tests = [
     "rustscale-policy::a_compiled_check_rule_carries_the_period_the_policy_names",
     "rustscale-server::a_check_rule_holds_a_connection_until_someone_vouches_for_it",
@@ -630,6 +630,10 @@ tests = [
     "rustscale-server::admin_ssh_checks_list_approve_and_deny",
     "rustscale-server::a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it",
     "rustscale-server::ssh_check_rules_hold_and_let_in_the_same_logins_as_on_headscale",
+    "rustscale-server::signing_in_again_lets_a_held_ssh_connection_in",
+    "rustscale-server::only_the_owner_of_the_connecting_device_can_confirm_an_ssh_check",
+    "rustscale-server::a_user_without_a_provider_is_shown_what_to_ask_an_administrator",
+    "rustscale-server::an_ssh_check_is_answered_by_signing_in_again_as_the_devices_owner",
 ]
 
 [[feature]]

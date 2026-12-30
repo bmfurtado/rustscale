@@ -15,10 +15,9 @@ device posture checks.
 > Tailscale SSH, and nodes resolve each other by name (MagicDNS) and can
 > be given nameservers, split DNS and extra records. Nodes relay through
 > Tailscale's public DERP relays unless you configure your own or turn on
-> the relay and STUN server built into rustscale. An SSH `check` rule is
-> answered by an administrator for now, not yet by signing in again. Not
-> ready for real use; see
-> [`conformance/manifest.toml`](conformance/manifest.toml) for what works.
+> the relay and STUN server built into rustscale. Not ready for real use;
+> see [`conformance/manifest.toml`](conformance/manifest.toml) for what
+> works.
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 
@@ -65,10 +64,12 @@ client prints a login URL; after signing in at the provider you confirm
 the device and it joins. Without `[oidc]`, the page behind that URL shows
 a `rustscale nodes register` command for an administrator to run.
 
-An `ssh` rule with `"action": "check"` holds a connection until someone
-vouches for the person connecting. They are shown a link; the page behind
-it names the `rustscale ssh-checks approve` command for an administrator
-to run, and `rustscale ssh-checks list` shows the connections waiting.
+An `ssh` rule with `"action": "check"` holds a connection until the
+person connecting has shown that it is them. They are shown a link. With
+`[oidc]`, it has them sign in at the provider again and confirm the
+connection. For a user the administrator created, the page behind it
+names the `rustscale ssh-checks approve` command for an administrator to
+run; `rustscale ssh-checks list` shows the connections waiting.
 
 With `metrics_listen_addr` set, the server serves Prometheus metrics at
 `/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists
