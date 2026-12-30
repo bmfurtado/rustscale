@@ -28,7 +28,7 @@ equivalent. Five layers check this.
    Kubernetes operator from its Helm chart into a kind cluster, with
    rustscale as its control server, and reaches a Service it exposes
    from a client on the tailnet (needs `kind`, `kubectl` and `helm`).
-   Not done yet: checks against Tailscale's OpenAPI schema, and the
+   Not done yet (#8): checks against Tailscale's OpenAPI schema, and the
    Terraform provider's acceptance tests.
 4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
    CLI command, config key and endpoint. `cargo xtask conformance` fails if a
