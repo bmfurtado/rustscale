@@ -559,6 +559,7 @@ async fn map(
             disco_key,
             std::mem::take(&mut req.endpoints),
             req.hostinfo.take(),
+            req.version,
         )
         .await
     {
@@ -974,6 +975,7 @@ fn dns_config(dns: &rustscale_core::DnsConfig) -> tailcfg::DnsConfig {
                 value: record.addr.to_string(),
             })
             .collect(),
+        exit_node_filtered_set: dns.exit_node_filtered.clone(),
     }
 }
 
@@ -1055,6 +1057,7 @@ fn ts_node(
         online,
         machine_authorized: true,
         expired: node.key_expiry.is_some_and(|t| t <= SystemTime::now()),
+        cap: node.cap_version.unwrap_or(0),
         cap_map: Default::default(),
     }
 }

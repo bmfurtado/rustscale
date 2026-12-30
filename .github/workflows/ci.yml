@@ -48,6 +48,31 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # Tailscale's Go API client, which the API tests call the server with.
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: crates/rustscale-harness/apiclient/go.mod
+          cache-dependency-path: crates/rustscale-harness/apiclient/go.sum
       - run: docker pull tailscale/tailscale:${{ matrix.tailscale }}
+      # The Kubernetes operator's test runs in the job below, with a
+      # cluster and a machine to itself.
       - name: Official clients against reference Headscale and against rustscale
-        run: cargo test -p rustscale-harness -p rustscale-server -- --ignored --test-threads=2
+        run: cargo test -p rustscale-harness -p rustscale-server -- --ignored --test-threads=2 --skip tailscales_kubernetes_operator
+
+  kubernetes:
+    name: kubernetes operator (tailscale ${{ matrix.tailscale }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tailscale: [stable, unstable]
+    env:
+      RUSTSCALE_TS_VERSION: ${{ matrix.tailscale }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # kind, kubectl and helm come with the runner's image.
+      - run: kind version && kubectl version --client && helm version
+      - name: Tailscale's Kubernetes operator in a kind cluster against rustscale
+        run: cargo test -p rustscale-server --test k8s_operator -- --ignored

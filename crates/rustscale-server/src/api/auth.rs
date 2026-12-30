@@ -1,0 +1,503 @@
+//! Who is calling the API, and what they may do.
+//!
+//! A program calls the API as an OAuth client: it trades its client
+//! secret for an access token that lasts an hour, and sends the token
+//! with each request. A client secret looks like
+//! `tskey-client-<client id>-<secret>` and a token like
+//! `tskey-api-<prefix>-<secret>`. The id and the prefix are public
+//! lookup parts; of each secret only a SHA-256 is stored, compared in
+//! constant time. The secrets are 256 random bits, so a fast hash is
+//! enough: there is nothing to brute-force that a slow hash would
+//! protect.
+
+use std::collections::BTreeSet;
+use std::time::{Duration, SystemTime};
+
+use axum::extract::FromRequestParts;
+use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
+use base64::Engine;
+use rustscale_plugin_api::{NewOAuthClient, PluginError, PluginResult, Store};
+use rustscale_types::{Actor, ApiToken, OAuthClient, OAuthClientId, Role, UserId};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use super::ApiError;
+use crate::AppState;
+
+/// How long an access token lasts. Tailscale's last as long, and there
+/// as here the time cannot be changed.
+pub const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
+
+const CLIENT_SECRET_PREFIX: &str = "tskey-client-";
+const TOKEN_PREFIX: &str = "tskey-api-";
+const CLIENT_ID_LEN: usize = 16;
+const TOKEN_PREFIX_LEN: usize = 16;
+
+/// The scopes a client can hold, by Tailscale's names: each names a
+/// part of the API, with `:read` for reading it only.
+pub const SCOPES: [&str; 6] = [
+    "all",
+    "all:read",
+    "auth_keys",
+    "auth_keys:read",
+    "devices:core",
+    "devices:core:read",
+];
+
+/// What a caller asks to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    ReadKeys,
+    WriteKeys,
+    ReadDevices,
+    WriteDevices,
+}
+
+impl Action {
+    fn is_read(self) -> bool {
+        matches!(self, Action::ReadKeys | Action::ReadDevices)
+    }
+
+    /// The scope that allows this and nothing else.
+    fn scope(self) -> &'static str {
+        match self {
+            Action::ReadKeys => "auth_keys:read",
+            Action::WriteKeys => "auth_keys",
+            Action::ReadDevices => "devices:core:read",
+            Action::WriteDevices => "devices:core",
+        }
+    }
+}
+
+/// Whether holding `held` allows what `wanted` allows: the same scope,
+/// its `:read` form, or anything under `all`.
+fn covers(held: &str, wanted: &str) -> bool {
+    held == wanted
+        || held == "all"
+        || (held == "all:read" && wanted.ends_with(":read"))
+        || wanted.strip_suffix(":read") == Some(held)
+}
+
+/// Who is calling the API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    /// A program, through an access token of an OAuth client. It may do
+    /// what the token's scopes say, and give the tags the token holds.
+    OAuthClient {
+        id: OAuthClientId,
+        scopes: BTreeSet<String>,
+        tags: BTreeSet<String>,
+    },
+    /// A person, who may do what their role allows.
+    User { id: UserId, role: Role },
+}
+
+impl Caller {
+    /// Whether the caller may do `action`: by its scopes for a client,
+    /// and for a person by their role, as on Tailscale. Keys are
+    /// managed by Owners, Admins, Network admins and IT admins, devices
+    /// by Owners, Admins and IT admins. Those and Billing admins and
+    /// Auditors read everything. Members administer nothing.
+    pub fn may(&self, action: Action) -> bool {
+        match self {
+            Caller::OAuthClient { scopes, .. } => {
+                scopes.iter().any(|held| covers(held, action.scope()))
+            }
+            Caller::User { role, .. } => match (role, action) {
+                (Role::Member, _) => false,
+                (_, action) if action.is_read() => true,
+                (Role::Owner | Role::Admin | Role::ItAdmin, _) => true,
+                (Role::NetworkAdmin, Action::WriteKeys) => true,
+                (Role::NetworkAdmin | Role::BillingAdmin | Role::Auditor, _) => false,
+            },
+        }
+    }
+
+    /// Whether the caller is an OAuth client whose scopes cover `scope`,
+    /// a scope by name.
+    pub fn holds_scope(&self, scope: &str) -> bool {
+        match self {
+            Caller::OAuthClient { scopes, .. } => {
+                SCOPES.contains(&scope) && scopes.iter().any(|held| covers(held, scope))
+            }
+            Caller::User { .. } => false,
+        }
+    }
+
+    /// The caller as the one asking for something to be done.
+    pub fn actor(&self) -> Actor {
+        match self {
+            Caller::OAuthClient { id, .. } => Actor::OAuthClient(*id),
+            Caller::User { id, .. } => Actor::User(*id),
+        }
+    }
+}
+
+fn hash(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+fn random_hex(bytes: usize) -> PluginResult<String> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).map_err(|e| PluginError::Backend {
+        plugin: "api",
+        source: e.to_string().into(),
+    })?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The public and the secret part of `text`, which starts with `prefix`
+/// and whose public part is `public_len` characters long.
+fn parts<'a>(text: &'a str, prefix: &str, public_len: usize) -> Option<(&'a str, &'a str)> {
+    let (public, secret) = text.strip_prefix(prefix)?.split_once('-')?;
+    (public.len() == public_len && !secret.is_empty()).then_some((public, secret))
+}
+
+/// Create an OAuth client. Returns its secret, which is shown once and
+/// never stored, and the stored record.
+///
+/// Fails with [`PluginError::Invalid`] for a scope this server does not
+/// serve, and for a client that could do nothing: one without scopes,
+/// or one that may create keys and holds no tag, since every key a
+/// client creates has to give tags.
+pub async fn create_client(
+    store: &dyn Store,
+    scopes: BTreeSet<String>,
+    tags: BTreeSet<String>,
+    description: String,
+) -> PluginResult<(String, OAuthClient)> {
+    if scopes.is_empty() {
+        return Err(PluginError::Invalid(format!(
+            "an OAuth client needs a scope: one of {}",
+            SCOPES.join(", ")
+        )));
+    }
+    if let Some(unknown) = scopes
+        .iter()
+        .find(|scope| !SCOPES.contains(&scope.as_str()))
+    {
+        return Err(PluginError::Invalid(format!(
+            "unknown scope {unknown:?}: expected one of {}",
+            SCOPES.join(", ")
+        )));
+    }
+    let creates_keys = scopes.iter().any(|held| covers(held, "auth_keys"));
+    if creates_keys && tags.is_empty() {
+        return Err(PluginError::Invalid(
+            "an OAuth client that may create keys needs a tag: every key it creates gives tags, \
+             and only those the client holds or that these own"
+                .into(),
+        ));
+    }
+    let client_id = random_hex(CLIENT_ID_LEN / 2)?;
+    let secret = random_hex(32)?;
+    let client = store
+        .create_oauth_client(NewOAuthClient {
+            client_id: client_id.clone(),
+            secret_hash: hash(&secret),
+            scopes,
+            tags,
+            description,
+            created_at: SystemTime::now(),
+        })
+        .await?;
+    Ok((
+        format!("{CLIENT_SECRET_PREFIX}{client_id}-{secret}"),
+        client,
+    ))
+}
+
+/// The client `secret` is the secret of, if it is one.
+pub async fn client_for_secret(
+    store: &dyn Store,
+    secret: &str,
+) -> PluginResult<Option<OAuthClient>> {
+    let Some((client_id, secret)) = parts(secret, CLIENT_SECRET_PREFIX, CLIENT_ID_LEN) else {
+        return Ok(None);
+    };
+    let client = store.oauth_client_by_client_id(client_id).await?;
+    Ok(client.filter(|client| bool::from(hash(secret).ct_eq(&client.secret_hash))))
+}
+
+/// An access token for `client` that carries `scopes` and `tags`, good
+/// for [`TOKEN_LIFETIME`] from `now`. Returns the token, which is
+/// handed out once and never stored. Tokens that have expired are
+/// cleared away on the way.
+pub async fn issue_token(
+    store: &dyn Store,
+    now: SystemTime,
+    client: OAuthClientId,
+    scopes: BTreeSet<String>,
+    tags: BTreeSet<String>,
+) -> PluginResult<String> {
+    store.delete_api_tokens_expired_by(now).await?;
+    let prefix = random_hex(TOKEN_PREFIX_LEN / 2)?;
+    let secret = random_hex(32)?;
+    store
+        .create_api_token(ApiToken {
+            prefix: prefix.clone(),
+            secret_hash: hash(&secret),
+            client,
+            scopes,
+            tags,
+            created_at: now,
+            expires_at: now + TOKEN_LIFETIME,
+        })
+        .await?;
+    Ok(format!("{TOKEN_PREFIX}{prefix}-{secret}"))
+}
+
+/// Who `token` speaks for at `now`: nobody if it is not a token, has
+/// expired, or its client is gone.
+pub async fn caller_for_token(
+    store: &dyn Store,
+    now: SystemTime,
+    token: &str,
+) -> PluginResult<Option<Caller>> {
+    let Some((prefix, secret)) = parts(token, TOKEN_PREFIX, TOKEN_PREFIX_LEN) else {
+        return Ok(None);
+    };
+    let Some(stored) = store.api_token_by_prefix(prefix).await? else {
+        return Ok(None);
+    };
+    if !bool::from(hash(secret).ct_eq(&stored.secret_hash)) || stored.expires_at <= now {
+        return Ok(None);
+    }
+    // Deleting a client deletes its tokens; this covers a store that
+    // was asked for the token while the client was going.
+    if store.get_oauth_client(stored.client).await?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Caller::OAuthClient {
+        id: stored.client,
+        scopes: stored.scopes,
+        tags: stored.tags,
+    }))
+}
+
+/// The user name and password of an `Authorization: Basic` header.
+pub(super) fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let (user, password) = text.split_once(':')?;
+    Some((user.to_owned(), password.to_owned()))
+}
+
+/// The access token a request carries: as a bearer token, or as the
+/// user name of basic authentication with an empty password, which is
+/// how Tailscale's own tools send an API key.
+fn presented_token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, rest) = value.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return Some(rest.trim().to_owned());
+    }
+    basic_credentials(headers).map(|(user, _)| user)
+}
+
+/// Every handler of the API takes the caller from here: a request
+/// without a valid access token gets no further.
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let unauthorized = || ApiError::new(StatusCode::UNAUTHORIZED, "API token invalid");
+        let token = presented_token(&parts.headers).ok_or_else(unauthorized)?;
+        let store = &state.tailnet.plugins().store;
+        caller_for_token(&**store, SystemTime::now(), &token)
+            .await?
+            .ok_or_else(unauthorized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustscale_store_memory::MemoryStore;
+
+    use super::*;
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    fn client(scopes: &[&str]) -> Caller {
+        Caller::OAuthClient {
+            id: OAuthClientId(1),
+            scopes: set(scopes),
+            tags: BTreeSet::new(),
+        }
+    }
+
+    const ACTIONS: [Action; 4] = [
+        Action::ReadKeys,
+        Action::WriteKeys,
+        Action::ReadDevices,
+        Action::WriteDevices,
+    ];
+
+    fn allowed(caller: &Caller) -> Vec<Action> {
+        ACTIONS.into_iter().filter(|a| caller.may(*a)).collect()
+    }
+
+    #[test]
+    fn a_client_may_do_what_its_scopes_say_and_no_more() {
+        use Action::*;
+        assert_eq!(allowed(&client(&[])), []);
+        assert_eq!(allowed(&client(&["all"])), ACTIONS);
+        assert_eq!(allowed(&client(&["all:read"])), [ReadKeys, ReadDevices]);
+        assert_eq!(allowed(&client(&["auth_keys"])), [ReadKeys, WriteKeys]);
+        assert_eq!(allowed(&client(&["auth_keys:read"])), [ReadKeys]);
+        assert_eq!(
+            allowed(&client(&["devices:core"])),
+            [ReadDevices, WriteDevices]
+        );
+        assert_eq!(allowed(&client(&["devices:core:read"])), [ReadDevices]);
+        assert_eq!(
+            allowed(&client(&["auth_keys", "devices:core:read"])),
+            [ReadKeys, WriteKeys, ReadDevices]
+        );
+        // A scope this server does not know allows nothing.
+        assert_eq!(allowed(&client(&["dns", "auth_keys:write", "ALL"])), []);
+    }
+
+    #[test]
+    fn a_person_may_do_what_their_role_allows() {
+        use Action::*;
+        let may = |role| {
+            allowed(&Caller::User {
+                id: UserId(1),
+                role,
+            })
+        };
+        assert_eq!(may(Role::Owner), ACTIONS);
+        assert_eq!(may(Role::Admin), ACTIONS);
+        assert_eq!(may(Role::ItAdmin), ACTIONS);
+        assert_eq!(may(Role::NetworkAdmin), [ReadKeys, WriteKeys, ReadDevices]);
+        assert_eq!(may(Role::BillingAdmin), [ReadKeys, ReadDevices]);
+        assert_eq!(may(Role::Auditor), [ReadKeys, ReadDevices]);
+        assert_eq!(may(Role::Member), []);
+    }
+
+    #[tokio::test]
+    async fn clients_that_could_do_nothing_are_not_created() {
+        let store = MemoryStore::new();
+        let create = async |scopes: &[&str], tags: &[&str]| {
+            create_client(&store, set(scopes), set(tags), String::new()).await
+        };
+        for (scopes, tags) in [
+            (&[][..], &["tag:ci"][..]),
+            (&["dns"], &["tag:ci"]),
+            (&["auth_keys", "nonsense"], &["tag:ci"]),
+            (&["auth_keys"], &[]),
+            (&["all"], &[]),
+        ] {
+            let refused = create(scopes, tags).await;
+            assert!(
+                matches!(refused, Err(PluginError::Invalid(_))),
+                "{scopes:?} {tags:?}: {refused:?}"
+            );
+        }
+        assert_eq!(store.list_oauth_clients().await.unwrap(), []);
+        // Reading keys, or managing devices, takes no tag.
+        create(&["auth_keys:read", "devices:core"], &[])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_secret_it_was_given_names_a_client() {
+        let store = MemoryStore::new();
+        let (secret, made) = create_client(&store, set(&["all"]), set(&["tag:a"]), "ci".into())
+            .await
+            .unwrap();
+        let (other_secret, other) =
+            create_client(&store, set(&["all:read"]), set(&[]), String::new())
+                .await
+                .unwrap();
+        assert!(secret.starts_with(&format!("tskey-client-{}-", made.client_id)));
+        // Neither the secret nor its hash's preimage is kept.
+        assert_ne!(made.secret_hash, [0; 32]);
+        let found = async |text: &str| client_for_secret(&store, text).await.unwrap();
+        assert_eq!(found(&secret).await, Some(made.clone()));
+        assert_eq!(found(&other_secret).await, Some(other.clone()));
+
+        let secret_part = secret.rsplit('-').next().unwrap();
+        let others_part = other_secret.rsplit('-').next().unwrap();
+        for wrong in [
+            String::new(),
+            made.client_id.clone(),
+            secret_part.to_owned(),
+            format!("tskey-client-{}-", made.client_id),
+            format!("tskey-client-{}-{others_part}", made.client_id),
+            format!("tskey-client-{}-{secret_part}", other.client_id),
+            format!("tskey-client-{}-{secret_part}0", made.client_id),
+            format!("tskey-api-{}-{secret_part}", made.client_id),
+            format!("tskey-client-{secret_part}"),
+            secret.to_uppercase(),
+        ] {
+            assert_eq!(found(&wrong).await, None, "{wrong}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_speaks_for_its_client_for_an_hour() {
+        let store = MemoryStore::new();
+        let (_, made) = create_client(&store, set(&["all"]), set(&["tag:a", "tag:b"]), "".into())
+            .await
+            .unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let token = issue_token(&store, now, made.id, set(&["auth_keys"]), set(&["tag:a"]))
+            .await
+            .unwrap();
+        assert!(token.starts_with("tskey-api-"));
+        let caller = async |at, text: &str| caller_for_token(&store, at, text).await.unwrap();
+        // It carries what it was issued with, not all its client holds.
+        let expected = Caller::OAuthClient {
+            id: made.id,
+            scopes: set(&["auth_keys"]),
+            tags: set(&["tag:a"]),
+        };
+        assert_eq!(caller(now, &token).await, Some(expected.clone()));
+        let last = now + TOKEN_LIFETIME - Duration::from_secs(1);
+        assert_eq!(caller(last, &token).await, Some(expected));
+        assert_eq!(caller(now + TOKEN_LIFETIME, &token).await, None);
+
+        let (prefix, secret) = parts(&token, TOKEN_PREFIX, TOKEN_PREFIX_LEN).unwrap();
+        for wrong in [
+            String::new(),
+            prefix.to_owned(),
+            secret.to_owned(),
+            format!("tskey-api-{prefix}-"),
+            format!("tskey-api-{prefix}-{secret}0"),
+            format!("tskey-api-{prefix}-{}", "0".repeat(64)),
+            format!("tskey-client-{prefix}-{secret}"),
+        ] {
+            assert_eq!(caller(now, &wrong).await, None, "{wrong}");
+        }
+        // The stored record holds no secret.
+        let stored = store.api_token_by_prefix(prefix).await.unwrap().unwrap();
+        assert_ne!(stored.secret_hash, [0; 32]);
+        assert!(!format!("{stored:?}").contains(secret));
+
+        // Issuing clears away tokens that have expired.
+        let later = now + TOKEN_LIFETIME;
+        let second = issue_token(&store, later, made.id, set(&["all"]), set(&[]))
+            .await
+            .unwrap();
+        assert_eq!(store.api_token_by_prefix(prefix).await.unwrap(), None);
+        assert!(caller(later, &second).await.is_some());
+
+        // A token ends with its client.
+        assert!(store.delete_oauth_client(made.id).await.unwrap());
+        assert_eq!(caller(later, &second).await, None);
+    }
+}

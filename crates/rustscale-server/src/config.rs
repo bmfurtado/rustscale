@@ -69,6 +69,10 @@ pub struct Config {
     pub logtail: Logtail,
     #[serde(default)]
     pub taildrop: Taildrop,
+    #[serde(default)]
+    pub auto_update: AutoUpdate,
+    #[serde(default)]
+    pub api: Api,
     /// How long one operation (a registration, a policy change, ...) may
     /// take before it is abandoned and undone, so that a stuck one
     /// cannot stall the others.
@@ -500,6 +504,14 @@ pub struct Logtail {
     pub enabled: bool,
 }
 
+/// Whether clients update themselves, where their user has not chosen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoUpdate {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 /// Taildrop: nodes send files to the other nodes of their user.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -509,6 +521,20 @@ pub struct Taildrop {
 }
 
 impl Default for Taildrop {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// The API under `/api/v2`, for programs written for Tailscale's.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Api {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for Api {
     fn default() -> Self {
         Self { enabled: true }
     }
@@ -1153,6 +1179,7 @@ mod tests {
         assert!(cfg.dns.magic_dns);
         assert!(!cfg.logtail.enabled);
         assert!(cfg.taildrop.enabled);
+        assert!(cfg.api.enabled);
         #[cfg(feature = "derp-url")]
         assert_eq!(
             cfg.derp.urls,
@@ -1470,6 +1497,25 @@ mod tests {
         )
         .unwrap();
         assert!(!cfg.taildrop.enabled);
+    }
+
+    #[test]
+    fn clients_can_be_told_to_update_themselves_by_default() {
+        let cfg = Config::from_toml("server_url = \"https://ts.example.com\"").unwrap();
+        assert!(!cfg.auto_update.enabled);
+        let cfg = Config::from_toml(
+            "server_url = \"https://ts.example.com\"\n[auto_update]\nenabled = true",
+        )
+        .unwrap();
+        assert!(cfg.auto_update.enabled);
+    }
+
+    #[test]
+    fn the_api_can_be_turned_off() {
+        let cfg =
+            Config::from_toml("server_url = \"https://ts.example.com\"\n[api]\nenabled = false")
+                .unwrap();
+        assert!(!cfg.api.enabled);
     }
 
     #[test]

@@ -3,8 +3,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
-    Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role,
-    User, UserId, UserProfile,
+    Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
+    OAuthClientId, ProviderIdentity, Role, User, UserId, UserProfile,
 };
 
 use crate::{PluginResult, async_trait};
@@ -43,6 +43,19 @@ pub struct NewAuthKey {
     pub tags: BTreeSet<String>,
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
+    /// See [`AuthKey::description`].
+    pub description: String,
+}
+
+/// Fields needed to create an OAuth client; the store assigns the id.
+#[derive(Debug, Clone)]
+pub struct NewOAuthClient {
+    pub client_id: String,
+    pub secret_hash: [u8; 32],
+    pub scopes: BTreeSet<String>,
+    pub tags: BTreeSet<String>,
+    pub description: String,
+    pub created_at: SystemTime,
 }
 
 /// What an administrator says about a local user besides the name.
@@ -162,8 +175,10 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn delete_node(&self, id: NodeId) -> PluginResult<bool>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the prefix is
-    /// taken, and with [`crate::PluginError::Invalid`] for a key with
-    /// neither a user nor tags.
+    /// taken, with [`crate::PluginError::Invalid`] for a key with
+    /// neither a user nor tags, and with
+    /// [`crate::PluginError::NotFound`] if its user or its creator does
+    /// not exist.
     async fn create_auth_key(&self, key: NewAuthKey) -> PluginResult<AuthKey>;
     async fn auth_key_by_prefix(&self, prefix: &str) -> PluginResult<Option<AuthKey>>;
     async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>>;
@@ -179,6 +194,28 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     ) -> PluginResult<bool>;
     /// Returns whether a key was deleted. Nodes registered with it stay.
     async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool>;
+
+    /// Fails with [`crate::PluginError::Conflict`] if the client id is
+    /// taken.
+    async fn create_oauth_client(&self, client: NewOAuthClient) -> PluginResult<OAuthClient>;
+    async fn get_oauth_client(&self, id: OAuthClientId) -> PluginResult<Option<OAuthClient>>;
+    /// The client that presents itself as `client_id`.
+    async fn oauth_client_by_client_id(&self, client_id: &str)
+    -> PluginResult<Option<OAuthClient>>;
+    async fn list_oauth_clients(&self) -> PluginResult<Vec<OAuthClient>>;
+    /// Returns whether a client was deleted. Its access tokens and the
+    /// pre-auth keys it created go with it, so that nothing it issued
+    /// outlives it. Nodes those keys registered stay.
+    async fn delete_oauth_client(&self, id: OAuthClientId) -> PluginResult<bool>;
+
+    /// Keep an access token. Fails with
+    /// [`crate::PluginError::NotFound`] if its client does not exist and
+    /// with [`crate::PluginError::Conflict`] if the prefix is taken.
+    async fn create_api_token(&self, token: ApiToken) -> PluginResult<()>;
+    async fn api_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<ApiToken>>;
+    /// Delete the access tokens that expired at or before `at`, and say
+    /// how many went.
+    async fn delete_api_tokens_expired_by(&self, at: SystemTime) -> PluginResult<u64>;
 
     /// The tailnet policy file as it was submitted, if one has been set.
     /// The store keeps the text verbatim, comments included, and does not

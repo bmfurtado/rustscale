@@ -325,6 +325,18 @@ tests = [
 ]
 
 [[feature]]
+id = "cli.oauth-clients"
+area = "api-v2"
+source = "rustscale"
+description = "`rustscale oauth-clients create|list|delete`: the credentials programs call the API v2 with (docs/decisions/0017)"
+status = "implemented"
+tests = [
+    "rustscale-server::admin_oauth_clients_create_list_and_delete",
+    "rustscale-server::clients_that_could_do_nothing_are_not_created",
+    "rustscale-server::tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device",
+]
+
+[[feature]]
 id = "cli.nodes.delete"
 area = "nodes"
 source = "headscale"
@@ -609,6 +621,7 @@ tests = [
     "rustscale-core::requested_tags_are_read_from_hostinfo_and_marked_when_not_kept_whole",
     "rustscale-core::a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part",
     "rustscale-core::asking_for_tags_a_key_already_gives_changes_nothing",
+    "rustscale-core::tags_a_key_may_give_replace_the_keys_own_when_asked_for",
     "rustscale-core::a_first_login_gives_tags_to_the_user_it_creates",
     "rustscale-server::a_user_who_logs_in_gives_the_tags_they_own_under_the_policy",
     "rustscale-core::a_login_asking_for_tags_leaves_other_users_nodes_alone",
@@ -1054,46 +1067,127 @@ tests = [
 ]
 
 [[feature]]
+id = "dns.exit-node-filter"
+area = "dns"
+source = "headscale"
+description = "With MagicDNS, `DNSConfig.ExitNodeFilteredSet` names the base domain, so an exit node looks up no name under it for the devices using it; reverse lookups stay open, as on Tailscale's service"
+status = "partial"
+tests = [
+    "rustscale-server::an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users",
+    "rustscale-server::map_stream_sends_self_then_peer_updates",
+]
+
+[[feature]]
+id = "protocol.node-cap-version"
+area = "protocol"
+source = "tailscale-client"
+description = "Each node's own client capability version in `Node.Cap`, as it last gave it in a map request, sent to peers whole or as a patch"
+status = "partial"
+tests = [
+    "rustscale-server::nodes_are_told_each_others_client_versions_and_who_administers",
+    "rustscale-server::an_open_stream_is_sent_only_what_changed",
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
+]
+
+[[feature]]
+id = "protocol.is-admin"
+area = "protocol"
+source = "tailscale-client"
+description = "The `is-admin` capability for the untagged devices of Owners, Admins, Network admins and IT admins"
+status = "partial"
+tests = [
+    "rustscale-server::nodes_are_told_each_others_client_versions_and_who_administers",
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
+]
+
+[[feature]]
+id = "server.auto-update-default"
+area = "server"
+source = "headscale"
+description = "The `default-auto-update` capability, from `auto_update.enabled`: what clients do about updating themselves where their user has not chosen"
+status = "partial"
+tests = [
+    "rustscale-server::a_node_is_given_the_file_sharing_capability_unless_taildrop_is_off",
+    "rustscale-server::clients_can_be_told_to_update_themselves_by_default",
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
+]
+
+[[feature]]
 id = "api.oauth-token"
 area = "api-v2"
 source = "tailscale-api"
-description = "OAuth client-credentials token (`POST /api/v2/oauth/token`)"
-status = "planned"
+description = "OAuth client-credentials token (`POST /api/v2/oauth/token`) for clients made with `rustscale oauth-clients create`, unless `api.enabled` is off (docs/decisions/0017)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_client_gets_a_token_for_its_secret_and_nothing_else",
+    "rustscale-server::a_token_can_carry_less_than_its_client_holds_and_never_more",
+    "rustscale-server::nothing_is_served_without_a_valid_token",
+    "rustscale-server::a_token_stops_working_after_an_hour_and_when_its_client_is_deleted",
+    "rustscale-server::each_scope_opens_its_part_of_the_api_and_no_other",
+    "rustscale-server::a_token_speaks_for_its_client_for_an_hour",
+    "rustscale-server::only_the_secret_it_was_given_names_a_client",
+    "rustscale-store-memory::oauth_clients_take_their_tokens_and_keys_with_them",
+    "rustscale-store-sqlite::oauth_clients_take_their_tokens_and_keys_with_them",
+    "rustscale-server::the_api_can_be_turned_off",
+    "rustscale-server::tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device",
+]
 
 [[feature]]
 id = "api.keys.create"
 area = "api-v2"
 source = "tailscale-api"
-description = "Create auth keys with tags (`POST /api/v2/tailnet/{tailnet}/keys`)"
-status = "planned"
+description = "Create, list, read and delete auth keys (`/api/v2/tailnet/{tailnet}/keys`); an OAuth client gives only its tags and those they own"
+status = "implemented"
+tests = [
+    "rustscale-server::a_client_creates_keys_for_its_tags_and_those_they_own",
+    "rustscale-server::a_clients_key_joins_nothing_once_the_policy_takes_its_tag_away",
+    "rustscale-server::the_tailnet_is_named_by_a_dash_or_the_base_domain",
+    "rustscale-policy::a_holder_of_tags_hands_out_those_and_the_tags_they_own",
+    "rustscale-server::tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device",
+]
 
 [[feature]]
 id = "api.devices.list"
 area = "api-v2"
 source = "tailscale-api"
-description = "List devices (`GET /api/v2/tailnet/{tailnet}/devices`)"
-status = "planned"
+description = "List and read devices (`GET /api/v2/tailnet/{tailnet}/devices`, `GET /api/v2/device/{id}`); `lastSeen` is not reported"
+status = "partial"
+tests = [
+    "rustscale-server::devices_are_listed_tagged_and_deleted",
+    "rustscale-server::tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device",
+]
 
 [[feature]]
 id = "api.device.delete"
 area = "api-v2"
 source = "tailscale-api"
 description = "Delete a device (`DELETE /api/v2/device/{id}`)"
-status = "planned"
+status = "implemented"
+tests = [
+    "rustscale-server::devices_are_listed_tagged_and_deleted",
+    "rustscale-server::tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device",
+]
 
 [[feature]]
 id = "api.device.tags"
 area = "api-v2"
 source = "tailscale-api"
 description = "Set device tags (`POST /api/v2/device/{id}/tags`)"
-status = "planned"
+status = "implemented"
+tests = [
+    "rustscale-server::devices_are_listed_tagged_and_deleted",
+    "rustscale-server::tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device",
+]
 
 [[feature]]
 id = "api.k8s-operator-e2e"
 area = "api-v2"
 source = "tailscale-api"
-description = "Official Kubernetes operator exposes a Service on the tailnet"
-status = "planned"
+description = "Tailscale's Kubernetes operator, installed from its Helm chart into a kind cluster, joins the tailnet, exposes a Service on it and deletes the proxy's device with the Service"
+status = "implemented"
+tests = [
+    "rustscale-server::tailscales_kubernetes_operator_exposes_a_service_on_the_tailnet",
+]
 
 [[feature]]
 id = "ext.web-ui"

@@ -26,7 +26,7 @@ use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
     PostureProvider, RegistrationId, RegistrationRequest, RequestId, RouterRoutes, StateCtx, Store,
-    TailnetView, Transaction, tags_not_permitted,
+    TagGiver, TailnetView, Transaction, tags_not_permitted,
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
@@ -107,6 +107,9 @@ pub struct CoreConfig {
     pub client_log_upload: bool,
     /// Whether nodes may send files to each other (Taildrop).
     pub taildrop: bool,
+    /// What a client takes for its own setting to update itself when its
+    /// user has chosen neither way.
+    pub auto_update: bool,
     /// How long an operation may take from its start to the point where
     /// it commits. One that takes longer is abandoned, which undoes what
     /// it wrote, so that a stuck operation cannot keep the store's
@@ -145,6 +148,7 @@ impl Default for CoreConfig {
             dns: DnsSettings::default(),
             client_log_upload: false,
             taildrop: true,
+            auto_update: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
             ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
         }
@@ -257,8 +261,9 @@ async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
 /// Tailscale's fast user switching, and at most one tagged node, which
 /// belongs to its tags whoever put it there. `by_login` says the grant
 /// comes from a user logging in, whose tags, if any, are ones the client
-/// asked for; otherwise it comes from a credential such as a pre-auth
-/// key, which an administrator made for that purpose:
+/// asked for, or from a user's credential without tags beside which the
+/// client asked for them; otherwise it comes from a credential such as
+/// a pre-auth key, which an administrator made for that purpose:
 ///
 /// - A login never touches another user's node. Without tags it renews
 ///   that user's node; failing that it takes back the tagged node, if
@@ -694,22 +699,6 @@ impl Tailnet {
             }
             Some(AuthDecision::NotHandled) | None => return Ok(Registered::NeedsLogin),
         };
-        // A credential says which tags its nodes get. A client that
-        // asks for some of those same tags beside it asks for nothing
-        // new, and gets what the credential gives. One that asks for
-        // any other tag is refused.
-        // TODO(#109): let tags the credential's own tags or user own
-        // replace the credential's, as Tailscale does.
-        let requested = pending::requested_tags(input.hostinfo.as_ref());
-        let beyond: BTreeSet<String> = requested.tags.difference(&grant.tags).cloned().collect();
-        if requested.cut || !beyond.is_empty() {
-            let refused_tags = if beyond.is_empty() {
-                &requested.tags
-            } else {
-                &beyond
-            };
-            return refused(invalid_reason(tags_not_permitted(refused_tags)));
-        }
         // The policy, or the standing of whoever the tags come from, may
         // have changed since the credential was issued. Refusing here
         // undoes what the provider wrote: a single-use key is not used up.
@@ -718,6 +707,34 @@ impl Tailnet {
             Ok(()) => {}
             Err(PluginError::Invalid(reason)) => return refused(reason),
             Err(e) => return Err(e.into()),
+        }
+        // A credential says which tags its nodes get. A client that
+        // asks for some of those same tags beside it asks for nothing
+        // new, and gets what the credential gives. One that asks for
+        // any other tag gets the tags it asked for in place of the
+        // credential's, where the credential may give every one of
+        // them, and is refused otherwise.
+        let mut grant = grant;
+        let requested = pending::requested_tags(input.hostinfo.as_ref());
+        if requested.cut {
+            return refused(invalid_reason(tags_not_permitted(&requested.tags)));
+        }
+        // Tags a user's credential gives because the client asked are
+        // that user's choice, as at a login, and reach no further on
+        // the machine than a login would.
+        let mut as_login = false;
+        if !requested.tags.is_subset(&grant.tags) {
+            match self
+                .tags_in_place_of(ctx, state, &grant, &requested.tags)
+                .await
+            {
+                Ok(()) => {
+                    as_login = grant.tags.is_empty();
+                    grant.tags = requested.tags;
+                }
+                Err(CoreError::Plugin(PluginError::Invalid(reason))) => return refused(reason),
+                Err(e) => return Err(e),
+            }
         }
 
         let admitted = self
@@ -729,14 +746,18 @@ impl Tailnet {
                 &input.hostname,
                 input.hostinfo.clone(),
                 grant,
-                false,
+                as_login,
                 None,
             )
             .await;
         let node = match admitted {
             Ok(node) => node,
             // For the user to see and act on, like a refused credential.
-            Err(e @ (CoreError::NodeKeyInUse | CoreError::AmbiguousMachine)) => {
+            Err(
+                e @ (CoreError::NodeKeyInUse
+                | CoreError::AmbiguousMachine
+                | CoreError::MachineTaggedByAnother),
+            ) => {
                 return refused(e.to_string());
             }
             Err(e) => return Err(e),
@@ -922,6 +943,52 @@ impl Tailnet {
             .check_tags(Actor::User(user), &requested)
             .await?;
         Ok(requested)
+    }
+
+    /// Whether a client that registers with a credential may have the
+    /// tags it asked for, `requested`, in place of the tags the
+    /// credential gives. As on Tailscale: a credential that gives tags
+    /// may give those and the tags the policy lets one of them own; one
+    /// that gives none may give the tags its user owns, and that the
+    /// user who made it owns if that is someone else. A tag it may not
+    /// give refuses the whole request with [`PluginError::Invalid`].
+    /// `store` is the caller's transaction.
+    async fn tags_in_place_of(
+        &self,
+        ctx: &Ctx,
+        store: &dyn Store,
+        grant: &Grant,
+        requested: &BTreeSet<String>,
+    ) -> CoreResult<()> {
+        // As for a login: without a policy nobody owns a tag, and a
+        // credential gives only its own.
+        let beyond = || tags_not_permitted(requested.difference(&grant.tags));
+        let Some(engine) = self.plugins.policy.as_deref() else {
+            return Err(beyond().into());
+        };
+        if store.policy().await?.is_none() {
+            return Err(beyond().into());
+        }
+        if !grant.tags.is_empty() {
+            let users = store.list_users().await?;
+            engine.check_tags(ctx, &users, TagGiver::Holding(&grant.tags), requested)?;
+            return Ok(());
+        }
+        match grant.user {
+            Some(user) => {
+                let asked = StateCtx::new(ctx, store, Some(engine));
+                asked.check_tags(Actor::User(user), requested).await?;
+                // A key made by one user for another gives nothing its
+                // maker could not give.
+                if let Actor::User(maker) = grant.tags_by
+                    && maker != user
+                {
+                    asked.check_tags(Actor::User(maker), requested).await?;
+                }
+                Ok(())
+            }
+            None => Err(beyond().into()),
+        }
     }
 
     /// Tell everyone about a node just admitted.
@@ -1261,6 +1328,29 @@ impl Tailnet {
         Ok(true)
     }
 
+    /// Remove an OAuth client of the API, with its access tokens and
+    /// the pre-auth keys it created. The nodes those keys registered
+    /// stay. Returns whether the client existed.
+    pub async fn delete_oauth_client(
+        &self,
+        id: rustscale_types::OAuthClientId,
+    ) -> CoreResult<bool> {
+        let deleted = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            Ok(tx.delete_oauth_client(id).await?.then_some(tx))
+        })
+        .await?;
+        let Some(tx) = deleted else {
+            return Ok(false);
+        };
+        tx.commit().await?;
+        tracing::info!(
+            client = id.0,
+            "OAuth client deleted with its tokens and keys"
+        );
+        Ok(true)
+    }
+
     /// What `user` is known by to peers and in listings; see
     /// [`User::login_name`].
     pub async fn login_name(&self, user: &User) -> CoreResult<String> {
@@ -1291,6 +1381,7 @@ impl Tailnet {
         disco_key: Option<DiscoKey>,
         endpoints: Vec<SocketAddr>,
         hostinfo: Option<serde_json::Value>,
+        cap_version: u32,
     ) -> CoreResult<()> {
         // One transaction from reading the node to writing it back:
         // clients send map requests that overlap, and one working from an
@@ -1310,6 +1401,11 @@ impl Tailnet {
             current.endpoints = endpoints;
             if hostinfo.is_some() {
                 current.hostinfo = hostinfo;
+            }
+            // A request that gives no version says nothing about the
+            // client, and leaves what an earlier one said.
+            if cap_version != 0 {
+                current.cap_version = Some(cap_version);
             }
             let reported = current
                 .hostinfo
@@ -1440,6 +1536,13 @@ impl Tailnet {
             commit_change(tx).await?;
         }
         Ok(())
+    }
+
+    /// The nodes whose IPv4 address is switched off by the policy's
+    /// `disable-ipv4` attribute: each keeps the address, unused, and
+    /// gets it back when the attribute goes.
+    pub async fn nodes_without_ipv4(&self) -> CoreResult<BTreeSet<NodeId>> {
+        netmap::without_ipv4(self).await
     }
 
     /// The routes each node is serving now: the subnet routes it was
@@ -1615,6 +1718,18 @@ impl Tailnet {
         id: NodeId,
         tags: BTreeSet<String>,
     ) -> CoreResult<Option<Node>> {
+        self.set_node_tags_by(id, Actor::Admin, tags).await
+    }
+
+    /// [`Tailnet::set_node_tags`], on behalf of `by`: it also fails with
+    /// [`PluginError::Invalid`] if one of the tags is not theirs to
+    /// give.
+    pub async fn set_node_tags_by(
+        &self,
+        id: NodeId,
+        by: Actor,
+        tags: BTreeSet<String>,
+    ) -> CoreResult<Option<Node>> {
         if tags.is_empty() {
             return Err(PluginError::Invalid(
                 "a node's tags cannot all be removed: name at least one tag".into(),
@@ -1636,7 +1751,7 @@ impl Tailnet {
             // transaction that writes the tags.
             self.follow_stored_policy(&ctx, &*tx).await?;
             StateCtx::new(&ctx, &*tx, self.plugins.policy.as_deref())
-                .check_tags(Actor::Admin, &tags)
+                .check_tags(by, &tags)
                 .await?;
             if node.tags == tags {
                 return Ok(Some((None, node)));
@@ -1669,7 +1784,7 @@ impl Tailnet {
         };
         if let Some(tx) = tx {
             commit_change(tx).await?;
-            tracing::info!(node = id.0, tags = ?node.tags, "node tags set by an administrator");
+            tracing::info!(node = id.0, tags = ?node.tags, ?by, "node tags set");
             self.notify_changed();
         }
         Ok(Some(node))
@@ -2174,6 +2289,26 @@ impl Tailnet {
         let store = self.store();
         let asked = StateCtx::new(&ctx, store, self.plugins.policy.as_deref());
         Ok(asked.check_tags(by, tags).await?)
+    }
+
+    /// Whether the policy in force lets someone who holds the tags
+    /// `held`, and is nobody else, give a node `tags`; see
+    /// [`TagGiver::Holding`]. Without a policy engine they give what
+    /// they hold.
+    pub async fn check_tags_held(
+        &self,
+        held: &BTreeSet<String>,
+        tags: &BTreeSet<String>,
+    ) -> CoreResult<()> {
+        let Some(engine) = &self.plugins.policy else {
+            return match tags.is_subset(held) {
+                true => Ok(()),
+                false => Err(tags_not_permitted(tags.difference(held)).into()),
+            };
+        };
+        let ctx = self.ctx();
+        let users = self.store().list_users().await?;
+        Ok(engine.check_tags(&ctx, &users, TagGiver::Holding(held), tags)?)
     }
 
     /// Replaces the policy and has every connected node told what it now

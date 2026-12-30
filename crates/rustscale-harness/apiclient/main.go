@@ -1,0 +1,128 @@
+// Command apiclient calls a control server's API v2 through Tailscale's
+// own Go client, the library Tailscale's Kubernetes operator and
+// Terraform provider are built on, so that the harness tests the API as
+// those programs use it. It authenticates as an OAuth client and prints
+// what the API answered as JSON.
+//
+//	API_URL, OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET   who to call, and as whom
+//	OAUTH_SCOPES                                    optional, comma-separated
+//
+//	apiclient create-key <tag>...
+//	apiclient keys | get-key <id> | delete-key <id>
+//	apiclient devices | device <id> | delete-device <id>
+//	apiclient set-tags <id> <tag>...
+//
+// A refusal by the API ends the program with status 2 and prints
+// {"status": <HTTP status>, "message": ...}.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"tailscale.com/client/tailscale/v2"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: apiclient <command> [arguments]")
+		os.Exit(1)
+	}
+	base, err := url.Parse(os.Getenv("API_URL"))
+	if err != nil || base.Host == "" {
+		fmt.Fprintln(os.Stderr, "API_URL must be the server's URL")
+		os.Exit(1)
+	}
+	auth := &tailscale.OAuth{
+		ClientID:     os.Getenv("OAUTH_CLIENT_ID"),
+		ClientSecret: os.Getenv("OAUTH_CLIENT_SECRET"),
+	}
+	if scopes := os.Getenv("OAUTH_SCOPES"); scopes != "" {
+		auth.Scopes = strings.Split(scopes, ",")
+	}
+	client := &tailscale.Client{BaseURL: base, Auth: auth}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	result, err := run(ctx, client, os.Args[1], os.Args[2:])
+	if err != nil {
+		var refused tailscale.APIError
+		if errors.As(err, &refused) {
+			print(map[string]any{"status": refused.Status, "message": refused.Message})
+			os.Exit(2)
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	print(result)
+}
+
+func print(value any) {
+	out, err := json.Marshal(value)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(string(out))
+}
+
+func run(ctx context.Context, client *tailscale.Client, command string, args []string) (any, error) {
+	one := func() (string, error) {
+		if len(args) < 1 {
+			return "", fmt.Errorf("%s takes an id", command)
+		}
+		return args[0], nil
+	}
+	switch command {
+	case "create-key":
+		// As the operator asks for a proxy's key.
+		var request tailscale.CreateKeyRequest
+		request.Capabilities.Devices.Create.Reusable = false
+		request.Capabilities.Devices.Create.Preauthorized = true
+		request.Capabilities.Devices.Create.Tags = args
+		request.Description = "harness"
+		return client.Keys().CreateAuthKey(ctx, request)
+	case "keys":
+		return client.Keys().List(ctx, true)
+	case "get-key":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return client.Keys().Get(ctx, id)
+	case "delete-key":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return "deleted", client.Keys().Delete(ctx, id)
+	case "devices":
+		return client.Devices().List(ctx)
+	case "device":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return client.Devices().Get(ctx, id)
+	case "delete-device":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return "deleted", client.Devices().Delete(ctx, id)
+	case "set-tags":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return "tagged", client.Devices().SetTags(ctx, id, args[1:])
+	default:
+		return nil, fmt.Errorf("unknown command %q", command)
+	}
+}

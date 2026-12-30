@@ -1,6 +1,8 @@
 # 0022: Relays set in the policy file
 
-Status: proposed.
+Status: accepted (2026-12-30): the maintainer chose "accept as built".
+Relays change on the word of whoever may set the policy, and
+`OmitDefaultRegions` drops the built-in relay with the rest.
 
 ## The problem
 

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustscale_types::{Actor, DerpMap, FilterRule, IpNet, Node, NodeId, SshRule, User};
+use rustscale_types::{DerpMap, FilterRule, IpNet, Node, NodeId, SshRule, User, UserId};
 
 use crate::{Ctx, PluginResult};
 
@@ -20,6 +20,20 @@ pub struct RouterRoutes {
     /// The subnet routes it could serve as well as the router chosen
     /// for them, which is another node.
     pub standby: Vec<IpNet>,
+}
+
+/// Who asks to give a node tags, as far as a policy can judge them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagGiver<'a> {
+    /// The administrator of the server, who may give any tag the
+    /// policy defines.
+    Admin,
+    /// A user, who may give the tags they own.
+    User(UserId),
+    /// Someone who holds these tags and is nobody else, such as an
+    /// OAuth client of the API: they may give the tags they hold and
+    /// the tags the policy lets one of those own.
+    Holding(&'a BTreeSet<String>),
 }
 
 /// The refusal of tags a client asked for and may not have, in the words
@@ -66,7 +80,7 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
         &self,
         ctx: &Ctx,
         users: &[User],
-        by: Actor,
+        by: TagGiver<'_>,
         tags: &BTreeSet<String>,
     ) -> PluginResult<()>;
 

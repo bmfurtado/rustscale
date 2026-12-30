@@ -171,6 +171,7 @@ mod tests {
             approved_routes: Vec::new(),
             name_chosen: false,
             tags_given: false,
+            cap_version: None,
         }
     }
 

@@ -19,24 +19,28 @@
 //! - `RUSTSCALE_SHOW_NETMAP_DIFFERENCES`: when set, the netmap comparison
 //!   in `rustscale-server` prints every difference it finds.
 
+mod apiclient;
 mod browser;
 mod certs;
 mod derp;
 mod dex;
 mod docker;
 mod headscale;
+mod kind;
 mod logsink;
 mod nameserver;
 pub mod netmap;
 mod rustscale;
 mod tailscale;
 
+pub use apiclient::{ApiClient, Refusal};
 pub use browser::{Browser, Page};
 pub use certs::{IssuedCert, TestCa};
 pub use derp::{DerpMapServer, DerpRelay, EmbeddedRelay};
 pub use dex::Dex;
 pub use docker::{Container, Network, docker_available, unique_name};
 pub use headscale::{Headscale, HeadscaleSetup};
+pub use kind::KindCluster;
 pub use logsink::LogSink;
 pub use nameserver::Nameserver;
 pub use rustscale::{RustscaleProcess, free_port, http_get};
