@@ -366,6 +366,18 @@ impl Tailnet {
         let checks = &self.inner.ssh_checks;
         let pair = (connection.source, connection.destination);
 
+        // A sign-in opened for a node that has logged in again since can
+        // no longer be answered, so nobody is kept waiting on it: the
+        // check starts over below.
+        if let Some(id) = waiting_on
+            && let Some((held, holder)) = checks.get(id)
+            && &held == connection
+        {
+            let source = self.store().get_node(connection.source).await?;
+            if source.is_none_or(|node| Holder::of(&node) != holder) {
+                checks.waiting().remove(id);
+            }
+        }
         if let Some((mut verdict, deadline)) = waiting_on.and_then(|id| checks.wait(id, connection))
         {
             let decided = tokio::time::timeout_at(deadline, verdict.wait_for(Option::is_some))
@@ -480,8 +492,13 @@ impl Tailnet {
 
     /// Decide the sign-in `id` for the person connecting: an
     /// administrator vouches for them, or turns them away. `false` if no
-    /// such sign-in is waiting.
-    pub fn decide_ssh_check(&self, id: &RegistrationId, allow: bool) -> bool {
-        self.inner.ssh_checks.decide(id, allow)
+    /// such sign-in is waiting, or if the node it was held for has
+    /// since logged in again: an answer about who was behind it then
+    /// would let nothing in, and must not be taken as given.
+    pub async fn decide_ssh_check(&self, id: &RegistrationId, allow: bool) -> CoreResult<bool> {
+        if self.pending_ssh_check(id).await?.is_none() {
+            return Ok(false);
+        }
+        Ok(self.inner.ssh_checks.decide(id, allow))
     }
 }

@@ -656,9 +656,17 @@ async fn list_ssh_checks(State(state): State<AppState>) -> ApiResult<Vec<SshChec
     Ok(Json(checks))
 }
 
-fn decide_ssh_check(state: &AppState, id: &str, allow: bool) -> Result<StatusCode, ApiError> {
-    let id = RegistrationId::parse(id.trim());
-    if let Some(id) = id.filter(|id| state.tailnet.decide_ssh_check(id, allow)) {
+async fn decide_ssh_check(state: &AppState, id: &str, allow: bool) -> Result<StatusCode, ApiError> {
+    let decided = match RegistrationId::parse(id.trim()) {
+        Some(id) => state
+            .tailnet
+            .decide_ssh_check(&id, allow)
+            .await
+            .map_err(core_error)?
+            .then_some(id),
+        None => None,
+    };
+    if let Some(id) = decided {
         tracing::info!(check = ?id, allow, "an administrator decided an SSH check");
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -676,7 +684,7 @@ async fn approve_ssh_check(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    decide_ssh_check(&state, &id, true)
+    decide_ssh_check(&state, &id, true).await
 }
 
 /// Have the device turn a held SSH connection away.
@@ -684,7 +692,7 @@ async fn deny_ssh_check(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    decide_ssh_check(&state, &id, false)
+    decide_ssh_check(&state, &id, false).await
 }
 
 /// Which nodes a listing is to show.

@@ -1801,7 +1801,7 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
     let answer = tokio::spawn(async move { waiting.get(&asked).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!answer.is_finished());
-    assert!(tailnet.decide_ssh_check(&id, true));
+    assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
     assert_eq!(
         answer.await.unwrap(),
         (
@@ -1816,7 +1816,7 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
     );
     // A sign-in lets one connection in: it cannot be decided or used
     // again.
-    assert!(!tailnet.decide_ssh_check(&id, true));
+    assert!(!tailnet.decide_ssh_check(&id, true).await.unwrap());
     assert!(tailnet.pending_ssh_check(&id).await.unwrap().is_none());
 
     // For the rule's period, her laptop is let in to that device
@@ -1833,7 +1833,7 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
     let (_, held) = web.get(ask).await;
     let (id, wait) = sign_in(&held);
     // Turned away by the administrator, the connection is refused.
-    assert!(tailnet.decide_ssh_check(&id, false));
+    assert!(tailnet.decide_ssh_check(&id, false).await.unwrap());
     let (status, action) = web.get(&wait).await;
     assert_eq!(status, 200);
     assert_eq!(
@@ -1849,7 +1849,7 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
         .set_policy(r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
         .await
         .unwrap();
-    assert!(tailnet.decide_ssh_check(&id, true));
+    assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
     let (_, action) = web.get(&wait).await;
     assert_eq!(action["reject"], true, "{action}");
     assert_eq!(action["accept"], Value::Null);
@@ -1922,9 +1922,11 @@ async fn an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_
     assert!(tailnet.pending_ssh_check(&id).await.unwrap().is_none());
     assert_eq!(tailnet.pending_ssh_checks().await.unwrap(), []);
 
-    // An approval of the id they were shown lets nothing in and proves
-    // nothing: the device is told to hold on for a new check.
-    tailnet.decide_ssh_check(&id, true);
+    // An approval of the id they were shown is turned down, so that
+    // the administrator is not told they let someone in. It lets nothing
+    // in and proves nothing: the device is told to hold on for a new
+    // check.
+    assert!(!tailnet.decide_ssh_check(&id, true).await.unwrap());
     let (_, action) = web.get(&wait).await;
     assert_eq!(action["accept"], Value::Null, "{action}");
     let (again, wait) = sign_in(&action);
@@ -1939,7 +1941,20 @@ async fn an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_
         .await
         .unwrap();
     assert!(tailnet.pending_ssh_check(&again).await.unwrap().is_none());
-    tailnet.decide_ssh_check(&again, true);
+    assert!(!tailnet.decide_ssh_check(&again, true).await.unwrap());
+    let (_, action) = web.get(&wait).await;
+    assert_eq!(action["accept"], Value::Null, "{action}");
+    assert!(action["holdAndDelegate"].is_string(), "{action}");
+
+    // And for an approval that was given in time, when the node changes
+    // before the device hears of it.
+    let (third, wait) = sign_in(&action);
+    assert!(tailnet.decide_ssh_check(&third, true).await.unwrap());
+    let later = SystemTime::now() + Duration::from_secs(7200);
+    tailnet
+        .set_node_expiry(NodeId(1), Some(later))
+        .await
+        .unwrap();
     let (_, action) = web.get(&wait).await;
     assert_eq!(action["accept"], Value::Null, "{action}");
     assert!(action["holdAndDelegate"].is_string(), "{action}");
@@ -1965,7 +1980,7 @@ async fn one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server() {
     assert_eq!(waiting.len(), 4);
     for (id, _) in &opened[..2] {
         assert!(tailnet.pending_ssh_check(id).await.unwrap().is_none());
-        assert!(!tailnet.decide_ssh_check(id, true));
+        assert!(!tailnet.decide_ssh_check(id, true).await.unwrap());
     }
     // The phone's connection to that device is held like any other.
     assert!(devices[0].get(&root_login(7, 2)).await.1["holdAndDelegate"].is_string());
@@ -2045,7 +2060,7 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
     let vouch = async |desk: &mut NoiseClient| {
         let (_, held) = desk.get(ask).await;
         let (id, wait) = sign_in(&held);
-        assert!(tailnet.decide_ssh_check(&id, true));
+        assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
         assert_eq!(desk.get(&wait).await.1["accept"], true);
     };
     vouch(&mut desk).await;

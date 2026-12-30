@@ -126,8 +126,9 @@ to the node as it was when the connection was held.
 - **An approval is for the node as it was when the connection was
   held.** If the node has logged in again or changed hands by the time
   the approval arrives, the connection is not let in and no proof is
-  recorded; the device is given a new link, and the old one is no longer
-  listed.
+  recorded; the device is given a new link, the old one is no longer
+  listed, and an administrator who still approves it is told that
+  nothing is waiting under it.
 - **Waiting connections are limited**, so that one device cannot shut
   others out: four from one device to another, sixteen from one device
   in all, 64 to one device. A fifth to the same device replaces the
