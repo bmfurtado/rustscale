@@ -6,6 +6,7 @@
 //! a generation counter that map streams subscribe to.
 
 pub mod dns;
+mod health;
 mod ipalloc;
 mod netmap;
 mod pending;
@@ -373,6 +374,8 @@ struct Inner {
     /// so that a route stays with the node serving it for as long as
     /// that node can.
     primaries: Mutex<BTreeMap<IpNet, NodeId>>,
+    /// Which routers stopped answering the server's probes.
+    health: Mutex<health::Health>,
     /// Nodes without a map stream whose inactivity timeout is running.
     inactive: Mutex<Inactive>,
     pending: Pending,
@@ -415,6 +418,7 @@ impl Tailnet {
                 connections: Mutex::new(HashMap::new()),
                 pings: ping::Streams::default(),
                 primaries: Mutex::new(BTreeMap::new()),
+                health: Mutex::new(health::Health::default()),
                 inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
                 ssh_checks: SshChecks::default(),
@@ -1437,10 +1441,14 @@ impl Tailnet {
     /// and those it stands by for. Nodes with neither are left out.
     pub(crate) fn routers(&self, nodes: &[Node], now: SystemTime) -> Vec<RouterRoutes> {
         let config = &self.inner.config;
-        let able: Vec<&Node> = nodes
-            .iter()
-            .filter(|n| self.is_online(n.id) && !key_expired(n, now))
-            .collect();
+        let able: Vec<&Node> = {
+            let health = self.health();
+            nodes
+                .iter()
+                .filter(|n| self.is_online(n.id) && !key_expired(n, now))
+                .filter(|n| !health.is_unhealthy(n.id))
+                .collect()
+        };
         let mut primaries = self
             .inner
             .primaries
@@ -1698,6 +1706,7 @@ impl Tailnet {
             .unwrap_or_else(|e| e.into_inner())
             .entry(node)
             .or_default() += 1;
+        self.health().connected(node);
         self.stop_inactivity_timeout(node);
         let pings = self.inner.pings.add(node);
         self.notify_changed();
@@ -1727,6 +1736,110 @@ impl Tailnet {
             .is_some_and(|n| *n > 0)
     }
 
+    fn health(&self) -> std::sync::MutexGuard<'_, health::Health> {
+        self.inner.health.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The routers that stopped answering the server's probes and serve
+    /// no subnet until they answer again.
+    pub fn unhealthy_routers(&self) -> BTreeSet<NodeId> {
+        self.health().unhealthy().clone()
+    }
+
+    /// Ask every router that shares a subnet with another to call the
+    /// server back, and wait up to `timeout` for the answers. A router
+    /// that does not answer serves no subnet until it does; its subnets
+    /// move to the routers that did.
+    ///
+    /// `send` hands a node the name of its probe and says whether the
+    /// node could be told. The node answers by having
+    /// [`Tailnet::probe_answered`] called with that name. A connected
+    /// node that cannot be told has stopped reading its map stream, and
+    /// counts as not answering.
+    ///
+    /// A router is not marked on the first probe of a connection: it may
+    /// not have taken in its first map yet. A router marked before is
+    /// probed again even when it is the only one left for its subnets,
+    /// so that it can take them back.
+    pub async fn probe_routers(
+        &self,
+        timeout: Duration,
+        send: impl Fn(NodeId, &str) -> bool,
+    ) -> CoreResult<()> {
+        let snapshot = self.snapshot().await?;
+        let now = self.ctx().now();
+        let config = &self.inner.config;
+        let served =
+            |route: &IpNet| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix);
+        let connected: Vec<&Node> = snapshot
+            .nodes
+            .iter()
+            .filter(|n| self.is_online(n.id) && !key_expired(n, now))
+            .collect();
+        let routers = routes::subnet_routers(&connected, served);
+        let mut probes = Vec::new();
+        let dropped = {
+            let mut health = self.health();
+            let dropped = health.keep_only(&routers);
+            let mut probed = routes::sharing_a_subnet(&connected, served);
+            probed.extend(health.unhealthy());
+            for node in connected.iter().filter(|n| probed.contains(&n.id)) {
+                let (Some(session), Some(id)) = (health.session(node.id), health::probe_id())
+                else {
+                    continue;
+                };
+                let seen_before = health.probing(node.id, session);
+                let answer = health.wait(id.clone(), node.id, node.machine_key);
+                probes.push((node.id, session, seen_before, id, answer));
+            }
+            dropped
+        };
+        // Every router is told before any answer is waited for, and all
+        // answers are due at the same moment and taken over at once, so
+        // that a subnet moves once per round however many of its routers
+        // changed.
+        let probes: Vec<_> = probes
+            .into_iter()
+            .map(|(node, session, seen_before, id, answer)| {
+                (node, session, seen_before, send(node, &id), id, answer)
+            })
+            .collect();
+        let due = tokio::time::Instant::now() + timeout;
+        let mut verdicts = Vec::new();
+        for (node, session, seen_before, told, id, answer) in probes {
+            let answered = told && matches!(tokio::time::timeout_at(due, answer).await, Ok(Ok(())));
+            self.health().give_up(&id);
+            let healthy = if answered {
+                true
+            } else if seen_before {
+                false
+            } else {
+                continue;
+            };
+            match (healthy, self.health().is_unhealthy(node)) {
+                (false, false) => tracing::warn!(
+                    node = node.0,
+                    ?timeout,
+                    "router did not answer its probe and serves no subnet until it does"
+                ),
+                (true, true) => tracing::info!(node = node.0, "router answers its probe again"),
+                _ => {}
+            }
+            verdicts.push((node, health::Verdict { healthy, session }));
+        }
+        if self.health().apply(&verdicts) || dropped {
+            self.notify_changed();
+        }
+        Ok(())
+    }
+
+    /// A probe was answered over a connection `machine` proved to be at
+    /// the other end of. Returns whether the server was waiting for that
+    /// answer from a node on that machine.
+    pub fn probe_answered(&self, id: &str, machine: &MachineKey) -> bool {
+        self.health().answered(id, machine).is_some()
+    }
+
     /// How many nodes have a map stream open.
     pub fn connected_nodes(&self) -> usize {
         self.inner
@@ -1752,6 +1865,7 @@ impl Tailnet {
             offline
         };
         if now_offline {
+            self.health().disconnected(node);
             self.start_inactivity_timeout(node, self.inner.config.ephemeral_inactivity_timeout);
         }
         self.notify_changed();

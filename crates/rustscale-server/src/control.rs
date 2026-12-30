@@ -160,6 +160,7 @@ fn noise_routes() -> Router<AppState> {
             &format!("{SSH_ACTION_PATH}/{{source}}/to/{{destination}}"),
             get(ssh_action),
         )
+        .route(PING_RESPONSE_PATH, get(ping_response))
         .fallback(unknown_noise_endpoint)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
 }
@@ -179,11 +180,56 @@ const SSH_ACTION_PATH: &str = "/machine/ssh/action";
 /// after the first is tried on port 443 only, where a server reached
 /// over plain HTTP does not answer.
 fn ssh_action_url(server_url: &str) -> String {
+    format!("{}{SSH_ACTION_PATH}", as_devices_name_it(server_url))
+}
+
+/// `server_url` as a device names this server in its own requests over
+/// Noise: with `https` for `http`, and no trailing slash.
+fn as_devices_name_it(server_url: &str) -> String {
     let base = match server_url.strip_prefix("http:") {
         Some(rest) => format!("https:{rest}"),
         None => server_url.to_owned(),
     };
-    format!("{}{SSH_ACTION_PATH}", base.trim_end_matches('/'))
+    base.trim_end_matches('/').to_owned()
+}
+
+/// Where a router answers a probe of whether it is still there.
+const PING_RESPONSE_PATH: &str = "/machine/ping-response";
+
+/// The URL a router is asked to call to answer the probe `id`. It is
+/// written as [`ssh_action_url`] writes its own, so that the answer
+/// travels on the Noise connection the router already has.
+pub(crate) fn ping_response_url(server_url: &str, id: &str) -> String {
+    format!(
+        "{}{PING_RESPONSE_PATH}?id={}",
+        as_devices_name_it(server_url),
+        query_value(id)
+    )
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PingResponseQuery {
+    #[serde(default)]
+    id: String,
+}
+
+/// `HEAD /machine/ping-response?id=`: a router answers a probe. The
+/// answer counts only when it comes from the machine the probe was sent
+/// to, which the Noise handshake of this connection proved; anything
+/// else is answered as a probe nobody waits for.
+async fn ping_response(
+    State(state): State<AppState>,
+    Extension(session): Extension<Session>,
+    Query(query): Query<PingResponseQuery>,
+) -> StatusCode {
+    if state
+        .tailnet
+        .probe_answered(&query.id, &session.machine_key)
+    {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]

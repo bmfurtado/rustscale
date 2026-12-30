@@ -3152,6 +3152,115 @@ fn a_subnet_two_routers_share_fails_over_when_one_disconnects() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn a_shared_subnet_moves_off_a_router_that_stays_connected_but_stops_answering() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "{}\n[node.routes.ha]\nprobe_interval = \"2s\"\nprobe_timeout = \"1s\"\n",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let lan = Network::create().unwrap();
+    let subnet = lan.subnet().unwrap();
+    let host = GreetingHost::start(&lan, 8080, "hello-from-the-lan").unwrap();
+    let host_ip = host.ip_on(&lan).unwrap();
+
+    let routers = [
+        TailscaleNode::start_on_networks(&[&net, &lan], "router-1").unwrap(),
+        TailscaleNode::start_on_networks(&[&net, &lan], "router-2").unwrap(),
+    ];
+    let client = TailscaleNode::start(&net, "client").unwrap();
+    let advertise = format!("--advertise-routes={subnet}");
+    for router in &routers {
+        join(&server, router, &key);
+        router.set(&[&advertise]).unwrap();
+    }
+    join(&server, &client, &key);
+    client.set(&["--accept-routes"]).unwrap();
+    client.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    let wait = Duration::from_secs(30);
+    eventually(&server, wait, || {
+        let nodes = server.nodes().unwrap();
+        let advertising =
+            |n: &&serde_json::Value| n["advertised_routes"] == serde_json::json!([subnet]);
+        (nodes.iter().filter(advertising).count() == 2)
+            .then_some(())
+            .ok_or(format!("not advertised yet: {nodes:?}"))
+    });
+    for router in ["router-1", "router-2"] {
+        server
+            .approve_routes(node_id(&server, router), &[&subnet])
+            .unwrap();
+    }
+    let serving = |hostname: &str| {
+        client.known_peer(hostname).unwrap()["PrimaryRoutes"] == serde_json::json!([subnet])
+    };
+    let greeting = || client.read_greeting(&host_ip, host.port(), Duration::from_secs(5));
+    let on_server = |hostname: &str| listed(&server, hostname).unwrap();
+    eventually(&server, wait, || {
+        greeting().map(drop).map_err(|e| e.to_string())
+    });
+    assert!(serving("router-1") && !serving("router-2"));
+
+    // Both routers are probed every two seconds from here on. Were their
+    // answers not coming in, both would have lost the subnet by now.
+    std::thread::sleep(Duration::from_secs(10));
+    for router in ["router-1", "router-2"] {
+        assert_eq!(on_server(router)["unresponsive"], false, "{router}");
+    }
+    assert!(serving("router-1") && !serving("router-2"));
+    greeting().unwrap();
+
+    // The serving router freezes. Its connection to the server stays
+    // open, so it still counts as connected, but it answers nothing:
+    // the other takes the subnet over and traffic flows on.
+    let [first, _second] = &routers;
+    first.container().pause().unwrap();
+    eventually(&server, wait, || {
+        serving("router-2")
+            .then_some(())
+            .ok_or("router-2 has not taken over".to_owned())
+    });
+    let frozen = on_server("router-1");
+    assert_eq!(frozen["online"], true, "{frozen:#}");
+    assert_eq!(frozen["unresponsive"], true, "{frozen:#}");
+    assert_eq!(
+        frozen["serving_routes"],
+        serde_json::json!([]),
+        "{frozen:#}"
+    );
+    assert_eq!(
+        on_server("router-2")["serving_routes"],
+        serde_json::json!([subnet])
+    );
+    assert!(!serving("router-1"));
+    eventually(&server, wait, || {
+        greeting().map(drop).map_err(|e| e.to_string())
+    });
+
+    // It thaws and answers again: it stands by, and the subnet stays
+    // with the router that took it over.
+    first.container().unpause().unwrap();
+    eventually(&server, wait, || {
+        (on_server("router-1")["unresponsive"] == false)
+            .then_some(())
+            .ok_or("router-1 still counts as not answering".to_owned())
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(serving("router-2") && !serving("router-1"));
+    assert_eq!(
+        on_server("router-1")["serving_routes"],
+        serde_json::json!([])
+    );
+    greeting().unwrap();
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn clients_see_a_router_the_same_as_under_headscale() {
     require_docker!();
     let (net, _relay, server) = setup();
