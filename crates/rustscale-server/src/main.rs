@@ -599,7 +599,11 @@ fn print_routes(nodes: Vec<admin::Node>) {
                 n.name,
                 n.advertised_routes.join(", "),
                 n.approved_routes.join(", "),
-                n.serving_routes.join(", "),
+                if n.unresponsive {
+                    "(not answering)".to_owned()
+                } else {
+                    n.serving_routes.join(", ")
+                },
             ]
         })
         .collect();

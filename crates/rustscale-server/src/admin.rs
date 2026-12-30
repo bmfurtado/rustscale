@@ -153,6 +153,10 @@ pub struct Node {
     /// was asked for and has not yet reported another version.
     #[serde(default)]
     pub client_updating: bool,
+    /// The node shares a subnet with another router and did not answer
+    /// the server's last probe: it serves no subnet until it answers.
+    #[serde(default)]
+    pub unresponsive: bool,
 }
 
 /// The routes a node is to be approved for, replacing the ones it has.
@@ -785,6 +789,7 @@ fn node_view(
         tags: n.tags.into_iter().collect(),
         ephemeral: n.ephemeral,
         online: state.tailnet.is_online(n.id),
+        unresponsive: state.tailnet.unhealthy_routers().contains(&n.id),
         created_at: format_time(n.created_at),
         expired,
         key_expiry: n.key_expiry.map(format_time),

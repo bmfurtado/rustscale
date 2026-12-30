@@ -848,6 +848,11 @@ status = "partial"
 tests = [
     "rustscale-server::a_subnet_two_routers_share_fails_over_when_one_disconnects",
     "rustscale-core::a_shared_subnet_is_served_by_one_connected_router_at_a_time",
+    "rustscale-server::a_shared_subnet_moves_off_a_router_that_stays_connected_but_stops_answering",
+    "rustscale-core::a_shared_subnet_moves_off_a_connected_router_that_stops_answering",
+    "rustscale-core::only_routers_sharing_a_subnet_are_probed",
+    "rustscale-core::a_probe_is_answered_only_by_the_machine_it_was_sent_to",
+    "rustscale-server::routers_are_probed_only_when_an_interval_is_set",
 ]
 
 [[feature]]

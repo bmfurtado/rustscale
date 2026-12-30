@@ -216,6 +216,10 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         .remove_inactive_ephemeral_nodes()
         .await
         .context("reading the stored nodes")?;
+    if let Some((interval, timeout)) = config.node.routes.ha.enabled() {
+        tracing::info!(?interval, ?timeout, "probing routers that share a subnet");
+        probe_routers(tailnet.clone(), &config.server_url, interval, timeout);
+    }
     #[cfg(feature = "derp-url")]
     if let Some(source) = fetched {
         let tailnet = tailnet.clone();
@@ -225,6 +229,36 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         });
     }
     Ok(tailnet)
+}
+
+/// Every `interval`, for as long as the process runs, ask the routers
+/// that share a subnet to call the server back, and move their subnets
+/// away from those that do not within `timeout`.
+fn probe_routers(tailnet: Tailnet, server_url: &str, interval: Duration, timeout: Duration) {
+    let server_url = server_url.to_owned();
+    tokio::spawn(async move {
+        let mut rounds = tokio::time::interval(interval);
+        // A round that was held up is not made up for by two in a row.
+        rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            rounds.tick().await;
+            let send = |node, id: &str| {
+                tailnet.send_ping(
+                    node,
+                    rustscale_core::Ping {
+                        url: control::ping_response_url(&server_url, id),
+                        url_is_noise: true,
+                        types: String::new(),
+                        payload: Vec::new(),
+                        log: false,
+                    },
+                )
+            };
+            if let Err(e) = tailnet.probe_routers(timeout, send).await {
+                tracing::warn!(error = %e, "probing routers failed");
+            }
+        }
+    });
 }
 
 /// How often the extra records file is read again.
