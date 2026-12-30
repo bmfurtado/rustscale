@@ -801,14 +801,14 @@ async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() 
     assert!(store.list_nodes().await.unwrap().is_empty());
     assert_eq!(store.generation().await.unwrap(), generation);
 
-    // Beside a credential the client's own choice of tags is refused:
-    // a key says which tags its nodes get.
+    // Beside a key of that user the same tag is refused in the same
+    // words.
     net.set_policy("open").await.unwrap();
     let outcome = net
-        .register(asking_for(&["tag:server"], 1, 1, Some("good")))
+        .register(asking_for(&["tag:notyours"], 1, 1, Some("good")))
         .await
         .unwrap();
-    assert_eq!(refusal(outcome), words);
+    assert_eq!(refusal(outcome), not_yours);
     assert!(store.list_nodes().await.unwrap().is_empty());
 
     // Without a policy engine nobody owns any tag.
@@ -976,8 +976,9 @@ async fn asking_for_tags_a_key_already_gives_changes_nothing() {
         ["tag:db".to_owned(), "tag:server".to_owned()].into()
     );
 
-    // Any tag beyond them refuses the registration and names that tag,
-    // though the policy would let a user give it.
+    // A tag beyond them that the key's tags do not own refuses the
+    // registration and names that tag, though the policy would let the
+    // key's user give it.
     let outcome = net
         .register(asking_for(&["tag:server", "tag:web"], 2, 2, Some("tagged")))
         .await
@@ -987,6 +988,107 @@ async fn asking_for_tags_a_key_already_gives_changes_nothing() {
         "requested tags [tag:web] are invalid or not permitted"
     );
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tags_a_key_may_give_replace_the_keys_own_when_asked_for() {
+    let store = Arc::new(MemoryStore::new());
+    let ops = store.create_user("ops").await.unwrap().id;
+    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "tagged",
+        grant: Grant {
+            tags: ["tag:ci".to_owned()].into(),
+            ..Grant::user(ops)
+        },
+    }));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "plain",
+        grant: Grant::user(ops),
+    }));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "nobody",
+        grant: Grant {
+            user: None,
+            tags: ["tag:ci".to_owned()].into(),
+            tags_by: Actor::Admin,
+            ephemeral: false,
+        },
+    }));
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+    let tags =
+        |tags: &[&str]| -> BTreeSet<String> { tags.iter().map(|t| (*t).to_owned()).collect() };
+
+    // Without a stored policy nobody owns a tag, and nothing replaces
+    // what a key gives.
+    let outcome = net
+        .register(asking_for(&["tag:owned"], 1, 1, Some("tagged")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:owned] are invalid or not permitted"
+    );
+    net.set_policy("open").await.unwrap();
+
+    // A tag the key's tags own replaces them: the node gets what it
+    // asked for and not the key's tag.
+    let node = authorized(
+        net.register(asking_for(&["tag:owned"], 1, 1, Some("tagged")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:owned"]));
+    // So does a mix of the key's tags and tags they own.
+    let node = authorized(
+        net.register(asking_for(&["tag:ci", "tag:owned"], 2, 2, Some("tagged")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:ci", "tag:owned"]));
+    // A tagged key stands for its tags alone, also when it has no user.
+    let node = authorized(
+        net.register(asking_for(&["tag:owned"], 3, 3, Some("nobody")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((node.user, node.tags), (None, tags(&["tag:owned"])));
+    // What its user owns does not count for a tagged key: one tag the
+    // key's tags do not own refuses the whole request.
+    let outcome = net
+        .register(asking_for(&["tag:owned", "tag:web"], 4, 4, Some("tagged")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:web] are invalid or not permitted"
+    );
+
+    // A key without tags gives the tags its user owns: the node is a
+    // tagged node, kept under the user who vouched for it.
+    let node = authorized(
+        net.register(asking_for(&["tag:web"], 5, 5, Some("plain")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((node.user, node.tags), (Some(ops), tags(&["tag:web"])));
+    assert_eq!(node.key_expiry, None);
+    // And refuses the ones they do not.
+    let outcome = net
+        .register(asking_for(
+            &["tag:web", "tag:notyours"],
+            6,
+            6,
+            Some("plain"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:notyours] are invalid or not permitted"
+    );
+    assert_eq!(store.list_nodes().await.unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -2121,6 +2223,16 @@ impl PolicyEngine for WordPolicy {
         // `closed` no tag is defined at all.
         if let (Some(tag), TagGiver::User(_)) = (tags.get("tag:notyours"), by) {
             return Err(rustscale_plugin_api::tags_not_permitted([tag]));
+        }
+        // Tags own nothing but themselves and `tag:owned`.
+        if let TagGiver::Holding(held) = by {
+            let beyond: Vec<&String> = tags
+                .iter()
+                .filter(|tag| !held.contains(*tag) && *tag != "tag:owned")
+                .collect();
+            if !beyond.is_empty() {
+                return Err(rustscale_plugin_api::tags_not_permitted(beyond));
+            }
         }
         match tags.first() {
             Some(tag) if *self.closed.lock().unwrap() => {
