@@ -20,7 +20,7 @@ pub use checks::{FailedTest, TestsFailed};
 pub use compile::{Evaluation, PolicyNode, PolicyUser, Router, TagsRefused, Tailnet};
 pub use engine::{AclPolicyEngine, DefaultPolicy};
 pub use model::{
-    Acl, Alias, AutoApprovers, AutoGroup, Destination, Grant, Owner, Policy, PolicyError,
+    Acl, Alias, AutoApprovers, AutoGroup, Destination, Grant, NodeAttr, Owner, Policy, PolicyError,
     PolicyTest, ProtocolPorts,
 };
 pub use ssh::{CheckPeriod, Ssh};

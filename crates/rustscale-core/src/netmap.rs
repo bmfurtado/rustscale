@@ -8,8 +8,16 @@ use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
+/// The prefix of the capabilities the server decides itself, such as
+/// file sharing. A policy's node attributes never name one.
+pub const SERVER_CAPABILITIES: &str = "https://tailscale.com/cap/";
+
 /// Lets a node send files to the other nodes of its user (Taildrop).
 pub const CAP_FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
+
+/// A policy attribute that takes a node's IPv4 address away, for networks
+/// where Tailscale's IPv4 range is already in use.
+const ATTR_DISABLE_IPV4: &str = "disable-ipv4";
 
 /// Lets a node turn its Tailscale SSH server on; a client refuses to
 /// without it. Who is let in is still up to the SSH rules, and there are
@@ -79,7 +87,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .find(|router| router.node == id && !router.serving.is_empty())
         .map(|router| (id, router.serving.clone()));
     let mut serving: BTreeMap<NodeId, Vec<IpNet>>;
-    let (visible, filter, ssh) = match &tailnet.plugins.policy {
+    let (visible, filter, ssh, attributes) = match &tailnet.plugins.policy {
         Some(policy) => {
             let view = TailnetView {
                 users: all_users,
@@ -105,6 +113,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
                 policy.visible_peers(&ctx, view, id)?,
                 policy.filter_for(&ctx, view, id)?,
                 policy.ssh_rules_for(&ctx, view, id)?,
+                policy.node_attributes(&ctx, view)?,
             )
         }
         None => {
@@ -121,10 +130,24 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
                 // SSH sessions are let in by rules only, and nothing here
                 // makes any.
                 Vec::new(),
+                BTreeMap::new(),
             )
         }
     };
     serving.extend(own);
+    // A node with the `disable-ipv4` attribute is known by its IPv6
+    // address alone, to itself and to its peers.
+    let as_told = |node: &Node| {
+        let mut node = node.clone();
+        let disabled = attributes
+            .get(&node.id)
+            .is_some_and(|attributes| attributes.contains(ATTR_DISABLE_IPV4));
+        if disabled && node.ipv6.is_some() {
+            node.ipv4 = None;
+        }
+        node
+    };
+    let node = as_told(&node);
 
     // A node whose key expired is cut off until it logs in again: it is
     // told about nobody, and nobody is told about it.
@@ -133,7 +156,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .iter()
         .filter(|n| n.id != id && visible.contains(&n.id))
         .filter(|n| !self_expired && !crate::key_expired(n, now))
-        .map(|n| (n.clone(), tailnet.is_online(n.id)))
+        .map(|n| (as_told(n), tailnet.is_online(n.id)))
         .collect();
 
     serving.retain(|served_by, routes| {
@@ -172,6 +195,13 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     // whatever their tags.
     if config.taildrop && node.tags.is_empty() {
         capabilities.insert(CAP_FILE_SHARING.to_owned(), Vec::new());
+    }
+    // Capabilities in Tailscale's own namespace are for the server to
+    // give, as above. Whatever an engine answers, a policy attribute
+    // never adds one.
+    let from_policy = attributes.get(&id).into_iter().flatten();
+    for attribute in from_policy.filter(|name| !name.starts_with(SERVER_CAPABILITIES)) {
+        capabilities.entry(attribute.clone()).or_default();
     }
     Ok(Some(NetMap {
         node,

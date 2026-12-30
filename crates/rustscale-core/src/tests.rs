@@ -3736,3 +3736,90 @@ async fn a_machine_is_not_given_a_second_tagged_node() {
     let changed = net.set_node_tags(alices.id, tags("tag:db")).await.unwrap();
     assert_eq!(changed.unwrap().tags, tags("tag:db"));
 }
+
+/// A policy engine that gives every node the same attributes, among them
+/// capabilities only the server may give.
+#[derive(Debug)]
+struct Attributor;
+
+impl PolicyEngine for Attributor {
+    fn name(&self) -> &'static str {
+        "test-attributor"
+    }
+    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
+        Ok(())
+    }
+    fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
+        Ok(())
+    }
+    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
+        Ok(())
+    }
+    fn filter_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+        Ok(Vec::new())
+    }
+    fn visible_peers(&self, _: &Ctx, _: TailnetView<'_>, _: NodeId) -> PluginResult<Vec<NodeId>> {
+        Ok(Vec::new())
+    }
+    fn ssh_rules_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
+        Ok(Vec::new())
+    }
+    fn node_attributes(
+        &self,
+        _: &Ctx,
+        view: TailnetView<'_>,
+    ) -> PluginResult<BTreeMap<NodeId, BTreeSet<String>>> {
+        let attributes: BTreeSet<String> = [
+            "drive:share",
+            "https://tailscale.com/cap/file-sharing",
+            "https://tailscale.com/cap/is-admin",
+        ]
+        .map(str::to_owned)
+        .into();
+        Ok(view
+            .nodes
+            .iter()
+            .map(|node| (node.id, attributes.clone()))
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn no_policy_engine_can_give_a_node_the_servers_own_capabilities() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(Arc::clone(&store));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant {
+            tags: ["tag:server".to_owned()].into(),
+            ..Grant::user(user)
+        },
+    }));
+    plugins.policy = Some(Arc::new(Attributor));
+    let net = Tailnet::new(plugins);
+    let tagged = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
+    // The attribute arrives; file sharing, which the core keeps from a
+    // tagged node, and the administrator capability do not.
+    let map = net.netmap(tagged.id).await.unwrap().unwrap();
+    assert!(map.capabilities.contains_key("drive:share"));
+    assert!(
+        !map.capabilities
+            .contains_key(crate::netmap::CAP_FILE_SHARING)
+    );
+    assert!(
+        !map.capabilities
+            .contains_key("https://tailscale.com/cap/is-admin")
+    );
+}
