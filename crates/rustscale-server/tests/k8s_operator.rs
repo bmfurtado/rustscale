@@ -125,7 +125,10 @@ fn tailscales_kubernetes_operator_exposes_a_service_on_the_tailnet() {
         }
     };
 
-    let version = tailscale_version();
+    // The chart names the operator's and the proxies' images itself:
+    // the release it was published with. A chart with images of another
+    // release is not something Tailscale supports, and the permissions
+    // one grants are not always those the other needs.
     cluster
         .helm(&[
             "upgrade",
@@ -144,10 +147,6 @@ fn tailscales_kubernetes_operator_exposes_a_service_on_the_tailnet() {
             "--set-string",
             &format!("loginServer={}", server.login_server()),
             "--set-string",
-            &format!("operatorConfig.image.tag={version}"),
-            "--set-string",
-            &format!("proxyConfig.image.tag={version}"),
-            "--set-string",
             "proxyConfig.defaultProxyClass=plain-http-relay",
         ])
         .unwrap();
@@ -164,6 +163,7 @@ fn tailscales_kubernetes_operator_exposes_a_service_on_the_tailnet() {
     assert_eq!(operator["user"], Value::Null, "{operator}");
 
     cluster.apply(PROXY_CLASS).unwrap();
+    let version = tailscale_version();
     let image = format!("tailscale/tailscale:{version}");
     cluster.apply(&workload(&image)).unwrap();
 

@@ -142,6 +142,8 @@ impl KindCluster {
                 "--sort-by=.lastTimestamp",
             ],
             &["get", "statefulsets,services,secrets", "-n", namespace],
+            &["get", "serviceaccounts,roles,rolebindings", "-n", namespace],
+            &["get", "pods", "-n", namespace, "-o", "jsonpath={..image}"],
             &[
                 "logs",
                 "-n",
