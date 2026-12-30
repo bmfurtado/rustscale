@@ -1654,7 +1654,7 @@ mod tests {
         };
         let (key, _) = rustscale_auth_preauth::create_key(
             &**store,
-            user.id,
+            Some(user.id),
             rustscale_types::Actor::Admin,
             opts,
         )
