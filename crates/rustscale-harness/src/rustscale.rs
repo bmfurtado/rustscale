@@ -154,6 +154,11 @@ impl RustscaleProcess {
         self.ca_file.as_deref()
     }
 
+    /// The admin socket's path.
+    pub fn admin_socket(&self) -> &Path {
+        &self.socket
+    }
+
     /// Approve the node waiting at `login_url` and give it to `user`.
     pub fn register_node(&self, user: &str, login_url: &str) -> anyhow::Result<serde_json::Value> {
         let key = login_url.rsplit('/').next().unwrap_or_default();
@@ -219,6 +224,11 @@ impl RustscaleProcess {
     pub fn approve_routes(&self, id: u64, routes: &[&str]) -> anyhow::Result<serde_json::Value> {
         let (id, routes) = (id.to_string(), routes.join(","));
         self.admin(&["nodes", "approve-routes", "--id", &id, "--routes", &routes])
+    }
+
+    /// `rustscale nodes delete`: remove node `id` for good.
+    pub fn delete_node(&self, id: u64) -> anyhow::Result<serde_json::Value> {
+        self.admin(&["nodes", "delete", &id.to_string()])
     }
 
     /// `rustscale nodes expire`: end the login of node `id` now.

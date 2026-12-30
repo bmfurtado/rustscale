@@ -114,13 +114,12 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   `tailscale.com/` are refused except the ones Tailscale lets a policy
   hand out. Everything else under that domain is the control plane's to
   give.
-- **`via` is compiled, not yet steered.** The routers a grant names get
-  the rules for the destinations their approved routes cover and see
-  the grant's sources. A source is not yet steered to the named router:
-  where another router serves the same subnet and was chosen for it,
-  the source's traffic goes there and is dropped, so such a grant can
-  fall short of the access it gives but cannot widen it. Steering the
-  sources to the named routers' routes is #60.
+- **`via` goes through the routers it names and no other.** The
+  routers a grant names get the rules for the destinations their
+  approved routes cover and see the grant's sources, and a source is
+  told of the route on those routers alone, even where another router
+  was chosen to serve the same subnet for everyone else. How the router
+  is picked is in `0009-routes.md`.
 - **`user:*@domain`** names every user whose e-mail address is in that
   domain, as a source or destination. It is refused as a group member,
   as on Tailscale.

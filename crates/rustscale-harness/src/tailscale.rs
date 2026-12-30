@@ -337,6 +337,13 @@ impl TailscaleNode {
         serde_json::from_str(&text).context("parsing tailscale whois --json")
     }
 
+    /// `tailscale debug netmap`: the network map the client holds, built
+    /// from everything the control server has sent it so far.
+    pub fn netmap(&self) -> anyhow::Result<serde_json::Value> {
+        let text = self.container.exec_ok(&["tailscale", "debug", "netmap"])?;
+        serde_json::from_str(&text).context("parsing tailscale debug netmap")
+    }
+
     /// `tailscale dns status --json`: the DNS settings the client took
     /// from the control server.
     pub fn dns_status(&self) -> anyhow::Result<serde_json::Value> {

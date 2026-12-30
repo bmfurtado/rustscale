@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
+use crate::config::SocketMode;
 use crate::tailcfg::{format_time, parse_time};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -775,24 +776,67 @@ async fn expire_node(
     Ok(Json(node_view(&state, &serving, node, user)))
 }
 
-/// Bind the admin socket, replacing a stale one, readable and writable by
-/// its owner and group only.
-pub fn bind(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("removing stale socket {}", path.display()));
+/// Bind the admin socket, replacing a stale one, with file mode `mode`:
+/// who may open it administers the server.
+///
+/// A socket is created with whatever mode the process's umask leaves, and
+/// a connection made before its mode is set stays open afterwards. So the
+/// socket is made inside a directory only this user can enter, given its
+/// mode there, and then moved into place.
+pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    // Socket paths are limited to about a hundred bytes, so the socket's
+    // first path is no longer than its final one, for any file name of
+    // three bytes or more: the directory's name shrinks with the file name.
+    // The directory is always a new one of this call's own: nothing that
+    // was already there is touched, and servers whose sockets share a
+    // directory do not meet. One left behind by a server that was killed
+    // mid-way stays, holding at most a socket nobody listens on.
+    let name_len = path.file_name().map_or(0, |name| name.len());
+    let digits = name_len.saturating_sub(3).clamp(1, 3);
+    let hidden = if name_len >= 4 { "." } else { "" };
+    let mut attempts = 0;
+    let private = loop {
+        let mut random = [0u8; 2];
+        getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+        let name = format!("{:03x}", u16::from_be_bytes(random) & 0xfff);
+        let private = dir.join(format!("{hidden}{}", &name[..digits]));
+        match std::fs::DirBuilder::new().mode(0o700).create(&private) {
+            Ok(()) => break private,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 32 => {
+                attempts += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating {}", private.display()));
+            }
         }
-    }
-    let listener = tokio::net::UnixListener::bind(path)
-        .with_context(|| format!("binding admin socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .with_context(|| format!("setting permissions on {}", path.display()))?;
-    Ok(listener)
+    };
+    let staged = private.join("s");
+    let made = (|| {
+        let listener = tokio::net::UnixListener::bind(&staged).with_context(|| {
+            format!(
+                "binding admin socket {} (made at {} first)",
+                path.display(),
+                staged.display()
+            )
+        })?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode.0))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+        // Replaces a stale socket in one step.
+        std::fs::rename(&staged, path)
+            .with_context(|| format!("putting the admin socket at {}", path.display()))?;
+        Ok(listener)
+    })();
+    // After the move the directory is empty; after a failure it may still
+    // hold the socket.
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&private);
+    made
 }
 
 /// Client for the admin API over its Unix socket.

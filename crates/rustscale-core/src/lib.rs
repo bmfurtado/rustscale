@@ -21,8 +21,8 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
     InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
-    PostureProvider, RegistrationId, RegistrationRequest, RequestId, StateCtx, Store, TailnetView,
-    Transaction,
+    PostureProvider, RegistrationId, RegistrationRequest, RequestId, RouterRoutes, StateCtx, Store,
+    TailnetView, Transaction,
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
@@ -30,6 +30,7 @@ use rustscale_types::{
 use tokio::sync::watch;
 
 pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
+pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
 pub use pending::PendingRegistration;
 use pending::{Pending, Wait};
@@ -70,6 +71,8 @@ impl Plugins {
 pub struct CoreConfig {
     pub ipv4_prefix: Ipv4Net,
     pub ipv6_prefix: Ipv6Net,
+    /// How a new node's addresses are chosen from the prefixes.
+    pub ip_allocation: IpAllocation,
     /// Domain under which node names live, e.g. `ts.example.com`.
     pub base_domain: String,
     /// How long the key of a node that belongs to a user stays valid
@@ -115,6 +118,7 @@ impl Default for CoreConfig {
         Self {
             ipv4_prefix: "100.64.0.0/10".parse().expect("valid"),
             ipv6_prefix: "fd7a:115c:a1e0::/48".parse().expect("valid"),
+            ip_allocation: IpAllocation::Sequential,
             base_domain: "rustscale.internal".into(),
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
             magic_dns: true,
@@ -764,10 +768,12 @@ impl Tailnet {
                 node
             }
             None => {
-                let ipv4 = ipalloc::next_v4(self.inner.config.ipv4_prefix, &taken)
-                    .ok_or(CoreError::AddressesExhausted)?;
-                let ipv6 = ipalloc::next_v6(self.inner.config.ipv6_prefix, &taken)
-                    .ok_or(CoreError::AddressesExhausted)?;
+                let config = &self.inner.config;
+                let allocation = config.ip_allocation;
+                let ipv4 = allocation.v4(config.ipv4_prefix, &taken);
+                let ipv6 = allocation.v6(config.ipv6_prefix, &taken);
+                let ipv4 = ipv4.ok_or(CoreError::AddressesExhausted)?;
+                let ipv6 = ipv6.ok_or(CoreError::AddressesExhausted)?;
                 store
                     .create_node(NewNode {
                         user: grant.user,
@@ -1211,6 +1217,16 @@ impl Tailnet {
     }
 
     pub(crate) fn serving(&self, nodes: &[Node], now: SystemTime) -> BTreeMap<NodeId, Vec<IpNet>> {
+        self.routers(nodes, now)
+            .into_iter()
+            .filter(|router| !router.serving.is_empty())
+            .map(|router| (router.node, router.serving))
+            .collect()
+    }
+
+    /// What each router can hand to its peers now: the routes it serves
+    /// and those it stands by for. Nodes with neither are left out.
+    pub(crate) fn routers(&self, nodes: &[Node], now: SystemTime) -> Vec<RouterRoutes> {
         let config = &self.inner.config;
         let able: Vec<&Node> = nodes
             .iter()
@@ -1236,7 +1252,17 @@ impl Tailnet {
         // A node whose key has run out is nobody's peer: it is offered
         // as an exit node to no one.
         let current = nodes.iter().filter(|n| !key_expired(n, now));
-        routes::serving(current, &primaries)
+        let mut serving = routes::serving(current, &primaries);
+        let mut standby = routes::standby(&able, &primaries);
+        let routers: BTreeSet<NodeId> = serving.keys().chain(standby.keys()).copied().collect();
+        routers
+            .into_iter()
+            .map(|node| RouterRoutes {
+                node,
+                serving: serving.remove(&node).unwrap_or_default(),
+                standby: standby.remove(&node).unwrap_or_default(),
+            })
+            .collect()
     }
 
     /// Remove a node. Its open map stream, if any, is told the node is
@@ -1269,13 +1295,17 @@ impl Tailnet {
                 let (id, hostname) = (nodes[at].id.0, nodes[at].hostname.clone());
                 let before = changes.len();
                 if nodes[at].ipv4.is_none() {
-                    let ip = ipalloc::next_v4(config.ipv4_prefix, &nodes)
+                    let ip = config
+                        .ip_allocation
+                        .v4(config.ipv4_prefix, &nodes)
                         .ok_or(CoreError::AddressesExhausted)?;
                     nodes[at].ipv4 = Some(ip);
                     changes.push(format!("assigned IPv4 {ip} to node {id} ({hostname})"));
                 }
                 if nodes[at].ipv6.is_none() {
-                    let ip = ipalloc::next_v6(config.ipv6_prefix, &nodes)
+                    let ip = config
+                        .ip_allocation
+                        .v6(config.ipv6_prefix, &nodes)
                         .ok_or(CoreError::AddressesExhausted)?;
                     nodes[at].ipv6 = Some(ip);
                     changes.push(format!("assigned IPv6 {ip} to node {id} ({hostname})"));

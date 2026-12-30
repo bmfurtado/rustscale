@@ -80,6 +80,40 @@ fn two_nodes_register_with_preauth_key_and_ping() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn nodes_with_randomly_allocated_addresses_reach_each_other() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "{}\n[prefixes]\nv4 = \"100.72.0.0/16\"\nallocation = \"random\"\n",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    let (ip_a, ip_b) = (a.ipv4().unwrap(), b.ipv4().unwrap());
+    assert!(ip_a.starts_with("100.72.") && ip_b.starts_with("100.72."));
+    assert_ne!(ip_a, ip_b);
+    // Sequential allocation gives exactly these two, in this order; two
+    // random picks out of 65534 match them once in billions of runs.
+    assert_ne!((ip_a.as_str(), ip_b.as_str()), ("100.72.0.1", "100.72.0.2"));
+
+    a.wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let out = a
+        .ping(&ip_b)
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn clients_register_and_ping_through_a_server_serving_https_itself() {
     require_docker!();
     let net = Network::create().unwrap();
@@ -2507,4 +2541,89 @@ fn a_client_is_told_only_of_the_routes_the_policy_lets_it_use() {
     // The router itself serves both.
     let own = router.status().unwrap()["Self"].clone();
     assert_eq!(own["PrimaryRoutes"].as_array().unwrap().len(), 2, "{own:#}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_grant_sends_its_sources_through_the_routers_it_names() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let lan = Network::create().unwrap();
+    let subnet = lan.subnet().unwrap();
+    let host = GreetingHost::start(&lan, 8080, "hello-from-the-lan").unwrap();
+    let host_ip = host.ip_on(&lan).unwrap();
+    // Two routers serve the LAN. Bob may use it through whichever serves
+    // it; Alice only through the second, which stands by for the first.
+    server
+        .set_policy(&format!(
+            r#"{{
+                "tagOwners": {{"tag:first": ["alice@"], "tag:second": ["alice@"]}},
+                "grants": [
+                    {{"src": ["alice@"], "dst": ["{subnet}"], "ip": ["*"], "via": ["tag:second"]}},
+                    {{"src": ["bob@"], "dst": ["{subnet}"], "ip": ["*"]}},
+                    {{"src": ["bob@"], "dst": ["tag:first", "tag:second"], "ip": ["*"]}},
+                ],
+                "autoApprovers": {{"routes": {{"{subnet}": ["tag:first", "tag:second"]}}}},
+            }}"#
+        ))
+        .unwrap();
+    let key = |tag: &str| server.create_auth_key("alice", &["--tag", tag]).unwrap();
+    let (first_key, second_key) = (key("tag:first"), key("tag:second"));
+    let alices = server.create_auth_key("alice", &[]).unwrap();
+    let bobs = server.create_auth_key("bob", &[]).unwrap();
+
+    let first = TailscaleNode::start_on_networks(&[&net, &lan], "first").unwrap();
+    let second = TailscaleNode::start_on_networks(&[&net, &lan], "second").unwrap();
+    let alice = TailscaleNode::start(&net, "alice").unwrap();
+    let bob = TailscaleNode::start(&net, "bob").unwrap();
+    join(&server, &first, &first_key);
+    join(&server, &alice, &alices);
+    join(&server, &bob, &bobs);
+    for client in [&alice, &bob] {
+        client.set(&["--accept-routes"]).unwrap();
+    }
+    let advertise = format!("--advertise-routes={subnet}");
+    first.set(&[&advertise]).unwrap();
+    let wait = Duration::from_secs(30);
+
+    // While only the first router is there, Bob uses it and Alice has
+    // no way to the LAN: the first router is not even her peer.
+    eventually(&server, wait, || {
+        bob.read_greeting(&host_ip, host.port(), Duration::from_secs(5))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    assert!(alice.peer("first").unwrap().is_none());
+    assert!(
+        alice
+            .read_greeting(&host_ip, host.port(), Duration::from_secs(3))
+            .is_err()
+    );
+
+    // The second router joins and stands by. Alice is sent through it;
+    // Bob stays with the first.
+    join(&server, &second, &second_key);
+    second.set(&[&advertise]).unwrap();
+    eventually(&server, wait, || {
+        alice
+            .read_greeting(&host_ip, host.port(), Duration::from_secs(5))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    assert_eq!(
+        alice.known_peer("second").unwrap()["PrimaryRoutes"],
+        serde_json::json!([subnet])
+    );
+    assert!(alice.peer("first").unwrap().is_none());
+    assert_eq!(
+        bob.known_peer("first").unwrap()["PrimaryRoutes"],
+        serde_json::json!([subnet])
+    );
+    bob.wait_for_peers(2, wait).unwrap();
+    let seen = bob.known_peer("second").unwrap();
+    assert!(seen["PrimaryRoutes"].is_null(), "{seen:#}");
+    bob.read_greeting(&host_ip, host.port(), Duration::from_secs(5))
+        .unwrap();
 }

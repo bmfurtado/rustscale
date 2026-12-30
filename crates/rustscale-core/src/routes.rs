@@ -77,6 +77,26 @@ pub(crate) fn elect(
         .collect()
 }
 
+/// The subnet routes each of `able` could serve now but another node was
+/// chosen for. Nodes with none have no entry.
+pub(crate) fn standby(
+    able: &[&Node],
+    primaries: &BTreeMap<IpNet, NodeId>,
+) -> BTreeMap<NodeId, Vec<IpNet>> {
+    let mut standby: BTreeMap<NodeId, Vec<IpNet>> = BTreeMap::new();
+    for node in able {
+        for route in node.routes() {
+            if primaries
+                .get(&route)
+                .is_some_and(|primary| *primary != node.id)
+            {
+                standby.entry(node.id).or_default().push(route);
+            }
+        }
+    }
+    standby
+}
+
 /// The routes each node serves: the subnet routes it is primary for and,
 /// for each of `nodes`, its exit routes, sorted. Nodes serving none have
 /// no entry.

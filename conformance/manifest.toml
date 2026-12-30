@@ -12,6 +12,22 @@ status = "partial"
 tests = ["rustscale-server::health_returns_ok"]
 
 [[feature]]
+id = "server.version"
+area = "server"
+source = "headscale"
+description = "Version endpoint (`/version`); reports the version only, no commit or build time"
+status = "partial"
+tests = ["rustscale-server::version_endpoint_reports_the_build"]
+
+[[feature]]
+id = "cli.version"
+area = "cli"
+source = "headscale"
+description = "Print the version (`version`); the version only, no commit or build time"
+status = "partial"
+tests = ["rustscale-server::version_command_prints_the_version_without_a_server_or_config"]
+
+[[feature]]
 id = "cli.configtest"
 area = "cli"
 source = "headscale"
@@ -76,8 +92,16 @@ id = "protocol.map-stream"
 area = "protocol"
 source = "tailscale-client"
 description = "Streaming network map updates"
+# An open stream is sent only what changed: new and changed peers, patches
+# to single fields of a peer, removed peers, and the parts of the map that
+# differ. Clients older than capability version 36 get the whole map again.
 status = "partial"
 tests = [
+    "rustscale-server::an_open_stream_is_sent_only_what_changed",
+    "rustscale-server::a_change_a_patch_cannot_say_sends_the_peer_whole",
+    "rustscale-server::clients_too_old_for_changes_are_sent_the_whole_map_again",
+    "rustscale-server::a_patch_sets_fields_and_cannot_clear_them",
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
     "rustscale-server::map_stream_sends_self_then_peer_updates",
@@ -468,13 +492,15 @@ area = "policy"
 source = "headscale"
 description = "Grants syntax"
 # `ip` and `app` grants are enforced, including the paired capabilities
-# for Taildrive and peer relays. `via` is compiled and checked against
-# Tailscale's captures; sources are not yet steered to the routers a
-# grant names (#60).
+# for Taildrive and peer relays. `via` gives its sources their routes on
+# the routers it names, checked against Tailscale's captures.
 status = "partial"
 tests = [
     "rustscale-policy::grant_packet_filters_match_tailscale",
     "rustscale-policy::grant_peer_visibility_matches_tailscale",
+    "rustscale-policy::grants_steer_routes_to_the_routers_tailscale_steers_them_to",
+    "rustscale-core::the_policy_can_send_a_node_to_a_router_standing_by",
+    "rustscale-server::a_grant_sends_its_sources_through_the_routers_it_names",
     "rustscale-policy::grant_policies_tailscale_rejects_are_rejected_with_its_message",
     "rustscale-server::a_rule_granting_capabilities_is_written_as_tailscale_writes_it",
     "rustscale-server::grants_open_ports_and_hand_out_capabilities",
@@ -557,8 +583,13 @@ source = "headscale"
 description = "MagicDNS names"
 # Unique names for nodes that share a hostname, and names that follow the
 # device's hostname. Renaming from the CLI is `cli.nodes.rename` (#14).
+# Clients are also told to answer reverse lookups of node addresses
+# themselves, as under Headscale.
 status = "partial"
 tests = [
+    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
+    "rustscale-core::reverse_zones_cover_exactly_the_prefix",
+    "rustscale-core::an_administrators_resolvers_for_a_reverse_zone_are_kept",
     "rustscale-server::clients_resolve_each_other_by_magic_dns_name",
     "rustscale-server::clients_report_the_same_dns_settings_as_under_headscale",
     "rustscale-server::without_magic_dns_clients_are_told_it_is_off",
@@ -719,6 +750,56 @@ tests = [
     "rustscale-server::files_that_cannot_be_loaded_leave_the_previous_certificate_in_use",
     "rustscale-server::the_server_does_not_start_with_files_it_cannot_use",
     "rustscale-server::tls_needs_both_the_certificate_and_the_key",
+]
+
+[[feature]]
+id = "config.prefixes.allocation"
+area = "server"
+source = "headscale"
+description = "Sequential or random address allocation (`prefixes.allocation`)"
+status = "implemented"
+tests = [
+    "rustscale-server::nodes_with_randomly_allocated_addresses_reach_each_other",
+    "rustscale-core::random_allocation_picks_inside_the_prefix_and_skips_what_is_not_free",
+    "rustscale-core::random_allocation_falls_back_to_the_lowest_free_address",
+    "rustscale-core::random_allocation_spreads_over_the_prefix",
+    "rustscale-core::new_and_missing_addresses_are_picked_at_random_when_configured",
+    "rustscale-server::address_allocation_is_sequential_or_random",
+]
+
+[[feature]]
+id = "config.log"
+area = "server"
+source = "headscale"
+description = "Log level and text or JSON log format (`log.level`, `log.format`)"
+status = "implemented"
+tests = [
+    "rustscale-server::log_format_json_writes_one_json_object_per_line",
+    "rustscale-server::the_log_level_comes_from_the_config_unless_rust_log_is_set",
+    "rustscale-server::log_level_and_format_are_read_from_the_config",
+]
+
+[[feature]]
+id = "config.admin-socket-permission"
+area = "server"
+source = "headscale"
+description = "File mode of the admin socket (`admin_socket_permission`; Headscale's `unix_socket_permission`)"
+status = "implemented"
+tests = [
+    "rustscale-server::the_admin_socket_gets_the_configured_permission",
+    "rustscale-server::admin_client_talks_to_the_socket",
+    "rustscale-server::admin_socket_permission_is_an_octal_file_mode",
+]
+
+[[feature]]
+id = "config.oidc.only-start-if-available"
+area = "auth"
+source = "headscale"
+description = "Start without OIDC login when the provider cannot be reached (`oidc.only_start_if_oidc_is_available`)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins",
+    "rustscale-server::an_unreachable_oidc_provider_stops_startup_unless_told_otherwise",
 ]
 
 [[feature]]
