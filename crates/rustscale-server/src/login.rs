@@ -475,7 +475,7 @@ async fn callback(
             // Whatever the login was for has stopped waiting while
             // the person was at the provider. It may have been either,
             // so the page says what holds for both.
-            Err(_) => {
+            Err(page) if page.status() == StatusCode::NOT_FOUND => {
                 let gone = message(
                     StatusCode::NOT_FOUND,
                     "Link expired",
@@ -483,6 +483,8 @@ async fn callback(
                 );
                 return with_cookie(gone, &spent_cookie);
             }
+            // The store could not be read: that is not an expired link.
+            Err(page) => return with_cookie(page, &spent_cookie),
         }
     };
     let (Some(cookie_value), Some(csrf)) = (random_token(), random_token()) else {
