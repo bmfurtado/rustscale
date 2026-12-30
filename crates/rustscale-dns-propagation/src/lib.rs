@@ -203,13 +203,20 @@ impl AuthoritativeCheck {
 
     async fn held_on(&self, server: SocketAddr, name: &Name) -> Result<Vec<PublicRecord>, String> {
         let mut held = Vec::new();
+        let mut exists = false;
         for kind in HELD_TYPES {
             let answer = ask(server, name, kind, self.interval * 2).await?;
+            exists |= answer.exists;
             for record in public_records(&answer.records, name) {
                 if !held.contains(&record) {
                     held.push(record);
                 }
             }
+        }
+        // A name that holds none of these and still exists has other
+        // records, or names below it.
+        if held.is_empty() && exists {
+            held.push(PublicRecord::Exists);
         }
         Ok(held)
     }
@@ -269,6 +276,9 @@ impl AuthoritativeCheck {
 
 struct Answer {
     records: Vec<Record>,
+    /// Whether anything exists at the name or below it: false only when
+    /// the server said the name does not exist.
+    exists: bool,
 }
 
 /// Ask `server` one question over TCP. An answer that says the name
@@ -290,8 +300,9 @@ async fn ask(
         background.abort();
         let answer = answer.map_err(|e| e.to_string())?;
         match answer.metadata.response_code {
-            ResponseCode::NoError | ResponseCode::NXDomain => Ok(Answer {
+            code @ (ResponseCode::NoError | ResponseCode::NXDomain) => Ok(Answer {
                 records: answer.answers.clone(),
+                exists: code == ResponseCode::NoError,
             }),
             other => Err(other.to_string()),
         }

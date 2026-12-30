@@ -301,7 +301,13 @@ impl Tailnet {
         // the client hangs up while the provider is still at work.
         let challenges = &self.inner.challenges;
         let _waiting = Waiting::new(challenges, node.id)?;
-        self.refuse_name_in_use(&domain).await?;
+        // A value of this server's own at the name is what makes the
+        // name exist, and the name was looked at before that one went
+        // in.
+        let ours = challenges.state().values.keys().any(|k| k.0 == key.0);
+        if !ours {
+            self.refuse_name_in_use(&domain).await?;
+        }
         let adding = tokio::spawn({
             let tailnet = self.clone();
             let key = key.clone();
@@ -343,7 +349,9 @@ impl Tailnet {
     }
 
     /// Refuse `domain` when the public DNS already holds something at
-    /// it other than addresses of this tailnet.
+    /// it or below it, other than addresses of this tailnet. Below it
+    /// too, because the record that proves a name also proves the
+    /// wildcard for every name under it.
     ///
     /// A node picks its hostname. Where the base domain is shared with
     /// other hosts, a node named `www` would otherwise get a certificate
@@ -363,7 +371,7 @@ impl Tailnet {
         let foreign = records.iter().find(|record| match record {
             PublicRecord::Address(IpAddr::V4(a)) => !config.ipv4_prefix.contains(a),
             PublicRecord::Address(IpAddr::V6(a)) => !config.ipv6_prefix.contains(a),
-            PublicRecord::Other(_) => true,
+            PublicRecord::Other(_) | PublicRecord::Exists => true,
         });
         if let Some(record) = foreign {
             tracing::warn!(
@@ -619,6 +627,24 @@ mod tests {
     #[derive(Debug)]
     struct Slow(Option<Duration>);
 
+    /// The public DNS as the zone's nameservers show it: a name exists
+    /// once a challenge is published below it.
+    #[derive(Debug)]
+    struct Mirror(Arc<Zone>);
+
+    #[async_trait]
+    impl DnsPropagation for Mirror {
+        async fn wait_for_txt(&self, _: &Ctx, _: &str, _: &str) -> PluginResult<()> {
+            Ok(())
+        }
+
+        async fn records_at(&self, _: &Ctx, name: &str) -> PluginResult<Vec<PublicRecord>> {
+            let below = format!("{ACME_CHALLENGE_PREFIX}{name}");
+            let exists = !self.0.values_at(&below).is_empty();
+            Ok(exists.then_some(PublicRecord::Exists).into_iter().collect())
+        }
+    }
+
     /// A public DNS that holds records at every name asked about, or
     /// cannot be asked.
     #[derive(Debug)]
@@ -860,6 +886,9 @@ mod tests {
             vec![address("2001:db8::80")],
             vec![PublicRecord::Other("MX".into())],
             vec![PublicRecord::Other("CNAME".into())],
+            // Nothing at the name, but hosts below it, which a wildcard
+            // certificate would cover.
+            vec![PublicRecord::Exists],
             vec![address("100.64.0.1"), address("192.0.2.80")],
         ] {
             let Setup { net, zone } = setup_with(config(), Some(Holding(Some(held.clone())))).await;
@@ -892,6 +921,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(zone.changes(), ["add a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nodes_own_challenge_does_not_count_as_its_name_being_in_use() {
+        let store = Arc::new(MemoryStore::new());
+        let user = store.create_user("alice").await.unwrap().id;
+        let zone = Arc::new(Zone::default());
+        let mut plugins = Plugins::with_store(store);
+        plugins.auth = vec![Arc::new(AnyKey(Grant::user(user)))];
+        plugins.dns = Some(zone.clone());
+        plugins.dns_propagation = Some(Arc::new(Mirror(zone.clone())));
+        let net = Tailnet::with_config(plugins, config());
+        join(&net, 1, "laptop").await;
+        let own = challenge("laptop");
+
+        // The two values of a wildcard certificate, then the first
+        // again: the name exists by now, through this server alone.
+        publish(&net, 1, &own, &value('a')).await.unwrap();
+        publish(&net, 1, &own, &value('b')).await.unwrap();
+        publish(&net, 1, &own, &value('a')).await.unwrap();
+        assert_eq!(zone.values_at(&own), [value('a'), value('b')]);
+
+        // A record nobody here knows of, such as one a killed server
+        // left behind, is somebody else's.
+        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        assert!(zone.values_at(&own).is_empty());
+        zone.records.lock().unwrap().push(TxtRecord {
+            zone: ZONE.into(),
+            name: own.clone(),
+            value: value('z'),
+            ttl: Duration::from_secs(60),
+        });
+        let refused = publish(&net, 1, &own, &value('c')).await;
+        assert!(
+            matches!(refused, Err(ChallengeError::NameInUse)),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

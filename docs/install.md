@@ -288,9 +288,9 @@ service gives the same warning when HTTPS is turned on.
 **Keep the base domain for the tailnet alone.** A device picks its own
 name. If the base domain were `example.com`, a device named `www` would
 ask for a certificate for `www.example.com`. rustscale refuses when the
-name already holds an address outside the tailnet, an alias or a mail
-exchanger in the public DNS, but a name you start using later is not
-protected from a device that already has it.
+name, or any name below it, already exists in the public DNS with
+anything but addresses of the tailnet, but a name you start using later
+is not protected from a device that already has it.
 
 What to expect:
 
@@ -308,8 +308,9 @@ What to expect:
   base domain.
 - A record is removed ten minutes after a node last asked for it, and
   when the server stops. Should the server be killed, a few
-  `_acme-challenge` TXT records stay in the zone; they are of no use to
-  anyone and can be deleted.
+  `_acme-challenge` TXT records stay in the zone. Delete them: they
+  are of no use to anyone, and a node whose name holds one that this
+  server did not publish is taken for a name in use and refused.
 
 The decisions behind this are in
 [`decisions/0018-node-certificates.md`](decisions/0018-node-certificates.md).

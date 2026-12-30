@@ -920,6 +920,7 @@ tests = [
     "rustscale-core::a_node_can_publish_only_the_challenge_of_its_own_name",
     "rustscale-core::a_node_whose_key_expired_publishes_nothing",
     "rustscale-core::a_name_the_public_dns_already_uses_gets_no_record",
+    "rustscale-core::a_nodes_own_challenge_does_not_count_as_its_name_being_in_use",
     "rustscale-core::a_node_named_like_an_extra_record_gets_no_certificate",
     "rustscale-core::a_node_is_answered_once_its_record_can_be_seen",
     "rustscale-core::a_record_that_never_shows_is_given_up_on_and_removed_later",

@@ -90,8 +90,10 @@ against a real DNS server and Let's Encrypt's test CA.
    to a service. (0006 already keeps new devices off such names; this
    covers a device that had the name first.)
 4. A node whose name already holds something in the public DNS gets no
-   record either: an address outside the tailnet's ranges, an alias or
-   a mail exchanger, also when a wildcard makes it up. Tailscale's
+   record either: an address outside the tailnet's ranges, an alias, a
+   mail exchanger or any other record, also when a wildcard makes it
+   up, and also when the name is empty but has names below it, since
+   the same record proves the wildcard under the name. Tailscale's
    service needs no such rule, because nothing but tailnets lives under
    `ts.net`. Here the base domain may be shared with real hosts, and a
    device named `www` would get a certificate the world trusts for the

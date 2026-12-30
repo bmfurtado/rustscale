@@ -43,6 +43,9 @@ pub enum PublicRecord {
     Address(IpAddr),
     /// A record of any other type, by the type's name: `CNAME`, `MX`.
     Other(String),
+    /// None of the above, but the name exists: it holds records of
+    /// types that were not asked for, or there are names below it.
+    Exists,
 }
 
 /// Looks at the public DNS, as the rest of the world sees it.
@@ -62,8 +65,9 @@ pub trait DnsPropagation: Send + Sync + std::fmt::Debug {
     /// context's deadline has passed.
     async fn wait_for_txt(&self, ctx: &Ctx, name: &str, value: &str) -> PluginResult<()>;
 
-    /// The records the zone's own nameservers serve at `name` itself,
-    /// including ones a wildcard makes up for it. TXT records are left
-    /// out. A failure to find out is an error, never an empty answer.
+    /// What the zone's own nameservers serve at `name`, including what
+    /// a wildcard makes up for it. Empty only when they say that
+    /// nothing exists at the name or below it. A failure to find out is
+    /// an error, never an empty answer.
     async fn records_at(&self, ctx: &Ctx, name: &str) -> PluginResult<Vec<PublicRecord>>;
 }

@@ -336,7 +336,8 @@ fn a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it() {
     // same name comes along. A third name points at tailnet addresses.
     let setup = setup(
         None,
-        "www.ts IN A 192.0.2.80\nnas.ts IN A 100.64.0.99\nmail.ts IN MX 10 www.ts",
+        "www.ts IN A 192.0.2.80\nnas.ts IN A 100.64.0.99\nmail.ts IN MX 10 www.ts\n\
+         api.apps.ts IN A 192.0.2.81",
     );
     setup.server.create_user("alice").unwrap();
     let key = setup
@@ -345,12 +346,15 @@ fn a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it() {
         .unwrap();
     let www = setup.client("www");
     let mail = setup.client("mail");
+    // Nothing is at this name, but a host is below it, and the record
+    // that proves a name proves the wildcard under it too.
+    let apps = setup.client("apps");
     let nas = setup.client("nas");
-    for node in [&www, &mail, &nas] {
+    for node in [&www, &mail, &apps, &nas] {
         setup.join(node, &key);
     }
 
-    for (node, hostname) in [(&www, "www"), (&mail, "mail")] {
+    for (node, hostname) in [(&www, "www"), (&mail, "mail"), (&apps, "apps")] {
         let said = get_certificate(node, hostname).expect_err("the name is someone else's");
         assert!(said.contains("403"), "{said}\n{}", setup.logs(node));
         let challenge = format!("_acme-challenge.{}", name_of(hostname));
