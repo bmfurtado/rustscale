@@ -3208,6 +3208,37 @@ async fn routes_seen(net: &Tailnet, viewer: NodeId, of: NodeId) -> Vec<IpNet> {
 }
 
 #[tokio::test]
+async fn a_router_whose_key_expired_stays_listed_and_serves_nothing() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store.clone());
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    }));
+    let net = Tailnet::new(plugins);
+    let router = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let client = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let _online = net.connect(router.id);
+    let routes = ["10.1.0.0/16", "0.0.0.0/0", "::/0"];
+    advertise(&net, router.id, &routes).await;
+    net.set_approved_routes(router.id, &nets(&routes))
+        .await
+        .unwrap();
+    assert_eq!(routes_seen(&net, client.id, router.id).await.len(), 3);
+
+    // Its key runs out while it is connected, with its routes approved
+    // and advertised as before.
+    net.set_node_expiry(router.id, Some(SystemTime::now()))
+        .await
+        .unwrap();
+    assert_eq!(expired_peers_of(&net, client.id).await, [router.id]);
+    let map = net.netmap(client.id).await.unwrap().unwrap();
+    assert!(map.routes.is_empty(), "{:?}", map.routes);
+    assert!(net.serving_routes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_route_is_served_only_once_advertised_and_approved() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;

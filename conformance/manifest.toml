@@ -166,6 +166,7 @@ tests = [
     "rustscale-server::an_expired_node_is_cut_off_until_its_user_logs_in_again",
     "rustscale-server::a_node_whose_key_expires_is_cut_off_while_connected",
     "rustscale-server::a_node_whose_key_expires_while_it_is_away_is_shown_expired_to_its_peer",
+    "rustscale-core::a_router_whose_key_expired_stays_listed_and_serves_nothing",
     "rustscale-server::logout_and_nodes_expire_keep_the_node_as_headscale_does",
     "rustscale-core::an_expired_node_must_log_in_again_and_is_cut_off_meanwhile",
     "rustscale-core::nodes_of_users_expire_and_tagged_nodes_do_not",
