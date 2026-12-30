@@ -71,6 +71,12 @@ connection. For a user the administrator created, the page behind it
 names the `rustscale ssh-checks approve` command for an administrator to
 run; `rustscale ssh-checks list` shows the connections waiting.
 
+`rustscale nodes update-client <id>` asks a connected device to update
+its Tailscale client, as `tailscale update` on the device does. A device
+is asked only once its owner has allowed it with
+`tailscale set --auto-update`. `rustscale nodes list` shows each device's
+client version, and marks a client that is updating.
+
 With `metrics_listen_addr` set, the server serves Prometheus metrics at
 `/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists
 them.
