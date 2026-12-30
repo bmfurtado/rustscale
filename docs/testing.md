@@ -123,6 +123,9 @@ another node fetches the served page with `curl`, trusting Pebble's root
 alone. Pebble sits behind an nginx that adds the `Location` header Let's
 Encrypt sends with a finalize answer and Pebble leaves out, without
 which a client fails whenever its certificate is not ready at once.
+These tests are not compared with Headscale yet: the pinned release
+answers the request to publish a record with 501, and the feature is
+only on its main branch (#136).
 
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.
