@@ -501,7 +501,7 @@ async fn map(
     let metrics = state.metrics.clone();
     tokio::spawn(async move {
         // Held for the life of the stream: the node is online while it lives.
-        let _connection = tailnet.connect(node.id);
+        let mut connection = tailnet.connect(node.id);
         let mut changes = tailnet.subscribe();
         changes.mark_changed();
         let start = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
@@ -577,6 +577,15 @@ async fn map(
                         }
                     }
                 }
+                // After the first map, so that a client always learns
+                // its own node before it is asked anything.
+                ping = connection.next_ping(), if sent_whole.is_some() => {
+                    let frame = encode_frame(&req.compress, &tailcfg::MapResponse {
+                        ping_request: Some(ping_request(ping)),
+                        ..Default::default()
+                    });
+                    (frame, MapResponse::Ping)
+                }
                 _ = keepalive.tick(), if req.keep_alive => {
                     let frame = encode_frame(&req.compress, &tailcfg::MapResponse { keep_alive: true, ..Default::default() });
                     (frame, MapResponse::KeepAlive)
@@ -593,6 +602,16 @@ async fn map(
         rx.recv().await.map(|b| (Ok::<_, Infallible>(b), rx))
     });
     Response::new(Body::from_stream(stream))
+}
+
+fn ping_request(ping: rustscale_core::Ping) -> tailcfg::PingRequest {
+    tailcfg::PingRequest {
+        url: ping.url,
+        url_is_noise: ping.url_is_noise,
+        log: ping.log,
+        types: ping.types,
+        payload: ping.payload,
+    }
 }
 
 fn stream_body(frames: Vec<Bytes>) -> Response {

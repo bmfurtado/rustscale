@@ -3124,3 +3124,72 @@ async fn the_policys_node_attributes_reach_the_nodes_they_target() {
         json!({ssh: [], "ssh-env-vars": []})
     );
 }
+
+#[tokio::test]
+async fn a_ping_goes_out_at_once_in_a_response_of_its_own() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let tailnet = &server.state.tailnet;
+
+    let head = rustscale_core::Ping {
+        url: "https://localhost/machine/ping-response?id=1".to_owned(),
+        url_is_noise: true,
+        types: String::new(),
+        payload: Vec::new(),
+        log: false,
+    };
+    // Without a stream there is nobody to send it to, and it is not kept.
+    assert!(!tailnet.send_ping(NodeId(1), head.clone()));
+
+    let mut stream_a = a.map_stream(1, "zstd").await;
+    let mut stream_b = b.map_stream(2, "").await;
+    stream_a.until("peer b", |m| m["Peers"][0]["ID"] == 2).await;
+    stream_b.until("peer a", |m| m["Peers"][0]["ID"] == 1).await;
+
+    // Nothing in the tailnet changes, and the ping still goes out.
+    assert!(tailnet.send_ping(NodeId(1), head));
+    let sent = raw_until(&mut stream_a, "ping", |m| m.get("PingRequest").is_some()).await;
+    let response = sent.last().unwrap();
+    assert_eq!(fields(response), ["PingRequest"]);
+    assert_eq!(
+        response["PingRequest"],
+        json!({"URL": "https://localhost/machine/ping-response?id=1", "URLIsNoise": true}),
+    );
+
+    // A request for the client to run comes as Go writes bytes.
+    let c2n = rustscale_core::Ping {
+        url: "https://localhost/machine/c2n-response?id=2".to_owned(),
+        url_is_noise: false,
+        types: "c2n".to_owned(),
+        payload: b"POST /update HTTP/1.1\r\n\r\n".to_vec(),
+        log: true,
+    };
+    assert!(tailnet.send_ping(NodeId(2), c2n));
+    let sent = raw_until(&mut stream_b, "ping", |m| m.get("PingRequest").is_some()).await;
+    assert_eq!(
+        sent.last().unwrap()["PingRequest"],
+        json!({
+            "URL": "https://localhost/machine/c2n-response?id=2",
+            "Log": true,
+            "Types": "c2n",
+            "Payload": "UE9TVCAvdXBkYXRlIEhUVFAvMS4xDQoNCg==",
+        }),
+    );
+
+    // Only the node asked was sent it: the next thing its neighbour is
+    // sent is a change to the tailnet.
+    drop(stream_b);
+    let next = raw_until(&mut stream_a, "b offline", |m| {
+        m["PeersChangedPatch"][0]["Online"] == false
+    })
+    .await;
+    assert!(next.iter().all(|m| m.get("PingRequest").is_none()));
+}
