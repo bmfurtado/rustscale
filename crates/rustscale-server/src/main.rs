@@ -331,24 +331,27 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         Some(files) => Public::Tls(TlsListener::new(listener, files, RELOAD_INTERVAL)?),
         None => Public::Plain(listener),
     };
+    // Likewise a metrics address that cannot be bound.
+    let metrics_listener = match config.metrics_listen_addr {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding metrics_listen_addr {addr}"))?,
+        ),
+        None => None,
+    };
+    let metrics_addr = match &metrics_listener {
+        Some(listener) => listener.local_addr()?.to_string(),
+        None => "off".to_owned(),
+    };
     tracing::info!(
         %addr,
         server_url = %config.server_url,
         admin_socket = %config.admin_socket.display(),
         tls = config.tls().is_some(),
+        metrics = %metrics_addr,
         "listening"
     );
-
-    let metrics_listener = match config.metrics_listen_addr {
-        Some(addr) => {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("binding metrics_listen_addr {addr}"))?;
-            tracing::info!(addr = %listener.local_addr()?, "serving metrics");
-            Some(listener)
-        }
-        None => None,
-    };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
