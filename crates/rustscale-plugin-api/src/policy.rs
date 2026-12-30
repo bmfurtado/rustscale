@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustscale_types::{Actor, FilterRule, IpNet, Node, NodeId, SshRule, User};
+use rustscale_types::{Actor, DerpMap, FilterRule, IpNet, Node, NodeId, SshRule, User};
 
 use crate::{Ctx, PluginResult};
 
@@ -121,6 +121,15 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
             .filter(|router| router.node != node && !router.serving.is_empty())
             .map(|router| (router.node, router.serving.clone()))
             .collect())
+    }
+
+    /// The relays nodes are sent, `configured` being the map merged from
+    /// the server's [`DerpSource`](crate::DerpSource)s. A Tailscale
+    /// policy file can add regions of the tailnet's own and take regions
+    /// out (its `derpMap`). An engine without such a notion keeps the
+    /// default, which sends the configured relays as they are.
+    fn derp_map(&self, _ctx: &Ctx, configured: DerpMap) -> PluginResult<DerpMap> {
+        Ok(configured)
     }
 
     /// Which peers `node` should see in its netmap.

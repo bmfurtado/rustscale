@@ -13,6 +13,7 @@ mod checks;
 mod compile;
 mod engine;
 mod model;
+mod relays;
 mod ssh;
 mod ssh_tests;
 
@@ -23,5 +24,6 @@ pub use model::{
     Acl, Alias, AutoApprovers, AutoGroup, Destination, Grant, NodeAttr, Owner, Policy, PolicyError,
     PolicyTest, ProtocolPorts,
 };
+pub use relays::Relays;
 pub use ssh::{CheckPeriod, Ssh};
 pub use ssh_tests::SshTest;

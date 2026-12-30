@@ -15,6 +15,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::hujson;
+use crate::relays::Relays;
 use crate::ssh::{Ssh, parse_ssh};
 use crate::ssh_tests::SshTest;
 
@@ -287,6 +288,9 @@ pub struct Policy {
     /// SSH logins the policy's author expects the `ssh` rules to allow
     /// and refuse. See [`Policy::run_ssh_tests`].
     pub ssh_tests: Vec<SshTest>,
+    /// `derpMap`: what the policy changes about the relays the server is
+    /// configured with.
+    pub relays: Relays,
     /// Whether the text had neither `acls` nor `grants`, so that `acls`
     /// holds the default rule and not anything the author wrote.
     access_unstated: bool,
@@ -308,13 +312,7 @@ pub struct PolicyTest {
 }
 
 /// Sections of a Tailscale policy file this engine does not act on.
-const UNSUPPORTED_SECTIONS: &[&str] = &[
-    "postures",
-    "ipsets",
-    "derpMap",
-    "disableIPv4",
-    "oneCGNATRoute",
-];
+const UNSUPPORTED_SECTIONS: &[&str] = &["postures", "ipsets", "disableIPv4", "oneCGNATRoute"];
 
 impl Policy {
     /// Parses and validates a policy file. An accepted policy has no
@@ -378,6 +376,7 @@ impl Policy {
                     };
                 }
                 "ssh" => ssh = Some(value),
+                "derpMap" => policy.relays = Relays::parse(value)?,
                 "$schema" => {}
                 section if UNSUPPORTED_SECTIONS.contains(&section) => {
                     if !is_empty(value) {

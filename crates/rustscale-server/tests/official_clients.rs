@@ -4400,3 +4400,109 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     assert!(out.contains("pong"), "{out}");
 }
+
+/// A policy's `derpMap` decides the relays clients use. It takes the
+/// configured region out and announces the same relay as a region of
+/// its own: clients make that their relay and reach each other through
+/// it, and follow when the policy changes the region.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_use_the_relays_the_policy_sets() {
+    require_docker!();
+    let (net, relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    // The server's relay, announced by the policy under another region.
+    let url = server.login_server();
+    let (host, port) = url
+        .trim_start_matches("http://")
+        .split_once(':')
+        .expect("a host and a port");
+    let policy = |code: &str| {
+        format!(
+            r#"{{
+                "derpMap": {{"Regions": {{
+                    "{configured}": null,
+                    "900": {{
+                        "RegionID": 900, "RegionCode": "{code}", "RegionName": "Set in the policy",
+                        "Nodes": [{{"Name": "900a", "RegionID": 900, "HostName": "{host}",
+                                   "DERPPort": {port}, "STUNPort": {stun}}}],
+                    }},
+                }}}},
+            }}"#,
+            configured = EmbeddedRelay::REGION_ID,
+            stun = relay.stun_port(),
+        )
+    };
+    server.set_policy(&policy("policy")).unwrap();
+
+    // Clients do not finish `tailscale up` without a relay, and the
+    // configured one is not announced: the policy's is the one they use.
+    let a = TailscaleNode::start_relay_only(&net, "node-a").unwrap();
+    let b = TailscaleNode::start_relay_only(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let home_relay = |node: &TailscaleNode| node.status().unwrap()["Self"]["Relay"].clone();
+    let both_on = |code: &str| {
+        wait_until(
+            &format!("both clients make {code:?} their relay"),
+            Duration::from_secs(100),
+            &server,
+            || home_relay(&a) == code && home_relay(&b) == code,
+        );
+    };
+    both_on("policy");
+
+    let b_ip = b.ipv4().unwrap();
+    let ping = [
+        "tailscale",
+        "ping",
+        "--until-direct=false",
+        "-c",
+        "5",
+        &b_ip,
+    ];
+    let pings_via = |code: &str| {
+        // The first relayed ping can time out while the path warms up.
+        a.container().exec(&ping).unwrap();
+        let pings = a.container().exec_ok(&ping).unwrap_or_else(|e| {
+            panic!(
+                "{e}\nServer log:\n{}\nClient log:\n{}",
+                server.logs(),
+                a.container().logs()
+            )
+        });
+        let via = format!("via DERP({code})");
+        assert_eq!(
+            pings.lines().filter(|line| line.contains(&via)).count(),
+            5,
+            "{pings}"
+        );
+    };
+    pings_via("policy");
+
+    // The policy changes its region: connected clients learn it without
+    // reconnecting.
+    server.set_policy(&policy("changed")).unwrap();
+    both_on("changed");
+    pings_via("changed");
+
+    // A section Tailscale would refuse is refused in its words and
+    // changes nothing.
+    let err = server
+        .set_policy(r#"{"derpMap": {"OmitDefaultRegions": true}}"#)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("OmitDefaultRegions specified but no custom DERP regions specified"),
+        "{err}"
+    );
+    assert_eq!(
+        server.policy().unwrap().as_deref(),
+        Some(policy("changed").as_str())
+    );
+    assert_eq!(home_relay(&a), "changed");
+}

@@ -4351,3 +4351,83 @@ async fn a_stream_that_stops_taking_pings_holds_only_a_few() {
     }
     assert!(net.send_ping(a.id, ping("https://control/again")));
 }
+
+/// A policy engine that takes one relay region out of the configured
+/// ones.
+#[derive(Debug)]
+struct RelayRemover(u32);
+
+impl PolicyEngine for RelayRemover {
+    fn name(&self) -> &'static str {
+        "test-relay-remover"
+    }
+    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
+        Ok(())
+    }
+    fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
+        Ok(())
+    }
+    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
+        Ok(())
+    }
+    fn filter_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+        Ok(Vec::new())
+    }
+    fn visible_peers(&self, _: &Ctx, _: TailnetView<'_>, _: NodeId) -> PluginResult<Vec<NodeId>> {
+        Ok(Vec::new())
+    }
+    fn ssh_rules_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
+        Ok(Vec::new())
+    }
+    fn derp_map(&self, _: &Ctx, mut configured: DerpMap) -> PluginResult<DerpMap> {
+        configured.regions.retain(|region| region.id != self.0);
+        Ok(configured)
+    }
+}
+
+#[tokio::test]
+async fn the_policy_engine_has_the_last_word_on_the_relays_nodes_are_sent() {
+    let region = |id| DerpRegion {
+        id,
+        code: format!("r{id}"),
+        name: String::new(),
+        avoid: false,
+        no_measure_no_home: false,
+        nodes: vec![],
+    };
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(Arc::clone(&store));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    }));
+    // Two sources, so the engine is asked about the merged map.
+    plugins.derp = vec![
+        Arc::new(StaticDerpSource(DerpMap {
+            regions: vec![region(1)],
+        })),
+        Arc::new(StaticDerpSource(DerpMap {
+            regions: vec![region(2)],
+        })),
+    ];
+    plugins.policy = Some(Arc::new(RelayRemover(2)));
+    let net = Tailnet::new(plugins);
+
+    let ids = |map: &DerpMap| map.regions.iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(&net.derp_map().await.unwrap()), [1]);
+    // A node's netmap carries the same map.
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let map = net.netmap(node.id).await.unwrap().unwrap();
+    assert_eq!(ids(&map.derp), [1]);
+}
