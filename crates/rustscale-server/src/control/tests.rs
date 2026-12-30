@@ -64,7 +64,7 @@ impl Server {
             Some(u) => u,
             None => store.create_user(user).await.unwrap(),
         };
-        rustscale_auth_preauth::create_key(&**store, user.id, opts)
+        rustscale_auth_preauth::create_key(&**store, user.id, rustscale_types::Actor::Admin, opts)
             .await
             .unwrap()
             .0
@@ -1247,6 +1247,7 @@ fn alice() -> rustscale_plugin_api::Identity {
             profile_pic_url: Some("https://idp.example/alice.png".into()),
         },
         key_expiry: None,
+        role: None,
     }
 }
 
