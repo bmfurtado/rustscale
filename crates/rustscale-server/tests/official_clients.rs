@@ -4822,3 +4822,90 @@ fn a_client_asked_to_update_starts_updating_itself() {
     let refused = update("allows").unwrap_err().to_string();
     assert!(refused.contains("is not connected"), "{refused}");
 }
+
+/// Serve `body` as JSON to every request on a port of this machine, for
+/// as long as the test runs, and return the URL.
+fn serve_json(body: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/stable/?mode=json",
+        listener.local_addr().unwrap()
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            // The request fits one read: it has no body.
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_client_older_than_the_newest_listed_is_shown_as_out_of_date() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    // A server that reads `list` as the list of newest clients, with one
+    // client joined to it, and how the server lists that client. Each
+    // server has a relay of its own and is gone when the call returns.
+    let listed_under = |auto_update: &str, list: &'static str, out_of_date: bool| {
+        let relay = EmbeddedRelay::new().unwrap();
+        let config = format!(
+            "{}\n[auto_update]\n{auto_update}client_versions_url = {:?}\n",
+            relay.rustscale_config(),
+            serve_json(list)
+        );
+        let server = RustscaleProcess::start(bin, &config).unwrap();
+        server.create_user("alice").unwrap();
+        let key = server.create_auth_key("alice", &[]).unwrap();
+        let node = TailscaleNode::start(&net, "device").unwrap();
+        join(&server, &node, &key);
+        if out_of_date {
+            wait_until("the list is read", Duration::from_secs(30), &server, || {
+                listed(&server, "device").unwrap()["update_available"] == true
+            });
+        } else {
+            // The list is read as the server starts, long before the
+            // client has joined; this is only to be sure.
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        let table = server.admin_text(&["nodes", "list"]).unwrap();
+        (listed(&server, "device").unwrap(), table)
+    };
+
+    // A list that names a newer client for Linux than any there is: the
+    // client in the container, whatever its version, is behind it.
+    let all_newer = r#"{"TarballsVersion": "999.0.0", "MSIsVersion": "999.0.0"}"#;
+    let (node, table) = listed_under("", all_newer, true);
+    let version = node["client_version"].as_str().unwrap();
+    assert!(
+        table.contains(&format!("{version} (update available)")),
+        "{table}"
+    );
+
+    // A list whose newest Linux client is older than the one running,
+    // and one that names a newer client for Windows only: nothing to
+    // update.
+    for list in [
+        r#"{"TarballsVersion": "1.0.0"}"#,
+        r#"{"MSIsVersion": "999.0.0"}"#,
+    ] {
+        let (node, table) = listed_under("", list, false);
+        assert_eq!(node["update_available"], false, "{list}");
+        assert!(node["client_version"].is_string());
+        assert!(!table.contains("update available"), "{table}");
+    }
+
+    // Told not to look, the server knows of no newer client.
+    let (node, _) = listed_under("check_client_versions = false\n", all_newer, false);
+    assert_eq!(node["update_available"], false);
+}

@@ -2539,6 +2539,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "prometheus-client",
+ "reqwest",
  "rustls",
  "rustscale-auth-oidc",
  "rustscale-auth-preauth",

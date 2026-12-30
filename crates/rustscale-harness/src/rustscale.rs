@@ -98,6 +98,12 @@ impl RustscaleProcess {
             );
             ca_file = Some(path("ca.pem"));
         }
+        // No test server asks Tailscale which clients are newest, unless
+        // the test says where to ask.
+        let versions = match extra_config.contains("[auto_update]") {
+            true => "",
+            false => "[auto_update]\ncheck_client_versions = false\n",
+        };
         std::fs::write(
             &config_path,
             format!(
@@ -107,6 +113,7 @@ impl RustscaleProcess {
                  admin_socket = {socket:?}\n\
                  {tls_config}\
                  {extra_config}\n\
+                 {versions}\
                  [store]\n\
                  backend = \"sqlite\"\n\
                  path = {db:?}\n",
