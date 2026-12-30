@@ -157,6 +157,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         node_key    BLOB NOT NULL CHECK (length(node_key) = 32),
         key_expiry  INTEGER,
         proved_at   INTEGER NOT NULL,
+        period      INTEGER NOT NULL CHECK (period >= 0),
         for_every_device_at INTEGER,
         PRIMARY KEY (source, destination)
     ) STRICT, WITHOUT ROWID;

@@ -818,6 +818,7 @@ pub async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(store: &
         node_key: NodeKey::from_bytes([9; 32]),
         key_expiry: Some(at + Duration::from_secs(86_400)),
         at,
+        period: Duration::new(3600, 5),
         for_every_device: Some(at - Duration::from_secs(5)),
     };
     assert_eq!(store.ssh_check_proofs(laptop.id).await.unwrap(), []);
@@ -827,6 +828,7 @@ pub async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(store: &
     let to_web = proof(laptop.id, web.id, at);
     let to_db = SshCheckProof {
         key_expiry: None,
+        period: Duration::ZERO,
         for_every_device: None,
         ..proof(laptop.id, db.id, at + Duration::from_secs(60))
     };

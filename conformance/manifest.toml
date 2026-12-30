@@ -608,6 +608,7 @@ tests = [
     "rustscale-server::a_check_rule_holds_a_connection_until_someone_vouches_for_it",
     "rustscale-server::a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login",
     "rustscale-server::a_proof_for_an_ssh_check_outlasts_a_restart",
+    "rustscale-server::an_approval_is_not_reused_by_another_rule_for_longer_than_it_was_given_for",
     "rustscale-server::an_ssh_check_approval_outlasts_a_server_restart",
     "rustscale-server::an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_held",
     "rustscale-server::one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server",

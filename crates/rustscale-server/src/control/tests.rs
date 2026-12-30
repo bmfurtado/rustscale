@@ -2187,6 +2187,87 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
 }
 
 #[tokio::test]
+async fn an_approval_is_not_reused_by_another_rule_for_longer_than_it_was_given_for() {
+    let server = server().await;
+    for (n, name) in [(1, "laptop"), (2, "desk")] {
+        let key = server.auth_key("alice", Default::default()).await;
+        server.connect(n).await.register(n, name, Some(&key)).await;
+    }
+    let mut desk = server.connect(2).await;
+    let tailnet = &server.state.tailnet;
+    // Two check rules for the same two devices: root is asked about
+    // every time, everyone else as the second rule says.
+    let policy = |others: &str| {
+        format!(
+            r#"{{"ssh": [
+                {{"action": "check", "src": ["alice@"], "dst": ["autogroup:self"],
+                  "users": ["root"], "checkPeriod": "always"}},
+                {{"action": "check", "src": ["alice@"], "dst": ["autogroup:self"],
+                  "users": ["autogroup:nonroot"]{others}}},
+            ]}}"#
+        )
+    };
+    let hourly = policy(r#", "checkPeriod": "1h""#);
+    tailnet.set_policy(&hourly).await.unwrap();
+    let root = "/machine/ssh/action/1/to/2?ssh_user=root&local_user=root";
+    let alice = "/machine/ssh/action/1/to/2?ssh_user=alice&local_user=alice";
+    let vouch = async |desk: &mut NoiseClient, ask: &str, covers: Option<Duration>| {
+        let (id, wait) = sign_in(&desk.get(ask).await.1);
+        let shown = tailnet.pending_ssh_check(&id).await.unwrap().unwrap();
+        assert_eq!(shown.period, covers);
+        assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
+        assert_eq!(desk.get(&wait).await.1["accept"], true);
+    };
+    let held = async |desk: &mut NoiseClient, ask: &str| {
+        let (_, action) = desk.get(ask).await;
+        assert!(action["holdAndDelegate"].is_string(), "{action}");
+    };
+    let pass = async |time: Duration| {
+        let store = &tailnet.plugins().store;
+        for mut proof in store.ssh_check_proofs(NodeId(1)).await.unwrap() {
+            proof.at -= time;
+            proof.for_every_device = proof.for_every_device.map(|at| at - time);
+            store.put_ssh_check_proof(proof).await.unwrap();
+        }
+    };
+    let hour = Duration::from_secs(3600);
+
+    // An approval of a root login was shown as covering that connection
+    // only. It lets no other login in, under either rule.
+    vouch(&mut desk, root, Some(Duration::ZERO)).await;
+    held(&mut desk, alice).await;
+    held(&mut desk, root).await;
+    tailnet.set_policy(&policy("")).await.unwrap();
+    held(&mut desk, alice).await;
+    tailnet.set_policy(&hourly).await.unwrap();
+
+    // One given for an hour counts for an hour, also once the rule gives
+    // twelve.
+    vouch(&mut desk, alice, Some(hour)).await;
+    assert_eq!(desk.get(alice).await.1["accept"], true);
+    held(&mut desk, root).await;
+    tailnet.set_policy(&policy("")).await.unwrap();
+    assert_eq!(desk.get(alice).await.1["accept"], true);
+    pass(hour + Duration::from_secs(1)).await;
+    held(&mut desk, alice).await;
+
+    // One given for twelve hours counts for an hour under a rule that
+    // gives an hour.
+    vouch(&mut desk, alice, None).await;
+    tailnet.set_policy(&hourly).await.unwrap();
+    assert_eq!(desk.get(alice).await.1["accept"], true);
+    // An approval for a shorter time in between does not cut it short.
+    vouch(&mut desk, root, Some(Duration::ZERO)).await;
+    assert_eq!(desk.get(alice).await.1["accept"], true);
+    pass(hour + Duration::from_secs(1)).await;
+    held(&mut desk, alice).await;
+    tailnet.set_policy(&policy("")).await.unwrap();
+    assert_eq!(desk.get(alice).await.1["accept"], true);
+    pass(hour * 11).await;
+    held(&mut desk, alice).await;
+}
+
+#[tokio::test]
 async fn a_proof_for_an_ssh_check_outlasts_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rustscale.db");

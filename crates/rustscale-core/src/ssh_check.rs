@@ -4,8 +4,9 @@
 //! person behind it has proved who they are lately. If not, the person is
 //! sent off to prove it and the device waits for the outcome.
 //!
-//! Everything here lives in memory: after a restart a held connection is
-//! handed a new sign-in, and everyone proves themselves once more.
+//! That a person proved themselves is kept in the store, so that a
+//! restart does not ask everyone again. The sign-ins that wait live in
+//! memory: after a restart a held connection is handed a new one.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -467,7 +468,12 @@ impl Tailnet {
                         // vouched was shown that it would, and the rule
                         // still says so.
                         let wide = shown.is_none() && checked.period.is_none();
-                        match self.prove(connection, checked.holder, wide).await {
+                        // Nor does it count for longer than they were
+                        // shown, or than the rule now gives.
+                        let period = shown
+                            .unwrap_or(DEFAULT_CHECK_PERIOD)
+                            .min(checked.period.unwrap_or(DEFAULT_CHECK_PERIOD));
+                        match self.prove(connection, checked.holder, period, wide).await {
                             Ok(()) => {}
                             // The node went while the answer was on its
                             // way.
@@ -493,18 +499,19 @@ impl Tailnet {
         // period, and one the person gave under such a rule for any
         // device counts for all of them.
         let proofs = self.store().ssh_check_proofs(connection.source).await?;
+        // A proof for this device counts for as long as it was given
+        // for, and no longer than this rule lets one count: the rule a
+        // login falls under may not be the one the proof was given
+        // under.
+        let asked = checked.period.unwrap_or(DEFAULT_CHECK_PERIOD);
         let recently = proofs.iter().any(|proof| {
             let here = proof.destination == connection.destination;
             checked.holder.gave(proof)
-                && match checked.period {
-                    Some(period) => here && given_within(proof.at, period),
-                    None => {
-                        here && given_within(proof.at, DEFAULT_CHECK_PERIOD)
-                            || proof
-                                .for_every_device
-                                .is_some_and(|at| given_within(at, DEFAULT_CHECK_PERIOD))
-                    }
-                }
+                && (here && given_within(proof.at, proof.period.min(asked))
+                    || checked.period.is_none()
+                        && proof
+                            .for_every_device
+                            .is_some_and(|at| given_within(at, DEFAULT_CHECK_PERIOD)))
         });
         if recently {
             return Ok(Some(SshCheckAnswer::Accept));
@@ -518,11 +525,13 @@ impl Tailnet {
     /// Record that the person behind the source of `connection`, which
     /// is the node `holder` describes, has proved who they are. The
     /// proof is stored, so that a restart does not ask everyone again.
-    /// `wide` if it also counts for other devices.
+    /// It counts for `period` on this device, and if `wide` for other
+    /// devices too.
     async fn prove(
         &self,
         connection: &SshConnection,
         holder: Holder,
+        period: Duration,
         wide: bool,
     ) -> CoreResult<()> {
         let now = SystemTime::now();
@@ -532,22 +541,34 @@ impl Tailnet {
             if let Some(cut_off) = now.checked_sub(PROOF_LIFETIME) {
                 tx.delete_ssh_check_proofs_before(cut_off).await?;
             }
-            // A proof for one device does not undo an earlier one that
-            // counts for all of them.
+            // One proof is kept for each pair. A new one does not undo
+            // an earlier one from the same node that counts for longer,
+            // or that counts for every device.
             let before = tx.ssh_check_proofs(connection.source).await?;
-            let for_every_device = wide.then_some(now).or_else(|| {
-                let before = before
-                    .iter()
-                    .find(|proof| proof.destination == connection.destination)?;
-                holder.gave(before).then_some(before.for_every_device)?
-            });
+            let before = before
+                .into_iter()
+                .find(|proof| proof.destination == connection.destination)
+                .filter(|proof| holder.gave(proof));
+            let outlasts = |proof: &&SshCheckProof| {
+                now.duration_since(proof.at)
+                    .is_ok_and(|ago| proof.period.saturating_sub(ago) > period)
+            };
+            let (at, period) = match before.as_ref().filter(outlasts) {
+                Some(longer) => (longer.at, longer.period),
+                None => (now, period),
+            };
+            let for_every_device = match wide {
+                true => Some(now),
+                false => before.and_then(|proof| proof.for_every_device),
+            };
             tx.put_ssh_check_proof(SshCheckProof {
                 source: connection.source,
                 destination: connection.destination,
                 user: holder.user,
                 node_key: holder.node_key,
                 key_expiry: holder.key_expiry,
-                at: now,
+                at,
+                period,
                 for_every_device,
             })
             .await?;

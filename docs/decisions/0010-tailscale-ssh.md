@@ -114,8 +114,14 @@ when the connection was held.
   only under such rules. One given under a rule with a period, or under
   `always`, stays with its device even where another rule names no
   period, and so does one asked for under such a rule and given after
-  the policy changed. `ssh-checks list` and the page the person is sent
-  to say what an approval covers.
+  the policy changed. On its own device a proof counts for as long as
+  it was given for, and under a rule that names a shorter period for
+  that long: an approval under `always` lets in that one connection,
+  whatever other check rules there are for the same two devices, and
+  one given for an hour is not good for twelve under another rule. A
+  shorter proof does not cut short a longer one given before it.
+  `ssh-checks list` and the page the person is sent to say what an
+  approval covers.
 - **A proof belongs to the node it was given from.** It stops counting
   when that node goes to another user, logs in again or has its key
   expired, so that expiring a node's key also ends what its user

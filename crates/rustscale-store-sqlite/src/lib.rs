@@ -1041,11 +1041,14 @@ impl Store for SqliteStore {
         self.with(move |conn| {
             let key_expiry = proof.key_expiry.map(to_nanos).transpose()?;
             let for_every_device = proof.for_every_device.map(to_nanos).transpose()?;
+            let period = i64::try_from(proof.period.as_nanos()).map_err(|_| {
+                PluginError::Invalid(format!("a period of {:?} is too long", proof.period))
+            })?;
             let put = conn.execute(
                 "INSERT OR REPLACE INTO ssh_check_proofs
                      (source, destination, user_id, node_key, key_expiry, proved_at,
-                      for_every_device_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                      period, for_every_device_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     proof.source.0 as i64,
                     proof.destination.0 as i64,
@@ -1053,6 +1056,7 @@ impl Store for SqliteStore {
                     proof.node_key.as_bytes().as_slice(),
                     key_expiry,
                     to_nanos(proof.at)?,
+                    period,
                     for_every_device,
                 ],
             );
@@ -1073,7 +1077,7 @@ impl Store for SqliteStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT destination, user_id, node_key, key_expiry, proved_at,
-                            for_every_device_at
+                            for_every_device_at, period
                      FROM ssh_check_proofs WHERE source = ?1 ORDER BY destination",
                 )
                 .map_err(backend)?;
@@ -1086,12 +1090,13 @@ impl Store for SqliteStore {
                         row.get::<_, Option<i64>>(3)?,
                         row.get::<_, i64>(4)?,
                         row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, i64>(6)?,
                     ))
                 })
                 .map_err(backend)?;
             let mut proofs = Vec::new();
             for row in rows {
-                let (destination, user, node_key, key_expiry, at, for_every_device) =
+                let (destination, user, node_key, key_expiry, at, for_every_device, period) =
                     row.map_err(backend)?;
                 proofs.push(SshCheckProof {
                     source,
@@ -1100,6 +1105,7 @@ impl Store for SqliteStore {
                     node_key: NodeKey::from_bytes(key32("node key", node_key)?),
                     key_expiry: key_expiry.map(from_nanos),
                     at: from_nanos(at),
+                    period: Duration::from_nanos(period.unsigned_abs()),
                     for_every_device: for_every_device.map(from_nanos),
                 });
             }

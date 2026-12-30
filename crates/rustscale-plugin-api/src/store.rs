@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
     Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role,
@@ -66,6 +66,9 @@ pub struct SshCheckProof {
     pub node_key: NodeKey,
     pub key_expiry: Option<SystemTime>,
     pub at: SystemTime,
+    /// How long from then the proof counts for connections between
+    /// these two nodes: what whoever gave it was told it would.
+    pub period: Duration,
     /// When the person last proved themselves for this pair under a rule
     /// that lets the proof count for other devices too.
     pub for_every_device: Option<SystemTime>,
