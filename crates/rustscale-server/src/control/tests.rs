@@ -2762,6 +2762,7 @@ async fn approved_routes_are_sent_as_allowed_ips_and_primary_routes() {
         })
         .await;
     assert_eq!(seen["Peers"][0]["AllowedIPs"], with_subnet);
+    let with_subnet_seen_caps = seen["Peers"][0]["CapMap"].clone();
     let own = router_stream
         .until("its own subnet route", |m| {
             m["Node"]["PrimaryRoutes"] == json!(["10.1.0.0/16"])
@@ -2793,6 +2794,19 @@ async fn approved_routes_are_sent_as_allowed_ips_and_primary_routes() {
         ])
     );
     assert_eq!(seen["Peers"][0]["PrimaryRoutes"], json!(["10.1.0.0/16"]));
+    // An exit node the client is offered is one it may suggest. Nothing
+    // marked the router while it was a subnet router only, and the
+    // router is not marked to itself.
+    assert_eq!(seen["Peers"][0]["CapMap"], json!({"suggest-exit-node": []}));
+    assert_eq!(with_subnet_seen_caps, Value::Null);
+    let own = router_stream
+        .until("its own exit routes", |m| {
+            m["Node"]["AllowedIPs"]
+                .as_array()
+                .is_some_and(|ips| ips.len() == 5)
+        })
+        .await;
+    assert!(own["Node"]["CapMap"].get("suggest-exit-node").is_none());
 
     // The router disconnects: nobody serves the subnet, but the exit
     // node is still offered.

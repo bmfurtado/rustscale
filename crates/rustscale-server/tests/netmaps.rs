@@ -148,11 +148,6 @@ const KNOWN: &[Known] = &[
         "Each peer's capability version (#100).",
     ),
     known(
-        "*",
-        &["Peers", "router", "CapMap", "suggest-exit-node"],
-        "Exit nodes are not yet marked for `tailscale exit-node suggest` (#86).",
-    ),
-    known(
         "server",
         &["Peers", "router", "AllowedIPs", "0.0.0.0/0"],
         EXIT_ROUTES,
@@ -160,6 +155,11 @@ const KNOWN: &[Known] = &[
     known(
         "server",
         &["Peers", "router", "AllowedIPs", "::/0"],
+        EXIT_ROUTES,
+    ),
+    known(
+        "server",
+        &["Peers", "router", "CapMap", "suggest-exit-node"],
         EXIT_ROUTES,
     ),
     known(
