@@ -187,7 +187,16 @@ impl AuthoritativeCheck {
         let name = parse_name(name)?;
         let mut last = String::new();
         for host in self.nameservers(&name).await? {
-            for address in self.addresses(&host).await? {
+            // The next nameserver may answer where this one cannot be
+            // found.
+            let addresses = match self.addresses(&host).await {
+                Ok(addresses) => addresses,
+                Err(e) => {
+                    last = e.to_string();
+                    continue;
+                }
+            };
+            for address in addresses {
                 let server = SocketAddr::new(address, self.port);
                 match self.held_on(server, &name).await {
                     Ok(records) => return Ok(records),
@@ -229,9 +238,23 @@ impl AuthoritativeCheck {
     ) -> Result<(), PropagationError> {
         let name = self.target(parse_name(name)?).await?;
         let mut pending: BTreeMap<Name, Vec<IpAddr>> = BTreeMap::new();
+        let mut unreachable = None;
         for host in self.nameservers(&name).await? {
-            let addresses = self.addresses(&host).await?;
-            pending.insert(host, addresses);
+            // A nameserver nobody can find an address for cannot be
+            // asked by a certificate authority either, so the others
+            // are enough.
+            match self.addresses(&host).await {
+                Ok(addresses) => {
+                    pending.insert(host, addresses);
+                }
+                Err(e) => {
+                    tracing::warn!(nameserver = %host, error = %e, "leaving out a nameserver");
+                    unreachable = Some(e);
+                }
+            }
+        }
+        if let (true, Some(e)) = (pending.is_empty(), unreachable) {
+            return Err(e);
         }
         loop {
             // Every address is asked at once, so one that stays silent
