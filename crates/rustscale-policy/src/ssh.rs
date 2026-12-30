@@ -47,13 +47,24 @@ pub struct Ssh {
 
 const NON_ROOT: &str = "autogroup:nonroot";
 
+/// Names of accounts with user id zero: `root` everywhere, and `toor`,
+/// its twin on the BSDs.
+const SUPERUSERS: &[&str] = &["root", "toor"];
+
 /// Whether `name` can only be read as the name of a local user other
-/// than root: a letter or underscore, then letters, digits, `_`, `.` and
-/// `-`. Anything else may be read as a number or an option by the
-/// device looking the user up.
+/// than a superuser: a letter or underscore, then letters, digits, `_`,
+/// `.` and `-`. Anything else may be read as a number or an option by
+/// the device looking the user up. A superuser's name is refused in any
+/// case of its letters, because some systems (macOS) look users up
+/// without regard to case.
+///
+/// The server cannot see a device's accounts, so an account with user
+/// id zero under another name is beyond this.
 fn is_plain_user_name(name: &str) -> bool {
     let mut bytes = name.bytes();
-    name != "root"
+    !SUPERUSERS
+        .iter()
+        .any(|superuser| name.eq_ignore_ascii_case(superuser))
         && bytes
             .next()
             .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
@@ -849,6 +860,12 @@ mod tests {
             user(8, "eve", Some("+0@example.com")),
             user(9, "oscar", Some("-0@example.com")),
             user(10, "victor", Some(" 0@example.com")),
+            // Root as a device that ignores case reads it, and root's
+            // twin on the BSDs.
+            user(11, "wendy", Some("Root@example.com")),
+            user(12, "walter", Some("ROOT@example.com")),
+            user(13, "ted", Some("toor@example.com")),
+            user(14, "tina", Some("Toor@example.com")),
         ];
         let nodes = [
             node(1, 1, &[]),
@@ -861,6 +878,10 @@ mod tests {
             node(8, 8, &[]),
             node(9, 9, &[]),
             node(10, 10, &[]),
+            node(11, 11, &[]),
+            node(12, 12, &[]),
+            node(13, 13, &[]),
+            node(14, 14, &[]),
         ];
         // What each rule sent to the web server lets someone log in as.
         let logins = |users_json: &str| -> Vec<(String, String)> {
@@ -897,8 +918,17 @@ mod tests {
         assert!(with_root.contains(&login("100.64.0.3", "root")));
         assert!(!with_root.iter().any(|(_, local)| matches!(
             local.as_str(),
-            "0" | "00" | "+0" | "-0" | " 0" | "dave" | "Dave"
+            "0" | "00" | "+0" | "-0" | " 0" | "dave" | "Dave" | "Root" | "ROOT" | "toor" | "Toor"
         )));
+        // Naming `toor` gives it to every source, and still not under
+        // another case from an address.
+        let with_toor = logins(r#"["localpart:*@example.com", "toor"]"#);
+        assert!(with_toor.contains(&login("100.64.0.13", "toor")));
+        assert!(
+            !with_toor
+                .iter()
+                .any(|(_, local)| matches!(local.as_str(), "Toor" | "Root" | "ROOT" | "root"))
+        );
         // A rule that names such a login outright still gives it, to
         // every source, as it would without the address.
         let named = logins(r#"["localpart:*@example.com", "+0"]"#);

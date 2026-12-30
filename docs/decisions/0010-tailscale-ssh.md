@@ -32,12 +32,15 @@ local user, and the device's own SSH server applies them.
   Tailscale accepts only a domain it has on record for the tailnet;
   rustscale keeps no such record and accepts any domain, as Headscale
   does. Naming a domain whose addresses the provider does not vouch for
-  is the operator's mistake to avoid. One thing an address never does
-  is make someone root: only a local part that is plainly a user name
-  (a letter or `_`, then letters, digits, `_`, `.`, `-`) and is not
-  `root` gives a login. Any other, such as `0` or `+0`, which a device
-  may read as root's user id, gives none unless the rule also names
-  that user outright. And an address two users hold gives
+  is the operator's mistake to avoid. An address is kept from making someone
+  root by the names a server can know of: only a local part that is
+  plainly a user name (a letter or `_`, then letters, digits, `_`, `.`,
+  `-`) and is not `root` or `toor`, in any case of their letters, gives
+  a login. Any other, such as `0` or `+0`, which a device may read as
+  root's user id, or `Root`, which macOS reads as root, gives none
+  unless the rule also names that user outright. The server cannot see
+  a device's accounts: one with user id zero under another name is not
+  covered. And an address two users hold gives
   neither a login, as it names neither elsewhere in a policy. Headscale has no such
   guard, and the captures hold no such address.
 - **`user:*@<domain>` as a source accepts any domain**, for the same
