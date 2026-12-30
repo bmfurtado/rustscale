@@ -984,6 +984,23 @@ pub async fn web_sessions_are_found_by_token_and_go_with_their_user(store: &dyn 
         .unwrap();
     assert!(again.id > bobs.id);
 
+    // A role that opens the console leaves sessions be. One that does
+    // not ends its user's with the change, and nobody else's.
+    let ids = async || -> Vec<WebSessionId> {
+        let sessions = store.list_web_sessions().await.unwrap();
+        sessions.into_iter().map(|session| session.id).collect()
+    };
+    for role in [Role::Admin, Role::Auditor] {
+        store.set_user_role(bob.id, role).await.unwrap();
+        assert_eq!(ids().await, [second.id, again.id], "{role:?}");
+    }
+    store.set_user_role(bob.id, Role::Member).await.unwrap();
+    assert_eq!(ids().await, [second.id]);
+    let again = store
+        .create_web_session(new(bob.id, 6, at + day))
+        .await
+        .unwrap();
+
     // A user's sessions go with the user, and nobody else's do.
     assert!(store.delete_user(alice.id).await.unwrap());
     let left = store.list_web_sessions().await.unwrap();

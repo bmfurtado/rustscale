@@ -198,13 +198,15 @@ impl Store for MemoryStore {
     }
 
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()> {
-        match self.lock().await.users.get_mut(&id) {
-            Some(user) => {
-                user.role = role;
-                Ok(())
-            }
-            None => Err(PluginError::NotFound(format!("user {}", id.0))),
+        let mut s = self.lock().await;
+        match s.users.get_mut(&id) {
+            Some(user) => user.role = role,
+            None => return Err(PluginError::NotFound(format!("user {}", id.0))),
         }
+        if !role.opens_console() {
+            s.web_sessions.retain(|_, session| session.user != id);
+        }
+        Ok(())
     }
 
     async fn rename_user(&self, id: UserId, name: &str) -> PluginResult<User> {

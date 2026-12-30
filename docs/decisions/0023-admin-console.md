@@ -102,7 +102,9 @@ ready components).
   `web_session_by_token_hash`, `list_web_sessions`,
   `touch_web_session`, `delete_web_session` and
   `delete_web_sessions_expiring_by`. Deleting a user deletes their
-  sessions.
+  sessions, and so does `set_user_role` with a role that does not open
+  the console: the sessions end with the change, wherever it comes
+  from, not at the browser's next request.
 - `InteractiveAuth` has no new method. A console sign-in is a login
   with `LoginPurpose::Join`: who the person is matters, and a session
   the provider already has with the browser will do.

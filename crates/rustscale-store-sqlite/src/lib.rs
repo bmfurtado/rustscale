@@ -743,6 +743,15 @@ impl Store for SqliteStore {
 
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()> {
         self.with(move |conn| {
+            // First, so that whatever happens next no session outlives
+            // the role it was opened under.
+            if !role.opens_console() {
+                conn.execute(
+                    "DELETE FROM web_sessions WHERE user_id = ?1",
+                    params![id.0 as i64],
+                )
+                .map_err(backend)?;
+            }
             let changed = conn
                 .execute(
                     "UPDATE users SET role = ?2 WHERE id = ?1",

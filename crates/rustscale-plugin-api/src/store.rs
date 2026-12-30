@@ -154,6 +154,11 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// Give a user a role. A new user is a [`Role::Member`], and a login
     /// never changes the role. Fails with
     /// [`crate::PluginError::NotFound`] if there is no such user.
+    ///
+    /// A role that does not open the admin console
+    /// ([`Role::opens_console`]) ends the user's console sessions with
+    /// the same change, so that a role given back later does not bring
+    /// an old browser back.
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()>;
     /// Give a local user another name. Fails with
     /// [`crate::PluginError::NotFound`] if there is no such user, with

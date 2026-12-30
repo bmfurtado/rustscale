@@ -4865,10 +4865,11 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
     let (_, user) = net.web_session(&[1; 32]).await.unwrap().unwrap();
     assert_eq!(user.role, Role::NetworkAdmin);
 
-    // Losing the role ends the session, and regaining it does not
-    // bring the session back.
+    // Losing the role ends the session there and then, and regaining
+    // it does not bring the session back: not even when the browser
+    // made no request in between.
     net.set_user_role(alice.id, Role::Member).await.unwrap();
-    assert_eq!(net.web_session(&[1; 32]).await.unwrap(), None);
+    assert_eq!(store.list_web_sessions().await.unwrap(), []);
     net.set_user_role(alice.id, Role::Admin).await.unwrap();
     assert_eq!(net.web_session(&[1; 32]).await.unwrap(), None);
     assert_eq!(store.list_web_sessions().await.unwrap(), []);
