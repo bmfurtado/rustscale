@@ -14,6 +14,11 @@ async fn users_get_sequential_ids_and_unique_names() {
 }
 
 #[tokio::test]
+async fn local_users_are_given_a_profile() {
+    suite::local_users_are_given_a_profile(&store()).await;
+}
+
+#[tokio::test]
 async fn users_are_renamed_and_deleted() {
     suite::users_are_renamed_and_deleted(&store()).await;
 }

@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rustscale_plugin_api::{
-    NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
 };
 use rustscale_types::{
     AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, User,
@@ -303,7 +303,7 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
 
 const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, \
                             tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, \
-                            given_name";
+                            given_name, approved_routes";
 
 /// A node row as SQLite returns it, before validation.
 struct RawNode {
@@ -322,6 +322,7 @@ struct RawNode {
     ephemeral: bool,
     created_at: i64,
     key_expiry: Option<i64>,
+    approved_routes: String,
 }
 
 fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
@@ -341,6 +342,7 @@ fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
         created_at: row.get(12)?,
         key_expiry: row.get(13)?,
         given_name: row.get(14)?,
+        approved_routes: row.get(15)?,
     })
 }
 
@@ -375,6 +377,8 @@ impl RawNode {
             ephemeral: self.ephemeral,
             created_at: from_nanos(self.created_at),
             key_expiry: self.key_expiry.map(from_nanos),
+            approved_routes: serde_json::from_str(&self.approved_routes)
+                .map_err(|e| corrupt("approved routes", e))?,
         })
     }
 }
@@ -407,6 +411,7 @@ struct NodeColumns {
     ephemeral: bool,
     created_at: i64,
     key_expiry: Option<i64>,
+    approved_routes: String,
 }
 
 impl NodeColumns {
@@ -430,6 +435,7 @@ impl NodeColumns {
             ephemeral: node.ephemeral,
             created_at: to_nanos(node.created_at)?,
             key_expiry: node.key_expiry.map(to_nanos).transpose()?,
+            approved_routes: to_json("approved routes", &node.approved_routes)?,
         })
     }
 }
@@ -450,6 +456,7 @@ fn node_fields(node: &Node) -> NewNode {
         ephemeral: node.ephemeral,
         created_at: node.created_at,
         key_expiry: node.key_expiry,
+        approved_routes: node.approved_routes.clone(),
     }
 }
 
@@ -671,6 +678,27 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn set_user_profile(&self, id: UserId, profile: LocalProfile) -> PluginResult<User> {
+        self.with(move |conn| {
+            let updated = conn.query_row(
+                &format!(
+                    "UPDATE users SET display_name = ?2, profile_pic_url = ?3 \
+                     WHERE id = ?1 AND issuer IS NULL RETURNING {USER_COLUMNS}"
+                ),
+                params![id.0 as i64, profile.display_name, profile.profile_pic_url],
+                user_from,
+            );
+            match updated.optional().map_err(backend)? {
+                Some(user) => Ok(user),
+                None if user_exists(conn, id)? => Err(PluginError::Invalid(
+                    "a user from an identity provider is described by the provider".into(),
+                )),
+                None => Err(PluginError::NotFound(format!("user {}", id.0))),
+            }
+        })
+        .await
+    }
+
     async fn delete_user(&self, id: UserId) -> PluginResult<bool> {
         self.with(move |conn| {
             // One statement, so nothing can come to belong to the user
@@ -704,8 +732,9 @@ impl Store for SqliteStore {
             }
             let inserted = tx.execute(
                 "INSERT INTO nodes (user_id, hostname, machine_key, node_key, disco_key, ipv4, \
-                 ipv6, tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 ipv6, tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name, \
+                 approved_routes) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     c.user,
                     c.hostname,
@@ -720,7 +749,8 @@ impl Store for SqliteStore {
                     c.ephemeral,
                     c.created_at,
                     c.key_expiry,
-                    c.given_name
+                    c.given_name,
+                    c.approved_routes
                 ],
             );
             match inserted {
@@ -749,6 +779,7 @@ impl Store for SqliteStore {
                 ephemeral: new.ephemeral,
                 created_at: new.created_at,
                 key_expiry: new.key_expiry,
+                approved_routes: new.approved_routes,
             })
         })
         .await
@@ -760,8 +791,8 @@ impl Store for SqliteStore {
             let updated = conn.execute(
                 "UPDATE nodes SET user_id = ?1, hostname = ?2, machine_key = ?3, node_key = ?4, \
                  disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
-                 ephemeral = ?11, created_at = ?12, key_expiry = ?13, given_name = ?14 \
-                 WHERE id = ?15",
+                 ephemeral = ?11, created_at = ?12, key_expiry = ?13, given_name = ?14, \
+                 approved_routes = ?15 WHERE id = ?16",
                 params![
                     c.user,
                     c.hostname,
@@ -777,6 +808,7 @@ impl Store for SqliteStore {
                     c.created_at,
                     c.key_expiry,
                     c.given_name,
+                    c.approved_routes,
                     node.id.0 as i64
                 ],
             );

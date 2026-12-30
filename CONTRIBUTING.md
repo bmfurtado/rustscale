@@ -42,10 +42,10 @@ A release is a tag. Set `version` under `[workspace.package]` in
 `[workspace.dependencies]`) in a pull request, merge it, then tag that
 commit `v<version>` and push the tag. The
 [Package workflow](.github/workflows/package.yml) refuses a tag that does
-not match the version, builds and checks the image and the archives for
-both architectures, pushes the image to the repository's container
-registry, and creates the GitHub release with the archives, their
-checksums and generated notes. A version with a suffix, such as
+not match the version, builds and checks the image, the archives and the
+Debian packages for both architectures, pushes the image to the repository's container
+registry, and creates the GitHub release with the archives, the
+packages, their checksums and generated notes. A version with a suffix, such as
 `v0.2.0-rc.1`, is published as a pre-release and leaves the `latest`
 image tag alone, as does a release older than the newest one.
 

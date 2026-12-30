@@ -23,7 +23,8 @@ rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 ## Trying it
 
 [docs/install.md](docs/install.md) covers installing it properly: the
-container image, release binaries with a systemd unit, and the reverse
+container image, the Debian package, release binaries with a systemd
+unit, and the reverse
 proxy in front. To try it from a checkout:
 
 ```sh
@@ -42,6 +43,11 @@ tailscale ping <name>                  # nodes reach each other by name
 # (or none does, with `default = "deny-all"` under `[policy]` in the config)
 rustscale policy check --file policy.hujson
 rustscale -c config.toml policy set --file policy.hujson
+
+# let a node route a subnet, or be an exit node, once it offers to
+tailscale set --advertise-routes=10.0.0.0/24 --advertise-exit-node
+rustscale -c config.toml nodes list-routes
+rustscale -c config.toml nodes approve-routes --identifier 1 --routes 10.0.0.0/24,0.0.0.0/0
 ```
 
 The policy file is in [Tailscale's format](https://tailscale.com/kb/1337/policy-syntax).
@@ -72,7 +78,7 @@ a `rustscale nodes register` command for an administrator to run.
 | `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a DERP relay and a Dex identity provider in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
-| `Dockerfile`, `packaging` | The container image, the systemd unit, and the check that the image works |
+| `Dockerfile`, `packaging` | The container image, the systemd unit, the Debian package, and the checks that the image and the package work |
 | `docs/install.md` | How to install and run it |
 | `docs/decisions` | Design decisions and their reasons |
 | `AGENTS.md` | Rules for coding agents writing or reviewing changes |

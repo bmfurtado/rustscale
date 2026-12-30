@@ -31,7 +31,7 @@ Status: proposed (2026-12-29).
   `node_by_machine_key`. Which of them a registration is for is decided
   in the core (`node_for_grant`), in the registration's transaction, so
   the rule lives in one place and no backend can disagree. SQLite
-  rebuilds the node table to drop the constraint (migration 7).
+  rebuilds the node table to drop the constraint (migration 8).
 
 ## Differences from Headscale that remain
 

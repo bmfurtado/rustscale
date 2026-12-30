@@ -96,7 +96,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // locking kept them apart.
     "CREATE UNIQUE INDEX nodes_by_ipv4 ON nodes(ipv4) WHERE ipv4 IS NOT NULL;
     CREATE UNIQUE INDEX nodes_by_ipv6 ON nodes(ipv6) WHERE ipv6 IS NOT NULL;",
-    // 7: a machine may hold several nodes, one for each user who logged
+    // 7: the routes each node is approved to serve, as a JSON list of
+    // prefixes. Nodes from before have none.
+    "ALTER TABLE nodes ADD COLUMN approved_routes TEXT NOT NULL DEFAULT '[]';",
+    // 8: a machine may hold several nodes, one for each user who logged
     // in on it, so its key is no longer unique. SQLite cannot drop the
     // UNIQUE on nodes.machine_key in place: the table is rebuilt, keeping
     // every id and the AUTOINCREMENT counter, and its indexes with it.
@@ -115,13 +118,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         ephemeral   INTEGER NOT NULL CHECK (ephemeral IN (0, 1)),
         created_at  INTEGER NOT NULL,
         key_expiry  INTEGER,
-        given_name  TEXT NOT NULL DEFAULT ''
+        given_name  TEXT NOT NULL DEFAULT '',
+        approved_routes TEXT NOT NULL DEFAULT '[]'
     ) STRICT;
     INSERT INTO nodes_new (id, user_id, hostname, machine_key, node_key, disco_key, ipv4,
                            ipv6, tags, endpoints, hostinfo, ephemeral, created_at,
-                           key_expiry, given_name)
+                           key_expiry, given_name, approved_routes)
         SELECT id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, tags,
-               endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name
+               endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name,
+               approved_routes
         FROM nodes;
     DELETE FROM sqlite_sequence WHERE name = 'nodes_new';
     INSERT INTO sqlite_sequence (name, seq)
@@ -367,18 +372,37 @@ mod tests {
     }
 
     #[test]
+    fn nodes_from_before_approved_routes_have_none() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..6]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('alice');
+             INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, tags, \
+                                endpoints, ephemeral, created_at) \
+             VALUES (1, 'h', 'h', zeroblob(32), zeroblob(32), '[]', '[]', 0, 0);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let routes: String = conn
+            .query_row("SELECT approved_routes FROM nodes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(routes, "[]");
+    }
+
+    #[test]
     fn node_table_rebuild_keeps_rows_and_rules_and_lets_a_machine_hold_several() {
         let insert = |conn: &Connection, name: &str, machine: u8, node: u8, ipv4: &str| {
             conn.execute(
                 "INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, ipv4, \
-                 tags, endpoints, ephemeral, created_at, key_expiry) \
-                 VALUES (1, 'h', ?1, ?2, ?3, ?4, '[\"tag:a\"]', '[]', 1, 5, 6)",
+                 tags, endpoints, ephemeral, created_at, key_expiry, approved_routes) \
+                 VALUES (1, 'h', ?1, ?2, ?3, ?4, '[\"tag:a\"]', '[]', 1, 5, 6, \
+                 '[\"10.0.0.0/8\"]')",
                 rusqlite::params![name, [machine; 32], [node; 32], ipv4],
             )
         };
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        migrate(&mut conn, &MIGRATIONS[..6]).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..7]).unwrap();
         conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
             .unwrap();
         insert(&conn, "one", 1, 1, "100.64.0.1").unwrap();
@@ -394,7 +418,7 @@ mod tests {
                 "SELECT id || ' ' || user_id || ' ' || hostname || ' ' || given_name || ' ' \
                  || hex(machine_key) || ' ' || hex(node_key) || ' ' || ipv4 || ' ' || tags \
                  || ' ' || endpoints || ' ' || ephemeral || ' ' || created_at || ' ' \
-                 || key_expiry FROM nodes ORDER BY id",
+                 || key_expiry || ' ' || approved_routes FROM nodes ORDER BY id",
             )
             .unwrap()
             .query_map([], |r| r.get(0))

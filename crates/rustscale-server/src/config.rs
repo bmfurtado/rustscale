@@ -38,6 +38,11 @@ pub struct Config {
     /// it administers the server.
     #[serde(default = "default_admin_socket")]
     pub admin_socket: PathBuf,
+    /// File mode of the admin socket, in octal.
+    #[serde(default)]
+    pub admin_socket_permission: SocketMode,
+    #[serde(default)]
+    pub log: Log,
     #[serde(default)]
     pub prefixes: Prefixes,
     #[serde(default)]
@@ -72,14 +77,42 @@ pub struct NodeConfig {
     /// means until it logs out. Tagged nodes never expire.
     #[serde(default = "default_node_expiry")]
     pub expiry: Expiry,
+    #[serde(default)]
+    pub ephemeral: EphemeralConfig,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
             expiry: default_node_expiry(),
+            ephemeral: EphemeralConfig::default(),
         }
     }
+}
+
+/// Nodes registered with an ephemeral pre-auth key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EphemeralConfig {
+    /// How long an ephemeral node may stay disconnected before it is
+    /// removed, e.g. `30m`.
+    #[serde(
+        default = "default_ephemeral_inactivity_timeout",
+        deserialize_with = "duration"
+    )]
+    pub inactivity_timeout: Duration,
+}
+
+impl Default for EphemeralConfig {
+    fn default() -> Self {
+        Self {
+            inactivity_timeout: default_ephemeral_inactivity_timeout(),
+        }
+    }
+}
+
+fn default_ephemeral_inactivity_timeout() -> Duration {
+    rustscale_core::CoreConfig::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT
 }
 
 fn default_node_expiry() -> Expiry {
@@ -178,6 +211,12 @@ pub struct OidcConfig {
     /// after `node.expiry`.
     #[serde(default)]
     pub use_expiry_from_token: bool,
+    /// Whether the server refuses to start while the provider cannot be
+    /// reached or does not answer as this issuer. Set to false, it starts
+    /// without OIDC login instead, and stays without it until it is
+    /// restarted. A mistyped issuer on a host that answers looks the same.
+    #[serde(default = "yes")]
+    pub only_start_if_oidc_is_available: bool,
 }
 
 impl OidcConfig {
@@ -229,6 +268,85 @@ pub enum DefaultPolicy {
     DenyAll,
 }
 
+/// The file mode of a Unix socket, written in octal: `"0660"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketMode(pub u32);
+
+impl Default for SocketMode {
+    fn default() -> Self {
+        Self(0o660)
+    }
+}
+
+impl<'de> Deserialize<'de> for SocketMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        let digits = (3..=4).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+        match u32::from_str_radix(&text, 8) {
+            Ok(mode) if digits && mode <= 0o777 => Ok(Self(mode)),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid socket permission {text:?}: expected an octal file mode such as \"0660\""
+            ))),
+        }
+    }
+}
+
+/// What the server logs, and how.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Log {
+    /// The least severe messages logged. The `RUST_LOG` environment
+    /// variable, when set, takes its place.
+    #[serde(default)]
+    pub level: LogLevel,
+    #[serde(default)]
+    pub format: LogFormat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// One line of text per message.
+    #[default]
+    Text,
+    /// One JSON object per message.
+    Json,
+}
+
+/// How a new node's addresses are chosen from the prefixes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Allocation {
+    /// The lowest free address.
+    #[default]
+    Sequential,
+    /// A free address picked at random.
+    Random,
+}
+
 /// Address ranges nodes are allocated from. They have to lie inside the
 /// ranges Tailscale itself uses (100.64.0.0/10 and fd7a:115c:a1e0::/48):
 /// clients treat only those as tailnet addresses, and `*` in a policy
@@ -240,6 +358,8 @@ pub struct Prefixes {
     pub v4: Ipv4Net,
     #[serde(default = "default_v6")]
     pub v6: Ipv6Net,
+    #[serde(default)]
+    pub allocation: Allocation,
 }
 
 impl Default for Prefixes {
@@ -247,6 +367,7 @@ impl Default for Prefixes {
         Self {
             v4: default_v4(),
             v6: default_v6(),
+            allocation: Allocation::default(),
         }
     }
 }
@@ -266,6 +387,13 @@ impl Prefixes {
              accept as tailnet addresses",
             self.v6,
             default_v6()
+        );
+        let via: Ipv6Net = "fd7a:115c:a1e0:b1a::/64".parse().expect("valid");
+        anyhow::ensure!(
+            !via.contains(&self.v6),
+            "prefixes.v6 = {} lies inside {via}, which Tailscale clients route to subnet \
+             routers (4via6): no node can have an address there",
+            self.v6
         );
         Ok(())
     }
@@ -303,6 +431,10 @@ pub struct Dns {
     /// Address records clients answer themselves.
     #[serde(default)]
     pub extra_records: Vec<ExtraRecord>,
+    /// A JSON file of such records, read again whenever it changes.
+    /// Used instead of `extra_records`, not together with it.
+    #[serde(default)]
+    pub extra_records_path: Option<PathBuf>,
 }
 
 /// Resolvers clients are told to use: IP addresses for plain DNS, or
@@ -337,6 +469,7 @@ impl Default for Dns {
             override_local_dns: None,
             search_domains: Vec::new(),
             extra_records: Vec::new(),
+            extra_records_path: None,
         }
     }
 }
@@ -374,6 +507,67 @@ fn parse_resolver(setting: &str, text: &str) -> anyhow::Result<Resolver> {
          DNS-over-HTTPS resolver"
     );
     Ok(Resolver::Https(text.to_owned()))
+}
+
+/// The records of `list`, or what is wrong with one of them. `source`
+/// names where they were read from.
+fn dns_records(source: &str, list: &[ExtraRecord]) -> anyhow::Result<Vec<DnsRecord>> {
+    let mut records = Vec::with_capacity(list.len());
+    for record in list {
+        let ExtraRecord { name, kind, value } = record;
+        anyhow::ensure!(
+            is_domain(name),
+            "{source} has the name {name:?}, which is not a domain name: {DOMAIN_RULES}"
+        );
+        let expected = if value.is_ipv4() { "A" } else { "AAAA" };
+        if let Some(kind) = kind {
+            anyhow::ensure!(
+                kind == "A" || kind == "AAAA",
+                "{source} has a record of type {kind:?} for {name}: clients only answer A \
+                 and AAAA records"
+            );
+            anyhow::ensure!(
+                kind == expected,
+                "{source} gives {name} the address {value} in a record of type {kind}: that \
+                 address needs type {expected}"
+            );
+        }
+        records.push(DnsRecord {
+            name: name.clone(),
+            addr: *value,
+        });
+    }
+    Ok(records)
+}
+
+/// The records in the text of an extra records file: a JSON array of
+/// `{"name": ..., "type": ..., "value": ...}`, read as Headscale reads
+/// it. Headscale decodes the file with Go's JSON decoder, which matches
+/// a key whatever its case and skips keys it does not know, so a file
+/// written by a Go program as `{"Name": ..., "Type": ..., "Value": ...}`
+/// is the same records, and so it is here. One record giving a key
+/// twice in different case is refused, where Headscale uses the last.
+pub fn extra_records_from_json(text: &str) -> anyhow::Result<Vec<DnsRecord>> {
+    let objects: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(text)?;
+    let mut list = Vec::with_capacity(objects.len());
+    for object in objects {
+        let mut known = serde_json::Map::new();
+        for (key, value) in object {
+            let lower = key.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "name" | "type" | "value") {
+                continue;
+            }
+            // Headscale takes whichever spelling comes last in the
+            // file. A record that says one thing twice is more likely a
+            // mistake than a choice, so it is refused instead.
+            anyhow::ensure!(
+                known.insert(lower.clone(), value).is_none(),
+                "the file has a record with {lower:?} more than once, in different case"
+            );
+        }
+        list.push(serde_json::from_value::<ExtraRecord>(known.into())?);
+    }
+    dns_records("the file", &list)
 }
 
 impl Dns {
@@ -458,32 +652,12 @@ impl Dns {
             );
         }
 
-        let mut extra_records = Vec::new();
-        for record in &self.extra_records {
-            let ExtraRecord { name, kind, value } = record;
-            anyhow::ensure!(
-                is_domain(name),
-                "dns.extra_records has the name {name:?}, which is not a domain name: \
-                 {DOMAIN_RULES}"
-            );
-            let expected = if value.is_ipv4() { "A" } else { "AAAA" };
-            if let Some(kind) = kind {
-                anyhow::ensure!(
-                    kind == "A" || kind == "AAAA",
-                    "dns.extra_records has a record of type {kind:?} for {name}: clients \
-                     only answer A and AAAA records"
-                );
-                anyhow::ensure!(
-                    kind == expected,
-                    "dns.extra_records gives {name} the address {value} in a record of type \
-                     {kind}: that address needs type {expected}"
-                );
-            }
-            extra_records.push(DnsRecord {
-                name: name.clone(),
-                addr: *value,
-            });
-        }
+        anyhow::ensure!(
+            self.extra_records.is_empty() || self.extra_records_path.is_none(),
+            "dns.extra_records and dns.extra_records_path are both set: list the records in \
+             the config or in the file, not in both"
+        );
+        let extra_records = dns_records("dns.extra_records", &self.extra_records)?;
 
         Ok(DnsSettings {
             nameservers,
@@ -672,6 +846,21 @@ impl Config {
         Ok(config)
     }
 
+    /// The text and records of the extra records file, if the config
+    /// names one, or why the file cannot be used. Not part of
+    /// [`Self::load`]: commands that only talk to a running server read
+    /// the config too, and must work while the file is being replaced.
+    pub fn read_extra_records(&self) -> anyhow::Result<Option<(String, Vec<DnsRecord>)>> {
+        let Some(path) = &self.dns.extra_records_path else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading dns.extra_records_path {}", path.display()))?;
+        let records = extra_records_from_json(&text)
+            .with_context(|| format!("in dns.extra_records_path {}", path.display()))?;
+        Ok(Some((text, records)))
+    }
+
     /// The certificate and key to serve HTTPS with, if configured.
     pub fn tls(&self) -> Option<crate::tls::CertFiles> {
         Some(crate::tls::CertFiles {
@@ -711,8 +900,32 @@ mod tests {
         assert!(cfg.derp.regions.is_empty());
         assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
         assert_eq!(cfg.node.expiry.0, Some(Duration::from_secs(180 * 86_400)));
+        assert_eq!(
+            cfg.node.ephemeral.inactivity_timeout,
+            Duration::from_secs(30 * 60)
+        );
         assert_eq!(cfg.oidc, None);
         assert_eq!(cfg.operation_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn ephemeral_inactivity_timeout_is_a_duration() {
+        let with = |value: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://rs.example.com\"\n\
+                 [node.ephemeral]\ninactivity_timeout = {value}"
+            ))
+        };
+        assert_eq!(
+            with("\"2m\"").unwrap().node.ephemeral.inactivity_timeout,
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            with("\"0s\"").unwrap().node.ephemeral.inactivity_timeout,
+            Duration::ZERO
+        );
+        assert!(with("\"soon\"").is_err());
+        assert!(with("30").is_err());
     }
 
     #[test]
@@ -774,6 +987,7 @@ mod tests {
         let oidc = cfg.oidc.clone().unwrap();
         assert_eq!(oidc.scope, ["openid", "profile", "email"]);
         assert!(oidc.require_verified_email && !oidc.use_expiry_from_token);
+        assert!(oidc.only_start_if_oidc_is_available);
         assert!(oidc.allowed_domains.is_empty() && oidc.allowed_groups.is_empty());
         assert_eq!(oidc.read_client_secret().unwrap(), "hunter2-secret");
         assert!(!format!("{cfg:?}").contains("hunter2"));
@@ -907,6 +1121,13 @@ mod tests {
         let v6 = with(r#"v6 = "fd00::/8""#).unwrap_err().to_string();
         assert!(v6.contains("prefixes.v6 = fd00::/8"), "{v6}");
         assert!(with("v4 = \"100.100.0.0/16\"\nv6 = \"fd7a:115c:a1e0:ab12::/64\"").is_ok());
+        // The 4via6 range holds no node addresses; a prefix that only
+        // reaches into it has others to give.
+        for inside in ["fd7a:115c:a1e0:b1a::/64", "fd7a:115c:a1e0:b1a:1::/80"] {
+            let err = with(&format!("v6 = \"{inside}\"")).unwrap_err().to_string();
+            assert!(err.contains("4via6"), "{err}");
+        }
+        assert!(with(r#"v6 = "fd7a:115c:a1e0:b1a::/63""#).is_ok());
     }
 
     #[test]
@@ -1062,6 +1283,88 @@ mod tests {
              [dns.nameservers.split]\n\"rustscale.internal\" = [\"10.0.0.53\"]",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn an_extra_records_file_holds_headscales_json() {
+        let records = extra_records_from_json(
+            r#"[
+                {"name": "grafana.ts.example.com", "type": "A", "value": "100.64.0.9"},
+                {"name": "grafana.ts.example.com", "type": "AAAA", "value": "fd7a:115c:a1e0::9"},
+                {"name": "wiki.example.com", "value": "10.2.2.2"}
+            ]"#,
+        )
+        .unwrap();
+        let names: Vec<_> = records
+            .iter()
+            .map(|r| format!("{} {}", r.name, r.addr))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "grafana.ts.example.com 100.64.0.9",
+                "grafana.ts.example.com fd7a:115c:a1e0::9",
+                "wiki.example.com 10.2.2.2"
+            ]
+        );
+        assert_eq!(extra_records_from_json("[]").unwrap(), []);
+
+        // Keys as a Go program writes them, and keys Headscale's decoder
+        // would skip, give the same records.
+        let from_go = extra_records_from_json(
+            r#"[
+                {"Name": "grafana.ts.example.com", "Type": "A", "Value": "100.64.0.9"},
+                {"NAME": "grafana.ts.example.com", "TYPE": "AAAA", "value": "fd7a:115c:a1e0::9"},
+                {"name": "wiki.example.com", "value": "10.2.2.2", "comment": "the wiki"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(from_go, records);
+
+        // Held to the same rules as records in the config, and a file
+        // caught half-written is not an empty list.
+        for (bad, why) in [
+            ("", "EOF"),
+            (
+                r#"[{"name": "a.example.com", "value": "100.64.0.9"}"#,
+                "EOF",
+            ),
+            (r#"{"a.example.com": "100.64.0.9"}"#, "invalid type"),
+            (r#"[{"name": "a.example.com"}]"#, "missing field `value`"),
+            (
+                r#"[{"name": "a.example.com", "value": "10.0.0.1", "Value": "10.0.0.2"}]"#,
+                "\"value\" more than once",
+            ),
+            (r#"[{"Value": "100.64.0.9"}]"#, "missing field `name`"),
+            (
+                r#"[{"name": "A.example.com", "value": "100.64.0.9"}]"#,
+                "not a domain name",
+            ),
+            (
+                r#"[{"name": "a.example.com", "type": "TXT", "value": "100.64.0.9"}]"#,
+                "only answer A and AAAA",
+            ),
+            (
+                r#"[{"name": "a.example.com", "type": "A", "value": "fd7a::9"}]"#,
+                "needs type AAAA",
+            ),
+            (
+                r#"[{"name": "a.example.com", "value": "b.example.com"}]"#,
+                "invalid IP address",
+            ),
+        ] {
+            let err = extra_records_from_json(bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+
+        // The config names the file or lists records, not both.
+        let err = Config::from_toml(
+            "server_url = \"https://rs.example.com\"\n[dns]\n\
+             extra_records_path = \"/etc/rustscale/records.json\"\n\
+             extra_records = [{ name = \"a.example.com\", value = \"100.64.0.9\" }]",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not in both"), "{err}");
     }
 
     #[test]
@@ -1221,6 +1524,73 @@ mod tests {
         // A path only makes sense for a backend that has a file.
         assert!(with_store("backend = \"memory\"\npath = \"/data/rs.db\"").is_err());
         assert!(with_store("backend = \"postgres\"").is_err());
+    }
+
+    #[test]
+    fn address_allocation_is_sequential_or_random() {
+        let with = |allocation: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"http://x\"\n[prefixes]\nallocation = \"{allocation}\"\n"
+            ))
+        };
+        let default = Config::from_toml("server_url = \"http://x\"").unwrap();
+        assert_eq!(default.prefixes.allocation, Allocation::Sequential);
+        assert_eq!(
+            with("sequential").unwrap().prefixes.allocation,
+            Allocation::Sequential
+        );
+        assert_eq!(
+            with("random").unwrap().prefixes.allocation,
+            Allocation::Random
+        );
+        assert!(with("lucky").is_err());
+    }
+
+    #[test]
+    fn log_level_and_format_are_read_from_the_config() {
+        let default = Config::from_toml("server_url = \"http://x\"").unwrap();
+        assert_eq!(default.log.level, LogLevel::Info);
+        assert_eq!(default.log.format, LogFormat::Text);
+        let cfg = Config::from_toml(
+            "server_url = \"http://x\"\n[log]\nlevel = \"debug\"\nformat = \"json\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.log.level.as_str(), "debug");
+        assert_eq!(cfg.log.format, LogFormat::Json);
+        for bad in ["level = \"loud\"", "format = \"xml\"", "colour = true"] {
+            let text = format!("server_url = \"http://x\"\n[log]\n{bad}\n");
+            assert!(Config::from_toml(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn admin_socket_permission_is_an_octal_file_mode() {
+        let with = |mode: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"http://x\"\nadmin_socket_permission = {mode}\n"
+            ))
+        };
+        let default = Config::from_toml("server_url = \"http://x\"").unwrap();
+        assert_eq!(default.admin_socket_permission, SocketMode(0o660));
+        assert_eq!(
+            with("\"0770\"").unwrap().admin_socket_permission,
+            SocketMode(0o770)
+        );
+        assert_eq!(
+            with("\"600\"").unwrap().admin_socket_permission,
+            SocketMode(0o600)
+        );
+        // A number would be read as decimal: 660 is not mode 0660.
+        for bad in [
+            "660",
+            "\"0888\"",
+            "\"1777\"",
+            "\"rw-rw----\"",
+            "\"\"",
+            "\"+660\"",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -7,9 +7,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
-use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, parse_duration_secs};
+use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, Log, LogFormat, parse_duration_secs};
 use rustscale_server::tls::{RELOAD_INTERVAL, TlsListener};
-use rustscale_server::{AppState, admin};
+use rustscale_server::{AppState, VersionInfo, admin};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_CONFIG: &str = "/etc/rustscale/config.toml";
@@ -46,6 +46,8 @@ enum Command {
     Serve,
     /// Check a config file and exit.
     Configtest,
+    /// Print the version of this program.
+    Version,
     /// Manage users.
     #[command(subcommand)]
     Users(UsersCommand),
@@ -64,8 +66,22 @@ enum Command {
 enum UsersCommand {
     Create {
         name: String,
+        /// How the user is shown to people, in place of the name.
+        #[arg(short, long)]
+        display_name: Option<String>,
+        /// Where clients fetch the user's picture.
+        #[arg(short, long)]
+        picture_url: Option<String>,
     },
-    List,
+    /// List users: all of them, or those that fit every option given.
+    List {
+        #[arg(short, long)]
+        identifier: Option<u64>,
+        #[arg(short, long)]
+        name: Option<String>,
+        #[arg(short, long)]
+        email: Option<String>,
+    },
     /// Remove a user and their pre-auth keys. A user who still has nodes
     /// is not removed: delete the nodes first.
     #[command(visible_alias = "delete")]
@@ -173,9 +189,20 @@ struct CreateKey {
 
 #[derive(Debug, Subcommand)]
 enum NodesCommand {
-    List,
+    List {
+        /// Only the nodes of this user, named as the USER column does.
+        #[arg(short, long)]
+        user: Option<String>,
+    },
     Delete {
         id: u64,
+    },
+    /// Give nodes that lack an IPv4 or IPv6 address one.
+    Backfillips {
+        /// Accepted as on Headscale; nothing is asked, since no address
+        /// a node already has is changed.
+        #[arg(long)]
+        force: bool,
     },
     /// End a node's login: it is kept, cut off from the others, until
     /// someone logs in on it again. With `--expiry` the login ends at
@@ -197,6 +224,23 @@ enum NodesCommand {
         /// The id at the end of the login URL the node printed.
         #[arg(short, long)]
         key: String,
+    },
+    /// List the routes nodes advertise, are approved for, and serve.
+    ListRoutes {
+        /// Only the node with this id. Without it, every node that
+        /// advertises or is approved for a route.
+        #[arg(short = 'i', long = "identifier", visible_alias = "id")]
+        id: Option<u64>,
+    },
+    /// Set the routes a node is approved to serve, replacing the ones it
+    /// has. Approving `0.0.0.0/0` or `::/0` makes it an exit node.
+    ApproveRoutes {
+        /// The node's id.
+        #[arg(short = 'i', long = "identifier", visible_alias = "id")]
+        id: u64,
+        /// The routes, separated by commas; empty to approve none.
+        #[arg(short, long, value_delimiter = ',')]
+        routes: Vec<String>,
     },
 }
 
@@ -223,9 +267,21 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Configtest => {
-            Config::load(&cli.config)?;
+            // Everything `serve` would refuse to start with that can be
+            // seen without starting.
+            Config::load(&cli.config)?.read_extra_records()?;
             println!("config ok");
             Ok(())
+        }
+        Command::Version => {
+            let info = VersionInfo::current();
+            match cli.output {
+                Output::Json => print_json(&info),
+                Output::Table => {
+                    println!("rustscale version {}", info.version);
+                    Ok(())
+                }
+            }
         }
         Command::Serve => serve(Config::load(&cli.config)?).await,
         Command::Users(cmd) => users(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
@@ -236,12 +292,14 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    init_logging(&config.log, std::env::var("RUST_LOG").ok());
+    // Connecting to a socket takes write permission on it.
+    if config.admin_socket_permission.0 & 0o002 != 0 {
+        tracing::warn!(
+            "admin_socket_permission lets every user of this machine open the admin \
+             socket and administer the server"
+        );
+    }
 
     let key_path = &config.noise_private_key_path;
     let control_key = ControlKey::load_or_create(key_path)
@@ -266,7 +324,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         }
     }
 
-    let admin_listener = admin::bind(&config.admin_socket)?;
+    let admin_listener = admin::bind(&config.admin_socket, config.admin_socket_permission)?;
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
         .with_context(|| format!("binding {}", config.listen_addr))?;
@@ -343,6 +401,29 @@ async fn shutdown_signal() {
     }
 }
 
+/// What is logged: `RUST_LOG` when it is set to something usable, else the
+/// config's level.
+fn log_filter(log: &Log, rust_log: Option<String>) -> EnvFilter {
+    rust_log
+        .filter(|directives| !directives.trim().is_empty())
+        .and_then(|directives| EnvFilter::try_new(directives).ok())
+        .unwrap_or_else(|| EnvFilter::new(log.level.as_str()))
+}
+
+fn init_logging(log: &Log, rust_log: Option<String>) {
+    let filter = log_filter(log, rust_log);
+    match log.format {
+        LogFormat::Text => tracing_subscriber::fmt()
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            .with_env_filter(filter)
+            .init(),
+        LogFormat::Json => tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .init(),
+    }
+}
+
 /// The admin socket to use: `--socket`, else the config file's, else the default.
 fn client(config: &Path, socket: Option<PathBuf>) -> anyhow::Result<admin::Client> {
     let socket = match socket {
@@ -380,22 +461,72 @@ fn print_table(header: &[&str], rows: &[Vec<String>]) {
     }
 }
 
+/// `text` as the value of a URL query parameter.
+fn query_value(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn print_routes(nodes: Vec<admin::Node>) {
+    let rows: Vec<_> = nodes
+        .into_iter()
+        .map(|n| {
+            vec![
+                n.id.to_string(),
+                n.name,
+                n.advertised_routes.join(", "),
+                n.approved_routes.join(", "),
+                n.serving_routes.join(", "),
+            ]
+        })
+        .collect();
+    print_table(&["ID", "NAME", "ADVERTISED", "APPROVED", "SERVING"], &rows);
+}
+
 fn yes_no(b: bool) -> String {
     if b { "yes" } else { "no" }.into()
 }
 
 async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> anyhow::Result<()> {
     let users: Vec<admin::User> = match cmd {
-        UsersCommand::Create { name } => {
-            let user: admin::User = client
-                .post("/v1/users", &admin::CreateUser { name })
-                .await?;
+        UsersCommand::Create {
+            name,
+            display_name,
+            picture_url,
+        } => {
+            let req = admin::CreateUser {
+                name,
+                display_name,
+                picture_url,
+            };
+            let user: admin::User = client.post("/v1/users", &req).await?;
             if output == Output::Json {
                 return print_json(&user);
             }
             vec![user]
         }
-        UsersCommand::List => client.get("/v1/users").await?,
+        UsersCommand::List {
+            identifier,
+            name,
+            email,
+        } => {
+            let filters = [
+                identifier.map(|id| format!("id={id}")),
+                name.map(|name| format!("name={}", query_value(&name))),
+                email.map(|email| format!("email={}", query_value(&email))),
+            ];
+            let query: Vec<String> = filters.into_iter().flatten().collect();
+            client
+                .get(&format!("/v1/users?{}", query.join("&")))
+                .await?
+        }
         UsersCommand::Destroy { user, force } => {
             let user = user.find(client).await?;
             let question = format!(
@@ -559,7 +690,7 @@ async fn policy(
         // server runs.
         PolicyCommand::Check { file } => {
             AclPolicyEngine::new()
-                .check(&Ctx::start(RequestId(0)), &read_policy_file(&file)?)
+                .check(&Ctx::start(RequestId(0)), None, &read_policy_file(&file)?)
                 .with_context(|| format!("{} is not a valid policy", file.display()))?;
             if output != Output::Json {
                 println!("policy ok");
@@ -575,6 +706,18 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             client.delete(&format!("/v1/nodes/{id}")).await?;
             if output == Output::Table {
                 println!("node {id} deleted");
+            }
+        }
+        NodesCommand::Backfillips { force: _ } => {
+            let done: admin::Backfill = client.post("/v1/nodes/backfillips", &()).await?;
+            if output == Output::Json {
+                return print_json(&done);
+            }
+            if done.changes.is_empty() {
+                println!("no node lacks an address");
+            }
+            for change in done.changes {
+                println!("{change}");
             }
         }
         NodesCommand::Expire {
@@ -606,8 +749,40 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             }
             println!("node {} ({}) registered", node.id, node.hostname);
         }
-        NodesCommand::List => {
-            let nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
+        NodesCommand::ListRoutes { id } => {
+            let mut nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
+            match id {
+                Some(id) => {
+                    nodes.retain(|n| n.id == id);
+                    anyhow::ensure!(!nodes.is_empty(), "no node with id {id}");
+                }
+                None => nodes
+                    .retain(|n| !(n.advertised_routes.is_empty() && n.approved_routes.is_empty())),
+            }
+            if output == Output::Json {
+                return print_json(&nodes);
+            }
+            print_routes(nodes);
+        }
+        NodesCommand::ApproveRoutes { id, routes } => {
+            let routes = routes.into_iter().filter(|r| !r.is_empty()).collect();
+            let node: admin::Node = client
+                .put_for(
+                    &format!("/v1/nodes/{id}/routes"),
+                    &admin::ApproveRoutes { routes },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            print_routes(vec![node]);
+        }
+        NodesCommand::List { user } => {
+            let path = match user {
+                Some(user) => format!("/v1/nodes?user={}", query_value(&user)),
+                None => "/v1/nodes".into(),
+            };
+            let nodes: Vec<admin::Node> = client.get(&path).await?;
             if output == Output::Json {
                 return print_json(&nodes);
             }
@@ -679,6 +854,35 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn the_log_level_comes_from_the_config_unless_rust_log_is_set() {
+        use rustscale_server::config::LogLevel;
+        let log = |level| Log {
+            level,
+            format: LogFormat::Text,
+        };
+        let shown = |level, rust_log: Option<&str>| {
+            log_filter(&log(level), rust_log.map(str::to_owned)).to_string()
+        };
+        assert_eq!(shown(LogLevel::Info, None), "info");
+        assert_eq!(shown(LogLevel::Debug, None), "debug");
+        assert_eq!(shown(LogLevel::Error, Some("")), "error");
+        assert_eq!(shown(LogLevel::Error, Some("trace")), "trace");
+        assert_eq!(
+            shown(LogLevel::Error, Some("warn,rustscale_core=debug")),
+            "rustscale_core=debug,warn"
+        );
+    }
+
+    #[test]
+    fn query_values_are_escaped() {
+        assert_eq!(query_value("alice"), "alice");
+        assert_eq!(
+            query_value("https://idp.example#a b&c=d@é"),
+            "https%3A%2F%2Fidp.example%23a%20b%26c%3Dd%40%C3%A9"
+        );
     }
 
     #[test]

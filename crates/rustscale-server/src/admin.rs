@@ -4,27 +4,28 @@
 //! controlled by the socket's file permissions. The `rustscale` CLI
 //! subcommands are thin clients of this API.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
 use rustscale_core::{Approval, CoreError};
-use rustscale_plugin_api::{PluginError, RegistrationId};
-use rustscale_types::{AuthKeyId, NodeId};
+use rustscale_plugin_api::{LocalProfile, PluginError, RegistrationId};
+use rustscale_types::{AuthKeyId, IpNet, NodeId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
+use crate::config::SocketMode;
 use crate::tailcfg::{format_time, parse_time};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +36,8 @@ pub struct User {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
     /// Set for users who log in through an identity provider: the
     /// provider's issuer and its subject for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +51,7 @@ impl From<rustscale_types::User> for User {
             name: u.name,
             display_name: u.display_name,
             email: u.email,
+            picture_url: u.profile_pic_url,
             provider: u.provider,
         }
     }
@@ -75,6 +79,12 @@ pub struct ExpireNode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateUser {
     pub name: String,
+    /// How the user is shown to people, in place of the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Where clients fetch the user's picture; an `http(s)` URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +112,28 @@ pub struct Node {
     /// logs in on it again.
     #[serde(default)]
     pub expired: bool,
+    /// Routes the device offers to serve.
+    #[serde(default)]
+    pub advertised_routes: Vec<String>,
+    /// Routes the node is approved to serve, advertised or not.
+    #[serde(default)]
+    pub approved_routes: Vec<String>,
+    /// Routes peers are sending to this node now: approved, advertised,
+    /// and, for a subnet several nodes share, with this node chosen.
+    #[serde(default)]
+    pub serving_routes: Vec<String>,
+}
+
+/// The routes a node is to be approved for, replacing the ones it has.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproveRoutes {
+    pub routes: Vec<String>,
+}
+
+/// What `nodes backfillips` did: one line per address given to a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backfill {
+    pub changes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -179,7 +211,9 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/preauthkeys/{id}/expire", post(expire_key))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
+        .route("/v1/nodes/backfillips", post(backfill_ips))
         .route("/v1/nodes/{id}", delete(delete_node))
+        .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
         .route("/v1/policy", get(get_policy).put(set_policy))
 }
@@ -222,7 +256,32 @@ async fn create_user(
     Json(req): Json<CreateUser>,
 ) -> ApiResult<User> {
     let name = user_name(&req.name)?;
-    let user = state.tailnet.create_user(name).await.map_err(core_error)?;
+    // A field given must say something; left out, it is simply absent.
+    let given = |what: &str, value: Option<String>| match value {
+        Some(value) if value.trim().is_empty() => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("{what} must not be empty"),
+        )),
+        value => Ok(value.map(|value| value.trim().to_owned())),
+    };
+    let profile = LocalProfile {
+        display_name: given("display name", req.display_name)?,
+        profile_pic_url: given("picture URL", req.picture_url)?,
+    };
+    // Clients fetch the picture: nothing but a web address is passed on.
+    if let Some(url) = &profile.profile_pic_url
+        && !(url.starts_with("https://") || url.starts_with("http://"))
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "picture URL must start with https:// or http://".into(),
+        ));
+    }
+    let user = state
+        .tailnet
+        .create_user(name, profile)
+        .await
+        .map_err(core_error)?;
     Ok(Json(user.into()))
 }
 
@@ -269,9 +328,30 @@ async fn delete_user(
     }
 }
 
-async fn list_users(State(state): State<AppState>) -> ApiResult<Vec<User>> {
+/// Which users a listing is to show: those that fit every field given.
+#[derive(Debug, Default, Deserialize)]
+struct UserFilter {
+    id: Option<u64>,
+    name: Option<String>,
+    email: Option<String>,
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    Query(filter): Query<UserFilter>,
+) -> ApiResult<Vec<User>> {
     let users = state.tailnet.plugins().store.list_users().await?;
-    Ok(Json(users.into_iter().map(User::from).collect()))
+    let shown = |u: &rustscale_types::User| {
+        filter.id.is_none_or(|id| u.id.0 == id)
+            && filter.name.as_ref().is_none_or(|name| &u.name == name)
+            && filter
+                .email
+                .as_ref()
+                .is_none_or(|email| u.email.as_ref() == Some(email))
+    };
+    Ok(Json(
+        users.into_iter().filter(shown).map(User::from).collect(),
+    ))
 }
 
 /// Owners as listings show them: the same account label peers see, so a
@@ -417,23 +497,50 @@ async fn delete_key(
     }
 }
 
-async fn list_nodes(State(state): State<AppState>) -> ApiResult<Vec<Node>> {
+/// Which nodes a listing is to show.
+#[derive(Debug, Default, Deserialize)]
+struct NodeFilter {
+    /// Only the nodes of the user listings show under this name.
+    user: Option<String>,
+}
+
+async fn list_nodes(
+    State(state): State<AppState>,
+    Query(filter): Query<NodeFilter>,
+) -> ApiResult<Vec<Node>> {
     let name_of = user_names(&state).await?;
     let nodes = state.tailnet.plugins().store.list_nodes().await?;
+    let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
     Ok(Json(
         nodes
             .into_iter()
             .map(|n| {
                 let user = name_of(n.user);
-                node_view(&state, n, user)
+                node_view(&state, &serving, n, user)
             })
+            .filter(|n| filter.user.as_ref().is_none_or(|user| &n.user == user))
             .collect(),
     ))
 }
 
-fn node_view(state: &AppState, n: rustscale_types::Node, user: String) -> Node {
+fn route_strings(routes: &[IpNet]) -> Vec<String> {
+    routes.iter().map(IpNet::to_string).collect()
+}
+
+fn node_view(
+    state: &AppState,
+    serving: &BTreeMap<NodeId, Vec<IpNet>>,
+    n: rustscale_types::Node,
+    user: String,
+) -> Node {
     let expired = rustscale_core::key_expired(&n, SystemTime::now());
     Node {
+        advertised_routes: route_strings(&n.advertised_routes()),
+        approved_routes: route_strings(&n.approved_routes),
+        serving_routes: serving
+            .get(&n.id)
+            .map(|routes| route_strings(routes))
+            .unwrap_or_default(),
         id: n.id.0,
         user,
         ipv4: n.ipv4.map(|a| a.to_string()),
@@ -468,7 +575,8 @@ async fn register_node(
     {
         Ok((node, user)) => {
             let owner = state.tailnet.login_name(&user).await.map_err(core_error)?;
-            Ok(Json(node_view(&state, node, owner)))
+            let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
+            Ok(Json(node_view(&state, &serving, node, owner)))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
         Err(e @ CoreError::NodeKeyInUse) => Err(ApiError(StatusCode::CONFLICT, e.to_string())),
@@ -488,6 +596,47 @@ async fn delete_node(
         )),
         Err(e) => Err(core_error(e)),
     }
+}
+
+/// Give nodes that lack an address one.
+async fn backfill_ips(State(state): State<AppState>) -> ApiResult<Backfill> {
+    let changes = state
+        .tailnet
+        .backfill_addresses()
+        .await
+        .map_err(core_error)?;
+    Ok(Json(Backfill { changes }))
+}
+
+async fn approve_routes(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<ApproveRoutes>,
+) -> ApiResult<Node> {
+    let mut routes = Vec::with_capacity(req.routes.len());
+    for route in &req.routes {
+        let Ok(net) = route.trim().parse::<IpNet>() else {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("route {route:?} must be a prefix such as 10.0.0.0/24"),
+            ));
+        };
+        routes.push(net);
+    }
+    let tailnet = &state.tailnet;
+    let node = match tailnet.set_approved_routes(NodeId(id), &routes).await {
+        Ok(node) => node,
+        Err(CoreError::Plugin(PluginError::NotFound(_))) => {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no node with id {id}"),
+            ));
+        }
+        Err(e) => return Err(core_error(e)),
+    };
+    let owner = user_names(&state).await?(node.user);
+    let serving = tailnet.serving_routes().await.map_err(core_error)?;
+    Ok(Json(node_view(&state, &serving, node, owner)))
 }
 
 async fn expire_node(
@@ -529,27 +678,71 @@ async fn expire_node(
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
     let name_of = user_names(&state).await?;
     let user = name_of(node.user);
-    Ok(Json(node_view(&state, node, user)))
+    let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
+    Ok(Json(node_view(&state, &serving, node, user)))
 }
 
-/// Bind the admin socket, replacing a stale one, readable and writable by
-/// its owner and group only.
-pub fn bind(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("removing stale socket {}", path.display()));
+/// Bind the admin socket, replacing a stale one, with file mode `mode`:
+/// who may open it administers the server.
+///
+/// A socket is created with whatever mode the process's umask leaves, and
+/// a connection made before its mode is set stays open afterwards. So the
+/// socket is made inside a directory only this user can enter, given its
+/// mode there, and then moved into place.
+pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    // Socket paths are limited to about a hundred bytes, so the socket's
+    // first path is no longer than its final one, for any file name of
+    // three bytes or more: the directory's name shrinks with the file name.
+    // The directory is always a new one of this call's own: nothing that
+    // was already there is touched, and servers whose sockets share a
+    // directory do not meet. One left behind by a server that was killed
+    // mid-way stays, holding at most a socket nobody listens on.
+    let name_len = path.file_name().map_or(0, |name| name.len());
+    let digits = name_len.saturating_sub(3).clamp(1, 3);
+    let hidden = if name_len >= 4 { "." } else { "" };
+    let mut attempts = 0;
+    let private = loop {
+        let mut random = [0u8; 2];
+        getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+        let name = format!("{:03x}", u16::from_be_bytes(random) & 0xfff);
+        let private = dir.join(format!("{hidden}{}", &name[..digits]));
+        match std::fs::DirBuilder::new().mode(0o700).create(&private) {
+            Ok(()) => break private,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 32 => {
+                attempts += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating {}", private.display()));
+            }
         }
-    }
-    let listener = tokio::net::UnixListener::bind(path)
-        .with_context(|| format!("binding admin socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .with_context(|| format!("setting permissions on {}", path.display()))?;
-    Ok(listener)
+    };
+    let staged = private.join("s");
+    let made = (|| {
+        let listener = tokio::net::UnixListener::bind(&staged).with_context(|| {
+            format!(
+                "binding admin socket {} (made at {} first)",
+                path.display(),
+                staged.display()
+            )
+        })?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode.0))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+        // Replaces a stale socket in one step.
+        std::fs::rename(&staged, path)
+            .with_context(|| format!("putting the admin socket at {}", path.display()))?;
+        Ok(listener)
+    })();
+    // After the move the directory is empty; after a failure it may still
+    // hold the socket.
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&private);
+    made
 }
 
 /// Client for the admin API over its Unix socket.
@@ -577,6 +770,18 @@ impl Client {
     ) -> anyhow::Result<T> {
         let body = self
             .send("POST", path, Some(serde_json::to_vec(body)?))
+            .await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// A PUT whose response is the changed resource.
+    pub async fn put_for<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> anyhow::Result<T> {
+        let body = self
+            .send("PUT", path, Some(serde_json::to_vec(body)?))
             .await?;
         Ok(serde_json::from_slice(&body)?)
     }

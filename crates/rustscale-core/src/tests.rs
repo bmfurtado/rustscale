@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use rustscale_plugin_api::{Grant, StaticDerpSource, async_trait};
+use rustscale_plugin_api::{Grant, StaticDerpSource, TailnetView, async_trait};
 use rustscale_store_memory::MemoryStore;
 use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId, UserProfile};
 
@@ -796,6 +796,55 @@ async fn a_node_is_not_given_the_name_of_an_extra_record() {
 }
 
 #[tokio::test]
+async fn replaced_extra_records_reach_netmaps_and_wake_streams() {
+    let record = |name: &str, addr: &str| crate::DnsRecord {
+        name: name.into(),
+        addr: addr.parse().unwrap(),
+    };
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
+    let configured = vec![record("grafana.example.com", "100.64.0.9")];
+    let mut config = CoreConfig::default();
+    config.dns.extra_records = configured.clone();
+    let net = Tailnet::with_config(plugins, config);
+    let node = authorized(net.register(named(1, "laptop")).await.unwrap());
+    let sent = |net: &Tailnet| {
+        let net = net.clone();
+        async move {
+            net.netmap(node.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .dns
+                .extra_records
+        }
+    };
+    assert_eq!(sent(&net).await, configured);
+
+    let mut rx = net.subscribe();
+    rx.mark_unchanged();
+    // The same records again change nothing and wake nobody.
+    assert!(!net.set_extra_records(configured.clone()));
+    assert!(!rx.has_changed().unwrap());
+
+    let replaced = vec![
+        record("grafana.example.com", "100.64.0.10"),
+        record("wiki.example.com", "fd7a:115c:a1e0::9"),
+    ];
+    assert!(net.set_extra_records(replaced.clone()));
+    assert!(rx.has_changed().unwrap());
+    assert_eq!(sent(&net).await, replaced);
+
+    assert!(net.set_extra_records(Vec::new()));
+    assert_eq!(sent(&net).await, []);
+}
+
+#[tokio::test]
 async fn changes_wake_subscribers() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let mut rx = net.subscribe();
@@ -826,32 +875,249 @@ async fn changes_wake_subscribers() {
     assert!(!rx.has_changed().unwrap());
 }
 
-#[tokio::test]
-async fn ephemeral_nodes_are_removed_when_their_stream_ends() {
+const INACTIVITY: Duration = CoreConfig::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT;
+
+/// A tailnet whose key `good` admits ephemeral nodes.
+async fn tailnet_of_ephemeral_nodes() -> Tailnet {
     let (net, _) = tailnet_with_user(|u| Grant {
-        user: u,
-        tags: BTreeSet::new(),
         ephemeral: true,
+        ..Grant::user(u)
     })
     .await;
+    net
+}
+
+async fn is_stored(net: &Tailnet, node: &Node) -> bool {
+    let store = &net.plugins().store;
+    store.get_node(node.id).await.unwrap().is_some()
+}
+
+#[tokio::test(start_paused = true)]
+async fn ephemeral_nodes_are_removed_after_the_inactivity_timeout() {
+    let net = tailnet_of_ephemeral_nodes().await;
     let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    let mut rx = net.subscribe();
+    let generation = net.plugins().store.generation().await.unwrap();
+
+    // However long the node stays connected, it is kept.
+    let stream = net.connect(node.id);
+    tokio::time::sleep(INACTIVITY * 3).await;
+    assert!(is_stored(&net, &node).await);
+
+    drop(stream);
+    tokio::time::sleep(INACTIVITY - Duration::from_secs(1)).await;
+    assert!(is_stored(&net, &node).await);
+    assert_eq!(net.plugins().store.generation().await.unwrap(), generation);
+
+    // When the timeout ends the node goes, and map streams are woken to
+    // tell its peers.
+    let mut woken = net.subscribe();
+    woken.mark_unchanged();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!is_stored(&net, &node).await);
+    assert!(woken.has_changed().unwrap());
+    assert!(net.plugins().store.generation().await.unwrap() > generation);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ephemeral_node_that_reconnects_in_time_is_kept() {
+    let net = tailnet_of_ephemeral_nodes().await;
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
     drop(net.connect(node.id));
-    // Removal happens on a spawned task; wait for its notification.
-    for _ in 0..10 {
-        if net
-            .plugins()
-            .store
-            .get_node(node.id)
-            .await
-            .unwrap()
-            .is_none()
-        {
-            return;
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await;
+    tokio::time::sleep(INACTIVITY / 2).await;
+    let stream = net.connect(node.id);
+    tokio::time::sleep(INACTIVITY * 2).await;
+    assert_eq!(
+        net.plugins().store.get_node(node.id).await.unwrap(),
+        Some(node.clone())
+    );
+
+    // The next disconnection is given the whole timeout again; what was
+    // left of the first one does not count.
+    drop(stream);
+    drop(net.connect(node.id));
+    tokio::time::sleep(INACTIVITY - Duration::from_secs(1)).await;
+    assert!(is_stored(&net, &node).await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!is_stored(&net, &node).await);
+}
+
+/// A node with two map streams is inactive only once both have ended.
+#[tokio::test(start_paused = true)]
+async fn an_ephemeral_node_is_kept_while_any_of_its_streams_is_open() {
+    let net = tailnet_of_ephemeral_nodes().await;
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
+    let first = net.connect(node.id);
+    drop(net.connect(node.id));
+    tokio::time::sleep(INACTIVITY * 2).await;
+    assert!(is_stored(&net, &node).await);
+
+    drop(first);
+    tokio::time::sleep(INACTIVITY + Duration::from_secs(1)).await;
+    assert!(!is_stored(&net, &node).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ephemeral_node_that_never_connects_is_removed_after_the_timeout() {
+    let net = tailnet_of_ephemeral_nodes().await;
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
+    tokio::time::sleep(INACTIVITY - Duration::from_secs(1)).await;
+    assert!(is_stored(&net, &node).await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!is_stored(&net, &node).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_inactivity_timeout_is_the_configured_one() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant {
+            ephemeral: true,
+            ..Grant::user(user)
+        },
+    })];
+    let config = CoreConfig {
+        ephemeral_inactivity_timeout: Duration::from_secs(90),
+        ..CoreConfig::default()
+    };
+    let net = Tailnet::with_config(plugins, config);
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
+    drop(net.connect(node.id));
+    tokio::time::sleep(Duration::from_secs(89)).await;
+    assert!(is_stored(&net, &node).await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!is_stored(&net, &node).await);
+}
+
+/// However short the timeout, a node that has just registered, or was
+/// stored when the server started, has time to open its map stream.
+#[tokio::test(start_paused = true)]
+async fn a_short_timeout_still_lets_an_ephemeral_node_connect_first() {
+    const GRACE: Duration = CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE;
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant {
+            ephemeral: true,
+            ..Grant::user(user)
+        },
+    })];
+    let config = CoreConfig {
+        ephemeral_inactivity_timeout: Duration::ZERO,
+        ..CoreConfig::default()
+    };
+    let net = Tailnet::with_config(plugins.clone(), config.clone());
+    let connects = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let never = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+
+    tokio::time::sleep(GRACE - Duration::from_secs(1)).await;
+    assert!(is_stored(&net, &never).await);
+    let stream = net.connect(connects.id);
+    tokio::time::sleep(GRACE).await;
+    assert!(is_stored(&net, &connects).await);
+    assert!(!is_stored(&net, &never).await);
+
+    // The same after a restart, for a node that was connected.
+    let restarted = Tailnet::with_config(plugins, config);
+    restarted.remove_inactive_ephemeral_nodes().await.unwrap();
+    tokio::time::sleep(GRACE - Duration::from_secs(1)).await;
+    assert!(is_stored(&restarted, &connects).await);
+    let again = restarted.connect(connects.id);
+    tokio::time::sleep(GRACE).await;
+    assert!(is_stored(&restarted, &connects).await);
+
+    // Once its stream ends, the timeout is the configured one. The
+    // server from before the restart has no part in it: there the node
+    // still counts as connected.
+    drop(again);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(!is_stored(&restarted, &connects).await);
+    drop(stream);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nodes_that_are_not_ephemeral_are_kept_when_disconnected() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+
+    drop(net.connect(node.id));
+    tokio::time::sleep(INACTIVITY * 3).await;
+    assert!(is_stored(&net, &node).await);
+}
+
+/// A disconnected node the store fails to read is not taken for one
+/// that needs no timeout: it is handled like an ephemeral one, whose
+/// wait the tests above check, and whether it is ephemeral is settled
+/// when it is removed.
+#[tokio::test]
+async fn a_node_that_cannot_be_read_is_treated_as_possibly_ephemeral() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let lasting = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let ephemeral = Node {
+        ephemeral: true,
+        ..lasting.clone()
+    };
+    let failed = Err(PluginError::Backend {
+        plugin: "test",
+        source: "the disk is busy".into(),
+    });
+
+    assert!(may_be_ephemeral(NodeId(1), failed));
+    assert!(may_be_ephemeral(NodeId(1), Ok(Some(ephemeral))));
+    assert!(!may_be_ephemeral(NodeId(1), Ok(Some(lasting))));
+    assert!(!may_be_ephemeral(NodeId(1), Ok(None)));
+}
+
+/// After a restart nothing says how long a stored ephemeral node has
+/// been away, so each gets the whole timeout from the start of the
+/// server, and goes if it has not come back by then.
+#[tokio::test(start_paused = true)]
+async fn ephemeral_nodes_left_from_before_a_restart_are_removed_unless_they_return() {
+    {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let user = store.create_user("alice").await.unwrap().id;
+        let grant = |ephemeral| Grant {
+            ephemeral,
+            ..Grant::user(user)
+        };
+        let auth = |key, ephemeral| -> Arc<dyn AuthProvider> {
+            Arc::new(KeyAuth {
+                key,
+                grant: grant(ephemeral),
+            })
+        };
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth = vec![auth("ephemeral", true), auth("lasting", false)];
+        let before = Tailnet::new(plugins.clone());
+        let register = async |machine, key| {
+            authorized(before.register(input(machine, machine, key)).await.unwrap())
+        };
+        let gone = register(1, Some("ephemeral")).await;
+        let back = register(2, Some("ephemeral")).await;
+        let lasting = register(3, Some("lasting")).await;
+        // All three were connected when the server stopped; stopping it
+        // ends its timers with it.
+        let streams = [gone.id, back.id, lasting.id].map(|id| before.connect(id));
+
+        let net = Tailnet::new(plugins);
+        net.remove_inactive_ephemeral_nodes().await.unwrap();
+        tokio::time::sleep(INACTIVITY / 2).await;
+        let stream = net.connect(back.id);
+        tokio::time::sleep(INACTIVITY).await;
+
+        assert!(!is_stored(&net, &gone).await);
+        assert!(is_stored(&net, &back).await);
+        assert!(is_stored(&net, &lasting).await);
+        drop((stream, streams));
     }
-    panic!("ephemeral node was not removed");
 }
 
 #[tokio::test]
@@ -1220,7 +1486,7 @@ impl PolicyEngine for WordPolicy {
         "test-word"
     }
 
-    fn check(&self, _: &Ctx, text: &str) -> PluginResult<()> {
+    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
         match text {
             "open" | "closed" => Ok(()),
             other => Err(PluginError::Invalid(format!("unknown word {other:?}"))),
@@ -1229,7 +1495,7 @@ impl PolicyEngine for WordPolicy {
 
     fn set_policy(&self, ctx: &Ctx, text: Option<&str>) -> PluginResult<()> {
         if let Some(text) = text {
-            self.check(ctx, text)?;
+            self.check(ctx, None, text)?;
         }
         *self.closed.lock().unwrap() = text == Some("closed");
         Ok(())
@@ -1310,8 +1576,8 @@ async fn a_refused_policy_changes_nothing() {
 
     let mut changes = net.subscribe();
     changes.borrow_and_update();
-    assert!(net.check_policy("open").is_ok());
-    assert!(net.check_policy("ajar").is_err());
+    assert!(net.check_policy("open").await.is_ok());
+    assert!(net.check_policy("ajar").await.is_err());
     let err = net.set_policy("ajar").await.unwrap_err();
     assert!(
         matches!(&err, CoreError::Plugin(PluginError::Invalid(m)) if m.contains("ajar")),
@@ -1360,7 +1626,7 @@ async fn startup_fails_on_a_stored_policy_that_cannot_be_enforced() {
     let without_engine = Tailnet::new(Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>));
     assert!(without_engine.load_policy().await.is_err());
     assert!(without_engine.set_policy("open").await.is_err());
-    assert!(without_engine.check_policy("open").is_err());
+    assert!(without_engine.check_policy("open").await.is_err());
 
     // Nothing stored and no engine is the plain allow-all server.
     let empty = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
@@ -1898,13 +2164,16 @@ async fn a_snapshot_is_of_one_generation() {
 async fn a_user_created_through_the_core_is_seen_at_once() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let before = net.snapshot().await.unwrap();
-    let bob = net.create_user("bob").await.unwrap();
+    let bob = net
+        .create_user("bob", LocalProfile::default())
+        .await
+        .unwrap();
     let after = net.snapshot().await.unwrap();
     assert!(after.generation > before.generation);
     assert!(after.users.contains(&bob));
     // A name that is taken changes nothing.
     assert!(matches!(
-        net.create_user("bob").await,
+        net.create_user("bob", LocalProfile::default()).await,
         Err(CoreError::Plugin(PluginError::Conflict(_)))
     ));
     assert!(Arc::ptr_eq(&after, &net.snapshot().await.unwrap()));
@@ -1937,7 +2206,9 @@ async fn renaming_a_user_renames_them_to_their_peers() {
         assert_eq!(known_as().await, ("alicia".into(), "alicia".into()));
 
         // Refusals change nothing and wake nobody.
-        net.create_user("bob").await.unwrap();
+        net.create_user("bob", LocalProfile::default())
+            .await
+            .unwrap();
         let carol = store
             .upsert_provider_user(UserProfile {
                 identity: ProviderIdentity::new("https://idp.example", "sub-1"),
@@ -2170,19 +2441,21 @@ async fn a_stuck_operation_frees_the_database() {
     assert_eq!(net.netmap(node.id).await.unwrap().unwrap().node, node);
 }
 
-/// An ephemeral node whose stream ends while the store is held for
-/// longer than the limit is still removed, once the store is free.
+/// An ephemeral node whose inactivity timeout ends while the store is
+/// held for longer than the limit is still removed, once the store is
+/// free.
 #[tokio::test(start_paused = true)]
 async fn an_ephemeral_node_is_removed_even_if_the_first_attempt_times_out() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let net = tailnet_with_a_stuck_provider(Arc::clone(&store), Duration::from_secs(10)).await;
     let node = authorized(net.register(input(2, 2, Some("ephemeral"))).await.unwrap());
-    let online = net.connect(node.id);
+    drop(net.connect(node.id));
+    tokio::time::sleep(INACTIVITY - Duration::from_secs(1)).await;
 
-    // Something holds the store for longer than two limits.
+    // Something holds the store for longer than two limits, and the
+    // timeout ends meanwhile.
     let held = store.begin().await.unwrap();
-    drop(online);
-    tokio::time::sleep(Duration::from_secs(25)).await;
+    tokio::time::sleep(Duration::from_secs(26)).await;
     // Two attempts were abandoned meanwhile; the next one gets through.
     let mut changes = net.subscribe();
     changes.borrow_and_update();
@@ -2212,4 +2485,716 @@ async fn a_netmap_waits_out_a_busy_store() {
     assert!(!building.is_finished());
     drop(held);
     assert_eq!(building.await.unwrap().unwrap().unwrap().node, node);
+}
+
+#[tokio::test]
+async fn nodes_missing_an_address_are_given_the_next_free_one() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth = vec![Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        })];
+        let net = Tailnet::new(plugins);
+        let a = authorized(net.register(named(1, "a")).await.unwrap());
+        let b = authorized(net.register(named(2, "b")).await.unwrap());
+        let c = authorized(net.register(named(3, "c")).await.unwrap());
+        assert_eq!(c.ipv4, Some("100.64.0.3".parse().unwrap()));
+
+        // Nothing is missing: nothing happens.
+        let before = store.generation().await.unwrap();
+        assert!(net.backfill_addresses().await.unwrap().is_empty());
+        assert_eq!(store.generation().await.unwrap(), before);
+
+        // As a database from elsewhere might be: a has no IPv6 address,
+        // b has neither.
+        store
+            .update_node(Node {
+                ipv6: None,
+                ..a.clone()
+            })
+            .await
+            .unwrap();
+        store
+            .update_node(Node {
+                ipv4: None,
+                ipv6: None,
+                ..b.clone()
+            })
+            .await
+            .unwrap();
+        store.bump_generation().await.unwrap();
+        let mut woken = net.subscribe();
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+
+        let changes = net.backfill_addresses().await.unwrap();
+        assert_eq!(
+            changes,
+            [
+                "assigned IPv6 fd7a:115c:a1e0::1 to node 1 (a)",
+                "assigned IPv4 100.64.0.2 to node 2 (b)",
+                "assigned IPv6 fd7a:115c:a1e0::2 to node 2 (b)",
+            ]
+        );
+        assert!(store.generation().await.unwrap() > before);
+        assert!(woken.has_changed().unwrap());
+        // Every node is as it was registered: only what was missing was
+        // filled in, and no two nodes share an address.
+        assert_eq!(
+            store.list_nodes().await.unwrap(),
+            vec![a.clone(), b.clone(), c]
+        );
+        // Peers are told the addresses.
+        let map = net.netmap(a.id).await.unwrap().unwrap();
+        let peer = &map.peers.iter().find(|(n, _)| n.id == b.id).unwrap().0;
+        assert_eq!((peer.ipv4, peer.ipv6), (b.ipv4, b.ipv6));
+        assert!(net.backfill_addresses().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn new_and_missing_addresses_are_picked_at_random_when_configured() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store.clone());
+    plugins.auth = vec![Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    })];
+    let config = CoreConfig {
+        ip_allocation: IpAllocation::Random,
+        ..CoreConfig::default()
+    };
+    let (v4, v6) = (config.ipv4_prefix, config.ipv6_prefix);
+    let net = Tailnet::with_config(plugins, config);
+    let a = authorized(net.register(named(1, "a")).await.unwrap());
+    let b = authorized(net.register(named(2, "b")).await.unwrap());
+    // The lowest address of an 80-bit range is not what a pick gives.
+    let first: std::net::Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+    for node in [&a, &b] {
+        assert!(v4.contains(&node.ipv4.unwrap()) && v6.contains(&node.ipv6.unwrap()));
+        assert_ne!(node.ipv6, Some(first));
+    }
+    assert_ne!(a.ipv6, b.ipv6);
+
+    // An address that is filled in later is picked the same way.
+    store
+        .update_node(Node {
+            ipv6: None,
+            ..a.clone()
+        })
+        .await
+        .unwrap();
+    store.bump_generation().await.unwrap();
+    assert_eq!(net.backfill_addresses().await.unwrap().len(), 1);
+    let filled = store.get_node(a.id).await.unwrap().unwrap().ipv6.unwrap();
+    assert!(v6.contains(&filled));
+    assert!(filled != first && Some(filled) != b.ipv6);
+}
+
+fn nets(routes: &[&str]) -> Vec<IpNet> {
+    routes.iter().map(|r| r.parse().unwrap()).collect()
+}
+
+/// Have `node` report that it offers `routes`, as a client does in a map
+/// request.
+async fn advertise(net: &Tailnet, node: NodeId, routes: &[&str]) {
+    let hostinfo = serde_json::json!({"RoutableIPs": routes});
+    net.update_endpoints(node, None, Vec::new(), Some(hostinfo))
+        .await
+        .unwrap();
+}
+
+/// The routes `viewer` is told `of` serves.
+async fn routes_seen(net: &Tailnet, viewer: NodeId, of: NodeId) -> Vec<IpNet> {
+    let map = net.netmap(viewer).await.unwrap().unwrap();
+    map.routes.get(&of).cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_route_is_served_only_once_advertised_and_approved() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        }));
+        let net = Tailnet::new(plugins);
+        let router = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let client = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+        let _online = net.connect(router.id);
+
+        // Advertised, not approved: nobody is told.
+        advertise(&net, router.id, &["10.1.0.0/16", "192.168.5.0/24"]).await;
+        assert!(routes_seen(&net, client.id, router.id).await.is_empty());
+        assert!(routes_seen(&net, router.id, router.id).await.is_empty());
+
+        // Approved: only the approved one, to the peer and the node itself.
+        let mut changes = net.subscribe();
+        changes.borrow_and_update();
+        let before = store.generation().await.unwrap();
+        let stored = net
+            .set_approved_routes(router.id, &nets(&["10.1.0.0/16", "172.16.0.0/12"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.approved_routes,
+            nets(&["10.1.0.0/16", "172.16.0.0/12"])
+        );
+        assert!(changes.has_changed().unwrap());
+        assert!(store.generation().await.unwrap() > before);
+        assert_eq!(
+            routes_seen(&net, client.id, router.id).await,
+            nets(&["10.1.0.0/16"])
+        );
+        assert_eq!(
+            routes_seen(&net, router.id, router.id).await,
+            nets(&["10.1.0.0/16"])
+        );
+        assert_eq!(
+            net.serving_routes().await.unwrap(),
+            BTreeMap::from([(router.id, nets(&["10.1.0.0/16"]))])
+        );
+
+        // An approval given ahead takes effect when the route is advertised.
+        advertise(&net, router.id, &["10.1.0.0/16", "172.16.0.0/12"]).await;
+        assert_eq!(
+            routes_seen(&net, client.id, router.id).await,
+            nets(&["10.1.0.0/16", "172.16.0.0/12"])
+        );
+
+        // No longer advertised: no longer served, but still approved.
+        advertise(&net, router.id, &[]).await;
+        assert!(routes_seen(&net, client.id, router.id).await.is_empty());
+        let kept = store.get_node(router.id).await.unwrap().unwrap();
+        assert_eq!(
+            kept.approved_routes,
+            nets(&["10.1.0.0/16", "172.16.0.0/12"])
+        );
+
+        // Approval withdrawn.
+        advertise(&net, router.id, &["10.1.0.0/16"]).await;
+        net.set_approved_routes(router.id, &[]).await.unwrap();
+        assert!(routes_seen(&net, client.id, router.id).await.is_empty());
+
+        // Setting the same approvals again changes nothing.
+        let before = store.generation().await.unwrap();
+        net.set_approved_routes(router.id, &[]).await.unwrap();
+        assert_eq!(store.generation().await.unwrap(), before);
+
+        assert!(matches!(
+            net.set_approved_routes(NodeId(99), &[]).await,
+            Err(CoreError::Plugin(PluginError::NotFound(_)))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn approving_one_exit_route_approves_both_and_needs_no_connection() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let exit = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let client = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    advertise(&net, exit.id, &["0.0.0.0/0", "::/0", "10.9.0.0/24"]).await;
+
+    let stored = net
+        .set_approved_routes(exit.id, &nets(&["::/0"]))
+        .await
+        .unwrap();
+    assert_eq!(stored.approved_routes, nets(&["0.0.0.0/0", "::/0"]));
+    assert!(stored.is_exit_node());
+    // An exit node is offered whether or not it is connected: each client
+    // chooses its own. The subnet it also advertises was not approved.
+    assert_eq!(
+        routes_seen(&net, client.id, exit.id).await,
+        nets(&["0.0.0.0/0", "::/0"])
+    );
+
+    // Listed as serving them, until its key runs out: then it is nobody's
+    // peer and serves nothing.
+    assert_eq!(
+        net.serving_routes().await.unwrap()[&exit.id],
+        nets(&["0.0.0.0/0", "::/0"])
+    );
+    let mut expired = net
+        .plugins()
+        .store
+        .get_node(exit.id)
+        .await
+        .unwrap()
+        .unwrap();
+    expired.key_expiry = Some(SystemTime::now() - Duration::from_secs(1));
+    net.plugins()
+        .store
+        .update_node(expired.clone())
+        .await
+        .unwrap();
+    net.plugins().store.bump_generation().await.unwrap();
+    assert!(net.serving_routes().await.unwrap().is_empty());
+    expired.key_expiry = None;
+    net.plugins().store.update_node(expired).await.unwrap();
+    net.plugins().store.bump_generation().await.unwrap();
+
+    // Approved for the exit routes but advertising neither: not an exit node.
+    advertise(&net, exit.id, &["10.9.0.0/24"]).await;
+    assert!(routes_seen(&net, client.id, exit.id).await.is_empty());
+
+    // Advertising one of the two: offered to nobody, as on Tailscale.
+    advertise(&net, exit.id, &["0.0.0.0/0"]).await;
+    assert!(routes_seen(&net, client.id, exit.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn approvals_do_not_follow_a_machine_to_another_user_or_other_tags() {
+    let store = Arc::new(MemoryStore::new());
+    let alice = store.create_user("alice").await.unwrap().id;
+    let bob = store.create_user("bob").await.unwrap().id;
+    let tagged = Grant {
+        tags: ["tag:router".to_owned()].into(),
+        ..Grant::user(alice)
+    };
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "alice",
+            grant: Grant::user(alice),
+        }),
+        Arc::new(KeyAuth {
+            key: "bob",
+            grant: Grant::user(bob),
+        }),
+        Arc::new(KeyAuth {
+            key: "tagged",
+            grant: tagged,
+        }),
+    ];
+    let net = Tailnet::new(plugins);
+    let routes = nets(&["0.0.0.0/0", "10.0.0.0/8", "::/0"]);
+    let offer = serde_json::json!({"RoutableIPs": ["10.0.0.0/8", "0.0.0.0/0", "::/0"]});
+    let login = |machine: u8, node_key: u8, key: &'static str| RegisterInput {
+        hostinfo: Some(offer.clone()),
+        ..input(machine, node_key, Some(key))
+    };
+
+    let router = authorized(net.register(login(1, 1, "alice")).await.unwrap());
+    net.set_approved_routes(router.id, &routes).await.unwrap();
+    let _online = net.connect(router.id);
+    assert_eq!(net.serving_routes().await.unwrap()[&router.id], routes);
+
+    // The same user logs in again on the machine: the approvals stay.
+    let again = authorized(net.register(login(1, 2, "alice")).await.unwrap());
+    assert_eq!((again.id, &again.approved_routes), (router.id, &routes));
+
+    // Another user does: they get a node of their own, for which nothing
+    // was approved, and the first user's goes on serving its routes.
+    let bobs = authorized(net.register(login(1, 3, "bob")).await.unwrap());
+    assert_ne!(bobs.id, router.id);
+    assert_eq!(bobs.user, bob);
+    assert!(bobs.approved_routes.is_empty() && bobs.routes().is_empty());
+    let serving = net.serving_routes().await.unwrap();
+    assert_eq!(serving.keys().collect::<Vec<_>>(), [&router.id]);
+
+    // Approvals for a user's device do not carry over when the node
+    // becomes a tagged one.
+    let alices = authorized(net.register(login(2, 4, "alice")).await.unwrap());
+    net.set_approved_routes(alices.id, &routes).await.unwrap();
+    let _also_online = net.connect(alices.id);
+    assert!(net.serving_routes().await.unwrap().contains_key(&alices.id));
+    let as_router = authorized(net.register(login(2, 5, "tagged")).await.unwrap());
+    assert_eq!(as_router.id, alices.id);
+    assert!(as_router.approved_routes.is_empty());
+    assert!(!net.serving_routes().await.unwrap().contains_key(&alices.id));
+}
+
+#[tokio::test]
+async fn a_shared_subnet_is_served_by_one_connected_router_at_a_time() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let client = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    let subnet = nets(&["10.2.0.0/16"]);
+    for router in [first.id, second.id] {
+        advertise(&net, router, &["10.2.0.0/16"]).await;
+        net.set_approved_routes(router, &subnet).await.unwrap();
+    }
+    let seen = async || {
+        (
+            routes_seen(&net, client.id, first.id).await,
+            routes_seen(&net, client.id, second.id).await,
+        )
+    };
+
+    // Nobody connected: nobody serves it.
+    assert_eq!(seen().await, (vec![], vec![]));
+
+    // The second router connects first and serves it.
+    let second_online = net.connect(second.id);
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+
+    // It keeps the route when the first, with the lower id, connects.
+    let first_online = net.connect(first.id);
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+    // The router standing by is told who serves the subnet it shares.
+    assert_eq!(routes_seen(&net, first.id, second.id).await, subnet);
+    assert!(routes_seen(&net, first.id, first.id).await.is_empty());
+    // It still accepts the subnet's traffic itself, ready to take over.
+    let standby = net.netmap(first.id).await.unwrap().unwrap();
+    assert_eq!(standby.own_routes, subnet);
+
+    // The route moves when its router disconnects, and stays where it
+    // moved to when that router comes back.
+    let mut changes = net.subscribe();
+    changes.borrow_and_update();
+    drop(second_online);
+    tokio::time::timeout(Duration::from_secs(5), changes.changed())
+        .await
+        .expect("streams are woken when a router disconnects")
+        .unwrap();
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+    let _second_online = net.connect(second.id);
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+
+    // It also moves when the router serving it loses its approval.
+    net.set_approved_routes(first.id, &[]).await.unwrap();
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+    drop(first_online);
+}
+
+#[tokio::test]
+async fn every_stream_is_woken_when_a_subnet_moves_to_another_router() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let mut first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let client = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    let subnet = nets(&["10.2.0.0/16"]);
+    for router in [first.id, second.id] {
+        advertise(&net, router, &["10.2.0.0/16"]).await;
+        net.set_approved_routes(router, &subnet).await.unwrap();
+    }
+    let _first_online = net.connect(first.id);
+    assert_eq!(routes_seen(&net, client.id, first.id).await, subnet);
+    let _second_online = net.connect(second.id);
+    assert_eq!(routes_seen(&net, client.id, first.id).await, subnet);
+
+    // Building a netmap that changes nothing wakes nobody.
+    let mut changes = net.subscribe();
+    changes.borrow_and_update();
+    net.netmap(second.id).await.unwrap().unwrap();
+    assert!(!changes.has_changed().unwrap());
+
+    // The serving router's key runs out. Nothing announces that: the
+    // first netmap built afterwards finds it, moves the subnet, and
+    // wakes the streams that were not building one.
+    first = net
+        .plugins()
+        .store
+        .get_node(first.id)
+        .await
+        .unwrap()
+        .unwrap();
+    first.key_expiry = Some(SystemTime::now() - Duration::from_secs(1));
+    net.plugins()
+        .store
+        .update_node(first.clone())
+        .await
+        .unwrap();
+    net.plugins().store.bump_generation().await.unwrap();
+    assert!(!changes.has_changed().unwrap());
+    let own = net.netmap(second.id).await.unwrap().unwrap();
+    assert_eq!(own.routes.get(&second.id), Some(&subnet));
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+
+    // A woken stream elects the same again and wakes nobody.
+    assert_eq!(routes_seen(&net, client.id, second.id).await, subnet);
+    assert!(!changes.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn a_route_naming_another_nodes_address_is_never_served() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let router = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let victim = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let _online = net.connect(router.id);
+    let v4 = format!("{}/32", victim.ipv4.unwrap());
+    let v6 = format!("{}/128", victim.ipv6.unwrap());
+    let mapped = format!("::ffff:{}/128", victim.ipv4.unwrap());
+    let all = [v4.as_str(), v6.as_str(), mapped.as_str(), "192.0.2.7/32"];
+    advertise(&net, router.id, &all).await;
+    net.set_approved_routes(router.id, &nets(&all))
+        .await
+        .unwrap();
+    assert_eq!(
+        routes_seen(&net, victim.id, router.id).await,
+        nets(&["192.0.2.7/32"])
+    );
+}
+
+/// Approves, for tagged nodes only, the advertised routes inside
+/// `10.0.0.0/8`, and the exit routes while its policy is `exits`.
+#[derive(Debug, Default)]
+struct RouteApprover {
+    exits: Mutex<bool>,
+}
+
+impl PolicyEngine for RouteApprover {
+    fn name(&self) -> &'static str {
+        "test-approver"
+    }
+    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
+        Ok(())
+    }
+    fn set_policy(&self, _: &Ctx, text: Option<&str>) -> PluginResult<()> {
+        *self.exits.lock().unwrap() = text == Some("exits");
+        Ok(())
+    }
+    fn check_tags(&self, _: &Ctx, _: &BTreeSet<String>) -> PluginResult<()> {
+        Ok(())
+    }
+    fn filter_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+        Ok(Vec::new())
+    }
+    fn visible_peers(&self, _: &Ctx, _: TailnetView<'_>, _: NodeId) -> PluginResult<Vec<NodeId>> {
+        Ok(Vec::new())
+    }
+    fn auto_approved_routes(
+        &self,
+        _: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<IpNet>> {
+        let node = view.nodes.iter().find(|n| n.id == node).unwrap();
+        let ten: IpNet = "10.0.0.0/8".parse().unwrap();
+        let exits = *self.exits.lock().unwrap();
+        Ok(node
+            .advertised_routes()
+            .into_iter()
+            .filter(|_| !node.tags.is_empty())
+            .filter(|route| match route.prefix_len() {
+                0 => exits,
+                _ => ten.contains(route),
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn the_policy_approves_routes_as_they_are_advertised_and_when_it_changes() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        }));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "router",
+            grant: Grant {
+                tags: ["tag:router".to_owned()].into(),
+                ..Grant::user(user)
+            },
+        }));
+        plugins.policy = Some(Arc::new(RouteApprover::default()));
+        let net = Tailnet::new(plugins);
+        let approved = async |node: NodeId| {
+            let node = store.get_node(node).await.unwrap().unwrap();
+            node.approved_routes
+        };
+
+        // Routes a node registers with are approved at once.
+        let offers = serde_json::json!({"RoutableIPs": ["10.1.0.0/16", "192.168.1.0/24"]});
+        let router = authorized(
+            net.register(RegisterInput {
+                hostinfo: Some(offers.clone()),
+                ..input(1, 1, Some("router"))
+            })
+            .await
+            .unwrap(),
+        );
+        assert_eq!(router.approved_routes, nets(&["10.1.0.0/16"]));
+        // The same offer from a node the policy approves nothing for.
+        let plain = authorized(
+            net.register(RegisterInput {
+                hostinfo: Some(offers),
+                ..input(2, 2, Some("good"))
+            })
+            .await
+            .unwrap(),
+        );
+        assert!(plain.approved_routes.is_empty());
+
+        // Routes advertised later are approved as they are reported, and
+        // added to what an administrator approved. A route the
+        // administrator dropped that the policy approves comes back with
+        // the next report, as under Headscale.
+        net.set_approved_routes(router.id, &nets(&["192.168.1.0/24"]))
+            .await
+            .unwrap();
+        let all = ["10.1.0.0/16", "10.2.0.0/16", "0.0.0.0/0", "::/0"];
+        advertise(&net, router.id, &all).await;
+        assert_eq!(
+            approved(router.id).await,
+            nets(&["10.1.0.0/16", "10.2.0.0/16", "192.168.1.0/24"])
+        );
+        advertise(&net, plain.id, &all).await;
+        assert!(approved(plain.id).await.is_empty());
+
+        // A policy change approves what is already advertised, and wakes
+        // the streams with it.
+        let before = store.generation().await.unwrap();
+        net.set_policy("exits").await.unwrap();
+        assert_eq!(
+            approved(router.id).await,
+            nets(&[
+                "0.0.0.0/0",
+                "10.1.0.0/16",
+                "10.2.0.0/16",
+                "192.168.1.0/24",
+                "::/0"
+            ])
+        );
+        assert!(store.generation().await.unwrap() > before);
+        let _online = net.connect(router.id);
+        assert_eq!(
+            net.serving_routes().await.unwrap()[&router.id],
+            nets(&["0.0.0.0/0", "10.1.0.0/16", "10.2.0.0/16", "::/0"])
+        );
+
+        // The policy stops approving exit routes: what is approved
+        // stays until an administrator withdraws it, and the exit routes
+        // are then not approved again.
+        net.set_policy("none").await.unwrap();
+        assert_eq!(approved(router.id).await.len(), 5);
+        net.set_approved_routes(router.id, &[]).await.unwrap();
+        advertise(&net, router.id, &["10.2.0.0/16", "0.0.0.0/0", "::/0"]).await;
+        assert_eq!(approved(router.id).await, nets(&["10.2.0.0/16"]));
+        assert!(approved(plain.id).await.is_empty());
+    }
+}
+
+/// Sends every node to the router named in its policy text for all that
+/// router can carry, and to no other. It also claims, on every router, a
+/// route none of them has.
+#[derive(Debug, Default)]
+struct Steerer {
+    through: Mutex<Option<u64>>,
+}
+
+impl PolicyEngine for Steerer {
+    fn name(&self) -> &'static str {
+        "test-steerer"
+    }
+    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
+        Ok(())
+    }
+    fn set_policy(&self, _: &Ctx, text: Option<&str>) -> PluginResult<()> {
+        *self.through.lock().unwrap() = text.map(|id| id.parse().unwrap());
+        Ok(())
+    }
+    fn check_tags(&self, _: &Ctx, _: &BTreeSet<String>) -> PluginResult<()> {
+        Ok(())
+    }
+    fn filter_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+        Ok(Vec::new())
+    }
+    fn visible_peers(
+        &self,
+        _: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<NodeId>> {
+        Ok(view
+            .nodes
+            .iter()
+            .map(|n| n.id)
+            .filter(|n| *n != node)
+            .collect())
+    }
+    fn peer_routes(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+        routers: &[RouterRoutes],
+    ) -> PluginResult<BTreeMap<NodeId, Vec<IpNet>>> {
+        let through = self.through.lock().unwrap().map(NodeId);
+        Ok(routers
+            .iter()
+            .map(|router| {
+                let mut routes = nets(&["10.9.0.0/16"]);
+                if Some(router.node) == through {
+                    routes.extend(router.serving.iter().chain(&router.standby));
+                }
+                (router.node, routes)
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn the_policy_can_send_a_node_to_a_router_standing_by() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        }));
+        plugins.policy = Some(Arc::new(Steerer::default()));
+        let net = Tailnet::new(plugins);
+        let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+        let client = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+        let subnet = nets(&["10.2.0.0/16"]);
+        for router in [first.id, second.id] {
+            advertise(&net, router, &["10.2.0.0/16"]).await;
+            net.set_approved_routes(router, &subnet).await.unwrap();
+        }
+        let seen = async || {
+            (
+                routes_seen(&net, client.id, first.id).await,
+                routes_seen(&net, client.id, second.id).await,
+            )
+        };
+        let first_online = net.connect(first.id);
+        let second_online = net.connect(second.id);
+
+        // The first router serves the subnet and the second stands by.
+        // The policy sends the client to either, and the route it makes
+        // up for both is on neither.
+        net.set_policy(&first.id.0.to_string()).await.unwrap();
+        assert_eq!(seen().await, (subnet.clone(), vec![]));
+        net.set_policy(&second.id.0.to_string()).await.unwrap();
+        assert_eq!(seen().await, (vec![], subnet.clone()));
+
+        // Each router is still told what it serves itself, whatever the
+        // policy says of it to others.
+        assert_eq!(routes_seen(&net, first.id, first.id).await, subnet);
+        assert!(routes_seen(&net, second.id, second.id).await.is_empty());
+
+        // A router that cannot carry the subnet now is nobody's way to
+        // it: the client is not sent to one that disconnected, nor to
+        // one whose key ran out.
+        drop(second_online);
+        assert_eq!(seen().await, (vec![], vec![]));
+        let _second_online = net.connect(second.id);
+        assert_eq!(seen().await, (vec![], subnet.clone()));
+        net.set_node_expiry(second.id, Some(SystemTime::now() - Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(seen().await, (vec![], vec![]));
+        drop(first_online);
+    }
 }

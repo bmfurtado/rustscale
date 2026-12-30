@@ -1,13 +1,15 @@
 //! The policy engine as a rustscale plugin.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
-use rustscale_plugin_api::{Ctx, PluginError, PluginResult, PolicyEngine, TailnetView};
-use rustscale_types::{FilterRule, NodeId};
+use rustscale_plugin_api::{
+    Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TailnetView,
+};
+use rustscale_types::{FilterRule, IpNet, NodeId};
 
-use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Tailnet};
+use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Router, Tailnet};
 
 /// The tailnet an [`Evaluation`] was computed for.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,10 +49,9 @@ impl Snapshot {
                         .into_iter()
                         .chain(node.ipv6.map(IpAddr::V6))
                         .collect(),
-                    // TODO(#19): approved subnet and exit routes, once
-                    // nodes can advertise them. Until then a grant with
-                    // `via` finds no router and gives no access (#60).
-                    approved_routes: Vec::new(),
+                    // Only what the node both advertises and is approved
+                    // for: an approval alone forwards nothing.
+                    approved_routes: node.routes(),
                 })
                 .collect(),
         }
@@ -145,8 +146,31 @@ impl PolicyEngine for AclPolicyEngine {
         "acl"
     }
 
-    fn check(&self, _ctx: &Ctx, text: &str) -> PluginResult<()> {
-        parse(text).map(drop)
+    fn check(&self, _ctx: &Ctx, view: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
+        let policy = parse(text)?;
+        let failed = |e: crate::TestsFailed| PluginError::Invalid(e.to_string());
+        match view {
+            Some(view) => {
+                let snapshot = Snapshot::of(view);
+                policy
+                    .run_tests(Tailnet {
+                        users: &snapshot.users,
+                        nodes: &snapshot.nodes,
+                    })
+                    .map_err(failed)
+            }
+            // Away from a server the tests run in a tailnet made up from
+            // the policy itself.
+            None => {
+                let (users, nodes) = policy.stand_in_tailnet();
+                policy
+                    .run_tests(Tailnet {
+                        users: &users,
+                        nodes: &nodes,
+                    })
+                    .map_err(failed)
+            }
+        }
     }
 
     fn set_policy(&self, _ctx: &Ctx, text: Option<&str>) -> PluginResult<()> {
@@ -207,6 +231,79 @@ impl PolicyEngine for AclPolicyEngine {
         })
     }
 
+    fn auto_approved_routes(
+        &self,
+        _ctx: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<IpNet>> {
+        // Without a policy there are no `autoApprovers`, whatever the
+        // default lets nodes reach.
+        let Some(policy) = self
+            .policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(advertised) = view
+            .nodes
+            .iter()
+            .find(|n| n.id == node)
+            .map(|n| n.advertised_routes())
+            .filter(|routes| !routes.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let snapshot = Snapshot::of(view);
+        let tailnet = Tailnet {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        };
+        let Some(device) = snapshot.nodes.iter().find(|n| n.id == node.0) else {
+            return Ok(Vec::new());
+        };
+        Ok(advertised
+            .into_iter()
+            .filter(|route| policy.auto_approves(tailnet, device, *route))
+            .collect())
+    }
+
+    fn peer_routes(
+        &self,
+        _ctx: &Ctx,
+        view: TailnetView<'_>,
+        node: NodeId,
+        routers: &[RouterRoutes],
+    ) -> PluginResult<BTreeMap<NodeId, Vec<IpNet>>> {
+        Ok(match self.evaluation(view) {
+            Some(evaluation) => {
+                let routers: Vec<Router> = routers
+                    .iter()
+                    .map(|router| Router {
+                        id: router.node.0,
+                        serving: router.serving.clone(),
+                        standby: router.standby.clone(),
+                    })
+                    .collect();
+                evaluation
+                    .peer_routes(node.0, &routers)
+                    .into_iter()
+                    .map(|(peer, routes)| (NodeId(peer), routes))
+                    .collect()
+            }
+            None => match self.default {
+                DefaultPolicy::AllowAll => routers
+                    .iter()
+                    .filter(|router| router.node != node && !router.serving.is_empty())
+                    .map(|router| (router.node, router.serving.clone()))
+                    .collect(),
+                DefaultPolicy::DenyAll => BTreeMap::new(),
+            },
+        })
+    }
+
     fn visible_peers(
         &self,
         _ctx: &Ctx,
@@ -257,6 +354,7 @@ mod tests {
             ephemeral: false,
             created_at: SystemTime::UNIX_EPOCH,
             key_expiry: None,
+            approved_routes: Vec::new(),
         }
     }
 
@@ -516,7 +614,7 @@ mod tests {
             r#"{"grants": [{}]}"#,
         ] {
             assert!(matches!(
-                engine.check(&ctx(), bad),
+                engine.check(&ctx(), None, bad),
                 Err(PluginError::Invalid(_))
             ));
             assert!(matches!(
@@ -525,6 +623,51 @@ mod tests {
             ));
             assert_eq!(peers(&engine, view, 3), [1], "{bad}");
         }
-        assert!(engine.check(&ctx(), POLICY).is_ok());
+        assert!(engine.check(&ctx(), None, POLICY).is_ok());
+    }
+
+    #[test]
+    fn auto_approvers_approve_advertised_routes_of_the_policy_in_force() {
+        let mut router = node(3, 1, &["tag:web"]);
+        router.hostinfo = Some(serde_json::json!({
+            "RoutableIPs": ["10.1.0.0/16", "192.168.0.0/24", "0.0.0.0/0", "::/0"],
+        }));
+        let mut laptop = node(1, 1, &[]);
+        laptop.hostinfo = router.hostinfo.clone();
+        let (users, nodes) = (users(), [laptop, router]);
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let approved = |engine: &AclPolicyEngine, node: u64| -> Vec<String> {
+            let routes = engine.auto_approved_routes(&ctx(), view, NodeId(node));
+            routes.unwrap().iter().map(IpNet::to_string).collect()
+        };
+
+        // No policy has no `autoApprovers`, though it allows everything.
+        let engine = AclPolicyEngine::new();
+        assert!(approved(&engine, 3).is_empty());
+
+        engine
+            .set_policy(
+                &ctx(),
+                Some(
+                    r#"{
+                        "tagOwners": {"tag:web": []},
+                        "autoApprovers": {
+                            "routes": {"10.0.0.0/8": ["tag:web"], "192.168.0.0/24": ["alice@"]},
+                            "exitNode": ["tag:web"],
+                        },
+                    }"#,
+                ),
+            )
+            .unwrap();
+        assert_eq!(approved(&engine, 3), ["0.0.0.0/0", "10.1.0.0/16", "::/0"]);
+        assert_eq!(approved(&engine, 1), ["192.168.0.0/24"]);
+        // A node that is not in the tailnet is approved nothing.
+        assert!(approved(&engine, 9).is_empty());
+
+        engine.set_policy(&ctx(), None).unwrap();
+        assert!(approved(&engine, 3).is_empty());
     }
 }

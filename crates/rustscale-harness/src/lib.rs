@@ -3,7 +3,9 @@
 //! Runs official, unmodified `tailscaled` clients in Docker containers and
 //! points them at a control server: either rustscale, running as a local
 //! process, or a reference Headscale in a container. Tests then assert on
-//! what users and tools observe (`tailscale status`, `tailscale ping`).
+//! what users and tools observe (`tailscale status`, `tailscale ping`),
+//! and compare the network maps clients hold under each server
+//! ([`netmap`]).
 //!
 //! The harness drives the `docker` CLI directly rather than a Docker API
 //! client, to keep its dependencies small and its behaviour easy to
@@ -14,6 +16,8 @@
 //! - `RUSTSCALE_HEADSCALE_IMAGE`: reference Headscale image.
 //! - `RUSTSCALE_DEX_IMAGE`: the Dex identity provider image.
 //! - `RUSTSCALE_COREDNS_IMAGE`: the CoreDNS image for test nameservers.
+//! - `RUSTSCALE_SHOW_NETMAP_DIFFERENCES`: when set, the netmap comparison
+//!   in `rustscale-server` prints every difference it finds.
 
 mod browser;
 mod certs;
@@ -23,6 +27,7 @@ mod docker;
 mod headscale;
 mod logsink;
 mod nameserver;
+pub mod netmap;
 mod rustscale;
 mod tailscale;
 
@@ -31,11 +36,11 @@ pub use certs::{IssuedCert, TestCa};
 pub use derp::{DerpMapServer, DerpRelay};
 pub use dex::Dex;
 pub use docker::{Container, Network, docker_available, unique_name};
-pub use headscale::Headscale;
+pub use headscale::{Headscale, HeadscaleSetup};
 pub use logsink::LogSink;
 pub use nameserver::Nameserver;
 pub use rustscale::{RustscaleProcess, free_port};
-pub use tailscale::{TailscaleNode, UpOutcome, tailscale_version};
+pub use tailscale::{GreetingHost, TailscaleNode, UpOutcome, tailscale_version};
 
 /// Skip a test with a message when Docker is not reachable. Integration tests
 /// are `#[ignore]`d by default and run explicitly in CI, but this keeps a
