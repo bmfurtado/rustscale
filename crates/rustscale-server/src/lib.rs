@@ -193,6 +193,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         taildrop: config.taildrop.enabled,
         operation_timeout: config.operation_timeout,
         ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
+        device_approval: config.node.device_approval,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -1558,6 +1559,116 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes, json!([]));
+    }
+
+    /// A server where new devices wait for approval.
+    async fn state_with_device_approval() -> AppState {
+        let cfg = Config::from_toml(&format!(
+            "{NO_FETCHING}[node]\ndevice_approval = true\n[store]\nbackend = \"memory\""
+        ))
+        .unwrap();
+        AppState::new(
+            build_tailnet(&cfg).await.unwrap(),
+            Arc::new(ControlKey::generate().unwrap()),
+            &cfg.server_url,
+        )
+    }
+
+    #[tokio::test]
+    async fn admin_nodes_approve_and_unapprove_and_keys_preapprove() {
+        let state = state_with_device_approval().await;
+        let app = admin_router(state.clone());
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+
+        // A key approves the devices that join with it only if made to.
+        let plain = json!({"user": "alice", "reusable": true});
+        let (_, plain) = call(&app, "POST", "/v1/preauthkeys", Some(plain)).await;
+        assert_eq!(plain["preapproved"], false);
+        let approving = json!({"user": "alice", "reusable": true, "preapproved": true});
+        let (status, approving) = call(&app, "POST", "/v1/preauthkeys", Some(approving)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(approving["preapproved"], true);
+        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(
+            [&keys[0]["preapproved"], &keys[1]["preapproved"]],
+            [&json!(false), &json!(true)]
+        );
+
+        let register = |machine: u8, key: &Value| {
+            state.tailnet.register(rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+                hostname: format!("node-{machine}"),
+                hostinfo: None,
+                auth_key: Some(key["key"].as_str().unwrap().to_owned()),
+                expiry: None,
+                followup: None,
+            })
+        };
+        register(1, &approving).await.unwrap();
+        register(2, &plain).await.unwrap();
+
+        // Listings say which devices wait, and can show only those.
+        let ids = |nodes: &Value| -> Vec<u64> {
+            let nodes = nodes.as_array().unwrap().iter();
+            nodes.map(|node| node["id"].as_u64().unwrap()).collect()
+        };
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(
+            [&nodes[0]["approved"], &nodes[1]["approved"]],
+            [&json!(true), &json!(false)]
+        );
+        let (_, waiting) = call(&app, "GET", "/v1/nodes?approved=false", None).await;
+        assert_eq!(ids(&waiting), [2]);
+        let (_, approved) = call(&app, "GET", "/v1/nodes?approved=true", None).await;
+        assert_eq!(ids(&approved), [1]);
+
+        let put = |path: &str, body: Value| {
+            let (app, path) = (app.clone(), path.to_owned());
+            async move { call(&app, "PUT", &path, Some(body)).await }
+        };
+        let (status, node) = put("/v1/nodes/2/approval", json!({"approved": true})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!((&node["id"], &node["approved"]), (&json!(2), &json!(true)));
+        let (_, waiting) = call(&app, "GET", "/v1/nodes?approved=false", None).await;
+        assert_eq!(ids(&waiting), [0; 0]);
+
+        let (status, node) = put("/v1/nodes/1/approval", json!({"approved": false})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(node["approved"], false);
+        let (_, waiting) = call(&app, "GET", "/v1/nodes?approved=false", None).await;
+        assert_eq!(ids(&waiting), [1]);
+
+        let (status, _) = put("/v1/nodes/9/approval", json!({"approved": true})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A misspelt or missing field is refused, not read as a decision.
+        for bad in [
+            json!({}),
+            json!({"approve": true}),
+            json!({"approved": "yes"}),
+        ] {
+            let (status, body) = put("/v1/nodes/1/approval", bad.clone()).await;
+            assert!(status.is_client_error(), "{bad}: {status} {body}");
+        }
+        let (_, waiting) = call(&app, "GET", "/v1/nodes?approved=false", None).await;
+        assert_eq!(ids(&waiting), [1]);
+    }
+
+    /// `tailscale up` sends whoever runs a waiting device to `/admin`.
+    #[tokio::test]
+    async fn the_page_clients_link_to_says_how_to_approve_only_where_devices_wait() {
+        let get = async |state: AppState| {
+            let req = Request::builder().uri("/admin").body(Body::empty());
+            let res = router(state).oneshot(req.unwrap()).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX).await;
+            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+        };
+        let (status, page) = get(state_with_device_approval().await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("rustscale nodes approve"), "{page}");
+        let (status, _) = get(state().await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

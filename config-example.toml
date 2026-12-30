@@ -130,6 +130,14 @@ path = "/var/lib/rustscale/db.sqlite"
 # expire: give servers a tagged pre-auth key.
 expiry = "180d"
 
+# Make each new device wait until an administrator approves it with
+# `rustscale nodes approve`. A waiting device is registered but cannot
+# reach other devices, and none can reach it. Devices that join with a key
+# made with `preauthkeys create --preapproved`, or that an administrator
+# registers with `nodes register`, do not wait. Devices already registered
+# are not affected. Off by default.
+# device_approval = true
+
 [node.ephemeral]
 # How long a node registered with an ephemeral pre-auth key may stay
 # disconnected before it is removed: a whole number and s, m, h, d or w.

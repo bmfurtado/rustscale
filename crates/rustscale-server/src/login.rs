@@ -65,6 +65,7 @@ pub(crate) fn routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_FORM_BYTES)),
         )
         .route(CALLBACK_PATH, get(callback))
+        .route("/admin", get(device_approval_page))
         .route(
             "/register/{id}/confirm",
             get(confirm_page)
@@ -193,6 +194,27 @@ fn escape(text: &str) -> String {
 
 /// An HTML page. `body` must already be escaped. No page may be framed,
 /// cached, or load anything: the confirmation page carries a token.
+/// Where a client sends the person whose device waits for approval:
+/// `tailscale up` prints this server's address followed by `/admin`.
+/// Says how an administrator approves the device. There is nothing to
+/// say where new devices do not wait, and no such page then.
+async fn device_approval_page(State(state): State<AppState>) -> Response {
+    if !state.tailnet.device_approval() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    page(
+        StatusCode::OK,
+        "Device approval",
+        "<p>This device has joined, and waits for an administrator to approve it. \
+         Until then it cannot reach other devices.</p>\
+         <p>An administrator approves it on the server:</p>\
+         <p><code>rustscale nodes list --approved false</code><br>\
+         <code>rustscale nodes approve --identifier ID</code></p>\
+         <p>The device starts working as soon as it is approved. \
+         Nobody has to log in on it again.</p>",
+    )
+}
+
 fn page(status: StatusCode, title: &str, body: &str) -> Response {
     let html = format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\

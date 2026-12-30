@@ -27,6 +27,8 @@ pub struct NewNode {
     pub created_at: SystemTime,
     pub key_expiry: Option<SystemTime>,
     pub approved_routes: Vec<rustscale_types::IpNet>,
+    /// See [`Node::approved`].
+    pub approved: bool,
 }
 
 /// Fields needed to create a pre-auth key; the store assigns the id.
@@ -41,6 +43,8 @@ pub struct NewAuthKey {
     pub tags: BTreeSet<String>,
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
+    /// See [`AuthKey::preapproved`].
+    pub preapproved: bool,
 }
 
 /// What an administrator says about a local user besides the name.

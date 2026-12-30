@@ -105,6 +105,10 @@ pub struct CoreConfig {
     /// it is removed. A node that reconnects in that time is kept, with
     /// its addresses.
     pub ephemeral_inactivity_timeout: Duration,
+    /// Whether a new device waits for an administrator's approval
+    /// before it is part of the tailnet (see [`Node::approved`]).
+    /// Changing this changes no device that is already registered.
+    pub device_approval: bool,
 }
 
 impl CoreConfig {
@@ -135,6 +139,7 @@ impl Default for CoreConfig {
             taildrop: true,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
             ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
+            device_approval: false,
         }
     }
 }
@@ -770,6 +775,9 @@ impl Tailnet {
                 .ok_or(CoreError::NoSuchRegistration)?;
             let done = waiting.insert(done);
             self.follow_stored_policy(&ctx, state).await?;
+            // An administrator who assigns a device to a user has looked
+            // at it: that is the approval. A login is not.
+            let by_administrator = matches!(approval, Approval::Admin(_));
             let (user, key_expiry) = match approval {
                 Approval::Login(identity) => {
                     let user = state.upsert_provider_user(identity.profile).await?;
@@ -801,6 +809,7 @@ impl Tailnet {
                 .await?;
             let grant = Grant {
                 tags,
+                approves_device: by_administrator,
                 ..Grant::user(user)
             };
             let node = self
@@ -921,6 +930,22 @@ impl Tailnet {
     ) -> CoreResult<Node> {
         let on_machine = store.nodes_by_machine_key(&machine_key).await?;
         let existing = node_for_grant(&on_machine, &grant, by_login)?.cloned();
+        // Approval is the device's, not the node's. A grant that
+        // approves the device does so for every node it has. Without
+        // one, a device that has nodes keeps the decision made for it,
+        // and a new device waits where new devices are to be approved.
+        let approved = if grant.approves_device {
+            for mut sibling in on_machine.iter().filter(|node| !node.approved).cloned() {
+                sibling.approved = true;
+                store.update_node(sibling).await?;
+            }
+            true
+        } else {
+            match on_machine.first() {
+                Some(known) => known.approved,
+                None => !self.inner.config.device_approval,
+            }
+        };
         // A node key names one node. Checked here, in the transaction: a
         // waiting registration can change its node key until the moment
         // it is completed. The key may be the one the node already has,
@@ -959,6 +984,7 @@ impl Tailnet {
                     node.hostinfo = hostinfo;
                 }
                 node.key_expiry = key_expiry;
+                node.approved = approved;
                 store.update_node(node.clone()).await?;
                 node
             }
@@ -991,6 +1017,7 @@ impl Tailnet {
                         created_at: ctx.now(),
                         key_expiry,
                         approved_routes: Vec::new(),
+                        approved,
                     })
                     .await?
             }
@@ -1077,6 +1104,56 @@ impl Tailnet {
         tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expiry set");
         self.notify_changed();
         Ok(Some(node))
+    }
+
+    /// Approve the device `node` runs on, or take its approval back.
+    /// The decision is the device's: every node of the machine takes it,
+    /// whoever they belong to. A device that is not approved stays
+    /// registered and may stay connected, but is told about nobody, and
+    /// nobody about it, until it is approved; no new login is needed
+    /// then. Returns the node as it now is, or `None` if there is no
+    /// such node.
+    ///
+    /// This holds whether or not new devices wait for approval
+    /// ([`CoreConfig::device_approval`]): that setting only says what
+    /// happens to a device when it first registers.
+    pub async fn set_node_approval(
+        &self,
+        node: NodeId,
+        approved: bool,
+    ) -> CoreResult<Option<Node>> {
+        let found = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(node).await? else {
+                return Ok(None);
+            };
+            let mut changed = Vec::new();
+            for mut sibling in tx.nodes_by_machine_key(&node.machine_key).await? {
+                if sibling.approved != approved {
+                    sibling.approved = approved;
+                    changed.push(sibling.id);
+                    tx.update_node(sibling).await?;
+                }
+            }
+            node.approved = approved;
+            Ok(Some((tx, node, changed)))
+        })
+        .await?;
+        let Some((tx, node, changed)) = found else {
+            return Ok(None);
+        };
+        if changed.is_empty() {
+            return Ok(Some(node));
+        }
+        commit_change(tx).await?;
+        tracing::info!(node = node.id.0, nodes = ?changed, approved, "device approval changed");
+        self.notify_changed();
+        Ok(Some(node))
+    }
+
+    /// Whether a new device waits for an administrator's approval.
+    pub fn device_approval(&self) -> bool {
+        self.inner.config.device_approval
     }
 
     /// Create a local user, described by `profile`. A new user can change
@@ -2045,9 +2122,12 @@ impl Tailnet {
             node.approved_routes
                 .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
         }
+        // A device that waits for approval is not part of the tailnet.
+        let (nodes, waiting) = nodes.into_iter().partition(|node| node.approved);
         let snapshot = Arc::new(Snapshot {
             generation: tx.generation().await?,
             nodes,
+            waiting,
             users: tx.list_users().await?,
         });
         drop(tx);
@@ -2067,7 +2147,12 @@ impl Tailnet {
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) generation: u64,
+    /// The nodes that are part of the tailnet: what peers, routes and
+    /// the policy are worked out from.
     pub(crate) nodes: Vec<Node>,
+    /// The nodes of devices that wait for approval. Nothing is worked
+    /// out from them: each is told only about itself.
+    pub(crate) waiting: Vec<Node>,
     pub(crate) users: Vec<User>,
 }
 

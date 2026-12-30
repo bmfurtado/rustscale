@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use ipnet::IpNet;
-use rustscale_plugin_api::TailnetView;
+use rustscale_plugin_api::{Ctx, TailnetView};
 use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
@@ -70,10 +70,45 @@ impl NetMap {
     }
 }
 
+/// What a node is told while its device waits for approval: who it is,
+/// that it waits, and the relays, which a client needs to stay
+/// connected. It is not part of the tailnet, so it learns nothing of
+/// it: no peers, no rules, no names or resolvers, no capabilities.
+async fn waiting(
+    tailnet: &Tailnet,
+    ctx: &Ctx,
+    node: &Node,
+    all_users: &[User],
+) -> CoreResult<Option<NetMap>> {
+    let Some(user) = all_users.iter().find(|u| u.id == node.user).cloned() else {
+        return Ok(None);
+    };
+    let config = tailnet.config();
+    Ok(Some(NetMap {
+        node: node.clone(),
+        login_names: [(user.id, user.login_name(all_users).into_owned())].into(),
+        users: vec![user.clone()],
+        user,
+        peers: Vec::new(),
+        filter: Vec::new(),
+        ssh: Vec::new(),
+        routes: BTreeMap::new(),
+        own_routes: Vec::new(),
+        derp: tailnet.derp_map_in(ctx).await?,
+        dns: DnsConfig::default(),
+        base_domain: config.base_domain.clone(),
+        client_log_upload: config.client_log_upload,
+        capabilities: BTreeMap::new(),
+    }))
+}
+
 pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<NetMap>> {
     let ctx = tailnet.ctx();
     let snapshot = tailnet.snapshot().await?;
     let (nodes, all_users) = (&snapshot.nodes, &snapshot.users);
+    if let Some(node) = snapshot.waiting.iter().find(|n| n.id == id) {
+        return waiting(tailnet, &ctx, node, all_users).await;
+    }
     let Some(node) = nodes.iter().find(|n| n.id == id).cloned() else {
         return Ok(None);
     };

@@ -26,6 +26,9 @@ pub struct KeyOptions {
     pub ephemeral: bool,
     pub tags: BTreeSet<String>,
     pub expires_at: Option<SystemTime>,
+    /// A device that joins with the key is approved by it; see
+    /// [`AuthKey::preapproved`].
+    pub preapproved: bool,
 }
 
 /// Create a key for `user` on behalf of `created_by`, whose right to the
@@ -50,6 +53,7 @@ pub async fn create_key(
             tags: opts.tags,
             created_at: SystemTime::now(),
             expires_at: opts.expires_at,
+            preapproved: opts.preapproved,
         })
         .await?;
     Ok((format!("{KEY_PREFIX}{prefix}-{secret}"), record))
@@ -118,6 +122,7 @@ impl AuthProvider for PreAuthKeys {
             tags: key.tags,
             tags_by: key.created_by,
             ephemeral: key.ephemeral,
+            approves_device: key.preapproved,
         }))
     }
 }
@@ -219,6 +224,7 @@ mod tests {
             ephemeral: true,
             tags: BTreeSet::from(["tag:ci".to_string()]),
             expires_at: None,
+            preapproved: false,
         };
         let (text, _) = create_key(&*store, user, Actor::Admin, opts).await.unwrap();
         for _ in 0..2 {

@@ -31,6 +31,10 @@ pub struct Grant {
     pub tags_by: Actor,
     /// Remove the node once it disconnects.
     pub ephemeral: bool,
+    /// The device is approved by this grant, as by a pre-approved key:
+    /// it does not wait for an administrator where new devices
+    /// otherwise do, and a device that was waiting no longer does.
+    pub approves_device: bool,
 }
 
 impl Grant {
@@ -40,6 +44,7 @@ impl Grant {
             tags: BTreeSet::new(),
             tags_by: Actor::User(user),
             ephemeral: false,
+            approves_device: false,
         }
     }
 }

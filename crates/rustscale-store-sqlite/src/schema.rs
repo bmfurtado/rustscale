@@ -162,6 +162,14 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (source, destination)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX ssh_check_proofs_by_destination ON ssh_check_proofs(destination);",
+    // 12: whether a device is part of the tailnet or waits for an
+    // administrator's approval, and whether a key approves the devices
+    // that join with it. Every node from before was let in without
+    // waiting and stays so; no key from before approves.
+    "ALTER TABLE nodes ADD COLUMN approved INTEGER NOT NULL DEFAULT 1
+        CHECK (approved IN (0, 1));
+    ALTER TABLE auth_keys ADD COLUMN preapproved INTEGER NOT NULL DEFAULT 0
+        CHECK (preapproved IN (0, 1));",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -523,6 +531,31 @@ mod tests {
                 .unwrap();
             assert!(plan.contains(&format!("nodes_by_{column}")), "{plan}");
         }
+    }
+
+    #[test]
+    fn devices_from_before_approval_existed_stay_approved_and_no_key_approves() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..11]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('alice');
+             INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, tags, \
+                                endpoints, ephemeral, created_at) \
+             VALUES (1, 'h', 'h', zeroblob(32), zeroblob(32), '[]', '[]', 0, 0);
+             INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used, \
+                                    tags, created_at) \
+             VALUES ('p', zeroblob(32), 1, 1, 0, 0, '[]', 0);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let approved: bool = conn
+            .query_row("SELECT approved FROM nodes", [], |row| row.get(0))
+            .unwrap();
+        let preapproved: bool = conn
+            .query_row("SELECT preapproved FROM auth_keys", [], |row| row.get(0))
+            .unwrap();
+        assert!(approved);
+        assert!(!preapproved);
     }
 
     #[test]

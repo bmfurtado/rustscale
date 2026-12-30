@@ -322,7 +322,7 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
 
 const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, \
                             tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, \
-                            given_name, approved_routes, name_chosen, tags_given";
+                            given_name, approved_routes, name_chosen, tags_given, approved";
 
 /// A node row as SQLite returns it, before validation.
 struct RawNode {
@@ -344,6 +344,7 @@ struct RawNode {
     approved_routes: String,
     name_chosen: bool,
     tags_given: bool,
+    approved: bool,
 }
 
 fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
@@ -366,6 +367,7 @@ fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
         approved_routes: row.get(15)?,
         name_chosen: row.get(16)?,
         tags_given: row.get(17)?,
+        approved: row.get(18)?,
     })
 }
 
@@ -404,6 +406,7 @@ impl RawNode {
                 .map_err(|e| corrupt("approved routes", e))?,
             name_chosen: self.name_chosen,
             tags_given: self.tags_given,
+            approved: self.approved,
         })
     }
 }
@@ -437,6 +440,7 @@ struct NodeColumns {
     created_at: i64,
     key_expiry: Option<i64>,
     approved_routes: String,
+    approved: bool,
 }
 
 impl NodeColumns {
@@ -461,6 +465,7 @@ impl NodeColumns {
             created_at: to_nanos(node.created_at)?,
             key_expiry: node.key_expiry.map(to_nanos).transpose()?,
             approved_routes: to_json("approved routes", &node.approved_routes)?,
+            approved: node.approved,
         })
     }
 }
@@ -482,11 +487,12 @@ fn node_fields(node: &Node) -> NewNode {
         created_at: node.created_at,
         key_expiry: node.key_expiry,
         approved_routes: node.approved_routes.clone(),
+        approved: node.approved,
     }
 }
 
 const AUTH_KEY_COLUMNS: &str = "id, prefix, secret_hash, user_id, reusable, ephemeral, used, tags, created_at, expires_at, \
-     created_by";
+     created_by, preapproved";
 
 struct RawAuthKey {
     id: i64,
@@ -500,6 +506,7 @@ struct RawAuthKey {
     created_at: i64,
     expires_at: Option<i64>,
     created_by: Option<i64>,
+    preapproved: bool,
 }
 
 fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
@@ -515,6 +522,7 @@ fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
         created_at: row.get(8)?,
         expires_at: row.get(9)?,
         created_by: row.get(10)?,
+        preapproved: row.get(11)?,
     })
 }
 
@@ -537,6 +545,7 @@ impl RawAuthKey {
             tags,
             created_at: from_nanos(self.created_at),
             expires_at: self.expires_at.map(from_nanos),
+            preapproved: self.preapproved,
         })
     }
 }
@@ -786,8 +795,8 @@ impl Store for SqliteStore {
             let inserted = tx.execute(
                 "INSERT INTO nodes (user_id, hostname, machine_key, node_key, disco_key, ipv4, \
                  ipv6, tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name, \
-                 approved_routes) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 approved_routes, approved) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     c.user,
                     c.hostname,
@@ -803,7 +812,8 @@ impl Store for SqliteStore {
                     c.created_at,
                     c.key_expiry,
                     c.given_name,
-                    c.approved_routes
+                    c.approved_routes,
+                    c.approved
                 ],
             );
             match inserted {
@@ -833,6 +843,7 @@ impl Store for SqliteStore {
                 created_at: new.created_at,
                 key_expiry: new.key_expiry,
                 approved_routes: new.approved_routes,
+                approved: new.approved,
                 name_chosen: false,
                 tags_given: false,
             })
@@ -847,7 +858,8 @@ impl Store for SqliteStore {
                 "UPDATE nodes SET user_id = ?1, hostname = ?2, machine_key = ?3, node_key = ?4, \
                  disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
                  ephemeral = ?11, created_at = ?12, key_expiry = ?13, given_name = ?14, \
-                 approved_routes = ?15, name_chosen = ?16, tags_given = ?17 WHERE id = ?18",
+                 approved_routes = ?15, name_chosen = ?16, tags_given = ?17, approved = ?18 \
+                 WHERE id = ?19",
                 params![
                     c.user,
                     c.hostname,
@@ -866,6 +878,7 @@ impl Store for SqliteStore {
                     c.approved_routes,
                     node.name_chosen,
                     node.tags_given,
+                    c.approved,
                     node.id.0 as i64
                 ],
             );
@@ -937,8 +950,8 @@ impl Store for SqliteStore {
             };
             let inserted = tx.execute(
                 "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used, \
-                 tags, created_at, expires_at, created_by) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
+                 tags, created_at, expires_at, created_by, preapproved) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     new.prefix,
                     new.secret_hash,
@@ -948,7 +961,8 @@ impl Store for SqliteStore {
                     tags,
                     created_at,
                     expires_at,
-                    created_by
+                    created_by,
+                    new.preapproved
                 ],
             );
             match inserted {
@@ -972,6 +986,7 @@ impl Store for SqliteStore {
                 tags: new.tags,
                 created_at: new.created_at,
                 expires_at: new.expires_at,
+                preapproved: new.preapproved,
             })
         })
         .await

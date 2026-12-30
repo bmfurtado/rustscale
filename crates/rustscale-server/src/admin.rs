@@ -145,6 +145,22 @@ pub struct Node {
     /// and, for a subnet several nodes share, with this node chosen.
     #[serde(default)]
     pub serving_routes: Vec<String>,
+    /// Whether the device is part of the tailnet. One that is not waits
+    /// for `nodes approve`.
+    #[serde(default = "yes")]
+    pub approved: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Whether the device a node runs on is to be approved, for
+/// `/v1/nodes/{id}/approval`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveNode {
+    pub approved: bool,
 }
 
 /// The routes a node is to be approved for, replacing the ones it has.
@@ -191,6 +207,9 @@ pub struct CreatePreAuthKey {
     /// `None` makes it the administrator's own key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    /// A device that joins with the key does not wait for approval.
+    #[serde(default)]
+    pub preapproved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +230,9 @@ pub struct PreAuthKey {
     pub tags: Vec<String>,
     pub created_at: String,
     pub expires_at: Option<String>,
+    /// A device that joins with the key does not wait for approval.
+    #[serde(default)]
+    pub preapproved: bool,
 }
 
 /// An SSH connection a device holds until someone confirms who is behind
@@ -305,6 +327,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/{id}", delete(delete_node))
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
+        .route("/v1/nodes/{id}/approval", put(approve_node))
         .route("/v1/ssh/checks", get(list_ssh_checks))
         .route("/v1/ssh/checks/{id}/approve", post(approve_ssh_check))
         .route("/v1/ssh/checks/{id}/deny", post(deny_ssh_check))
@@ -538,6 +561,7 @@ fn key_view(
         tags: key.tags.into_iter().collect(),
         created_at: format_time(key.created_at),
         expires_at: key.expires_at.map(format_time),
+        preapproved: key.preapproved,
     }
 }
 
@@ -606,6 +630,7 @@ async fn create_key(
         ephemeral: req.ephemeral,
         tags,
         expires_at,
+        preapproved: req.preapproved,
     };
     let store = &state.tailnet.plugins().store;
     let (text, key) =
@@ -725,6 +750,8 @@ async fn deny_ssh_check(
 struct NodeFilter {
     /// Only the nodes of the user listings show under this name.
     user: Option<String>,
+    /// Only the nodes of approved devices, or only those of waiting ones.
+    approved: Option<bool>,
 }
 
 async fn list_nodes(
@@ -742,6 +769,11 @@ async fn list_nodes(
                 node_view(&state, &serving, n, user)
             })
             .filter(|n| filter.user.as_ref().is_none_or(|user| &n.user == user))
+            .filter(|n| {
+                filter
+                    .approved
+                    .is_none_or(|approved| n.approved == approved)
+            })
             .collect(),
     ))
 }
@@ -777,6 +809,7 @@ fn node_view(
         name: n.given_name,
         name_chosen: n.name_chosen,
         hostname: n.hostname,
+        approved: n.approved,
     }
 }
 
@@ -863,6 +896,19 @@ async fn tag_node(
 ) -> ApiResult<Node> {
     let tags = req.tags.into_iter().collect();
     let result = state.tailnet.set_node_tags(NodeId(id), tags).await;
+    changed_node(&state, id, result).await
+}
+
+/// Approve the device a node runs on, or take its approval back.
+async fn approve_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<ApproveNode>,
+) -> ApiResult<Node> {
+    let result = state
+        .tailnet
+        .set_node_approval(NodeId(id), req.approved)
+        .await;
     changed_node(&state, id, result).await
 }
 

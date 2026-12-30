@@ -348,12 +348,12 @@ async fn register_response(
                     login_name: tagged.login_name,
                     display_name: tagged.display_name,
                 },
-                machine_authorized: true,
+                machine_authorized: node.approved,
                 ..Default::default()
             };
             (resp, Registration::Authorized)
         }
-        RegisterOutcome::Authorized { user, .. } => {
+        RegisterOutcome::Authorized { user, node } => {
             let login_name = match state.tailnet.login_name(&user).await {
                 Ok(name) => name,
                 Err(e) => {
@@ -376,7 +376,7 @@ async fn register_response(
                     login_name,
                     display_name: display_name(&user).to_owned(),
                 },
-                machine_authorized: true,
+                machine_authorized: node.approved,
                 ..Default::default()
             };
             (resp, Registration::Authorized)
@@ -937,7 +937,9 @@ fn ts_node(
         created: Some(node.created_at),
         tags: node.tags.iter().cloned().collect(),
         online,
-        machine_authorized: true,
+        // Of a peer this is always so: a device that waits for approval
+        // is nobody's peer.
+        machine_authorized: node.approved,
         expired: node.key_expiry.is_some_and(|t| t <= SystemTime::now()),
         cap_map: Default::default(),
     }

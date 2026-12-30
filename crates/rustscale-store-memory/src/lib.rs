@@ -287,6 +287,7 @@ impl Store for MemoryStore {
             created_at: new.created_at,
             key_expiry: new.key_expiry,
             approved_routes: new.approved_routes,
+            approved: new.approved,
             name_chosen: false,
             tags_given: false,
         };
@@ -371,6 +372,7 @@ impl Store for MemoryStore {
             secret_hash: new.secret_hash,
             user: new.user,
             created_by: new.created_by,
+            preapproved: new.preapproved,
             reusable: new.reusable,
             ephemeral: new.ephemeral,
             used: false,

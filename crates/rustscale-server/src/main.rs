@@ -230,6 +230,10 @@ struct CreateKey {
     /// administrator's own and may carry any tag the policy defines.
     #[arg(long = "as", value_name = "USER")]
     created_by: Option<String>,
+    /// A device that joins with this key is approved by it: it does not
+    /// wait for `nodes approve` where `node.device_approval` is on.
+    #[arg(long)]
+    preapproved: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -238,6 +242,26 @@ enum NodesCommand {
         /// Only the nodes of this user, named as the USER column does.
         #[arg(short, long)]
         user: Option<String>,
+        /// Only the nodes of approved devices (`true`), or only those of
+        /// devices that wait for approval (`false`).
+        #[arg(long, value_name = "true|false")]
+        approved: Option<bool>,
+    },
+    /// Approve the device a node runs on, so that it becomes part of the
+    /// tailnet. Every node of that device is approved with it.
+    Approve {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short = 'i', long = "identifier", visible_alias = "id")]
+        id: u64,
+    },
+    /// Take a device's approval back: its nodes stay registered, but are
+    /// cut off from the others until it is approved again. A device that
+    /// holds a pre-approved key can approve itself again with it, so
+    /// expire that key first.
+    Unapprove {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short = 'i', long = "identifier", visible_alias = "id")]
+        id: u64,
     },
     Delete {
         id: u64,
@@ -789,6 +813,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                 tags: args.tags,
                 expires_in_secs,
                 created_by: args.created_by,
+                preapproved: args.preapproved,
             };
             let key: admin::PreAuthKey = client.post("/v1/preauthkeys", &req).await?;
             if output == Output::Json {
@@ -827,6 +852,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                         yes_no(k.reusable),
                         yes_no(k.ephemeral),
                         yes_no(k.used),
+                        yes_no(k.preapproved),
                         k.expires_at.unwrap_or_else(|| "never".into()),
                         k.tags.join(","),
                     ]
@@ -841,6 +867,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                     "REUSABLE",
                     "EPHEMERAL",
                     "USED",
+                    "PREAPPROVED",
                     "EXPIRES",
                     "TAGS",
                 ],
@@ -1001,10 +1028,34 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             }
             print_routes(vec![node]);
         }
-        NodesCommand::List { user } => {
-            let path = match user {
-                Some(user) => format!("/v1/nodes?user={}", query_value(&user)),
-                None => "/v1/nodes".into(),
+        NodesCommand::Approve { id } | NodesCommand::Unapprove { id } => {
+            let approved = matches!(cmd, NodesCommand::Approve { .. });
+            let node: admin::Node = client
+                .put_for(
+                    &format!("/v1/nodes/{id}/approval"),
+                    &admin::ApproveNode { approved },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            if node.approved {
+                println!("node {id} ({}) approved", node.hostname);
+            } else {
+                println!("node {id} ({}) waits for approval", node.hostname);
+            }
+        }
+        NodesCommand::List { user, approved } => {
+            let mut query = Vec::new();
+            if let Some(user) = user {
+                query.push(format!("user={}", query_value(&user)));
+            }
+            if let Some(approved) = approved {
+                query.push(format!("approved={approved}"));
+            }
+            let path = match query.as_slice() {
+                [] => "/v1/nodes".into(),
+                query => format!("/v1/nodes?{}", query.join("&")),
             };
             let nodes: Vec<admin::Node> = client.get(&path).await?;
             if output == Output::Json {
@@ -1021,6 +1072,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         n.ipv4.unwrap_or_default(),
                         n.ipv6.unwrap_or_default(),
                         yes_no(n.online),
+                        yes_no(n.approved),
                         yes_no(n.ephemeral),
                         match n.key_expiry {
                             Some(_) if n.expired => "expired".into(),
@@ -1040,6 +1092,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                     "IPV4",
                     "IPV6",
                     "ONLINE",
+                    "APPROVED",
                     "EPHEMERAL",
                     "EXPIRES",
                     "TAGS",

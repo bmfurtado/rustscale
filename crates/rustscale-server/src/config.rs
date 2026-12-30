@@ -86,6 +86,10 @@ pub struct NodeConfig {
     pub expiry: Expiry,
     #[serde(default)]
     pub ephemeral: EphemeralConfig,
+    /// Whether a new device waits for an administrator's approval
+    /// before it is part of the tailnet.
+    #[serde(default)]
+    pub device_approval: bool,
 }
 
 impl Default for NodeConfig {
@@ -93,6 +97,7 @@ impl Default for NodeConfig {
         Self {
             expiry: default_node_expiry(),
             ephemeral: EphemeralConfig::default(),
+            device_approval: false,
         }
     }
 }
@@ -1116,6 +1121,23 @@ mod tests {
         );
         assert!(with("\"soon\"").is_err());
         assert!(with("30").is_err());
+    }
+
+    #[test]
+    fn new_devices_wait_for_approval_only_when_asked_to() {
+        let with = |node: &str| {
+            Config::from_toml(&format!("server_url = \"https://rs.example.com\"\n{node}"))
+        };
+        assert!(!with("").unwrap().node.device_approval);
+        assert!(
+            !with("[node]\nexpiry = \"90d\"")
+                .unwrap()
+                .node
+                .device_approval
+        );
+        let on = with("[node]\ndevice_approval = true").unwrap();
+        assert!(on.node.device_approval);
+        assert!(with("[node]\ndevice_approval = \"yes\"").is_err());
     }
 
     #[test]
