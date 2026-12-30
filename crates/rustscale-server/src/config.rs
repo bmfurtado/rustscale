@@ -86,6 +86,8 @@ pub struct NodeConfig {
     pub expiry: Expiry,
     #[serde(default)]
     pub ephemeral: EphemeralConfig,
+    #[serde(default)]
+    pub routes: RoutesConfig,
 }
 
 impl Default for NodeConfig {
@@ -93,8 +95,77 @@ impl Default for NodeConfig {
         Self {
             expiry: default_node_expiry(),
             ephemeral: EphemeralConfig::default(),
+            routes: RoutesConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutesConfig {
+    #[serde(default)]
+    pub ha: RouterProbes,
+}
+
+/// Probes of the routers that share a subnet. The keys are Headscale's
+/// `node.routes.ha`; unlike there, probing is off unless an interval is
+/// set.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouterProbes {
+    /// How often the routers that share a subnet are asked whether they
+    /// are still there, e.g. `10s`. A router that does not answer within
+    /// `probe_timeout` serves no subnet until it answers again. Absent
+    /// or `0s`, routers are not probed, and a subnet moves only when its
+    /// router's connection to the server closes.
+    #[serde(default, deserialize_with = "duration")]
+    pub probe_interval: Duration,
+    /// How long a router has to answer a probe.
+    #[serde(default = "default_probe_timeout", deserialize_with = "duration")]
+    pub probe_timeout: Duration,
+}
+
+impl Default for RouterProbes {
+    fn default() -> Self {
+        Self {
+            probe_interval: Duration::ZERO,
+            probe_timeout: default_probe_timeout(),
+        }
+    }
+}
+
+impl RouterProbes {
+    /// The interval and timeout to probe with, or `None` when routers
+    /// are not probed.
+    pub fn enabled(&self) -> Option<(Duration, Duration)> {
+        (!self.probe_interval.is_zero()).then_some((self.probe_interval, self.probe_timeout))
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.enabled().is_none() {
+            return Ok(());
+        }
+        // Headscale's limits. A round must be over before the next one
+        // starts, and a device needs a moment to answer.
+        anyhow::ensure!(
+            self.probe_interval >= Duration::from_secs(2),
+            "node.routes.ha.probe_interval must be at least 2s, or 0s to switch probing off"
+        );
+        anyhow::ensure!(
+            self.probe_timeout >= Duration::from_secs(1),
+            "node.routes.ha.probe_timeout must be at least 1s"
+        );
+        anyhow::ensure!(
+            self.probe_timeout < self.probe_interval,
+            "node.routes.ha.probe_timeout must be shorter than node.routes.ha.probe_interval"
+        );
+        Ok(())
+    }
+}
+
+/// What Headscale waits for an answer.
+fn default_probe_timeout() -> Duration {
+    Duration::from_secs(5)
 }
 
 /// Nodes registered with an ephemeral pre-auth key.
@@ -1031,6 +1102,7 @@ impl Config {
             !config.operation_timeout.is_zero(),
             "operation_timeout must be longer than 0"
         );
+        config.node.routes.ha.validate()?;
         Ok(config)
     }
 
@@ -1096,6 +1168,48 @@ mod tests {
         );
         assert_eq!(cfg.oidc, None);
         assert_eq!(cfg.operation_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn routers_are_probed_only_when_an_interval_is_set() {
+        let with = |ha: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://rs.example.com\"\n[node.routes.ha]\n{ha}"
+            ))
+            .map(|cfg| cfg.node.routes.ha.enabled())
+        };
+        let secs = Duration::from_secs;
+        assert_eq!(
+            Config::from_toml("server_url = \"https://rs.example.com\"")
+                .unwrap()
+                .node
+                .routes
+                .ha
+                .enabled(),
+            None
+        );
+        assert_eq!(with("").unwrap(), None);
+        assert_eq!(with("probe_interval = \"0s\"").unwrap(), None);
+        // Off, the timeout is not looked at.
+        assert_eq!(with("probe_timeout = \"0s\"").unwrap(), None);
+        assert_eq!(
+            with("probe_interval = \"10s\"").unwrap(),
+            Some((secs(10), secs(5)))
+        );
+        assert_eq!(
+            with("probe_interval = \"1m\"\nprobe_timeout = \"20s\"").unwrap(),
+            Some((secs(60), secs(20)))
+        );
+        for refused in [
+            "probe_interval = \"1s\"",
+            "probe_interval = \"5s\"",
+            "probe_interval = \"10s\"\nprobe_timeout = \"10s\"",
+            "probe_interval = \"10s\"\nprobe_timeout = \"0s\"",
+            "probe_interval = 10",
+            "probe_every = \"10s\"",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]
