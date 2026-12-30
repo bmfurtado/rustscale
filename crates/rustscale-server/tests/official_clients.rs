@@ -1933,6 +1933,17 @@ fn without_magic_dns_clients_are_told_it_is_off() {
     assert!(out.contains("pong"), "{out}");
 }
 
+/// The DNS settings a client under rustscale reports, as a client under
+/// the Headscale release compared with would report them: without the
+/// names an exit node refuses to look up, which that release does not
+/// send yet. Tailscale's service and Headscale's development branch
+/// send them as rustscale does, and they have to be there.
+fn but_for_the_exit_node_filter(mut dns: serde_json::Value) -> serde_json::Value {
+    let filter = dns.as_object_mut().unwrap().remove("ExitNodeFilteredSet");
+    assert_eq!(filter, Some(serde_json::json!([".ts.test"])), "{dns:#}");
+    dns
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn clients_report_the_same_dns_settings_as_under_headscale() {
@@ -1976,7 +1987,7 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
 
     // What the first device is told about DNS is identical.
     assert_eq!(
-        ours[0].dns_status().unwrap(),
+        but_for_the_exit_node_filter(ours[0].dns_status().unwrap()),
         theirs[0].dns_status().unwrap()
     );
     // Both servers keep the first device's name and give the second
@@ -2193,7 +2204,10 @@ fn clients_report_the_same_records_from_a_file_as_under_headscale() {
         }
         status
     };
-    let (our_dns, their_dns) = (dns_status(&our_node), dns_status(&their_node));
+    let (our_dns, their_dns) = (
+        but_for_the_exit_node_filter(dns_status(&our_node)),
+        dns_status(&their_node),
+    );
     assert_eq!(our_dns, their_dns);
     // All three records arrived, rather than neither client having any.
     assert_eq!(
@@ -2266,7 +2280,7 @@ fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
         assert!(up.success, "{}\n{}", up.output, headscale.logs());
 
         let (our_dns, their_dns) = (
-            our_node.dns_status().unwrap(),
+            but_for_the_exit_node_filter(our_node.dns_status().unwrap()),
             their_node.dns_status().unwrap(),
         );
         assert_eq!(
@@ -2344,7 +2358,10 @@ fn clients_ask_nextdns_as_the_policy_says_and_as_under_headscale() {
     let without_id = our_dns.to_string().replace("?device_id=1&", "?");
     assert_eq!(without_id.matches("device_").count(), 6, "{our_dns:#}");
     let without_id: serde_json::Value = serde_json::from_str(&without_id).unwrap();
-    assert_eq!(without_id, their_node.dns_status().unwrap());
+    assert_eq!(
+        but_for_the_exit_node_filter(without_id),
+        their_node.dns_status().unwrap()
+    );
     let nextdns = |dns: &serde_json::Value| {
         assert_eq!(dns["Resolvers"][0]["Addr"], "192.0.2.53", "{dns:#}");
         let global = dns["Resolvers"][1]["Addr"].clone();
@@ -4471,6 +4488,52 @@ fn clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale() {
     assert_eq!(
         ours, theirs,
         "rustscale (left) and Headscale (right) differ"
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let router = TailscaleNode::start(&net, "router").unwrap();
+    let client = TailscaleNode::start(&net, "client").unwrap();
+    join(&server, &router, &key);
+    join(&server, &client, &key);
+    router.set(&["--advertise-exit-node"]).unwrap();
+    eventually(&server, Duration::from_secs(30), || {
+        let nodes = server.nodes().unwrap();
+        let routes = nodes[0]["advertised_routes"].as_array().unwrap().len();
+        (routes == 2)
+            .then_some(())
+            .ok_or(format!("not advertised yet: {nodes:?}"))
+    });
+    server
+        .approve_routes(node_id(&server, "router"), &["0.0.0.0/0"])
+        .unwrap();
+    eventually(&server, Duration::from_secs(30), || {
+        let peer = client.known_peer("router").unwrap();
+        (peer["ExitNodeOption"] == true)
+            .then_some(())
+            .ok_or(format!("not an exit node yet: {peer:#}"))
+    });
+
+    // The exit node answers its users' lookups, but not for a name of
+    // the tailnet, its own included.
+    let name = router.status().unwrap()["Self"]["DNSName"]
+        .as_str()
+        .unwrap()
+        .trim_end_matches('.')
+        .to_owned();
+    let ask = |name: &str| client.ask_exit_node_for_name("router", name).unwrap();
+    let (ours, other) = (ask(&name), ask("elsewhere.example"));
+    assert!(ours.contains("RCodeRefused"), "{name}: {ours}");
+    // Any other name it tries to look up; there is nobody here to ask.
+    assert!(
+        other.contains("RCodeNameError"),
+        "elsewhere.example: {other}"
     );
 }
 

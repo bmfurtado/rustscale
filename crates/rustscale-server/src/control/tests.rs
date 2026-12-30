@@ -524,11 +524,16 @@ async fn map_stream_sends_self_then_peer_updates() {
     assert_eq!(first["Domain"], "rustscale.internal");
     // MagicDNS is on, and bare names are tried under the base domain.
     assert_eq!(first["DNSConfig"]["Proxied"], true);
+    // An exit node looks up none of the tailnet's names for others.
+    assert_eq!(
+        first["DNSConfig"]["ExitNodeFilteredSet"],
+        json!([".rustscale.internal"])
+    );
     assert_eq!(first["DNSConfig"]["Domains"], json!(["rustscale.internal"]));
     // The client answers lookups of the nodes' addresses itself: their
     // reverse zones are routed to no resolver. Nothing else is set.
     let dns = first["DNSConfig"].as_object().unwrap();
-    assert_eq!(dns.len(), 3, "{dns:?}");
+    assert_eq!(dns.len(), 4, "{dns:?}");
     let zones = dns["Routes"].as_object().unwrap();
     assert_eq!(zones.len(), 65, "{zones:?}");
     assert_eq!(zones["64.100.in-addr.arpa"], json!([]));
@@ -698,6 +703,7 @@ async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records
         first["DNSConfig"],
         json!({
             "Proxied": true,
+            "ExitNodeFilteredSet": [".ts.example.com"],
             "Domains": ["ts.example.com", "corp.example.com"],
             "Resolvers": [{"Addr": "9.9.9.9"}, {"Addr": "https://dns.example.net/dns-query"}],
             "Routes": {"corp.example.com": [{"Addr": "10.0.0.53"}, {"Addr": "fd00::53"}]},
