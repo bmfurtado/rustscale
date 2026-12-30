@@ -244,6 +244,30 @@ impl RustscaleProcess {
             .context("no key in preauthkeys create output")
     }
 
+    /// Create an OAuth client of the API with `scopes` that holds
+    /// `tags`. Returns its id and its secret.
+    pub fn create_oauth_client(
+        &self,
+        scopes: &[&str],
+        tags: &[&str],
+    ) -> anyhow::Result<(String, String)> {
+        let mut args = vec!["oauth-clients", "create"];
+        for scope in scopes {
+            args.extend_from_slice(&["--scope", scope]);
+        }
+        for tag in tags {
+            args.extend_from_slice(&["--tag", tag]);
+        }
+        let out = self.admin(&args)?;
+        let text = |field: &str| {
+            out[field]
+                .as_str()
+                .map(str::to_owned)
+                .with_context(|| format!("no {field} in oauth-clients create output"))
+        };
+        Ok((text("client_id")?, text("secret")?))
+    }
+
     /// The nodes the server knows, as the admin API reports them.
     pub fn nodes(&self) -> anyhow::Result<Vec<serde_json::Value>> {
         match self.admin(&["nodes", "list"])? {

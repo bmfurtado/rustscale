@@ -1,0 +1,261 @@
+//! The subset of Tailscale's API v2 that programs written for Tailscale
+//! use: its Kubernetes operator, its Go client and others built on
+//! them. Paths, bodies and status codes follow Tailscale's, so that such
+//! a program needs only this server's URL.
+//!
+//! Callers are OAuth clients, created by an administrator with
+//! `rustscale oauth-clients create`. Who may do what is decided in
+//! [`auth`], in one place for every endpoint.
+
+pub mod auth;
+mod devices;
+mod keys;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::time::SystemTime;
+
+use axum::extract::State;
+use axum::http::header::{CACHE_CONTROL, PRAGMA};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Form, Json, Router};
+use rustscale_core::CoreError;
+use rustscale_plugin_api::PluginError;
+use serde::{Deserialize, Serialize};
+
+use self::auth::{Action, Caller, TOKEN_LIFETIME};
+use crate::AppState;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v2/oauth/token", post(token))
+        .route(
+            "/api/v2/tailnet/{tailnet}/keys",
+            get(keys::list).post(keys::create),
+        )
+        .route(
+            "/api/v2/tailnet/{tailnet}/keys/{id}",
+            get(keys::get).delete(keys::delete),
+        )
+        .route("/api/v2/tailnet/{tailnet}/devices", get(devices::list))
+        .route(
+            "/api/v2/device/{id}",
+            get(devices::get).delete(devices::delete),
+        )
+        .route("/api/v2/device/{id}/tags", post(devices::set_tags))
+}
+
+/// An error as Tailscale's API reports one: a status and
+/// `{"message": ...}`.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn not_found(what: &str) -> Self {
+        Self::new(StatusCode::NOT_FOUND, format!("{what} not found"))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = ErrorBody {
+            message: self.message,
+        };
+        (self.status, Json(body)).into_response()
+    }
+}
+
+impl From<PluginError> for ApiError {
+    fn from(e: PluginError) -> Self {
+        let status = match e {
+            PluginError::NotFound(_) => StatusCode::NOT_FOUND,
+            PluginError::Conflict(_) => StatusCode::CONFLICT,
+            PluginError::Invalid(_) => StatusCode::BAD_REQUEST,
+            _ => {
+                // What went wrong inside is for the log, not the caller.
+                tracing::error!(error = %e, "API request failed");
+                return Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+            }
+        };
+        Self::new(status, e.to_string())
+    }
+}
+
+impl From<CoreError> for ApiError {
+    fn from(e: CoreError) -> Self {
+        match e {
+            CoreError::Plugin(e) => e.into(),
+            CoreError::TimedOut => Self::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            e => {
+                tracing::error!(error = %e, "API request failed");
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            }
+        }
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+/// Refuse a caller that may not do `action`.
+fn allow(caller: &Caller, action: Action) -> ApiResult<()> {
+    match caller.may(action) {
+        true => Ok(()),
+        false => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "calling actor does not have enough permissions to perform this function",
+        )),
+    }
+}
+
+/// This server holds one tailnet. A path names it as `-`, which is
+/// Tailscale's way of saying "the caller's own", or by its base domain.
+fn check_tailnet(state: &AppState, tailnet: &str) -> ApiResult<()> {
+    let own = &state.tailnet.config().base_domain;
+    match tailnet == "-" || tailnet.eq_ignore_ascii_case(own) {
+        true => Ok(()),
+        false => Err(ApiError::not_found("tailnet")),
+    }
+}
+
+/// The body of a token request, as OAuth's client credentials grant
+/// sends it. A client names itself here or with basic authentication.
+#[derive(Deserialize)]
+struct TokenRequest {
+    grant_type: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    /// The scopes the token is to carry, separated by spaces: all of
+    /// the client's if left out.
+    scope: Option<String>,
+    /// Likewise the tags.
+    tags: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TokenResponse {
+    access_token: String,
+    token_type: &'static str,
+    expires_in: u64,
+    scope: String,
+}
+
+/// An error of the token endpoint, which by OAuth's rules names its
+/// kind in `error`. `message` says the same for Tailscale's tools.
+fn token_error(status: StatusCode, error: &str, description: &str) -> Response {
+    let body = serde_json::json!({
+        "error": error,
+        "error_description": description,
+        "message": description,
+    });
+    (status, Json(body)).into_response()
+}
+
+fn words(text: &str) -> BTreeSet<String> {
+    text.split_whitespace().map(str::to_owned).collect()
+}
+
+/// `POST /api/v2/oauth/token`: an OAuth client trades its secret for an
+/// access token that lasts an hour. The token carries the client's
+/// scopes and tags, or the narrower ones the request asks for.
+async fn token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(request): Form<TokenRequest>,
+) -> Result<Response, ApiError> {
+    if request.grant_type.as_deref() != Some("client_credentials") {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "grant_type must be client_credentials",
+        ));
+    }
+    let (client_id, secret) = match auth::basic_credentials(&headers) {
+        Some((id, secret)) => (Some(id), Some(secret)),
+        None => (request.client_id, request.client_secret),
+    };
+    let store = &state.tailnet.plugins().store;
+    let client = match &secret {
+        Some(secret) => auth::client_for_secret(&**store, secret).await?,
+        None => None,
+    };
+    // A client id that is not the secret's is a mistake worth refusing,
+    // not a second way to name the client.
+    let client = client.filter(|client| {
+        client_id
+            .as_ref()
+            .is_none_or(|id| id.is_empty() || *id == client.client_id)
+    });
+    let Some(client) = client else {
+        return Ok(token_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "the OAuth client's secret is not valid",
+        ));
+    };
+    let scopes = match request.scope.as_deref().map(words) {
+        Some(asked) if !asked.is_empty() => {
+            let held = Caller::OAuthClient {
+                id: client.id,
+                scopes: client.scopes.clone(),
+                tags: BTreeSet::new(),
+            };
+            if let Some(scope) = asked.iter().find(|scope| !held.holds_scope(scope)) {
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_scope",
+                    &format!("the OAuth client does not hold the scope {scope:?}"),
+                ));
+            }
+            asked
+        }
+        _ => client.scopes.clone(),
+    };
+    let tags = match request.tags.as_deref().map(words) {
+        Some(asked) if !asked.is_empty() => {
+            if let Some(tag) = asked.difference(&client.tags).next() {
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    &format!("the OAuth client does not hold the tag {tag:?}"),
+                ));
+            }
+            asked
+        }
+        _ => client.tags.clone(),
+    };
+    let scope = scopes.iter().cloned().collect::<Vec<_>>().join(" ");
+    let access_token =
+        auth::issue_token(&**store, SystemTime::now(), client.id, scopes, tags).await?;
+    tracing::info!(client = %client.client_id, "API access token issued");
+    let body = TokenResponse {
+        access_token,
+        token_type: "Bearer",
+        expires_in: TOKEN_LIFETIME.as_secs(),
+        scope,
+    };
+    // A token is for the one who asked and for nobody's cache.
+    let no_store = [(CACHE_CONTROL, "no-store"), (PRAGMA, "no-cache")];
+    Ok((no_store, Json(body)).into_response())
+}

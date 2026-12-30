@@ -121,6 +121,14 @@ enabled = true
 # reads this when it first connects, and a choice made on the device wins.
 enabled = false
 
+[api]
+# The part of Tailscale's API v2 that rustscale serves, at
+# <server_url>/api/v2, for programs written for Tailscale such as its
+# Kubernetes operator. Nothing is served without a token of an OAuth
+# client, and there is none until `rustscale oauth-clients create` makes
+# one. Set this to false to not serve the API at all.
+enabled = true
+
 # Where users, nodes, keys and the policy are kept: a SQLite database file,
 # created on first start and readable by its owner only. Back it up together with the
 # Noise key. `backend = "memory"` keeps nothing across restarts.

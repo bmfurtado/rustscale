@@ -18,8 +18,14 @@ equivalent. Five layers check this.
    `clients_hold_the_same_network_map_as_under_headscale` compares
    everything at once: see below. Planned: fuzz the policy engine against
    Headscale's with `proptest` (#6).
-3. **API v2 contracts.** Tailscale's OpenAPI schema, the Kubernetes operator
-   in kind, and the Terraform provider's acceptance tests. Planned (#8).
+3. **API v2 contracts.** `crates/rustscale-server/tests/api_v2.rs` calls
+   the API through Tailscale's own Go client
+   (`tailscale.com/client/tailscale/v2`, the library its Kubernetes
+   operator uses; a small Go program in
+   `crates/rustscale-harness/apiclient`, so these tests need Go), and
+   official clients join with the keys it creates. Planned (#8):
+   Tailscale's OpenAPI schema, the Kubernetes operator in kind, and the
+   Terraform provider's acceptance tests.
 4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
    CLI command, config key and endpoint. `cargo xtask conformance` fails if a
    feature marked `partial` or `implemented` has no test, or names one that
