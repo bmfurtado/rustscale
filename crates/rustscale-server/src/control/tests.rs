@@ -1244,6 +1244,12 @@ async fn clients_too_old_for_changes_are_sent_the_whole_map_again() {
     assert_eq!(sent["Node"]["ID"], 1);
     assert!(sent.get("DERPMap").is_some() && sent.get("DNSConfig").is_some());
 
+    // Every change in the tailnet wakes every stream. One that leaves
+    // this client's map as it is sends it nothing, whole or otherwise.
+    server.state.tailnet.notify_changed();
+    let again = tokio::time::timeout(Duration::from_millis(300), old.raw()).await;
+    assert!(again.is_err(), "{again:?}");
+
     // From the first version that understands every change, changes.
     let mut c = server.connect(3).await;
     c.register(3, "node-c", Some(&key)).await;

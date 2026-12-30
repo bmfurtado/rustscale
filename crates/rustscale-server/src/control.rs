@@ -537,6 +537,18 @@ async fn map(
                     match tailnet.netmap(node.id).await {
                         Ok(Some(netmap)) => {
                             let whole = map_response(&netmap, None, &server_url);
+                            // Every change in the tailnet wakes every
+                            // stream. What this client would be sent is
+                            // compared, not the map it is made from: a
+                            // key that ran out changes only the former.
+                            let unchanged = sent_whole
+                                .as_ref()
+                                .is_some_and(|sent| map_changes(&whole, sent).is_none());
+                            if unchanged {
+                                last_sent = Some(netmap);
+                                sent_whole = Some(whole);
+                                continue;
+                            }
                             let (response, kind) = match (&last_sent, &sent_whole) {
                                 (Some(_), Some(sent)) if req.version >= MIN_VERSION_FOR_CHANGES => {
                                     (map_changes(&whole, sent), MapResponse::Changes)
