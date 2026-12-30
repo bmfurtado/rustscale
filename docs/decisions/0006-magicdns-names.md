@@ -26,7 +26,8 @@ Status: proposed (2026-12-25).
   `-1`, `-2`, ... when another node has it, as Tailscale does. The stores
   enforce the uniqueness, so no path can produce two nodes with one name.
 - **The given name follows the device.** When a device reports a new
-  hostname the node is renamed to match. A node keeps its name while its
+  hostname the node is renamed to match, unless an administrator named
+  the node (below). A node keeps its name while its
   hostname stays the same, even if a shorter name becomes free: names
   that move on their own break whatever was pointed at them.
 - **MagicDNS is on by default** (`[dns] magic_dns`), like Headscale.
@@ -84,11 +85,31 @@ The global nameservers replace a device's own unless
 `override_local_dns = false`, as in Headscale. The base domain stays the
 first search domain.
 
+## Names an administrator gives
+
+Added with `nodes rename` (#14). The maintainer decided on 2026-12-30
+that this works as on Tailscale's own service, whose admin console has
+a switch on each machine, "Auto-generate from OS hostname", that
+renaming turns off.
+
+- **Whether a name was chosen is stored with the node.** A name an
+  administrator gives stays when the device later reports another
+  hostname, whatever the name looks like. `nodes rename --from-hostname`
+  turns the switch back on: the name is made from the hostname again
+  and follows it. Headscale stores nothing and takes any name that is
+  not the hostname, or the hostname with a number, for a chosen one,
+  so there a chosen `laptop-2` on a device called `laptop` is lost at
+  the next hostname change.
+- **The name is checked, not corrected.** A hostname comes from the
+  device and is turned into a label; a name an administrator types is
+  used as written or refused. It must be a DNS label (lower-case
+  letters, digits and hyphens, 1 to 63 characters, no hyphen at either
+  end) that leaves room for the base domain in a 255-character name,
+  that no other node has, and that is not the label of an extra record.
+
 ## Not decided here
 
-Renaming a node from the CLI (#14), which needs a rule for when an
-administrator's name stops following the device. Whether NextDNS is
-told which device is asking (#48).
+Whether NextDNS is told which device is asking (#48).
 
 ## Room for zones
 

@@ -99,6 +99,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // 7: the routes each node is approved to serve, as a JSON list of
     // prefixes. Nodes from before have none.
     "ALTER TABLE nodes ADD COLUMN approved_routes TEXT NOT NULL DEFAULT '[]';",
+    // 8: whether an administrator chose a node's name, which then stops
+    // following the device's hostname. No name from before was chosen.
+    "ALTER TABLE nodes ADD COLUMN name_chosen INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -348,6 +351,24 @@ mod tests {
             .query_row("SELECT approved_routes FROM nodes", [], |row| row.get(0))
             .unwrap();
         assert_eq!(routes, "[]");
+    }
+
+    #[test]
+    fn names_from_before_they_could_be_chosen_follow_the_hostname() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..7]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('alice');
+             INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, tags, \
+                                endpoints, ephemeral, created_at) \
+             VALUES (1, 'h', 'h', zeroblob(32), zeroblob(32), '[]', '[]', 0, 0);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let chosen: bool = conn
+            .query_row("SELECT name_chosen FROM nodes", [], |row| row.get(0))
+            .unwrap();
+        assert!(!chosen);
     }
 
     #[test]

@@ -414,6 +414,7 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     assert_eq!(node.created_at, created_at);
     assert_eq!(node.key_expiry, full.key_expiry);
     assert!(node.ephemeral);
+    assert!(!node.name_chosen);
     assert_eq!(store.get_node(node.id).await.unwrap(), Some(node.clone()));
     assert_eq!(store.list_nodes().await.unwrap(), vec![node.clone()]);
 
@@ -436,7 +437,19 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     let mut approved = cleared;
     approved.approved_routes = vec!["192.168.7.0/24".parse().unwrap()];
     store.update_node(approved.clone()).await.unwrap();
-    assert_eq!(store.get_node(approved.id).await.unwrap(), Some(approved));
+    assert_eq!(
+        store.get_node(approved.id).await.unwrap(),
+        Some(approved.clone())
+    );
+
+    // That an administrator chose the name is stored, and taken back.
+    let mut named = approved;
+    for chosen in [true, false] {
+        named.name_chosen = chosen;
+        store.update_node(named.clone()).await.unwrap();
+        assert_eq!(store.get_node(named.id).await.unwrap(), Some(named.clone()));
+        assert_eq!(store.list_nodes().await.unwrap(), vec![named.clone()]);
+    }
 }
 
 pub async fn node_creation_validates_user_and_machine_key(store: &dyn Store) {

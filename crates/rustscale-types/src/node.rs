@@ -137,8 +137,13 @@ pub struct Node {
     pub hostname: String,
     /// The DNS label this node is known by: its name in MagicDNS is
     /// `<given_name>.<base domain>`. Unique among all nodes. Follows
-    /// `hostname`, with a numeric suffix when another node has the name.
+    /// `hostname`, with a numeric suffix when another node has the name,
+    /// unless `name_chosen` is set.
     pub given_name: String,
+    /// Whether an administrator chose `given_name`. A chosen name stays
+    /// when the device reports another hostname.
+    #[serde(default)]
+    pub name_chosen: bool,
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
     pub disco_key: Option<DiscoKey>,

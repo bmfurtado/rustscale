@@ -355,6 +355,7 @@ mod tests {
             created_at: SystemTime::UNIX_EPOCH,
             key_expiry: None,
             approved_routes: Vec::new(),
+            name_chosen: false,
         }
     }
 

@@ -303,7 +303,7 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
 
 const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, \
                             tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, \
-                            given_name, approved_routes";
+                            given_name, approved_routes, name_chosen";
 
 /// A node row as SQLite returns it, before validation.
 struct RawNode {
@@ -323,6 +323,7 @@ struct RawNode {
     created_at: i64,
     key_expiry: Option<i64>,
     approved_routes: String,
+    name_chosen: bool,
 }
 
 fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
@@ -343,6 +344,7 @@ fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
         key_expiry: row.get(13)?,
         given_name: row.get(14)?,
         approved_routes: row.get(15)?,
+        name_chosen: row.get(16)?,
     })
 }
 
@@ -379,6 +381,7 @@ impl RawNode {
             key_expiry: self.key_expiry.map(from_nanos),
             approved_routes: serde_json::from_str(&self.approved_routes)
                 .map_err(|e| corrupt("approved routes", e))?,
+            name_chosen: self.name_chosen,
         })
     }
 }
@@ -786,6 +789,7 @@ impl Store for SqliteStore {
                 created_at: new.created_at,
                 key_expiry: new.key_expiry,
                 approved_routes: new.approved_routes,
+                name_chosen: false,
             })
         })
         .await
@@ -798,7 +802,7 @@ impl Store for SqliteStore {
                 "UPDATE nodes SET user_id = ?1, hostname = ?2, machine_key = ?3, node_key = ?4, \
                  disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
                  ephemeral = ?11, created_at = ?12, key_expiry = ?13, given_name = ?14, \
-                 approved_routes = ?15 WHERE id = ?16",
+                 approved_routes = ?15, name_chosen = ?16 WHERE id = ?17",
                 params![
                     c.user,
                     c.hostname,
@@ -815,6 +819,7 @@ impl Store for SqliteStore {
                     c.key_expiry,
                     c.given_name,
                     c.approved_routes,
+                    node.name_chosen,
                     node.id.0 as i64
                 ],
             );

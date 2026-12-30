@@ -197,6 +197,33 @@ enum NodesCommand {
     Delete {
         id: u64,
     },
+    /// Give a node another name in MagicDNS. The name is used as given
+    /// and no longer follows the device's hostname, until
+    /// `--from-hostname` hands it back.
+    Rename {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short, long)]
+        identifier: u64,
+        /// A DNS label: lower-case letters, digits and hyphens.
+        #[arg(required_unless_present = "from_hostname")]
+        new_name: Option<String>,
+        /// Make the name from the device's hostname again, and let it
+        /// follow the hostname.
+        #[arg(long, conflicts_with = "new_name")]
+        from_hostname: bool,
+    },
+    /// Replace a node's tags. A tagged node belongs to its tags rather
+    /// than its user. The tags cannot all be taken off here: they last
+    /// until someone logs in on the node again.
+    #[command(visible_alias = "tags")]
+    Tag {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short, long)]
+        identifier: u64,
+        /// The tags the node is to have, e.g. `tag:server,tag:prod`.
+        #[arg(short, long, value_delimiter = ',', required = true)]
+        tags: Vec<String>,
+    },
     /// Give nodes that lack an IPv4 or IPv6 address one.
     Backfillips {
         /// Accepted as on Headscale; nothing is asked, since no address
@@ -707,6 +734,34 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             if output == Output::Table {
                 println!("node {id} deleted");
             }
+        }
+        NodesCommand::Rename {
+            identifier,
+            new_name,
+            from_hostname: _,
+        } => {
+            let node: admin::Node = client
+                .post(
+                    &format!("/v1/nodes/{identifier}/rename"),
+                    &admin::RenameNode { new_name },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("node {} renamed to {}", node.id, node.name);
+        }
+        NodesCommand::Tag { identifier, tags } => {
+            let node: admin::Node = client
+                .post(
+                    &format!("/v1/nodes/{identifier}/tags"),
+                    &admin::TagNode { tags },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("node {} tagged {}", node.id, node.tags.join(","));
         }
         NodesCommand::Backfillips { force: _ } => {
             let done: admin::Backfill = client.post("/v1/nodes/backfillips", &()).await?;
