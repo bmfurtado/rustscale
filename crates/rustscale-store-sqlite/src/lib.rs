@@ -28,7 +28,8 @@ use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, SshCheckProof, Store,
+    Transaction, async_trait,
 };
 use rustscale_types::{
     Actor, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role,
@@ -208,6 +209,14 @@ fn to_json<T: serde::Serialize>(what: &str, value: &T) -> PluginResult<String> {
 
 fn key32(what: &str, bytes: Vec<u8>) -> PluginResult<[u8; 32]> {
     <[u8; 32]>::try_from(bytes).map_err(|b| corrupt(what, format!("{} bytes", b.len())))
+}
+
+fn is_foreign_key_violation(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    )
 }
 
 fn is_unique_violation(e: &rusqlite::Error) -> bool {
@@ -1024,6 +1033,89 @@ impl Store for SqliteStore {
             conn.execute("DELETE FROM auth_keys WHERE id = ?1", [id.0 as i64])
                 .map(|deleted| deleted > 0)
                 .map_err(backend)
+        })
+        .await
+    }
+
+    async fn put_ssh_check_proof(&self, proof: SshCheckProof) -> PluginResult<()> {
+        self.with(move |conn| {
+            let key_expiry = proof.key_expiry.map(to_nanos).transpose()?;
+            let for_every_device = proof.for_every_device.map(to_nanos).transpose()?;
+            let put = conn.execute(
+                "INSERT OR REPLACE INTO ssh_check_proofs
+                     (source, destination, user_id, node_key, key_expiry, proved_at,
+                      for_every_device_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    proof.source.0 as i64,
+                    proof.destination.0 as i64,
+                    proof.user.0 as i64,
+                    proof.node_key.as_bytes().as_slice(),
+                    key_expiry,
+                    to_nanos(proof.at)?,
+                    for_every_device,
+                ],
+            );
+            match put {
+                Ok(_) => Ok(()),
+                Err(e) if is_foreign_key_violation(&e) => Err(PluginError::NotFound(format!(
+                    "node {} or node {}",
+                    proof.source.0, proof.destination.0
+                ))),
+                Err(e) => Err(backend(e)),
+            }
+        })
+        .await
+    }
+
+    async fn ssh_check_proofs(&self, source: NodeId) -> PluginResult<Vec<SshCheckProof>> {
+        self.with(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT destination, user_id, node_key, key_expiry, proved_at,
+                            for_every_device_at
+                     FROM ssh_check_proofs WHERE source = ?1 ORDER BY destination",
+                )
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map([source.0 as i64], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                    ))
+                })
+                .map_err(backend)?;
+            let mut proofs = Vec::new();
+            for row in rows {
+                let (destination, user, node_key, key_expiry, at, for_every_device) =
+                    row.map_err(backend)?;
+                proofs.push(SshCheckProof {
+                    source,
+                    destination: NodeId(destination as u64),
+                    user: UserId(user as u64),
+                    node_key: NodeKey::from_bytes(key32("node key", node_key)?),
+                    key_expiry: key_expiry.map(from_nanos),
+                    at: from_nanos(at),
+                    for_every_device: for_every_device.map(from_nanos),
+                });
+            }
+            Ok(proofs)
+        })
+        .await
+    }
+
+    async fn delete_ssh_check_proofs_before(&self, at: SystemTime) -> PluginResult<u64> {
+        self.with(move |conn| {
+            conn.execute(
+                "DELETE FROM ssh_check_proofs WHERE proved_at < ?1",
+                [to_nanos(at)?],
+            )
+            .map(|deleted| deleted as u64)
+            .map_err(backend)
         })
         .await
     }

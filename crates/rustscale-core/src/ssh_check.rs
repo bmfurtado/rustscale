@@ -11,12 +11,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use rustscale_plugin_api::{PluginError, PluginResult, RegistrationId};
+use rustscale_plugin_api::{PluginError, PluginResult, RegistrationId, SshCheckProof};
 use rustscale_types::{MachineKey, Node, NodeId, NodeKey, SshAction, SshRule, User, UserId};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::{CoreResult, Tailnet, key_expired, pending, user_of};
+use crate::{CoreError, CoreResult, Tailnet, key_expired, pending, user_of, within};
 
 /// Sign-ins waiting at once, over all devices. Each is under a kilobyte.
 const MAX_WAITING: usize = 10_000;
@@ -130,24 +130,27 @@ impl Holder {
             key_expiry: node.key_expiry,
         }
     }
+
+    /// Whether `proof` was given from the node as this describes it.
+    fn gave(&self, proof: &SshCheckProof) -> bool {
+        self.user == proof.user
+            && self.node_key == proof.node_key
+            && self.key_expiry == proof.key_expiry
+    }
+}
+
+/// Whether something that happened at `at` happened less than `period`
+/// ago. The clock a proof is read by may not be the one it was written
+/// by: one that claims to be from the future counts for nothing.
+fn given_within(at: SystemTime, period: Duration) -> bool {
+    SystemTime::now()
+        .duration_since(at)
+        .is_ok_and(|ago| ago < period)
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct SshChecks {
     waiting: Mutex<HashMap<RegistrationId, Entry>>,
-    /// When the person behind a source last proved themselves, by the
-    /// destination they did it for.
-    proved: Mutex<HashMap<(NodeId, NodeId), Proof>>,
-}
-
-#[derive(Debug)]
-struct Proof {
-    at: Instant,
-    holder: Holder,
-    /// When the person last proved themselves under a rule that names
-    /// no period. Only such a proof counts for other devices: whoever
-    /// vouched under a rule with a period was shown one device.
-    for_every_device: Option<Instant>,
 }
 
 impl SshChecks {
@@ -158,10 +161,6 @@ impl SshChecks {
         let now = Instant::now();
         waiting.retain(|_, e| e.expires > now);
         waiting
-    }
-
-    fn proved(&self) -> std::sync::MutexGuard<'_, HashMap<(NodeId, NodeId), Proof>> {
-        self.proved.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Open a sign-in for `connection`, held while its source is
@@ -411,7 +410,6 @@ impl Tailnet {
             return refuse(SshCheckRefusal::NoRule);
         }
         let checks = &self.inner.ssh_checks;
-        let pair = (connection.source, connection.destination);
 
         if let Some((mut verdict, deadline, holder)) =
             waiting_on.and_then(|id| checks.wait(id, connection))
@@ -465,27 +463,19 @@ impl Tailnet {
                     // since, nobody has vouched for who is behind it
                     // now, and the check starts over below.
                     if checked.holder == vouched_for {
-                        let mut proved = checks.proved();
-                        let now = Instant::now();
-                        proved.retain(|_, proof| now.duration_since(proof.at) < PROOF_LIFETIME);
                         // It reaches other devices only if whoever
                         // vouched was shown that it would, and the rule
                         // still says so.
                         let wide = shown.is_none() && checked.period.is_none();
-                        let for_every_device = wide.then_some(now).or_else(|| {
-                            let before = proved.get(&pair)?;
-                            (before.holder == checked.holder)
-                                .then_some(before.for_every_device)
-                                .flatten()
-                        });
-                        proved.insert(
-                            pair,
-                            Proof {
-                                at: now,
-                                holder: checked.holder,
-                                for_every_device,
-                            },
-                        );
+                        match self.prove(connection, checked.holder, wide).await {
+                            Ok(()) => {}
+                            // The node went while the answer was on its
+                            // way.
+                            Err(CoreError::Plugin(PluginError::NotFound(_))) => {
+                                return refuse(SshCheckRefusal::NoRule);
+                            }
+                            Err(e) => return Err(e),
+                        }
                         return Ok(Some(SshCheckAnswer::Accept));
                     }
                 }
@@ -502,17 +492,17 @@ impl Tailnet {
         // Under a rule that names none, a proof counts for the default
         // period, and one the person gave under such a rule for any
         // device counts for all of them.
-        let recently = checks.proved().iter().any(|((source, to), proof)| {
-            let here = *to == connection.destination;
-            *source == connection.source
-                && proof.holder == checked.holder
+        let proofs = self.store().ssh_check_proofs(connection.source).await?;
+        let recently = proofs.iter().any(|proof| {
+            let here = proof.destination == connection.destination;
+            checked.holder.gave(proof)
                 && match checked.period {
-                    Some(period) => here && proof.at.elapsed() < period,
+                    Some(period) => here && given_within(proof.at, period),
                     None => {
-                        here && proof.at.elapsed() < DEFAULT_CHECK_PERIOD
+                        here && given_within(proof.at, DEFAULT_CHECK_PERIOD)
                             || proof
                                 .for_every_device
-                                .is_some_and(|at| at.elapsed() < DEFAULT_CHECK_PERIOD)
+                                .is_some_and(|at| given_within(at, DEFAULT_CHECK_PERIOD))
                     }
                 }
         });
@@ -523,6 +513,49 @@ impl Tailnet {
             Some(id) => Ok(Some(SshCheckAnswer::SignIn(id))),
             None => refuse(SshCheckRefusal::Busy),
         }
+    }
+
+    /// Record that the person behind the source of `connection`, which
+    /// is the node `holder` describes, has proved who they are. The
+    /// proof is stored, so that a restart does not ask everyone again.
+    /// `wide` if it also counts for other devices.
+    async fn prove(
+        &self,
+        connection: &SshConnection,
+        holder: Holder,
+        wide: bool,
+    ) -> CoreResult<()> {
+        let now = SystemTime::now();
+        let tx = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            // No check period is longer than a proof is kept.
+            if let Some(cut_off) = now.checked_sub(PROOF_LIFETIME) {
+                tx.delete_ssh_check_proofs_before(cut_off).await?;
+            }
+            // A proof for one device does not undo an earlier one that
+            // counts for all of them.
+            let before = tx.ssh_check_proofs(connection.source).await?;
+            let for_every_device = wide.then_some(now).or_else(|| {
+                let before = before
+                    .iter()
+                    .find(|proof| proof.destination == connection.destination)?;
+                holder.gave(before).then_some(before.for_every_device)?
+            });
+            tx.put_ssh_check_proof(SshCheckProof {
+                source: connection.source,
+                destination: connection.destination,
+                user: holder.user,
+                node_key: holder.node_key,
+                key_expiry: holder.key_expiry,
+                at: now,
+                for_every_device,
+            })
+            .await?;
+            Ok(tx)
+        })
+        .await?;
+        // Nothing clients are sent changes: the generation stays.
+        Ok(tx.commit().await?)
     }
 
     /// Whether the source of `connection` is no longer the node that

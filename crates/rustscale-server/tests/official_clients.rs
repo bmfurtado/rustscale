@@ -1225,6 +1225,100 @@ fn a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it() {
     );
 }
 
+/// A person who proved themselves is not asked again because the server
+/// was restarted: the proof is in the database.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_ssh_check_approval_outlasts_a_server_restart() {
+    require_docker!();
+    let (net, _relay, mut server) = setup();
+    server.create_user("alice").unwrap();
+    server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:web": ["alice@"]},
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["tag:web:*"]}],
+                "ssh": [
+                    {"action": "check", "src": ["alice@"], "dst": ["tag:web"], "users": ["root"]},
+                    {"action": "accept", "src": ["alice@"], "dst": ["tag:web"],
+                     "users": ["deploy"]},
+                ],
+            }"#,
+        )
+        .unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
+    let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
+    join(&server, &laptop, &alice);
+    join(&server, &web, &tagged);
+    web.add_local_user("deploy").unwrap();
+    web.enable_ssh()
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let wait = Duration::from_secs(30);
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    // The login nobody is asked about tells when the web server's SSH
+    // server is up and has its rules.
+    let deadline = Instant::now() + wait;
+    loop {
+        match laptop.ssh("deploy", "web", "whoami", Duration::from_secs(20)) {
+            Ok(SshLogin::In(_)) => break,
+            other if Instant::now() >= deadline => {
+                panic!("{other:?}\nServer log:\n{}", server.logs())
+            }
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+
+    // Root is held, and let in once an administrator vouches.
+    let approve = |link: &str| {
+        let id = link.rsplit('/').next().unwrap();
+        server.admin(&["ssh-checks", "approve", id]).unwrap();
+    };
+    let held = laptop
+        .ssh_held("root", "web", "whoami", Duration::from_secs(60), &approve)
+        .unwrap();
+    assert!(held.link.is_some(), "the login was not held: {held:?}");
+    assert!(held.success, "{held:?}\nServer log:\n{}", server.logs());
+
+    // See `nodes_survive_a_server_restart` for why the clients wait and
+    // are frozen across the restart.
+    std::thread::sleep(Duration::from_secs(125));
+    for node in [&laptop, &web] {
+        node.container().pause().unwrap();
+    }
+    server.restart().unwrap();
+    for node in [&laptop, &web] {
+        node.container().unpause().unwrap();
+    }
+
+    // Once both are back, root gets in without anyone being asked.
+    let waiting = || -> Vec<serde_json::Value> {
+        let listed = server.admin(&["ssh-checks", "list"]).unwrap();
+        listed.as_array().cloned().unwrap_or_default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let login = laptop.ssh("root", "web", "whoami", Duration::from_secs(20));
+        assert_eq!(
+            waiting(),
+            Vec::<serde_json::Value>::new(),
+            "the person was asked again after the restart"
+        );
+        match login {
+            Ok(SshLogin::In(name)) => break assert_eq!(name, "root"),
+            other if Instant::now() >= deadline => panic!(
+                "{other:?}\nServer log:\n{}\nweb log:\n{}",
+                server.logs(),
+                web.container().logs()
+            ),
+            _ => std::thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn ssh_rules_decide_who_logs_in_as_whom() {

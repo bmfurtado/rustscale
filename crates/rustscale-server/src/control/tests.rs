@@ -2127,13 +2127,38 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
     let forged = "/machine/ssh/action/1/to/2?ssh_user=alice&local_user=root";
     assert_eq!(desk.get(forged).await.1["reject"], true);
 
-    // After the period she is asked again.
-    tokio::time::advance(Duration::from_secs(3601)).await;
+    // After the period she is asked again. Proofs are stored with the
+    // time of day they were given at, so time passes for them by moving
+    // them back.
+    let pass = async |time: Duration| {
+        let store = &tailnet.plugins().store;
+        for mut proof in store.ssh_check_proofs(NodeId(1)).await.unwrap() {
+            proof.at -= time;
+            proof.for_every_device = proof.for_every_device.map(|at| at - time);
+            store.put_ssh_check_proof(proof).await.unwrap();
+        }
+        tokio::time::advance(time).await;
+    };
+    pass(Duration::from_secs(3601)).await;
     assert!(desk.get(ask).await.1["holdAndDelegate"].is_string());
     // A rule without a period gives a proof twelve hours.
     tailnet.set_policy(&policy("")).await.unwrap();
     assert_eq!(desk.get(ask).await.1["accept"], true);
-    tokio::time::advance(Duration::from_secs(11 * 3600)).await;
+    pass(Duration::from_secs(11 * 3600)).await;
+    assert!(desk.get(ask).await.1["holdAndDelegate"].is_string());
+    // A proof that says it is from the future, written by a clock that
+    // was wrong, counts for nothing.
+    vouch(&mut desk).await;
+    pass(Duration::from_secs(1)).await;
+    assert_eq!(desk.get(ask).await.1["accept"], true);
+    let store = &tailnet.plugins().store;
+    let proofs = store.ssh_check_proofs(NodeId(1)).await.unwrap();
+    for mut proof in proofs.into_iter().filter(|p| p.destination == NodeId(2)) {
+        let ahead = Duration::from_secs(3600);
+        proof.at += ahead;
+        proof.for_every_device = proof.for_every_device.map(|at| at + ahead);
+        store.put_ssh_check_proof(proof).await.unwrap();
+    }
     assert!(desk.get(ask).await.1["holdAndDelegate"].is_string());
     tailnet.set_policy(&hourly).await.unwrap();
     vouch(&mut desk).await;
@@ -2158,6 +2183,55 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
     assert_eq!(desk.get(ask).await.1["reject"], true);
     let again = server.auth_key("alice", Default::default()).await;
     laptop.register(1, "laptop", Some(&again)).await;
+    assert!(desk.get(ask).await.1["holdAndDelegate"].is_string());
+}
+
+#[tokio::test]
+async fn a_proof_for_an_ssh_check_outlasts_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustscale.db");
+    let start = || async {
+        let config = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[derp]\nurls = []\n\
+             [store]\nbackend = \"sqlite\"\npath = {path:?}"
+        ))
+        .unwrap();
+        server_from(config).await
+    };
+    let ask = "/machine/ssh/action/1/to/2?ssh_user=alice&local_user=alice";
+    let to_tower = "/machine/ssh/action/1/to/3?ssh_user=alice&local_user=alice";
+    {
+        let server = start().await;
+        for (n, name) in [(1, "laptop"), (2, "desk"), (3, "tower")] {
+            let key = server.auth_key("alice", Default::default()).await;
+            server.connect(n).await.register(n, name, Some(&key)).await;
+        }
+        let tailnet = &server.state.tailnet;
+        let policy = r#"{"ssh": [{"action": "check", "src": ["alice@"],
+            "dst": ["autogroup:self"], "users": ["autogroup:nonroot"]}]}"#;
+        tailnet.set_policy(policy).await.unwrap();
+        let mut desk = server.connect(2).await;
+        let (id, wait) = sign_in(&desk.get(ask).await.1);
+        assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
+        assert_eq!(desk.get(&wait).await.1["accept"], true);
+    }
+
+    // A server started on the same database still knows that she proved
+    // herself, for the device she did it for and, under a rule without
+    // a period, for the others.
+    let server = start().await;
+    let mut desk = server.connect(2).await;
+    assert_eq!(desk.get(ask).await.1["accept"], true);
+    let mut tower = server.connect(3).await;
+    assert_eq!(tower.get(to_tower).await.1["accept"], true);
+    // What the proof was tied to is kept with it: once the laptop's key
+    // is given another expiry, she is asked again.
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    let tailnet = &server.state.tailnet;
+    tailnet
+        .set_node_expiry(NodeId(1), Some(later))
+        .await
+        .unwrap();
     assert!(desk.get(ask).await.1["holdAndDelegate"].is_string());
 }
 

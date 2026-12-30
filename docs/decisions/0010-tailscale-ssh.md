@@ -77,11 +77,19 @@ turns them into the wire form, so an engine never deals in URLs.
 can answer a device from the rules it sent it, without a second
 question to the engine that could disagree with them.
 
+`Store` gains `put_ssh_check_proof`, `ssh_check_proofs` and
+`delete_ssh_check_proofs_before`, and the type `SshCheckProof`, for the
+proofs that check rules ask for (see below). They have no defaults: a
+store that dropped proofs would have people asked again for no reason
+they could see. Deleting a node deletes the proofs from it and to it.
+
 ## Check rules
 
-Status of this section: proposed. Who vouches for a person was decided
-by the maintainer (2026-12-30): the login provider where there is one,
-an administrator otherwise. The rest is up for discussion.
+Status of this section: accepted (2026-12-30). The maintainer decided
+who vouches for a person (the login provider where there is one, an
+administrator otherwise), that a proof under a rule without a period
+counts for every device as on Tailscale, and that proofs are kept across
+restarts, and agreed to the rest.
 
 A `check` rule has the device hold a connection and ask the server
 whether the person behind it has proved who they are lately.
@@ -89,10 +97,11 @@ whether the person behind it has proved who they are lately.
 Which logins are held, let in after an approval, let in unasked within
 the period and refused after a rejection is compared with Headscale by a
 test with real clients. rustscale differs from Headscale on purpose in
-three places, each explained below: a proof under a rule without a
-`checkPeriod` counts for every device, not for one pair; the device also
-tells the server the login name asked for; and an approval is tied
-to the node as it was when the connection was held.
+four places, each explained below: a proof under a rule without a
+`checkPeriod` counts for every device, not for one pair; a proof is
+stored, and so outlasts a restart; the device also tells the server the
+login name asked for; and an approval is tied to the node as it was
+when the connection was held.
 
 - **How long a proof counts is Tailscale's documented behaviour.** Under
   a rule that names no `checkPeriod`, a proof counts for twelve hours
@@ -120,11 +129,18 @@ to the node as it was when the connection was held.
   administrator created, who have no provider to sign in at. Signing
   in at the login provider, as on Tailscale, is not built yet (#49);
   until it is, an administrator answers for those users too.
-- **Proofs and waiting connections are kept in memory**, as in
-  Headscale. After a restart everyone is asked once more, and a
-  connection held across the restart is given a new link. Keeping them
-  in the store would spare people that, at the price of a record that
-  outlives the process and lets connections in on the strength of it.
+- **Proofs are kept in the store**, so that a restart does not make
+  everyone prove themselves again. Tailscale's service remembers a
+  person's sign-in in the same way; Headscale keeps proofs in memory. A
+  stored proof says what the node was when it was given (user, node
+  key, key expiry) and when, by the time of day: it counts for nothing
+  once the node is no longer that, or if it claims to be from the
+  future, and it goes with either of its nodes. Proofs older than the
+  longest period a rule can name, a week, are cleared out when a new
+  one is written.
+- **Waiting connections are kept in memory.** A connection held across
+  a restart is given a new link; nothing a person has done is lost by
+  that.
 - **One approval lets one connection in.** Every held connection has its
   own link, good for fifteen minutes. Two connections waiting side by
   side need two approvals, so that under `always` nobody slips in beside

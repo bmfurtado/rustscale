@@ -99,6 +99,11 @@ async fn auth_keys_are_expired_and_deleted() {
 }
 
 #[tokio::test]
+async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes() {
+    suite::ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(&store()).await;
+}
+
+#[tokio::test]
 async fn auth_key_can_be_marked_used_only_once() {
     suite::auth_key_can_be_marked_used_only_once(&store()).await;
 }

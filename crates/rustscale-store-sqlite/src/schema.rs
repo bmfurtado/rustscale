@@ -147,6 +147,20 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // tags after a login. No node from before had either done to it.
     "ALTER TABLE nodes ADD COLUMN name_chosen INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE nodes ADD COLUMN tags_given INTEGER NOT NULL DEFAULT 0;",
+    // 11: when the person behind a node last proved who they are for an
+    // SSH check rule, for each device they did it for, and what the node
+    // was then.
+    "CREATE TABLE ssh_check_proofs (
+        source      INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        destination INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        user_id     INTEGER NOT NULL,
+        node_key    BLOB NOT NULL CHECK (length(node_key) = 32),
+        key_expiry  INTEGER,
+        proved_at   INTEGER NOT NULL,
+        for_every_device_at INTEGER,
+        PRIMARY KEY (source, destination)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX ssh_check_proofs_by_destination ON ssh_check_proofs(destination);",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -294,7 +308,14 @@ mod tests {
         assert_eq!(version(&conn).unwrap(), MIGRATIONS.len());
         assert_eq!(
             tables(&conn),
-            ["auth_keys", "counters", "nodes", "policy", "users"]
+            [
+                "auth_keys",
+                "counters",
+                "nodes",
+                "policy",
+                "ssh_check_proofs",
+                "users"
+            ]
         );
         // Running again changes nothing (and would fail on CREATE TABLE if it did).
         migrate(&mut conn, MIGRATIONS).unwrap();
@@ -465,7 +486,14 @@ mod tests {
         assert_eq!(rows(&conn), before);
         assert_eq!(
             tables(&conn),
-            ["auth_keys", "counters", "nodes", "policy", "users"]
+            [
+                "auth_keys",
+                "counters",
+                "nodes",
+                "policy",
+                "ssh_check_proofs",
+                "users"
+            ]
         );
 
         // The machine's second node is taken now, with the next id.
@@ -622,7 +650,14 @@ mod tests {
         assert_eq!(policy, "the policy");
         assert_eq!(
             tables(&conn),
-            ["auth_keys", "counters", "nodes", "policy", "users"]
+            [
+                "auth_keys",
+                "counters",
+                "nodes",
+                "policy",
+                "ssh_check_proofs",
+                "users"
+            ]
         );
         conn.execute("INSERT INTO users (name) VALUES ('dave')", [])
             .unwrap();

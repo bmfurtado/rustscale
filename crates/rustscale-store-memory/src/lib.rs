@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, Store, Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, PluginError, PluginResult, SshCheckProof, Store,
+    Transaction, async_trait,
 };
 use rustscale_types::{
     Actor, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, Role, User,
@@ -26,6 +27,7 @@ struct State {
     users: BTreeMap<UserId, User>,
     nodes: BTreeMap<NodeId, Node>,
     auth_keys: BTreeMap<AuthKeyId, AuthKey>,
+    ssh_check_proofs: BTreeMap<(NodeId, NodeId), SshCheckProof>,
     policy: Option<String>,
     policy_version: u64,
     generation: u64,
@@ -342,7 +344,10 @@ impl Store for MemoryStore {
     }
 
     async fn delete_node(&self, id: NodeId) -> PluginResult<bool> {
-        Ok(self.lock().await.nodes.remove(&id).is_some())
+        let mut s = self.lock().await;
+        s.ssh_check_proofs
+            .retain(|(source, destination), _| *source != id && *destination != id);
+        Ok(s.nodes.remove(&id).is_some())
     }
 
     async fn create_auth_key(&self, new: NewAuthKey) -> PluginResult<AuthKey> {
@@ -411,6 +416,31 @@ impl Store for MemoryStore {
 
     async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool> {
         Ok(self.lock().await.auth_keys.remove(&id).is_some())
+    }
+
+    async fn put_ssh_check_proof(&self, proof: SshCheckProof) -> PluginResult<()> {
+        let mut s = self.lock().await;
+        for node in [proof.source, proof.destination] {
+            if !s.nodes.contains_key(&node) {
+                return Err(PluginError::NotFound(format!("node {}", node.0)));
+            }
+        }
+        s.ssh_check_proofs
+            .insert((proof.source, proof.destination), proof);
+        Ok(())
+    }
+
+    async fn ssh_check_proofs(&self, source: NodeId) -> PluginResult<Vec<SshCheckProof>> {
+        let s = self.lock().await;
+        let from = s.ssh_check_proofs.values().filter(|p| p.source == source);
+        Ok(from.cloned().collect())
+    }
+
+    async fn delete_ssh_check_proofs_before(&self, at: SystemTime) -> PluginResult<u64> {
+        let mut s = self.lock().await;
+        let before = s.ssh_check_proofs.len();
+        s.ssh_check_proofs.retain(|_, proof| proof.at >= at);
+        Ok((before - s.ssh_check_proofs.len()) as u64)
     }
 
     async fn policy(&self) -> PluginResult<Option<String>> {
@@ -579,6 +609,12 @@ mod tests {
     #[tokio::test]
     async fn auth_keys_are_expired_and_deleted() {
         suite::auth_keys_are_expired_and_deleted(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes() {
+        suite::ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(&MemoryStore::new())
+            .await;
     }
 
     #[tokio::test]
