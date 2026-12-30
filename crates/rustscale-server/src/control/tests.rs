@@ -1978,31 +1978,45 @@ async fn one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server() {
             assert!(action["holdAndDelegate"].is_string(), "{action}");
         }
     }
-    let (status, action) = devices[4].get(&root_login(1, 6)).await;
-    assert_eq!(status, 200);
-    assert_eq!(
-        action,
-        json!({
-            "reject": true,
-            "message": "# Too many connections are waiting to be confirmed. Try again in a \
-                        few minutes.\n",
-        })
-    );
-    // Everyone else is still asked.
-    assert!(devices[4].get(&root_login(7, 6)).await.1["holdAndDelegate"].is_string());
-    // At its limit the laptop can still try again where it already
-    // waits: the new connection takes the place of its oldest there.
-    let from_laptop = async || {
+    let from_laptop = async |to: Option<u64>| {
         let waiting = tailnet.pending_ssh_checks().await.unwrap();
         waiting
             .iter()
             .filter(|check| check.source.id == NodeId(1))
+            .filter(|check| to.is_none_or(|to| check.destination.id == NodeId(to)))
             .count()
     };
-    assert_eq!(from_laptop().await, 16);
-    let (_, action) = devices[1].get(&root_login(1, 3)).await;
+    assert_eq!(from_laptop(None).await, 16);
+
+    // A connection to one more device is still held. It takes the place
+    // of the oldest to a device that holds the most of the laptop's.
+    let (_, held) = devices[4].get(&root_login(1, 6)).await;
+    let (to_sixth, _) = sign_in(&held);
+    assert_eq!(from_laptop(None).await, 16);
+    assert_eq!(from_laptop(Some(6)).await, 1);
+    assert_eq!(from_laptop(Some(2)).await, 3);
+
+    // It is the devices that ask, so four of them could try to use up
+    // the laptop's share and shut it out of every other device. However
+    // often they ask, each only replaces its own, and the connection to
+    // the sixth keeps waiting.
+    for _ in 0..3 {
+        for (n, device) in devices.iter_mut().enumerate().take(4) {
+            let (_, action) = device.get(&root_login(1, 2 + n as u8)).await;
+            assert!(action["holdAndDelegate"].is_string(), "{action}");
+        }
+    }
+    assert_eq!(from_laptop(None).await, 16);
+    assert!(
+        tailnet
+            .pending_ssh_check(&to_sixth)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Everyone else is still asked.
+    let (_, action) = devices[4].get(&root_login(7, 6)).await;
     assert!(action["holdAndDelegate"].is_string(), "{action}");
-    assert_eq!(from_laptop().await, 16);
 }
 
 #[tokio::test(start_paused = true)]

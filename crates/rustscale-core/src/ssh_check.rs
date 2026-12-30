@@ -24,7 +24,8 @@ const MAX_WAITING: usize = 10_000;
 /// device cannot take every slot.
 const MAX_WAITING_PER_DEVICE: usize = 64;
 /// Sign-ins waiting at once for connections from one device, so that one
-/// source cannot take every slot of the devices it may connect to.
+/// source cannot take every slot of the devices it may connect to. One
+/// more replaces an older one, as for a pair.
 const MAX_WAITING_PER_SOURCE: usize = 16;
 /// Sign-ins waiting at once for connections from one device to another.
 /// One more replaces the oldest: a person who tries again has given up
@@ -161,38 +162,56 @@ impl SshChecks {
         let same_pair = |c: &SshConnection| {
             c.source == connection.source && c.destination == connection.destination
         };
+        let from_source = |e: &&Entry| e.connection.source == connection.source;
+        let oldest_to = |destination: NodeId| {
+            waiting
+                .iter()
+                .filter(|(_, e)| from_source(e) && e.connection.destination == destination)
+                .min_by_key(|(_, e)| e.expires)
+                .map(|(id, e)| (id.clone(), e.connection.destination))
+        };
         // A pair at its limit gives up its oldest sign-in for the new
-        // one, but only if the new one is then let in: the limits below
-        // count as if the oldest were gone already.
-        let replaced = (waiting
+        // one. A source at its limit gives up the oldest to the device
+        // that holds most of its sign-ins: the devices do the asking, so
+        // this keeps a few of them from using up a source's share and
+        // shutting it out of every other device.
+        let replaced = if waiting
             .values()
             .filter(|e| same_pair(&e.connection))
             .count()
-            >= MAX_WAITING_PER_PAIR)
-            .then(|| {
-                waiting
-                    .iter()
-                    .filter(|(_, e)| same_pair(&e.connection))
-                    .min_by_key(|(_, e)| e.expires)
-                    .map(|(id, _)| id.clone())
-            })
-            .flatten();
+            >= MAX_WAITING_PER_PAIR
+        {
+            oldest_to(connection.destination)
+        } else if waiting.values().filter(from_source).count() >= MAX_WAITING_PER_SOURCE {
+            let mut held: HashMap<NodeId, usize> = HashMap::new();
+            for entry in waiting.values().filter(from_source) {
+                *held.entry(entry.connection.destination).or_default() += 1;
+            }
+            held.into_iter()
+                // The most sign-ins; among equals the lowest id, so that
+                // the choice does not depend on the map's order.
+                .max_by_key(|(device, count)| (*count, std::cmp::Reverse(*device)))
+                .and_then(|(device, _)| oldest_to(device))
+        } else {
+            None
+        };
+        // The oldest goes only if the new one is then let in: the limits
+        // count as if it were gone already.
         let freed = usize::from(replaced.is_some());
+        let freed_here = usize::from(
+            replaced
+                .as_ref()
+                .is_some_and(|(_, device)| *device == connection.destination),
+        );
         let to_device = waiting
             .values()
             .filter(|e| e.connection.destination == connection.destination)
             .count();
-        let from_source = waiting
-            .values()
-            .filter(|e| e.connection.source == connection.source)
-            .count();
-        if waiting.len() - freed >= MAX_WAITING
-            || to_device - freed >= MAX_WAITING_PER_DEVICE
-            || from_source - freed >= MAX_WAITING_PER_SOURCE
+        if waiting.len() - freed >= MAX_WAITING || to_device - freed_here >= MAX_WAITING_PER_DEVICE
         {
             return Ok(None);
         }
-        if let Some(oldest) = replaced {
+        if let Some((oldest, _)) = replaced {
             // Dropping it ends the wait of whoever still holds on to it.
             waiting.remove(&oldest);
         }
