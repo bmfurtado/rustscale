@@ -90,8 +90,9 @@ against a real DNS server and Let's Encrypt's test CA.
    to a service. (0006 already keeps new devices off such names; this
    covers a device that had the name first.)
 4. The `https` attribute in a policy's `nodeAttrs` is accepted again. It
-   does not by itself give a node a certificate: without the setting
-   above there is nobody to write the record.
+   decides nothing: a node is given the `https` capability by the rules
+   above and by nothing else, so that a client is never told of
+   certificates it cannot get.
 
 ### Publishing and cleaning up
 

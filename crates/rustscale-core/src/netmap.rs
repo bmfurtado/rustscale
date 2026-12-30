@@ -206,9 +206,12 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     }
     // Capabilities in Tailscale's own namespace are for the server to
     // give, as above. Whatever an engine answers, a policy attribute
-    // never adds one.
+    // never adds one. Nor does it add `https`, which tells a client it
+    // can get a certificate: only the check below knows whether it can.
     let from_policy = attributes.get(&id).into_iter().flatten();
-    for attribute in from_policy.filter(|name| !name.starts_with(SERVER_CAPABILITIES)) {
+    let servers_own =
+        |name: &&String| name.starts_with(SERVER_CAPABILITIES) || name.as_str() == CAP_HTTPS;
+    for attribute in from_policy.filter(|name| !servers_own(name)) {
         capabilities.entry(attribute.clone()).or_default();
     }
     let extra_records = tailnet.extra_records();

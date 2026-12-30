@@ -145,8 +145,9 @@ struct Published {
 #[derive(Debug, Default)]
 struct State {
     values: HashMap<Key, Published>,
-    /// How many requests of each node are waiting for a record to show
-    /// up, so that repeated requests cannot pile up DNS lookups.
+    /// How many requests of each node are waiting for a record to be
+    /// published and to show up, so that repeated requests cannot pile
+    /// up provider calls and DNS lookups.
     waiting: HashMap<NodeId, usize>,
     /// Set at shutdown. Clients' connections outlive the listener, so
     /// requests still come in.
@@ -173,11 +174,28 @@ impl Challenges {
     }
 }
 
-/// Counts a request as waiting for as long as it lives, also when the
-/// client hangs up and the request is dropped halfway.
+/// Counts a request as waiting for as long as it lives, from before
+/// the provider is called, also when the client hangs up and the
+/// request is dropped halfway.
 struct Waiting<'a> {
     challenges: &'a Challenges,
     owner: NodeId,
+}
+
+impl<'a> Waiting<'a> {
+    /// Take one of `owner`'s places, if it has one left.
+    fn new(challenges: &'a Challenges, owner: NodeId) -> Result<Self, ChallengeError> {
+        let mut state = challenges.state();
+        if state.closed {
+            return Err(ChallengeError::ShuttingDown);
+        }
+        let count = state.waiting.entry(owner).or_default();
+        if *count >= MAX_CHALLENGES_PER_NODE {
+            return Err(ChallengeError::TooMany);
+        }
+        *count += 1;
+        Ok(Self { challenges, owner })
+    }
 }
 
 impl Drop for Waiting<'_> {
@@ -271,6 +289,12 @@ impl Tailnet {
         // The change at the provider runs to its end even if the client
         // hangs up, or a record could be created that nothing knows of
         // and nothing removes.
+        //
+        // The request takes its place among the node's waiting ones
+        // before that, and gives it back wherever it ends, also when
+        // the client hangs up while the provider is still at work.
+        let challenges = &self.inner.challenges;
+        let _waiting = Waiting::new(challenges, node.id)?;
         let adding = tokio::spawn({
             let tailnet = self.clone();
             let key = key.clone();
@@ -281,12 +305,6 @@ impl Tailnet {
             Ok(added) => added?,
             Err(_) => return Err(ChallengeError::ShuttingDown),
         }
-        let challenges = &self.inner.challenges;
-        let _waiting = Waiting {
-            challenges,
-            owner: node.id,
-        };
-
         if !settings.propagation_timeout.is_zero()
             && let Some(propagation) = &self.plugins.dns_propagation
         {
@@ -317,8 +335,7 @@ impl Tailnet {
         Ok(())
     }
 
-    /// Publish `key` for `owner` unless it already is, and count the
-    /// caller as waiting for it.
+    /// Publish `key` for `owner` unless it already is.
     async fn add_challenge(
         &self,
         owner: NodeId,
@@ -335,10 +352,6 @@ impl Tailnet {
             if state.closed {
                 return Err(ChallengeError::ShuttingDown);
             }
-            let waiting = state.waiting.get(&owner).copied().unwrap_or(0);
-            if waiting >= MAX_CHALLENGES_PER_NODE {
-                return Err(ChallengeError::TooMany);
-            }
             // A node that sends a value another node published, for a
             // name it has taken over, keeps that value alive, so the
             // value moves to its count.
@@ -350,7 +363,6 @@ impl Tailnet {
             if let Some(published) = state.values.get_mut(&key) {
                 published.owner = owner;
                 published.expires = Instant::now() + lifetime;
-                *state.waiting.entry(owner).or_default() += 1;
                 return Ok(());
             }
         }
@@ -379,7 +391,6 @@ impl Tailnet {
                 shown_at: None,
             },
         );
-        *state.waiting.entry(owner).or_default() += 1;
         drop(state);
         tokio::spawn(self.clone().remove_challenge_when_unused(key));
         Ok(())
@@ -511,6 +522,8 @@ mod tests {
         records: Mutex<Vec<TxtRecord>>,
         changes: Mutex<Vec<String>>,
         failing: AtomicBool,
+        /// Takes ten seconds over every record it adds.
+        slow: AtomicBool,
     }
 
     impl Zone {
@@ -537,6 +550,9 @@ mod tests {
         }
 
         async fn add_txt(&self, _: &Ctx, record: &TxtRecord) -> PluginResult<()> {
+            if self.slow.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
             if self.failing.load(Ordering::Relaxed) {
                 return Err(PluginError::Invalid("account 1234 is locked".into()));
             }
@@ -934,6 +950,29 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!again.is_finished());
         assert_eq!(zone.changes(), ["add a"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_hangs_up_while_the_provider_works_frees_its_place() {
+        let Setup { net, zone } = setup().await;
+        join(&net, 1, "laptop").await;
+        let own = challenge("laptop");
+        zone.slow.store(true, Ordering::Relaxed);
+        // More hang-ups than a node has places, each while its record
+        // is still being added.
+        for letter in ['a', 'b', 'c', 'd', 'e', 'f'] {
+            let (net, name) = (net.clone(), own.clone());
+            let request =
+                tokio::spawn(async move { publish(&net, 1, &name, &value(letter)).await });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            request.abort();
+            // The record is added all the same, and removed in time.
+            tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+            assert!(zone.values_at(&own).is_empty());
+        }
+        zone.slow.store(false, Ordering::Relaxed);
+        publish(&net, 1, &own, &value('g')).await.unwrap();
+        assert_eq!(zone.values_at(&own), [value('g')]);
     }
 
     #[tokio::test(start_paused = true)]

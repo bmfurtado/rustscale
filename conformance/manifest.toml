@@ -919,6 +919,7 @@ tests = [
     "rustscale-core::a_value_is_removed_ten_minutes_after_it_was_last_asked_for",
     "rustscale-core::a_node_has_four_values_at_a_time",
     "rustscale-core::a_node_cannot_pile_up_requests_that_wait",
+    "rustscale-core::a_client_that_hangs_up_while_the_provider_works_frees_its_place",
     "rustscale-core::a_second_value_at_a_name_waits_until_resolvers_forget_the_first",
     "rustscale-core::a_provider_that_fails_leaves_nothing_behind",
     "rustscale-core::shutdown_removes_every_record_and_refuses_new_ones",
