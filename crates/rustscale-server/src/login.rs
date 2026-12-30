@@ -192,8 +192,6 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// An HTML page. `body` must already be escaped. No page may be framed,
-/// cached, or load anything: the confirmation page carries a token.
 /// Where a client sends the person whose device waits for approval:
 /// `tailscale up` prints this server's address followed by `/admin`.
 /// Says how an administrator approves the device. There is nothing to
@@ -215,6 +213,8 @@ async fn device_approval_page(State(state): State<AppState>) -> Response {
     )
 }
 
+/// An HTML page. `body` must already be escaped. No page may be framed,
+/// cached, or load anything: the confirmation page carries a token.
 fn page(status: StatusCode, title: &str, body: &str) -> Response {
     let html = format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
