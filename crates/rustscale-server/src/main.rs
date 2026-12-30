@@ -348,12 +348,18 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
     let state = AppState::build(&config, Arc::new(control_key)).await?;
+    #[cfg(feature = "derp-server")]
+    let state = {
+        let relay = rustscale_server::derp::start(&config, &state.tailnet).await?;
+        state.with_relay(relay)
+    };
 
     if state.tailnet.derp_map().await?.regions.is_empty() {
         if config.derp.urls.is_empty() {
             tracing::warn!(
                 "no DERP relays configured: clients need one to finish connecting. \
-                 Set derp.regions, or derp.urls if this build can fetch DERP maps"
+                 Set derp.regions, enable derp.server, or set derp.urls if this build \
+                 can fetch DERP maps"
             );
         } else {
             tracing::warn!(

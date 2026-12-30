@@ -9,6 +9,8 @@
 pub mod admin;
 pub mod config;
 mod control;
+#[cfg(feature = "derp-server")]
+pub mod derp;
 mod login;
 pub mod metrics;
 pub mod tailcfg;
@@ -43,6 +45,9 @@ pub struct AppState {
     pub server_url: Arc<str>,
     pub metrics: Arc<Metrics>,
     logins: Arc<login::Confirmations>,
+    /// The relay this server runs itself, if any.
+    #[cfg(feature = "derp-server")]
+    relay: Option<Arc<rustscale_derp_server::Relay>>,
 }
 
 impl AppState {
@@ -62,7 +67,16 @@ impl AppState {
             server_url: server_url.trim_end_matches('/').into(),
             metrics,
             logins: Arc::default(),
+            #[cfg(feature = "derp-server")]
+            relay: None,
         }
+    }
+
+    /// Serve `relay` on `/derp`; see [`derp::start`].
+    #[cfg(feature = "derp-server")]
+    pub fn with_relay(mut self, relay: Option<Arc<rustscale_derp_server::Relay>>) -> Self {
+        self.relay = relay;
+        self
     }
 
     /// The state of a server run from `config`: [`build_tailnet`], with
@@ -152,9 +166,15 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             Some(source)
         }
     };
-    if !config.derp.regions.is_empty() {
+    // The server's own relay is announced with the relays written in the
+    // config; the two never share an id.
+    let mut own_regions = config.derp.regions.clone();
+    if config.derp.server.enabled {
+        own_regions.push(config.derp.server.region(&config.server_url)?);
+    }
+    if !own_regions.is_empty() {
         let map = DerpMap {
-            regions: config.derp.regions.clone(),
+            regions: own_regions,
         };
         plugins.derp.push(Arc::new(StaticDerpSource(map)));
     }
@@ -341,14 +361,17 @@ impl VersionInfo {
 
 /// The public router: everything Tailscale clients reach.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route(
             "/version",
             get(|| async { axum::Json(VersionInfo::current()) }),
         )
         .merge(control::routes())
-        .merge(login::routes())
+        .merge(login::routes());
+    #[cfg(feature = "derp-server")]
+    let router = router.merge(derp::routes());
+    router
         .fallback(unknown_endpoint)
         .layer(axum::middleware::from_fn_with_state(
             state.metrics.clone(),

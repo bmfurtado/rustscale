@@ -59,7 +59,7 @@ Status: accepted (2026-12-25): the maintainer chose "on by default".
 
 ## Not decided here
 
-A relay built into rustscale (#12). Removing single regions of a fetched
+A relay built into rustscale (see 0014). Removing single regions of a fetched
 list (Headscale and Tailscale use a `null` region for that), reading
 lists from files, and Tailscale's `HomeParams` region scores, which are
 not passed on.
