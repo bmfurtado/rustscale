@@ -258,6 +258,9 @@ keeps the user as the one who tagged it and its key does not expire.
   owners name one of them, one step and no further; what its user owns
   does not count. A key without tags may give the tags its user owns; one that
   another user made gives only the tags that user owns too.
+  Tags a user's key gives this way are the user's choice, as at a
+  login: they never take over a tagged node someone else put on the
+  machine.
   This is what Tailscale and Headscale's development branch do;
   Headscale's releases refuse every request for tags beside a key.
 - A request is granted whole or refused. One that names more tags than

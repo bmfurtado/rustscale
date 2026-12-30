@@ -261,8 +261,9 @@ async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
 /// Tailscale's fast user switching, and at most one tagged node, which
 /// belongs to its tags whoever put it there. `by_login` says the grant
 /// comes from a user logging in, whose tags, if any, are ones the client
-/// asked for; otherwise it comes from a credential such as a pre-auth
-/// key, which an administrator made for that purpose:
+/// asked for, or from a user's credential without tags beside which the
+/// client asked for them; otherwise it comes from a credential such as
+/// a pre-auth key, which an administrator made for that purpose:
 ///
 /// - A login never touches another user's node. Without tags it renews
 ///   that user's node; failing that it takes back the tagged node, if
@@ -718,12 +719,19 @@ impl Tailnet {
         if requested.cut {
             return refused(invalid_reason(tags_not_permitted(&requested.tags)));
         }
+        // Tags a user's credential gives because the client asked are
+        // that user's choice, as at a login, and reach no further on
+        // the machine than a login would.
+        let mut as_login = false;
         if !requested.tags.is_subset(&grant.tags) {
             match self
                 .tags_in_place_of(ctx, state, &grant, &requested.tags)
                 .await
             {
-                Ok(()) => grant.tags = requested.tags,
+                Ok(()) => {
+                    as_login = grant.tags.is_empty();
+                    grant.tags = requested.tags;
+                }
                 Err(CoreError::Plugin(PluginError::Invalid(reason))) => return refused(reason),
                 Err(e) => return Err(e),
             }
@@ -738,14 +746,18 @@ impl Tailnet {
                 &input.hostname,
                 input.hostinfo.clone(),
                 grant,
-                false,
+                as_login,
                 None,
             )
             .await;
         let node = match admitted {
             Ok(node) => node,
             // For the user to see and act on, like a refused credential.
-            Err(e @ (CoreError::NodeKeyInUse | CoreError::AmbiguousMachine)) => {
+            Err(
+                e @ (CoreError::NodeKeyInUse
+                | CoreError::AmbiguousMachine
+                | CoreError::MachineTaggedByAnother),
+            ) => {
                 return refused(e.to_string());
             }
             Err(e) => return Err(e),

@@ -1097,6 +1097,26 @@ async fn tags_a_key_may_give_replace_the_keys_own_when_asked_for() {
         refusal(outcome),
         "requested tags [tag:notyours] are invalid or not permitted"
     );
+    // As at a login, the tags a user's key gives this way never take
+    // over the tagged node someone else put on the machine.
+    let theirs = store.list_nodes().await.unwrap();
+    let outcome = net
+        .register(asking_for(&["tag:web"], 3, 9, Some("plain")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        CoreError::MachineTaggedByAnother.to_string()
+    );
+    assert_eq!(store.list_nodes().await.unwrap(), theirs);
+    // A tagged key is made to do so, as before.
+    let node = authorized(
+        net.register(asking_for(&["tag:owned"], 3, 9, Some("tagged")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((node.id, node.user), (theirs[2].id, Some(ops)));
+
     // A key one user made for another gives only what both own:
     // `tag:opsonly` is the key's user's to give and not its maker's.
     let outcome = net
