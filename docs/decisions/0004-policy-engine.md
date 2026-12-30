@@ -200,6 +200,11 @@ keeps the user as the one who tagged it and its key does not expire.
   it, so that nobody confirms tags other than those asked for.
 - The login and approval pages show the tags a device asks for, since
   confirming gives them.
+- A login that asks for tags never touches another user's node on the
+  same machine (decision 0015). It renews the tagged node this user put
+  there, or tags this user's own node, or makes a new one. Where someone
+  else put the machine's tagged node there, it is refused: only a key an
+  administrator made takes over a node whoever it belongs to.
 
 The check is a new `PolicyEngine` method, `check_tag_owner`, because only
 the engine can read `tagOwners`. It runs inside the registration's

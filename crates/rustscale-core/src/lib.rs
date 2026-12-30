@@ -148,6 +148,13 @@ pub enum CoreError {
          to take over; remove all but one of them first"
     )]
     AmbiguousMachine,
+    /// A user who logs in asking for tags would need the machine's tagged
+    /// node, and someone else put that one there.
+    #[error(
+        "this machine already has a tagged node that another user put there; remove that node \
+         first, or log in without asking for tags"
+    )]
+    MachineTaggedByAnother,
     /// Nothing the operation wrote to the store is kept. A login that
     /// was waiting on it is over, as after any failed completion: the
     /// client asks again and is handed a new login URL.
@@ -225,37 +232,53 @@ async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
 ///
 /// A machine has a node for each user who logged in on it, as with
 /// Tailscale's fast user switching, and at most one tagged node, which
-/// belongs to its tags whoever put it there:
+/// belongs to its tags whoever put it there. `by_login` says the grant
+/// comes from a user logging in, whose tags, if any, are ones the client
+/// asked for; otherwise it comes from a credential such as a pre-auth
+/// key, which an administrator made for that purpose:
 ///
-/// - A grant for a user renews that user's node. Failing that it takes
-///   back the tagged node, if this user is the one who tagged it. Someone
-///   else logging in gets a node of their own and the others stay as
+/// - A login never touches another user's node. Without tags it renews
+///   that user's node; failing that it takes back the tagged node, if
+///   this user is the one who tagged it. With tags it renews the tagged
+///   node this user put there, or else tags this user's own node. A
+///   tagged node someone else put there is in the way, since a machine
+///   has one tagged node, and the login is refused. Someone logging in
+///   for the first time gets a node of their own and the others stay as
 ///   they are, each with its own addresses.
-/// - A grant with tags renews the tagged node. Failing that it takes
+/// - A credential without tags follows the same rule as a login without.
+/// - A credential with tags renews the tagged node. Failing that it takes
 ///   over the node of the user who gives the tags, or of the one user
 ///   who has a node there; with nodes of several other users it cannot
 ///   know which, and is refused.
-fn node_for_grant<'a>(on_machine: &'a [Node], grant: &Grant) -> CoreResult<Option<&'a Node>> {
+fn node_for_grant<'a>(
+    on_machine: &'a [Node],
+    grant: &Grant,
+    by_login: bool,
+) -> CoreResult<Option<&'a Node>> {
     let tagged = on_machine.iter().find(|node| !node.tags.is_empty());
     let of_users: Vec<&Node> = on_machine
         .iter()
         .filter(|node| node.tags.is_empty())
         .collect();
+    let own = of_users
+        .iter()
+        .find(|node| node.user == grant.user)
+        .copied();
     if grant.tags.is_empty() {
-        let own = of_users.iter().find(|node| node.user == grant.user);
-        return Ok(own
-            .copied()
-            .or(tagged.filter(|node| node.user == grant.user)));
+        return Ok(own.or(tagged.filter(|node| node.user == grant.user)));
+    }
+    if by_login {
+        return match tagged {
+            Some(tagged) if tagged.user == grant.user => Ok(Some(tagged)),
+            Some(_) => Err(CoreError::MachineTaggedByAnother),
+            None => Ok(own),
+        };
     }
     match (tagged, of_users.as_slice()) {
         (Some(tagged), _) => Ok(Some(tagged)),
         (None, []) => Ok(None),
         (None, [only]) => Ok(Some(only)),
-        (None, several) => several
-            .iter()
-            .find(|node| node.user == grant.user)
-            .map(|own| Some(*own))
-            .ok_or(CoreError::AmbiguousMachine),
+        (None, _) => own.map(Some).ok_or(CoreError::AmbiguousMachine),
     }
 }
 
@@ -666,6 +689,7 @@ impl Tailnet {
                 &input.hostname,
                 input.hostinfo.clone(),
                 grant,
+                false,
                 None,
             )
             .await;
@@ -771,6 +795,7 @@ impl Tailnet {
                     &pending.hostname,
                     None,
                     grant,
+                    true,
                     key_expiry,
                 )
                 .await?;
@@ -785,7 +810,9 @@ impl Tailnet {
                 // than sent to log in again for the same refusal.
                 let reason = match &e {
                     CoreError::Plugin(PluginError::Invalid(reason)) => Some(reason.clone()),
-                    CoreError::AmbiguousMachine => Some(e.to_string()),
+                    CoreError::AmbiguousMachine | CoreError::MachineTaggedByAnother => {
+                        Some(e.to_string())
+                    }
                     _ => None,
                 };
                 if let (Some(reason), Some(done)) = (reason, waiting) {
@@ -869,10 +896,11 @@ impl Tailnet {
         hostname: &str,
         hostinfo: Option<serde_json::Value>,
         grant: Grant,
+        by_login: bool,
         key_expiry: Option<SystemTime>,
     ) -> CoreResult<Node> {
         let on_machine = store.nodes_by_machine_key(&machine_key).await?;
-        let existing = node_for_grant(&on_machine, &grant)?.cloned();
+        let existing = node_for_grant(&on_machine, &grant, by_login)?.cloned();
         // A node key names one node. Checked here, in the transaction: a
         // waiting registration can change its node key until the moment
         // it is completed. The key may be the one the node already has,

@@ -507,6 +507,73 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
 }
 
 #[tokio::test]
+async fn a_login_asking_for_tags_leaves_other_users_nodes_alone() {
+    let store = Arc::new(MemoryStore::new());
+    let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
+    let alice = store.list_users().await.unwrap()[0].id;
+    let bob = store.create_user("bob").await.unwrap().id;
+    let approve = async |request: RegisterInput, user| {
+        let id = pending(net.register(request).await.unwrap());
+        net.complete_registration(&id, Approval::Admin(user)).await
+    };
+
+    // Alice has the only node on the machine. Bob, who owns the tag he
+    // asks for, gets a node of his own; hers is not taken over.
+    let (hers, _) = approve(input(1, 1, None), alice).await.unwrap();
+    let (his, _) = approve(asking_for(&["tag:any"], 1, 2, None), bob)
+        .await
+        .unwrap();
+    assert_ne!(his.id, hers.id);
+    assert_ne!(his.ipv4, hers.ipv4);
+    assert_eq!((his.user, &his.tags), (bob, &["tag:any".to_owned()].into()));
+    let kept = store.get_node(hers.id).await.unwrap().unwrap();
+    assert_eq!(
+        (kept.user, &kept.tags, kept.node_key, kept.key_expiry),
+        (alice, &BTreeSet::new(), hers.node_key, hers.key_expiry)
+    );
+
+    // The machine's tagged node is Bob's. Alice asking for a tag would
+    // need it, and is refused and told why; nothing changes.
+    let before = store.list_nodes().await.unwrap();
+    let generation = store.generation().await.unwrap();
+    let id = pending(
+        net.register(asking_for(&["tag:server"], 1, 3, None))
+            .await
+            .unwrap(),
+    );
+    let waiter = tokio::spawn({
+        let (net, id) = (net.clone(), id.clone());
+        async move { net.register(followup(1, 3, &id)).await.unwrap() }
+    });
+    tokio::task::yield_now().await;
+    let refused = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CoreError::MachineTaggedByAnother),
+        "{refused:?}"
+    );
+    assert_eq!(refusal(waiter.await.unwrap()), refused.to_string());
+    assert_eq!(store.list_nodes().await.unwrap(), before);
+    assert_eq!(store.generation().await.unwrap(), generation);
+
+    // Bob asking again renews the node he tagged, and Alice asking for
+    // tags on a machine where she has the only node tags her own.
+    let (again, _) = approve(asking_for(&["tag:server"], 1, 4, None), bob)
+        .await
+        .unwrap();
+    assert_eq!((again.id, again.user), (his.id, bob));
+    assert_eq!(again.tags, ["tag:server".to_owned()].into());
+    let (plain, _) = approve(input(2, 5, None), alice).await.unwrap();
+    let (tagged, _) = approve(asking_for(&["tag:db"], 2, 6, None), alice)
+        .await
+        .unwrap();
+    assert_eq!((tagged.id, tagged.user), (plain.id, alice));
+    assert_eq!(store.list_nodes().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;

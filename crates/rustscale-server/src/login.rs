@@ -516,7 +516,7 @@ async fn confirm(
         Err(CoreError::Plugin(PluginError::Invalid(reason))) => {
             message(StatusCode::FORBIDDEN, "Device not added", &reason)
         }
-        Err(e @ CoreError::AmbiguousMachine) => {
+        Err(e @ (CoreError::AmbiguousMachine | CoreError::MachineTaggedByAnother)) => {
             message(StatusCode::CONFLICT, "Device not added", &e.to_string())
         }
         Err(e) => {

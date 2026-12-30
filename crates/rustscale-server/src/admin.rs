@@ -579,9 +579,11 @@ async fn register_node(
             Ok(Json(node_view(&state, &serving, node, owner)))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
-        Err(e @ (CoreError::NodeKeyInUse | CoreError::AmbiguousMachine)) => {
-            Err(ApiError(StatusCode::CONFLICT, e.to_string()))
-        }
+        Err(
+            e @ (CoreError::NodeKeyInUse
+            | CoreError::AmbiguousMachine
+            | CoreError::MachineTaggedByAnother),
+        ) => Err(ApiError(StatusCode::CONFLICT, e.to_string())),
         Err(e) => Err(core_error(e)),
     }
 }

@@ -519,6 +519,7 @@ tests = [
     "rustscale-core::requested_tags_are_read_from_hostinfo_and_marked_when_not_kept_whole",
     "rustscale-core::a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part",
     "rustscale-core::asking_for_tags_a_key_already_gives_changes_nothing",
+    "rustscale-core::a_login_asking_for_tags_leaves_other_users_nodes_alone",
     "rustscale-policy::a_tag_is_given_only_by_its_owners",
 ]
 

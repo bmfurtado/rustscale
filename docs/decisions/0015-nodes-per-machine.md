@@ -20,12 +20,14 @@ Status: proposed (2026-12-29).
   one node: it cannot be claimed for another machine's node, nor for
   the node another user has on the same machine.
 - **A machine has at most one tagged node.** A tagged node belongs to
-  its tags, whoever put it there. A key or login with tags renews the
-  machine's tagged node; if there is none, it takes over the node of
-  the one user who has one there, and is refused when several users do,
-  since it cannot tell which. A user's key or login renews that user's
-  node, or takes the tagged node back if that user is the one who
-  tagged it.
+  its tags, whoever put it there. A key with tags renews the machine's
+  tagged node; if there is none, it takes over the node of the one user
+  who has one there, and is refused when several users do, since it
+  cannot tell which. A user's key or login renews that user's node, or
+  takes the tagged node back if that user is the one who tagged it. A
+  login whose client asks for tags does the same and then tags the
+  node; it is refused where another user put the machine's tagged node
+  there (see decision 0004).
 - **The stores no longer keep machine keys unique.** `Store` has
   `nodes_by_machine_key`, giving all of a machine's nodes, in place of
   `node_by_machine_key`. Which of them a registration is for is decided
