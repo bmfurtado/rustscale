@@ -8,6 +8,10 @@ use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User, UserId};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
+/// The prefix of the capabilities the server decides itself, such as
+/// file sharing. A policy's node attributes never name one.
+pub const SERVER_CAPABILITIES: &str = "https://tailscale.com/cap/";
+
 /// Lets a node send files to the other nodes of its user (Taildrop).
 pub const CAP_FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
 
@@ -175,7 +179,11 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     if config.taildrop && node.tags.is_empty() {
         capabilities.insert(CAP_FILE_SHARING.to_owned(), Vec::new());
     }
-    for attribute in attributes.get(&id).into_iter().flatten() {
+    // Capabilities in Tailscale's own namespace are for the server to
+    // give, as above. Whatever an engine answers, a policy attribute
+    // never adds one.
+    let from_policy = attributes.get(&id).into_iter().flatten();
+    for attribute in from_policy.filter(|name| !name.starts_with(SERVER_CAPABILITIES)) {
         capabilities.entry(attribute.clone()).or_default();
     }
     Ok(Some(NetMap {

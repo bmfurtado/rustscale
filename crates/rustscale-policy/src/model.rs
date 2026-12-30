@@ -416,6 +416,14 @@ impl Policy {
             }
         }
         for attr in &entry.attrs {
+            // These are the server's to give: who may send files, who is
+            // an administrator. An attribute must not hand them out past
+            // the rules the server gives them by.
+            if attr.starts_with("https://tailscale.com/cap/") {
+                return invalid(format!(
+                    "nodeAttrs: {attr:?} is a capability the server decides, not an attribute"
+                ));
+            }
             if let Some(what) = unsupported_attribute(attr) {
                 return Err(PolicyError::UnsupportedAttribute(what.to_owned()));
             }
@@ -1778,6 +1786,19 @@ mod tests {
             with(r#"{"target": ["*"], "ipPool": ["100.81.0.0/16"]}"#),
             refused("ipPool")
         );
+        // Capabilities the server decides are not attributes to hand out.
+        for name in [
+            "https://tailscale.com/cap/file-sharing",
+            "https://tailscale.com/cap/is-admin",
+        ] {
+            assert!(
+                matches!(
+                    with(&format!(r#"{{"target": ["autogroup:tagged"], "attr": ["{name}"]}}"#)),
+                    Err(PolicyError::Invalid(message)) if message.contains("the server decides")
+                ),
+                "{name}"
+            );
+        }
         // Any other name goes to the client, which knows what it means.
         let policy = with(r#"{"target": ["*"], "attr": ["drive:share", "custom:x"]}"#).unwrap();
         assert_eq!(policy.node_attrs[0].attrs, ["drive:share", "custom:x"]);

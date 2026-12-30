@@ -817,8 +817,14 @@ fn about_node_attrs(capture: &&Capture) -> bool {
     !capture.test_id.starts_with("nodeattrs-derpmap-")
 }
 
+const SERVERS_OWN: &str = "Tailscale accepts its own capability names as attributes; here the \
+                           server alone decides those, so the policy is refused";
+
 /// `nodeAttrs` captures the engine is known to answer differently.
 const NODE_ATTR_GAPS: &[(&str, &str)] = &[
+    ("nodeattrs-attr-c7-file-sharing", SERVERS_OWN),
+    ("nodeattrs-attr-c8-admin", SERVERS_OWN),
+    ("nodeattrs-attr-c9-ssh", SERVERS_OWN),
     ("nodeattrs-attr-c1-funnel", FUNNEL),
     ("nodeattrs-funnel-f1-tag", FUNNEL),
     ("nodeattrs-funnel-f2-user", FUNNEL),
