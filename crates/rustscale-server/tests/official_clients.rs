@@ -2660,3 +2660,185 @@ fn a_grant_sends_its_sources_through_the_routers_it_names() {
     bob.read_greeting(&host_ip, host.port(), Duration::from_secs(5))
         .unwrap();
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_node_sends_files_to_its_users_other_nodes_with_taildrop() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    // No policy is set, so nothing has to define the tag.
+    let tagged = server
+        .create_auth_key("alice", &["--reusable", "--tag", "tag:web"])
+        .unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    let c = TailscaleNode::start(&net, "node-c").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    let web2 = TailscaleNode::start(&net, "web2").unwrap();
+    join(&server, &a, &alice);
+    join(&server, &b, &alice);
+    join(&server, &c, &bob);
+    join(&server, &web, &tagged);
+    join(&server, &web2, &tagged);
+    for node in [&a, &b, &web, &web2] {
+        node.wait_for_peers(4, Duration::from_secs(30)).unwrap();
+    }
+
+    // Files go to the same user's nodes only, as on Tailscale.
+    assert_eq!(a.file_targets().unwrap(), ["node-b"]);
+    assert_eq!(c.file_targets().unwrap(), [""; 0]);
+    // A tagged node is nobody's own: not the user's who registered it,
+    // and not another tagged node's.
+    let refused = web.file_targets().unwrap_err().to_string();
+    assert!(refused.contains("file sharing not enabled"), "{refused}");
+    let refused = a.send_file("hello.txt", "hello", "web").unwrap_err();
+    assert!(
+        refused.to_string().contains("can't send to web"),
+        "{refused}"
+    );
+    let refused = web.send_file("hello.txt", "hello", "node-a").unwrap_err();
+    assert!(
+        refused.to_string().contains("can't send to node-a"),
+        "{refused}"
+    );
+    let refused = web.send_file("hello.txt", "hello", "web2").unwrap_err();
+    assert!(
+        refused.to_string().contains("can't send to web2"),
+        "{refused}"
+    );
+
+    a.send_file("hello.txt", "hello from node-a", "node-b")
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(b.receive_file("hello.txt").unwrap(), "hello from node-a");
+    let refused = a.send_file("hello.txt", "hello", "node-c").unwrap_err();
+    assert!(
+        refused.to_string().contains("can't send to node-c"),
+        "{refused}"
+    );
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn with_taildrop_turned_off_no_node_can_send_files() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = DerpRelay::start(&net).unwrap();
+    let config = format!("[taildrop]\nenabled = false\n{}", relay.rustscale_config());
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    let refused = a.file_targets().unwrap_err().to_string();
+    assert!(refused.contains("file sharing not enabled"), "{refused}");
+    let refused = a
+        .send_file("hello.txt", "hello", "node-b")
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("can't send to node-b"), "{refused}");
+}
+
+/// What Taildrop looks like to the clients of a server: two nodes of one
+/// user and one of another join, and each of the three reports whom it
+/// may send files to; then the first sends its user's other node a file.
+fn taildrop_as_clients_see_it(
+    net: &Network,
+    login_server: &str,
+    alice: &str,
+    bob: &str,
+) -> (Vec<Vec<String>>, String) {
+    let nodes: Vec<TailscaleNode> = ["node-a", "node-b", "node-c"]
+        .iter()
+        .map(|name| TailscaleNode::start(net, name).unwrap())
+        .collect();
+    for (node, key) in nodes.iter().zip([alice, alice, bob]) {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+    }
+    for node in &nodes {
+        node.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    }
+    let targets = nodes.iter().map(|n| n.file_targets().unwrap()).collect();
+    nodes[0].send_file("hello.txt", "hello", "node-b").unwrap();
+    (targets, nodes[1].receive_file("hello.txt").unwrap())
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn taildrop_looks_the_same_to_clients_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let ours = taildrop_as_clients_see_it(&net, &server.login_server(), &alice, &bob);
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let alice = hs
+        .create_auth_key(hs.create_user("alice").unwrap())
+        .unwrap();
+    let bob = hs.create_auth_key(hs.create_user("bob").unwrap()).unwrap();
+    let theirs = taildrop_as_clients_see_it(&net, &hs.login_server(), &alice, &bob);
+
+    assert_eq!(ours, theirs);
+    let only = |name: &str| vec![name.to_owned()];
+    assert_eq!(ours.0, [only("node-b"), only("node-a"), Vec::new()]);
+    assert_eq!(ours.1, "hello");
+}
+
+/// The account a tagged node reports for itself, and the accounts its
+/// user's laptop shows its peers under, after both join a server.
+fn accounts_with_a_tagged_node(
+    net: &Network,
+    login_server: &str,
+    user_key: &str,
+    tagged_key: &str,
+) -> ((String, String), std::collections::BTreeMap<String, String>) {
+    let laptop = TailscaleNode::start(net, "laptop").unwrap();
+    let web = TailscaleNode::start(net, "web").unwrap();
+    for (node, key) in [(&laptop, user_key), (&web, tagged_key)] {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+    }
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    (web.account().unwrap(), laptop.peer_accounts().unwrap())
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_tagged_node_is_shown_to_clients_as_a_tagged_device_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let alice = server.create_auth_key("alice", &[]).unwrap();
+    let tagged = server
+        .create_auth_key("alice", &["--tag", "tag:web"])
+        .unwrap();
+    let ours = accounts_with_a_tagged_node(&net, &server.login_server(), &alice, &tagged);
+
+    let net = Network::create().unwrap();
+    let hs = Headscale::start(&net).unwrap();
+    let user = hs.create_user("alice").unwrap();
+    let alice = hs.create_auth_key(user).unwrap();
+    let tagged = hs.create_tagged_auth_key(user, &["tag:web"]).unwrap();
+    let theirs = accounts_with_a_tagged_node(&net, &hs.login_server(), &alice, &tagged);
+
+    assert_eq!(ours, theirs);
+    // Not alice, whose key registered it.
+    let (web, as_laptop_sees) = ours;
+    assert_eq!(web.0, "tagged-devices");
+    assert_eq!(as_laptop_sees["web"], "tagged-devices");
+}
