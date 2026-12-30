@@ -149,7 +149,7 @@ timed_store! {
     create_node(node: NewNode) -> Node;
     update_node(node: Node) -> ();
     get_node(id: NodeId) -> Option<Node>;
-    node_by_machine_key(key: &MachineKey) -> Option<Node>;
+    nodes_by_machine_key(key: &MachineKey) -> Vec<Node>;
     node_by_node_key(key: &NodeKey) -> Option<Node>;
     list_nodes() -> Vec<Node>;
     delete_node(id: NodeId) -> bool;
@@ -228,7 +228,8 @@ mod tests {
         suite::names_shared_by_provider_users_are_ambiguous(&*store().0).await;
         suite::node_lifecycle(&*store().0).await;
         suite::node_fields_round_trip(&*store().0).await;
-        suite::node_creation_validates_user_and_machine_key(&*store().0).await;
+        suite::node_creation_validates_user_and_name(&*store().0).await;
+        suite::a_machine_can_hold_several_nodes(&*store().0).await;
         suite::addresses_are_unique(&*store().0).await;
         suite::given_names_are_unique(&*store().0).await;
         suite::node_ids_are_never_reused(&*store().0).await;
