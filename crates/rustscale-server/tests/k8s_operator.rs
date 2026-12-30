@@ -162,7 +162,17 @@ fn tailscales_kubernetes_operator_exposes_a_service_on_the_tailnet() {
     assert_eq!(operator["tags"], json!(["tag:k8s-operator"]), "{operator}");
     assert_eq!(operator["user"], Value::Null, "{operator}");
 
+    // The operator makes no proxy with a class it has not yet found
+    // valid, so the Service waits for that.
     cluster.apply(PROXY_CLASS).unwrap();
+    cluster
+        .kubectl(&[
+            "wait",
+            "--for=condition=ProxyClassReady",
+            "proxyclass/plain-http-relay",
+            "--timeout=120s",
+        ])
+        .unwrap();
     let version = tailscale_version();
     let image = format!("tailscale/tailscale:{version}");
     cluster.apply(&workload(&image)).unwrap();
