@@ -193,11 +193,16 @@ async fn node_key_in_use(
     Ok(holder.is_some_and(|node| &node.machine_key != machine_key))
 }
 
-async fn user_of(store: &dyn Store, node: &Node) -> CoreResult<User> {
-    store
-        .get_user(node.user)
-        .await?
-        .ok_or_else(|| PluginError::NotFound(format!("user {}", node.user.0)).into())
+/// The user `node` belongs to; `None` for a tagged node that belongs
+/// to its tags alone.
+async fn user_of(store: &dyn Store, node: &Node) -> CoreResult<Option<User>> {
+    let Some(id) = node.user else {
+        return Ok(None);
+    };
+    match store.get_user(id).await? {
+        Some(user) => Ok(Some(user)),
+        None => Err(PluginError::NotFound(format!("user {}", id.0)).into()),
+    }
 }
 
 /// What a plugin's refusal says, without the words [`PluginError`] puts
@@ -282,12 +287,15 @@ fn node_for_grant<'a>(
         .iter()
         .find(|node| node.user == grant.user)
         .copied();
+    // A tagged node nobody put there is nobody's to take back or renew
+    // by logging in.
+    let put_there_by_them = |node: &&Node| grant.user.is_some() && node.user == grant.user;
     if grant.tags.is_empty() {
-        return Ok(own.or(tagged.filter(|node| node.user == grant.user)));
+        return Ok(own.or(tagged.filter(put_there_by_them)));
     }
     if by_login {
         return match tagged {
-            Some(tagged) if tagged.user == grant.user => Ok(Some(tagged)),
+            Some(tagged) if put_there_by_them(&tagged) => Ok(Some(tagged)),
             Some(_) => Err(CoreError::MachineTaggedByAnother),
             None => Ok(own),
         };
@@ -305,7 +313,7 @@ enum Registered {
     /// A node was stored; committing makes it so.
     Node {
         node: Box<Node>,
-        user: User,
+        user: Option<User>,
         /// A known machine came back, rather than one being admitted.
         reattached: bool,
     },
@@ -345,7 +353,9 @@ pub enum Approval {
 pub enum RegisterOutcome {
     Authorized {
         node: Box<Node>,
-        user: User,
+        /// The user the node belongs to, if it has one; see
+        /// [`Node::user`].
+        user: Option<User>,
     },
     Interactive {
         url: String,
@@ -837,7 +847,10 @@ impl Tailnet {
                     key_expiry,
                 )
                 .await?;
-            let user = user_of(state, &node).await?;
+            // The approval named a user, whose node this is.
+            let user = user_of(state, &node)
+                .await?
+                .ok_or_else(|| PluginError::NotFound(format!("the user of node {}", node.id.0)))?;
             Ok((tx, node, user, done.clone(), role_changed))
         })
         .await;
@@ -871,7 +884,7 @@ impl Tailnet {
         self.announce(&node);
         let _ = done.send(Some(RegisterOutcome::Authorized {
             node: Box::new(node.clone()),
-            user: user.clone(),
+            user: Some(user.clone()),
         }));
         Ok((node, user))
     }
@@ -940,6 +953,9 @@ impl Tailnet {
         by_login: bool,
         key_expiry: Option<SystemTime>,
     ) -> CoreResult<Node> {
+        if grant.user.is_none() && grant.tags.is_empty() {
+            return Err(PluginError::Invalid("a node without tags needs a user".into()).into());
+        }
         let on_machine = store.nodes_by_machine_key(&machine_key).await?;
         let existing = node_for_grant(&on_machine, &grant, by_login)?.cloned();
         // A node key names one node. Checked here, in the transaction: a
@@ -1170,7 +1186,7 @@ impl Tailnet {
                 return Ok(None);
             }
             let nodes = tx.list_nodes().await?;
-            let owned = nodes.iter().filter(|n| n.user == id).count();
+            let owned = nodes.iter().filter(|n| n.user == Some(id)).count();
             if owned > 0 {
                 return Err(PluginError::Conflict(format!(
                     "user {} still has {owned} node(s); delete them first",
@@ -1180,7 +1196,7 @@ impl Tailnet {
             }
             let mut keys = 0;
             for key in tx.list_auth_keys().await? {
-                if key.user == id || key.created_by == Actor::User(id) {
+                if key.user == Some(id) || key.created_by == Actor::User(id) {
                     tx.delete_auth_key(key.id).await?;
                     keys += 1;
                 }

@@ -437,7 +437,14 @@ async fn register_response(
             };
             (resp, Registration::Authorized)
         }
-        RegisterOutcome::Authorized { user, .. } => {
+        // Only a tagged node has no user, and those were answered above.
+        RegisterOutcome::Authorized { user: None, .. } => {
+            tracing::error!("a node without tags was registered without a user");
+            (register_error("internal error"), Registration::Error)
+        }
+        RegisterOutcome::Authorized {
+            user: Some(user), ..
+        } => {
             let login_name = match state.tailnet.login_name(&user).await {
                 Ok(name) => name,
                 Err(e) => {
@@ -779,7 +786,7 @@ fn map_response(
     let mut user_profiles: Vec<tailcfg::UserProfile> = netmap
         .users
         .iter()
-        .filter(|u| shown().any(|n| n.tags.is_empty() && n.user == u.id))
+        .filter(|u| shown().any(|n| n.tags.is_empty() && n.user == Some(u.id)))
         .map(|u| tailcfg::UserProfile {
             id: u.id.0,
             login_name: netmap.login_names.get(&u.id).cloned().unwrap_or_default(),
@@ -856,6 +863,9 @@ fn ssh_rule(rule: &rustscale_types::SshRule, server_url: &str) -> tailcfg::SshRu
 /// below it.
 const TAGGED_DEVICES_USER_ID: u64 = 2_147_455_555;
 
+/// The login name of that account.
+pub(crate) const TAGGED_DEVICES_LOGIN: &str = "tagged-devices";
+
 /// The account tagged nodes are shown under. A tagged node belongs to its
 /// tags, not to the user who registered it, and clients must not take
 /// the two for the same owner: they let a user's own nodes do things to
@@ -863,7 +873,7 @@ const TAGGED_DEVICES_USER_ID: u64 = 2_147_455_555;
 fn tagged_devices() -> tailcfg::UserProfile {
     tailcfg::UserProfile {
         id: TAGGED_DEVICES_USER_ID,
-        login_name: "tagged-devices".into(),
+        login_name: TAGGED_DEVICES_LOGIN.into(),
         display_name: "Tagged Devices".into(),
         profile_pic_url: String::new(),
     }
@@ -1018,10 +1028,9 @@ fn ts_node(
         id: node.id.0,
         stable_id: node.id.0.to_string(),
         name: format!("{fqdn}."),
-        user: if node.tags.is_empty() {
-            node.user.0
-        } else {
-            TAGGED_DEVICES_USER_ID
+        user: match node.user {
+            Some(user) if node.tags.is_empty() => user.0,
+            _ => TAGGED_DEVICES_USER_ID,
         },
         key: node.node_key.to_string(),
         key_expiry: node.key_expiry,
