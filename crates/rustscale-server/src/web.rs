@@ -52,14 +52,13 @@ const CONSOLE_PATH: &str = "/admin";
 const LOGIN_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// How long a sign-in link from the admin socket can be used.
 pub(crate) const LINK_LIFETIME: Duration = Duration::from_secs(10 * 60);
-/// Sign-ins under way at once. Starting one takes no credential, so the
-/// number has to be bounded; the oldest make room.
 /// How many sign-ins may be under way at the provider at once. Anyone
 /// can start one without a credential, and the provider's table of
 /// logins in progress is shared with devices joining and SSH checks, so
 /// the console keeps to a small part of it: past this, a new sign-in
 /// takes the place of the oldest one still waiting.
 const MAX_LOGINS: usize = 1_000;
+/// How many sign-in links may be waiting; the oldest make room.
 const MAX_LINKS: usize = 1_000;
 /// The link's form posts nothing.
 const MAX_FORM_BYTES: usize = 1024;
