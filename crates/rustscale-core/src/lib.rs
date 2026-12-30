@@ -25,7 +25,7 @@ use rustscale_plugin_api::{
     TailnetView, Transaction,
 };
 use rustscale_types::{
-    AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, User, UserId,
+    Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
 };
 use tokio::sync::watch;
 
@@ -618,13 +618,14 @@ impl Tailnet {
             }
             Some(AuthDecision::NotHandled) | None => return Ok(Registered::NeedsLogin),
         };
-        // The policy may have changed since the credential was issued.
-        // Refusing here undoes what the provider wrote: a single-use key
-        // is not used up.
-        match self.check_tags_in(ctx, &grant.tags) {
+        // The policy, or the standing of whoever the tags come from, may
+        // have changed since the credential was issued. Refusing here
+        // undoes what the provider wrote: a single-use key is not used up.
+        let asked = StateCtx::new(ctx, state, self.plugins.policy.as_deref());
+        match asked.check_tags(grant.tags_by, &grant.tags).await {
             Ok(()) => {}
-            Err(CoreError::Plugin(PluginError::Invalid(reason))) => return refused(reason),
-            Err(e) => return Err(e),
+            Err(PluginError::Invalid(reason)) => return refused(reason),
+            Err(e) => return Err(e.into()),
         }
 
         let admitted = self
@@ -690,9 +691,10 @@ impl Tailnet {
         // In the transaction every admission runs in: a machine admitted
         // some other way since it asked has had its registration removed,
         // and none can be admitted between here and the commit below.
-        let (tx, node, user, done) = within(&ctx, async {
+        let (tx, node, user, done, role_changed) = within(&ctx, async {
             let tx = self.store().begin().await?;
             let state: &dyn Store = &*tx;
+            let mut role_changed = false;
             // Taken out first, so two completions cannot both admit a node.
             // If admitting fails the waiting client finds the registration
             // gone and is handed a new login URL.
@@ -704,6 +706,14 @@ impl Tailnet {
             let (user, key_expiry) = match approval {
                 Approval::Login(identity) => {
                     let user = state.upsert_provider_user(identity.profile).await?;
+                    // The provider's word on the role, where it has one,
+                    // replaces what was stored: in the same transaction,
+                    // so the node is never admitted under the old role.
+                    if let Some(role) = identity.role.filter(|role| *role != user.role) {
+                        state.set_user_role(user.id, role).await?;
+                        tracing::info!(user = user.id.0, from = %user.role, to = %role, "role changed at login");
+                        role_changed = true;
+                    }
                     (user.id, identity.key_expiry)
                 }
                 Approval::Admin(user) => {
@@ -726,10 +736,18 @@ impl Tailnet {
                 )
                 .await?;
             let user = user_of(state, &node).await?;
-            Ok((tx, node, user, done))
+            Ok((tx, node, user, done, role_changed))
         })
         .await?;
         commit_change(tx).await?;
+        if role_changed {
+            // The user's other nodes may now have routes approved for
+            // them. The login stands either way; a failure here leaves
+            // those routes to be approved when the nodes next report them.
+            if let Err(e) = self.approve_all_by_policy().await {
+                tracing::warn!(error = %e, "approving routes under the new role");
+            }
+        }
         self.announce(&node);
         let _ = done.send(Some(RegisterOutcome::Authorized {
             node: Box::new(node.clone()),
@@ -944,6 +962,27 @@ impl Tailnet {
         Ok(user)
     }
 
+    /// Give a user a role. Roles decide who is in the policy's role
+    /// autogroups, so nodes are told, and routes the policy approves for
+    /// the holders of a role are approved for the user's nodes. As with
+    /// any approval by the policy, losing the role withdraws none.
+    pub async fn set_user_role(&self, user: UserId, role: Role) -> CoreResult<()> {
+        let tx = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            tx.set_user_role(user, role).await?;
+            Ok(tx)
+        })
+        .await?;
+        commit_change(tx).await?;
+        // The role is set either way; a failure here leaves routes to be
+        // approved when their nodes next report them.
+        if let Err(e) = self.approve_all_by_policy().await {
+            tracing::warn!(error = %e, "approving routes under the new role");
+        }
+        self.notify_changed();
+        Ok(())
+    }
+
     /// Give a local user another name. Nodes are told: the name is what
     /// peers know the user's nodes by.
     ///
@@ -962,7 +1001,8 @@ impl Tailnet {
         Ok(user)
     }
 
-    /// Remove a user and their pre-auth keys. Returns whether the user
+    /// Remove a user, their pre-auth keys and the keys they created
+    /// for others, which carried their right to tags. Returns whether the user
     /// existed. Fails with [`PluginError::Conflict`] while the user has
     /// nodes, which have to be deleted first.
     // TODO(#53): a tagged node still belongs to a user here, so unlike
@@ -984,7 +1024,7 @@ impl Tailnet {
             }
             let mut keys = 0;
             for key in tx.list_auth_keys().await? {
-                if key.user == id {
+                if key.user == id || key.created_by == Actor::User(id) {
                     tx.delete_auth_key(key.id).await?;
                     keys += 1;
                 }
@@ -1419,7 +1459,9 @@ impl Tailnet {
             // Judged by the policy the store holds now, in the
             // transaction that writes the tags.
             self.follow_stored_policy(&ctx, &*tx).await?;
-            self.check_tags_in(&ctx, &tags)?;
+            StateCtx::new(&ctx, &*tx, self.plugins.policy.as_deref())
+                .check_tags(Actor::Admin, &tags)
+                .await?;
             if node.tags == tags {
                 return Ok(Some((None, node)));
             }
@@ -1782,17 +1824,13 @@ impl Tailnet {
         Ok(engine.check(&self.ctx(), Some(view), text)?)
     }
 
-    /// Whether the policy in force lets a node carry `tags`. Without a
-    /// policy engine nothing restricts tags.
-    pub fn check_tags(&self, tags: &BTreeSet<String>) -> CoreResult<()> {
-        self.check_tags_in(&self.ctx(), tags)
-    }
-
-    fn check_tags_in(&self, ctx: &Ctx, tags: &BTreeSet<String>) -> CoreResult<()> {
-        match &self.plugins.policy {
-            Some(engine) => Ok(engine.check_tags(ctx, tags)?),
-            None => Ok(()),
-        }
+    /// Whether the policy in force lets `by` give a node `tags`. Without
+    /// a policy engine nothing restricts tags.
+    pub async fn check_tags(&self, by: Actor, tags: &BTreeSet<String>) -> CoreResult<()> {
+        let ctx = self.ctx();
+        let store = self.store();
+        let asked = StateCtx::new(&ctx, store, self.plugins.policy.as_deref());
+        Ok(asked.check_tags(by, tags).await?)
     }
 
     /// Replaces the policy and has every connected node told what it now

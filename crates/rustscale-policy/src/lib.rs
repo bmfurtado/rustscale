@@ -15,7 +15,7 @@ mod engine;
 mod model;
 
 pub use checks::{FailedTest, TestsFailed};
-pub use compile::{Evaluation, PolicyNode, PolicyUser, Router, Tailnet};
+pub use compile::{Evaluation, PolicyNode, PolicyUser, Router, TagsRefused, Tailnet};
 pub use engine::{AclPolicyEngine, DefaultPolicy};
 pub use model::{
     Acl, Alias, AutoApprovers, AutoGroup, Destination, Grant, Owner, Policy, PolicyError,
