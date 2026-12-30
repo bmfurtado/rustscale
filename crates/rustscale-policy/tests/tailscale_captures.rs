@@ -276,11 +276,7 @@ fn tailnet<D>(capture: &Capture<D>) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeM
 /// Captures of accepted policies the engine is known to answer
 /// differently, with the reason. The tests fail if one of them starts
 /// matching, so the list cannot go stale.
-const KNOWN_GAPS: &[(&str, &str)] = &[(
-    "acl-n01",
-    "a policy with neither acls nor grants allows everything on Tailscale and nothing here \
-     (docs/decisions/0004-policy-engine.md)",
-)];
+const KNOWN_GAPS: &[(&str, &str)] = &[];
 
 /// Compares the filter of every device under every accepted policy of
 /// `category`. Returns the captures that differ.
@@ -422,26 +418,9 @@ fn grant_packet_filters_match_tailscale() {
     check_against_known_gaps(filter_failures("grant", 2000), &[]);
 }
 
-/// Grant captures whose peer lists the engine is known to answer
-/// differently.
-const GRANT_PEER_GAPS: &[(&str, &str)] = &[
-    (
-        "grant-via-internet-exit-is-source",
-        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
-    ),
-    (
-        "grant-via-router-covered",
-        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
-    ),
-];
-
-const OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE: &str = "Tailscale lists a user's own devices to \
-    each other whatever the rules say; here only a rule does \
-    (docs/decisions/0004-policy-engine.md)";
-
 #[test]
 fn grant_peer_visibility_matches_tailscale() {
-    check_against_known_gaps(peer_failures("grant", 2000), GRANT_PEER_GAPS);
+    check_against_known_gaps(peer_failures("grant", 2000), &[]);
 }
 
 #[test]
@@ -581,34 +560,6 @@ fn ssh_tests_pass_and_fail_as_on_tailscale() {
     check_against_known_gaps(test_failures::<SshDevice>("sshtest", 53), SSH_TEST_GAPS);
 }
 
-/// Route captures the engine is known to answer differently.
-const ROUTE_GAPS: &[(&str, &str)] = &[(
-    "routes-exit-offer-no-rules",
-    "a policy with neither acls nor grants allows everything on Tailscale and nothing here \
-     (docs/decisions/0004-policy-engine.md)",
-)];
-
-/// As [`ROUTE_GAPS`], for the peer lists alone.
-const ROUTE_PEER_GAPS: &[(&str, &str)] = &[
-    ROUTE_GAPS[0],
-    (
-        "routes-m1-wildcard-src-multi-range",
-        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
-    ),
-    (
-        "routes-m2-member-partial-subnet",
-        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
-    ),
-    (
-        "routes-m3-subnet-route-as-src",
-        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
-    ),
-    (
-        "routes-m6-subnet-to-subnet-multi-route",
-        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
-    ),
-];
-
 /// Peer lists left out of the comparison, as capture and device.
 /// In these captures routers that overlap the tailnet's own address
 /// range were sent every device as a peer, whatever the policy says,
@@ -651,12 +602,12 @@ const PEERS_NOT_COMPARED: &[(&str, &str)] = &[
 #[test]
 fn route_packet_filters_match_tailscale() {
     assert!(load::<CapturedDevice>("routes").len() >= 150);
-    check_against_known_gaps(filter_failures("routes", 1000), ROUTE_GAPS);
+    check_against_known_gaps(filter_failures("routes", 1000), &[]);
 }
 
 #[test]
 fn route_peer_visibility_matches_tailscale() {
-    check_against_known_gaps(peer_failures("routes", 1000), ROUTE_PEER_GAPS);
+    check_against_known_gaps(peer_failures("routes", 1000), &[]);
 }
 
 /// Captures whose routes were approved through Tailscale's API by the
@@ -720,7 +671,7 @@ fn devices_are_told_of_the_routes_tailscale_tells_them_of() {
         told >= 1000 && withheld >= 100,
         "only {told} routes told and {withheld} withheld"
     );
-    check_against_known_gaps(failures, ROUTE_GAPS);
+    check_against_known_gaps(failures, &[]);
     let (failures, told, withheld) = told_routes("acl");
     assert!(
         told >= 200 && withheld >= 10,

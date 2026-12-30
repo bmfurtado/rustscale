@@ -672,7 +672,9 @@ mod tests {
             users: &users,
             nodes: &untagged,
         };
-        assert!(peers(&engine, view, 3).is_empty());
+        // No rule reaches it any more; it is listed to alice's other
+        // device only because both are hers.
+        assert_eq!(peers(&engine, view, 3), [1]);
 
         // A user is renamed, so the policy's name no longer matches.
         let view = TailnetView {

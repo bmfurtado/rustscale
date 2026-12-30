@@ -2,7 +2,9 @@
 
 Status: proposed (2026-12-21). The maintainer agreed on 2026-12-24 to the
 vendored captures, the policy in the store, the configurable default and
-refusing policies that cannot be enforced in full.
+refusing policies that cannot be enforced in full, and on 2026-12-30 to
+Tailscale's reading of a policy with neither `acls` nor `grants` and to
+listing a user's own devices to each other.
 
 ## Decision
 
@@ -18,10 +20,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   test: the filter must match rule for rule, the peer list must match, and
   a rejected policy must be rejected with Tailscale's message. Captures
   that do not match are listed by name with a reason in `KNOWN_GAPS`, and
-  the test fails when a listed one starts matching. Of the 231 ACL
-  captures one is listed: a policy with neither `acls` nor `grants`, which
-  Tailscale reads as allowing everything and rustscale as allowing
-  nothing (see below).
+  the test fails when a listed one starts matching. All 231 ACL captures
+  match.
 - **Reduced, compressed fixtures.** The original ACL captures are 46 MB
   because they hold whole netmaps. `cargo xtask import-captures` keeps the
   policy, the answer, the tailnet, each filter and each peer list, one
@@ -43,7 +43,13 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   does; with `deny-all` nodes reach nothing and see no peers until a
   policy is set. The option only fills the gap before the first policy.
   Once a policy is set, only what it accepts is allowed, whatever the
-  option says; a policy without `acls` allows nothing.
+  option says. A policy with neither `acls` nor `grants` stands for
+  Tailscale's default rule, everything in the tailnet may reach
+  everything, as on Tailscale and Headscale (maintainer, 2026-12-30);
+  with either section present, even empty, only what it lists is allowed.
+  A policy stored by an earlier version without both sections allowed
+  nothing and allows everything after the upgrade: add `"acls": []` to
+  keep it closed.
 - **A policy that cannot be enforced in full is refused.** The engine
   handles `acls`, `grants`, `groups`, `hosts`, `tagOwners`, `tests`,
   `ssh` (see `0010-tailscale-ssh.md`), `nodeAttrs` and
@@ -116,13 +122,14 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   sources are written, what subnet routers and exit nodes receive and who
   is told about whom follow Headscale's `hscontrol/policy/v2`, which
   worked them out. The files that do say so in their header.
-- **A user's own devices see each other only where a rule links them.**
-  Tailscale lists them as peers whatever the rules say, so that a client
-  can send a file to the user's other device. rustscale does not, because
-  the note above promises that only what a policy accepts is allowed, and
-  an operator may keep the devices of a shared account apart. Whether to
-  follow Tailscale here is open with the maintainer. Two grant captures
-  depend on it and are listed as known gaps.
+- **A user's own devices are listed to each other whatever the rules
+  say**, as on Tailscale, so that a client can send a file to the user's
+  other device (maintainer, 2026-12-30). Being listed opens nothing: what
+  they may send each other is still only what the policy accepts. Tagged
+  devices belong to their tags and are not part of this. An operator who
+  wants the devices of a shared account kept from seeing each other tags
+  them. With no policy set and `[policy] default = "deny-all"` nobody is
+  listed to anybody, own devices included.
 - **Peer lists are not always mutual.** Normally two devices see each
   other when either may send to the other. Tailscale also tells a device
   about some that are not told about it, for example the devices of a
