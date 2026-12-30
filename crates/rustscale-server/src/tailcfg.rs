@@ -139,6 +139,31 @@ pub struct MapResponse {
     pub control_time: Option<SystemTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debug: Option<Debug>,
+    /// A request for the client to call the server back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ping_request: Option<PingRequest>,
+}
+
+/// `tailcfg.PingRequest`, without the fields for pinging a peer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PingRequest {
+    #[serde(rename = "URL")]
+    pub url: String,
+    #[serde(rename = "URLIsNoise", skip_serializing_if = "std::ops::Not::not")]
+    pub url_is_noise: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub log: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub types: String,
+    /// The request of a `c2n` ping. Go writes a byte slice as base64.
+    #[serde(serialize_with = "base64_out", skip_serializing_if = "Vec::is_empty")]
+    pub payload: Vec<u8>,
+}
+
+fn base64_out<S: serde::Serializer>(bytes: &[u8], out: S) -> Result<S::Ok, S::Error> {
+    use base64::Engine;
+    out.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// `tailcfg.PeerChange`: the fields of one peer that changed. A field
