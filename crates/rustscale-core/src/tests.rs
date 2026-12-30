@@ -3490,6 +3490,209 @@ async fn a_shared_subnet_is_served_by_one_connected_router_at_a_time() {
     drop(first_online);
 }
 
+/// Runs a round of probes that only the routers in `answering` answer.
+async fn probe(net: &Tailnet, answering: &[&Node]) {
+    let sent = Mutex::new(Vec::new());
+    let round = net.probe_routers(Duration::from_secs(5), |node, id| {
+        sent.lock().unwrap().push((node, id.to_owned()));
+        true
+    });
+    let answers = async {
+        // Once the round has told every router.
+        tokio::task::yield_now().await;
+        for (node, id) in sent.lock().unwrap().drain(..) {
+            if let Some(router) = answering.iter().find(|n| n.id == node) {
+                assert!(net.probe_answered(&id, &router.machine_key));
+            }
+        }
+    };
+    let (round, ()) = tokio::join!(round, answers);
+    round.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_subnet_moves_off_a_connected_router_that_stops_answering() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let client = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    let subnet = nets(&["10.2.0.0/16"]);
+    for router in [first.id, second.id] {
+        advertise(&net, router, &["10.2.0.0/16"]).await;
+        net.set_approved_routes(router, &subnet).await.unwrap();
+    }
+    let seen = async || {
+        (
+            routes_seen(&net, client.id, first.id).await,
+            routes_seen(&net, client.id, second.id).await,
+        )
+    };
+    let _first_online = net.connect(first.id);
+    let second_online = net.connect(second.id);
+    let _client_online = net.connect(client.id);
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+
+    // A router is not judged by the first probe of its connection.
+    probe(&net, &[]).await;
+    assert!(net.unhealthy_routers().is_empty());
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+
+    // Both answer: nothing changes and nobody is woken.
+    let mut changes = net.subscribe();
+    changes.borrow_and_update();
+    probe(&net, &[&first, &second]).await;
+    assert!(!changes.has_changed().unwrap());
+
+    // The serving router stays connected but stops answering: the
+    // subnet moves to the other, and every stream is woken.
+    probe(&net, &[&second]).await;
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([first.id]));
+    assert!(changes.has_changed().unwrap());
+    assert!(net.is_online(first.id));
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+    // It does not stand by for the subnet either.
+    assert_eq!(routes_seen(&net, first.id, second.id).await, subnet);
+
+    // It answers again: it stands by, and the subnet stays where it is.
+    probe(&net, &[&first, &second]).await;
+    assert!(net.unhealthy_routers().is_empty());
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+
+    // A connected router that cannot even be told of its probe, because
+    // it stopped reading its map stream, counts as not answering.
+    let told = Mutex::new(Vec::new());
+    let round = net.probe_routers(Duration::from_secs(5), |node, id| {
+        told.lock().unwrap().push(id.to_owned());
+        node != second.id
+    });
+    let answers = async {
+        tokio::task::yield_now().await;
+        assert!(net.probe_answered(&told.lock().unwrap()[0], &first.machine_key));
+    };
+    let (round, ()) = tokio::join!(round, answers);
+    round.unwrap();
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+    probe(&net, &[&second]).await;
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+    probe(&net, &[&first, &second]).await;
+
+    // Neither answers: nobody serves the subnet.
+    probe(&net, &[]).await;
+    assert_eq!(seen().await, (vec![], vec![]));
+    // The first to answer again takes it.
+    probe(&net, &[&first]).await;
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([second.id]));
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+
+    // A router left alone with the subnet while the other is marked is
+    // still probed, and loses the subnet too when it stops answering.
+    probe(&net, &[]).await;
+    assert_eq!(seen().await, (vec![], vec![]));
+
+    // Connecting anew clears the mark: the router has shown it is alive.
+    drop(second_online);
+    let _second_online = net.connect(second.id);
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([first.id]));
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_routers_sharing_a_subnet_are_probed() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let alone = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    let exit = authorized(net.register(input(4, 4, Some("good"))).await.unwrap());
+    let offline = authorized(net.register(input(5, 5, Some("good"))).await.unwrap());
+    for (router, routes) in [
+        (first.id, vec!["10.2.0.0/16", "10.3.0.0/16"]),
+        (second.id, vec!["10.2.0.0/16"]),
+        (alone.id, vec!["10.4.0.0/16"]),
+        (exit.id, vec!["0.0.0.0/0", "::/0"]),
+        (offline.id, vec!["10.2.0.0/16", "10.4.0.0/16"]),
+    ] {
+        advertise(&net, router, &routes).await;
+        net.set_approved_routes(router, &nets(&routes))
+            .await
+            .unwrap();
+    }
+    let _online: Vec<Connection> = [first.id, second.id, alone.id, exit.id]
+        .into_iter()
+        .map(|node| net.connect(node))
+        .collect();
+
+    let probed = Mutex::new(BTreeSet::new());
+    for _ in 0..2 {
+        probed.lock().unwrap().clear();
+        net.probe_routers(Duration::from_secs(5), |node, _| {
+            probed.lock().unwrap().insert(node);
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *probed.lock().unwrap(),
+            BTreeSet::from([first.id, second.id])
+        );
+    }
+    // Nobody answered the second round. A router that does not answer
+    // loses every subnet it shares and those it has alone.
+    assert_eq!(
+        net.unhealthy_routers(),
+        BTreeSet::from([first.id, second.id])
+    );
+    assert_eq!(
+        net.serving_routes().await.unwrap(),
+        BTreeMap::from([
+            (alone.id, nets(&["10.4.0.0/16"])),
+            (exit.id, nets(&["0.0.0.0/0", "::/0"])),
+        ])
+    );
+
+    // A marked router that gives up its subnets is forgotten.
+    net.set_approved_routes(second.id, &[]).await.unwrap();
+    probe(&net, &[]).await;
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([first.id]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_is_answered_only_by_the_machine_it_was_sent_to() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let subnet = nets(&["10.2.0.0/16"]);
+    for router in [first.id, second.id] {
+        advertise(&net, router, &["10.2.0.0/16"]).await;
+        net.set_approved_routes(router, &subnet).await.unwrap();
+    }
+    let _first_online = net.connect(first.id);
+    let _second_online = net.connect(second.id);
+    probe(&net, &[&first, &second]).await;
+
+    // The second router answers its own probe and the first one's.
+    let sent = Mutex::new(Vec::new());
+    let round = net.probe_routers(Duration::from_secs(5), |_, id| {
+        sent.lock().unwrap().push(id.to_owned());
+        true
+    });
+    let answers = async {
+        tokio::task::yield_now().await;
+        let answered: Vec<bool> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|id| net.probe_answered(id, &second.machine_key))
+            .collect();
+        assert_eq!(answered, [false, true]);
+    };
+    let (round, ()) = tokio::join!(round, answers);
+    round.unwrap();
+    assert_eq!(net.unhealthy_routers(), BTreeSet::from([first.id]));
+    // An answer that comes after the round is over counts for nothing.
+    let late = sent.into_inner().unwrap();
+    assert!(!net.probe_answered(&late[0], &first.machine_key));
+}
+
 #[tokio::test]
 async fn every_stream_is_woken_when_a_subnet_moves_to_another_router() {
     let (net, _) = tailnet_with_user(Grant::user).await;
