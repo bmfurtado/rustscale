@@ -3318,3 +3318,49 @@ async fn tagging_a_node_leaves_its_key_expiry_alone() {
     let tagged = net.set_node_tags(node.id, web).await.unwrap().unwrap();
     assert_eq!(tagged.key_expiry, expiry);
 }
+
+#[tokio::test]
+async fn tagging_a_node_approves_its_routes_anew() {
+    for store in both_stores() {
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(Arc::clone(&store));
+        plugins.auth.push(Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        }));
+        plugins.policy = Some(Arc::new(RouteApprover::default()));
+        let net = Tailnet::new(plugins);
+        let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        advertise(&net, node.id, &["10.1.0.0/16", "192.168.0.0/24"]).await;
+        // The policy approves nothing for an untagged node; an
+        // administrator approves one route by hand.
+        net.set_approved_routes(node.id, &nets(&["192.168.0.0/24"]))
+            .await
+            .unwrap();
+        let tags = |name: &str| -> BTreeSet<String> { [name.to_owned()].into() };
+
+        // Tagged, the node is another the policy has to judge: it keeps
+        // no approval from before and gets those the policy gives its
+        // tags.
+        let tagged = net
+            .set_node_tags(node.id, tags("tag:router"))
+            .await
+            .unwrap();
+        assert_eq!(tagged.unwrap().approved_routes, nets(&["10.1.0.0/16"]));
+        let stored = store.get_node(node.id).await.unwrap().unwrap();
+        assert_eq!(stored.approved_routes, nets(&["10.1.0.0/16"]));
+
+        // The same tags again change nothing, also not what was
+        // approved by hand since.
+        net.set_approved_routes(node.id, &nets(&["10.1.0.0/16", "192.168.0.0/24"]))
+            .await
+            .unwrap();
+        let same = net
+            .set_node_tags(node.id, tags("tag:router"))
+            .await
+            .unwrap();
+        assert_eq!(same.unwrap().approved_routes.len(), 2);
+        let other = net.set_node_tags(node.id, tags("tag:edge")).await.unwrap();
+        assert_eq!(other.unwrap().approved_routes, nets(&["10.1.0.0/16"]));
+    }
+}

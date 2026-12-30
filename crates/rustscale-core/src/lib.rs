@@ -1320,7 +1320,9 @@ impl Tailnet {
     ///
     /// The tags last until someone logs in on the node again: a login
     /// carries its own tags, or none, and those replace these. The
-    /// node's key expiry is left as it is.
+    /// node's key expiry is left as it is. Its approved routes are not:
+    /// as at a login that changes its tags, it keeps only those the
+    /// policy approves for the tags it now has.
     ///
     /// Fails with [`PluginError::Invalid`] if `tags` is empty, since
     /// tags are not taken off a node this way; if one of them is not of
@@ -1356,6 +1358,11 @@ impl Tailnet {
                 return Ok(Some((None, node)));
             }
             node.tags = tags;
+            // As at a login that changes them: routes were approved for
+            // the node as it was, and under other tags it starts with
+            // those the policy approves for it now.
+            node.approved_routes.clear();
+            self.approve_by_policy(&ctx, &*tx, &mut node).await?;
             tx.update_node(node.clone()).await?;
             Ok(Some((Some(tx), node)))
         })
