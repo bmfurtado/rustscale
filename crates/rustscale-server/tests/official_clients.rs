@@ -4896,8 +4896,17 @@ fn taildrive_as_clients_see_it(
     // Bob's device has no `drive:share` attribute: its client refuses
     // to share a folder at all.
     let shared = guest.share_folder("mine", "/srv/mine", "note.txt", "bobs");
-    let came_to = if shared.is_ok() { "shared" } else { "refused" };
-    seen.insert("bob shares a folder".to_owned(), came_to.to_owned());
+    // In the client's own words, which name the missing attribute.
+    const NOT_ENABLED: &str =
+        "taildrive sharing not enabled, please add the attribute \"drive:share\"";
+    let came_to = match shared {
+        Ok(()) => "shared".to_owned(),
+        Err(e) if format!("{e:#}").contains(NOT_ENABLED) => {
+            "refused for want of drive:share".to_owned()
+        }
+        Err(e) => format!("{e:#}"),
+    };
+    seen.insert("bob shares a folder".to_owned(), came_to);
     seen
 }
 
@@ -4940,7 +4949,7 @@ fn folders_shared_with_taildrive_are_read_and_written_as_the_policy_grants() {
         ("bob writes a file", "403"),
         ("bob reads what was written", "404"),
         ("bob reads a share not given", "404"),
-        ("bob shares a folder", "refused"),
+        ("bob shares a folder", "refused for want of drive:share"),
     ];
     let expected = expected
         .iter()
