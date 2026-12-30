@@ -111,7 +111,11 @@ impl Server {
         let store = &self.tailnet.plugins().store;
         let user = match store.user_by_name("alice").await.unwrap() {
             Some(user) => user,
-            None => self.tailnet.create_user("alice").await.unwrap(),
+            None => self
+                .tailnet
+                .create_user("alice", Default::default())
+                .await
+                .unwrap(),
         };
         let (auth_key, _) =
             rustscale_auth_preauth::create_key(&**store, user.id, Default::default())

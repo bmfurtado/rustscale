@@ -1,8 +1,9 @@
 name: Package
 
-# Builds the container image and the release archives, and checks that the
-# image works. A version tag (`v1.2.3`) also publishes them: the archives
-# as a GitHub release, the image to this repository's container registry.
+# Builds the container image, the release archives and the Debian packages,
+# and checks that the image and the package work. A version tag (`v1.2.3`)
+# also publishes them: the archives and packages as a GitHub release, the
+# image to this repository's container registry.
 # Nothing here names the repository or its owner, so a renamed or moved
 # repository publishes under its new name without changes.
 
@@ -19,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    name: image and archive (linux/${{ matrix.arch }})
+    name: image, archive and package (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -60,8 +61,23 @@ jobs:
           docker build \
             --build-arg RUST_VERSION=${{ steps.version.outputs.rust }} \
             --target binary --output type=local,dest=out .
-          file out/rustscale | tee /dev/stderr | grep -q 'static'
+          kind=$(file out/rustscale)
+          echo "$kind"
+          grep -q static <<<"$kind"
           test "$(out/rustscale --version)" = "rustscale ${{ steps.version.outputs.version }}"
+      - name: Build the Debian package
+        run: |
+          packaging/deb/build.sh out/rustscale \
+            ${{ steps.version.outputs.version }} ${{ matrix.arch }} dist
+      - name: Check that the package works under systemd
+        run: |
+          # The same build under a higher version and with a changed
+          # example config, to upgrade to.
+          { cat config-example.toml; echo "# changed"; } > changed-config.toml
+          packaging/deb/build.sh out/rustscale \
+            ${{ steps.version.outputs.version }}+upgrade ${{ matrix.arch }} upgrade \
+            changed-config.toml
+          sudo packaging/deb/test-install.sh dist/rustscale_*.deb upgrade/rustscale_*.deb
       - name: Pack the archive
         run: |
           dir=rustscale-${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}
@@ -73,7 +89,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.arch }}
-          path: dist/rustscale-*.tar.gz
+          path: |
+            dist/rustscale-*.tar.gz
+            dist/rustscale_*.deb
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
@@ -128,10 +146,12 @@ jobs:
           merge-multiple: true
       - name: Checksums
         working-directory: dist
-        run: sha256sum rustscale-*.tar.gz | tee SHA256SUMS
+        run: sha256sum rustscale-*.tar.gz rustscale_*.deb | tee SHA256SUMS
       - uses: actions/attest-build-provenance@v4
         with:
-          subject-path: dist/rustscale-*.tar.gz
+          subject-path: |
+            dist/rustscale-*.tar.gz
+            dist/rustscale_*.deb
       - name: Join the two images under the release's tags
         run: |
           version=${GITHUB_REF_NAME#v}
@@ -160,4 +180,4 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes "${flags[@]}" \
-            dist/rustscale-*.tar.gz dist/SHA256SUMS
+            dist/rustscale-*.tar.gz dist/rustscale_*.deb dist/SHA256SUMS

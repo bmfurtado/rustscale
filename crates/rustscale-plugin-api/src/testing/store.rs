@@ -10,7 +10,7 @@ use rustscale_types::{
     UserProfile,
 };
 
-use crate::{NewAuthKey, NewNode, PluginError, Store};
+use crate::{LocalProfile, NewAuthKey, NewNode, PluginError, Store};
 
 /// A node for `user` whose keys are all `byte`.
 pub fn new_node(user: UserId, byte: u8) -> NewNode {
@@ -29,6 +29,7 @@ pub fn new_node(user: UserId, byte: u8) -> NewNode {
         ephemeral: false,
         created_at: SystemTime::UNIX_EPOCH,
         key_expiry: None,
+        approved_routes: Vec::new(),
     }
 }
 
@@ -59,6 +60,61 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     assert_eq!(store.get_user(alice.id).await.unwrap(), Some(alice.clone()));
     assert_eq!(store.get_user(UserId(99)).await.unwrap(), None);
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
+}
+
+pub async fn local_users_are_given_a_profile(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let carol = store
+        .upsert_provider_user(profile("sub-1", "carol"))
+        .await
+        .unwrap();
+    let full = LocalProfile {
+        display_name: Some("Alice Example".into()),
+        profile_pic_url: Some("https://example.com/alice.png".into()),
+    };
+    let described = store
+        .set_user_profile(alice.id, full.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        described,
+        User {
+            display_name: full.display_name.clone(),
+            profile_pic_url: full.profile_pic_url.clone(),
+            ..alice.clone()
+        }
+    );
+    assert_eq!(store.get_user(alice.id).await.unwrap(), Some(described));
+    // The whole profile is replaced: what is left out is gone.
+    let partial = LocalProfile {
+        display_name: Some("Al".into()),
+        ..LocalProfile::default()
+    };
+    let replaced = store.set_user_profile(alice.id, partial).await.unwrap();
+    assert_eq!(
+        replaced,
+        User {
+            display_name: Some("Al".into()),
+            ..alice.clone()
+        }
+    );
+    // Two local users may be described alike.
+    store.set_user_profile(bob.id, full.clone()).await.unwrap();
+    store
+        .set_user_profile(alice.id, full.clone())
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        store.set_user_profile(carol.id, full.clone()).await,
+        Err(PluginError::Invalid(_))
+    ));
+    assert_eq!(store.get_user(carol.id).await.unwrap(), Some(carol));
+    assert!(matches!(
+        store.set_user_profile(UserId(99), full).await,
+        Err(PluginError::NotFound(_))
+    ));
 }
 
 pub async fn users_are_renamed_and_deleted(store: &dyn Store) {
@@ -342,8 +398,15 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
         ephemeral: true,
         created_at,
         key_expiry: Some(created_at + Duration::from_secs(86_400)),
+        approved_routes: vec![
+            "0.0.0.0/0".parse().unwrap(),
+            "10.1.0.0/16".parse().unwrap(),
+            "::/0".parse().unwrap(),
+            "fd00:1::/64".parse().unwrap(),
+        ],
     };
     let node = store.create_node(full.clone()).await.unwrap();
+    assert_eq!(node.approved_routes, full.approved_routes);
     assert_eq!(node.disco_key, full.disco_key);
     assert_eq!(node.tags, full.tags);
     assert_eq!(node.endpoints, full.endpoints);
@@ -363,8 +426,17 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     cleared.hostinfo = None;
     cleared.ephemeral = false;
     cleared.key_expiry = None;
+    cleared.approved_routes.clear();
     store.update_node(cleared.clone()).await.unwrap();
-    assert_eq!(store.get_node(cleared.id).await.unwrap(), Some(cleared));
+    assert_eq!(
+        store.get_node(cleared.id).await.unwrap(),
+        Some(cleared.clone())
+    );
+
+    let mut approved = cleared;
+    approved.approved_routes = vec!["192.168.7.0/24".parse().unwrap()];
+    store.update_node(approved.clone()).await.unwrap();
+    assert_eq!(store.get_node(approved.id).await.unwrap(), Some(approved));
 }
 
 pub async fn node_creation_validates_user_and_machine_key(store: &dyn Store) {

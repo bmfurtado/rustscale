@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = purge ]; then
+    # What `systemctl enable` made. The unit is gone by now, so systemctl
+    # can no longer be asked to undo it.
+    rm -f /etc/systemd/system/multi-user.target.wants/rustscale.service
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
+
+# /var/lib/rustscale is left alone even on purge: it holds the database and
+# the server's Noise key, which nothing can bring back.

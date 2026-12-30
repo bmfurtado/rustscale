@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use ipnet::IpNet;
-use rustscale_policy::{Policy, PolicyNode, PolicyUser, Tailnet};
+use rustscale_policy::{Policy, PolicyNode, PolicyUser, Router, Tailnet};
 use rustscale_types::{CapMap, FilterRule};
 use serde::Deserialize;
 
@@ -26,6 +26,15 @@ struct Capture {
     users: Vec<CapturedUser>,
     nodes: BTreeMap<String, CapturedNode>,
     devices: BTreeMap<String, CapturedDevice>,
+    /// The `tests` entries Tailscale found failing.
+    #[serde(default)]
+    failures: Vec<CapturedFailure>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CapturedFailure {
+    user: String,
+    errors: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +63,16 @@ struct CapturedDevice {
     packet_filter_rules: Vec<WireRule>,
     /// Names of the devices in this device's netmap.
     peers: BTreeSet<String>,
+    /// By peer, the routes this device was told the peer serves.
+    peer_routes: BTreeMap<String, CapturedRoutes>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CapturedRoutes {
+    /// What the peer's `AllowedIPs` held beyond its addresses.
+    allowed: BTreeSet<IpNet>,
+    /// The subnet routes the peer was serving at all.
+    primary: BTreeSet<IpNet>,
 }
 
 /// A filter rule as Tailscale serialises it.
@@ -310,6 +329,9 @@ fn peer_failures(category: &str, at_least: usize) -> BTreeMap<String, String> {
             nodes: &nodes,
         });
         for (name, device) in &capture.devices {
+            if PEERS_NOT_COMPARED.contains(&(capture.test_id.as_str(), name.as_str())) {
+                continue;
+            }
             let visible: BTreeSet<u64> = evaluation.peers(ids[name]).collect();
             let got: BTreeSet<String> = ids
                 .iter()
@@ -408,6 +430,348 @@ fn grant_peer_visibility_matches_tailscale() {
 #[test]
 fn grant_policies_tailscale_rejects_are_rejected_with_its_message() {
     check_against_known_gaps(refusal_failures("grant", 40), &[]);
+}
+
+/// Policy-test captures the engine is known to answer differently.
+const POLICY_TEST_GAPS: &[(&str, &str)] = &[(
+    "policytest-report-both-blocks",
+    "the ssh and sshTests sections are refused as unsupported",
+)];
+
+/// Every policy with a `tests` section must be accepted exactly when
+/// Tailscale accepted it, and a refusal must name the same entries with
+/// the same words.
+#[test]
+fn policy_tests_pass_and_fail_as_on_tailscale() {
+    let captures = load("policytest");
+    assert!(captures.len() >= 72);
+    let mut failures = BTreeMap::new();
+    for capture in &captures {
+        let want: Vec<(String, Vec<String>)> = capture
+            .failures
+            .iter()
+            .map(|failure| {
+                let errors = failure
+                    .errors
+                    .iter()
+                    .map(|error| {
+                        error
+                            .strip_prefix("[acl test error]: ")
+                            .unwrap_or(error)
+                            .to_owned()
+                    })
+                    .collect();
+                (failure.user.clone(), errors)
+            })
+            .collect();
+        assert_eq!(
+            capture.accepted,
+            want.is_empty(),
+            "{}: a refusal lists what failed",
+            capture.test_id
+        );
+        let policy = match Policy::parse(&capture.policy) {
+            Ok(policy) => policy,
+            Err(e) => {
+                failures.insert(capture.test_id.clone(), format!("rejected: {e}"));
+                continue;
+            }
+        };
+        let (users, nodes, _) = tailnet(capture);
+        let got = match policy.run_tests(Tailnet {
+            users: &users,
+            nodes: &nodes,
+        }) {
+            Ok(()) => Vec::new(),
+            Err(failed) => {
+                assert!(failed.to_string().starts_with("test(s) failed"));
+                assert_eq!(capture.error.as_deref(), Some("test(s) failed"));
+                failed
+                    .0
+                    .into_iter()
+                    .map(|test| (test.src, test.errors))
+                    .collect()
+            }
+        };
+        if got != want {
+            failures.insert(
+                capture.test_id.clone(),
+                format!("\n  tailscale: {want:?}\n  engine:    {got:?}"),
+            );
+        }
+    }
+    check_against_known_gaps(failures, POLICY_TEST_GAPS);
+}
+
+/// Route captures the engine is known to answer differently.
+const ROUTE_GAPS: &[(&str, &str)] = &[(
+    "routes-exit-offer-no-rules",
+    "a policy with neither acls nor grants allows everything on Tailscale and nothing here \
+     (docs/decisions/0004-policy-engine.md)",
+)];
+
+/// As [`ROUTE_GAPS`], for the peer lists alone.
+const ROUTE_PEER_GAPS: &[(&str, &str)] = &[
+    ROUTE_GAPS[0],
+    (
+        "routes-m1-wildcard-src-multi-range",
+        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
+    ),
+    (
+        "routes-m2-member-partial-subnet",
+        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
+    ),
+    (
+        "routes-m3-subnet-route-as-src",
+        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
+    ),
+    (
+        "routes-m6-subnet-to-subnet-multi-route",
+        OWN_DEVICES_ARE_NOT_LISTED_WITHOUT_A_RULE,
+    ),
+];
+
+/// Peer lists left out of the comparison, as capture and device.
+/// In these captures routers that overlap the tailnet's own address
+/// range were sent every device as a peer, whatever the policy says,
+/// which Tailscale's answer elsewhere contradicts. Headscale leaves the
+/// same ones out of its own comparison for that reason.
+const PEERS_NOT_COMPARED: &[(&str, &str)] = &[
+    ("routes-t1-auto-v4-default", "ovl-r-ctrl"),
+    ("routes-t1-auto-v4-default", "ovl-r-host4"),
+    ("routes-t1-auto-v4-default", "ovl-r-host6"),
+    ("routes-t1-auto-v4-default", "ovl-r-mapped"),
+    ("routes-t1-auto-v4-default", "ovl-r-narrow"),
+    ("routes-t1-auto-v4-default", "ovl-r-via"),
+    ("routes-t1-auto-v4-default", "ovl-r-wide-in"),
+    ("routes-t2-auto-v6-default", "ovl-r-ctrl"),
+    ("routes-t2-auto-v6-default", "ovl-r-host4"),
+    ("routes-t2-auto-v6-default", "ovl-r-host6"),
+    ("routes-t2-auto-v6-default", "ovl-r-mapped"),
+    ("routes-t2-auto-v6-default", "ovl-r-narrow"),
+    ("routes-t2-auto-v6-default", "ovl-r-via"),
+    ("routes-t3-auto-narrow-keys", "ovl-r-ctrl"),
+    ("routes-t3-auto-narrow-keys", "ovl-r-host4"),
+    ("routes-t3-auto-narrow-keys", "ovl-r-host6"),
+    ("routes-t3-auto-narrow-keys", "ovl-r-mapped"),
+    ("routes-t3-auto-narrow-keys", "ovl-r-narrow"),
+    ("routes-t3-auto-narrow-keys", "ovl-r-via"),
+    ("routes-t4-admin", "ovl-r-ctrl"),
+    ("routes-t4-admin", "ovl-r-host4"),
+    ("routes-t4-admin", "ovl-r-host6"),
+    ("routes-t4-admin", "ovl-r-mapped"),
+    ("routes-t4-admin", "ovl-r-narrow"),
+    ("routes-t4-admin", "ovl-r-via"),
+    ("routes-t5-oauth-routes-scope", "ovl-r-ctrl"),
+    ("routes-t5-oauth-routes-scope", "ovl-r-host4"),
+    ("routes-t5-oauth-routes-scope", "ovl-r-host6"),
+    ("routes-t5-oauth-routes-scope", "ovl-r-mapped"),
+    ("routes-t5-oauth-routes-scope", "ovl-r-narrow"),
+    ("routes-t5-oauth-routes-scope", "ovl-r-via"),
+];
+
+#[test]
+fn route_packet_filters_match_tailscale() {
+    assert!(load("routes").len() >= 150);
+    check_against_known_gaps(filter_failures("routes", 1000), ROUTE_GAPS);
+}
+
+#[test]
+fn route_peer_visibility_matches_tailscale() {
+    check_against_known_gaps(peer_failures("routes", 1000), ROUTE_PEER_GAPS);
+}
+
+/// Captures whose routes were approved through Tailscale's API by the
+/// capture tool, not by `autoApprovers`; they say nothing about it.
+const APPROVED_BY_HAND: &[&str] = &[
+    "routes-t4-admin",
+    "routes-t5-oauth-routes-scope",
+    "routes-tailnet-range-route",
+];
+
+/// Every advertised route is approved by `autoApprovers` exactly when
+/// Tailscale was serving it.
+#[test]
+fn routes_are_auto_approved_as_by_tailscale() {
+    let mut failures: BTreeMap<String, String> = BTreeMap::new();
+    let (mut approved, mut refused) = (0, 0);
+    for capture in load("routes").iter().filter(|c| c.accepted) {
+        if APPROVED_BY_HAND.contains(&capture.test_id.as_str()) {
+            continue;
+        }
+        let policy = Policy::parse(&capture.policy).expect("an accepted policy");
+        let (users, nodes, ids) = tailnet(capture);
+        let tailnet = Tailnet {
+            users: &users,
+            nodes: &nodes,
+        };
+        for (name, captured) in &capture.nodes {
+            let node = nodes.iter().find(|n| n.id == ids[name]).expect("listed");
+            for route in &captured.routable_ips {
+                let want = captured.approved_routes.contains(route);
+                let got = policy.auto_approves(tailnet, node, *route);
+                match want {
+                    true => approved += 1,
+                    false => refused += 1,
+                }
+                if want != got {
+                    failures
+                        .entry(capture.test_id.clone())
+                        .or_insert_with(|| format!("{name} {route}: want {want}, got {got}"));
+                }
+            }
+        }
+    }
+    assert!(
+        approved >= 300 && refused >= 50,
+        "only {approved} approved and {refused} refused routes compared"
+    );
+    check_against_known_gaps(failures, &[]);
+}
+
+/// Each device is told of a peer's routes exactly as by Tailscale: of
+/// the subnet routes the peer was serving and the exit routes approved
+/// for it, those the policy lets the device use.
+#[test]
+fn devices_are_told_of_the_routes_tailscale_tells_them_of() {
+    let (failures, told, withheld) = told_routes("routes");
+    assert!(
+        told >= 1000 && withheld >= 100,
+        "only {told} routes told and {withheld} withheld"
+    );
+    check_against_known_gaps(failures, ROUTE_GAPS);
+    let (failures, told, withheld) = told_routes("acl");
+    assert!(
+        told >= 200 && withheld >= 10,
+        "only {told} routes told and {withheld} withheld"
+    );
+    check_against_known_gaps(failures, &[]);
+}
+
+/// Compares, for every accepted capture of `category`, the routes each
+/// device is told each peer carries with those in the peer's
+/// `AllowedIPs` as Tailscale sent it. Gives the first difference of
+/// each capture that has one, and how many routes were told and how
+/// many a router had that a device was not told of.
+fn told_routes(category: &str) -> (BTreeMap<String, String>, usize, usize) {
+    let mut failures: BTreeMap<String, String> = BTreeMap::new();
+    let (mut told, mut withheld) = (0, 0);
+    for capture in load(category).iter().filter(|c| c.accepted) {
+        let policy = Policy::parse(&capture.policy).expect("an accepted policy");
+        let (users, nodes, ids) = tailnet(capture);
+        let evaluation = policy.evaluate(Tailnet {
+            users: &users,
+            nodes: &nodes,
+        });
+        // The router each subnet route was served by: the one some
+        // device was told serves it. One that every device is to be kept
+        // from is missed here, which the count of withheld routes
+        // guards. A grant with `via` shows its sources a router of its
+        // own choosing as the one serving a route, so where devices were
+        // told of several, the one serving it for everyone is the one a
+        // router standing by for the route was told of.
+        let mut seen_by: BTreeMap<IpNet, BTreeMap<&String, Vec<&String>>> = BTreeMap::new();
+        for (viewer, device) in &capture.devices {
+            for (peer, routes) in &device.peer_routes {
+                for route in &routes.primary {
+                    seen_by
+                        .entry(*route)
+                        .or_default()
+                        .entry(peer)
+                        .or_default()
+                        .push(viewer);
+                }
+            }
+        }
+        let mut serving: BTreeMap<&String, BTreeSet<IpNet>> = BTreeMap::new();
+        for (route, routers) in seen_by {
+            let routes_it = |name: &String| {
+                nodes[ids[name] as usize - 1]
+                    .approved_routes
+                    .contains(&route)
+            };
+            let by_router = routers
+                .iter()
+                .find(|(_, viewers)| viewers.iter().any(|viewer| routes_it(viewer)));
+            let (router, _) = match by_router {
+                Some(found) if routers.len() > 1 => found,
+                _ => routers.iter().next().expect("seen by someone"),
+            };
+            serving.entry(*router).or_default().insert(route);
+        }
+        let routers: Vec<Router> = ids
+            .iter()
+            .map(|(name, id)| {
+                let node = &nodes[*id as usize - 1];
+                let primary = serving.remove(name).unwrap_or_default();
+                // An exit node is offered as one for both families or
+                // not at all.
+                let exit: Vec<IpNet> = node
+                    .approved_routes
+                    .iter()
+                    .filter(|route| route.prefix_len() == 0)
+                    .copied()
+                    .collect();
+                let exit = exit.iter().filter(|_| exit.len() == 2).copied();
+                Router {
+                    id: *id,
+                    standby: node
+                        .approved_routes
+                        .iter()
+                        .filter(|route| route.prefix_len() != 0 && !primary.contains(route))
+                        .copied()
+                        .collect(),
+                    serving: primary.into_iter().chain(exit).collect(),
+                }
+            })
+            .collect();
+        for (name, device) in &capture.devices {
+            if PEERS_NOT_COMPARED.contains(&(capture.test_id.as_str(), name.as_str())) {
+                continue;
+            }
+            let routes = evaluation.peer_routes(ids[name], &routers);
+            for peer in &device.peers {
+                let none = CapturedRoutes {
+                    allowed: BTreeSet::new(),
+                    primary: BTreeSet::new(),
+                };
+                let seen = device.peer_routes.get(peer).unwrap_or(&none);
+                let got: BTreeSet<IpNet> = routes
+                    .get(&ids[peer])
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                let served = routers
+                    .iter()
+                    .find(|router| router.id == ids[peer])
+                    .map_or(0, |router| router.serving.len());
+                told += got.len();
+                withheld += served.saturating_sub(got.len());
+                if got != seen.allowed {
+                    failures.entry(capture.test_id.clone()).or_insert_with(|| {
+                        format!(
+                            "{name} about {peer}:\n   want {:?}\n    got {got:?}",
+                            seen.allowed
+                        )
+                    });
+                }
+            }
+        }
+    }
+    (failures, told, withheld)
+}
+
+/// A grant with `via` gives its sources their routes on the routers it
+/// names, as Tailscale does.
+#[test]
+fn grants_steer_routes_to_the_routers_tailscale_steers_them_to() {
+    let (failures, told, withheld) = told_routes("grant");
+    assert!(
+        told >= 1000 && withheld >= 200,
+        "only {told} routes told and {withheld} withheld"
+    );
+    check_against_known_gaps(failures, &[]);
 }
 
 fn check_against_known_gaps(mut failures: BTreeMap<String, String>, gaps: &[(&str, &str)]) {
