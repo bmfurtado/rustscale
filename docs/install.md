@@ -282,6 +282,29 @@ them, do not work.
 `GET /health` answers `ok` while the server runs, for a proxy's or an
 orchestrator's health check.
 
+## A relay of your own
+
+Nodes need a DERP relay to come up and to reach each other when no
+direct path exists. By default rustscale announces the public relays
+Tailscale runs. To depend on nobody else, turn on the relay and STUN
+server built into rustscale:
+
+```toml
+[derp.server]
+enabled = true
+```
+
+- Nodes reach the relay at the host and port of `server_url`, over HTTPS
+  only, so the server needs a certificate of its own or a proxy in front
+  that passes `Upgrade` requests through (clients upgrade `/derp` too).
+- STUN listens on UDP port 3478 (`stun_listen_addr`); open it to the
+  nodes. In a container, publish it: `-p 3478:3478/udp`.
+- Only this server's nodes can use the relay.
+- Tailscale's relays are no longer announced once the relay is on. To
+  keep them as a fallback, also set
+  `urls = ["https://controlplane.tailscale.com/derpmap/default"]` under
+  `[derp]`.
+
 ## First node
 
 ```sh

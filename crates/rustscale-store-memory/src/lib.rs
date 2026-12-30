@@ -284,6 +284,8 @@ impl Store for MemoryStore {
             created_at: new.created_at,
             key_expiry: new.key_expiry,
             approved_routes: new.approved_routes,
+            name_chosen: false,
+            tags_given: false,
         };
         s.nodes.insert(node.id, node.clone());
         Ok(node)

@@ -114,6 +114,10 @@ pub struct Node {
     pub hostname: String,
     /// The node's name in MagicDNS, under the base domain.
     pub name: String,
+    /// Whether an administrator chose the name. If not, it is made from
+    /// the hostname and follows it.
+    #[serde(default)]
+    pub name_chosen: bool,
     pub user: String,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
@@ -144,6 +148,22 @@ pub struct Node {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApproveRoutes {
     pub routes: Vec<String>,
+}
+
+/// The name a node is to have. With no name, the node's name is made
+/// from the device's hostname again and follows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+}
+
+/// The tags a node is to carry from now on, in place of those it has.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TagNode {
+    pub tags: Vec<String>,
 }
 
 /// What `nodes backfillips` did: one line per address given to a node.
@@ -238,6 +258,8 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/backfillips", post(backfill_ips))
+        .route("/v1/nodes/{id}/rename", post(rename_node))
+        .route("/v1/nodes/{id}/tags", post(tag_node))
         .route("/v1/nodes/{id}", delete(delete_node))
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
@@ -497,10 +519,7 @@ async fn create_key(
     let user = local_user(&state, &req.user).await?;
     let mut tags = BTreeSet::new();
     for tag in req.tags {
-        if !tag
-            .strip_prefix("tag:")
-            .is_some_and(|name| !name.is_empty())
-        {
+        if !rustscale_core::is_tag(&tag) {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
                 format!("tag {tag:?} must look like tag:name"),
@@ -646,6 +665,7 @@ fn node_view(
         expired,
         key_expiry: n.key_expiry.map(format_time),
         name: n.given_name,
+        name_chosen: n.name_chosen,
         hostname: n.hostname,
     }
 }
@@ -694,6 +714,46 @@ async fn delete_node(
         )),
         Err(e) => Err(core_error(e)),
     }
+}
+
+/// A node an operation changed, as listings show it, or 404 if the
+/// operation found no node `id`.
+async fn changed_node(
+    state: &AppState,
+    id: u64,
+    result: Result<Option<rustscale_types::Node>, CoreError>,
+) -> ApiResult<Node> {
+    let node = result
+        .map_err(core_error)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
+    let owner = user_names(state).await?(node.user);
+    let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
+    Ok(Json(node_view(state, &serving, node, owner)))
+}
+
+/// Name a node in MagicDNS, or hand its name back to the device. A name
+/// is used as given or refused.
+async fn rename_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<RenameNode>,
+) -> ApiResult<Node> {
+    let result = state
+        .tailnet
+        .rename_node(NodeId(id), req.new_name.as_deref())
+        .await;
+    changed_node(&state, id, result).await
+}
+
+/// Replace a node's tags.
+async fn tag_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<TagNode>,
+) -> ApiResult<Node> {
+    let tags = req.tags.into_iter().collect();
+    let result = state.tailnet.set_node_tags(NodeId(id), tags).await;
+    changed_node(&state, id, result).await
 }
 
 /// Give nodes that lack an address one.

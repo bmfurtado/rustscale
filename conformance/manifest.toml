@@ -342,14 +342,26 @@ id = "cli.nodes.rename"
 area = "nodes"
 source = "headscale"
 description = "Rename a node"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::a_node_renamed_by_an_administrator_is_found_under_that_name",
+    "rustscale-server::admin_nodes_rename_and_tag",
+    "rustscale-core::a_name_an_administrator_gives_a_node_is_kept",
+    "rustscale-core::node_names_are_checked_not_corrected",
+]
 
 [[feature]]
 id = "cli.nodes.tag"
 area = "nodes"
 source = "headscale"
 description = "Set node tags"
-status = "planned"
+status = "partial"
+tests = [
+    "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
+    "rustscale-server::admin_nodes_rename_and_tag",
+    "rustscale-core::an_administrator_sets_the_tags_the_policy_defines",
+    "rustscale-core::tags_an_administrator_set_last_until_the_next_login",
+]
 
 [[feature]]
 id = "cli.preauthkeys.create"
@@ -734,8 +746,23 @@ tests = [
 id = "derp.embedded"
 area = "derp"
 source = "headscale"
-description = "Embedded DERP relay and STUN"
-status = "planned"
+description = "Embedded DERP relay and STUN, for the server's own nodes only"
+status = "partial"
+tests = [
+    "rustscale-server::nodes_reach_each_other_through_the_embedded_relay_as_under_headscale",
+    "rustscale-server::clients_use_the_embedded_relay_over_the_servers_own_tls",
+    "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
+    "rustscale-server::nodes_of_the_tailnet_relay_packets_through_the_server",
+    "rustscale-server::only_current_nodes_of_the_tailnet_may_use_the_relay",
+    "rustscale-server::the_relay_endpoints_answer_as_clients_expect",
+    "rustscale-server::the_relay_is_announced_to_nodes_at_the_servers_address",
+    "rustscale-derp-server::a_client_that_cannot_prove_its_key_gets_nothing",
+    "rustscale-derp-server::only_admitted_keys_are_served",
+    "rustscale-derp-server::a_connected_client_is_dropped_once_its_key_is_no_longer_admitted",
+    "rustscale-derp-server::a_client_that_does_not_read_is_dropped_without_stalling_others",
+    "rustscale-derp-server::sealing_matches_nacls_own_test_vector",
+    "rustscale-derp-server::a_tailscale_clients_request_is_recognised",
+]
 
 [[feature]]
 id = "derp.urls"
@@ -851,8 +878,20 @@ status = "planned"
 id = "server.metrics"
 area = "server"
 source = "headscale"
-description = "Prometheus metrics"
-status = "planned"
+description = "Prometheus metrics on a listener of their own (`metrics_listen_addr`)"
+status = "implemented"
+tests = [
+    "rustscale-server::metrics_time_the_store_calls_of_a_running_server",
+    "rustscale-server::calls_are_timed_under_their_own_names_in_and_out_of_transactions",
+    "rustscale-server::a_timed_store_behaves_like_the_store_it_wraps",
+    "rustscale-server::a_timed_store_behaves_like_the_store_it_wraps_under_concurrency",
+    "rustscale-server::metrics_show_what_official_clients_did",
+    "rustscale-server::metrics_are_served_by_the_metrics_router_only",
+    "rustscale-server::metrics_count_and_time_requests_by_route_and_status",
+    "rustscale-server::metrics_count_registrations_map_responses_and_connected_nodes",
+    "rustscale-server::metrics_count_logouts_failed_registrations_and_keep_alives",
+    "rustscale-server::metrics_listen_addr_is_an_address_and_port",
+]
 
 [[feature]]
 id = "server.logtail"

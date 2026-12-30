@@ -142,6 +142,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // it. Null is the server's administrator, who made every key so far.
     "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member';
     ALTER TABLE auth_keys ADD COLUMN created_by INTEGER REFERENCES users(id);",
+    // 10: whether an administrator chose a node's name, which then stops
+    // following the device's hostname, and whether one gave it its
+    // tags after a login. No node from before had either done to it.
+    "ALTER TABLE nodes ADD COLUMN name_chosen INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN tags_given INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -489,6 +494,26 @@ mod tests {
                 .unwrap();
             assert!(plan.contains(&format!("nodes_by_{column}")), "{plan}");
         }
+    }
+
+    #[test]
+    fn names_from_before_they_could_be_chosen_follow_the_hostname() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..9]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('alice');
+             INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, tags, \
+                                endpoints, ephemeral, created_at) \
+             VALUES (1, 'h', 'h', zeroblob(32), zeroblob(32), '[]', '[]', 0, 0);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let done: (bool, bool) = conn
+            .query_row("SELECT name_chosen, tags_given FROM nodes", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(done, (false, false));
     }
 
     #[test]

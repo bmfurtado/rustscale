@@ -213,6 +213,33 @@ enum NodesCommand {
     Delete {
         id: u64,
     },
+    /// Give a node another name in MagicDNS. The name is used as given
+    /// and no longer follows the device's hostname, until
+    /// `--from-hostname` hands it back.
+    Rename {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short, long)]
+        identifier: u64,
+        /// A DNS label: lower-case letters, digits and hyphens.
+        #[arg(required_unless_present = "from_hostname")]
+        new_name: Option<String>,
+        /// Make the name from the device's hostname again, and let it
+        /// follow the hostname.
+        #[arg(long, conflicts_with = "new_name")]
+        from_hostname: bool,
+    },
+    /// Replace a node's tags. A tagged node belongs to its tags rather
+    /// than its user. The tags cannot all be taken off here: they last
+    /// until someone logs in on the node again.
+    #[command(visible_alias = "tags")]
+    Tag {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short, long)]
+        identifier: u64,
+        /// The tags the node is to have, e.g. `tag:server,tag:prod`.
+        #[arg(short, long, value_delimiter = ',', required = true)]
+        tags: Vec<String>,
+    },
     /// Give nodes that lack an IPv4 or IPv6 address one.
     Backfillips {
         /// Accepted as on Headscale; nothing is asked, since no address
@@ -320,17 +347,19 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let key_path = &config.noise_private_key_path;
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
-    let state = AppState::new(
-        rustscale_server::build_tailnet(&config).await?,
-        Arc::new(control_key),
-        &config.server_url,
-    );
+    let state = AppState::build(&config, Arc::new(control_key)).await?;
+    #[cfg(feature = "derp-server")]
+    let state = {
+        let relay = rustscale_server::derp::start(&config, &state.tailnet).await?;
+        state.with_relay(relay)
+    };
 
     if state.tailnet.derp_map().await?.regions.is_empty() {
         if config.derp.urls.is_empty() {
             tracing::warn!(
                 "no DERP relays configured: clients need one to finish connecting. \
-                 Set derp.regions, or derp.urls if this build can fetch DERP maps"
+                 Set derp.regions, enable derp.server, or set derp.urls if this build \
+                 can fetch DERP maps"
             );
         } else {
             tracing::warn!(
@@ -351,11 +380,25 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         Some(files) => Public::Tls(TlsListener::new(listener, files, RELOAD_INTERVAL)?),
         None => Public::Plain(listener),
     };
+    // Likewise a metrics address that cannot be bound.
+    let metrics_listener = match config.metrics_listen_addr {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding metrics_listen_addr {addr}"))?,
+        ),
+        None => None,
+    };
+    let metrics_addr = match &metrics_listener {
+        Some(listener) => listener.local_addr()?.to_string(),
+        None => "off".to_owned(),
+    };
     tracing::info!(
         %addr,
         server_url = %config.server_url,
         admin_socket = %config.admin_socket.display(),
         tls = config.tls().is_some(),
+        metrics = %metrics_addr,
         "listening"
     );
 
@@ -373,6 +416,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         rustscale_server::admin_router(state.clone()),
     )
     .with_graceful_shutdown(stopped(shutdown_rx.clone()));
+    let metrics = metrics_listener.map(|listener| {
+        axum::serve(listener, rustscale_server::metrics_router(state.clone()))
+            .with_graceful_shutdown(stopped(shutdown_rx.clone()))
+    });
     let router = rustscale_server::router(state);
     let stop_public = stopped(shutdown_rx);
     let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match listener {
@@ -387,7 +434,12 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 .await
         }),
     };
-    let result = tokio::try_join!(async { admin.await }, public);
+    let result = tokio::try_join!(async { admin.await }, public, async {
+        match metrics {
+            Some(metrics) => metrics.await,
+            None => Ok(()),
+        }
+    });
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())
@@ -751,6 +803,34 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             if output == Output::Table {
                 println!("node {id} deleted");
             }
+        }
+        NodesCommand::Rename {
+            identifier,
+            new_name,
+            from_hostname: _,
+        } => {
+            let node: admin::Node = client
+                .post(
+                    &format!("/v1/nodes/{identifier}/rename"),
+                    &admin::RenameNode { new_name },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("node {} renamed to {}", node.id, node.name);
+        }
+        NodesCommand::Tag { identifier, tags } => {
+            let node: admin::Node = client
+                .post(
+                    &format!("/v1/nodes/{identifier}/tags"),
+                    &admin::TagNode { tags },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            println!("node {} tagged {}", node.id, node.tags.join(","));
         }
         NodesCommand::Backfillips { force: _ } => {
             let done: admin::Backfill = client.post("/v1/nodes/backfillips", &()).await?;

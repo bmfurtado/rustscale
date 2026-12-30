@@ -31,6 +31,13 @@ impl TailscaleNode {
         Self::start_with_env(net, hostname, &[])
     }
 
+    /// A client that never talks to its peers directly: everything goes
+    /// through a relay, as between two networks that let nothing else
+    /// through.
+    pub fn start_relay_only(net: &Network, hostname: &str) -> anyhow::Result<Self> {
+        Self::start_with_env(net, hostname, &["TS_DEBUG_ALWAYS_USE_DERP=true"])
+    }
+
     /// Like [`start`](Self::start), with extra `NAME=value` environment
     /// variables for `tailscaled`.
     pub fn start_with_env(net: &Network, hostname: &str, env: &[&str]) -> anyhow::Result<Self> {
@@ -61,11 +68,46 @@ impl TailscaleNode {
         )
     }
 
+    /// A client as it runs outside tests where relays are concerned: it
+    /// speaks DERP over TLS only, checking the relay's certificate
+    /// against the authorities in `ca_file`. It never talks to its peers
+    /// directly, so everything it reaches, it reaches through the relay.
+    pub fn start_relay_only_over_tls(
+        net: &Network,
+        hostname: &str,
+        ca_file: &Path,
+    ) -> anyhow::Result<Self> {
+        let ca_file = ca_file.to_str().context("CA path is not UTF-8")?;
+        let mount = format!("{ca_file}:/test-ca.pem:ro");
+        Self::run_with_relays(
+            &[net],
+            hostname,
+            &[
+                "SSL_CERT_FILE=/test-ca.pem",
+                "TS_DEBUG_ALWAYS_USE_DERP=true",
+            ],
+            &["--volume", &mount],
+            false,
+        )
+    }
+
     fn run(
         nets: &[&Network],
         hostname: &str,
         env: &[&str],
         docker: &[&str],
+    ) -> anyhow::Result<Self> {
+        Self::run_with_relays(nets, hostname, env, docker, true)
+    }
+
+    /// `plain_http_relays`: speak DERP over plain HTTP, which is what
+    /// relays in tests offer unless the server under test serves TLS.
+    fn run_with_relays(
+        nets: &[&Network],
+        hostname: &str,
+        env: &[&str],
+        docker: &[&str],
+        plain_http_relays: bool,
     ) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
         let mut args = Vec::new();
@@ -77,10 +119,10 @@ impl TailscaleNode {
             hostname,
             // Lets the client reach a control server running on the host.
             "--add-host=host.docker.internal:host-gateway",
-            // Test relays speak DERP over plain HTTP.
-            "--env",
-            "TS_DEBUG_USE_DERP_HTTP=true",
         ]);
+        if plain_http_relays {
+            args.extend_from_slice(&["--env", "TS_DEBUG_USE_DERP_HTTP=true"]);
+        }
         for var in env {
             args.extend_from_slice(&["--env", var]);
         }
@@ -559,6 +601,15 @@ impl TailscaleNode {
             );
         }
         Ok(text)
+    }
+
+    /// `tailscale netcheck --format=json`: what the client finds out
+    /// about its network from the relays' STUN servers.
+    pub fn netcheck(&self) -> anyhow::Result<serde_json::Value> {
+        let text = self
+            .container
+            .exec_ok(&["tailscale", "netcheck", "--format=json"])?;
+        serde_json::from_str(&text).context("parsing tailscale netcheck --format=json")
     }
 
     /// The hostnames of the nodes this one may send files to, as

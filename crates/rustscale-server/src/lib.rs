@@ -3,12 +3,16 @@
 //! [`router`] serves what Tailscale clients talk to: `/key`, and `/ts2021`,
 //! which upgrades to the Noise channel carrying registration and map
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
-//! on a Unix socket. [`tls`] serves the public router over HTTPS.
+//! on a Unix socket. [`metrics_router`] serves Prometheus metrics, on a
+//! listener of its own. [`tls`] serves the public router over HTTPS.
 
 pub mod admin;
 pub mod config;
 mod control;
+#[cfg(feature = "derp-server")]
+pub mod derp;
 mod login;
+pub mod metrics;
 pub mod tailcfg;
 pub mod tls;
 
@@ -29,6 +33,7 @@ use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::DerpMap;
 
 use crate::config::{Config, StoreConfig};
+use crate::metrics::Metrics;
 
 /// What every request handler needs.
 #[derive(Debug, Clone)]
@@ -38,17 +43,53 @@ pub struct AppState {
     /// The URL clients and browsers reach this server at, without a
     /// trailing slash. Login URLs handed to clients are built on it.
     pub server_url: Arc<str>,
+    pub metrics: Arc<Metrics>,
     logins: Arc<login::Confirmations>,
+    /// The relay this server runs itself, if any.
+    #[cfg(feature = "derp-server")]
+    relay: Option<Arc<rustscale_derp_server::Relay>>,
 }
 
 impl AppState {
     pub fn new(tailnet: Tailnet, control_key: Arc<ControlKey>, server_url: &str) -> Self {
+        Self::with_metrics(tailnet, control_key, server_url, Arc::default())
+    }
+
+    fn with_metrics(
+        tailnet: Tailnet,
+        control_key: Arc<ControlKey>,
+        server_url: &str,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             tailnet,
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
+            metrics,
             logins: Arc::default(),
+            #[cfg(feature = "derp-server")]
+            relay: None,
         }
+    }
+
+    /// Serve `relay` on `/derp`; see [`derp::start`].
+    #[cfg(feature = "derp-server")]
+    pub fn with_relay(mut self, relay: Option<Arc<rustscale_derp_server::Relay>>) -> Self {
+        self.relay = relay;
+        self
+    }
+
+    /// The state of a server run from `config`: [`build_tailnet`], with
+    /// the store's calls timed in the state's metrics.
+    pub async fn build(config: &Config, control_key: Arc<ControlKey>) -> anyhow::Result<Self> {
+        let metrics = Arc::new(Metrics::new());
+        let tailnet = tailnet_from(config, Some(&metrics)).await?;
+        Ok(Self::with_metrics(
+            tailnet,
+            control_key,
+            &config.server_url,
+            metrics,
+        ))
     }
 }
 
@@ -56,6 +97,10 @@ impl AppState {
 /// and put the stored policy in force. With OIDC configured this contacts
 /// the provider, and fails if it cannot be reached.
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
+    tailnet_from(config, None).await
+}
+
+async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow::Result<Tailnet> {
     let store: Arc<dyn Store> = match &config.store {
         StoreConfig::Sqlite { path } => Arc::new(
             SqliteStore::open(path)
@@ -65,6 +110,10 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
             tracing::warn!("using the in-memory store: all state is lost on restart");
             Arc::new(MemoryStore::new())
         }
+    };
+    let store = match metrics {
+        Some(metrics) => metrics.timed_store(store),
+        None => store,
     };
     let mut plugins = Plugins::with_store(store.clone());
     if let Some(oidc) = &config.oidc {
@@ -117,9 +166,15 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
             Some(source)
         }
     };
-    if !config.derp.regions.is_empty() {
+    // The server's own relay is announced with the relays written in the
+    // config; the two never share an id.
+    let mut own_regions = config.derp.regions.clone();
+    if config.derp.server.enabled {
+        own_regions.push(config.derp.server.region(&config.server_url)?);
+    }
+    if !own_regions.is_empty() {
         let map = DerpMap {
-            regions: config.derp.regions.clone(),
+            regions: own_regions,
         };
         plugins.derp.push(Arc::new(StaticDerpSource(map)));
     }
@@ -306,21 +361,36 @@ impl VersionInfo {
 
 /// The public router: everything Tailscale clients reach.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route(
             "/version",
             get(|| async { axum::Json(VersionInfo::current()) }),
         )
         .merge(control::routes())
-        .merge(login::routes())
+        .merge(login::routes());
+    #[cfg(feature = "derp-server")]
+    let router = router.merge(derp::routes());
+    router
         .fallback(unknown_endpoint)
+        .layer(axum::middleware::from_fn_with_state(
+            state.metrics.clone(),
+            metrics::track_http,
+        ))
         .with_state(state)
 }
 
 /// The admin API router, to be served on the admin socket only.
 pub fn admin_router(state: AppState) -> Router {
     admin::routes().with_state(state)
+}
+
+/// The metrics router, to be served on the metrics listener only: what
+/// it shows is for the operator, and it asks nobody who they are.
+pub fn metrics_router(state: AppState) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics::serve))
+        .with_state(state)
 }
 
 async fn unknown_endpoint(uri: Uri) -> StatusCode {
@@ -379,6 +449,9 @@ mod tests {
                 "/v1/users/1/rename",
                 Some(json!({"new_name": "bob"})),
             ),
+            ("POST", "/v1/nodes/1/rename", Some(json!({"new_name": "a"}))),
+            ("POST", "/v1/nodes/1/tags", Some(json!({"tags": ["tag:a"]}))),
+            ("POST", "/v1/nodes/backfillips", Some(json!(null))),
         ] {
             let (status, body) = call(&app, method, path, body).await;
             assert_eq!(
@@ -442,6 +515,124 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// What the metrics show is for the operator alone, so neither the
+    /// port clients reach nor the admin socket serves them.
+    #[tokio::test]
+    async fn metrics_are_served_by_the_metrics_router_only() {
+        let state = state().await;
+        for method in ["GET", "POST"] {
+            let (status, _) = call(&router(state.clone()), method, "/metrics", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let (status, _) = call(&admin_router(state.clone()), method, "/metrics", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        let scrape = metrics::scrape(&state).await;
+        assert!(
+            scrape.contains("# TYPE rustscale_nodes_connected gauge\n"),
+            "{scrape}"
+        );
+        assert!(scrape.ends_with("# EOF\n"), "{scrape}");
+        // Nothing else is on the metrics listener: not the admin API, not
+        // what clients use.
+        for path in ["/v1/users", "/key", "/health", "/"] {
+            let (status, _) = call(&metrics_router(state.clone()), "GET", path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_count_and_time_requests_by_route_and_status() {
+        let state = state().await;
+        let app = router(state.clone());
+        for _ in 0..3 {
+            call(&app, "GET", "/health", None).await;
+        }
+        call(&app, "GET", "/key", None).await;
+        call(&app, "POST", "/health", None).await;
+        // Paths and methods of a client's own making.
+        call(&app, "GET", "/wp-login.php", None).await;
+        call(&app, "GET", "/admin/secret-token-123", None).await;
+        call(&app, "BREW", "/coffee", None).await;
+
+        let scrape = metrics::scrape(&state).await;
+        let requests = |labels: &str| {
+            metrics::sample(
+                &scrape,
+                &format!("rustscale_http_requests_total{{{labels}}}"),
+            )
+        };
+        assert_eq!(
+            requests(r#"method="GET",path="/health",code="200""#),
+            Some(3.0),
+            "{scrape}"
+        );
+        assert_eq!(
+            requests(r#"method="GET",path="/key",code="200""#),
+            Some(1.0)
+        );
+        assert_eq!(
+            requests(r#"method="POST",path="/health",code="405""#),
+            Some(1.0)
+        );
+        // They are counted without becoming label values, or anyone could
+        // grow the server's metrics without bound, and put text in them.
+        assert_eq!(
+            requests(r#"method="GET",path="unmatched",code="404""#),
+            Some(2.0)
+        );
+        assert_eq!(
+            requests(r#"method="other",path="unmatched",code="404""#),
+            Some(1.0)
+        );
+        for made_up in ["wp-login", "secret-token", "BREW", "coffee"] {
+            assert!(!scrape.contains(made_up), "{scrape}");
+        }
+
+        // Every request is in the duration histogram of its route.
+        let timed = |labels: &str| {
+            metrics::sample(
+                &scrape,
+                &format!("rustscale_http_request_duration_seconds_count{{{labels}}}"),
+            )
+        };
+        assert_eq!(timed(r#"method="GET",path="/health""#), Some(3.0));
+        assert_eq!(timed(r#"method="GET",path="unmatched""#), Some(2.0));
+        let slowest_bucket = metrics::sample(
+            &scrape,
+            r#"rustscale_http_request_duration_seconds_bucket{le="+Inf",method="GET",path="/health"}"#,
+        );
+        assert_eq!(slowest_bucket, Some(3.0), "{scrape}");
+        // Scrapes are not requests from clients.
+        assert!(!scrape.contains("/metrics"), "{scrape}");
+    }
+
+    /// A server run from a config times what its operations do in the
+    /// store.
+    #[tokio::test]
+    async fn metrics_time_the_store_calls_of_a_running_server() {
+        let cfg =
+            Config::from_toml(&format!("{NO_FETCHING}[store]\nbackend = \"memory\"")).unwrap();
+        let key = Arc::new(ControlKey::generate().unwrap());
+        let state = AppState::build(&cfg, key).await.unwrap();
+        let app = admin_router(state.clone());
+        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let scrape = metrics::scrape(&state).await;
+        let timed = |operation: &str| {
+            let name = "rustscale_store_operation_duration_seconds_count";
+            metrics::sample(&scrape, &format!("{name}{{operation=\"{operation}\"}}"))
+        };
+        // Both attempts ran in a transaction of their own; one was kept.
+        assert_eq!(timed("create_user"), Some(2.0), "{scrape}");
+        assert_eq!(timed("commit"), Some(1.0), "{scrape}");
+        assert!(timed("begin") >= Some(2.0), "{scrape}");
+        assert_eq!(timed("delete_node"), None);
+        assert!(!scrape.contains("alice"), "{scrape}");
     }
 
     #[tokio::test]
@@ -1340,6 +1531,94 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes, json!([]));
+    }
+
+    #[tokio::test]
+    async fn admin_nodes_rename_and_tag() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let opts = rustscale_auth_preauth::KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            user.id,
+            rustscale_types::Actor::Admin,
+            opts,
+        )
+        .await
+        .unwrap();
+        for (machine, hostname) in [(1, "laptop"), (2, "phone")] {
+            let input = rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
+                hostname: hostname.into(),
+                hostinfo: None,
+                auth_key: Some(key.clone()),
+                expiry: None,
+                followup: None,
+            };
+            state.tailnet.register(input).await.unwrap();
+        }
+        let post = |path: &str, body: Value| {
+            let (app, path) = (app.clone(), path.to_owned());
+            async move { call(&app, "POST", &path, Some(body)).await }
+        };
+
+        let (status, node) = post("/v1/nodes/1/rename", json!({"new_name": "db"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&node["name"], &node["name_chosen"], &node["hostname"]),
+            (&json!("db"), &json!(true), &json!("laptop"))
+        );
+        assert_eq!(node["user"], "alice");
+        let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": "phone"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        for bad in ["My DB", ""] {
+            let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": bad})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+        }
+        let (status, _) = post("/v1/nodes/9/rename", json!({"new_name": "ghost"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // With no name, the node is named after its device again.
+        let (status, node) = post("/v1/nodes/1/rename", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&node["name"], &node["name_chosen"]),
+            (&json!("laptop"), &json!(false))
+        );
+        post("/v1/nodes/1/rename", json!({"new_name": "db"})).await;
+        // A misspelt field is refused, not read as no name at all.
+        for misspelt in [json!({"name": "web"}), json!({"newName": "web"})] {
+            let (status, body) = post("/v1/nodes/1/rename", misspelt.clone()).await;
+            assert!(status.is_client_error(), "{misspelt}: {status} {body}");
+        }
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        let named = nodes.as_array().unwrap().iter().find(|n| n["id"] == 1);
+        assert_eq!(
+            (&named.unwrap()["name"], &named.unwrap()["name_chosen"]),
+            (&json!("db"), &json!(true))
+        );
+
+        // Tags are checked against the policy in force.
+        let policy = r#"{"tagOwners": {"tag:web": [], "tag:db": []}, "acls": []}"#;
+        state.tailnet.set_policy(policy).await.unwrap();
+        let (status, node) = post("/v1/nodes/1/tags", json!({"tags": ["tag:web", "tag:db"]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(node["tags"], json!(["tag:db", "tag:web"]));
+        for refused in [json!([]), json!(["web"]), json!(["tag:web", "tag:nope"])] {
+            let (status, body) = post("/v1/nodes/1/tags", json!({"tags": refused})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        }
+        let (status, _) = post("/v1/nodes/9/tags", json!({"tags": ["tag:web"]})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0]["name"], "db");
+        assert_eq!(nodes[0]["tags"], json!(["tag:db", "tag:web"]));
+        assert_eq!(nodes[1]["tags"], json!([]));
     }
 
     #[tokio::test]
