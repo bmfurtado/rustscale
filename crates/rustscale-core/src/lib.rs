@@ -1746,7 +1746,9 @@ impl Tailnet {
     ///
     /// `send` hands a node the name of its probe and says whether the
     /// node could be told. The node answers by having
-    /// [`Tailnet::probe_answered`] called with that name.
+    /// [`Tailnet::probe_answered`] called with that name. A connected
+    /// node that cannot be told has stopped reading its map stream, and
+    /// counts as not answering.
     ///
     /// A router is not marked on the first probe of a connection: it may
     /// not have taken in its first map yet. A router marked before is
@@ -1802,7 +1804,7 @@ impl Tailnet {
             self.health().give_up(&id);
             let healthy = if answered {
                 true
-            } else if told && seen_before {
+            } else if seen_before {
                 false
             } else {
                 continue;

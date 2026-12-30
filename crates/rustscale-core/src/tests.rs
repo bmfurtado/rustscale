@@ -3555,6 +3555,24 @@ async fn a_shared_subnet_moves_off_a_connected_router_that_stops_answering() {
     assert!(net.unhealthy_routers().is_empty());
     assert_eq!(seen().await, (vec![], subnet.clone()));
 
+    // A connected router that cannot even be told of its probe, because
+    // it stopped reading its map stream, counts as not answering.
+    let told = Mutex::new(Vec::new());
+    let round = net.probe_routers(Duration::from_secs(5), |node, id| {
+        told.lock().unwrap().push(id.to_owned());
+        node != second.id
+    });
+    let answers = async {
+        tokio::task::yield_now().await;
+        assert!(net.probe_answered(&told.lock().unwrap()[0], &first.machine_key));
+    };
+    let (round, ()) = tokio::join!(round, answers);
+    round.unwrap();
+    assert_eq!(seen().await, (subnet.clone(), vec![]));
+    probe(&net, &[&second]).await;
+    assert_eq!(seen().await, (vec![], subnet.clone()));
+    probe(&net, &[&first, &second]).await;
+
     // Neither answers: nobody serves the subnet.
     probe(&net, &[]).await;
     assert_eq!(seen().await, (vec![], vec![]));
@@ -3626,15 +3644,6 @@ async fn only_routers_sharing_a_subnet_are_probed() {
             (alone.id, nets(&["10.4.0.0/16"])),
             (exit.id, nets(&["0.0.0.0/0", "::/0"])),
         ])
-    );
-
-    // A router that could not be told is not judged.
-    net.probe_routers(Duration::from_secs(5), |node, _| node != first.id)
-        .await
-        .unwrap();
-    assert_eq!(
-        net.unhealthy_routers(),
-        BTreeSet::from([first.id, second.id])
     );
 
     // A marked router that gives up its subnets is forgotten.
