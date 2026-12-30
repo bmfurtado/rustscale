@@ -45,12 +45,15 @@ unix_socket: /var/run/headscale/headscale.sock
 unix_socket_permission: "0770"
 policy:
   mode: file
-  path: ""
+  path: "@POLICY@"
 "#;
 
 /// The rest of the `dns` section when a test asks for nothing else: no
 /// nameservers, search domains or records.
 const PLAIN_DNS: &str = "  override_local_dns: false\n  nameservers:\n    global: []";
+
+/// The policy file's name in Headscale's config directory.
+const POLICY_FILE: &str = "policy.hujson";
 
 /// The extra records file's name in Headscale's config directory.
 const EXTRA_RECORDS_FILE: &str = "extra-records.json";
@@ -58,13 +61,19 @@ const EXTRA_RECORDS_FILE: &str = "extra-records.json";
 /// Headscale config with `host` as its network alias. `verify_clients`
 /// limits the embedded relay to nodes registered with this Headscale.
 pub(crate) fn config(host: &str, verify_clients: bool) -> String {
-    config_on(host, 8080, verify_clients, PLAIN_DNS)
+    config_on(host, 8080, verify_clients, PLAIN_DNS, false)
 }
 
 /// `dns` is YAML for the `dns` section after `magic_dns` and
 /// `base_domain`, indented by two spaces.
-fn config_on(host: &str, port: u16, verify_clients: bool, dns: &str) -> String {
+fn config_on(host: &str, port: u16, verify_clients: bool, dns: &str, policy: bool) -> String {
+    let policy = if policy {
+        format!("/etc/headscale/{POLICY_FILE}")
+    } else {
+        String::new()
+    };
     CONFIG
+        .replace("@POLICY@", &policy)
         .replace("@HOST@", host)
         .replace("@PORT@", &port.to_string())
         .replace("@VERIFY@", &verify_clients.to_string())
@@ -84,6 +93,19 @@ pub(crate) fn wait_ready(container: &Container) -> anyhow::Result<()> {
         sleep(Duration::from_millis(250));
     }
     bail!("headscale did not become ready:\n{}", container.logs())
+}
+
+/// What [`Headscale::start_with`] sets; a field left out keeps the
+/// setting [`Headscale::start`] gives it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HeadscaleSetup<'a> {
+    /// The `dns` section, as for [`Headscale::start_with_dns`].
+    pub dns: Option<&'a str>,
+    /// The policy file Headscale enforces. Without one every node
+    /// reaches every other.
+    pub policy: Option<&'a str>,
+    /// `node.expiry`, as for [`Headscale::start_with_node_expiry`].
+    pub node_expiry: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -110,6 +132,16 @@ impl Headscale {
         Self::run(net, 8080, dns, "", &[], None)
     }
 
+    /// Start a Headscale with several of its settings chosen at once.
+    pub fn start_with(net: &Network, setup: &HeadscaleSetup<'_>) -> anyhow::Result<Self> {
+        let extra = match setup.node_expiry {
+            Some(expiry) => format!("node:\n  expiry: {expiry}\n"),
+            None => String::new(),
+        };
+        let dns = setup.dns.unwrap_or(PLAIN_DNS);
+        Self::run_with_policy(net, 8080, dns, &extra, &[], None, setup.policy)
+    }
+
     /// Start a Headscale that reads its extra DNS records from a file
     /// holding `records`, a JSON array.
     pub fn start_with_extra_records_file(net: &Network, records: &str) -> anyhow::Result<Self> {
@@ -118,11 +150,6 @@ impl Headscale {
              extra_records_path: /etc/headscale/{EXTRA_RECORDS_FILE}"
         );
         Self::run(net, 8080, &dns, "", &[], Some(records))
-    }
-
-    /// Start a Headscale that enforces `policy`, a Tailscale policy file.
-    pub fn start_with_policy(net: &Network, policy: &str) -> anyhow::Result<Self> {
-        Self::run_with_files(net, 8080, PLAIN_DNS, "", &[], None, Some(policy))
     }
 
     /// Like [`start`](Self::start), with Headscale's `node.expiry` set to
@@ -170,7 +197,7 @@ impl Headscale {
         docker_args: &[&str],
         extra_records: Option<&str>,
     ) -> anyhow::Result<Self> {
-        Self::run_with_files(
+        Self::run_with_policy(
             net,
             port,
             dns,
@@ -181,7 +208,7 @@ impl Headscale {
         )
     }
 
-    fn run_with_files(
+    fn run_with_policy(
         net: &Network,
         port: u16,
         dns: &str,
@@ -193,15 +220,16 @@ impl Headscale {
         let image =
             std::env::var("RUSTSCALE_HEADSCALE_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
         let config_dir = tempfile::tempdir()?;
-        let mut config = config_on(Self::ALIAS, port, true, dns);
-        if let Some(policy) = policy {
-            std::fs::write(config_dir.path().join("policy.hujson"), policy)?;
-            config = config.replace("path: \"\"\n", "path: /etc/headscale/policy.hujson\n");
-        }
         std::fs::write(
             config_dir.path().join("config.yaml"),
-            format!("{config}{extra_config}"),
+            format!(
+                "{}{extra_config}",
+                config_on(Self::ALIAS, port, true, dns, policy.is_some())
+            ),
         )?;
+        if let Some(policy) = policy {
+            std::fs::write(config_dir.path().join(POLICY_FILE), policy)?;
+        }
         if let Some(records) = extra_records {
             std::fs::write(config_dir.path().join(EXTRA_RECORDS_FILE), records)?;
         }
@@ -364,6 +392,20 @@ impl Headscale {
     pub fn expire_node(&self, id: u64) -> anyhow::Result<()> {
         self.container
             .exec_ok(&["headscale", "nodes", "expire", "-i", &id.to_string()])
+            .map(drop)
+    }
+
+    /// `headscale nodes delete`: remove node `id` for good.
+    pub fn delete_node(&self, id: u64) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&[
+                "headscale",
+                "nodes",
+                "delete",
+                "-i",
+                &id.to_string(),
+                "--force",
+            ])
             .map(drop)
     }
 

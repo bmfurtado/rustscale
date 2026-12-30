@@ -41,6 +41,6 @@ pub use context::{Ctx, RequestId, StateCtx};
 pub use derp::{DerpSource, StaticDerpSource};
 pub use error::{PluginError, PluginResult};
 pub use exit_node::{ExitNodeProvider, ExternalExitNode};
-pub use policy::{PolicyEngine, TailnetView};
+pub use policy::{PolicyEngine, RouterRoutes, TailnetView};
 pub use posture::{PostureProvider, PostureValue};
 pub use store::{LocalProfile, NewAuthKey, NewNode, Store, Transaction};

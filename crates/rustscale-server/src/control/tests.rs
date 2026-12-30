@@ -171,11 +171,16 @@ impl NoiseClient {
     }
 
     async fn map_stream(&mut self, node: u8, compress: &str) -> MapStream {
+        self.map_stream_as(node, compress, 130).await
+    }
+
+    /// A map stream for a client of capability version `version`.
+    async fn map_stream_as(&mut self, node: u8, compress: &str, version: u32) -> MapStream {
         let res = self
             .post(
                 "/machine/map",
                 json!({
-                    "Version": 130,
+                    "Version": version,
                     "Compress": compress,
                     "KeepAlive": true,
                     "NodeKey": node_key(node),
@@ -190,6 +195,7 @@ impl NoiseClient {
             body: res.into_body(),
             buf: Vec::new(),
             zstd: compress == "zstd",
+            held: json!({}),
         }
     }
 }
@@ -198,11 +204,111 @@ struct MapStream {
     body: Incoming,
     buf: Vec<u8>,
     zstd: bool,
+    /// The map as a client holds it: the first response, with every
+    /// change the server sent since.
+    held: Value,
 }
 
 impl MapStream {
-    /// The next map response, or `None` if the server ended the stream.
+    /// The map a client holds after the next response, or `None` if the
+    /// server ended the stream. Like a client, this keeps whatever a
+    /// response leaves out and applies the changes it names. What the
+    /// response itself said beyond that (`PeersChanged`,
+    /// `PeersChangedPatch`, `PeersRemoved`, `Debug`, `KeepAlive`) is
+    /// passed through; [`raw`](Self::raw) gives the response alone.
     async fn next(&mut self) -> Option<Value> {
+        let response = self.raw().await?;
+        let sent = response.as_object().unwrap();
+        for field in [
+            "Node",
+            "DERPMap",
+            "DNSConfig",
+            "PacketFilter",
+            "SSHPolicy",
+            "Domain",
+        ] {
+            if let Some(value) = sent.get(field) {
+                self.held[field] = value.clone();
+            }
+        }
+        let id = |node: &Value| node["ID"].as_u64().unwrap();
+        // An empty peer list means "unchanged" to clients.
+        let mut peers: Vec<Value> = match sent.get("Peers").and_then(Value::as_array) {
+            Some(peers) if !peers.is_empty() => peers.clone(),
+            _ => self.held["Peers"].as_array().cloned().unwrap_or_default(),
+        };
+        for changed in sent
+            .get("PeersChanged")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            peers.retain(|peer| id(peer) != id(changed));
+            peers.push(changed.clone());
+        }
+        for patch in sent
+            .get("PeersChangedPatch")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let peer = peers.iter_mut().find(|peer| id(peer) == patch["NodeID"]);
+            let peer = peer.expect("a patch is for a peer the client has");
+            for (from, to) in [
+                ("Endpoints", "Endpoints"),
+                ("Key", "Key"),
+                ("DiscoKey", "DiscoKey"),
+                ("Online", "Online"),
+                ("KeyExpiry", "KeyExpiry"),
+            ] {
+                if let Some(value) = patch.get(from) {
+                    peer[to] = value.clone();
+                }
+            }
+        }
+        for removed in sent
+            .get("PeersRemoved")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            peers.retain(|peer| id(peer) != removed.as_u64().unwrap());
+        }
+        peers.sort_by_key(id);
+        self.held["Peers"] = json!(peers);
+        let mut profiles = self.held["UserProfiles"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for profile in sent
+            .get("UserProfiles")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            profiles.retain(|held| held["ID"] != profile["ID"]);
+            profiles.push(profile.clone());
+        }
+        self.held["UserProfiles"] = json!(profiles);
+        let mut map = self.held.clone();
+        for field in [
+            "PeersChanged",
+            "PeersChangedPatch",
+            "PeersRemoved",
+            "Debug",
+            "KeepAlive",
+            "ControlTime",
+        ] {
+            if let Some(value) = sent.get(field) {
+                map[field] = value.clone();
+            }
+        }
+        Some(map)
+    }
+
+    /// The next map response as the server sent it, or `None` if the
+    /// server ended the stream.
+    async fn raw(&mut self) -> Option<Value> {
         loop {
             if self.buf.len() >= 4 {
                 let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
@@ -400,10 +506,19 @@ async fn map_stream_sends_self_then_peer_updates() {
     assert_eq!(first["Node"]["HomeDERP"], 7);
     assert_eq!(first["Domain"], "rustscale.internal");
     // MagicDNS is on, and bare names are tried under the base domain.
-    assert_eq!(
-        first["DNSConfig"],
-        json!({"Proxied": true, "Domains": ["rustscale.internal"]})
-    );
+    assert_eq!(first["DNSConfig"]["Proxied"], true);
+    assert_eq!(first["DNSConfig"]["Domains"], json!(["rustscale.internal"]));
+    // The client answers lookups of the nodes' addresses itself: their
+    // reverse zones are routed to no resolver. Nothing else is set.
+    let dns = first["DNSConfig"].as_object().unwrap();
+    assert_eq!(dns.len(), 3, "{dns:?}");
+    let zones = dns["Routes"].as_object().unwrap();
+    assert_eq!(zones.len(), 65, "{zones:?}");
+    assert_eq!(zones["64.100.in-addr.arpa"], json!([]));
+    assert_eq!(zones["127.100.in-addr.arpa"], json!([]));
+    assert_eq!(zones["0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"], json!([]));
+    // A map says the node asking for it is connected.
+    assert_eq!(first["Node"]["Online"], true);
     assert_eq!(first["UserProfiles"][0]["LoginName"], "alice");
     // Without a policy every address may reach every address and port.
     assert_eq!(
@@ -548,7 +663,13 @@ async fn clients_are_sent_nameservers_split_dns_search_domains_and_extra_records
     let key = server.auth_key("alice", Default::default()).await;
     let mut a = server.connect(1).await;
     a.register(1, "laptop", Some(&key)).await;
-    let first = a.map_stream(1, "").await.next().await.unwrap();
+    let mut first = a.map_stream(1, "").await.next().await.unwrap();
+    // Apart from the reverse zones of the nodes' addresses, which the
+    // client answers itself.
+    let routes = first["DNSConfig"]["Routes"].as_object_mut().unwrap();
+    let before = routes.len();
+    routes.retain(|zone, resolvers| !(zone.ends_with(".arpa") && resolvers == &json!([])));
+    assert_eq!(before - routes.len(), 65);
     assert_eq!(
         first["DNSConfig"],
         json!({
@@ -722,7 +843,7 @@ async fn map_requests_are_bound_to_the_sessions_machine() {
     // Streaming for a node this machine does not own only yields an
     // expired self node, never the real map.
     let mut stream = mallory.map_stream(1, "").await;
-    let msg = stream.next().await.unwrap();
+    let msg = stream.raw().await.unwrap();
     assert_eq!(msg["Node"]["Expired"], true);
     assert!(
         msg.get("Peers").is_none() && msg["Node"].get("Addresses").is_none_or(|a| a == &json!([]))
@@ -760,6 +881,194 @@ async fn removed_peers_and_deleted_nodes_are_signalled() {
         .await;
     assert_eq!(last["Node"]["Key"], node_key(2));
     assert!(stream_b.next().await.is_none());
+}
+
+/// Responses of `stream` as the server sent them, up to and including
+/// the first that satisfies `pred`.
+async fn raw_until(
+    stream: &mut MapStream,
+    what: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> Vec<Value> {
+    let mut sent = Vec::new();
+    loop {
+        let response = stream.raw().await;
+        sent.push(response.unwrap_or_else(|| panic!("stream ended before: {what}")));
+        if sent.last().is_some_and(&pred) {
+            return sent;
+        }
+    }
+}
+
+/// The fields of `response` that tell a client something.
+fn fields(response: &Value) -> Vec<&str> {
+    let fields = response.as_object().unwrap().keys().map(String::as_str);
+    fields
+        .filter(|field| !["ControlTime", "Debug"].contains(field))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_open_stream_is_sent_only_what_changed() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "zstd").await;
+    // The first response is the whole map.
+    let first = stream_a.raw().await.unwrap();
+    for field in [
+        "Node",
+        "DERPMap",
+        "DNSConfig",
+        "PacketFilter",
+        "UserProfiles",
+        "Domain",
+    ] {
+        assert!(first.get(field).is_some(), "{field} missing: {first:#}");
+    }
+
+    // A node joins: it is sent whole, and nothing else is.
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let joined = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&joined), ["PeersChanged"], "{joined:#}");
+    assert_eq!(joined["PeersChanged"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        joined["PeersChanged"][0]["Name"],
+        "node-b.rustscale.internal."
+    );
+    assert_eq!(joined["PeersChanged"][0]["Online"], false);
+
+    // It connects, reporting where it can be reached: only those
+    // fields of it are sent.
+    let stream_b = b.map_stream(2, "zstd").await;
+    let sent = raw_until(&mut stream_a, "b online", |m| {
+        m["PeersChangedPatch"][0]["Online"] == true
+    })
+    .await;
+    let mut patched = std::collections::BTreeSet::new();
+    for response in &sent {
+        assert_eq!(fields(response), ["PeersChangedPatch"], "{response:#}");
+        assert_eq!(response["PeersChangedPatch"].as_array().unwrap().len(), 1);
+        let patch = response["PeersChangedPatch"][0].as_object().unwrap();
+        assert_eq!(patch["NodeID"], 2);
+        patched.extend(patch.keys().cloned());
+    }
+    let patched: Vec<&str> = patched.iter().map(String::as_str).collect();
+    assert_eq!(patched, ["DiscoKey", "Endpoints", "NodeID", "Online"]);
+    assert_eq!(
+        sent[0]["PeersChangedPatch"][0]["Endpoints"],
+        json!(["192.0.2.2:41641"])
+    );
+
+    // It disconnects.
+    drop(stream_b);
+    drop(b);
+    let offline = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&offline), ["PeersChangedPatch"], "{offline:#}");
+    assert_eq!(
+        offline["PeersChangedPatch"],
+        json!([{"NodeID": 2, "Online": false}])
+    );
+
+    // The policy changes: the filter is sent, and the peers are not.
+    let policy = r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:22"]}]}"#;
+    server.state.tailnet.set_policy(policy).await.unwrap();
+    let filtered = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&filtered), ["PacketFilter"], "{filtered:#}");
+
+    // The node is deleted.
+    assert!(server.state.tailnet.delete_node(NodeId(2)).await.unwrap());
+    let removed = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&removed), ["PeersRemoved"], "{removed:#}");
+    assert_eq!(removed["PeersRemoved"], json!([2]));
+}
+
+#[tokio::test]
+async fn a_change_a_patch_cannot_say_sends_the_peer_whole() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "").await;
+    stream_a.until("peer b", |m| m["Peers"][0]["ID"] == 2).await;
+
+    // The device is renamed: a patch has no field for a name.
+    let renamed = json!({
+        "Version": 130,
+        "NodeKey": node_key(2),
+        "OmitPeers": true,
+        "Hostinfo": {"Hostname": "renamed", "OS": "linux", "NetInfo": {"PreferredDERP": 7}},
+    });
+    assert_eq!(b.post("/machine/map", renamed).await.status(), 200);
+    let sent = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&sent), ["PeersChanged"], "{sent:#}");
+    assert_eq!(
+        sent["PeersChanged"][0]["Name"],
+        "renamed.rustscale.internal."
+    );
+    assert_eq!(sent["PeersChanged"][0]["ID"], 2);
+
+    // The device moves to another home relay: that is part of the
+    // Hostinfo a patch does not carry.
+    let moved = json!({
+        "Version": 130,
+        "NodeKey": node_key(2),
+        "OmitPeers": true,
+        "Hostinfo": {"Hostname": "renamed", "OS": "linux", "NetInfo": {"PreferredDERP": 9}},
+    });
+    assert_eq!(b.post("/machine/map", moved).await.status(), 200);
+    let sent = stream_a.raw().await.unwrap();
+    assert_eq!(fields(&sent), ["PeersChanged"], "{sent:#}");
+    assert_eq!(sent["PeersChanged"][0]["HomeDERP"], 9);
+    assert_eq!(
+        sent["PeersChanged"][0]["Hostinfo"]["NetInfo"]["PreferredDERP"],
+        9
+    );
+}
+
+#[tokio::test]
+async fn clients_too_old_for_changes_are_sent_the_whole_map_again() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut old = a
+        .map_stream_as(1, "", super::MIN_VERSION_FOR_CHANGES - 1)
+        .await;
+    old.raw().await.unwrap();
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let sent = old.raw().await.unwrap();
+    assert!(sent.get("PeersChanged").is_none(), "{sent:#}");
+    assert_eq!(sent["Peers"][0]["ID"], 2);
+    assert_eq!(sent["Node"]["ID"], 1);
+    assert!(sent.get("DERPMap").is_some() && sent.get("DNSConfig").is_some());
+
+    // From the first version that understands every change, changes.
+    let mut c = server.connect(3).await;
+    c.register(3, "node-c", Some(&key)).await;
+    let mut new = c.map_stream_as(3, "", super::MIN_VERSION_FOR_CHANGES).await;
+    new.raw().await.unwrap();
+    assert!(server.state.tailnet.delete_node(NodeId(2)).await.unwrap());
+    let sent = raw_until(&mut new, "b removed", |m| m.get("PeersRemoved").is_some()).await;
+    let removed = sent.last().unwrap();
+    assert_eq!(fields(removed), ["PeersRemoved"], "{removed:#}");
 }
 
 #[tokio::test]

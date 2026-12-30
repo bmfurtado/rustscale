@@ -96,7 +96,7 @@ pub struct MapRequest {
     pub read_only: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MapResponse {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -111,6 +111,13 @@ pub struct MapResponse {
     /// clients read an empty `Peers` as "unchanged".
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub peers_removed: Vec<u64>,
+    /// Peers that are new, or changed in more than a patch can say. The
+    /// client keeps every other peer as it has it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peers_changed: Vec<Node>,
+    /// Changes to single fields of peers the client already has.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peers_changed_patch: Vec<PeerChange>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub domain: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,8 +141,75 @@ pub struct MapResponse {
     pub debug: Option<Debug>,
 }
 
+/// `tailcfg.PeerChange`: the fields of one peer that changed. A field
+/// left out stays as the client has it, so a patch can set a field but
+/// never clear one.
+///
+/// `DERPRegion` is left out: a node's home relay is part of its
+/// `Hostinfo`, which no patch carries, so a peer that changes relay is
+/// always sent whole.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PeerChange {
+    #[serde(rename = "NodeID")]
+    pub node_id: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disco_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
+    #[serde(
+        serialize_with = "go_time_out",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key_expiry: Option<SystemTime>,
+}
+
+impl PeerChange {
+    /// The patch that turns `old` into `new`, if their difference is one
+    /// a patch can say.
+    pub fn between(old: &Node, new: &Node) -> Option<Self> {
+        let changed = |differs: bool| differs.then_some(());
+        let patch = Self {
+            node_id: new.id,
+            endpoints: changed(old.endpoints != new.endpoints)
+                .map(|()| new.endpoints.clone())
+                .unwrap_or_default(),
+            key: changed(old.key != new.key).map(|()| new.key.clone()),
+            disco_key: changed(old.disco_key != new.disco_key).and(new.disco_key.clone()),
+            online: changed(old.online != new.online).and(new.online),
+            key_expiry: changed(old.key_expiry != new.key_expiry).and(new.key_expiry),
+        };
+        (patch.applied_to(old) == *new).then_some(patch)
+    }
+
+    /// `node` as a client holds it after this patch.
+    fn applied_to(&self, node: &Node) -> Node {
+        let mut node = node.clone();
+        if !self.endpoints.is_empty() {
+            node.endpoints.clone_from(&self.endpoints);
+        }
+        if let Some(key) = &self.key {
+            node.key.clone_from(key);
+        }
+        if self.disco_key.is_some() {
+            node.disco_key.clone_from(&self.disco_key);
+        }
+        if self.online.is_some() {
+            node.online = self.online;
+        }
+        if self.key_expiry.is_some() {
+            node.key_expiry = self.key_expiry;
+        }
+        node
+    }
+}
+
 /// The fields of `tailcfg.Debug` this server sets.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Debug {
     /// Tells the client to stop uploading its logs to Tailscale's log
@@ -146,13 +220,13 @@ pub struct Debug {
 }
 
 /// `tailcfg.SSHPolicy`: who the node's Tailscale SSH server lets in.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SshPolicy {
     /// Tried in order; the first match decides.
     pub rules: Vec<SshRule>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshRule {
     pub principals: Vec<SshPrincipal>,
@@ -162,14 +236,14 @@ pub struct SshRule {
     pub accept_env: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SshPrincipal {
     #[serde(rename = "nodeIP")]
     pub node_ip: IpAddr,
 }
 
 /// The fields of `tailcfg.SSHAction` this server sets.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshAction {
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -186,7 +260,7 @@ pub struct SshAction {
     pub allow_remote_port_forwarding: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Node {
     #[serde(rename = "ID")]
@@ -240,7 +314,7 @@ pub struct Node {
 }
 
 /// The fields of `tailcfg.DNSConfig` this server sets.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DnsConfig {
     /// Search domains, without trailing dots.
@@ -265,14 +339,14 @@ pub struct DnsConfig {
 
 /// `dnstype.Resolver`: an IP address for plain DNS, or an `https://` URL
 /// for DNS over HTTPS.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Resolver {
     pub addr: String,
 }
 
 /// `tailcfg.DNSRecord`.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DnsRecord {
     /// The full name, without a trailing dot.
@@ -284,7 +358,7 @@ pub struct DnsRecord {
     pub value: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct UserProfile {
     #[serde(rename = "ID")]
@@ -295,14 +369,14 @@ pub struct UserProfile {
     pub profile_pic_url: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DerpMap {
     /// Keyed by region id; Go encodes integer map keys as strings.
     pub regions: BTreeMap<String, DerpRegion>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DerpRegion {
     #[serde(rename = "RegionID")]
@@ -316,7 +390,7 @@ pub struct DerpRegion {
     pub nodes: Vec<DerpNode>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DerpNode {
     pub name: String,
@@ -341,7 +415,7 @@ pub struct DerpNode {
     pub can_port80: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct FilterRule {
     #[serde(rename = "SrcIPs")]
@@ -356,14 +430,14 @@ pub struct FilterRule {
 }
 
 /// Application capabilities the sources of a rule hold on `dsts`.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct CapGrant {
     pub dsts: Vec<String>,
     pub cap_map: rustscale_types::CapMap,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct NetPortRange {
     #[serde(rename = "IP")]
@@ -371,7 +445,7 @@ pub struct NetPortRange {
     pub ports: PortRange,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PortRange {
     pub first: u16,
@@ -514,6 +588,89 @@ mod tests {
         assert!(v.get("KeepAlive").is_none());
         assert!(v.get("Peers").is_none());
         assert_eq!(v["DERPMap"]["Regions"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_patch_sets_fields_and_cannot_clear_them() {
+        let old = Node {
+            id: 2,
+            key: "nodekey:aa".into(),
+            disco_key: Some("discokey:aa".into()),
+            endpoints: vec!["192.0.2.2:41641".parse().unwrap()],
+            home_derp: 7,
+            online: Some(false),
+            ..Node::default()
+        };
+        // Nothing but what changed is in the patch.
+        let new = Node {
+            online: Some(true),
+            endpoints: vec!["192.0.2.9:41641".parse().unwrap()],
+            ..old.clone()
+        };
+        let patch = PeerChange::between(&old, &new).unwrap();
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            serde_json::json!({"NodeID": 2, "Online": true, "Endpoints": ["192.0.2.9:41641"]})
+        );
+        let new = Node {
+            key: "nodekey:bb".into(),
+            disco_key: Some("discokey:bb".into()),
+            key_expiry: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            ..old.clone()
+        };
+        let patch = PeerChange::between(&old, &new).unwrap();
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            serde_json::json!({
+                "NodeID": 2, "Key": "nodekey:bb", "DiscoKey": "discokey:bb",
+                "KeyExpiry": "1970-01-01T00:00:01Z",
+            })
+        );
+
+        // A field that goes back to nothing, and any field a patch has
+        // no place for, cannot be patched.
+        let unpatchable = [
+            Node {
+                endpoints: vec![],
+                ..old.clone()
+            },
+            Node {
+                home_derp: 9,
+                ..old.clone()
+            },
+            Node {
+                disco_key: None,
+                ..old.clone()
+            },
+            Node {
+                online: None,
+                ..old.clone()
+            },
+            Node {
+                name: "other.example.".into(),
+                ..old.clone()
+            },
+            Node {
+                allowed_ips: vec!["10.0.0.0/8".into()],
+                ..old.clone()
+            },
+            Node {
+                tags: vec!["tag:web".into()],
+                ..old.clone()
+            },
+            Node {
+                expired: true,
+                ..old.clone()
+            },
+        ];
+        for new in unpatchable {
+            assert_eq!(PeerChange::between(&old, &new), None, "{new:?}");
+        }
+        let expiring = Node {
+            key_expiry: Some(SystemTime::UNIX_EPOCH),
+            ..old.clone()
+        };
+        assert_eq!(PeerChange::between(&expiring, &old), None);
     }
 
     #[test]

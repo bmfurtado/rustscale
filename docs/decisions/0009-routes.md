@@ -39,6 +39,61 @@ the places where it does not are listed under trade-offs.
   a node both advertises and is approved for, and compiles the filters
   for subnet routers and exit nodes from those.
 
+- **The policy approves routes too.** The policy file's `autoApprovers`
+  approve a route for a node as soon as it advertises it: an entry of
+  `routes` covers the route it names and every route inside it, for the
+  users, groups and tags listed, and `exitNode` covers the exit routes.
+  An entry for `0.0.0.0/0` approves every IPv4 subnet and no exit node.
+  The policy is asked when a node registers, when it reports other
+  routes, and for every node when the policy changes. It only ever adds
+  approvals: one it no longer gives stays until an administrator
+  withdraws it, and one an administrator withdraws comes back the next
+  time the node reports its routes if the policy still gives it. All of
+  this is as in Headscale, and the decisions match what Tailscale's
+  service approved in the captures where it was left to the policy.
+  The engine answers through a new `PolicyEngine::auto_approved_routes`,
+  which defaults to approving nothing.
+
+- **A device is told only of the routes the policy lets it use.** A
+  peer's route is left out of what a device is sent unless a rule lets
+  the device send to it or be reached from it, directly or through a
+  subnet the device itself routes, or the device routes the same subnet.
+  A device with no rule for a subnet therefore never sends traffic that
+  way, instead of sending it to a router that drops it. This is
+  Headscale's rule, and it gives the routes Tailscale's service sent in
+  the captures, apart from the overlapping-router captures Headscale
+  also leaves out of its comparison. The engine answers through
+  `PolicyEngine::peer_routes`, which defaults to keeping no route
+  back. The router itself is always told of everything it serves.
+  The exit routes cover every address, so they go by another test: a
+  device is told of an exit node only if a rule lets it send to the
+  internet, and only of a node serving both exit routes.
+
+- **A grant with `via` gives its sources the route on the routers it
+  names.** The core tells the engine, for every router, the routes it
+  serves and those it stands by for, and the engine answers with the
+  routes a device is told of on each peer. For a source of a `via`
+  grant that is the route on a router carrying one of the grant's tags
+  and on no other: the one serving the route for everyone if it is
+  among them, otherwise the one with the lowest id, even while a router
+  without the tag serves the route for everyone else. A device that
+  another rule lets reach the route without `via` keeps to the router
+  serving it for everyone. Exit nodes are not chosen between: a source
+  is offered every exit node the grant names. This is Headscale's
+  `ViaRoutesForPeer`, and it gives the routes Tailscale's service sent
+  in all of the grant captures.
+
+  Two things differ from Headscale. A subnet router that is not
+  connected, or whose key has run out, is nobody's way to a subnet
+  here, steered or not, where Headscale still hands a steered source
+  the route on its only named router while that router is away. Exit
+  nodes are offered while disconnected, as before, since each client
+  picks its own and sees which are online. And among several named
+  routers Headscale picks the one connected longest; the core keeps no
+  such record, so the lowest id is picked unless one of them already
+  serves the route. Whatever an engine answers, the core only passes
+  on a route on a router that can carry it now.
+
 ## Trade-offs
 
 - **Which router serves a subnet is kept in memory, not in the store.**

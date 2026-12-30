@@ -7,9 +7,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
-use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, parse_duration_secs};
+use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, Log, LogFormat, parse_duration_secs};
 use rustscale_server::tls::{RELOAD_INTERVAL, TlsListener};
-use rustscale_server::{AppState, admin};
+use rustscale_server::{AppState, VersionInfo, admin};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_CONFIG: &str = "/etc/rustscale/config.toml";
@@ -46,6 +46,8 @@ enum Command {
     Serve,
     /// Check a config file and exit.
     Configtest,
+    /// Print the version of this program.
+    Version,
     /// Manage users.
     #[command(subcommand)]
     Users(UsersCommand),
@@ -271,6 +273,16 @@ async fn main() -> anyhow::Result<()> {
             println!("config ok");
             Ok(())
         }
+        Command::Version => {
+            let info = VersionInfo::current();
+            match cli.output {
+                Output::Json => print_json(&info),
+                Output::Table => {
+                    println!("rustscale version {}", info.version);
+                    Ok(())
+                }
+            }
+        }
         Command::Serve => serve(Config::load(&cli.config)?).await,
         Command::Users(cmd) => users(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Preauthkeys(cmd) => keys(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
@@ -280,12 +292,14 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    init_logging(&config.log, std::env::var("RUST_LOG").ok());
+    // Connecting to a socket takes write permission on it.
+    if config.admin_socket_permission.0 & 0o002 != 0 {
+        tracing::warn!(
+            "admin_socket_permission lets every user of this machine open the admin \
+             socket and administer the server"
+        );
+    }
 
     let key_path = &config.noise_private_key_path;
     let control_key = ControlKey::load_or_create(key_path)
@@ -310,7 +324,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         }
     }
 
-    let admin_listener = admin::bind(&config.admin_socket)?;
+    let admin_listener = admin::bind(&config.admin_socket, config.admin_socket_permission)?;
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
         .with_context(|| format!("binding {}", config.listen_addr))?;
@@ -384,6 +398,29 @@ async fn shutdown_signal() {
         Err(_) => {
             let _ = interrupt.await;
         }
+    }
+}
+
+/// What is logged: `RUST_LOG` when it is set to something usable, else the
+/// config's level.
+fn log_filter(log: &Log, rust_log: Option<String>) -> EnvFilter {
+    rust_log
+        .filter(|directives| !directives.trim().is_empty())
+        .and_then(|directives| EnvFilter::try_new(directives).ok())
+        .unwrap_or_else(|| EnvFilter::new(log.level.as_str()))
+}
+
+fn init_logging(log: &Log, rust_log: Option<String>) {
+    let filter = log_filter(log, rust_log);
+    match log.format {
+        LogFormat::Text => tracing_subscriber::fmt()
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            .with_env_filter(filter)
+            .init(),
+        LogFormat::Json => tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .init(),
     }
 }
 
@@ -817,6 +854,26 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn the_log_level_comes_from_the_config_unless_rust_log_is_set() {
+        use rustscale_server::config::LogLevel;
+        let log = |level| Log {
+            level,
+            format: LogFormat::Text,
+        };
+        let shown = |level, rust_log: Option<&str>| {
+            log_filter(&log(level), rust_log.map(str::to_owned)).to_string()
+        };
+        assert_eq!(shown(LogLevel::Info, None), "info");
+        assert_eq!(shown(LogLevel::Debug, None), "debug");
+        assert_eq!(shown(LogLevel::Error, Some("")), "error");
+        assert_eq!(shown(LogLevel::Error, Some("trace")), "trace");
+        assert_eq!(
+            shown(LogLevel::Error, Some("warn,rustscale_core=debug")),
+            "rustscale_core=debug,warn"
+        );
     }
 
     #[test]

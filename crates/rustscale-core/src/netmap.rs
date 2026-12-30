@@ -55,32 +55,64 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         return Ok(None);
     };
 
+    let now = ctx.now();
+    let routers = tailnet.routers(nodes, now);
+    // What the node serves itself is its own; of its peers' routes it is
+    // told what the policy gives it.
+    let own = routers
+        .iter()
+        .find(|router| router.node == id && !router.serving.is_empty())
+        .map(|router| (id, router.serving.clone()));
+    let mut serving: BTreeMap<NodeId, Vec<IpNet>>;
     let (visible, filter, ssh) = match &tailnet.plugins.policy {
         Some(policy) => {
             let view = TailnetView {
                 users: all_users,
                 nodes,
             };
+            serving = if routers.iter().any(|router| router.node != id) {
+                policy.peer_routes(&ctx, view, id, &routers)?
+            } else {
+                BTreeMap::new()
+            };
+            // Whatever an engine answers, a node is told of a route only
+            // on a router able to carry it now.
+            for (peer, routes) in &mut serving {
+                let router = routers.iter().find(|router| router.node == *peer);
+                routes.retain(|route| {
+                    router.is_some_and(|router| {
+                        router.serving.contains(route) || router.standby.contains(route)
+                    })
+                });
+            }
+            serving.remove(&id);
             (
                 policy.visible_peers(&ctx, view, id)?,
                 policy.filter_for(&ctx, view, id)?,
                 policy.ssh_rules_for(&ctx, view, id)?,
             )
         }
-        None => (
-            nodes.iter().map(|n| n.id).filter(|p| *p != id).collect(),
-            // With no policy engine configured every node may reach every
-            // other, matching Headscale's behaviour without a policy file.
-            vec![FilterRule::allow_all()],
-            // SSH sessions are let in by rules only, and nothing here
-            // makes any.
-            Vec::new(),
-        ),
+        None => {
+            serving = routers
+                .iter()
+                .filter(|router| router.node != id && !router.serving.is_empty())
+                .map(|router| (router.node, router.serving.clone()))
+                .collect();
+            (
+                nodes.iter().map(|n| n.id).filter(|p| *p != id).collect(),
+                // With no policy engine configured every node may reach every
+                // other, matching Headscale's behaviour without a policy file.
+                vec![FilterRule::allow_all()],
+                // SSH sessions are let in by rules only, and nothing here
+                // makes any.
+                Vec::new(),
+            )
+        }
     };
+    serving.extend(own);
 
     // A node whose key expired is cut off until it logs in again: it is
     // told about nobody, and nobody is told about it.
-    let now = ctx.now();
     let self_expired = crate::key_expired(&node, now);
     let peers: Vec<(Node, bool)> = nodes
         .iter()
@@ -89,9 +121,9 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .map(|n| (n.clone(), tailnet.is_online(n.id)))
         .collect();
 
-    let mut serving = tailnet.serving(nodes, now);
-    serving
-        .retain(|served_by, _| *served_by == id || peers.iter().any(|(n, _)| n.id == *served_by));
+    serving.retain(|served_by, routes| {
+        !routes.is_empty() && (*served_by == id || peers.iter().any(|(n, _)| n.id == *served_by))
+    });
 
     let config = tailnet.config();
     let own_routes = node.routes();
@@ -131,6 +163,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         dns: DnsConfig::for_node(
             config.magic_dns,
             &config.base_domain,
+            (config.ipv4_prefix, config.ipv6_prefix),
             &config.dns,
             &tailnet.extra_records(),
         ),

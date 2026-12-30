@@ -3,7 +3,7 @@
 //! Headscale publishes these under `hscontrol/policy/v2/testdata/`
 //! (BSD-3-Clause). A capture holds the whole netmap of every device, of
 //! which the policy tests need only the packet filter and the list of
-//! peers, or the SSH rules, so the import keeps those and drops the rest.
+//! peers, so the import keeps those and drops the rest.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 /// What the tests of a category compare, and so what its captures keep.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Keep {
-    /// Each device's packet filter and peer list.
+    /// Each device's packet filter, peer list and peers' routes.
     Filters,
     /// Each device's SSH rules.
     SshRules,
@@ -28,6 +28,7 @@ const CATEGORIES: &[(&str, &str, Keep)] = &[
     ("acl_results", "acl", Keep::Filters),
     ("grant_results", "grant", Keep::Filters),
     ("policytest_results", "policytest", Keep::Filters),
+    ("routes_results", "routes", Keep::Filters),
     ("ssh_results", "ssh", Keep::SshRules),
     ("ssh_results/forwarding", "ssh-forwarding", Keep::SshRules),
 ];
@@ -112,13 +113,32 @@ fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
                 .collect();
             let mut peers = peers;
             peers.sort_unstable();
+            // What this device was told each peer routes: the routes the
+            // peer serves at all, and those of them this device may use.
+            let mut peer_routes = BTreeMap::new();
+            for peer in device["netmap"]["Peers"].as_array().into_iter().flatten() {
+                let (Some(name), Some(allowed)) = (short_name(peer), routes_of(peer)) else {
+                    continue;
+                };
+                let primary = match &peer["PrimaryRoutes"] {
+                    Value::Null => json!([]),
+                    routes => routes.clone(),
+                };
+                if !allowed.is_empty() || primary != json!([]) {
+                    peer_routes.insert(name, json!({ "allowed": allowed, "primary": primary }));
+                }
+            }
             let rules = match &device["packet_filter_rules"] {
                 Value::Null => json!([]),
                 rules => rules.clone(),
             };
             devices.insert(
                 name.clone(),
-                json!({ "packet_filter_rules": rules, "peers": peers }),
+                json!({
+                    "packet_filter_rules": rules,
+                    "peers": peers,
+                    "peer_routes": peer_routes,
+                }),
             );
         }
     }
@@ -159,23 +179,8 @@ fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
 /// the device's own netmap first, then at how its peers were told about
 /// it. `None` if no netmap mentions the device.
 fn observed_routes(captures: &Value, name: &str) -> Option<Vec<String>> {
-    let routes = |node: &Value| -> Option<Vec<String>> {
-        let addresses = node["Addresses"].as_array()?;
-        Some(
-            node["AllowedIPs"]
-                .as_array()?
-                .iter()
-                .filter(|ip| !addresses.contains(ip))
-                .filter_map(|ip| ip.as_str().map(str::to_owned))
-                .collect(),
-        )
-    };
-    let is_named = |node: &&Value| {
-        node["Name"]
-            .as_str()
-            .and_then(|fqdn| fqdn.split('.').next())
-            == Some(name)
-    };
+    let routes = routes_of;
+    let is_named = |node: &&Value| short_name(node) == Some(name);
 
     let own = &captures[name]["netmap"]["SelfNode"];
     if let Some(found) = routes(own) {
@@ -187,4 +192,23 @@ fn observed_routes(captures: &Value, name: &str) -> Option<Vec<String>> {
         .flat_map(|device| device["netmap"]["Peers"].as_array().into_iter().flatten())
         .find(is_named)
         .and_then(routes)
+}
+
+/// The first label of a node's name in a netmap.
+fn short_name(node: &Value) -> Option<&str> {
+    node["Name"].as_str()?.split('.').next()
+}
+
+/// What a netmap lists in a node's `AllowedIPs` beyond the node's own
+/// addresses.
+fn routes_of(node: &Value) -> Option<Vec<String>> {
+    let addresses = node["Addresses"].as_array()?;
+    Some(
+        node["AllowedIPs"]
+            .as_array()?
+            .iter()
+            .filter(|ip| !addresses.contains(ip))
+            .filter_map(|ip| ip.as_str().map(str::to_owned))
+            .collect(),
+    )
 }
