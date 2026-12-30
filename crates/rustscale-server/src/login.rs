@@ -445,7 +445,17 @@ async fn callback(
     } else {
         match pending_ssh_check(&state, id.as_str()).await {
             Ok(_) => format!("/ssh/check/{id}/confirm"),
-            Err(_) => return with_cookie(expired(), &spent_cookie),
+            // Whatever the login was for has stopped waiting while
+            // the person was at the provider. It may have been either,
+            // so the page says what holds for both.
+            Err(_) => {
+                let gone = message(
+                    StatusCode::NOT_FOUND,
+                    "Link expired",
+                    "This link is no longer valid. Start again from your device.",
+                );
+                return with_cookie(gone, &spent_cookie);
+            }
         }
     };
     let (Some(cookie_value), Some(csrf)) = (random_token(), random_token()) else {

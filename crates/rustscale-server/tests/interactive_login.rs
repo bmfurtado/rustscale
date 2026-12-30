@@ -461,8 +461,8 @@ fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_login
     assert_eq!(a.account().unwrap().0, "alice");
 }
 
-/// What a client reports about itself after an OIDC login, in a form
-/// that can be compared between control servers.
+/// A login held under a check rule goes through once the owner of the
+/// connecting device has signed in at the provider and confirmed it.
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn an_ssh_check_is_answered_by_signing_in_again_as_the_devices_owner() {
@@ -585,6 +585,8 @@ fn an_ssh_check_is_answered_by_signing_in_again_as_the_devices_owner() {
     );
 }
 
+/// What a client reports about itself after an OIDC login, in a form
+/// that can be compared between control servers.
 fn observed(node: &TailscaleNode) -> serde_json::Value {
     let status = node.status().unwrap();
     let (login_name, display_name) = node.account().unwrap();

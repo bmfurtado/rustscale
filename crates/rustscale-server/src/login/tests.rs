@@ -660,6 +660,25 @@ async fn signing_in_again_lets_a_held_ssh_connection_in() {
         site.ask(laptop, desk, Some(&id)).await,
         SshCheckAnswer::Refuse(SshCheckRefusal::Denied)
     );
+
+    // A connection that stops waiting while she is at the provider
+    // leaves her with a page that does not send her to register a
+    // device.
+    let id = site.held(laptop, desk).await;
+    let start = site.get(&format!("/ssh/check/{id}"), "").await;
+    let state = start.location().rsplit('=').next().unwrap().to_owned();
+    assert!(
+        site.state
+            .tailnet
+            .decide_ssh_check(&id, false)
+            .await
+            .unwrap()
+    );
+    let callback = format!("/oidc/callback?state={state}&code=c");
+    let back = site.get(&callback, &start.cookie()).await;
+    assert_eq!(back.status, StatusCode::NOT_FOUND, "{}", back.body);
+    assert!(back.body.contains("Start again from your device"));
+    assert!(!back.body.contains("tailscale up"), "{}", back.body);
 }
 
 #[tokio::test]
