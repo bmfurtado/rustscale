@@ -2480,6 +2480,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
