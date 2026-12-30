@@ -494,7 +494,7 @@ fn oidc_login_looks_the_same_to_a_client_as_on_headscale() {
     let ours = TailscaleNode::start(&s.net, "node-a").unwrap();
     s.log_in(&ours, "alice@example.com");
 
-    let port = free_port().unwrap();
+    let port = Headscale::oidc_port().unwrap();
     let dex = Dex::start(&s.net, Dex::ALIAS, &Headscale::oidc_callback(port)).unwrap();
     let hs = Headscale::start_with_oidc(&s.net, port, &dex).unwrap();
     let theirs = TailscaleNode::start(&s.net, "node-a").unwrap();

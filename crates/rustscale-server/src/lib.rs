@@ -657,6 +657,7 @@ mod tests {
         let full = json!({
             "name": "alice",
             "display_name": " Alice Example ",
+            "email": "alice@example.com",
             "picture_url": "https://example.com/alice.png",
         });
         let (status, alice) = call(&app, "POST", "/v1/users", Some(full)).await;
@@ -667,18 +668,32 @@ mod tests {
                 "id": 1,
                 "name": "alice",
                 "display_name": "Alice Example",
+                "email": "alice@example.com",
                 "picture_url": "https://example.com/alice.png",
                 "login": "alice",
                 "role": "member",
             })
         );
-        let (_, bob) = call(&app, "POST", "/v1/users", Some(json!({"name": "bob"}))).await;
+        let (_, bob) = call(
+            &app,
+            "POST",
+            "/v1/users",
+            Some(json!({"name": "bob", "email": "bob@example.com"})),
+        )
+        .await;
         assert_eq!(
             bob,
-            json!({"id": 2, "name": "bob", "login": "bob", "role": "member"})
+            json!({
+                "id": 2,
+                "name": "bob",
+                "email": "bob@example.com",
+                "login": "bob",
+                "role": "member",
+            })
         );
         // Refused, and no user is left behind.
         for bad in [
+            json!({"name": "carol", "email": " "}),
             json!({"name": "carol", "display_name": ""}),
             json!({"name": "carol", "picture_url": " "}),
             json!({"name": "carol", "picture_url": "javascript:alert(1)"}),
@@ -710,14 +725,19 @@ mod tests {
         assert_eq!(list("?").await, [1, 2, 3]);
         assert_eq!(list("?id=2").await, [2]);
         assert_eq!(list("?name=alice").await, [1]);
+        // By address, whether a provider gave it or an administrator
+        // noted it.
         assert_eq!(list("?email=dave%40example.com").await, [3]);
+        assert_eq!(list("?email=bob%40example.com").await, [2]);
         assert!(
             list("?name=alice&email=dave%40example.com")
                 .await
                 .is_empty()
         );
+        assert!(list("?name=alice&email=bob%40example.com").await.is_empty());
         assert!(list("?name=carol").await.is_empty());
         assert!(list("?email=dave").await.is_empty());
+        assert!(list("?email=alice").await.is_empty());
     }
 
     #[tokio::test]
@@ -2396,6 +2416,7 @@ mod tests {
                 &admin::CreateUser {
                     name: "alice".into(),
                     display_name: Some("Alice".into()),
+                    email: None,
                     picture_url: None,
                 },
             )

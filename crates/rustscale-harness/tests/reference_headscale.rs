@@ -5,9 +5,7 @@
 
 use std::time::Duration;
 
-use rustscale_harness::{
-    Browser, Dex, Headscale, Network, TailscaleNode, free_port, require_docker,
-};
+use rustscale_harness::{Browser, Dex, Headscale, Network, TailscaleNode, require_docker};
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
@@ -43,7 +41,7 @@ fn headscale_two_nodes_register_and_ping() {
 fn headscale_oidc_login_through_dex() {
     require_docker!();
     let net = Network::create().unwrap();
-    let port = free_port().unwrap();
+    let port = Headscale::oidc_port().unwrap();
     let dex = Dex::start(&net, Dex::ALIAS, &Headscale::oidc_callback(port)).unwrap();
     let hs = Headscale::start_with_oidc(&net, port, &dex).unwrap();
     let a = TailscaleNode::start(&net, "node-a").unwrap();

@@ -235,6 +235,7 @@ impl Store for MemoryStore {
             return Err(PluginError::Invalid(PROVIDER_PROFILES.into()));
         }
         user.display_name = profile.display_name;
+        user.email = profile.email;
         user.profile_pic_url = profile.profile_pic_url;
         Ok(user.clone())
     }
