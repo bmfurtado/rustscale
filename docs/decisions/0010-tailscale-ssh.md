@@ -137,7 +137,8 @@ when the connection was held.
   signs in is told that the connection is not theirs and is shown
   nothing about it. The provider's own rules on who may log in apply as
   for any login.
-- **Proposed, not yet agreed: the provider is asked for a new sign-in.**
+- **The provider is asked for a new sign-in** (the maintainer chose
+  this over accepting a session, 2026-12-30).
   A check asks whether the person is at the keyboard now, and a session
   the provider still has with their browser does not say so: whoever
   holds the unlocked device would come back from the provider without
