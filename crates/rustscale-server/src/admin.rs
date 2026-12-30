@@ -981,7 +981,14 @@ async fn update_client(
         ClientUpdate::Started => {
             let owner = user_names(&state).await?(node.user);
             let serving = tailnet.serving_routes().await.map_err(core_error)?;
-            return Ok(Json(node_view(&state, &serving, node, owner)));
+            let without_ipv4 = tailnet.nodes_without_ipv4().await.map_err(core_error)?;
+            return Ok(Json(node_view(
+                &state,
+                &serving,
+                &without_ipv4,
+                node,
+                owner,
+            )));
         }
         ClientUpdate::NotConnected => (
             StatusCode::CONFLICT,
