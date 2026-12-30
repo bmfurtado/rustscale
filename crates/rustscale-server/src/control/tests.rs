@@ -1858,6 +1858,140 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
     assert_eq!((status, &action["reject"]), (200, &json!(true)));
 }
 
+/// A server with alice's laptop (node 1, machine 1) and `web` tagged
+/// devices (nodes 2.., machines 2..), each of which holds root logins
+/// from any member's device for a check, as `period` says.
+async fn check_rule_setup(web: u8, period: &str) -> (Server, NoiseClient, Vec<NoiseClient>) {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut laptop = server.connect(1).await;
+    laptop.register(1, "laptop", Some(&key)).await;
+    let mut devices = Vec::new();
+    for n in 2..2 + web {
+        let key = server
+            .auth_key(
+                "alice",
+                rustscale_auth_preauth::KeyOptions {
+                    tags: ["tag:web".to_owned()].into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let mut device = server.connect(n).await;
+        device.register(n, &format!("web{n}"), Some(&key)).await;
+        devices.push(device);
+    }
+    let policy = format!(
+        r#"{{
+            "tagOwners": {{"tag:web": ["alice@"]}},
+            "ssh": [{{"action": "check", "src": ["autogroup:member"], "dst": ["tag:web"],
+                      "users": ["root"], "checkPeriod": "{period}"}}],
+        }}"#
+    );
+    server.state.tailnet.set_policy(&policy).await.unwrap();
+    (server, laptop, devices)
+}
+
+fn root_login(source: u8, destination: u8) -> String {
+    format!("/machine/ssh/action/{source}/to/{destination}?ssh_user=root&local_user=root")
+}
+
+#[tokio::test]
+async fn an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_held() {
+    let (server, mut laptop, mut devices) = check_rule_setup(1, "12h").await;
+    let tailnet = &server.state.tailnet;
+    let web = &mut devices[0];
+    let ask = root_login(1, 2);
+
+    // The administrator is shown a connection from alice's laptop.
+    let (id, wait) = sign_in(&web.get(&ask).await.1);
+    let shown = tailnet.pending_ssh_check(&id).await.unwrap().unwrap();
+    assert_eq!(shown.user.name, "alice");
+
+    // Before they answer, the laptop logs in again, under a new node
+    // key. Whoever is behind it now is not who the administrator was
+    // asked about: the connection is no longer listed.
+    let key = server.auth_key("alice", Default::default()).await;
+    laptop.register(9, "laptop", Some(&key)).await;
+    let node = tailnet.plugins().store.get_node(NodeId(1)).await.unwrap();
+    assert_eq!(
+        node.unwrap().node_key.to_string(),
+        node_key(9),
+        "the node logged in again"
+    );
+    assert!(tailnet.pending_ssh_check(&id).await.unwrap().is_none());
+    assert_eq!(tailnet.pending_ssh_checks().await.unwrap(), []);
+
+    // An approval of the id they were shown lets nothing in and proves
+    // nothing: the device is told to hold on for a new check.
+    tailnet.decide_ssh_check(&id, true);
+    let (_, action) = web.get(&wait).await;
+    assert_eq!(action["accept"], Value::Null, "{action}");
+    let (again, wait) = sign_in(&action);
+    assert_ne!(again, id);
+    assert!(tailnet.pending_ssh_check(&again).await.unwrap().is_some());
+    assert!(web.get(&ask).await.1["holdAndDelegate"].is_string());
+
+    // The same goes for a node that is given a new expiry.
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    tailnet
+        .set_node_expiry(NodeId(1), Some(later))
+        .await
+        .unwrap();
+    assert!(tailnet.pending_ssh_check(&again).await.unwrap().is_none());
+    tailnet.decide_ssh_check(&again, true);
+    let (_, action) = web.get(&wait).await;
+    assert_eq!(action["accept"], Value::Null, "{action}");
+    assert!(action["holdAndDelegate"].is_string(), "{action}");
+    assert!(web.get(&ask).await.1["holdAndDelegate"].is_string());
+}
+
+#[tokio::test]
+async fn one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server() {
+    let (server, _laptop, mut devices) = check_rule_setup(5, "always").await;
+    let tailnet = &server.state.tailnet;
+    // A second device of alice's: node 7.
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut phone = server.connect(7).await;
+    phone.register(7, "phone", Some(&key)).await;
+
+    // The laptop opens connection after connection to one device. Only
+    // the four newest wait; an older one is dropped for each new one.
+    let mut opened = Vec::new();
+    for _ in 0..6 {
+        opened.push(sign_in(&devices[0].get(&root_login(1, 2)).await.1));
+    }
+    let waiting = tailnet.pending_ssh_checks().await.unwrap();
+    assert_eq!(waiting.len(), 4);
+    for (id, _) in &opened[..2] {
+        assert!(tailnet.pending_ssh_check(id).await.unwrap().is_none());
+        assert!(!tailnet.decide_ssh_check(id, true));
+    }
+    // The phone's connection to that device is held like any other.
+    assert!(devices[0].get(&root_login(7, 2)).await.1["holdAndDelegate"].is_string());
+
+    // Nor can the laptop take the server's slots by spreading out: it
+    // has sixteen in all.
+    for (n, device) in devices.iter_mut().enumerate().skip(1).take(3) {
+        for _ in 0..4 {
+            let (_, action) = device.get(&root_login(1, 2 + n as u8)).await;
+            assert!(action["holdAndDelegate"].is_string(), "{action}");
+        }
+    }
+    let (status, action) = devices[4].get(&root_login(1, 6)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        action,
+        json!({
+            "reject": true,
+            "message": "# Too many connections are waiting to be confirmed. Try again in a \
+                        few minutes.\n",
+        })
+    );
+    // Everyone else is still asked.
+    assert!(devices[4].get(&root_login(7, 6)).await.1["holdAndDelegate"].is_string());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() {
     let server = server().await;

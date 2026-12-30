@@ -111,11 +111,19 @@ whether the person behind it has proved who they are lately.
   in the store would spare people that, at the price of a record that
   outlives the process and lets connections in on the strength of it.
 - **One approval lets one connection in.** Every held connection has its
-  own link, good for fifteen minutes; a device holds at most 64 at a
-  time. Two connections waiting side by side need two approvals, so
-  that under `always` nobody slips in beside a person who is being
-  vouched for. Where the proof counts for a period, the second can
-  simply be opened again.
+  own link, good for fifteen minutes. Two connections waiting side by
+  side need two approvals, so that under `always` nobody slips in beside
+  a person who is being vouched for. Where the proof counts for a
+  period, the second can simply be opened again.
+- **An approval is for the node as it was when the connection was
+  held.** If the node has logged in again or changed hands by the time
+  the approval arrives, the connection is not let in and no proof is
+  recorded; the device is given a new link, and the old one is no longer
+  listed.
+- **Waiting connections are limited**, so that one device cannot shut
+  others out: four from one device to another (a fifth replaces the
+  oldest, as when a person gives up and tries again), sixteen from one
+  device in all, 64 to one device.
 - **The server works out the rule again when a device asks.** It is told
   the login name asked for and the local user, finds the first rule the
   device would have used, and refuses when that is not a `check` rule

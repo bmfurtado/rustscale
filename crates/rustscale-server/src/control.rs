@@ -263,8 +263,7 @@ async fn ssh_action(
             SshCheckRefusal::Denied => "The connection was not approved.",
             SshCheckRefusal::TimedOut => "Nobody confirmed the connection in time.",
             SshCheckRefusal::Busy => {
-                "Too many connections to this device are waiting to be confirmed. Try again \
-                 in a few minutes."
+                "Too many connections are waiting to be confirmed. Try again in a few minutes."
             }
         }),
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
