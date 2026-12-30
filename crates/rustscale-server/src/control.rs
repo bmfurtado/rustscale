@@ -679,7 +679,11 @@ fn map_response(
         .iter()
         .map(|(n, online)| {
             let routes = routes_of(netmap, n);
-            ts_node(n, netmap.fqdn(n), routes, routes, Some(*online))
+            let mut peer = ts_node(n, netmap.fqdn(n), routes, routes, Some(*online));
+            if let Some(capabilities) = netmap.peer_capabilities.get(&n.id) {
+                peer.cap_map.clone_from(capabilities);
+            }
+            peer
         })
         .collect();
     peers.sort_by_key(|p| p.id);
