@@ -13,6 +13,7 @@ mod checks;
 mod compile;
 mod engine;
 mod model;
+mod ssh;
 
 pub use checks::{FailedTest, TestsFailed};
 pub use compile::{Evaluation, PolicyNode, PolicyUser, Router, TagsRefused, Tailnet};
@@ -21,3 +22,4 @@ pub use model::{
     Acl, Alias, AutoApprovers, AutoGroup, Destination, Grant, NodeAttr, Owner, Policy, PolicyError,
     PolicyTest, ProtocolPorts,
 };
+pub use ssh::{CheckPeriod, Ssh};

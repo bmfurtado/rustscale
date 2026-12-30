@@ -1,4 +1,7 @@
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -24,6 +27,76 @@ pub struct TailscaleNode {
 pub struct UpOutcome {
     pub success: bool,
     pub output: String,
+}
+
+/// The client image with an OpenSSH client and a Debian userland added,
+/// for tests of Tailscale SSH: `tailscale ssh` runs the system's `ssh`,
+/// and the SSH server logs people in as local users. Built on first use
+/// from images only, so it needs no package mirror.
+fn ssh_image() -> anyhow::Result<String> {
+    static BUILT: OnceLock<Result<String, String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let version = tailscale_version();
+            let tag = format!("rustscale-harness/tailscale-ssh:{version}");
+            let dockerfile = format!(
+                "FROM tailscale/tailscale:{version} AS tailscale\n\
+                 FROM buildpack-deps:bookworm-scm\n\
+                 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled \
+                 /usr/local/bin/\n"
+            );
+            let mut build = Command::new("docker")
+                .args(["build", "--quiet", "--tag", &tag, "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("running docker build: {e}"))?;
+            build
+                .stdin
+                .take()
+                .expect("stdin is piped")
+                .write_all(dockerfile.as_bytes())
+                .map_err(|e| format!("writing the Dockerfile: {e}"))?;
+            let out = build
+                .wait_with_output()
+                .map_err(|e| format!("waiting for docker build: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "docker build failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(tag)
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
+/// What Tailscale's SSH server says, in every message with which it
+/// turns a session away because the policy it was sent has no rule for
+/// it.
+const SSH_DENIAL: &str = "tailnet policy does not permit you to SSH";
+
+/// How an attempt to open an SSH session ended, when the other side's
+/// SSH server answered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshLogin {
+    /// The session ran the command, which printed this.
+    In(String),
+    /// The SSH server turned the session away under the tailnet policy,
+    /// with this complaint.
+    Refused(String),
+}
+
+impl SshLogin {
+    /// What the command printed, if the session was let in.
+    pub fn output(&self) -> Option<&str> {
+        match self {
+            Self::In(output) => Some(output),
+            Self::Refused(_) => None,
+        }
+    }
 }
 
 impl TailscaleNode {
@@ -110,6 +183,23 @@ impl TailscaleNode {
         plain_http_relays: bool,
     ) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
+        Self::start_image(nets, hostname, &image, env, docker, plain_http_relays)
+    }
+
+    /// Like [`start`](Self::start), in a container that can also be an
+    /// SSH client and has local users to log in as.
+    pub fn start_with_ssh(net: &Network, hostname: &str) -> anyhow::Result<Self> {
+        Self::start_image(&[net], hostname, &ssh_image()?, &[], &[], true)
+    }
+
+    fn start_image(
+        nets: &[&Network],
+        hostname: &str,
+        image: &str,
+        env: &[&str],
+        docker: &[&str],
+        plain_http_relays: bool,
+    ) -> anyhow::Result<Self> {
         let mut args = Vec::new();
         for net in nets {
             args.extend_from_slice(&["--network", net.name()]);
@@ -130,10 +220,11 @@ impl TailscaleNode {
         args.extend_from_slice(&[
             "--entrypoint",
             "tailscaled",
-            &image,
+            image,
             "--tun=userspace-networking",
             "--state=mem:",
-            // Where files received by Taildrop wait to be picked up.
+            // Where files received by Taildrop wait to be picked up, and
+            // where the SSH server keeps its host keys.
             "--statedir=/var/lib/tailscale",
         ]);
         let container = Container::run(unique_name(hostname), &args)?;
@@ -550,6 +641,54 @@ impl TailscaleNode {
             );
         }
         Ok(text)
+    }
+
+    /// Turn on this node's Tailscale SSH server.
+    pub fn enable_ssh(&self) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&["tailscale", "set", "--ssh"])
+            .map(drop)
+    }
+
+    /// Create a local user to log in as. Needs
+    /// [`start_with_ssh`](Self::start_with_ssh).
+    pub fn add_local_user(&self, name: &str) -> anyhow::Result<()> {
+        self.container
+            .exec_ok(&["useradd", "--create-home", name])
+            .map(drop)
+    }
+
+    /// `tailscale ssh <user>@<host> <command>` from this node, which
+    /// needs [`start_with_ssh`](Self::start_with_ssh). Tells a session
+    /// the other side let in from one its SSH server turned away under
+    /// the tailnet policy; anything else (nothing answering within
+    /// `timeout`, a name that does not resolve, no SSH server) is an
+    /// error, so a test never takes a broken connection for a refusal.
+    pub fn ssh(
+        &self,
+        user: &str,
+        host: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<SshLogin> {
+        let secs = timeout.as_secs().max(1).to_string();
+        let target = format!("{user}@{host}");
+        let out = self
+            .container
+            .exec(&["timeout", &secs, "tailscale", "ssh", &target, command])?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if out.status.success() {
+            return Ok(SshLogin::In(stdout));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if stderr.contains(SSH_DENIAL) {
+            return Ok(SshLogin::Refused(stderr));
+        }
+        bail!(
+            "{} could not ssh to {target} ({}): {stdout}{stderr}",
+            self.hostname,
+            out.status
+        );
     }
 
     /// `tailscale netcheck --format=json`: what the client finds out

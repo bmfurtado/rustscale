@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ipnet::IpNet;
 use rustscale_plugin_api::TailnetView;
-use rustscale_types::{DerpMap, FilterRule, Node, NodeId, User, UserId};
+use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
@@ -19,6 +19,14 @@ pub const CAP_FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
 /// where Tailscale's IPv4 range is already in use.
 const ATTR_DISABLE_IPV4: &str = "disable-ipv4";
 
+/// Lets a node turn its Tailscale SSH server on; a client refuses to
+/// without it. Who is let in is still up to the SSH rules, and there are
+/// none unless the policy makes some.
+pub const CAP_SSH: &str = "https://tailscale.com/cap/ssh";
+
+/// Lets a node's SSH server honour a rule's `acceptEnv`.
+pub const CAP_SSH_ENV_VARS: &str = "ssh-env-vars";
+
 /// A node's view of the tailnet at one moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetMap {
@@ -32,6 +40,9 @@ pub struct NetMap {
     /// [`User::login_name`].
     pub login_names: BTreeMap<UserId, String>,
     pub filter: Vec<FilterRule>,
+    /// Who may open a Tailscale SSH session to this node, and as whom.
+    /// Empty means nobody.
+    pub ssh: Vec<SshRule>,
     /// The routes this node and its peers serve now, beyond their own
     /// addresses: subnet routes each was chosen to serve, and exit
     /// routes. A node serving none has no entry.
@@ -76,7 +87,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .find(|router| router.node == id && !router.serving.is_empty())
         .map(|router| (id, router.serving.clone()));
     let mut serving: BTreeMap<NodeId, Vec<IpNet>>;
-    let (visible, filter, attributes) = match &tailnet.plugins.policy {
+    let (visible, filter, ssh, attributes) = match &tailnet.plugins.policy {
         Some(policy) => {
             let view = TailnetView {
                 users: all_users,
@@ -101,6 +112,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
             (
                 policy.visible_peers(&ctx, view, id)?,
                 policy.filter_for(&ctx, view, id)?,
+                policy.ssh_rules_for(&ctx, view, id)?,
                 policy.node_attributes(&ctx, view)?,
             )
         }
@@ -115,6 +127,9 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
                 // With no policy engine configured every node may reach every
                 // other, matching Headscale's behaviour without a policy file.
                 vec![FilterRule::allow_all()],
+                // SSH sessions are let in by rules only, and nothing here
+                // makes any.
+                Vec::new(),
                 BTreeMap::new(),
             )
         }
@@ -172,6 +187,8 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .collect();
 
     let mut capabilities = BTreeMap::new();
+    capabilities.insert(CAP_SSH.to_owned(), Vec::new());
+    capabilities.insert(CAP_SSH_ENV_VARS.to_owned(), Vec::new());
     // Not for tagged nodes. Clients send files between nodes of one
     // account, and all tagged nodes are shown under the same one, so with
     // the capability every tagged node could send files to every other,
@@ -193,6 +210,8 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         users,
         login_names,
         filter,
+        // A node whose key expired is cut off from SSH as from the rest.
+        ssh: if self_expired { Vec::new() } else { ssh },
         routes: serving,
         own_routes,
         derp: tailnet.derp_map_in(&ctx).await?,

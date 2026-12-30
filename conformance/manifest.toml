@@ -603,8 +603,15 @@ tests = [
 id = "policy.ssh"
 area = "policy"
 source = "headscale"
-description = "Tailscale SSH rules"
-status = "planned"
+description = "Tailscale SSH rules (accept rules; check mode and sshTests are not there yet)"
+status = "partial"
+tests = [
+    "rustscale-policy::ssh_rules_match_tailscale",
+    "rustscale-policy::ssh_policies_tailscale_rejects_are_rejected_with_its_message",
+    "rustscale-server::ssh_rules_reach_the_device_they_open_and_leave_with_the_policy",
+    "rustscale-server::ssh_rules_decide_who_logs_in_as_whom",
+    "rustscale-server::ssh_rules_let_in_the_same_logins_as_on_headscale",
+]
 
 [[feature]]
 id = "policy.autoapprovers"

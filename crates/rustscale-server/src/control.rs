@@ -555,12 +555,47 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         packet_filter: Some(netmap.filter.iter().map(filter_rule).collect()),
         user_profiles,
         dns_config: Some(dns_config(&netmap.dns)),
+        ssh_policy: Some(tailcfg::SshPolicy {
+            rules: netmap.ssh.iter().map(ssh_rule).collect(),
+        }),
         control_time: Some(SystemTime::now()),
         // In every map, because a client forgets it when it restarts.
         debug: (!netmap.client_log_upload).then_some(tailcfg::Debug {
             disable_log_tail: true,
         }),
         ..Default::default()
+    }
+}
+
+fn ssh_rule(rule: &rustscale_types::SshRule) -> tailcfg::SshRule {
+    let action = match rule.action {
+        rustscale_types::SshAction::Accept => tailcfg::SshAction {
+            accept: true,
+            allow_agent_forwarding: true,
+            allow_local_port_forwarding: true,
+            allow_remote_port_forwarding: true,
+            ..Default::default()
+        },
+        // TODO(#49): hold the session and have the node ask this server
+        // whether to let it in. Until the server can answer, a rule that
+        // wants a check lets nothing in.
+        rustscale_types::SshAction::Check => tailcfg::SshAction {
+            reject: true,
+            message: "This connection needs a check that the control server cannot perform \
+                      yet.\n"
+                .to_owned(),
+            ..Default::default()
+        },
+    };
+    tailcfg::SshRule {
+        principals: rule
+            .principals
+            .iter()
+            .map(|ip| tailcfg::SshPrincipal { node_ip: *ip })
+            .collect(),
+        ssh_users: rule.ssh_users.clone(),
+        action,
+        accept_env: rule.accept_env.clone(),
     }
 }
 
@@ -640,6 +675,7 @@ fn map_changes(
             .and(new.packet_filter.clone()),
         user_profiles,
         dns_config: changed(old.dns_config != new.dns_config).and(new.dns_config.clone()),
+        ssh_policy: changed(old.ssh_policy != new.ssh_policy).and(new.ssh_policy.clone()),
         ..Default::default()
     };
     (response != tailcfg::MapResponse::default()).then(|| tailcfg::MapResponse {

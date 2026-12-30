@@ -1,10 +1,10 @@
 # Captures from Tailscale's hosted control plane
 
 Each file records a policy submitted to Tailscale, whether Tailscale
-accepted it, and for an accepted policy the packet filter and peer list
-every device of the tailnet was then sent. The ACL captures share one
-eight-device tailnet; the grant captures bring their own, of up to
-fifteen devices. They are the
+accepted it, and for an accepted policy what every device of the tailnet
+was then sent: the packet filter and peer list, or the SSH rules. The ACL
+and SSH captures share one eight-device tailnet; the grant captures bring
+their own, of up to fifteen devices. They are the
 reference the policy engine is tested against
 (`tests/tailscale_captures.rs`).
 
@@ -37,6 +37,8 @@ cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata
 | `nodeattrs.jsonl.zst` | `nodeattrs_results/` | 101 policies: 66 using `nodeAttrs` or `randomizeClientPort` (62 accepted, 4 rejected) and 35 about the `derpMap` section, which the tests leave out |
 | `policytest.jsonl.zst` | `policytest_results/` | 72 policies with a `tests` section: 13 accepted, 59 refused over their tests |
 | `routes.jsonl.zst` | `routes_results/` | 153 policies on tailnets with subnet routers and exit nodes, most with `autoApprovers` |
+| `ssh.jsonl.zst` | `ssh_results/` | 147 policies using `ssh`: 89 accepted, 58 rejected with an error message |
+| `ssh-forwarding.jsonl.zst` | `ssh_results/forwarding/` | 8 policies trying port-forwarding fields in `ssh`: 2 accepted, 6 rejected for a field that does not exist |
 
 Fields of a capture:
 
@@ -52,6 +54,9 @@ Fields of a capture:
   failed (`user` is the entry's `src`) and what Tailscale said of each.
 - `devices.<name>.packet_filter_rules`: the filter sent to that device.
 - `devices.<name>.peers`: the devices in its netmap.
+- `devices.<name>.ssh_rules`: in the `ssh` files, in place of the two
+  above, the SSH rules sent to that device. The address a `check` rule
+  tells the device to ask is a placeholder.
 
 The `nodeAttrs` captures record something else about each device, and
 leave the filter and peers out:
