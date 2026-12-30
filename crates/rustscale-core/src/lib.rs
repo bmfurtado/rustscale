@@ -144,8 +144,8 @@ pub enum CoreError {
     #[error("that node key belongs to another node")]
     NodeKeyInUse,
     #[error(
-        "this machine has nodes of several users, and a tagged key cannot tell which of them \
-         to take over; remove all but one of them first"
+        "this machine has nodes of several users, none of them the user the tagged key \
+         belongs to, so the key cannot tell which to take over; remove all but one of them first"
     )]
     AmbiguousMachine,
     /// A user who logs in asking for tags would need the machine's tagged

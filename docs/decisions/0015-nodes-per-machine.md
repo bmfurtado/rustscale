@@ -21,8 +21,9 @@ Status: proposed (2026-12-29).
   the node another user has on the same machine.
 - **A machine has at most one tagged node.** A tagged node belongs to
   its tags, whoever put it there. A key with tags renews the machine's
-  tagged node; if there is none, it takes over the node of the one user
-  who has one there, and is refused when several users do, since it
+  tagged node. If there is none, it takes over the node of the user the
+  key belongs to, or else that of the one user who has a node there; it
+  is refused only when several other users have nodes there, since it
   cannot tell which. A user's key or login renews that user's node, or
   takes the tagged node back if that user is the one who tagged it. A
   login whose client asks for tags does the same and then tags the
