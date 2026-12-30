@@ -8,6 +8,17 @@ use rustscale_types::{DerpMap, FilterRule, Node, NodeId, SshRule, User, UserId};
 
 use crate::{CoreResult, DnsConfig, Tailnet, dns};
 
+/// Lets a node send files to the other nodes of its user (Taildrop).
+pub const CAP_FILE_SHARING: &str = "https://tailscale.com/cap/file-sharing";
+
+/// Lets a node turn its Tailscale SSH server on; a client refuses to
+/// without it. Who is let in is still up to the SSH rules, and there are
+/// none unless the policy makes some.
+pub const CAP_SSH: &str = "https://tailscale.com/cap/ssh";
+
+/// Lets a node's SSH server honour a rule's `acceptEnv`.
+pub const CAP_SSH_ENV_VARS: &str = "ssh-env-vars";
+
 /// A node's view of the tailnet at one moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetMap {
@@ -37,6 +48,10 @@ pub struct NetMap {
     pub dns: DnsConfig,
     /// Whether this node may upload its logs to Tailscale's log server.
     pub client_log_upload: bool,
+    /// What this node is allowed to do or told to do beyond reaching its
+    /// peers, by Tailscale's capability name (`tailcfg.NodeCapMap`). Each
+    /// comes with a list of values, empty for most.
+    pub capabilities: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
 impl NetMap {
@@ -148,6 +163,16 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .map(|u| (u.id, u.login_name(all_users).into_owned()))
         .collect();
 
+    let mut capabilities = BTreeMap::new();
+    capabilities.insert(CAP_SSH.to_owned(), Vec::new());
+    capabilities.insert(CAP_SSH_ENV_VARS.to_owned(), Vec::new());
+    // Not for tagged nodes. Clients send files between nodes of one
+    // account, and all tagged nodes are shown under the same one, so with
+    // the capability every tagged node could send files to every other,
+    // whatever their tags.
+    if config.taildrop && node.tags.is_empty() {
+        capabilities.insert(CAP_FILE_SHARING.to_owned(), Vec::new());
+    }
     Ok(Some(NetMap {
         node,
         user,
@@ -169,5 +194,6 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         ),
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,
+        capabilities,
     }))
 }

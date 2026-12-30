@@ -196,6 +196,23 @@ async fn register(
         }
     };
     let resp = match outcome {
+        RegisterOutcome::Authorized { node, .. } if !node.tags.is_empty() => {
+            let tagged = tagged_devices();
+            tailcfg::RegisterResponse {
+                user: tailcfg::TsUser {
+                    id: tagged.id,
+                    display_name: tagged.display_name.clone(),
+                },
+                login: tailcfg::Login {
+                    id: tagged.id,
+                    provider: String::new(),
+                    login_name: tagged.login_name,
+                    display_name: tagged.display_name,
+                },
+                machine_authorized: true,
+                ..Default::default()
+            }
+        }
         RegisterOutcome::Authorized { user, .. } => {
             let login_name = match state.tailnet.login_name(&user).await {
                 Ok(name) => name,
@@ -470,7 +487,24 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         // The node asking is connected, or it would not be asking.
         Some(true),
     );
-    node.cap_map = SELF_CAPABILITIES.iter().map(|cap| (*cap, [])).collect();
+    node.cap_map = netmap.capabilities.clone();
+    // The accounts of the nodes in this map: the users of the untagged
+    // ones, and the stand-in for the tagged ones.
+    let shown = || netmap.peers.iter().map(|(n, _)| n).chain([&netmap.node]);
+    let mut user_profiles: Vec<tailcfg::UserProfile> = netmap
+        .users
+        .iter()
+        .filter(|u| shown().any(|n| n.tags.is_empty() && n.user == u.id))
+        .map(|u| tailcfg::UserProfile {
+            id: u.id.0,
+            login_name: netmap.login_names.get(&u.id).cloned().unwrap_or_default(),
+            display_name: display_name(u).to_owned(),
+            profile_pic_url: u.profile_pic_url.clone().unwrap_or_default(),
+        })
+        .collect();
+    if shown().any(|n| !n.tags.is_empty()) {
+        user_profiles.push(tagged_devices());
+    }
     tailcfg::MapResponse {
         node: Some(node),
         derp_map: Some(derp_map(&netmap.derp)),
@@ -478,16 +512,7 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         peers_removed,
         domain: netmap.base_domain.clone(),
         packet_filter: Some(netmap.filter.iter().map(filter_rule).collect()),
-        user_profiles: netmap
-            .users
-            .iter()
-            .map(|u| tailcfg::UserProfile {
-                id: u.id.0,
-                login_name: netmap.login_names.get(&u.id).cloned().unwrap_or_default(),
-                display_name: display_name(u).to_owned(),
-                profile_pic_url: u.profile_pic_url.clone().unwrap_or_default(),
-            })
-            .collect(),
+        user_profiles,
         dns_config: Some(dns_config(&netmap.dns)),
         ssh_policy: Some(tailcfg::SshPolicy {
             rules: netmap.ssh.iter().map(ssh_rule).collect(),
@@ -500,16 +525,6 @@ fn map_response(netmap: &NetMap, previous: Option<&NetMap>) -> tailcfg::MapRespo
         ..Default::default()
     }
 }
-
-/// What every node is told it may do.
-const SELF_CAPABILITIES: &[&str] = &[
-    // Without this a client refuses to turn its SSH server on. Who is
-    // let in is still up to the SSH rules, and there are none unless the
-    // policy makes some.
-    "https://tailscale.com/cap/ssh",
-    // Lets the SSH server honour a rule's `acceptEnv`.
-    "ssh-env-vars",
-];
 
 fn ssh_rule(rule: &rustscale_types::SshRule) -> tailcfg::SshRule {
     let action = match rule.action {
@@ -540,6 +555,24 @@ fn ssh_rule(rule: &rustscale_types::SshRule) -> tailcfg::SshRule {
         ssh_users: rule.ssh_users.clone(),
         action,
         accept_env: rule.accept_env.clone(),
+    }
+}
+
+/// The id of the account every tagged node is shown under, the one
+/// Tailscale and Headscale use. User ids are handed out from 1, far
+/// below it.
+const TAGGED_DEVICES_USER_ID: u64 = 2_147_455_555;
+
+/// The account tagged nodes are shown under. A tagged node belongs to its
+/// tags, not to the user who registered it, and clients must not take
+/// the two for the same owner: they let a user's own nodes do things to
+/// each other, such as send files, that other nodes may not.
+fn tagged_devices() -> tailcfg::UserProfile {
+    tailcfg::UserProfile {
+        id: TAGGED_DEVICES_USER_ID,
+        login_name: "tagged-devices".into(),
+        display_name: "Tagged Devices".into(),
+        profile_pic_url: String::new(),
     }
 }
 
@@ -692,7 +725,11 @@ fn ts_node(
         id: node.id.0,
         stable_id: node.id.0.to_string(),
         name: format!("{fqdn}."),
-        user: node.user.0,
+        user: if node.tags.is_empty() {
+            node.user.0
+        } else {
+            TAGGED_DEVICES_USER_ID
+        },
         key: node.node_key.to_string(),
         key_expiry: node.key_expiry,
         machine: node.machine_key.to_string(),

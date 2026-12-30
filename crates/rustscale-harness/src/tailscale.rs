@@ -190,6 +190,8 @@ impl TailscaleNode {
             image,
             "--tun=userspace-networking",
             "--state=mem:",
+            // Where files received by Taildrop wait to be picked up.
+            "--statedir=/var/lib/tailscale",
         ]);
         args.extend_from_slice(daemon_args);
         let container = Container::run(unique_name(hostname), &args)?;
@@ -400,6 +402,22 @@ impl TailscaleNode {
         let user = &status["User"][status["Self"]["UserID"].to_string()];
         let text = |field: &str| user[field].as_str().unwrap_or_default().to_owned();
         Ok((text("LoginName"), text("DisplayName")))
+    }
+
+    /// The login names of the accounts this client shows its peers
+    /// under, by peer hostname, from `tailscale status`.
+    pub fn peer_accounts(&self) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+        let status = self.status()?;
+        Ok(status["Peer"]
+            .as_object()
+            .into_iter()
+            .flat_map(|peers| peers.values())
+            .map(|peer| {
+                let user = &status["User"][peer["UserID"].to_string()];
+                let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+                (text(&peer["HostName"]), text(&user["LoginName"]))
+            })
+            .collect())
     }
 
     /// `tailscale set <args>`: change this client's preferences, such as
@@ -618,6 +636,41 @@ impl TailscaleNode {
             self.hostname,
             out.status
         );
+    }
+
+    /// The hostnames of the nodes this one may send files to, as
+    /// `tailscale file cp --targets` lists them.
+    pub fn file_targets(&self) -> anyhow::Result<Vec<String>> {
+        let out = self
+            .container
+            .exec_ok(&["tailscale", "file", "cp", "--targets"])?;
+        // One line per target: its address, then its name.
+        Ok(out
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Send a file called `name` holding `contents` to the node `target`
+    /// with `tailscale file cp`.
+    pub fn send_file(&self, name: &str, contents: &str, target: &str) -> anyhow::Result<()> {
+        let script = format!(
+            "mkdir -p /tmp/out && printf %s '{contents}' > /tmp/out/{name} && \
+             tailscale file cp /tmp/out/{name} {target}:"
+        );
+        self.container.exec_ok(&["sh", "-c", &script]).map(drop)
+    }
+
+    /// Pick up the file called `name` that another node sent here, with
+    /// `tailscale file get`, and return its contents. Fails if no file
+    /// arrives within half a minute.
+    pub fn receive_file(&self, name: &str) -> anyhow::Result<String> {
+        let script = format!(
+            "mkdir -p /tmp/in && timeout 30 tailscale file get --wait /tmp/in && \
+             cat /tmp/in/{name}"
+        );
+        self.container.exec_ok(&["sh", "-c", &script])
     }
 
     /// `tailscale ping` (disco-level ping); returns its output on success.
