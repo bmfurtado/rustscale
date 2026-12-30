@@ -1162,6 +1162,19 @@ tests = [
 ]
 
 [[feature]]
+id = "api.openapi-schema"
+area = "api-v2"
+source = "tailscale-api"
+description = "Requests taken and answers given by the key and device endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); refusals are its error object, also for a body that is not the JSON asked for"
+status = "implemented"
+tests = [
+    "rustscale-server::the_schema_is_read_strictly",
+    "rustscale-server::keys_are_taken_and_given_as_tailscales_schema_has_them",
+    "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::a_body_is_read_as_json_and_a_wrong_one_is_refused_with_a_message",
+]
+
+[[feature]]
 id = "api.k8s-operator-e2e"
 area = "api-v2"
 source = "tailscale-api"

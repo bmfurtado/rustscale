@@ -58,6 +58,8 @@ tracing-subscriber.workspace = true
 prometheus-client = "0.26"
 
 [dev-dependencies]
+jsonschema = { version = "0.68", default-features = false }
+serde_norway = "0.9"
 rustscale-derp-server = { workspace = true, features = ["test-client"] }
 rustscale-harness.workspace = true
 rustscale-plugin-api = { workspace = true, features = ["testing"] }
