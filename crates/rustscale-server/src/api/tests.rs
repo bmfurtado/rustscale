@@ -1,13 +1,13 @@
 //! The API as a program sees it: requests through the public router.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use rustscale_noise::ControlKey;
-use rustscale_types::{MachineKey, NodeKey};
+use rustscale_types::{MachineKey, NodeId, NodeKey};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -180,6 +180,34 @@ fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
             "/api/v2/tailnet/-/acl/validate",
             Some(serde_json::from_str(POLICY).unwrap()),
         ),
+        (
+            "POST",
+            "/api/v2/device/1/authorized",
+            Some(json!({"authorized": true})),
+        ),
+        ("GET", "/api/v2/tailnet/-/settings", None),
+        (
+            "PATCH",
+            "/api/v2/tailnet/-/settings",
+            Some(json!({"devicesApprovalOn": false})),
+        ),
+        (
+            "POST",
+            "/api/v2/device/1/name",
+            Some(json!({"name": "renamed"})),
+        ),
+        ("GET", "/api/v2/device/1/routes", None),
+        (
+            "POST",
+            "/api/v2/device/1/routes",
+            Some(json!({"routes": ["10.0.0.0/24"]})),
+        ),
+        (
+            "POST",
+            "/api/v2/device/1/key",
+            Some(json!({"keyExpiryDisabled": true})),
+        ),
+        ("POST", "/api/v2/device/1/expire", None),
     ]
 }
 
@@ -456,21 +484,60 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
 
     // The routes in the order of `routes()`: keys list, create, get,
     // delete; devices list, get, delete, tag; policy file read,
-    // replace, validate.
+    // replace, validate; device approve; settings read, change;
+    // device rename; device routes read, replace;
+    // device key expiry, expire.
     const Y: bool = true;
     const N: bool = false;
-    let expectations: [(&[&str], [bool; 11]); 8] = [
-        (&["all:read"], [Y, N, Y, N, Y, Y, N, N, Y, N, Y]),
-        (&["auth_keys:read"], [Y, N, Y, N, N, N, N, N, N, N, N]),
-        (&["devices:core:read"], [N, N, N, N, Y, Y, N, N, N, N, N]),
-        (&["auth_keys"], [Y, Y, Y, N, N, N, N, N, N, N, N]),
-        (&["devices:core"], [N, N, N, N, Y, Y, N, Y, N, N, N]),
+    let expectations: [(&[&str], [bool; 19]); 12] = [
+        (
+            &["all:read"],
+            [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N, N, N],
+        ),
+        (
+            &["auth_keys:read"],
+            [Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        ),
+        (
+            &["devices:core:read"],
+            [N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        ),
+        (
+            &["auth_keys"],
+            [Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        ),
+        (
+            &["devices:core"],
+            [N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y, N, N, Y, Y],
+        ),
         (
             &["auth_keys:read", "devices:core:read"],
-            [Y, N, Y, N, Y, Y, N, N, N, N, N],
+            [Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N],
         ),
-        (&["policy_file:read"], [N, N, N, N, N, N, N, N, Y, N, Y]),
-        (&["policy_file"], [N, N, N, N, N, N, N, N, Y, Y, Y]),
+        (
+            &["policy_file:read"],
+            [N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N, N, N, N, N],
+        ),
+        (
+            &["policy_file"],
+            [N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N, N, N],
+        ),
+        (
+            &["feature_settings"],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N],
+        ),
+        (
+            &["feature_settings:read"],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N],
+        ),
+        (
+            &["devices:routes"],
+            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N],
+        ),
+        (
+            &["devices:routes:read"],
+            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N],
+        ),
     ];
     for (scopes, allowed) in expectations {
         let token = token(&state, scopes, &["tag:ci"]).await;
@@ -927,6 +994,320 @@ async fn a_key_and_a_device_say_whether_the_device_is_approved() {
     );
 }
 
+/// Device approval is switched and given through the API: a new device
+/// waits once the setting is on, is approved, and loses the approval
+/// again. The setting changes only new devices.
+#[tokio::test]
+async fn device_approval_is_switched_and_given() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(
+        &state,
+        &["auth_keys", "devices:core", "feature_settings"],
+        &["tag:ci"],
+    )
+    .await;
+    let token = Some(token.as_str());
+    let settings = "/api/v2/tailnet/-/settings";
+    let authorized = "/api/v2/device/1/authorized";
+
+    let (status, shown) = call(&app, token, "GET", settings, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        shown,
+        json!({"devicesApprovalOn": false, "devicesAutoUpdatesOn": false})
+    );
+    let on = Some(json!({"devicesApprovalOn": true}));
+    let (status, shown) = call(&app, token, "PATCH", settings, on).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["devicesApprovalOn"], true);
+    assert!(state.tailnet.device_approval().await.unwrap());
+
+    let request = Some(key_request(&["tag:ci"]));
+    let (_, key) = call(&app, token, "POST", "/api/v2/tailnet/-/keys", request).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let is_authorized = async || {
+        let (_, device) = call(&app, token, "GET", "/api/v2/device/1", None).await;
+        device["authorized"].clone()
+    };
+    assert_eq!(is_authorized().await, false);
+    for wanted in [true, true, false, true] {
+        let body = Some(json!({"authorized": wanted}));
+        let (status, answer) = call(&app, token, "POST", authorized, body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(is_authorized().await, wanted);
+    }
+
+    // Refused, and nothing changes: no device, and no answer to whether.
+    let body = Some(json!({"authorized": false}));
+    let (status, _) = call(&app, token, "POST", "/api/v2/device/9/authorized", body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for wrong in [json!({}), json!({"authorized": "no"})] {
+        let (status, _) = call(&app, token, "POST", authorized, Some(wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(is_authorized().await, true);
+}
+
+/// A change of settings that cannot be made in full is not made at all.
+/// One that this server does not have can be asked for as off, which
+/// it is, and not as anything else.
+#[tokio::test]
+async fn a_setting_that_cannot_be_set_is_refused() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["feature_settings"], &[]).await;
+    let change = async |body: Value| {
+        let path = "/api/v2/tailnet/-/settings";
+        call(&app, Some(&token), "PATCH", path, Some(body)).await
+    };
+    for refused in [
+        json!({"devicesApprovalOn": true, "usersApprovalOn": true}),
+        json!({"devicesApprovalOn": true, "devicesKeyDurationDays": 90}),
+        json!({"devicesApprovalOn": true, "nonsense": false}),
+        json!({"devicesApprovalOn": "yes"}),
+        json!([true]),
+    ] {
+        let (status, answer) = change(refused.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(answer["message"].is_string(), "{answer}");
+        assert!(!state.tailnet.device_approval().await.unwrap(), "{refused}");
+    }
+    let (status, shown) =
+        change(json!({"devicesApprovalOn": true, "usersApprovalOn": false})).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    // Nothing named, or named as null, is left as it is.
+    for nothing in [json!({}), json!({"devicesApprovalOn": null})] {
+        let (status, shown) = change(nothing).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(shown["devicesApprovalOn"], true);
+    }
+}
+
+/// A device is named through the API by its base name or its full one,
+/// and an empty name, or none, hands the name back to its hostname. A
+/// name that cannot be given is refused and changes nothing.
+#[tokio::test]
+async fn a_device_is_renamed_and_its_name_reset() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys", "devices:core"], &["tag:ci"]).await;
+    let token = Some(token.as_str());
+    let mut request = key_request(&["tag:ci"]);
+    request["capabilities"]["devices"]["create"]["reusable"] = json!(true);
+    let (_, key) = call(&app, token, "POST", "/api/v2/tailnet/-/keys", Some(request)).await;
+    for device in [1, 2] {
+        join(&state, device, key["key"].as_str().unwrap())
+            .await
+            .unwrap();
+    }
+    let rename =
+        async |body: Value| call(&app, token, "POST", "/api/v2/device/1/name", Some(body)).await;
+    let name = async || {
+        let (_, device) = call(&app, token, "GET", "/api/v2/device/1", None).await;
+        device["name"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(name().await, "device-1.ts.example.com");
+
+    for (body, expected) in [
+        (json!({"name": "db"}), "db.ts.example.com"),
+        (json!({"name": ""}), "device-1.ts.example.com"),
+        (json!({"name": "web.ts.example.com"}), "web.ts.example.com"),
+        (json!({}), "device-1.ts.example.com"),
+        (json!({"name": "db"}), "db.ts.example.com"),
+    ] {
+        let (status, answer) = rename(body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {answer}");
+        assert_eq!(name().await, expected, "{body}");
+    }
+    for (wrong, expected) in [
+        ("device-2", StatusCode::CONFLICT),
+        ("not a name", StatusCode::BAD_REQUEST),
+        ("db.other.example.com", StatusCode::BAD_REQUEST),
+        ("dbts.example.com", StatusCode::BAD_REQUEST),
+        (".ts.example.com", StatusCode::BAD_REQUEST),
+        ("ts.example.com", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, answer) = rename(json!({"name": wrong})).await;
+        assert_eq!(status, expected, "{wrong}");
+        assert!(answer["message"].is_string(), "{answer}");
+        assert_eq!(name().await, "db.ts.example.com", "{wrong}");
+    }
+    let body = Some(json!({"name": "db"}));
+    let (status, _) = call(&app, token, "POST", "/api/v2/device/9/name", body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A device's key is expired at once, and its expiry switched off and on
+/// again, each time as the device then says it.
+#[tokio::test]
+async fn a_devices_key_is_expired_and_its_expiry_switched() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys", "devices:core"], &["tag:ci"]).await;
+    let token = Some(token.as_str());
+    let keys = "/api/v2/tailnet/-/keys";
+    let (_, key) = call(&app, token, "POST", keys, Some(key_request(&["tag:ci"]))).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let ends = UNIX_EPOCH + Duration::from_secs(4_102_444_800);
+    let set = state.tailnet.set_node_expiry(NodeId(1), Some(ends)).await;
+    set.unwrap().unwrap();
+
+    let expiry = async || {
+        let (_, device) = call(&app, token, "GET", "/api/v2/device/1", None).await;
+        (
+            device["keyExpiryDisabled"].clone(),
+            device["expires"].clone(),
+        )
+    };
+    let switch = async |off: bool| {
+        let body = Some(json!({"keyExpiryDisabled": off}));
+        let (status, answer) = call(&app, token, "POST", "/api/v2/device/1/key", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    };
+    let original = (json!(false), json!("2100-01-01T00:00:00Z"));
+    assert_eq!(expiry().await, original);
+    switch(true).await;
+    assert_eq!(expiry().await.0, json!(true));
+    switch(false).await;
+    assert_eq!(expiry().await, original);
+
+    let (status, _) = call(&app, token, "POST", "/api/v2/device/1/expire", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let store = &state.tailnet.plugins().store;
+    let node = store.get_node(NodeId(1)).await.unwrap().unwrap();
+    assert!(node.key_expiry.unwrap() <= SystemTime::now());
+
+    let path = "/api/v2/device/1/key";
+    for wrong in [json!({}), json!({"keyExpiryDisabled": "yes"})] {
+        let (status, answer) = call(&app, token, "POST", path, Some(wrong.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}");
+        assert!(answer["message"].is_string(), "{answer}");
+    }
+    let unchanged = store.get_node(NodeId(1)).await.unwrap().unwrap();
+    assert_eq!(unchanged, node);
+    for (path, body) in [
+        (
+            "/api/v2/device/9/key",
+            Some(json!({"keyExpiryDisabled": true})),
+        ),
+        (
+            "/api/v2/device/9/key",
+            Some(json!({"keyExpiryDisabled": false})),
+        ),
+        ("/api/v2/device/9/expire", None),
+    ] {
+        let (status, answer) = call(&app, token, "POST", path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(answer["message"], "device not found");
+    }
+}
+
+/// The routes enabled for a device are replaced as a whole, whether or
+/// not it advertises them. A request that names no list, or something
+/// that is no route, is refused and changes nothing.
+#[tokio::test]
+async fn the_routes_enabled_for_a_device_are_read_and_replaced() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["all"], &["tag:ci"]).await;
+    let token = Some(token.as_str());
+    let keys = "/api/v2/tailnet/-/keys";
+    let (_, key) = call(&app, token, "POST", keys, Some(key_request(&["tag:ci"]))).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let store = &state.tailnet.plugins().store;
+    let mut node = store.get_node(NodeId(1)).await.unwrap().unwrap();
+    let mut hostinfo = node.hostinfo.take().unwrap_or_else(|| json!({}));
+    hostinfo["RoutableIPs"] = json!(["192.168.1.0/24", "10.0.1.0/24"]);
+    node.hostinfo = Some(hostinfo);
+    store.update_node(node).await.unwrap();
+
+    let path = "/api/v2/device/1/routes";
+    let read = async || call(&app, token, "GET", path, None).await.1;
+    let advertised = json!(["10.0.1.0/24", "192.168.1.0/24"]);
+    assert_eq!(
+        read().await,
+        json!({"advertisedRoutes": advertised, "enabledRoutes": []})
+    );
+    for (asked, enabled) in [
+        (json!(["10.0.1.0/24"]), json!(["10.0.1.0/24"])),
+        // One the device does not advertise yet.
+        (
+            json!(["10.0.1.0/24", "2.0.0.0/24"]),
+            json!(["2.0.0.0/24", "10.0.1.0/24"]),
+        ),
+        // A client uses an exit node only if it has both.
+        (json!(["0.0.0.0/0"]), json!(["0.0.0.0/0", "::/0"])),
+        (json!([]), json!([])),
+        (json!(["10.0.1.0/24"]), json!(["10.0.1.0/24"])),
+        (json!(null), json!([])),
+        (json!(["2.0.0.0/24"]), json!(["2.0.0.0/24"])),
+    ] {
+        let expected = json!({"advertisedRoutes": advertised, "enabledRoutes": enabled});
+        let body = Some(json!({"routes": asked}));
+        let (status, answer) = call(&app, token, "POST", path, body).await;
+        assert_eq!(status, StatusCode::OK, "{asked}: {answer}");
+        assert_eq!(answer, expected, "{asked}");
+        assert_eq!(read().await, expected, "{asked}");
+    }
+    let one = "/api/v2/device/1?fields=all";
+    let (_, device) = call(&app, token, "GET", one, None).await;
+    assert_eq!(device["enabledRoutes"], json!(["2.0.0.0/24"]));
+    assert_eq!(device["advertisedRoutes"], advertised);
+
+    for wrong in [
+        json!({}),
+        json!({"route": ["10.0.1.0/24"]}),
+        json!({"routes": ["10.0.1.0/24", "nonsense"]}),
+        json!({"routes": ["10.0.1.0/33"]}),
+        json!({"routes": "10.0.1.0/24"}),
+    ] {
+        let (status, answer) = call(&app, token, "POST", path, Some(wrong.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}");
+        assert!(answer["message"].is_string(), "{answer}");
+        assert_eq!(read().await["enabledRoutes"], json!(["2.0.0.0/24"]));
+    }
+    let missing = "/api/v2/device/9/routes";
+    let body = Some(json!({"routes": []}));
+    for (method, body) in [("GET", None), ("POST", body)] {
+        let (status, answer) = call(&app, token, method, missing, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(answer["message"], "device not found");
+    }
+}
+
+/// Automatic updates are switched in the configuration file. The API
+/// shows how, and refuses to say that it changed them, either way.
+#[tokio::test]
+async fn automatic_updates_are_shown_and_not_changed() {
+    for enabled in [true, false] {
+        let cfg = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\n\
+             backend = \"memory\"\n[dns]\nbase_domain = \"ts.example.com\"\n\
+             [auto_update]\nenabled = {enabled}"
+        ))
+        .unwrap();
+        let state = AppState::new(
+            build_tailnet(&cfg).await.unwrap(),
+            Arc::new(ControlKey::generate().unwrap()),
+            &cfg.server_url,
+        );
+        let app = router(state.clone());
+        let token = token(&state, &["feature_settings"], &[]).await;
+        for (asked, expected) in [
+            (enabled, StatusCode::OK),
+            (!enabled, StatusCode::BAD_REQUEST),
+        ] {
+            let path = "/api/v2/tailnet/-/settings";
+            let change = Some(json!({"devicesAutoUpdatesOn": asked}));
+            let (status, answer) = call(&app, Some(&token), "PATCH", path, change).await;
+            assert_eq!(status, expected, "{enabled} {asked}: {answer}");
+            let (_, shown) = call(&app, Some(&token), "GET", path, None).await;
+            assert_eq!(shown["devicesAutoUpdatesOn"], enabled);
+        }
+    }
+}
+
 /// As on Tailscale, the right to create keys is enough to create
 /// pre-approved ones: a client that may do nothing with devices lets
 /// devices in with the keys it makes.
@@ -1299,6 +1680,12 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     assert_eq!(validate(open).await, "");
     let closed = r#"[{"src": "tag:ci", "deny": ["100.64.0.9:80"]}]"#;
     assert!(message(validate(closed).await).contains("100.64.0.9:80"));
+    // They take the place of the file's own, however it spells the name.
+    const OWN_TESTS: &str = r#"{"TagOwners": {"tag:ci": []},
+        "Tests": [{"src": "tag:ci", "accept": ["100.64.0.9:443"]}]}"#;
+    state.tailnet.set_policy(OWN_TESTS).await.unwrap();
+    assert_eq!(validate(open).await, "");
+    state.tailnet.set_policy(COMMENTED).await.unwrap();
     assert_eq!(
         state.tailnet.policy().await.unwrap().as_deref(),
         Some(COMMENTED)

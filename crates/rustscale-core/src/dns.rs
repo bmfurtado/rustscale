@@ -84,6 +84,10 @@ pub struct DnsConfig {
     pub routes: BTreeMap<String, Vec<Resolver>>,
     /// Records the client answers itself.
     pub extra_records: Vec<DnsRecord>,
+    /// The names the node may get a certificate for, with the server
+    /// publishing the DNS records that prove it holds them: its own
+    /// full name, or none.
+    pub cert_domains: Vec<String>,
     /// Names an exit node does not look up for the clients using it:
     /// each is a suffix starting with a dot. With MagicDNS, the base
     /// domain, so that a device let through an exit node cannot ask it
@@ -135,6 +139,7 @@ impl DnsConfig {
             fallback_resolvers,
             routes,
             extra_records: extra_records.to_vec(),
+            cert_domains: Vec::new(),
             // Without MagicDNS the base domain may be a public one whose
             // names clients rightly ask an exit node for.
             exit_node_filtered: if magic_dns && !base_domain.is_empty() {
@@ -469,6 +474,7 @@ mod tests {
             fallback_resolvers: resolver.clone(),
             routes: BTreeMap::from([("corp.example.com".to_owned(), resolver)]),
             extra_records: Vec::new(),
+            cert_domains: Vec::new(),
             exit_node_filtered: Vec::new(),
         }
         .asked_by_device(&details, Some(&attributes));

@@ -248,9 +248,11 @@ enum OAuthClientsCommand {
     /// this once.
     Create {
         /// What the client may do: all, auth_keys (create and delete
-        /// pre-auth keys), devices:core (list, delete and tag devices)
-        /// or policy_file (replace the policy file, and with it who may
-        /// do what), or one of them followed by :read for reading only.
+        /// pre-auth keys), devices:core (list, delete, name, tag and
+        /// approve devices), devices:routes (enable the routes a device
+        /// serves), policy_file (replace the policy file, and with it
+        /// who may do what) or feature_settings (change the tailnet's
+        /// settings), or one of them followed by :read for reading only.
         /// May be repeated.
         #[arg(short, long = "scope", required = true)]
         scopes: Vec<String>,
@@ -396,7 +398,7 @@ enum NodesCommand {
         /// When the login ends, in RFC 3339, e.g. `2030-01-31T10:00:00Z`.
         #[arg(short, long, conflicts_with = "disable")]
         expiry: Option<String>,
-        /// The node's key never expires.
+        /// Keep the key from expiring.
         #[arg(short, long)]
         disable: bool,
     },
@@ -596,6 +598,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         axum::serve(listener, rustscale_server::metrics_router(state.clone()))
             .with_graceful_shutdown(stopped(shutdown_rx.clone()))
     });
+    let tailnet = state.tailnet.clone();
     let router = rustscale_server::router(state);
     let stop_public = stopped(shutdown_rx);
     let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match listener {
@@ -616,10 +619,20 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             None => Ok(()),
         }
     });
+    // Records published for certificates go with the server. A
+    // provider that hangs must not keep the process from stopping.
+    let cleanup = tokio::time::timeout(CHALLENGE_CLEANUP, tailnet.close_challenges());
+    if cleanup.await.is_err() {
+        tracing::warn!("some certificate challenge records were left in the DNS zone");
+    }
     let _ = std::fs::remove_file(&config.admin_socket);
     result?;
     Ok(())
 }
+
+/// How long shutdown waits for the DNS provider to take back the
+/// records published for certificates.
+const CHALLENGE_CLEANUP: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The listener clients reach: plain HTTP, or HTTPS.
 #[derive(Debug)]

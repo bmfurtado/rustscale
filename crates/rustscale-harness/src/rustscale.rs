@@ -142,6 +142,22 @@ impl RustscaleProcess {
         self.wait_healthy()
     }
 
+    /// Ask the server to stop, as `systemctl stop` does, and wait until
+    /// it has. [`restart`](Self::restart) starts it again.
+    pub fn stop(&mut self) -> anyhow::Result<()> {
+        let pid = self.child.id().to_string();
+        let status = Command::new("kill").args(["-TERM", &pid]).status()?;
+        anyhow::ensure!(status.success(), "could not signal the server");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.child.try_wait()?.is_none() {
+            if Instant::now() > deadline {
+                bail!("rustscale did not stop:\n{}", self.logs());
+            }
+            sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
     fn wait_healthy(&self) -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -303,6 +319,22 @@ impl RustscaleProcess {
             .as_str()
             .map(str::to_owned)
             .context("no access_token in the answer")
+    }
+
+    /// Expire a device's key through the API, with an access token of it.
+    /// Tailscale's Go library has no call for this endpoint.
+    pub fn api_expire_device(&self, token: &str, device: &str) -> anyhow::Result<()> {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(format!(
+                "http://127.0.0.1:{}/api/v2/device/{device}/expire",
+                self.port
+            ))
+            .bearer_auth(token)
+            .send()?
+            .error_for_status()?;
+        Ok(())
     }
 
     /// The nodes the server knows, as the admin API reports them.

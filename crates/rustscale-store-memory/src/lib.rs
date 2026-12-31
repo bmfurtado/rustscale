@@ -293,6 +293,7 @@ impl Store for MemoryStore {
             ephemeral: new.ephemeral,
             created_at: new.created_at,
             key_expiry: new.key_expiry,
+            paused_key_expiry: None,
             approved_routes: new.approved_routes,
             approved: new.approved,
             name_chosen: false,

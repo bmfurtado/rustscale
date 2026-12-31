@@ -272,7 +272,9 @@ impl Policy {
                     .any(|member| is_user(member)),
                 Owner::Tag(_) => false,
                 Owner::AutoGroup(group) => {
-                    group == "autogroup:member" || role_autogroup(group) == Some(user.role)
+                    group == "autogroup:member"
+                        || role_autogroup(group)
+                            .is_some_and(|group| in_role_group(group, user.role))
                 }
             })
     }
@@ -322,11 +324,13 @@ impl Policy {
             Owner::AutoGroup(group) => match group.as_str() {
                 "autogroup:member" => !node.is_tagged(),
                 "autogroup:tagged" => node.is_tagged(),
-                // The groups by role: the devices of the users who hold
-                // exactly that role today.
-                role => role_autogroup(role).is_some_and(|role| {
+                // The groups by role: the devices of the users who are
+                // in that group today.
+                group => role_autogroup(group).is_some_and(|group| {
                     let user = |id| tailnet.users.iter().find(|user| user.id == id);
-                    node.owner().and_then(user).map(|user| user.role) == Some(role)
+                    node.owner()
+                        .and_then(user)
+                        .is_some_and(|user| in_role_group(group, user.role))
                 }),
             },
         }
@@ -401,7 +405,7 @@ impl Policy {
                     tailnet
                         .users
                         .iter()
-                        .any(|user| user.id == id && user.role == *role)
+                        .any(|user| user.id == id && in_role_group(*role, user.role))
                 };
                 for node in tailnet
                     .nodes
@@ -1846,6 +1850,13 @@ fn peers(
     peers
 }
 
+/// Whether a user with `role` is in the autogroup named after `group`.
+/// Each group holds the users with its own role, and `autogroup:admin`
+/// holds the Owners as well, as on Tailscale.
+fn in_role_group(group: Role, role: Role) -> bool {
+    group == role || (group == Role::Admin && role == Role::Owner)
+}
+
 #[cfg(test)]
 mod tests {
     //! Behaviour the Tailscale captures do not reach. Everything they do
@@ -2493,7 +2504,7 @@ mod tests {
     }
 
     #[test]
-    fn role_autogroups_are_the_untagged_devices_of_exactly_that_role() {
+    fn role_autogroups_are_the_untagged_devices_of_that_role_and_owners_are_admins() {
         let users = [
             with_role(1, "owner", Role::Owner),
             with_role(2, "admin", Role::Admin),
@@ -2516,8 +2527,9 @@ mod tests {
             peers(&evaluation, 5)
         };
         assert_eq!(from("autogroup:owner"), [1]);
-        // Not the Owner, and not the admin's tagged device.
-        assert_eq!(from("autogroup:admin"), [2]);
+        // The Owner is among the admins, as on Tailscale. The admin's
+        // tagged device is not.
+        assert_eq!(from("autogroup:admin"), [1, 2]);
         assert_eq!(from("autogroup:network-admin"), [3]);
         assert_eq!(from("autogroup:it-admin"), Vec::<u64>::new());
         assert_eq!(from("autogroup:auditor"), Vec::<u64>::new());
@@ -2561,10 +2573,10 @@ mod tests {
             let approves = |node: &&PolicyNode| policy.auto_approves(tailnet, node, route);
             nodes.iter().filter(approves).map(|node| node.id).collect()
         };
-        // Exactly the role named: not the Owner for the admins, nor the
-        // admin for the network admins.
+        // The role named, and the Owner among the admins: not the admin
+        // for the network admins.
         assert_eq!(approved("10.1.0.0/16"), [3]);
-        assert_eq!(approved("0.0.0.0/0"), [2]);
+        assert_eq!(approved("0.0.0.0/0"), [1, 2]);
         assert_eq!(approved("192.168.0.0/24"), Vec::<u64>::new());
     }
 

@@ -234,6 +234,91 @@ The files are read again every 10 seconds, so whatever renews the
 certificate only has to replace them. rustscale does not get certificates
 by itself.
 
+## HTTPS certificates for nodes
+
+`tailscale cert` and `tailscale serve` over HTTPS get a node a Let's
+Encrypt certificate for its own name, such as
+`laptop.tailnet.example.com`. The node does that itself. rustscale's
+part is to publish the DNS record that proves to Let's Encrypt that the
+node holds the name. For that:
+
+- `dns.base_domain` is a subdomain of a public domain you control, used
+  for the tailnet and nothing else: `tailnet.example.com`, not
+  `example.com`. A private name such as the default
+  `rustscale.internal` cannot get certificates.
+- The zone it lies in takes dynamic updates (RFC 2136) signed with a
+  TSIG key, as BIND, Knot and PowerDNS do. If your domain is at a
+  provider that does not, delegate the subdomain to a nameserver of
+  your own that does.
+- `server_url` is an `https://` URL.
+
+```toml
+[dns]
+base_domain = "tailnet.example.com"
+
+[dns.certificates]
+enabled = true
+# The zone the records go into, if the base domain is not one itself.
+zone = "example.com"
+
+[dns.certificates.provider]
+name = "rfc2136"
+server = "ns1.example.com"
+key_name = "rustscale"
+key_algorithm = "hmac-sha256"
+key_path = "/etc/rustscale/tsig.key"
+```
+
+The key file holds the key in base64, as `tsig-keygen` prints it after
+`secret`. Give the key the right to change TXT records under the base
+domain and nothing else. In BIND:
+
+```
+zone "example.com" {
+    type primary;
+    file "example.com.zone";
+    update-policy { grant rustscale. subdomain tailnet.example.com. TXT; };
+};
+```
+
+**Node names become public.** Every certificate is listed in public
+Certificate Transparency logs, with the name it is for. Tailscale's own
+service gives the same warning when HTTPS is turned on.
+
+**Keep the base domain for the tailnet alone.** A device picks its own
+name. If the base domain were `example.com`, a device named `www` would
+ask for a certificate for `www.example.com`. rustscale refuses when the
+name already exists in the public DNS, with records of its own or with
+names below it. That is a safety net and not a fence: a name you start
+using later is not protected from a device that already has it. It also
+means a node gets no certificate if you put its tailnet address in the
+public DNS yourself.
+
+What to expect:
+
+- A node can get a certificate for its own name only. It is told that
+  name, and a request to publish a record for anything else is refused.
+- A node whose name is also one of `dns.extra_records`, or has such
+  records below it, gets no certificate. Nor does one whose name is in
+  use in the public DNS, as above; its `tailscale cert` fails with 403,
+  and with 502 when the zone's nameservers cannot be asked.
+- rustscale answers a node once every nameserver of the zone serves the
+  record, for at most `propagation_timeout` (`2m` by default). It finds
+  the nameservers through the resolvers of the machine it runs on;
+  `resolvers = ["9.9.9.9"]` names others. Name them if the machine is
+  itself a device of this tailnet, whose own resolver answers for the
+  base domain.
+- A record is removed ten minutes after a node last asked for it, and
+  when the server stops. Should the server be killed, or the
+  nameserver refuse the removal (the log says so), a few
+  `_acme-challenge` TXT records stay in the zone. Delete them: they
+  are of no use to anyone, and a node whose name holds one that this
+  server does not know of, as after a restart, is taken for a name in
+  use and refused.
+
+The decisions behind this are in
+[`decisions/0018-node-certificates.md`](decisions/0018-node-certificates.md).
+
 ## Reverse proxy
 
 Without those two options rustscale serves plain HTTP and expects a

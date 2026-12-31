@@ -274,7 +274,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         id              INTEGER PRIMARY KEY CHECK (id = 1),
         device_approval INTEGER NOT NULL DEFAULT 0 CHECK (device_approval IN (0, 1))
     ) STRICT;",
-    // 16: the browsers signed in to the admin console. Only the hash of
+    // 16: when the key of a node whose key expiry is switched off was
+    // to expire. It is not known for a node it was switched off for
+    // before.
+    "ALTER TABLE nodes ADD COLUMN paused_key_expiry INTEGER;",
+    // 17: the browsers signed in to the admin console. Only the hash of
     // a session's token is kept. Never reusing an id keeps a revoked
     // session's id from naming a later one.
     "CREATE TABLE web_sessions (

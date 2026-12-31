@@ -198,6 +198,24 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         };
         plugins.derp.push(Arc::new(StaticDerpSource(map)));
     }
+    let certificates = &config.dns.certificates;
+    if certificates.enabled {
+        let (provider, propagation) = dns_plugins(certificates)?;
+        plugins.dns = Some(provider);
+        plugins.dns_propagation = propagation;
+        tracing::info!(
+            zone = certificates.zone(&config.dns.base_domain),
+            "nodes can get HTTPS certificates; their names become public in certificate logs"
+        );
+        if config.server_url.starts_with("http://") {
+            // A client asks for its record over HTTPS, whatever the
+            // server's URL says.
+            tracing::warn!(
+                "dns.certificates is enabled but server_url is not https://: Tailscale \
+                 clients cannot ask this server to publish their records"
+            );
+        }
+    }
     let core = CoreConfig {
         server_url: config.server_url.clone(),
         ipv4_prefix: config.prefixes.v4,
@@ -215,6 +233,12 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         auto_update: config.auto_update.enabled,
         operation_timeout: config.operation_timeout,
         ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
+        certificates: certificates
+            .enabled
+            .then(|| rustscale_core::CertificateSettings {
+                zone: certificates.zone(&config.dns.base_domain).to_owned(),
+                propagation_timeout: certificates.propagation_timeout,
+            }),
         web_session_lifetime: config.web.session_lifetime,
         web_session_idle_timeout: config.web.session_idle_timeout,
     };
@@ -252,6 +276,65 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         });
     }
     Ok(tailnet)
+}
+
+type DnsPlugins = (
+    Arc<dyn rustscale_plugin_api::DnsProvider>,
+    Option<Arc<dyn rustscale_plugin_api::DnsPropagation>>,
+);
+
+/// The DNS provider the config names, and what tells when its records
+/// can be seen.
+#[cfg(feature = "certificates")]
+fn dns_plugins(certificates: &config::Certificates) -> anyhow::Result<DnsPlugins> {
+    use base64::Engine;
+    use rustscale_dns_propagation::AuthoritativeCheck;
+    use rustscale_dns_rfc2136::Rfc2136;
+
+    let Some(config::DnsProviderConfig::Rfc2136 {
+        server,
+        key_name,
+        key_algorithm,
+        key_path,
+    }) = &certificates.provider
+    else {
+        anyhow::bail!("dns.certificates is enabled without a [dns.certificates.provider]");
+    };
+    let setting = "dns.certificates.provider";
+    let algorithm = key_algorithm
+        .parse()
+        .with_context(|| format!("{setting}.key_algorithm"))?;
+    // Never the file's contents in an error: they are the key.
+    let text = std::fs::read_to_string(key_path)
+        .with_context(|| format!("reading {setting}.key_path {}", key_path.display()))?;
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .ok()
+        .with_context(|| format!("{setting}.key_path {} is not base64", key_path.display()))?;
+    let provider =
+        Rfc2136::new(server, key_name, algorithm, key).with_context(|| setting.to_owned())?;
+    // Also with no wait for records to show: it is what tells whether
+    // a node's name is in use already.
+    let propagation: Option<Arc<dyn rustscale_plugin_api::DnsPropagation>> =
+        if certificates.resolvers.is_empty() {
+            let check = AuthoritativeCheck::with_system_resolvers().context(
+                "finding resolvers for dns.certificates (set dns.certificates.resolvers)",
+            )?;
+            Some(Arc::new(check))
+        } else {
+            let check = AuthoritativeCheck::new(&certificates.resolvers)
+                .context("dns.certificates.resolvers")?;
+            Some(Arc::new(check))
+        };
+    Ok((Arc::new(provider), propagation))
+}
+
+#[cfg(not(feature = "certificates"))]
+fn dns_plugins(_: &config::Certificates) -> anyhow::Result<DnsPlugins> {
+    anyhow::bail!(
+        "dns.certificates is enabled, but this build of rustscale leaves certificates out \
+         (the `certificates` feature)"
+    )
 }
 
 /// Every `interval`, for as long as the process runs, ask the routers
@@ -1680,10 +1763,11 @@ mod tests {
                 Some(json!({"user": "alice", "role": role})),
             )
         };
-        // Not for an Owner either: the group is exactly the admins.
-        role("owner").await;
+        // Not for a network admin either: no other role is in the group.
+        role("network-admin").await;
         assert!(approved().await.is_empty());
-        role("admin").await;
+        // But for an Owner, who is among the admins.
+        role("owner").await;
         let subnet: Vec<rustscale_types::IpNet> = vec!["10.1.0.0/16".parse().unwrap()];
         assert_eq!(approved().await, subnet);
         // The policy only ever adds an approval.

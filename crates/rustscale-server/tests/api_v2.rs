@@ -166,6 +166,25 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
         proxy.status().unwrap()["Self"]["Tags"] == json!(["tag:k8s-operator"])
     });
 
+    // Named by its full name, the device is known to its peers by the
+    // new name; without a name it goes by its hostname again.
+    api.ok(&["rename", &device_id, "ingress.rustscale.internal"])
+        .unwrap();
+    let renamed_to = |name: &str| {
+        let status = laptop.status().unwrap();
+        let peers = status["Peer"].as_object().unwrap();
+        peers.values().any(|peer| peer["DNSName"] == name)
+    };
+    wait_until("the laptop knows the new name", &server, || {
+        renamed_to("ingress.rustscale.internal.")
+    });
+    let taken = api.call(&["rename", &device_id, "laptop"]).unwrap();
+    assert_eq!(taken.unwrap_err().status, 409);
+    api.ok(&["rename", &device_id]).unwrap();
+    wait_until("the laptop knows the old name", &server, || {
+        renamed_to("proxy.rustscale.internal.")
+    });
+
     // A token asked for with less than the client's scopes does less,
     // and another client's secret gets no token at all.
     let reading = api.clone().with_scopes(&["devices:core:read"]);
@@ -176,6 +195,7 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     for args in [
         &["delete-device", device_id.as_str()][..],
         &["set-tags", &device_id, "tag:k8s"],
+        &["rename", &device_id, "ingress"],
         &["keys"],
         &["create-key", "tag:k8s"],
     ] {
@@ -215,16 +235,187 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     assert_eq!(refused.status, 404);
 }
 
+/// Device approval, managed as a program using Tailscale's library does:
+/// switched on, it makes a new device wait, which then joins without a
+/// new login once approved and is out again when that is taken back.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn tailscales_api_client_switches_device_approval_and_approves_a_waiting_device() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let scopes = ["devices:core", "feature_settings"];
+    let (id, secret) = server.create_oauth_client(&scopes, &[]).unwrap();
+    let api = ApiClient::new(server.port(), &id, &secret).unwrap();
+
+    let member = TailscaleNode::start(&net, "member").unwrap();
+    join(&server, &member, &key);
+    assert_eq!(
+        api.ok(&["settings"]).unwrap()["devicesApprovalOn"],
+        json!(false)
+    );
+    api.ok(&["set-device-approval", "true"]).unwrap();
+    assert_eq!(
+        api.ok(&["settings"]).unwrap()["devicesApprovalOn"],
+        json!(true)
+    );
+
+    let newcomer = TailscaleNode::start(&net, "newcomer").unwrap();
+    let up = newcomer
+        .up(&server.login_server(), &key, Duration::from_secs(15))
+        .unwrap();
+    assert!(!up.success, "{}", up.output);
+    assert_eq!(newcomer.backend_state().unwrap(), "NeedsMachineAuth");
+    let devices = api.ok(&["devices"]).unwrap();
+    // The member was there before and is not asked to wait.
+    assert_eq!(named(&devices, "member")["authorized"], true);
+    let waiting = named(&devices, "newcomer");
+    assert_eq!(waiting["authorized"], false, "{waiting}");
+    let waiting = waiting["id"].as_str().unwrap();
+
+    api.ok(&["authorize", waiting]).unwrap();
+    newcomer
+        .wait_running(Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    newcomer.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = newcomer
+        .ping(&member.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+
+    api.ok(&["deauthorize", waiting]).unwrap();
+    newcomer
+        .wait_for_state("NeedsMachineAuth", Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+}
+
+/// A subnet router's routes reach its peers once they are enabled with
+/// Tailscale's library, and leave them when that is taken back.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn tailscales_api_client_enables_the_routes_of_a_subnet_router() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let scopes = ["devices:core:read", "devices:routes"];
+    let (id, secret) = server.create_oauth_client(&scopes, &[]).unwrap();
+    let api = ApiClient::new(server.port(), &id, &secret).unwrap();
+
+    let router = TailscaleNode::start(&net, "router").unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    join(&server, &router, &key);
+    join(&server, &laptop, &key);
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    router
+        .set(&["--advertise-routes=10.33.0.0/16,10.34.0.0/16"])
+        .unwrap();
+    let devices = api.ok(&["devices"]).unwrap();
+    let router_id = named(&devices, "router")["nodeId"].as_str().unwrap();
+    let advertised = json!(["10.33.0.0/16", "10.34.0.0/16"]);
+    wait_until("the API shows what is advertised", &server, || {
+        let routes = api.ok(&["routes", router_id]).unwrap();
+        assert_eq!(routes["enabledRoutes"], json!([]), "{routes}");
+        routes["advertisedRoutes"] == advertised
+    });
+
+    let served = || {
+        let status = laptop.status().unwrap();
+        let peers = status["Peer"].as_object().unwrap();
+        peers.values().next().unwrap()["PrimaryRoutes"].clone()
+    };
+    assert_eq!(served(), Value::Null);
+    api.ok(&["set-routes", router_id, "10.33.0.0/16"]).unwrap();
+    wait_until("the laptop is given the enabled route", &server, || {
+        served() == json!(["10.33.0.0/16"])
+    });
+    assert_eq!(
+        api.ok(&["routes", router_id]).unwrap(),
+        json!({"advertisedRoutes": advertised, "enabledRoutes": ["10.33.0.0/16"]})
+    );
+    let reading = api.clone().with_scopes(&["devices:core:read"]);
+    for args in [
+        &["routes", router_id][..],
+        &["set-routes", router_id, "10.34.0.0/16"],
+    ] {
+        let refused = reading.call(args).unwrap().unwrap_err();
+        assert_eq!(refused.status, 403, "{args:?}: {refused:?}");
+    }
+    api.ok(&["set-routes", router_id]).unwrap();
+    wait_until("the laptop no longer has the route", &server, || {
+        served() == Value::Null
+    });
+}
+
+/// Switched off with Tailscale's library, a key's expiry is gone from
+/// the client's own view and its peers', and is back at the same time
+/// when switched on. Expired through the API, the device is cut off and
+/// has to log in again.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let (id, secret) = server.create_oauth_client(&["devices:core"], &[]).unwrap();
+    let api = ApiClient::new(server.port(), &id, &secret).unwrap();
+
+    let phone = TailscaleNode::start(&net, "phone").unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    join(&server, &phone, &key);
+    join(&server, &laptop, &key);
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let devices = api.ok(&["devices"]).unwrap();
+    let phone_id = named(&devices, "phone")["nodeId"].as_str().unwrap();
+    let own_expiry = || phone.status().unwrap()["Self"]["KeyExpiry"].clone();
+    let original = own_expiry();
+    assert!(original.is_string(), "{original}");
+
+    api.ok(&["set-key-expiry", phone_id, "off"]).unwrap();
+    wait_until("the phone's key no longer expires", &server, || {
+        own_expiry() == Value::Null
+    });
+    let device = api.ok(&["device", phone_id]).unwrap();
+    assert_eq!(device["keyExpiryDisabled"], true, "{device}");
+    api.ok(&["set-key-expiry", phone_id, "on"]).unwrap();
+    wait_until("the phone's key expires when it was to", &server, || {
+        own_expiry() == original
+    });
+
+    let token = server.api_token(&id, &secret).unwrap();
+    server.api_expire_device(&token, phone_id).unwrap();
+    phone
+        .wait_for_state("NeedsLogin", Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    wait_until("the laptop is cut off from the phone", &server, || {
+        laptop
+            .peer("phone")
+            .unwrap()
+            .is_none_or(|peer| peer["Expired"] == true)
+    });
+    assert_eq!(laptop.backend_state().unwrap(), "Running");
+}
+
 /// The acceptance tests of Tailscale's Terraform provider, unmodified,
-/// for its data sources of the policy file and the devices, and for its
-/// resource of a device's tags, whose tests first set a policy file
-/// that defines them. Each also compares with an older release of the
-/// provider. Its tests of the policy file as a resource write field
-/// names in other letter cases, which the policy engine refuses, and
-/// the others need more of the API than this server has.
+/// for the policy file as a resource and as a data source, for its data
+/// source of the devices, and for its resources of a device's approval,
+/// key expiry, routes and tags; those of the tags first set a policy file that
+/// defines them. Most also compare with an older release of the
+/// provider. The others need more of the API than this server has.
 #[test]
 #[ignore = "needs docker and go; run in the integration CI job"]
-fn tailscales_terraform_provider_reads_the_policy_file_and_tags_devices() {
+fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
     require_docker!();
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
@@ -235,7 +426,7 @@ fn tailscales_terraform_provider_reads_the_policy_file_and_tags_devices() {
     let device = TailscaleNode::start(&net, "managed").unwrap();
     join(&server, &device, &key);
 
-    let scopes = ["devices:core", "policy_file"];
+    let scopes = ["devices:core", "devices:routes", "policy_file"];
     let tags = ["tag:a", "tag:b", "tag:c"];
     let (id, secret) = server.create_oauth_client(&scopes, &tags).unwrap();
     let devices = ApiClient::new(server.port(), &id, &secret)
@@ -249,9 +440,16 @@ fn tailscales_terraform_provider_reads_the_policy_file_and_tags_devices() {
         &token,
         name,
         &[
+            "TestAccACL",
+            "TestAccACL_resetOnDestroy",
             "TestAccTailscaleACL",
             "TestAccTailscaleACL_UpgradeToPluginFramework",
             "TestAccTailscaleDevices",
+            "TestAccTailscaleDeviceAuthorization",
+            "TestAccTailscaleDeviceAuthorization_UsesNodeID",
+            "TestAccTailscaleDeviceKey",
+            "TestAccTailscaleDeviceKey_UsesNodeID",
+            "TestAccTailscaleDeviceSubnetRoutes",
             "TestAccTailscaleDeviceTags",
             "TestAccTailscaleDeviceTags_UsesNodeID",
         ],

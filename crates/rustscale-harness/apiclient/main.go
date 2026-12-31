@@ -11,6 +11,8 @@
 //	apiclient keys | get-key <id> | delete-key <id>
 //	apiclient devices | device <id> | delete-device <id>
 //	apiclient set-tags <id> <tag>...
+//	apiclient routes <id> | set-routes <id> <route>...
+//	apiclient rename <id> [<name>] | set-key-expiry <id> on|off
 //
 // A refusal by the API ends the program with status 2 and prints
 // {"status": <HTTP status>, "message": ...}.
@@ -122,6 +124,53 @@ func run(ctx context.Context, client *tailscale.Client, command string, args []s
 			return nil, err
 		}
 		return "tagged", client.Devices().SetTags(ctx, id, args[1:])
+	case "authorize", "deauthorize":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return command, client.Devices().SetAuthorized(ctx, id, command == "authorize")
+	case "routes":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return client.Devices().SubnetRoutes(ctx, id)
+	case "set-routes":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return "set", client.Devices().SetSubnetRoutes(ctx, id, args[1:])
+	case "set-key-expiry":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		if len(args) != 2 || (args[1] != "on" && args[1] != "off") {
+			return nil, errors.New("set-key-expiry takes an id and on or off")
+		}
+		key := tailscale.DeviceKey{KeyExpiryDisabled: args[1] == "off"}
+		return "set", client.Devices().SetKey(ctx, id, key)
+	case "rename":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		name := ""
+		if len(args) > 1 {
+			name = args[1]
+		}
+		return "renamed", client.Devices().SetName(ctx, id, name)
+	case "settings":
+		return client.TailnetSettings().Get(ctx)
+	case "set-device-approval":
+		value, err := one()
+		if err != nil {
+			return nil, err
+		}
+		on := value == "true"
+		return "set", client.TailnetSettings().Update(ctx, tailscale.UpdateTailnetSettingsRequest{DevicesApprovalOn: &on})
 	default:
 		return nil, fmt.Errorf("unknown command %q", command)
 	}

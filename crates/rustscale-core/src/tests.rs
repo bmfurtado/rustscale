@@ -1303,6 +1303,111 @@ async fn an_administrator_can_expire_a_node_and_restore_it() {
     assert_eq!(missing, None);
 }
 
+/// Switching a key's expiry off keeps the time it had, and switching it
+/// on gives that time back, passed or not. A login or an expiry set by
+/// hand starts over.
+#[tokio::test]
+async fn a_key_whose_expiry_is_switched_on_again_expires_when_it_was_to() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let first = node.key_expiry.unwrap();
+    let off = async || net.set_node_expiry(node.id, None).await.unwrap().unwrap();
+    let on = async || net.resume_node_expiry(node.id).await.unwrap().unwrap();
+
+    // Switched on when it already is: nothing changes, nobody is woken.
+    let mut woken = net.subscribe();
+    woken.mark_unchanged();
+    assert_eq!(on().await.key_expiry, Some(first));
+    assert!(!woken.has_changed().unwrap());
+    // Switched off twice, it still has the time from before.
+    for _ in 0..2 {
+        let node = off().await;
+        assert_eq!(
+            (node.key_expiry, node.paused_key_expiry),
+            (None, Some(first))
+        );
+    }
+    woken.mark_unchanged();
+    let node_on = on().await;
+    assert_eq!(
+        (node_on.key_expiry, node_on.paused_key_expiry),
+        (Some(first), None)
+    );
+    assert!(woken.has_changed().unwrap());
+
+    // A time that passes meanwhile has passed.
+    let past = SystemTime::now() - Duration::from_secs(60);
+    net.set_node_expiry(node.id, Some(past)).await.unwrap();
+    off().await;
+    authorized(net.register(input(1, 1, None)).await.unwrap());
+    assert_eq!(on().await.key_expiry, Some(past));
+    assert!(matches!(
+        net.register(input(1, 1, None)).await.unwrap(),
+        RegisterOutcome::Pending { .. }
+    ));
+
+    // A new login while it is off, or logging out, forgets the old time.
+    off().await;
+    let again = authorized(net.register(input(1, 2, Some("good"))).await.unwrap());
+    assert!(again.key_expiry.unwrap() > SystemTime::now());
+    assert_eq!(again.paused_key_expiry, None);
+    off().await;
+    let logout = RegisterInput {
+        expiry: Some(SystemTime::UNIX_EPOCH),
+        ..input(1, 2, None)
+    };
+    net.register(logout).await.unwrap();
+    let out = net
+        .plugins()
+        .store
+        .get_node(node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.key_expiry.unwrap() <= SystemTime::now());
+    assert_eq!(out.paused_key_expiry, None);
+
+    assert_eq!(net.resume_node_expiry(NodeId(99)).await.unwrap(), None);
+}
+
+/// A key that never was to expire is given the configured lifetime, and
+/// without one it cannot be made to.
+#[tokio::test]
+async fn a_key_that_never_expired_is_given_the_configured_lifetime() {
+    for lifetime in [Some(Duration::from_secs(3600)), None] {
+        let store = Arc::new(MemoryStore::new());
+        let user = store.create_user("alice").await.unwrap().id;
+        let mut plugins = Plugins::with_store(store);
+        plugins.auth = vec![Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant {
+                tags: ["tag:server".to_owned()].into(),
+                ..Grant::user(user)
+            },
+        })];
+        let config = CoreConfig {
+            node_expiry: lifetime,
+            ..CoreConfig::default()
+        };
+        let net = Tailnet::with_config(plugins, config);
+        let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        assert_eq!((node.key_expiry, node.paused_key_expiry), (None, None));
+        let before = SystemTime::now();
+        let resumed = net.resume_node_expiry(node.id).await;
+        match lifetime {
+            Some(lifetime) => {
+                let expiry = resumed.unwrap().unwrap().key_expiry.unwrap();
+                assert!(expiry >= before + lifetime);
+                assert!(expiry <= SystemTime::now() + lifetime);
+            }
+            None => assert!(
+                matches!(&resumed, Err(CoreError::Plugin(PluginError::Invalid(_)))),
+                "{resumed:?}"
+            ),
+        }
+    }
+}
+
 #[tokio::test]
 async fn sessions_are_bound_to_the_machine_key() {
     let (net, _) = tailnet_with_user(Grant::user).await;
@@ -4889,6 +4994,7 @@ impl PolicyEngine for Attributor {
     ) -> PluginResult<BTreeMap<NodeId, BTreeSet<String>>> {
         let attributes: BTreeSet<String> = [
             "drive:share",
+            "https",
             "https://tailscale.com/cap/file-sharing",
             "https://tailscale.com/cap/is-admin",
         ]
@@ -4919,9 +5025,12 @@ async fn no_policy_engine_can_give_a_node_the_servers_own_capabilities() {
     let tagged = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
 
     // The attribute arrives; file sharing, which the core keeps from a
-    // tagged node, and the administrator capability do not.
+    // tagged node, and the administrator capability do not. Nor does
+    // `https` on a server where no node can get a certificate.
     let map = net.netmap(tagged.id).await.unwrap().unwrap();
     assert!(map.capabilities.contains_key("drive:share"));
+    assert!(!map.capabilities.contains_key(crate::netmap::CAP_HTTPS));
+    assert!(map.dns.cert_domains.is_empty());
     assert!(
         !map.capabilities
             .contains_key(crate::netmap::CAP_FILE_SHARING)

@@ -2,9 +2,13 @@
 //! `/api/v2/device/{id}`.
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use ipnet::IpNet;
+use rustscale_core::CoreError;
+use rustscale_plugin_api::PluginError;
 use rustscale_types::{Node, NodeId, User};
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +73,10 @@ impl Fields {
     }
 }
 
+fn route_strings(routes: &[IpNet]) -> Vec<String> {
+    routes.iter().map(IpNet::to_string).collect()
+}
+
 fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
     let hostinfo = |field: &str| node.hostinfo.as_ref().and_then(|info| info.get(field));
     let text = |field: &str| {
@@ -84,14 +92,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         ),
         None => TAGGED_DEVICES_LOGIN.to_owned(),
     };
-    let routes = |routes: &[ipnet::IpNet]| routes.iter().map(ToString::to_string).collect();
     let advertised = node.advertised_routes();
-    let enabled: Vec<_> = node
-        .approved_routes
-        .iter()
-        .filter(|route| advertised.contains(route))
-        .copied()
-        .collect();
     Device {
         addresses: (node.ipv4.map(|a| a.to_string()).into_iter())
             .chain(node.ipv6.map(|a| a.to_string()))
@@ -120,8 +121,8 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         node_key: node.node_key.to_string(),
         os: text("OS"),
         update_available: state.tailnet.update_available(&node),
-        advertised_routes: all.then(|| routes(&advertised)),
-        enabled_routes: all.then(|| routes(&enabled)),
+        advertised_routes: all.then(|| route_strings(&advertised)),
+        enabled_routes: all.then(|| route_strings(&node.approved_routes)),
         tags: node.tags.into_iter().collect(),
     }
 }
@@ -181,6 +182,181 @@ pub(super) async fn delete(
             Ok(())
         }
         false => Err(ApiError::not_found("device")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SetName {
+    /// Alone or with the base domain. Without one, or with an empty one,
+    /// the device's name follows its hostname again.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `POST /api/v2/device/{id}/name`: name the device, or let its name
+/// follow its hostname again.
+pub(super) async fn set_name(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<SetName>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    let base_domain = &state.tailnet.config().base_domain;
+    // Asked before the base domain is taken off: a full name with
+    // nothing in front of the domain is a mistake, not a reset.
+    let name = request.name.as_deref().filter(|name| !name.is_empty());
+    let name = name.map(|name| {
+        name.strip_suffix(base_domain.as_str())
+            .and_then(|name| name.strip_suffix('.'))
+            .unwrap_or(name)
+    });
+    match state.tailnet.rename_node(id, name).await? {
+        Some(node) => {
+            tracing::info!(node = id.0, name = %node.given_name, by = ?caller.actor(), "device named through the API");
+            Ok(())
+        }
+        None => Err(ApiError::not_found("device")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SetKey {
+    key_expiry_disabled: bool,
+}
+
+/// `POST /api/v2/device/{id}/key`: keep the device's key from expiring,
+/// or let it expire again when it was to before.
+pub(super) async fn set_key(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<SetKey>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    let node = match request.key_expiry_disabled {
+        true => state.tailnet.set_node_expiry(id, None).await?,
+        false => state.tailnet.resume_node_expiry(id).await?,
+    };
+    let node = node.ok_or_else(|| ApiError::not_found("device"))?;
+    tracing::info!(node = id.0, expiry = ?node.key_expiry, by = ?caller.actor(), "key expiry switched through the API");
+    Ok(())
+}
+
+/// `POST /api/v2/device/{id}/expire`: cut the device off until someone
+/// logs in on it again.
+pub(super) async fn expire(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    let now = SystemTime::now();
+    let node = state.tailnet.set_node_expiry(id, Some(now)).await?;
+    node.ok_or_else(|| ApiError::not_found("device"))?;
+    tracing::info!(node = id.0, by = ?caller.actor(), "key expired through the API");
+    Ok(())
+}
+
+/// The routes of a device. A route is served once it is both advertised
+/// by the device and enabled here; either can come first.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DeviceRoutes {
+    advertised_routes: Vec<String>,
+    enabled_routes: Vec<String>,
+}
+
+impl DeviceRoutes {
+    fn of(node: &Node) -> Self {
+        Self {
+            advertised_routes: route_strings(&node.advertised_routes()),
+            enabled_routes: route_strings(&node.approved_routes),
+        }
+    }
+}
+
+/// `GET /api/v2/device/{id}/routes`
+pub(super) async fn routes(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<DeviceRoutes>> {
+    allow(&caller, Action::ReadRoutes)?;
+    let store = &state.tailnet.plugins().store;
+    let node = store.get_node(device_id(&id)?).await?;
+    let node = node.ok_or_else(|| ApiError::not_found("device"))?;
+    Ok(Json(DeviceRoutes::of(&node)))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SetRoutes {
+    /// `null` is how Tailscale's Go library sends no routes. A body
+    /// without the field is refused, so that a misspelt one does not
+    /// take every route away.
+    #[serde(deserialize_with = "Option::deserialize")]
+    routes: Option<Vec<String>>,
+}
+
+/// `POST /api/v2/device/{id}/routes`: replace the routes enabled for the
+/// device.
+pub(super) async fn set_routes(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<SetRoutes>,
+) -> ApiResult<Json<DeviceRoutes>> {
+    allow(&caller, Action::WriteRoutes)?;
+    let id = device_id(&id)?;
+    let routes = request
+        .routes
+        .unwrap_or_default()
+        .iter()
+        .map(|route| {
+            route.parse::<IpNet>().map_err(|_| {
+                ApiError::bad_request(format!(
+                    "route {route:?} is not a prefix such as 10.0.0.0/24"
+                ))
+            })
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    let node = match state.tailnet.set_approved_routes(id, &routes).await {
+        Err(CoreError::Plugin(PluginError::NotFound(_))) => {
+            return Err(ApiError::not_found("device"));
+        }
+        node => node?,
+    };
+    tracing::info!(node = id.0, routes = ?node.approved_routes, by = ?caller.actor(), "routes enabled through the API");
+    Ok(Json(DeviceRoutes::of(&node)))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SetAuthorized {
+    authorized: bool,
+}
+
+/// `POST /api/v2/device/{id}/authorized`: approve the device, or take
+/// its approval back. Works whether or not new devices wait for
+/// approval.
+pub(super) async fn set_authorized(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<SetAuthorized>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    let approved = request.authorized;
+    match state.tailnet.set_node_approval(id, approved).await? {
+        Some(_) => {
+            tracing::info!(node = id.0, approved, by = ?caller.actor(), "device approval set through the API");
+            Ok(())
+        }
+        None => Err(ApiError::not_found("device")),
     }
 }
 

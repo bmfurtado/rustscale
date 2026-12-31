@@ -597,10 +597,24 @@ tests = [
 ]
 
 [[feature]]
+id = "policy.field-names"
+area = "policy"
+source = "tailscale-api"
+description = "Policy fields are taken in any letter case (`ACLs`, `TagOwners`), and `users`, `ports`, `user` and `allow` as the older names of `src`, `dst` and `accept`; a field given under two names is refused"
+status = "implemented"
+tests = [
+    "rustscale-policy::field_names_are_taken_in_any_letter_case",
+    "rustscale-policy::the_older_field_names_of_acls_and_tests_are_taken",
+    "rustscale-policy::a_field_given_under_two_names_is_refused",
+    "rustscale-policy::a_stored_policy_with_a_relay_field_given_twice_still_loads",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
 id = "policy.node-attrs"
 area = "policy"
 source = "headscale"
-description = "Node attributes (`nodeAttrs`, `randomizeClientPort`), without `https` (#107), `funnel` and `ipPool`"
+description = "Node attributes (`nodeAttrs`, `randomizeClientPort`), without `funnel` and `ipPool`"
 status = "partial"
 tests = [
     "rustscale-policy::node_attributes_match_tailscale",
@@ -701,7 +715,7 @@ source = "tailscale-api"
 description = "Role autogroups (`autogroup:admin`, `autogroup:owner`, ...) as tag owners, in rules and as auto-approvers"
 status = "partial"
 tests = [
-    "rustscale-policy::role_autogroups_are_the_untagged_devices_of_exactly_that_role",
+    "rustscale-policy::role_autogroups_are_the_untagged_devices_of_that_role_and_owners_are_admins",
     "rustscale-policy::role_autogroups_are_destinations_and_reach_their_own_devices",
     "rustscale-policy::a_tag_is_handed_out_only_by_its_owners",
     "rustscale-policy::role_autogroups_approve_routes_for_the_devices_of_that_role",
@@ -996,6 +1010,43 @@ tests = [
 ]
 
 [[feature]]
+id = "dns.node-certificates"
+area = "dns"
+source = "headscale"
+description = "HTTPS certificates for nodes (`tailscale cert`, `tailscale serve` over HTTPS): `/machine/set-dns`, `DNSConfig.CertDomains`, the `https` capability; records published through RFC 2136 only. Checked with official clients; not yet compared with Headscale, whose pinned release lacks it (#136)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_node_gets_a_certificate_for_its_name_and_serves_https_with_it",
+    "rustscale-server::a_nameserver_that_refuses_the_update_fails_the_certificate",
+    "rustscale-server::published_records_are_removed_when_the_server_stops",
+    "rustscale-server::a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it",
+    "rustscale-server::a_node_is_told_its_certificate_name_and_has_its_challenge_published",
+    "rustscale-server::a_node_is_refused_any_record_but_its_own_challenge",
+    "rustscale-server::what_the_dns_provider_says_is_not_passed_on_to_the_node",
+    "rustscale-server::without_certificates_a_node_is_told_of_none_and_refused_a_record",
+    "rustscale-server::certificates_need_magic_dns_a_provider_and_a_zone_holding_the_base_domain",
+    "rustscale-core::a_node_is_told_its_own_name_and_given_https_only_with_certificates_on",
+    "rustscale-core::a_node_can_publish_only_the_challenge_of_its_own_name",
+    "rustscale-core::a_node_whose_key_expired_publishes_nothing",
+    "rustscale-core::a_device_waiting_for_approval_publishes_nothing",
+    "rustscale-core::a_name_the_public_dns_already_uses_gets_no_record",
+    "rustscale-core::a_nodes_own_challenge_does_not_count_as_its_name_being_in_use",
+    "rustscale-core::a_node_named_like_an_extra_record_gets_no_certificate",
+    "rustscale-core::a_node_is_answered_once_its_record_can_be_seen",
+    "rustscale-core::a_record_that_never_shows_is_given_up_on_and_removed_later",
+    "rustscale-core::a_value_is_removed_ten_minutes_after_it_was_last_asked_for",
+    "rustscale-core::a_node_has_four_values_at_a_time",
+    "rustscale-core::a_node_cannot_pile_up_requests_that_wait",
+    "rustscale-core::a_client_that_hangs_up_while_the_provider_works_frees_its_place",
+    "rustscale-core::a_second_value_at_a_name_waits_until_resolvers_forget_the_first",
+    "rustscale-core::a_provider_that_fails_leaves_nothing_behind",
+    "rustscale-core::shutdown_removes_every_record_and_refuses_new_ones",
+    "rustscale-dns-rfc2136::a_record_outside_the_zone_is_never_sent",
+    "rustscale-dns-rfc2136::only_full_length_sha2_signatures_are_offered",
+    "rustscale-dns-propagation::a_value_is_found_only_at_its_own_name_and_whole",
+]
+
+[[feature]]
 id = "config.prefixes.allocation"
 area = "server"
 source = "headscale"
@@ -1230,6 +1281,72 @@ tests = [
 ]
 
 [[feature]]
+id = "api.device.name"
+area = "api-v2"
+source = "tailscale-api"
+description = "Name a device by its base or full name, or let its name follow its hostname again (`POST /api/v2/device/{id}/name`)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_device_is_renamed_and_its_name_reset",
+    "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device",
+]
+
+[[feature]]
+id = "api.device.routes"
+area = "api-v2"
+source = "tailscale-api"
+description = "Read the routes a device advertises and those enabled for it, and replace the enabled ones (`GET`, `POST /api/v2/device/{id}/routes`)"
+status = "implemented"
+tests = [
+    "rustscale-server::the_routes_enabled_for_a_device_are_read_and_replaced",
+    "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::tailscales_api_client_enables_the_routes_of_a_subnet_router",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
+id = "api.device.key-expiry"
+area = "api-v2"
+source = "tailscale-api"
+description = "Expire a device's key (`POST /api/v2/device/{id}/expire`), and switch its expiry off, or on again at the time it had (`POST /api/v2/device/{id}/key`)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_devices_key_is_expired_and_its_expiry_switched",
+    "rustscale-core::a_key_whose_expiry_is_switched_on_again_expires_when_it_was_to",
+    "rustscale-core::a_key_that_never_expired_is_given_the_configured_lifetime",
+    "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
+id = "api.device.authorized"
+area = "api-v2"
+source = "tailscale-api"
+description = "Approve a device or take its approval back (`POST /api/v2/device/{id}/authorized`)"
+status = "implemented"
+tests = [
+    "rustscale-server::device_approval_is_switched_and_given",
+    "rustscale-server::tailscales_api_client_switches_device_approval_and_approves_a_waiting_device",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
+id = "api.settings"
+area = "api-v2"
+source = "tailscale-api"
+description = "Read and change the tailnet's settings (`GET`, `PATCH /api/v2/tailnet/{tailnet}/settings`): `devicesApprovalOn` can be changed and `devicesAutoUpdatesOn` is shown; a change to another setting is refused"
+status = "partial"
+tests = [
+    "rustscale-server::device_approval_is_switched_and_given",
+    "rustscale-server::a_setting_that_cannot_be_set_is_refused",
+    "rustscale-server::automatic_updates_are_shown_and_not_changed",
+    "rustscale-server::settings_are_taken_and_given_as_tailscales_schema_has_them",
+    "rustscale-server::tailscales_api_client_switches_device_approval_and_approves_a_waiting_device",
+]
+
+[[feature]]
 id = "api.policy-file"
 area = "api-v2"
 source = "tailscale-api"
@@ -1240,29 +1357,30 @@ tests = [
     "rustscale-server::a_policy_file_set_through_the_api_is_in_force",
     "rustscale-server::a_policy_file_or_its_tests_are_validated_without_being_stored",
     "rustscale-server::the_policy_file_is_served_as_tailscales_schema_has_it",
-    "rustscale-server::tailscales_terraform_provider_reads_the_policy_file_and_tags_devices",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
 ]
 
 [[feature]]
 id = "api.terraform-provider"
 area = "api-v2"
 source = "tailscale-api"
-description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_device_tags` resource; those of the `tailscale_acl` resource write policy fields in letter cases the policy engine refuses, and the rest need endpoints not served or a person's API key"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes` and `tailscale_device_tags` resources; the rest need endpoints not served or a person's API key"
 status = "partial"
 tests = [
-    "rustscale-server::tailscales_terraform_provider_reads_the_policy_file_and_tags_devices",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
 ]
 
 [[feature]]
 id = "api.openapi-schema"
 area = "api-v2"
 source = "tailscale-api"
-description = "Requests taken and answers given by the key, device and policy file endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for 400 and 403 on key creation, which it leaves out; every refusal is its error object, also for a body that is not the JSON asked for"
+description = "Requests taken and answers given by the key, device, settings and policy file endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for some refusals (400, 403, 409) that it leaves out, each listed in the test by its request; every refusal is its error object, also for a body that is not the JSON asked for"
 status = "implemented"
 tests = [
     "rustscale-server::the_schema_is_read_strictly",
     "rustscale-server::keys_are_taken_and_given_as_tailscales_schema_has_them",
     "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::settings_are_taken_and_given_as_tailscales_schema_has_them",
     "rustscale-server::the_policy_file_is_served_as_tailscales_schema_has_it",
     "rustscale-server::a_body_is_read_as_json_and_a_wrong_one_is_refused_with_a_message",
 ]

@@ -27,9 +27,11 @@ impl TestCa {
     pub fn new() -> anyhow::Result<Self> {
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params
-            .distinguished_name
-            .push(DnType::CommonName, "rustscale test CA");
+        // Each under a name of its own: a client that trusts two of
+        // them finds the issuer of a certificate by name, and OpenSSL
+        // gives up when the first one of that name did not sign it.
+        let name = format!("rustscale test CA {}", crate::docker::unique_name("ca"));
+        params.distinguished_name.push(DnType::CommonName, name);
         let key = KeyPair::generate()?;
         let ca_pem = params.self_signed(&key)?.pem();
         Ok(Self {

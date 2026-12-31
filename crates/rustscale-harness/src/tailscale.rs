@@ -155,6 +155,66 @@ impl TailscaleNode {
         )
     }
 
+    /// A client that gets certificates from the ACME server at
+    /// `directory_url` instead of Let's Encrypt, trusting the
+    /// authorities in the PEM file `ca_file` for HTTPS. For a control
+    /// server that serves HTTPS itself, relay included.
+    ///
+    /// A client sends its request for a DNS record to the control
+    /// server's host without the port of the URL it logged in at, on a
+    /// connection of its own; one opened soon after the first is tried
+    /// over HTTPS only. A server on plain HTTP and a port of its own, as
+    /// tests otherwise run it, is not found that way.
+    pub fn start_with_acme(
+        net: &Network,
+        hostname: &str,
+        directory_url: &str,
+        ca_file: &Path,
+    ) -> anyhow::Result<Self> {
+        let ca_file = ca_file.to_str().context("CA path is not UTF-8")?;
+        let mount = format!("{ca_file}:/test-ca.pem:ro");
+        let directory = format!("TS_DEBUG_ACME_DIRECTORY_URL={directory_url}");
+        Self::run_with_relays(
+            &[net],
+            hostname,
+            &[
+                "SSL_CERT_FILE=/test-ca.pem",
+                &directory,
+                // A client waits half a minute between being told its
+                // record is published and asking the authority to look,
+                // for the sake of DNS providers with servers around the
+                // world. The test's zone has one server.
+                "TS_DEBUG_ACME_DNS_SETTLE=1s",
+            ],
+            &["--volume", &mount],
+            false,
+        )
+    }
+
+    /// A client in a container that has `curl`, which reaches the
+    /// tailnet through the client's SOCKS5 proxy on
+    /// [`SOCKS5_PROXY`](Self::SOCKS5_PROXY). `ca_file` is mounted at
+    /// `/test-ca.pem` and holds the authorities the client trusts for
+    /// HTTPS. For a control server that serves HTTPS itself.
+    pub fn start_with_curl(net: &Network, hostname: &str, ca_file: &Path) -> anyhow::Result<Self> {
+        let ca_file = ca_file.to_str().context("CA path is not UTF-8")?;
+        let mount = format!("{ca_file}:/test-ca.pem:ro");
+        let proxy = format!("--socks5-server={}", Self::SOCKS5_PROXY);
+        Self::start_daemon(
+            &[net],
+            hostname,
+            &ssh_image()?,
+            &["SSL_CERT_FILE=/test-ca.pem"],
+            &["--volume", &mount],
+            false,
+            &[&proxy],
+        )
+    }
+
+    /// Where a client started by [`start_with_curl`](Self::start_with_curl)
+    /// offers its SOCKS5 proxy, inside its container.
+    pub const SOCKS5_PROXY: &str = "localhost:1055";
+
     /// A client as it runs outside tests where relays are concerned: it
     /// speaks DERP over TLS only, checking the relay's certificate
     /// against the authorities in `ca_file`. It never talks to its peers
@@ -214,6 +274,19 @@ impl TailscaleNode {
         docker: &[&str],
         plain_http_relays: bool,
     ) -> anyhow::Result<Self> {
+        Self::start_daemon(nets, hostname, image, env, docker, plain_http_relays, &[])
+    }
+
+    /// `daemon`: further arguments for `tailscaled`.
+    fn start_daemon(
+        nets: &[&Network],
+        hostname: &str,
+        image: &str,
+        env: &[&str],
+        docker: &[&str],
+        plain_http_relays: bool,
+        daemon: &[&str],
+    ) -> anyhow::Result<Self> {
         let mut args = Vec::new();
         for net in nets {
             args.extend_from_slice(&["--network", net.name()]);
@@ -241,6 +314,7 @@ impl TailscaleNode {
             // where the SSH server keeps its host keys.
             "--statedir=/var/lib/tailscale",
         ]);
+        args.extend_from_slice(daemon);
         let container = Container::run(unique_name(hostname), &args)?;
         let node = Self {
             container,

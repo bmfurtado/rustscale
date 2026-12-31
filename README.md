@@ -128,9 +128,11 @@ them.
 | `crates/rustscale-auth-oidc` | OpenID Connect `InteractiveAuth` plugin |
 | `crates/rustscale-derp-server` | The DERP relay and STUN server rustscale can run itself |
 | `crates/rustscale-derp-url` | `DerpSource` plugin: DERP maps fetched from URLs, by default Tailscale's public relays |
+| `crates/rustscale-dns-rfc2136` | `DnsProvider` plugin: TXT records through RFC 2136 dynamic updates, for nodes' HTTPS certificates |
+| `crates/rustscale-dns-propagation` | `DnsPropagation` plugin: waits until a record shows on every nameserver of its zone |
 | `crates/rustscale-policy` | Policy file parser and packet-filter compiler, and the `PolicyEngine` plugin built on them |
 | `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
-| `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a relay that is not rustscale's and a Dex identity provider in Docker |
+| `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a relay that is not rustscale's, a Dex identity provider, a BIND nameserver and Let's Encrypt's test certificate authority in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
 | `Dockerfile`, `packaging` | The container image, the systemd unit, the Debian package, and the checks that the image and the package work |

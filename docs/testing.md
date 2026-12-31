@@ -29,13 +29,13 @@ equivalent. Five layers check this.
    rustscale as its control server, and reaches a Service it exposes
    from a client on the tailnet (needs `kind`, `kubectl` and `helm`).
    `crates/rustscale-server/src/api/contract.rs` holds what the key and
-   device endpoints, and the policy file's, take and give against the OpenAPI schema Tailscale
-   publishes, downloaded when the tests run (or read from the file
+   device endpoints, the settings and the policy file take and give
+   against the OpenAPI schema Tailscale publishes, downloaded when the tests run (or read from the file
    `RUSTSCALE_OPENAPI_SCHEMA` names) and read strictly: a field the
    schema does not name fails. `api_v2.rs` also runs acceptance tests of
-   Tailscale's Terraform provider, as released, for reading the policy
-   file and devices and for setting a device's tags; they download Terraform and an older release of the
-   provider. The provider's other acceptance tests need parts of the API
+   Tailscale's Terraform provider, as released, for managing the policy
+   file, reading, approving and tagging devices; they download
+   Terraform and an older release of the provider. The provider's other acceptance tests need parts of the API
    that are not served, or a person's API key.
 4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
    CLI command, config key and endpoint. `cargo xtask conformance` fails if a
@@ -130,6 +130,22 @@ HTTPS is tested with a certificate authority made for the test
 it, and clients started with `TailscaleNode::start_trusting` have that
 authority as their only root, so they check the certificate as they would
 a public one.
+
+Certificates for nodes are tested with the real parts on every side: an
+official client runs `tailscale cert` and `tailscale serve`, rustscale
+publishes the record in a [BIND](https://www.isc.org/bind/) that takes
+signed updates (`UpdatableZone`), and
+[Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's own
+test certificate authority (`AcmeServer`), looks the record up there
+before it signs. Clients are pointed at Pebble with
+`TS_DEBUG_ACME_DIRECTORY_URL` (`TailscaleNode::start_with_acme`), and
+another node fetches the served page with `curl`, trusting Pebble's root
+alone. Pebble sits behind an nginx that adds the `Location` header Let's
+Encrypt sends with a finalize answer and Pebble leaves out, without
+which a client fails whenever its certificate is not ready at once.
+These tests are not compared with Headscale yet: the pinned release
+answers the request to publish a record with 501, and the feature is
+only on its main branch (#136).
 
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`.

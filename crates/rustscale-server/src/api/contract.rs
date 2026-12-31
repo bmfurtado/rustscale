@@ -188,12 +188,16 @@ fn check_request(path: &str, method: &str, body: &Value) {
 /// Refusals this server gives that Tailscale's schema does not declare
 /// for the operation: the schema declares 401 nowhere, and for creating
 /// a key neither a 400 for a body that cannot be used nor a 403 for a
-/// caller that may not. They are held to the schema's error object,
+/// caller that may not, and for naming a device nothing for a name that
+/// cannot be given or is taken, nor for something that is no route. They are held to the schema's error object,
 /// which is all the schema says about them.
-const UNDECLARED: [(&str, &str, StatusCode); 3] = [
+const UNDECLARED: [(&str, &str, StatusCode); 6] = [
     ("GET", KEYS, StatusCode::UNAUTHORIZED),
     ("POST", KEYS, StatusCode::BAD_REQUEST),
     ("POST", KEYS, StatusCode::FORBIDDEN),
+    ("POST", DEVICE_NAME, StatusCode::BAD_REQUEST),
+    ("POST", DEVICE_NAME, StatusCode::CONFLICT),
+    ("POST", DEVICE_ROUTES, StatusCode::BAD_REQUEST),
 ];
 
 /// Hold an answer against the schema. Its status must be one the
@@ -247,6 +251,12 @@ const POLICY_VALIDATE: &str = "/tailnet/{tailnet}/acl/validate";
 const DEVICES: &str = "/tailnet/{tailnet}/devices";
 const DEVICE: &str = "/device/{deviceId}";
 const DEVICE_TAGS: &str = "/device/{deviceId}/tags";
+const DEVICE_NAME: &str = "/device/{deviceId}/name";
+const DEVICE_ROUTES: &str = "/device/{deviceId}/routes";
+const DEVICE_KEY: &str = "/device/{deviceId}/key";
+const DEVICE_EXPIRE: &str = "/device/{deviceId}/expire";
+const DEVICE_AUTHORIZED: &str = "/device/{deviceId}/authorized";
+const SETTINGS: &str = "/tailnet/{tailnet}/settings";
 
 /// The reading of the schema is strict enough to catch what it is for:
 /// a field Tailscale does not have, a field of the wrong type, and a
@@ -342,7 +352,7 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
     let app = router(state.clone());
     let token = token(
         &state,
-        &["auth_keys", "devices:core"],
+        &["auth_keys", "devices:core", "devices:routes"],
         &["tag:k8s-operator"],
     )
     .await;
@@ -368,6 +378,56 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
     assert_eq!(status, StatusCode::OK, "{body}");
     check_answer(DEVICE_TAGS, "POST", status, &body);
 
+    let authorized = format!("{one}/authorized");
+    let approval = json!({"authorized": true});
+    check_request(DEVICE_AUTHORIZED, "POST", &approval);
+    let (status, body) = call(&app, token, "POST", &authorized, Some(approval)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    check_answer(DEVICE_AUTHORIZED, "POST", status, &body);
+    let (status, body) = call(&app, token, "POST", &authorized, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    check_answer(DEVICE_AUTHORIZED, "POST", status, &body);
+
+    let path = format!("{one}/name");
+    for (name, expected) in [
+        ("renamed", StatusCode::OK),
+        ("not a name", StatusCode::BAD_REQUEST),
+    ] {
+        let name = json!({"name": name});
+        check_request(DEVICE_NAME, "POST", &name);
+        let (status, body) = call(&app, token, "POST", &path, Some(name)).await;
+        assert_eq!(status, expected, "{body}");
+        check_answer(DEVICE_NAME, "POST", status, &body);
+    }
+
+    let path = format!("{one}/routes");
+    for (routes, expected) in [
+        (json!(["10.0.0.0/24", "0.0.0.0/0"]), StatusCode::OK),
+        (json!(["nonsense"]), StatusCode::BAD_REQUEST),
+    ] {
+        let routes = json!({"routes": routes});
+        check_request(DEVICE_ROUTES, "POST", &routes);
+        let (status, body) = call(&app, token, "POST", &path, Some(routes)).await;
+        assert_eq!(status, expected, "{body}");
+        check_answer(DEVICE_ROUTES, "POST", status, &body);
+    }
+    let (status, body) = call(&app, token, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(DEVICE_ROUTES, "GET", status, &body);
+
+    let path = format!("{one}/key");
+    for off in [true, false] {
+        let key = json!({"keyExpiryDisabled": off});
+        check_request(DEVICE_KEY, "POST", &key);
+        let (status, body) = call(&app, token, "POST", &path, Some(key)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        check_answer(DEVICE_KEY, "POST", status, &body);
+    }
+    let path = format!("{one}/expire");
+    let (status, body) = call(&app, token, "POST", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    check_answer(DEVICE_EXPIRE, "POST", status, &body);
+
     // Refusals: a tag the client may not give, and no such device.
     let tags = Some(json!({"tags": ["tag:db"]}));
     let (status, body) = call(&app, token, "POST", &format!("{one}/tags"), tags).await;
@@ -380,6 +440,31 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
     let (status, body) = call(&app, token, "DELETE", &one, None).await;
     assert_eq!(status, StatusCode::OK);
     check_answer(DEVICE, "DELETE", status, &body);
+}
+
+/// The tailnet's settings, read and changed, are as Tailscale's schema
+/// has them, and so is the refusal of one that this server lacks.
+#[tokio::test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+async fn settings_are_taken_and_given_as_tailscales_schema_has_them() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["feature_settings"], &[]).await;
+    let token = Some(token.as_str());
+    let path = "/api/v2/tailnet/-/settings";
+
+    let (status, body) = call(&app, token, "GET", path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(SETTINGS, "GET", status, &body);
+    for (change, expected) in [
+        (json!({"devicesApprovalOn": true}), StatusCode::OK),
+        (json!({"usersApprovalOn": true}), StatusCode::BAD_REQUEST),
+    ] {
+        check_request(SETTINGS, "PATCH", &change);
+        let (status, body) = call(&app, token, "PATCH", path, Some(change)).await;
+        assert_eq!(status, expected, "{body}");
+        check_answer(SETTINGS, "PATCH", status, &body);
+    }
 }
 
 /// The policy file: reading, replacing and validating it answer as

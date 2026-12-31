@@ -61,7 +61,7 @@ pub enum AutoGroup {
     /// Every address, including ones outside the tailnet.
     DangerAll,
     /// The untagged devices of the users holding a role:
-    /// `autogroup:admin` and the like, each exactly its own role.
+    /// `autogroup:admin` and the like. Owners count as admins too.
     Role(Role),
 }
 
@@ -311,8 +311,9 @@ pub struct PolicyTest {
     pub deny: Vec<String>,
 }
 
-/// Sections of a Tailscale policy file this engine does not act on.
-const UNSUPPORTED_SECTIONS: &[&str] = &["postures", "ipsets", "disableIPv4", "oneCGNATRoute"];
+/// Sections of a Tailscale policy file this engine does not act on, in
+/// lower case.
+const UNSUPPORTED_SECTIONS: &[&str] = &["postures", "ipsets", "disableipv4", "onecgnatroute"];
 
 impl Policy {
     /// Parses and validates a policy file. An accepted policy has no
@@ -352,24 +353,24 @@ impl Policy {
         let mut grants = None;
         let mut node_attrs = None;
         let mut ssh = None;
-        for (key, value) in &top {
-            match key.as_str() {
+        for (name, (key, value)) in fields(&top, "the policy", &[])? {
+            match name.as_str() {
                 "groups" => policy.groups = parse_groups(value, tolerated)?,
                 "hosts" => policy.hosts = parse_hosts(value)?,
-                "tagOwners" => policy.tag_owners = parse_tag_owners(value, tolerated)?,
-                "autoApprovers" => {
+                "tagowners" => policy.tag_owners = parse_tag_owners(value, tolerated)?,
+                "autoapprovers" => {
                     policy.auto_approvers = parse_auto_approvers(value, tolerated)?;
                 }
                 "tests" => policy.tests = parse_tests(value)?,
-                "sshTests" => policy.ssh_tests = parse_ssh_tests(value)?,
+                "sshtests" => policy.ssh_tests = parse_ssh_tests(value)?,
                 // Parsed after the loop: rules refer to the other sections.
                 "acls" => acls = Some(value),
                 "grants" => grants = Some(value),
                 // While these two were not supported, any empty value
                 // of either was accepted, and may be in a stored policy.
-                "nodeAttrs" | "randomizeClientPort" if is_empty(value) => {}
-                "nodeAttrs" => node_attrs = Some(value),
-                "randomizeClientPort" => {
+                "nodeattrs" | "randomizeclientport" if is_empty(value) => {}
+                "nodeattrs" => node_attrs = Some(value),
+                "randomizeclientport" => {
                     policy.randomize_client_port = match value {
                         Value::Bool(on) => *on,
                         _ => return syntax("randomizeClientPort must be true or false"),
@@ -379,19 +380,19 @@ impl Policy {
                 // While the section was not supported, an empty array or
                 // `false` was accepted for it, and may be in a stored
                 // policy. Neither is a relay map.
-                "derpMap"
+                "derpmap"
                     if matches!(value, Value::Array(_) | Value::Bool(false)) && is_empty(value) =>
                 {
                     refuse(tolerated, "derpMap must be an object".to_owned())?;
                 }
-                "derpMap" => policy.relays = Relays::parse(value)?,
+                "derpmap" => policy.relays = Relays::parse(value, tolerated)?,
                 "$schema" => {}
                 section if UNSUPPORTED_SECTIONS.contains(&section) => {
                     if !is_empty(value) {
-                        return Err(PolicyError::Unsupported(section.to_owned()));
+                        return Err(PolicyError::Unsupported(key.to_owned()));
                     }
                 }
-                other => return invalid(format!("unknown policy section {other:?}")),
+                _ => return invalid(format!("unknown policy section {key:?}")),
             }
         }
         if let Some(value) = acls {
@@ -757,25 +758,21 @@ fn unsupported_attribute(attr: &str) -> Option<&'static str> {
     if attr == "funnel" {
         // Funnel needs Tailscale's public ingress relays.
         Some("\"funnel\"")
-    } else if attr == "https" {
-        // TODO(#107): certificates need the server to publish the DNS
-        // records that prove a node holds its name.
-        Some("\"https\" (#107)")
     } else {
         None
     }
 }
 
 fn parse_node_attr(value: &Value) -> Result<NodeAttr, PolicyError> {
-    let Some(fields) = object(value, "a nodeAttrs entry")? else {
+    let Some(entry_fields) = object(value, "a nodeAttrs entry")? else {
         return syntax("a nodeAttrs entry must be an object");
     };
     let mut entry = NodeAttr {
         targets: Vec::new(),
         attrs: Vec::new(),
     };
-    for (key, value) in fields {
-        match key.as_str() {
+    for (name, (key, value)) in fields(entry_fields, "a nodeAttrs entry", &[])? {
+        match name.as_str() {
             "target" => {
                 entry.targets = array(value, "nodeAttrs target")?
                     .iter()
@@ -789,12 +786,12 @@ fn parse_node_attr(value: &Value) -> Result<NodeAttr, PolicyError> {
                     .collect::<Result<_, _>>()?;
             }
             // Addresses are not handed out from per-group pools.
-            "ipPool" => {
+            "ippool" => {
                 if !is_empty(value) {
                     return Err(PolicyError::UnsupportedAttribute("ipPool".to_owned()));
                 }
             }
-            other => return invalid(format!("unknown nodeAttrs field {other:?}")),
+            _ => return invalid(format!("unknown nodeAttrs field {key:?}")),
         }
     }
     Ok(entry)
@@ -828,6 +825,46 @@ fn object<'a>(
     }
 }
 
+/// The fields of an object by their names in lower case, each with the
+/// name as it was written. Tailscale takes field names in any letter case
+/// (`ACLs`, `TagOwners`), as Go's JSON decoder does. `older` maps the names
+/// Tailscale once gave some fields, and still takes, to the present ones.
+///
+/// Refuses an object that gives one field twice under different names:
+/// which of the two counts would be a guess.
+pub(crate) fn fields<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    what: &str,
+    older: &[(&str, &str)],
+) -> Result<BTreeMap<String, (&'a str, &'a Value)>, PolicyError> {
+    fields_tolerating(object, what, older, &mut None)
+}
+
+/// [`fields`], but when reading a stored policy a field given twice is
+/// noted and the later one counts, for a section that was read so before
+/// it was refused.
+pub(crate) fn fields_tolerating<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    what: &str,
+    older: &[(&str, &str)],
+    tolerated: &mut Tolerated,
+) -> Result<BTreeMap<String, (&'a str, &'a Value)>, PolicyError> {
+    let mut fields = BTreeMap::new();
+    for (key, value) in object {
+        let mut name = key.to_ascii_lowercase();
+        if let Some((_, present)) = older.iter().find(|(old, _)| *old == name) {
+            name = (*present).to_owned();
+        }
+        if let Some((earlier, _)) = fields.insert(name, (key.as_str(), value)) {
+            refuse(
+                tolerated,
+                format!("{what} gives the same field twice, as {earlier:?} and {key:?}"),
+            )?;
+        }
+    }
+    Ok(fields)
+}
+
 pub(crate) fn string<'a>(value: &'a Value, what: &str) -> Result<&'a str, PolicyError> {
     value
         .as_str()
@@ -836,7 +873,7 @@ pub(crate) fn string<'a>(value: &'a Value, what: &str) -> Result<&'a str, Policy
 
 /// Where to note a form that [`Policy::parse_stored`] still reads; `None`
 /// when such a form is refused.
-type Tolerated = Option<Vec<String>>;
+pub(crate) type Tolerated = Option<Vec<String>>;
 
 /// Refuses with `message`, or notes it when reading a stored policy.
 fn refuse(tolerated: &mut Tolerated, message: String) -> Result<(), PolicyError> {
@@ -948,8 +985,11 @@ fn parse_auto_approvers(
     tolerated: &mut Tolerated,
 ) -> Result<AutoApprovers, PolicyError> {
     let mut approvers = AutoApprovers::default();
-    for (key, value) in object(value, "autoApprovers")?.into_iter().flatten() {
-        match key.as_str() {
+    let Some(sections) = object(value, "autoApprovers")? else {
+        return Ok(approvers);
+    };
+    for (name, (key, value)) in fields(sections, "autoApprovers", &[])? {
+        match name.as_str() {
             "routes" => {
                 for (route, owners) in object(value, "autoApprovers.routes")?.into_iter().flatten()
                 {
@@ -974,12 +1014,15 @@ fn parse_auto_approvers(
                     );
                 }
             }
-            "exitNode" => approvers.exit_node = parse_owners(value, "autoApprovers.exitNode")?,
-            other => return invalid(format!("unknown autoApprovers field {other:?}")),
+            "exitnode" => approvers.exit_node = parse_owners(value, "autoApprovers.exitNode")?,
+            _ => return invalid(format!("unknown autoApprovers field {key:?}")),
         }
     }
     Ok(approvers)
 }
+
+/// What Tailscale called a policy test's `src` and `accept` first.
+const OLDER_TEST_FIELDS: &[(&str, &str)] = &[("user", "src"), ("allow", "accept")];
 
 fn parse_tests(value: &Value) -> Result<Vec<PolicyTest>, PolicyError> {
     let strings = |value: Option<&Value>, what: &str| match value {
@@ -999,22 +1042,24 @@ fn parse_tests(value: &Value) -> Result<Vec<PolicyTest>, PolicyError> {
             let Some(entry) = object(entry, "tests entry")? else {
                 return Ok(PolicyTest::default());
             };
+            let entry = fields(entry, "a tests entry", OLDER_TEST_FIELDS)?;
             // A field that is not read would be an expectation nobody
             // checks.
-            for field in entry.keys() {
-                match field.as_str() {
+            for (name, (key, _)) in &entry {
+                match name.as_str() {
                     "src" | "proto" | "accept" | "deny" => {}
-                    "srcPostureAttrs" => {
+                    "srcpostureattrs" => {
                         return Err(PolicyError::Unsupported("tests.srcPostureAttrs".to_owned()));
                     }
-                    other => return invalid(format!("unknown tests field {other:?}")),
+                    _ => return invalid(format!("unknown tests field {key:?}")),
                 }
             }
+            let get = |name: &str| entry.get(name).map(|(_, value)| *value);
             Ok(PolicyTest {
-                src: text(entry.get("src"), "tests src")?.unwrap_or_default(),
-                proto: text(entry.get("proto"), "tests proto")?.filter(|proto| !proto.is_empty()),
-                accept: strings(entry.get("accept"), "tests accept")?,
-                deny: strings(entry.get("deny"), "tests deny")?,
+                src: text(get("src"), "tests src")?.unwrap_or_default(),
+                proto: text(get("proto"), "tests proto")?.filter(|proto| !proto.is_empty()),
+                accept: strings(get("accept"), "tests accept")?,
+                deny: strings(get("deny"), "tests deny")?,
             })
         })
         .collect()
@@ -1034,31 +1079,36 @@ fn parse_ssh_tests(value: &Value) -> Result<Vec<SshTest>, PolicyError> {
             let Some(entry) = object(entry, "sshTests entry")? else {
                 return Ok(SshTest::default());
             };
+            let entry = fields(entry, "a sshTests entry", &[])?;
             // A field that is not read would be an expectation nobody
             // checks.
-            for field in entry.keys() {
-                match field.as_str() {
+            for (name, (key, _)) in &entry {
+                match name.as_str() {
                     "src" | "dst" | "accept" | "deny" | "check" => {}
-                    other => return invalid(format!("unknown sshTests field {other:?}")),
+                    _ => return invalid(format!("unknown sshTests field {key:?}")),
                 }
             }
-            let src = match entry.get("src") {
+            let get = |name: &str| entry.get(name).map(|(_, value)| *value);
+            let src = match get("src") {
                 None | Some(Value::Null) => String::new(),
                 Some(src) => string(src, "sshTests src")?.to_owned(),
             };
             Ok(SshTest {
                 src,
-                dst: strings(entry.get("dst"), "sshTests dst")?,
-                accept: strings(entry.get("accept"), "sshTests accept")?,
-                deny: strings(entry.get("deny"), "sshTests deny")?,
-                check: strings(entry.get("check"), "sshTests check")?,
+                dst: strings(get("dst"), "sshTests dst")?,
+                accept: strings(get("accept"), "sshTests accept")?,
+                deny: strings(get("deny"), "sshTests deny")?,
+                check: strings(get("check"), "sshTests check")?,
             })
         })
         .collect()
 }
 
+/// What Tailscale called an ACL's `src` and `dst` first.
+const OLDER_ACL_FIELDS: &[(&str, &str)] = &[("users", "src"), ("ports", "dst")];
+
 fn parse_acl(value: &Value, tolerated: &mut Tolerated) -> Result<Acl, PolicyError> {
-    let Value::Object(fields) = value else {
+    let Value::Object(entry) = value else {
         return syntax("an acls entry must be an object");
     };
 
@@ -1066,8 +1116,8 @@ fn parse_acl(value: &Value, tolerated: &mut Tolerated) -> Result<Acl, PolicyErro
     let mut proto = None;
     let mut sources = Vec::new();
     let mut destinations = Vec::new();
-    for (key, value) in fields {
-        match key.as_str() {
+    for (name, (key, value)) in fields(entry, "an acls entry", OLDER_ACL_FIELDS)? {
+        match name.as_str() {
             "action" => action = Some(string(value, "acl action")?),
             "proto" => proto = parse_proto(string(value, "acl proto")?)?,
             "src" => {
@@ -1083,7 +1133,7 @@ fn parse_acl(value: &Value, tolerated: &mut Tolerated) -> Result<Acl, PolicyErro
                     )?);
                 }
             }
-            other => return invalid(format!("unknown acl field {other:?}")),
+            _ => return invalid(format!("unknown acl field {key:?}")),
         }
     }
 
@@ -1100,7 +1150,7 @@ fn parse_acl(value: &Value, tolerated: &mut Tolerated) -> Result<Acl, PolicyErro
 }
 
 fn parse_grant(value: &Value) -> Result<Grant, PolicyError> {
-    let Value::Object(fields) = value else {
+    let Value::Object(entry) = value else {
         return syntax("a grants entry must be an object");
     };
 
@@ -1111,8 +1161,8 @@ fn parse_grant(value: &Value) -> Result<Grant, PolicyError> {
         app: None,
         via: Vec::new(),
     };
-    for (key, value) in fields {
-        match key.as_str() {
+    for (name, (key, value)) in fields(entry, "a grants entry", &[])? {
+        match name.as_str() {
             "src" => {
                 for source in array(value, "grant src")? {
                     grant
@@ -1160,7 +1210,7 @@ fn parse_grant(value: &Value) -> Result<Grant, PolicyError> {
                     grant.via.push(tag.to_owned());
                 }
             }
-            other => return invalid(format!("unknown grant field {other:?}")),
+            _ => return invalid(format!("unknown grant field {key:?}")),
         }
     }
     Ok(grant)
@@ -1607,6 +1657,130 @@ mod tests {
     }
 
     #[test]
+    fn field_names_are_taken_in_any_letter_case() {
+        let usual = r#"{
+            "groups": {"group:Ops": ["alice@"]},
+            "tagOwners": {"tag:web": ["group:Ops"]},
+            "hosts": {"Db": "10.0.0.1"},
+            "autoApprovers": {"routes": {"10.0.0.0/8": ["tag:web"]}, "exitNode": ["tag:web"]},
+            "acls": [{"action": "accept", "proto": "tcp", "src": ["group:Ops"], "dst": ["Db:22"]}],
+            "grants": [{"src": ["*"], "dst": ["tag:web"], "ip": ["443"],
+                        "app": {"example.com/Cap": [{"Key": "v"}]}},
+                       {"src": ["*"], "dst": ["10.0.0.0/8"], "ip": ["*"], "via": ["tag:web"]}],
+            "ssh": [{"action": "check", "src": ["group:Ops"], "dst": ["tag:web"], "users": ["root"],
+                     "checkPeriod": "1h", "acceptEnv": ["LANG"]}],
+            "nodeAttrs": [{"target": ["*"], "attr": ["Funnel"], "ipPool": []}],
+            "tests": [{"src": "alice@", "proto": "tcp", "accept": ["Db:22"], "deny": ["Db:23"]}],
+            "sshTests": [{"src": "alice@", "dst": ["tag:web"], "accept": [], "deny": ["bob"],
+                          "check": ["root"]}],
+            "randomizeClientPort": true,
+            "derpMap": {"Regions": {"900": {"RegionID": 900, "RegionCode": "own", "Nodes": [
+                {"Name": "a", "RegionID": 900, "HostName": "derp.example.com"}]}}},
+            "disableIPv4": false
+        }"#;
+        // Names that are the policy's own, not the format's, keep theirs.
+        let own = [
+            "group:Ops",
+            "tag:web",
+            "Db",
+            "10.0.0.0/8",
+            "example.com/Cap",
+            "Key",
+        ];
+        let respelled = |spell: fn(&str) -> String| {
+            let mut parts: Vec<String> = usual.split('"').map(str::to_owned).collect();
+            for at in (1..parts.len()).step_by(2) {
+                if parts[at + 1].starts_with(':') && !own.contains(&parts[at].as_str()) {
+                    parts[at] = spell(&parts[at]);
+                }
+            }
+            parts.join("\"")
+        };
+        let expected = Policy::parse(usual).unwrap();
+        let upper = respelled(str::to_uppercase);
+        assert!(upper.contains("\"TAGOWNERS\"") && upper.contains("\"CHECKPERIOD\""));
+        assert_eq!(Policy::parse(&upper).unwrap(), expected);
+        assert_eq!(
+            Policy::parse(&respelled(str::to_lowercase)).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn the_older_field_names_of_acls_and_tests_are_taken() {
+        assert_eq!(
+            Policy::parse(
+                r#"{"ACLs": [{"Action": "accept", "Users": ["alice@"], "Ports": ["10.0.0.1:22"]}],
+                    "Tests": [{"User": "alice@", "Allow": ["10.0.0.1:22"]}]}"#
+            )
+            .unwrap(),
+            Policy::parse(
+                r#"{"acls": [{"action": "accept", "src": ["alice@"], "dst": ["10.0.0.1:22"]}],
+                    "tests": [{"src": "alice@", "accept": ["10.0.0.1:22"]}]}"#
+            )
+            .unwrap(),
+        );
+        // An SSH rule's `users` are the logins, not its sources.
+        assert!(
+            Policy::parse(r#"{"ssh": [{"action": "accept", "users": ["root"], "ports": []}]}"#)
+                .is_err()
+        );
+    }
+
+    /// Before a field given twice was refused, `derpMap` alone took any
+    /// letter case and the later spelling counted.
+    #[test]
+    fn a_stored_policy_with_a_relay_field_given_twice_still_loads() {
+        let region = |id: u32, extra: &str| {
+            format!(
+                r#""{id}": {{"RegionID": {id}, "RegionCode": "r{id}", {extra} "Nodes": [
+                    {{"Name": "a", "RegionID": {id}, "HostName": "x", "hostname": "h{id}"}}]}}"#
+            )
+        };
+        let twice = format!(
+            r#"{{"derpMap": {{"Regions": {{{}}}, "regions": {{{}}},
+                "HomeParams": {{}}, "homeParams": {{"RegionScore": {{}}, "regionScore": {{}}}}}}}}"#,
+            region(900, ""),
+            region(901, r#""regionCode": "own","#),
+        );
+        assert!(Policy::parse(&twice).is_err());
+        let (stored, notes) = Policy::parse_stored(&twice).unwrap();
+        // The top level, `HomeParams`, the region and its node.
+        assert_eq!(notes.len(), 5, "{notes:?}");
+        let once = r#"{"derpMap": {"Regions": {"901": {"RegionID": 901, "RegionCode": "own",
+            "Nodes": [{"Name": "a", "RegionID": 901, "HostName": "h901"}]}}}}"#;
+        assert_eq!(stored, Policy::parse(once).unwrap());
+    }
+
+    #[test]
+    fn a_field_given_under_two_names_is_refused() {
+        for (text, message) in [
+            (
+                r#"{"ACLs": [], "acls": []}"#,
+                r#"the policy gives the same field twice, as "ACLs" and "acls""#,
+            ),
+            (
+                r#"{"acls": [{"action": "accept", "src": ["*"], "users": ["*"], "dst": ["*:*"]}]}"#,
+                r#"an acls entry gives the same field twice, as "src" and "users""#,
+            ),
+            (
+                r#"{"derpMap": {"Regions": {}, "regions": {"1": null}}}"#,
+                r#"derpMap gives the same field twice, as "Regions" and "regions""#,
+            ),
+            (
+                r#"{"tests": [{"src": "*", "Deny": [], "deny": ["*:22"]}]}"#,
+                r#"a tests entry gives the same field twice, as "Deny" and "deny""#,
+            ),
+        ] {
+            assert_eq!(
+                Policy::parse(text),
+                Err(PolicyError::Invalid(message.to_owned())),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn the_default_routes_are_refused_as_a_destination() {
         assert_eq!(
             rejected(r#"{"action":"accept","src":["*"],"dst":["0.0.0.0/0:443"]}"#),
@@ -1964,10 +2138,9 @@ mod tests {
             with(r#"{"target": ["*"], "attr": ["funnel"]}"#),
             refused("\"funnel\"")
         );
-        assert_eq!(
-            with(r#"{"target": ["*"], "attr": ["https"]}"#),
-            refused("\"https\" (#107)")
-        );
+        // Certificates are the server's to offer, but the attribute
+        // itself is a name like any other.
+        assert!(with(r#"{"target": ["*"], "attr": ["https"]}"#).is_ok());
         assert_eq!(
             with(r#"{"target": ["*"], "ipPool": ["100.81.0.0/16"]}"#),
             refused("ipPool")

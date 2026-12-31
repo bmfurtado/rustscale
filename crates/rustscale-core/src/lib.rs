@@ -6,6 +6,7 @@
 //! a generation counter that map streams subscribe to.
 
 mod c2n;
+mod certificates;
 mod client_versions;
 pub mod dns;
 mod health;
@@ -25,10 +26,10 @@ use std::time::{Duration, SystemTime};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
-    AuthDecision, AuthProvider, Ctx, DerpSource, ExitNodeProvider, Grant, Identity,
-    InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
-    PostureProvider, RegistrationId, RegistrationRequest, RequestId, RouterRoutes, StateCtx, Store,
-    TagGiver, TailnetView, Transaction, tags_not_permitted,
+    AuthDecision, AuthProvider, Ctx, DerpSource, DnsPropagation, DnsProvider, ExitNodeProvider,
+    Grant, Identity, InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult,
+    PolicyEngine, PostureProvider, RegistrationId, RegistrationRequest, RequestId, RouterRoutes,
+    StateCtx, Store, TagGiver, TailnetView, Transaction, tags_not_permitted,
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
@@ -39,6 +40,7 @@ pub use c2n::{
     ANSWER_PATH as C2N_ANSWER_PATH, ClientUpdate, MAX_ANSWER_BYTES as MAX_C2N_ANSWER_BYTES,
     UPDATE_WINDOW as CLIENT_UPDATE_WINDOW, clean_client_text, client_version,
 };
+pub use certificates::{ACME_CHALLENGE_PREFIX, CertificateSettings, ChallengeError};
 pub use client_versions::NewestClients;
 pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use ipalloc::IpAllocation;
@@ -67,6 +69,13 @@ pub struct Plugins {
     pub posture: Vec<Arc<dyn PostureProvider>>,
     /// Merged in order; later sources override earlier regions with the same id.
     pub derp: Vec<Arc<dyn DerpSource>>,
+    /// Writes the DNS records that prove a node holds its name to a
+    /// certificate authority. Without one, nodes get no certificates.
+    pub dns: Option<Arc<dyn DnsProvider>>,
+    /// Looks at the public DNS: whether a node's name is in use there
+    /// already, and when a record `dns` wrote can be seen. Without one,
+    /// nodes get no certificates.
+    pub dns_propagation: Option<Arc<dyn DnsPropagation>>,
 }
 
 impl Plugins {
@@ -80,6 +89,8 @@ impl Plugins {
             exit_nodes: Vec::new(),
             posture: Vec::new(),
             derp: Vec::new(),
+            dns: None,
+            dns_propagation: None,
         }
     }
 }
@@ -123,6 +134,9 @@ pub struct CoreConfig {
     /// it is removed. A node that reconnects in that time is kept, with
     /// its addresses.
     pub ephemeral_inactivity_timeout: Duration,
+    /// Set to let nodes get certificates for their names. It takes
+    /// MagicDNS and a DNS provider among the plugins as well.
+    pub certificates: Option<CertificateSettings>,
     /// How long a sign-in to the admin console lasts.
     pub web_session_lifetime: Duration,
     /// How long a console session may go unused before it ends. `None`
@@ -162,6 +176,7 @@ impl Default for CoreConfig {
             auto_update: false,
             operation_timeout: Self::DEFAULT_OPERATION_TIMEOUT,
             ephemeral_inactivity_timeout: Self::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
+            certificates: None,
             web_session_lifetime: Self::DEFAULT_WEB_SESSION_LIFETIME,
             web_session_idle_timeout: None,
         }
@@ -421,6 +436,7 @@ struct Inner {
     inactive: Mutex<Inactive>,
     pending: Pending,
     ssh_checks: SshChecks,
+    challenges: certificates::Challenges,
     /// The extra DNS records clients are sent now.
     extra_records: std::sync::RwLock<Vec<DnsRecord>>,
 }
@@ -465,6 +481,7 @@ impl Tailnet {
                 inactive: Mutex::new(Inactive::default()),
                 pending: Pending::default(),
                 ssh_checks: SshChecks::default(),
+                challenges: certificates::Challenges::default(),
                 extra_records,
             }),
         }
@@ -1106,6 +1123,7 @@ impl Tailnet {
                     node.hostinfo = hostinfo;
                 }
                 node.key_expiry = key_expiry;
+                node.paused_key_expiry = None;
                 node.approved = approved;
                 store.update_node(node.clone()).await?;
                 node
@@ -1185,6 +1203,7 @@ impl Tailnet {
                 tx.delete_node(node.id).await?;
             } else if (node.tags.is_empty() || node.tags_given) && !key_expired(&node, ctx.now()) {
                 node.key_expiry = Some(ctx.now());
+                node.paused_key_expiry = None;
                 tx.update_node(node.clone()).await?;
             } else {
                 return Ok(None);
@@ -1202,8 +1221,8 @@ impl Tailnet {
 
     /// Set when the key of `node` expires: a time that has passed cuts
     /// the node off until someone logs in on it again, `None` lets the
-    /// key live for good. Returns the node as it now is, or `None` if
-    /// there is no such node.
+    /// key live for good, until [`Self::resume_node_expiry`]. Returns the
+    /// node as it now is, or `None` if there is no such node.
     pub async fn set_node_expiry(
         &self,
         node: NodeId,
@@ -1213,6 +1232,10 @@ impl Tailnet {
             let tx = self.store().begin().await?;
             let Some(mut node) = tx.get_node(node).await? else {
                 return Ok(None);
+            };
+            node.paused_key_expiry = match key_expiry {
+                Some(_) => None,
+                None => node.key_expiry.or(node.paused_key_expiry),
             };
             node.key_expiry = key_expiry;
             tx.update_node(node.clone()).await?;
@@ -1225,6 +1248,54 @@ impl Tailnet {
         commit_change(tx).await?;
         tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expiry set");
         self.notify_changed();
+        Ok(Some(node))
+    }
+
+    /// Let the key of `node` expire again, at the time it was to before
+    /// that was switched off, which may have passed. A key that never
+    /// was to expire, such as that of a node that logged in with tags,
+    /// is given the configured lifetime from now. One that expires
+    /// already keeps its time. Returns the node as it now is, or `None`
+    /// if there is no such node.
+    ///
+    /// Fails with [`PluginError::Invalid`] if there is no time to give:
+    /// keys do not expire here by configuration.
+    pub async fn resume_node_expiry(&self, node: NodeId) -> CoreResult<Option<Node>> {
+        let ctx = self.ctx();
+        let found = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(node).await? else {
+                return Ok(None);
+            };
+            if node.key_expiry.is_some() {
+                return Ok(Some((None, node)));
+            }
+            let lifetime = self.inner.config.node_expiry;
+            let expiry = node
+                .paused_key_expiry
+                .take()
+                .or_else(|| lifetime.and_then(|d| ctx.now().checked_add(d)));
+            if expiry.is_none() {
+                return Err(PluginError::Invalid(
+                    "the server is configured to let node keys live for good, \
+                     so there is no time for this one to expire"
+                        .into(),
+                )
+                .into());
+            }
+            node.key_expiry = expiry;
+            tx.update_node(node.clone()).await?;
+            Ok(Some((Some(tx), node)))
+        })
+        .await?;
+        let Some((changed, node)) = found else {
+            return Ok(None);
+        };
+        if let Some(tx) = changed {
+            commit_change(tx).await?;
+            tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expires again");
+            self.notify_changed();
+        }
         Ok(Some(node))
     }
 

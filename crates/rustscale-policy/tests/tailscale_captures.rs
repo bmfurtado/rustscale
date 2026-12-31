@@ -844,9 +844,6 @@ const NOT_FROM_NODE_ATTRS: &[&str] = &[
 
 const FUNNEL: &str = "Funnel needs Tailscale's ingress relays; the attribute is refused";
 const IP_POOL: &str = "addresses are not handed out from pools; ipPool is refused";
-const ROLES: &str =
-    "Tailscale counts the Owner among autogroup:admin; here it is the users with that role (#111)";
-
 /// Captures filed with the `nodeAttrs` ones that are about the policy's
 /// `derpMap` section instead, and say nothing about node attributes.
 fn about_node_attrs(capture: &&Capture) -> bool {
@@ -1075,7 +1072,6 @@ const NODE_ATTR_GAPS: &[(&str, &str)] = &[
     ("nodeattrs-ippool-g1-admin", IP_POOL),
     ("nodeattrs-ippool-g2-group", IP_POOL),
     ("nodeattrs-ippool-g3-mixed", IP_POOL),
-    ("nodeattrs-target-a10-autogroup-admin", ROLES),
 ];
 
 #[test]

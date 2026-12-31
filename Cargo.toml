@@ -18,6 +18,8 @@ rustscale-noise = { path = "crates/rustscale-noise", version = "0.0.1" }
 rustscale-auth-oidc = { path = "crates/rustscale-auth-oidc", version = "0.0.1" }
 rustscale-derp-server = { path = "crates/rustscale-derp-server", version = "0.0.1" }
 rustscale-derp-url = { path = "crates/rustscale-derp-url", version = "0.0.1" }
+rustscale-dns-propagation = { path = "crates/rustscale-dns-propagation", version = "0.0.1" }
+rustscale-dns-rfc2136 = { path = "crates/rustscale-dns-rfc2136", version = "0.0.1" }
 rustscale-auth-preauth = { path = "crates/rustscale-auth-preauth", version = "0.0.1" }
 rustscale-policy = { path = "crates/rustscale-policy", version = "0.0.1" }
 rustscale-core = { path = "crates/rustscale-core", version = "0.0.1" }

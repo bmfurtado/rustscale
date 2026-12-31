@@ -197,6 +197,10 @@ pub(super) async fn validate(
                 tracing::error!(error = %e, "the stored policy file is not JSON");
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
             })?;
+            // Field names count in any letter case.
+            if let Some(fields) = file.as_object_mut() {
+                fields.retain(|name, _| !name.eq_ignore_ascii_case("tests"));
+            }
             file["tests"] = Value::Array(tests);
             passed = StatusCode::OK.into_response();
             file.to_string()

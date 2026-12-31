@@ -85,6 +85,32 @@ base_domain = "rustscale.internal"
 # without a restart. While it is missing or cannot be used, the records
 # last read stay in force.
 # extra_records_path = "/etc/rustscale/extra-records.json"
+# HTTPS certificates for nodes (`tailscale cert`, `tailscale serve`), off
+# by default. A node gets its certificate from Let's Encrypt itself;
+# rustscale publishes the DNS record that proves the node holds its name.
+# That takes a public `base_domain` in a zone rustscale can write to, and
+# makes node names public in certificate logs. Use a base domain that
+# holds nothing but the tailnet. See docs/install.md.
+# [dns.certificates]
+# enabled = true
+# The zone the records are written into, if the base domain is not a
+# zone of its own. Left out, the base domain.
+# zone = "example.com"
+# How long a node waits for its record to show on every nameserver of
+# the zone. "0s" answers as soon as the record is written.
+# propagation_timeout = "2m"
+# Resolvers the zone's nameservers are found through, instead of those
+# of the machine rustscale runs on: IP addresses, with a port unless 53.
+# resolvers = ["9.9.9.9"]
+# Who writes the records: a nameserver that takes dynamic updates
+# (RFC 2136) signed with a TSIG key. `key_path` holds the key in base64.
+# [dns.certificates.provider]
+# name = "rfc2136"
+# server = "ns1.example.com"
+# key_name = "rustscale"
+# key_algorithm = "hmac-sha256"   # or hmac-sha384, hmac-sha512
+# key_path = "/etc/rustscale/tsig.key"
+
 # Whether the global nameservers below replace the ones a device already
 # has (true, the default) or are used only by devices that have none.
 # override_local_dns = true
