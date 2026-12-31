@@ -1293,6 +1293,19 @@ tests = [
 ]
 
 [[feature]]
+id = "api.device.routes"
+area = "api-v2"
+source = "tailscale-api"
+description = "Read the routes a device advertises and those enabled for it, and replace the enabled ones (`GET`, `POST /api/v2/device/{id}/routes`)"
+status = "implemented"
+tests = [
+    "rustscale-server::the_routes_enabled_for_a_device_are_read_and_replaced",
+    "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::tailscales_api_client_enables_the_routes_of_a_subnet_router",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
 id = "api.device.authorized"
 area = "api-v2"
 source = "tailscale-api"
@@ -1336,7 +1349,7 @@ tests = [
 id = "api.terraform-provider"
 area = "api-v2"
 source = "tailscale-api"
-description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization` and `tailscale_device_tags` resources; the rest need endpoints not served or a person's API key"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_subnet_routes` and `tailscale_device_tags` resources; the rest need endpoints not served or a person's API key"
 status = "partial"
 tests = [
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",

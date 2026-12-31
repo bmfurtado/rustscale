@@ -5,6 +5,9 @@ use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use ipnet::IpNet;
+use rustscale_core::CoreError;
+use rustscale_plugin_api::PluginError;
 use rustscale_types::{Node, NodeId, User};
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +72,10 @@ impl Fields {
     }
 }
 
+fn route_strings(routes: &[IpNet]) -> Vec<String> {
+    routes.iter().map(IpNet::to_string).collect()
+}
+
 fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
     let hostinfo = |field: &str| node.hostinfo.as_ref().and_then(|info| info.get(field));
     let text = |field: &str| {
@@ -84,14 +91,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         ),
         None => TAGGED_DEVICES_LOGIN.to_owned(),
     };
-    let routes = |routes: &[ipnet::IpNet]| routes.iter().map(ToString::to_string).collect();
     let advertised = node.advertised_routes();
-    let enabled: Vec<_> = node
-        .approved_routes
-        .iter()
-        .filter(|route| advertised.contains(route))
-        .copied()
-        .collect();
     Device {
         addresses: (node.ipv4.map(|a| a.to_string()).into_iter())
             .chain(node.ipv6.map(|a| a.to_string()))
@@ -120,8 +120,8 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         node_key: node.node_key.to_string(),
         os: text("OS"),
         update_available: state.tailnet.update_available(&node),
-        advertised_routes: all.then(|| routes(&advertised)),
-        enabled_routes: all.then(|| routes(&enabled)),
+        advertised_routes: all.then(|| route_strings(&advertised)),
+        enabled_routes: all.then(|| route_strings(&node.approved_routes)),
         tags: node.tags.into_iter().collect(),
     }
 }
@@ -218,6 +218,78 @@ pub(super) async fn set_name(
         }
         None => Err(ApiError::not_found("device")),
     }
+}
+
+/// The routes of a device. A route is served once it is both advertised
+/// by the device and enabled here; either can come first.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DeviceRoutes {
+    advertised_routes: Vec<String>,
+    enabled_routes: Vec<String>,
+}
+
+impl DeviceRoutes {
+    fn of(node: &Node) -> Self {
+        Self {
+            advertised_routes: route_strings(&node.advertised_routes()),
+            enabled_routes: route_strings(&node.approved_routes),
+        }
+    }
+}
+
+/// `GET /api/v2/device/{id}/routes`
+pub(super) async fn routes(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<DeviceRoutes>> {
+    allow(&caller, Action::ReadRoutes)?;
+    let store = &state.tailnet.plugins().store;
+    let node = store.get_node(device_id(&id)?).await?;
+    let node = node.ok_or_else(|| ApiError::not_found("device"))?;
+    Ok(Json(DeviceRoutes::of(&node)))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SetRoutes {
+    /// `null` is how Tailscale's Go library sends no routes. A body
+    /// without the field is refused, so that a misspelt one does not
+    /// take every route away.
+    #[serde(deserialize_with = "Option::deserialize")]
+    routes: Option<Vec<String>>,
+}
+
+/// `POST /api/v2/device/{id}/routes`: replace the routes enabled for the
+/// device.
+pub(super) async fn set_routes(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<SetRoutes>,
+) -> ApiResult<Json<DeviceRoutes>> {
+    allow(&caller, Action::WriteRoutes)?;
+    let id = device_id(&id)?;
+    let routes = request
+        .routes
+        .unwrap_or_default()
+        .iter()
+        .map(|route| {
+            route.parse::<IpNet>().map_err(|_| {
+                ApiError::bad_request(format!(
+                    "route {route:?} is not a prefix such as 10.0.0.0/24"
+                ))
+            })
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    let node = match state.tailnet.set_approved_routes(id, &routes).await {
+        Err(CoreError::Plugin(PluginError::NotFound(_))) => {
+            return Err(ApiError::not_found("device"));
+        }
+        node => node?,
+    };
+    tracing::info!(node = id.0, routes = ?node.approved_routes, by = ?caller.actor(), "routes enabled through the API");
+    Ok(Json(DeviceRoutes::of(&node)))
 }
 
 #[derive(Debug, Deserialize)]

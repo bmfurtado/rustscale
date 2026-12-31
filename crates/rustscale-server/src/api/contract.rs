@@ -189,14 +189,15 @@ fn check_request(path: &str, method: &str, body: &Value) {
 /// for the operation: the schema declares 401 nowhere, and for creating
 /// a key neither a 400 for a body that cannot be used nor a 403 for a
 /// caller that may not, and for naming a device nothing for a name that
-/// cannot be given or is taken. They are held to the schema's error object,
+/// cannot be given or is taken, nor for something that is no route. They are held to the schema's error object,
 /// which is all the schema says about them.
-const UNDECLARED: [(&str, &str, StatusCode); 5] = [
+const UNDECLARED: [(&str, &str, StatusCode); 6] = [
     ("GET", KEYS, StatusCode::UNAUTHORIZED),
     ("POST", KEYS, StatusCode::BAD_REQUEST),
     ("POST", KEYS, StatusCode::FORBIDDEN),
     ("POST", DEVICE_NAME, StatusCode::BAD_REQUEST),
     ("POST", DEVICE_NAME, StatusCode::CONFLICT),
+    ("POST", DEVICE_ROUTES, StatusCode::BAD_REQUEST),
 ];
 
 /// Hold an answer against the schema. Its status must be one the
@@ -251,6 +252,7 @@ const DEVICES: &str = "/tailnet/{tailnet}/devices";
 const DEVICE: &str = "/device/{deviceId}";
 const DEVICE_TAGS: &str = "/device/{deviceId}/tags";
 const DEVICE_NAME: &str = "/device/{deviceId}/name";
+const DEVICE_ROUTES: &str = "/device/{deviceId}/routes";
 const DEVICE_AUTHORIZED: &str = "/device/{deviceId}/authorized";
 const SETTINGS: &str = "/tailnet/{tailnet}/settings";
 
@@ -348,7 +350,7 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
     let app = router(state.clone());
     let token = token(
         &state,
-        &["auth_keys", "devices:core"],
+        &["auth_keys", "devices:core", "devices:routes"],
         &["tag:k8s-operator"],
     )
     .await;
@@ -395,6 +397,21 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
         assert_eq!(status, expected, "{body}");
         check_answer(DEVICE_NAME, "POST", status, &body);
     }
+
+    let path = format!("{one}/routes");
+    for (routes, expected) in [
+        (json!(["10.0.0.0/24", "0.0.0.0/0"]), StatusCode::OK),
+        (json!(["nonsense"]), StatusCode::BAD_REQUEST),
+    ] {
+        let routes = json!({"routes": routes});
+        check_request(DEVICE_ROUTES, "POST", &routes);
+        let (status, body) = call(&app, token, "POST", &path, Some(routes)).await;
+        assert_eq!(status, expected, "{body}");
+        check_answer(DEVICE_ROUTES, "POST", status, &body);
+    }
+    let (status, body) = call(&app, token, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(DEVICE_ROUTES, "GET", status, &body);
 
     // Refusals: a tag the client may not give, and no such device.
     let tags = Some(json!({"tags": ["tag:db"]}));

@@ -37,13 +37,15 @@ const TOKEN_PREFIX_LEN: usize = 16;
 
 /// The scopes a client can hold, by Tailscale's names: each names a
 /// part of the API, with `:read` for reading it only.
-pub const SCOPES: [&str; 10] = [
+pub const SCOPES: [&str; 12] = [
     "all",
     "all:read",
     "auth_keys",
     "auth_keys:read",
     "devices:core",
     "devices:core:read",
+    "devices:routes",
+    "devices:routes:read",
     "feature_settings",
     "feature_settings:read",
     "policy_file",
@@ -57,6 +59,8 @@ pub enum Action {
     WriteKeys,
     ReadDevices,
     WriteDevices,
+    ReadRoutes,
+    WriteRoutes,
     ReadPolicy,
     WritePolicy,
     ReadSettings,
@@ -67,7 +71,11 @@ impl Action {
     fn is_read(self) -> bool {
         matches!(
             self,
-            Action::ReadKeys | Action::ReadDevices | Action::ReadPolicy | Action::ReadSettings
+            Action::ReadKeys
+                | Action::ReadDevices
+                | Action::ReadRoutes
+                | Action::ReadPolicy
+                | Action::ReadSettings
         )
     }
 
@@ -78,6 +86,8 @@ impl Action {
             Action::WriteKeys => "auth_keys",
             Action::ReadDevices => "devices:core:read",
             Action::WriteDevices => "devices:core",
+            Action::ReadRoutes => "devices:routes:read",
+            Action::WriteRoutes => "devices:routes",
             Action::ReadPolicy => "policy_file:read",
             Action::WritePolicy => "policy_file",
             Action::ReadSettings => "feature_settings:read",
@@ -114,8 +124,9 @@ impl Caller {
     /// and for a person by their role, as on Tailscale. Keys are
     /// managed by Owners, Admins, Network admins and IT admins, devices
     /// and the tailnet's settings by Owners, Admins and IT admins, and
-    /// the policy file by Owners, Admins and Network admins. Those and Billing admins and Auditors
-    /// read everything. Members administer nothing.
+    /// the policy file and the routes devices serve by Owners, Admins
+    /// and Network admins. Those and Billing admins and Auditors read
+    /// everything. Members administer nothing.
     pub fn may(&self, action: Action) -> bool {
         match self {
             Caller::OAuthClient { scopes, .. } => {
@@ -125,9 +136,12 @@ impl Caller {
                 (Role::Member, _) => false,
                 (_, action) if action.is_read() => true,
                 (Role::Owner | Role::Admin, _) => true,
-                (Role::ItAdmin, Action::WritePolicy) => false,
+                (Role::ItAdmin, Action::WritePolicy | Action::WriteRoutes) => false,
                 (Role::ItAdmin, _) => true,
-                (Role::NetworkAdmin, Action::WriteKeys | Action::WritePolicy) => true,
+                (
+                    Role::NetworkAdmin,
+                    Action::WriteKeys | Action::WritePolicy | Action::WriteRoutes,
+                ) => true,
                 (Role::NetworkAdmin | Role::BillingAdmin | Role::Auditor, _) => false,
             },
         }
@@ -355,11 +369,13 @@ mod tests {
         }
     }
 
-    const ACTIONS: [Action; 8] = [
+    const ACTIONS: [Action; 10] = [
         Action::ReadKeys,
         Action::WriteKeys,
         Action::ReadDevices,
         Action::WriteDevices,
+        Action::ReadRoutes,
+        Action::WriteRoutes,
         Action::ReadPolicy,
         Action::WritePolicy,
         Action::ReadSettings,
@@ -377,8 +393,13 @@ mod tests {
         assert_eq!(allowed(&client(&["all"])), ACTIONS);
         assert_eq!(
             allowed(&client(&["all:read"])),
-            [ReadKeys, ReadDevices, ReadPolicy, ReadSettings]
+            [ReadKeys, ReadDevices, ReadRoutes, ReadPolicy, ReadSettings]
         );
+        assert_eq!(
+            allowed(&client(&["devices:routes"])),
+            [ReadRoutes, WriteRoutes]
+        );
+        assert_eq!(allowed(&client(&["devices:routes:read"])), [ReadRoutes]);
         assert_eq!(
             allowed(&client(&["feature_settings"])),
             [ReadSettings, WriteSettings]
@@ -422,6 +443,7 @@ mod tests {
                 WriteKeys,
                 ReadDevices,
                 WriteDevices,
+                ReadRoutes,
                 ReadPolicy,
                 ReadSettings,
                 WriteSettings
@@ -433,6 +455,8 @@ mod tests {
                 ReadKeys,
                 WriteKeys,
                 ReadDevices,
+                ReadRoutes,
+                WriteRoutes,
                 ReadPolicy,
                 WritePolicy,
                 ReadSettings
@@ -440,11 +464,11 @@ mod tests {
         );
         assert_eq!(
             may(Role::BillingAdmin),
-            [ReadKeys, ReadDevices, ReadPolicy, ReadSettings]
+            [ReadKeys, ReadDevices, ReadRoutes, ReadPolicy, ReadSettings]
         );
         assert_eq!(
             may(Role::Auditor),
-            [ReadKeys, ReadDevices, ReadPolicy, ReadSettings]
+            [ReadKeys, ReadDevices, ReadRoutes, ReadPolicy, ReadSettings]
         );
         assert_eq!(may(Role::Member), []);
     }

@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use rustscale_noise::ControlKey;
-use rustscale_types::{MachineKey, NodeKey};
+use rustscale_types::{MachineKey, NodeId, NodeKey};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -195,6 +195,12 @@ fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
             "POST",
             "/api/v2/device/1/name",
             Some(json!({"name": "renamed"})),
+        ),
+        ("GET", "/api/v2/device/1/routes", None),
+        (
+            "POST",
+            "/api/v2/device/1/routes",
+            Some(json!({"routes": ["10.0.0.0/24"]})),
         ),
     ]
 }
@@ -473,46 +479,57 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
     // The routes in the order of `routes()`: keys list, create, get,
     // delete; devices list, get, delete, tag; policy file read,
     // replace, validate; device approve; settings read, change;
-    // device rename.
+    // device rename; device routes read, replace.
     const Y: bool = true;
     const N: bool = false;
-    let expectations: [(&[&str], [bool; 15]); 10] = [
-        (&["all:read"], [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N]),
+    let expectations: [(&[&str], [bool; 17]); 12] = [
+        (
+            &["all:read"],
+            [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N],
+        ),
         (
             &["auth_keys:read"],
-            [Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N],
+            [Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["devices:core:read"],
-            [N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N],
+            [N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["auth_keys"],
-            [Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N],
+            [Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["devices:core"],
-            [N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y],
+            [N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y, N, N],
         ),
         (
             &["auth_keys:read", "devices:core:read"],
-            [Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N],
+            [Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["policy_file:read"],
-            [N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N],
+            [N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N, N, N],
         ),
         (
             &["policy_file"],
-            [N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N],
+            [N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N],
         ),
         (
             &["feature_settings"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N],
         ),
         (
             &["feature_settings:read"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N],
+        ),
+        (
+            &["devices:routes"],
+            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y],
+        ),
+        (
+            &["devices:routes:read"],
+            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N],
         ),
     ];
     for (scopes, allowed) in expectations {
@@ -1112,6 +1129,79 @@ async fn a_device_is_renamed_and_its_name_reset() {
     let body = Some(json!({"name": "db"}));
     let (status, _) = call(&app, token, "POST", "/api/v2/device/9/name", body).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// The routes enabled for a device are replaced as a whole, whether or
+/// not it advertises them. A request that names no list, or something
+/// that is no route, is refused and changes nothing.
+#[tokio::test]
+async fn the_routes_enabled_for_a_device_are_read_and_replaced() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["all"], &["tag:ci"]).await;
+    let token = Some(token.as_str());
+    let keys = "/api/v2/tailnet/-/keys";
+    let (_, key) = call(&app, token, "POST", keys, Some(key_request(&["tag:ci"]))).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let store = &state.tailnet.plugins().store;
+    let mut node = store.get_node(NodeId(1)).await.unwrap().unwrap();
+    let mut hostinfo = node.hostinfo.take().unwrap_or_else(|| json!({}));
+    hostinfo["RoutableIPs"] = json!(["192.168.1.0/24", "10.0.1.0/24"]);
+    node.hostinfo = Some(hostinfo);
+    store.update_node(node).await.unwrap();
+
+    let path = "/api/v2/device/1/routes";
+    let read = async || call(&app, token, "GET", path, None).await.1;
+    let advertised = json!(["10.0.1.0/24", "192.168.1.0/24"]);
+    assert_eq!(
+        read().await,
+        json!({"advertisedRoutes": advertised, "enabledRoutes": []})
+    );
+    for (asked, enabled) in [
+        (json!(["10.0.1.0/24"]), json!(["10.0.1.0/24"])),
+        // One the device does not advertise yet.
+        (
+            json!(["10.0.1.0/24", "2.0.0.0/24"]),
+            json!(["2.0.0.0/24", "10.0.1.0/24"]),
+        ),
+        // A client uses an exit node only if it has both.
+        (json!(["0.0.0.0/0"]), json!(["0.0.0.0/0", "::/0"])),
+        (json!([]), json!([])),
+        (json!(["10.0.1.0/24"]), json!(["10.0.1.0/24"])),
+        (json!(null), json!([])),
+        (json!(["2.0.0.0/24"]), json!(["2.0.0.0/24"])),
+    ] {
+        let expected = json!({"advertisedRoutes": advertised, "enabledRoutes": enabled});
+        let body = Some(json!({"routes": asked}));
+        let (status, answer) = call(&app, token, "POST", path, body).await;
+        assert_eq!(status, StatusCode::OK, "{asked}: {answer}");
+        assert_eq!(answer, expected, "{asked}");
+        assert_eq!(read().await, expected, "{asked}");
+    }
+    let one = "/api/v2/device/1?fields=all";
+    let (_, device) = call(&app, token, "GET", one, None).await;
+    assert_eq!(device["enabledRoutes"], json!(["2.0.0.0/24"]));
+    assert_eq!(device["advertisedRoutes"], advertised);
+
+    for wrong in [
+        json!({}),
+        json!({"route": ["10.0.1.0/24"]}),
+        json!({"routes": ["10.0.1.0/24", "nonsense"]}),
+        json!({"routes": ["10.0.1.0/33"]}),
+        json!({"routes": "10.0.1.0/24"}),
+    ] {
+        let (status, answer) = call(&app, token, "POST", path, Some(wrong.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}");
+        assert!(answer["message"].is_string(), "{answer}");
+        assert_eq!(read().await["enabledRoutes"], json!(["2.0.0.0/24"]));
+    }
+    let missing = "/api/v2/device/9/routes";
+    let body = Some(json!({"routes": []}));
+    for (method, body) in [("GET", None), ("POST", body)] {
+        let (status, answer) = call(&app, token, method, missing, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+        assert_eq!(answer["message"], "device not found");
+    }
 }
 
 /// Automatic updates are switched in the configuration file. The API

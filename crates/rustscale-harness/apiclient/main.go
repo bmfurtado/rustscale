@@ -128,6 +128,18 @@ func run(ctx context.Context, client *tailscale.Client, command string, args []s
 			return nil, err
 		}
 		return command, client.Devices().SetAuthorized(ctx, id, command == "authorize")
+	case "routes":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return client.Devices().SubnetRoutes(ctx, id)
+	case "set-routes":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return "set", client.Devices().SetSubnetRoutes(ctx, id, args[1:])
 	case "rename":
 		id, err := one()
 		if err != nil {
