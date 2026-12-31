@@ -90,6 +90,7 @@ impl Tailnet {
         let ctx = self.ctx();
         let expired = within(&ctx, async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Role::creates_auth_keys).await?;
             let keys = tx.list_auth_keys().await?;
             let Some(key) = keys.iter().find(|key| key.id == id) else {
                 return Ok(None);
@@ -118,6 +119,7 @@ impl Tailnet {
     pub async fn delete_auth_key(&self, by: Actor, id: AuthKeyId) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Role::creates_auth_keys).await?;
             Ok(tx.delete_auth_key(id).await?.then_some(tx))
         })
         .await?;
@@ -232,6 +234,7 @@ impl Tailnet {
     pub async fn delete_personal_token(&self, by: Actor, prefix: &str) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Role::has_personal_tokens).await?;
             Ok(tx.delete_personal_token(prefix).await?.then_some(tx))
         })
         .await?;

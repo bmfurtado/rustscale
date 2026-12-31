@@ -74,6 +74,43 @@ async fn a_role_taken_away_meanwhile_creates_no_credentials() {
     }
 }
 
+/// Nor does it remove one: revoking asks for the role in the transaction
+/// that revokes.
+#[tokio::test]
+async fn a_role_taken_away_meanwhile_revokes_no_credentials() {
+    for store in both_stores() {
+        let (net, alice) = with_alice(&store).await;
+        let admin = store.create_user("bob").await.unwrap().id;
+        store.set_user_role(admin, Role::Admin).await.unwrap();
+        let made = store.create_auth_key(key(Actor::User(admin), Some(admin), &[]));
+        let made = made.await.unwrap();
+        store.create_personal_token(token(admin)).await.unwrap();
+        let demotion = store.begin().await.unwrap();
+        demotion.set_user_role(alice, Role::Auditor).await.unwrap();
+        let by = Actor::User(alice);
+        let revocations = tokio::spawn({
+            let net = net.clone();
+            async move {
+                tokio::join!(
+                    net.expire_auth_key(by, made.id),
+                    net.delete_auth_key(by, made.id),
+                    net.delete_personal_token(by, "token"),
+                )
+            }
+        });
+        tokio::task::yield_now().await;
+        demotion.commit().await.unwrap();
+
+        let (expired, deleted, revoked) = revocations.await.unwrap();
+        for refused in [expired, deleted, revoked] {
+            assert!(matches!(refused, Err(CoreError::NotAllowed)), "{refused:?}");
+        }
+        assert_eq!(store.list_personal_tokens().await.unwrap().len(), 1);
+        let keys = store.list_auth_keys().await.unwrap();
+        assert_eq!(keys[0].expires_at, None);
+    }
+}
+
 /// An administrator at the socket may make a key in the name of someone
 /// who could not make it themselves, but not a token, which would do
 /// what its user may.

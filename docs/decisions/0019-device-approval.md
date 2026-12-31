@@ -108,6 +108,10 @@ approve devices as well (2026-12-31).
 
 ### When the creator loses the role
 
+(Proposed: the default until the maintainer says otherwise. It follows
+the maintainer's general rule of 2026-12-31 to do as Tailscale's own
+service does; this case was not put to them separately.)
+
 The key stays as it is: valid, listed as pre-approved, and a device that
 joins with it does not wait for approval, until the key expires or
 someone revokes it. Only its tags are judged again at each use
