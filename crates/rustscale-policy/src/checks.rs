@@ -384,9 +384,17 @@ impl Policy {
 
         // `alice@` and `alice@local` are one user, not two. So are
         // `bob@example.com` and `bob@example.com@local`: a local user
-        // called like an address is who the address means.
+        // called like an address is who the address means. An identity
+        // written out (`https://idp.example#subject`) is a provider's
+        // user, whatever the subject ends in.
+        let is_identity =
+            |name: &str| (name.split_once('#')).is_some_and(|(issuer, _)| issuer.contains("://"));
         let mut users: BTreeMap<String, bool> = BTreeMap::new();
         for name in names {
+            if is_identity(&name) {
+                users.insert(name, false);
+                continue;
+            }
             let bare = without_local(&name);
             let local = bare.is_some() || !name.contains('@');
             *users.entry(bare.unwrap_or(&name).to_owned()).or_default() |= local;
@@ -395,7 +403,7 @@ impl Policy {
             .zip(users)
             .map(|(id, (name, local))| PolicyUser {
                 id,
-                email: (!local).then(|| name.clone()),
+                email: (!local && !is_identity(&name)).then(|| name.clone()),
                 name,
                 local,
                 // Users the policy only names hold no role.

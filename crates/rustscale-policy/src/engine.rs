@@ -918,6 +918,25 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_identity_is_no_local_user_to_a_policy_checked_alone() {
+        let engine = AclPolicyEngine::new();
+        for identity in [
+            "https://idp.example#sub-1@",
+            "https://idp.example#sub@local",
+        ] {
+            let check = |source: &str, expected: &str| {
+                let policy = format!(
+                    r#"{{"acls": [{{"action": "accept", "src": ["{source}"], "dst": ["10.1.0.1:22"]}}],
+                        "tests": [{{"src": "{identity}", "{expected}": ["10.1.0.1:22"]}}]}}"#
+                );
+                engine.check(&ctx(), None, &policy)
+            };
+            check(identity, "accept").unwrap();
+            check("user:*@local", "deny").unwrap();
+        }
+    }
+
+    #[test]
     fn answers_follow_the_tailnet_and_the_policy_as_they_change() {
         let users = users();
         let before = [node(1, 1, &[]), node(3, 1, &["tag:web"])];

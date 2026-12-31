@@ -158,6 +158,9 @@ const KNOWN: &[Known] = &[
     ),
 ];
 
+/// The login name both servers give the owner of tagged nodes.
+const TAGGED: &str = "tagged-devices";
+
 /// A difference the comparison found: at which step, and in whose map.
 struct Seen {
     step: String,
@@ -182,24 +185,38 @@ impl Side {
     }
 }
 
-/// `map`, held under rustscale, with every local user under the name
-/// Headscale shows: `alice` for `alice@local`. That the name is given
-/// in full is the one thing about users the two differ in (see
-/// docs/decisions/0024-local-users.md).
-fn named_as_on_headscale(map: Value) -> Value {
-    let bare = |text: String| match text.strip_suffix("@local") {
+/// Put every local user in `map`, held under rustscale, under the login
+/// name Headscale shows: `alice` for `alice@local`. That the name is
+/// given in full is the one thing about users the two differ in (see
+/// docs/decisions/0024-local-users.md), and [`KNOWN`] can only say that
+/// a whole value differs, not how. As an entry there has to, this fails
+/// once it is not needed: a user sent without `@local` gets a name that
+/// matches nothing.
+fn named_as_on_headscale(mut map: Value) -> Value {
+    let theirs = |login: &str| match login.strip_suffix("@local") {
         Some(bare) => bare.to_owned(),
-        None => text,
+        None if login == TAGGED => login.to_owned(),
+        None => format!("{login}, not known as a local user"),
     };
-    match map {
-        Value::String(text) => bare(text).into(),
-        Value::Array(items) => items.into_iter().map(named_as_on_headscale).collect(),
-        Value::Object(fields) => fields
-            .into_iter()
-            .map(|(key, value)| (bare(key), named_as_on_headscale(value)))
-            .collect(),
-        other => other,
+    let rename = |login: &mut Value| {
+        if let Value::String(text) = login {
+            *text = theirs(text);
+        }
+    };
+    rename(&mut map["SelfNode"]["User"]);
+    for peer in map["Peers"].as_object_mut().unwrap().values_mut() {
+        rename(&mut peer["User"]);
     }
+    let profiles = map["UserProfiles"].as_object_mut().unwrap();
+    *profiles = std::mem::take(profiles)
+        .into_iter()
+        .map(|(login, mut profile)| {
+            rename(&mut profile["ID"]);
+            rename(&mut profile["LoginName"]);
+            (theirs(&login), profile)
+        })
+        .collect();
+    map
 }
 
 /// Wait until `arrived` holds for the maps on both sides, which shows
