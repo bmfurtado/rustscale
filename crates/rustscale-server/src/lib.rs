@@ -604,8 +604,11 @@ mod tests {
     const NO_FETCHING: &str = "server_url = \"http://localhost\"\n[derp]\nurls = []\n";
 
     async fn state() -> AppState {
-        let cfg =
-            Config::from_toml(&format!("{NO_FETCHING}[store]\nbackend = \"memory\"")).unwrap();
+        let cfg = Config::from_toml(&format!(
+            "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+             [prefixes]\nallocation = \"sequential\""
+        ))
+        .unwrap();
         AppState::new(
             build_tailnet(&cfg).await.unwrap(),
             Arc::new(ControlKey::generate().unwrap()),

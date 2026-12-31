@@ -108,7 +108,9 @@ pub struct CoreConfig {
     pub server_url: String,
     pub ipv4_prefix: Ipv4Net,
     pub ipv6_prefix: Ipv6Net,
-    /// How a new node's addresses are chosen from the prefixes.
+    /// How a new node's addresses are chosen from the prefixes. The
+    /// server's own default is [`IpAllocation::Random`]; here it is the
+    /// one whose outcome is known beforehand.
     pub ip_allocation: IpAllocation,
     /// Domain under which node names live, e.g. `ts.example.com`.
     pub base_domain: String,

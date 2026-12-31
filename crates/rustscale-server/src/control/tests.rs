@@ -31,14 +31,16 @@ async fn server() -> Server {
 }
 
 /// A server whose config file starts with `config`. It fetches no DERP
-/// maps unless `config` has a `[derp]` table that says so.
+/// maps unless `config` has a `[derp]` table that says so, and gives
+/// addresses in the order nodes join.
 async fn server_with(config: &str) -> Server {
     let derp = match config.contains("[derp]") {
         true => "",
         false => "[derp]\nurls = []\n",
     };
     let config = Config::from_toml(&format!(
-        "server_url = \"http://localhost\"\n{config}\n{derp}[store]\nbackend = \"memory\""
+        "server_url = \"http://localhost\"\n{config}\n{derp}[store]\nbackend = \"memory\"\n\
+         [prefixes]\nallocation = \"sequential\""
     ))
     .unwrap();
     server_from(config).await
