@@ -562,10 +562,12 @@ impl Tailnet {
     async fn remove_unless_closing(&self, record: &TxtRecord) {
         let challenges = &self.inner.challenges;
         tokio::select! {
-            () = self.remove_record(record) => {}
+            // First, so that no removal is begun when the time is up.
+            biased;
             () = challenges.out_of_time() => {
                 challenges.state().given_up.push(record.clone());
             }
+            () = self.remove_record(record) => {}
         }
     }
 
