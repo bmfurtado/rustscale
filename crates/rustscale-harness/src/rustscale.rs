@@ -471,12 +471,17 @@ pub fn http_get(port: u16, path: &str) -> anyhow::Result<(u16, String)> {
     Ok((status, body.to_owned()))
 }
 
+/// Configuration text for a test of how the server picks addresses when
+/// its configuration does not say: `prefixes.allocation` stays unset.
+pub const SERVERS_OWN_ALLOCATION: &str = "# prefixes.allocation is left to the server\n";
+
 /// `extra_config` with the settings every test server has unless its test
 /// sets them itself:
 ///
 /// - No server asks Tailscale which clients are newest, and only a test
 ///   that says where to ask has its server ask at all.
 /// - Nodes get addresses in the order they join, so a test knows them.
+///   With [`SERVERS_OWN_ALLOCATION`] in it, the server decides.
 fn with_test_defaults(extra_config: &str) -> String {
     let config = with_default(
         extra_config,
@@ -484,13 +489,17 @@ fn with_test_defaults(extra_config: &str) -> String {
         "check_client_versions",
         "false",
     );
+    if config.contains(SERVERS_OWN_ALLOCATION) {
+        return config;
+    }
     with_default(&config, "prefixes", "allocation", "\"sequential\"")
 }
 
-/// `config` with `key` set to `value` in `[table]`, unless it names that
-/// key itself.
+/// `config` with `key` set to `value` in `[table]`, unless it sets that
+/// key itself. Text that is not TOML is left for the server to refuse.
 fn with_default(config: &str, table: &str, key: &str, value: &str) -> String {
-    if config.contains(key) {
+    let sets_it = |config: toml::Table| config.get(table).is_some_and(|t| t.get(key).is_some());
+    if config.parse().map_or(true, sets_it) {
         return config.to_owned();
     }
     let header = format!("[{table}]");
@@ -509,8 +518,30 @@ fn with_default(config: &str, table: &str, key: &str, value: &str) -> String {
 }
 
 #[cfg(test)]
-mod client_version_lookup_tests {
-    use super::with_test_defaults;
+mod test_defaults_tests {
+    use super::{SERVERS_OWN_ALLOCATION, with_test_defaults};
+
+    #[test]
+    fn nodes_get_addresses_in_order_unless_the_config_says_otherwise() {
+        let allocation = |config: &str| {
+            let table: toml::Table = with_test_defaults(config).parse().expect("valid TOML");
+            let value = table.get("prefixes")?.get("allocation")?;
+            Some(value.as_str().unwrap().to_owned())
+        };
+        let sequential = Some("sequential".to_owned());
+        assert_eq!(allocation(""), sequential);
+        assert_eq!(allocation("[prefixes]\nv4 = \"100.72.0.0/16\""), sequential);
+        // The word elsewhere is not the setting.
+        assert_eq!(
+            allocation("# allocation\n[dns]\nallocation = 1"),
+            sequential
+        );
+        assert_eq!(
+            allocation("[prefixes]\nallocation = \"random\""),
+            Some("random".to_owned())
+        );
+        assert_eq!(allocation(SERVERS_OWN_ALLOCATION), None);
+    }
 
     #[test]
     fn a_test_server_asks_for_newer_clients_only_when_its_config_says_so() {
