@@ -95,35 +95,35 @@ export async function signOut(session: Session): Promise<void> {
   }
 }
 
+export type Method = "GET" | "POST" | "DELETE";
+
+export interface Sent {
+  headers?: Record<string, string>;
+  body?: string;
+}
+
 /**
  * Call the server as the signed-in person: a path of the API under
- * `/api/v2`, or of the console's own `/admin/api`. Answers with what the
- * server sent, or `null` where it sent nothing.
+ * `/api/v2`, or of the console's own `/admin/api`. Fails if the server
+ * refuses.
  */
 export async function callServer(
   session: Session,
-  method: "GET" | "POST" | "DELETE",
+  method: Method,
   path: string,
-  body?: unknown,
-): Promise<unknown> {
-  const headers: Record<string, string> = { accept: "application/json" };
-  if (method !== "GET") {
-    headers[CSRF_HEADER] = session.csrf;
-  }
-  if (body !== undefined) {
-    headers["content-type"] = "application/json";
-  }
+  { headers, body }: Sent = {},
+): Promise<Response> {
+  const forgery: Record<string, string> = method === "GET" ? {} : { [CSRF_HEADER]: session.csrf };
   const response = await fetch(path, {
     method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { accept: "application/json", ...headers, ...forgery },
+    body,
     cache: "no-store",
   });
   if (!response.ok) {
     throw await failure(response);
   }
-  const text = await response.text();
-  return text ? (JSON.parse(text) as unknown) : null;
+  return response;
 }
 
 export function describe(error: unknown): string {

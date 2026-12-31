@@ -12,6 +12,9 @@
   --danger: #b3261e;
   --attention: #8a4b00;
   --on: #1a8a4a;
+  --code-name: #1f5fd1;
+  --code-string: #17693a;
+  --code-value: #9a3f00;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: 15px;
   line-height: 1.5;
@@ -31,6 +34,9 @@
     --danger: #ff9a92;
     --attention: #f2b866;
     --on: #4cc77f;
+    --code-name: #8fb6ff;
+    --code-string: #7fd6a2;
+    --code-value: #f2b866;
   }
 }
 
@@ -410,4 +416,26 @@ label {
   align-items: center;
   gap: 0.5rem;
   padding: 0.25rem 0;
+}
+
+.editor {
+  height: max(20rem, calc(100vh - 19rem));
+  margin-top: 1rem;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.editor:focus-within {
+  border-color: var(--accent);
+}
+
+/* The engine's words can name several things, one to a line. */
+.verdict {
+  white-space: pre-wrap;
+}
+
+.unsaved {
+  align-self: center;
+  margin: 0;
 }

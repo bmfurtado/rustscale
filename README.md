@@ -118,7 +118,7 @@ Without a provider, `rustscale web login --user LOGIN` prints a link
 that signs a browser in once, and `rustscale web sessions list` and
 `revoke` show and end sessions. So far the console has the tailnet's
 machines, to approve, rename, tag, expire, update and remove, and to
-enable the routes of;
+enable the routes of, and the policy file, to edit, check and save;
 [`docs/decisions/0023-admin-console.md`](docs/decisions/0023-admin-console.md)
 says what more it will have.
 
