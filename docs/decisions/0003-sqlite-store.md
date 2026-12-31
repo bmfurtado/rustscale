@@ -34,9 +34,10 @@ default backend. `memory` remains for tests.
   never reused, and foreign keys are enforced.
 - **The file is created with mode 0600.** It holds pre-auth key hashes
   and everything about the tailnet.
-- **One crate per database.** Postgres will be its own `Store` crate with
-  its own SQL, not a second dialect behind a shared query layer. The two
-  share only the trait and its conformance suite.
+- **One crate per database.** Another database would be its own `Store`
+  crate with its own SQL, not a second dialect behind a shared query
+  layer. The two would share only the trait and its conformance suite. A
+  Postgres store is not planned (#76).
 
 Transactions on that one connection are described in
 `0007-transactions.md`.
@@ -52,5 +53,5 @@ the same behaviour.
 ## Not decided here
 
 - Moving data between backends (memory or Headscale's database to
-  SQLite, SQLite to Postgres).
+  SQLite, SQLite to a third-party store).
 - Backups. For now: stop the server, or use `sqlite3 db.sqlite ".backup"`.
