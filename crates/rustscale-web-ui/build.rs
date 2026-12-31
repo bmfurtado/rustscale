@@ -24,8 +24,14 @@ fn main() {
     }
     let dist = named.unwrap_or_else(|| manifest.join("../../web/dist"));
     // Watching the directory itself notices files added and removed;
-    // watching each file notices their contents.
-    println!("cargo:rerun-if-changed={}", dist.display());
+    // watching each file notices their contents. Cargo takes a path that
+    // is not there for one that changed, every time, so until there is a
+    // console the directory it will appear in is watched.
+    let watched = match dist.is_dir() {
+        true => dist.clone(),
+        false => manifest.join("../../web"),
+    };
+    println!("cargo:rerun-if-changed={}", watched.display());
     let mut files = Vec::new();
     if dist.join("index.html").is_file() {
         collect(&dist, &dist, &mut files);

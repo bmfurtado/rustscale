@@ -17,11 +17,11 @@ export const ROLES: Record<Role, RoleText> = {
   },
   "network-admin": {
     name: "Network admin",
-    may: "May change the policy file and network settings such as DNS and routes, and create keys. Sees machines and users without changing them.",
+    may: "May change the policy file and which routes machines serve, and create keys. Sees everything else without changing it.",
   },
   "it-admin": {
     name: "IT admin",
-    may: "May change machines, users and their roles, and create keys. Sees the policy file and network settings without changing them.",
+    may: "May change machines, users and the tailnet's settings, such as device approval, and create keys. Sees the policy file and routes without changing them.",
   },
   "billing-admin": {
     name: "Billing admin",
