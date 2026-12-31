@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use rustscale_types::{DerpMap, DerpNode, DerpRegion};
 use serde_json::{Map, Value};
 
-use crate::model::{PolicyError, fields, invalid, syntax};
+use crate::model::{PolicyError, Tolerated, fields_tolerating, invalid, syntax};
 
 /// Region ids a policy may add relays under. Tailscale keeps the ids
 /// below for its own relays.
@@ -53,15 +53,15 @@ impl Relays {
         !self.omit_configured && self.removed.is_empty() && self.added.is_empty()
     }
 
-    pub(crate) fn parse(value: &Value) -> Result<Self, PolicyError> {
+    pub(crate) fn parse(value: &Value, tolerated: &mut Tolerated) -> Result<Self, PolicyError> {
         let mut relays = Relays::default();
         let Some(map) = object(value, "derpMap")? else {
             return Ok(relays);
         };
         let mut regions = None;
-        for (key, value) in fields(map, "derpMap", &[])?.into_values() {
+        for (key, value) in fields_tolerating(map, "derpMap", &[], tolerated)?.into_values() {
             match field(key, &["HomeParams", "Regions", "OmitDefaultRegions"])? {
-                "HomeParams" => check_home_params(value)?,
+                "HomeParams" => check_home_params(value, tolerated)?,
                 "Regions" => regions = object(value, "derpMap.Regions")?,
                 _ => relays.omit_configured = boolean(value, "derpMap.OmitDefaultRegions")?,
             }
@@ -100,7 +100,9 @@ impl Relays {
                 ));
             }
             // In range, so it fits.
-            relays.added.push(parse_region(id as u32, region)?);
+            relays
+                .added
+                .push(parse_region(id as u32, region, tolerated)?);
         }
         if relays.omit_configured && relays.added.is_empty() {
             return invalid("OmitDefaultRegions specified but no custom DERP regions specified");
@@ -111,12 +113,12 @@ impl Relays {
 
 /// `HomeParams` is read and, as on Tailscale, never sent: its region
 /// scores reach no device. It still has to be well-formed.
-fn check_home_params(value: &Value) -> Result<(), PolicyError> {
+fn check_home_params(value: &Value, tolerated: &mut Tolerated) -> Result<(), PolicyError> {
     let at = "derpMap.HomeParams";
     let Some(params) = object(value, at)? else {
         return Ok(());
     };
-    for (key, value) in fields(params, at, &[])?.into_values() {
+    for (key, value) in fields_tolerating(params, at, &[], tolerated)?.into_values() {
         field(key, &["RegionScore"])?;
         let scores = object(value, "derpMap.HomeParams.RegionScore")?;
         for (region, score) in scores.into_iter().flatten() {
@@ -135,7 +137,11 @@ fn check_home_params(value: &Value) -> Result<(), PolicyError> {
     Ok(())
 }
 
-fn parse_region(id: u32, value: &Value) -> Result<DerpRegion, PolicyError> {
+fn parse_region(
+    id: u32,
+    value: &Value,
+    tolerated: &mut Tolerated,
+) -> Result<DerpRegion, PolicyError> {
     let at = format!("derpMap.Regions[\"{id}\"]");
     let mut region = DerpRegion {
         id,
@@ -148,7 +154,7 @@ fn parse_region(id: u32, value: &Value) -> Result<DerpRegion, PolicyError> {
     let mut region_id = 0;
     let mut nodes: &[Value] = &[];
     let written = match object(value, &at)? {
-        Some(written) => fields(written, &at, &[])?,
+        Some(written) => fields_tolerating(written, &at, &[], tolerated)?,
         None => Default::default(),
     };
     for (key, value) in written.into_values() {
@@ -200,14 +206,22 @@ fn parse_region(id: u32, value: &Value) -> Result<DerpRegion, PolicyError> {
         ));
     }
     for (index, node) in nodes.iter().enumerate() {
-        region
-            .nodes
-            .push(parse_node(id, node, &format!("{at}.Nodes[{index}]"))?);
+        region.nodes.push(parse_node(
+            id,
+            node,
+            &format!("{at}.Nodes[{index}]"),
+            tolerated,
+        )?);
     }
     Ok(region)
 }
 
-fn parse_node(region: u32, value: &Value, at: &str) -> Result<DerpNode, PolicyError> {
+fn parse_node(
+    region: u32,
+    value: &Value,
+    at: &str,
+    tolerated: &mut Tolerated,
+) -> Result<DerpNode, PolicyError> {
     let Some(written) = object(value, at)? else {
         return invalid(format!("null node in DERP Region {region}"));
     };
@@ -225,7 +239,7 @@ fn parse_node(region: u32, value: &Value, at: &str) -> Result<DerpNode, PolicyEr
         can_port_80: false,
     };
     let mut region_id = 0;
-    for (key, value) in fields(written, at, &[])?.into_values() {
+    for (key, value) in fields_tolerating(written, at, &[], tolerated)?.into_values() {
         let name = field(
             key,
             &[

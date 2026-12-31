@@ -385,7 +385,7 @@ impl Policy {
                 {
                     refuse(tolerated, "derpMap must be an object".to_owned())?;
                 }
-                "derpmap" => policy.relays = Relays::parse(value)?,
+                "derpmap" => policy.relays = Relays::parse(value, tolerated)?,
                 "$schema" => {}
                 section if UNSUPPORTED_SECTIONS.contains(&section) => {
                     if !is_empty(value) {
@@ -841,6 +841,18 @@ pub(crate) fn fields<'a>(
     what: &str,
     older: &[(&str, &str)],
 ) -> Result<BTreeMap<String, (&'a str, &'a Value)>, PolicyError> {
+    fields_tolerating(object, what, older, &mut None)
+}
+
+/// [`fields`], but when reading a stored policy a field given twice is
+/// noted and the later one counts, for a section that was read so before
+/// it was refused.
+pub(crate) fn fields_tolerating<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    what: &str,
+    older: &[(&str, &str)],
+    tolerated: &mut Tolerated,
+) -> Result<BTreeMap<String, (&'a str, &'a Value)>, PolicyError> {
     let mut fields = BTreeMap::new();
     for (key, value) in object {
         let mut name = key.to_ascii_lowercase();
@@ -848,9 +860,10 @@ pub(crate) fn fields<'a>(
             name = (*present).to_owned();
         }
         if let Some((earlier, _)) = fields.insert(name, (key.as_str(), value)) {
-            return invalid(format!(
-                "{what} gives the same field twice, as {earlier:?} and {key:?}"
-            ));
+            refuse(
+                tolerated,
+                format!("{what} gives the same field twice, as {earlier:?} and {key:?}"),
+            )?;
         }
     }
     Ok(fields)
@@ -864,7 +877,7 @@ pub(crate) fn string<'a>(value: &'a Value, what: &str) -> Result<&'a str, Policy
 
 /// Where to note a form that [`Policy::parse_stored`] still reads; `None`
 /// when such a form is refused.
-type Tolerated = Option<Vec<String>>;
+pub(crate) type Tolerated = Option<Vec<String>>;
 
 /// Refuses with `message`, or notes it when reading a stored policy.
 fn refuse(tolerated: &mut Tolerated, message: String) -> Result<(), PolicyError> {
@@ -1716,6 +1729,31 @@ mod tests {
             Policy::parse(r#"{"ssh": [{"action": "accept", "users": ["root"], "ports": []}]}"#)
                 .is_err()
         );
+    }
+
+    /// Before a field given twice was refused, `derpMap` alone took any
+    /// letter case and the later spelling counted.
+    #[test]
+    fn a_stored_policy_with_a_relay_field_given_twice_still_loads() {
+        let region = |id: u32, extra: &str| {
+            format!(
+                r#""{id}": {{"RegionID": {id}, "RegionCode": "r{id}", {extra} "Nodes": [
+                    {{"Name": "a", "RegionID": {id}, "HostName": "x", "hostname": "h{id}"}}]}}"#
+            )
+        };
+        let twice = format!(
+            r#"{{"derpMap": {{"Regions": {{{}}}, "regions": {{{}}},
+                "HomeParams": {{}}, "homeParams": {{"RegionScore": {{}}, "regionScore": {{}}}}}}}}"#,
+            region(900, ""),
+            region(901, r#""regionCode": "own","#),
+        );
+        assert!(Policy::parse(&twice).is_err());
+        let (stored, notes) = Policy::parse_stored(&twice).unwrap();
+        // The top level, `HomeParams`, the region and its node.
+        assert_eq!(notes.len(), 5, "{notes:?}");
+        let once = r#"{"derpMap": {"Regions": {"901": {"RegionID": 901, "RegionCode": "own",
+            "Nodes": [{"Name": "a", "RegionID": 901, "HostName": "h901"}]}}}}"#;
+        assert_eq!(stored, Policy::parse(once).unwrap());
     }
 
     #[test]

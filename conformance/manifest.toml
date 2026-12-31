@@ -606,6 +606,7 @@ tests = [
     "rustscale-policy::field_names_are_taken_in_any_letter_case",
     "rustscale-policy::the_older_field_names_of_acls_and_tests_are_taken",
     "rustscale-policy::a_field_given_under_two_names_is_refused",
+    "rustscale-policy::a_stored_policy_with_a_relay_field_given_twice_still_loads",
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
 ]
 
