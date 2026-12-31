@@ -22,7 +22,7 @@ use rustscale_derp_server::{
 use rustscale_types::NodeKey;
 
 use crate::AppState;
-use crate::config::Config;
+use crate::config::{Config, DerpServer};
 
 /// Routes of the relay. They answer 404 on a server that runs none.
 pub fn routes() -> Router<AppState> {
@@ -113,6 +113,13 @@ impl Admission for NodesOnly {
     }
 }
 
+/// The relay's key, which is made if there is none yet.
+pub(crate) fn load_key(server: &DerpServer) -> anyhow::Result<RelayKey> {
+    let path = &server.private_key_path;
+    RelayKey::load_or_create(path)
+        .with_context(|| format!("loading the relay's key {}", path.display()))
+}
+
 /// Start what `[derp.server]` asks for: the relay, to be served by
 /// [`routes`], and the STUN server on its UDP port. `None` when the
 /// relay is not enabled.
@@ -121,12 +128,7 @@ pub async fn start(config: &Config, tailnet: &Tailnet) -> anyhow::Result<Option<
     if !server.enabled {
         return Ok(None);
     }
-    let key = RelayKey::load_or_create(&server.private_key_path).with_context(|| {
-        format!(
-            "loading the relay's key {}",
-            server.private_key_path.display()
-        )
-    })?;
+    let key = load_key(server)?;
     let admission: Arc<dyn Admission> = match server.verify_clients {
         true => Arc::new(NodesOnly(tailnet.clone())),
         false => {

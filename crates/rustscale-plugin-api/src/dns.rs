@@ -29,6 +29,10 @@ pub trait DnsProvider: Send + Sync + std::fmt::Debug {
 
     /// Add `record` beside whatever its name already holds. Adding a
     /// value that is already there succeeds.
+    ///
+    /// Fail with [`PluginError::Unchanged`](crate::PluginError::Unchanged)
+    /// when the record was certainly not written. After any other error
+    /// the core takes it that it may have been, and has it removed.
     async fn add_txt(&self, ctx: &Ctx, record: &TxtRecord) -> PluginResult<()>;
 
     /// Remove this one value of `record`'s name and leave the others.

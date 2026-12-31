@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustscale_core::{
     ChallengeError, NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer, SshCheckRefusal,
@@ -34,6 +34,14 @@ use crate::tailcfg::{self, parse_key};
 /// How often an idle map stream gets a keep-alive. Clients treat a stream
 /// silent for two minutes as dead.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(50);
+/// How often a client is asked whether it is still there (an HTTP/2 ping),
+/// and how long it has to answer. A client that is frozen or lost its
+/// network goes offline within the two together. hyper counts from the last
+/// frame it read, so pings are not in step with the keep-alives and cost an
+/// idle client traffic of their own: a shorter interval finds dead clients
+/// sooner and uses more of a phone's battery.
+const PING_INTERVAL: Duration = Duration::from_secs(50);
+const PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// Largest request body accepted inside the Noise channel. Requests carry
 /// a `Hostinfo` that is stored and sent on to every peer, so it is kept
 /// small; real clients send a few kilobytes.
@@ -174,6 +182,9 @@ where
         .with_state(state)
         .layer(Extension(session));
     hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .keep_alive_interval(PING_INTERVAL)
+        .keep_alive_timeout(PING_TIMEOUT)
         .serve_connection(TokioIo::new(app), TowerToHyperService::new(router))
         .await?;
     Ok(())

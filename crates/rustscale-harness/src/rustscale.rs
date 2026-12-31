@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::sleep;
@@ -170,17 +170,30 @@ impl RustscaleProcess {
     /// Ask the server to stop, as `systemctl stop` does, and wait until
     /// it has. [`restart`](Self::restart) starts it again.
     pub fn stop(&mut self) -> anyhow::Result<()> {
+        self.ask_to_stop()?;
+        self.wait_stopped(Duration::from_secs(30)).map(drop)
+    }
+
+    /// Send the server the signal to stop (SIGTERM) and do not wait.
+    pub fn ask_to_stop(&self) -> anyhow::Result<()> {
         let pid = self.child.id().to_string();
         let status = Command::new("kill").args(["-TERM", &pid]).status()?;
         anyhow::ensure!(status.success(), "could not signal the server");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while self.child.try_wait()?.is_none() {
+        Ok(())
+    }
+
+    /// Wait until the server has exited, and return how.
+    pub fn wait_stopped(&mut self, limit: Duration) -> anyhow::Result<ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
             if Instant::now() > deadline {
                 bail!("rustscale did not stop:\n{}", self.logs());
             }
             sleep(Duration::from_millis(50));
         }
-        Ok(())
     }
 
     fn wait_healthy(&self) -> anyhow::Result<()> {

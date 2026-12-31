@@ -37,6 +37,10 @@ tests = [
     "rustscale-server::minimal_config_uses_defaults",
     "rustscale-server::unknown_keys_are_rejected",
     "rustscale-server::configtest_refuses_an_extra_records_file_the_server_could_not_start_with",
+    "rustscale-server::configtest_refuses_what_serve_could_not_run_with",
+    "rustscale-server::configtest_checks_the_oidc_section_without_asking_the_provider",
+    "rustscale-server::configtest_checks_the_dns_provider_of_certificates",
+    "rustscale-server::server_url_is_a_scheme_and_a_host",
 ]
 
 [[feature]]
@@ -52,6 +56,8 @@ tests = [
     "rustscale-noise::handshake_round_trip_authenticates_machine_key",
     "rustscale-noise::handshake_for_another_server_key_is_rejected",
     "rustscale-noise::replayed_or_reordered_records_fail",
+    "rustscale-noise::a_peer_that_stops_reading_is_disconnected",
+    "rustscale-noise::the_connection_closes_with_the_session_on_it",
 ]
 
 [[feature]]
@@ -127,6 +133,8 @@ tests = [
     "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
+    "rustscale-server::a_frozen_client_goes_offline_until_it_runs_again",
+    "rustscale-server::a_client_that_answers_nothing_goes_offline_and_is_disconnected",
     "rustscale-server::map_stream_sends_self_then_peer_updates",
     "rustscale-server::removed_peers_and_deleted_nodes_are_signalled",
     "rustscale-server::map_requests_are_bound_to_the_sessions_machine",
@@ -1090,7 +1098,13 @@ tests = [
     "rustscale-core::a_client_that_hangs_up_while_the_provider_works_frees_its_place",
     "rustscale-core::a_second_value_at_a_name_waits_until_resolvers_forget_the_first",
     "rustscale-core::a_provider_that_fails_leaves_nothing_behind",
+    "rustscale-core::a_record_written_by_a_failed_call_does_not_lock_the_node_out",
+    "rustscale-core::a_record_that_may_have_been_written_is_removed_again_and_forgotten",
+    "rustscale-core::a_refused_record_is_not_taken_for_this_servers_own",
     "rustscale-core::shutdown_removes_every_record_and_refuses_new_ones",
+    "rustscale-core::requests_waiting_for_the_provider_publish_nothing_after_shutdown_began",
+    "rustscale-core::a_removal_that_hangs_at_shutdown_is_tried_again",
+    "rustscale-dns-rfc2136::an_update_counts_as_not_made_only_when_that_is_certain",
     "rustscale-dns-rfc2136::a_record_outside_the_zone_is_never_sent",
     "rustscale-dns-rfc2136::only_full_length_sha2_signatures_are_offered",
     "rustscale-dns-propagation::a_value_is_found_only_at_its_own_name_and_whole",

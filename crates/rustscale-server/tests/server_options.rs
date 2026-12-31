@@ -1,8 +1,12 @@
 //! Config options seen from outside the server process. No Docker needed.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use rustscale_harness::RustscaleProcess;
+use rustscale_harness::{RustscaleProcess, free_port};
 
 /// No relays and nothing fetched: these tests run no clients.
 const NO_RELAYS: &str = "[derp]\nurls = []\n";
@@ -71,4 +75,129 @@ fn version_command_prints_the_version_without_a_server_or_config() {
     assert_eq!(run(&["version"]), format!("rustscale version {version}\n"));
     let json: serde_json::Value = serde_json::from_str(&run(&["version", "-o", "json"])).unwrap();
     assert_eq!(json, serde_json::json!({ "version": version }));
+}
+
+/// A client that has sent half a request to `server`.
+fn half_a_request(server: &RustscaleProcess) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    // On a new connection: one that has been answered before counts as
+    // idle until a request on it is whole.
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+        .unwrap();
+    // Time to arrive: a connection with nothing on it is closed at once.
+    std::thread::sleep(Duration::from_millis(300));
+    stream
+}
+
+fn wait_for_log(server: &RustscaleProcess, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !server.logs().contains(text) {
+        assert!(Instant::now() < deadline, "{}", server.logs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_stalled_request_does_not_keep_the_server_from_stopping() {
+    let mut server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    let _stalled = half_a_request(&server);
+    server.ask_to_stop().unwrap();
+    // Docker kills a container after ten seconds.
+    let status = server.wait_stopped(Duration::from_secs(8)).unwrap();
+    assert!(status.success(), "{status}\n{}", server.logs());
+    assert!(!server.admin_socket().exists());
+    // The request was given its time first.
+    let log = server.logs();
+    assert!(log.contains("a request still in progress"), "{log}");
+}
+
+#[test]
+fn a_second_signal_stops_the_server_at_once() {
+    let mut server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    let _stalled = half_a_request(&server);
+    server.ask_to_stop().unwrap();
+    wait_for_log(&server, "stopping");
+    server.ask_to_stop().unwrap();
+    // Less than the server waits for a request.
+    let status = server.wait_stopped(Duration::from_secs(3)).unwrap();
+    assert_eq!(status.code(), Some(1), "{}", server.logs());
+}
+
+/// Run `rustscale serve` with a config of its own that listens on `port`
+/// and `socket`, and return what it said when it failed to start. It must
+/// not have touched its database.
+fn fails_to_start(port: u16, socket: &Path) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let (key, db) = (dir.path().join("noise.key"), dir.path().join("db.sqlite"));
+    let text = format!(
+        "server_url = \"http://localhost\"\nlisten_addr = \"0.0.0.0:{port}\"\n\
+         noise_private_key_path = {key:?}\nadmin_socket = {socket:?}\n{NO_RELAYS}\
+         [auto_update]\ncheck_client_versions = false\n\
+         [store]\nbackend = \"sqlite\"\npath = {db:?}\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    let mut second = Command::new(bin())
+        .arg("--config")
+        .arg(&config)
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = second.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = second.kill();
+            panic!("the second server started");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    assert!(!db.exists() && !key.exists());
+    let mut said = String::new();
+    second.stderr.unwrap().read_to_string(&mut said).unwrap();
+    said
+}
+
+#[test]
+fn a_second_server_leaves_the_running_one_alone() {
+    let mut server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    server.create_user("alice").unwrap();
+
+    // The same port, then another port with the same admin socket.
+    let said = fails_to_start(server.port(), server.admin_socket());
+    assert!(said.contains("binding 0.0.0.0"), "{said}");
+    assert_eq!(server.users().unwrap().len(), 1);
+    let said = fails_to_start(free_port().unwrap(), server.admin_socket());
+    assert!(said.contains("already running"), "{said}");
+    assert_eq!(server.users().unwrap().len(), 1);
+
+    // The socket a killed server left behind is no obstacle.
+    server.restart().unwrap();
+    assert_eq!(server.users().unwrap().len(), 1);
+}
+
+/// The kernel is told to look after idle connections: `/proc/net/tcp`
+/// names the timer that runs for one, and 2 is the keep-alive timer.
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_connections_are_probed_by_the_kernel() {
+    let server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    let client = half_a_request(&server);
+    let (ours, theirs) = (client.local_addr().unwrap().port(), server.port());
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let connection = table
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|fields| {
+            fields[1].ends_with(&format!(":{theirs:04X}"))
+                && fields[2].ends_with(&format!(":{ours:04X}"))
+        })
+        .unwrap_or_else(|| panic!("no such connection in\n{table}"));
+    assert!(connection[5].starts_with("02:"), "{connection:?}");
 }

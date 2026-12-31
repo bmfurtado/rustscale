@@ -861,6 +861,47 @@ fn peer_goes_offline_and_ephemeral_node_is_removed() {
     assert_eq!(nodes.len(), 1, "{nodes:?}");
 }
 
+/// A suspended client: its machine still answers for the connection, so
+/// only the client's own silence shows that it is gone.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_frozen_client_goes_offline_until_it_runs_again() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    join_by_address(&server, &a, &key);
+    join_by_address(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let online = |name: &str| listed(&server, name).unwrap()["online"] == true;
+    assert!(online("node-a") && online("node-b"));
+
+    // Asked every 50 seconds, with 20 to answer.
+    b.container().pause().unwrap();
+    let frozen_at = Instant::now();
+    wait_until(
+        "the frozen node-b is offline",
+        Duration::from_secs(90),
+        &server,
+        || !online("node-b"),
+    );
+    // A client that runs answers, and stays online with nothing to say.
+    while frozen_at.elapsed() < Duration::from_secs(80) {
+        assert!(online("node-a"), "{}", server.logs());
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    b.container().unpause().unwrap();
+    wait_until(
+        "node-b is back online",
+        Duration::from_secs(90),
+        &server,
+        || online("node-b"),
+    );
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {

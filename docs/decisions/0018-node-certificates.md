@@ -129,11 +129,18 @@ against a real DNS server and Let's Encrypt's test CA.
 3. Clients never ask for a record to be removed. The server removes each
    value 10 minutes after it was last asked for, and all of them when it
    shuts down.
-4. Nothing is stored. After a crash a few random TXT values stay in the
+4. When the provider fails in a way that leaves open whether the record
+   was written (its answer was lost, say), the server has the record
+   removed before it answers the node, and once more 10 minutes later in
+   case the update was only late. Until then the value counts as one of
+   the node's own, like a published one. Otherwise a record that was
+   written after all would make the name look taken, and the node could
+   not get a certificate any more.
+5. Nothing is stored. After a crash a few random TXT values stay in the
    zone until someone deletes them. They prove nothing once Let's
    Encrypt has used them.
 
-Steps 1 to 4 follow Headscale, which runs them against every supported
+Steps 1, 2, 3 and 5 follow Headscale, which runs them against every supported
 client version.
 
 ## What is not built
