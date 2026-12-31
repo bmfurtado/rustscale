@@ -611,10 +611,14 @@ fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
         .up_again(&login_server, &key, Duration::from_secs(60))
         .unwrap();
     assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
-    let nodes = server.nodes().unwrap();
-    let node = nodes.iter().find(|n| n["hostname"] == "web").unwrap();
-    assert_eq!(node["tags"], serde_json::json!([]), "{nodes:?}");
-    assert_eq!(node["user"], "bob@local");
+    // The command can return while the client still says "running" from
+    // before, a moment ahead of the new login.
+    wait_until("the login takes the tags away", wait, &server, || {
+        let nodes = server.nodes().unwrap();
+        let node = nodes.iter().find(|n| n["hostname"] == "web").unwrap();
+        assert_eq!(node["user"], "bob@local");
+        node["tags"] == serde_json::json!([])
+    });
     let deadline = Instant::now() + wait;
     while !own_tags().is_null() {
         assert!(Instant::now() < deadline, "web reports tags {}", own_tags());

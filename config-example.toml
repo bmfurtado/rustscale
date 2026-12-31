@@ -65,8 +65,8 @@ format = "text"
 # names but clients no longer send lookups for them to their own resolver.
 #
 # This setting, `search_domains`, `override_local_dns` and the two kinds of
-# nameservers below can also be changed while the server runs, through the
-# API, as long as they are left out here. One that is set here, also to
+# nameservers below can also be changed while the server runs, in the admin
+# console or through the API, as long as they are left out here. One that is set here, also to
 # nothing, has this value and cannot be changed elsewhere.
 # magic_dns = true
 # Nodes are named `<name>.<base_domain>`, and clients also try bare names
