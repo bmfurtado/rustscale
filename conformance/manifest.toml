@@ -474,34 +474,6 @@ tests = [
 ]
 
 [[feature]]
-id = "cli.apikeys.create"
-area = "api-keys"
-source = "headscale"
-description = "Create an API key"
-status = "planned"
-
-[[feature]]
-id = "cli.apikeys.delete"
-area = "api-keys"
-source = "headscale"
-description = "Delete an API key"
-status = "planned"
-
-[[feature]]
-id = "cli.apikeys.expire"
-area = "api-keys"
-source = "headscale"
-description = "Expire an API key"
-status = "planned"
-
-[[feature]]
-id = "cli.apikeys.list"
-area = "api-keys"
-source = "headscale"
-description = "List API keys"
-status = "planned"
-
-[[feature]]
 id = "cli.policy.check"
 area = "policy"
 source = "headscale"
@@ -940,13 +912,6 @@ tests = [
     "rustscale-store-sqlite::migrations_apply_once_and_in_order",
     "rustscale-store-sqlite::newer_database_is_refused",
 ]
-
-[[feature]]
-id = "storage.postgres"
-area = "storage"
-source = "headscale"
-description = "Postgres storage"
-status = "planned"
 
 [[feature]]
 id = "server.tls-files"
