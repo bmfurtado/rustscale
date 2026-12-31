@@ -16,6 +16,58 @@ use crate::{
     Store, WebSessionId,
 };
 
+/// Holds a [`Store`] to everything in this module: one test per case, each
+/// on a store of its own. The argument makes an empty store, as an
+/// `Arc<dyn Store>` or something that becomes one, and may await:
+///
+/// ```ignore
+/// rustscale_plugin_api::store_tests!(Arc::new(MyStore::in_memory().await));
+/// ```
+#[macro_export]
+macro_rules! store_tests {
+    ($store:expr) => {
+        $crate::plugin_tests! {
+            store: $crate::Store = $store;
+            users_get_sequential_ids_and_unique_names,
+            local_users_are_given_a_profile,
+            users_are_renamed_and_deleted,
+            provider_users_are_matched_only_by_issuer_and_subject,
+            provider_user_profile_is_refreshed_on_login,
+            roles_are_set_by_hand_and_survive_logins,
+            auth_keys_record_who_created_them,
+            provider_users_may_share_a_name,
+            concurrent_first_logins_share_one_user,
+            node_lifecycle,
+            node_fields_round_trip,
+            node_creation_validates_user_and_name,
+            a_node_is_only_given_to_a_user_who_exists,
+            tagged_nodes_and_keys_need_no_user,
+            oauth_clients_take_their_tokens_and_keys_with_them,
+            a_machine_can_hold_several_nodes,
+            addresses_are_unique,
+            given_names_are_unique,
+            node_ids_are_never_reused,
+            auth_key_lifecycle,
+            auth_keys_are_expired_and_deleted,
+            personal_tokens_are_found_by_prefix_and_go_with_their_user,
+            web_sessions_are_found_by_token_and_go_with_their_user,
+            ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes,
+            auth_key_can_be_marked_used_only_once,
+            concurrent_use_of_a_key_has_one_winner,
+            policy_text_is_kept_verbatim,
+            transaction_commits_everything_together,
+            dropped_transaction_changes_nothing,
+            failed_call_leaves_the_transaction_usable,
+            concurrent_transactions_run_one_at_a_time,
+            abandoned_calls_leave_no_trace,
+            policy_version_counts_every_change,
+            tailnet_settings_are_kept,
+            generation_only_goes_up,
+            versions_follow_their_transaction,
+        }
+    };
+}
+
 /// A node for `user` whose keys are all `byte`.
 pub fn new_node(user: UserId, byte: u8) -> NewNode {
     NewNode {
@@ -55,7 +107,7 @@ pub fn new_key(user: UserId, prefix: &str) -> NewAuthKey {
     }
 }
 
-pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
+pub async fn users_get_sequential_ids_and_unique_names(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
     assert_eq!((alice.id, bob.id), (UserId(1), UserId(2)));
@@ -73,7 +125,7 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob, upper]);
 }
 
-pub async fn local_users_are_given_a_profile(store: &dyn Store) {
+pub async fn local_users_are_given_a_profile(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
     let carol = store
@@ -142,7 +194,7 @@ pub async fn local_users_are_given_a_profile(store: &dyn Store) {
     ));
 }
 
-pub async fn users_are_renamed_and_deleted(store: &dyn Store) {
+pub async fn users_are_renamed_and_deleted(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
     let carol = store
@@ -254,7 +306,7 @@ pub fn profile(sub: &str, name: &str) -> UserProfile {
     }
 }
 
-pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn Store) {
+pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: Arc<dyn Store>) {
     let local = store.create_user("alice").await.unwrap();
     let expected = User {
         created_at: local.created_at,
@@ -283,6 +335,7 @@ pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn S
         .unwrap();
     assert_ne!(second.id, first.id);
 
+    let store = &store;
     let by = |identity: ProviderIdentity| async move {
         store.user_by_provider_identity(&identity).await.unwrap()
     };
@@ -329,7 +382,7 @@ pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn S
     assert_eq!(store.list_users().await.unwrap().len(), 6);
 }
 
-pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
+pub async fn provider_user_profile_is_refreshed_on_login(store: Arc<dyn Store>) {
     let first = store
         .upsert_provider_user(profile("sub-1", "alice"))
         .await
@@ -354,7 +407,7 @@ pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
     assert_eq!(store.list_users().await.unwrap(), vec![again]);
 }
 
-pub async fn roles_are_set_by_hand_and_survive_logins(store: &dyn Store) {
+pub async fn roles_are_set_by_hand_and_survive_logins(store: Arc<dyn Store>) {
     let local = store.create_user("alice").await.unwrap();
     let provider = store
         .upsert_provider_user(profile("sub-1", "bob"))
@@ -397,7 +450,7 @@ pub async fn roles_are_set_by_hand_and_survive_logins(store: &dyn Store) {
     ));
 }
 
-pub async fn auth_keys_record_who_created_them(store: &dyn Store) {
+pub async fn auth_keys_record_who_created_them(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
     let by_admin = store
@@ -454,7 +507,7 @@ pub async fn auth_keys_record_who_created_them(store: &dyn Store) {
 
 /// Only local users have names of their own: any number of provider users
 /// may share one, with each other and with a local user.
-pub async fn provider_users_may_share_a_name(store: &dyn Store) {
+pub async fn provider_users_may_share_a_name(store: Arc<dyn Store>) {
     let mut users = Vec::new();
     for sub in ["sub-1", "sub-2"] {
         users.push(
@@ -488,7 +541,7 @@ pub async fn concurrent_first_logins_share_one_user(store: Arc<dyn Store>) {
     assert_eq!(store.list_users().await.unwrap().len(), 1);
 }
 
-pub async fn node_lifecycle(store: &dyn Store) {
+pub async fn node_lifecycle(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let mut node = store.create_node(new_node(alice.id, 1)).await.unwrap();
     assert_eq!(node.id, NodeId(1));
@@ -530,7 +583,7 @@ pub async fn node_lifecycle(store: &dyn Store) {
 
 /// Every field of a node survives being stored, including the awkward
 /// ones: sub-second times, IPv6 endpoints, nested JSON and non-ASCII text.
-pub async fn node_fields_round_trip(store: &dyn Store) {
+pub async fn node_fields_round_trip(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let created_at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 123_456_789);
     let full = NewNode {
@@ -645,7 +698,7 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     }
 }
 
-pub async fn node_creation_validates_user_and_name(store: &dyn Store) {
+pub async fn node_creation_validates_user_and_name(store: Arc<dyn Store>) {
     assert!(matches!(
         store.create_node(new_node(UserId(42), 1)).await,
         Err(PluginError::NotFound(_))
@@ -659,13 +712,10 @@ pub async fn node_creation_validates_user_and_name(store: &dyn Store) {
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
 }
 
-/// A tagged node and a key that gives tags may belong to no user. One
-/// with neither a user nor tags is refused, also when a stored node is
-/// changed into one.
 /// A node cannot be given to a user who does not exist, for example one
 /// deleted while a login of theirs was under way. The failure is the one
 /// creating such a node has, and the node stays as it was.
-pub async fn a_node_is_only_given_to_a_user_who_exists(store: &dyn Store) {
+pub async fn a_node_is_only_given_to_a_user_who_exists(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
     let mut node = store.create_node(new_node(alice.id, 1)).await.unwrap();
@@ -695,7 +745,10 @@ pub async fn a_node_is_only_given_to_a_user_who_exists(store: &dyn Store) {
     assert_eq!(store.get_node(node.id).await.unwrap(), Some(node));
 }
 
-pub async fn tagged_nodes_and_keys_need_no_user(store: &dyn Store) {
+/// A tagged node and a key that gives tags may belong to no user. One
+/// with neither a user nor tags is refused, also when a stored node is
+/// changed into one.
+pub async fn tagged_nodes_and_keys_need_no_user(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let tags: BTreeSet<String> = ["tag:ci".to_owned()].into();
 
@@ -777,7 +830,7 @@ pub fn new_client(client_id: &str, tags: &[&str]) -> NewOAuthClient {
 /// OAuth clients are kept whole, found by either id, and take what they
 /// issued with them when they go: their access tokens and the pre-auth
 /// keys they created, and nothing else.
-pub async fn oauth_clients_take_their_tokens_and_keys_with_them(store: &dyn Store) {
+pub async fn oauth_clients_take_their_tokens_and_keys_with_them(store: Arc<dyn Store>) {
     let ci = store
         .create_oauth_client(new_client("aaa", &["tag:ci", "tag:b"]))
         .await
@@ -919,7 +972,7 @@ pub async fn oauth_clients_take_their_tokens_and_keys_with_them(store: &dyn Stor
 
 /// A machine holds a node for each user who logged in on it: its key is
 /// shared by them, and looking it up gives all of them, oldest first.
-pub async fn a_machine_can_hold_several_nodes(store: &dyn Store) {
+pub async fn a_machine_can_hold_several_nodes(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
     let machine = MachineKey::from_bytes([1; 32]);
@@ -962,7 +1015,7 @@ pub async fn a_machine_can_hold_several_nodes(store: &dyn Store) {
 
 /// An address reaches one node, so no two nodes may hold one at the same
 /// time. Nodes without addresses do not clash with each other.
-pub async fn addresses_are_unique(store: &dyn Store) {
+pub async fn addresses_are_unique(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let v4 = |n: u8| Some(std::net::Ipv4Addr::new(100, 64, 0, n));
     let v6 = |n: u16| {
@@ -1015,7 +1068,7 @@ pub async fn addresses_are_unique(store: &dyn Store) {
 
 /// A given name is a node's DNS name, so no two nodes may hold one at the
 /// same time, however they came by it.
-pub async fn given_names_are_unique(store: &dyn Store) {
+pub async fn given_names_are_unique(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let mut first = store.create_node(new_node(alice.id, 1)).await.unwrap();
     let mut second = store.create_node(new_node(alice.id, 2)).await.unwrap();
@@ -1055,7 +1108,7 @@ pub async fn given_names_are_unique(store: &dyn Store) {
 
 /// Ids identify a node in logs, policy and clients' peer lists, so the id
 /// of a deleted node must never come back as a different node.
-pub async fn node_ids_are_never_reused(store: &dyn Store) {
+pub async fn node_ids_are_never_reused(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let first = store.create_node(new_node(alice.id, 1)).await.unwrap();
     let second = store.create_node(new_node(alice.id, 2)).await.unwrap();
@@ -1076,7 +1129,7 @@ pub async fn node_ids_are_never_reused(store: &dyn Store) {
     );
 }
 
-pub async fn auth_key_lifecycle(store: &dyn Store) {
+pub async fn auth_key_lifecycle(store: Arc<dyn Store>) {
     assert!(matches!(
         store.create_auth_key(new_key(UserId(42), "abc")).await,
         Err(PluginError::NotFound(_))
@@ -1113,7 +1166,7 @@ pub async fn auth_key_lifecycle(store: &dyn Store) {
     assert_eq!(store.list_auth_keys().await.unwrap(), vec![key, plain]);
 }
 
-pub async fn auth_keys_are_expired_and_deleted(store: &dyn Store) {
+pub async fn auth_keys_are_expired_and_deleted(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let kept = store
         .create_auth_key(new_key(alice.id, "abc"))
@@ -1157,7 +1210,7 @@ pub async fn auth_keys_are_expired_and_deleted(store: &dyn Store) {
     assert!(next.id > key.id);
 }
 
-pub async fn personal_tokens_are_found_by_prefix_and_go_with_their_user(store: &dyn Store) {
+pub async fn personal_tokens_are_found_by_prefix_and_go_with_their_user(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
     let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
@@ -1217,7 +1270,7 @@ pub async fn personal_tokens_are_found_by_prefix_and_go_with_their_user(store: &
     }
 }
 
-pub async fn web_sessions_are_found_by_token_and_go_with_their_user(store: &dyn Store) {
+pub async fn web_sessions_are_found_by_token_and_go_with_their_user(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
     let at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 7);
@@ -1332,7 +1385,7 @@ pub async fn web_sessions_are_found_by_token_and_go_with_their_user(store: &dyn 
     assert_eq!(left, [again]);
 }
 
-pub async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(store: &dyn Store) {
+pub async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let laptop = store.create_node(new_node(alice.id, 1)).await.unwrap();
     let web = store.create_node(new_node(alice.id, 2)).await.unwrap();
@@ -1420,7 +1473,7 @@ pub async fn ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(store: &
     assert_eq!(store.list_nodes().await.unwrap(), vec![web]);
 }
 
-pub async fn auth_key_can_be_marked_used_only_once(store: &dyn Store) {
+pub async fn auth_key_can_be_marked_used_only_once(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let key = store
         .create_auth_key(new_key(alice.id, "abc"))
@@ -1456,7 +1509,7 @@ pub async fn concurrent_use_of_a_key_has_one_winner(store: Arc<dyn Store>) {
     assert_eq!(winners, 1);
 }
 
-pub async fn policy_text_is_kept_verbatim(store: &dyn Store) {
+pub async fn policy_text_is_kept_verbatim(store: Arc<dyn Store>) {
     assert_eq!(store.policy().await.unwrap(), None);
 
     let first = "{\n  // who may reach what\n  \"acls\": [],\n}\n";
@@ -1564,7 +1617,7 @@ pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
 
 /// A transaction that is dropped without commit leaves no trace, and the
 /// store works normally afterwards.
-pub async fn dropped_transaction_changes_nothing(store: &dyn Store) {
+pub async fn dropped_transaction_changes_nothing(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let key = store
         .create_auth_key(new_key(alice.id, "k1"))
@@ -1599,7 +1652,7 @@ pub async fn dropped_transaction_changes_nothing(store: &dyn Store) {
 
 /// A call that fails inside a transaction does not spoil it: what came
 /// before and after still commits.
-pub async fn failed_call_leaves_the_transaction_usable(store: &dyn Store) {
+pub async fn failed_call_leaves_the_transaction_usable(store: Arc<dyn Store>) {
     let tx = store.begin().await.unwrap();
     let alice = tx.create_user("alice").await.unwrap();
     assert!(matches!(
@@ -1669,7 +1722,7 @@ fn abandon<T>(call: impl Future<Output = T>) {
 
 /// A call given up on partway does not leave a transaction open behind
 /// it, and does not take effect after its transaction was undone.
-pub async fn abandoned_calls_leave_no_trace(store: &dyn Store) {
+pub async fn abandoned_calls_leave_no_trace(store: Arc<dyn Store>) {
     for round in 0..50 {
         // A begin nobody waited for.
         abandon(store.begin());
@@ -1704,7 +1757,7 @@ pub async fn abandoned_calls_leave_no_trace(store: &dyn Store) {
 
 /// The policy version starts at 0 and goes up by one each time the
 /// policy is set, removals and repeats included.
-pub async fn policy_version_counts_every_change(store: &dyn Store) {
+pub async fn policy_version_counts_every_change(store: Arc<dyn Store>) {
     assert_eq!(store.policy_version().await.unwrap(), 0);
     store.set_policy(Some("{}")).await.unwrap();
     assert_eq!(store.policy_version().await.unwrap(), 1);
@@ -1724,7 +1777,7 @@ pub async fn policy_version_counts_every_change(store: &dyn Store) {
 /// The tailnet has the default settings until some are set, the last
 /// ones set are the ones read, and a transaction that is dropped sets
 /// none.
-pub async fn tailnet_settings_are_kept(store: &dyn Store) {
+pub async fn tailnet_settings_are_kept(store: Arc<dyn Store>) {
     assert_eq!(
         store.tailnet_settings().await.unwrap(),
         TailnetSettings::default()
@@ -1780,7 +1833,7 @@ pub async fn tailnet_settings_are_kept(store: &dyn Store) {
 }
 
 /// The generation starts at 0 and moves only when asked to.
-pub async fn generation_only_goes_up(store: &dyn Store) {
+pub async fn generation_only_goes_up(store: Arc<dyn Store>) {
     assert_eq!(store.generation().await.unwrap(), 0);
     assert_eq!(store.bump_generation().await.unwrap(), 1);
     assert_eq!(store.bump_generation().await.unwrap(), 2);
@@ -1793,7 +1846,7 @@ pub async fn generation_only_goes_up(store: &dyn Store) {
 
 /// Both counters move with the transaction that moved them: seen inside
 /// it at once, outside only after commit, and never if it is dropped.
-pub async fn versions_follow_their_transaction(store: &dyn Store) {
+pub async fn versions_follow_their_transaction(store: Arc<dyn Store>) {
     store.set_policy(Some("first")).await.unwrap();
     store.bump_generation().await.unwrap();
 

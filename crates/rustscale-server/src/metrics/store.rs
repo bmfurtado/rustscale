@@ -206,7 +206,6 @@ impl Transaction for Timed<Box<dyn Transaction>> {
 mod tests {
     use std::time::Duration;
 
-    use rustscale_plugin_api::testing::store as suite;
     use rustscale_store_memory::MemoryStore;
 
     use super::*;
@@ -239,51 +238,9 @@ mod tests {
         series(timings, "sum", operation)
     }
 
-    /// Timing changes nothing about the store: the suite every backend
-    /// passes, passed through the wrapper.
-    #[tokio::test]
-    async fn a_timed_store_behaves_like_the_store_it_wraps() {
-        suite::policy_text_is_kept_verbatim(&*store().0).await;
-        suite::policy_version_counts_every_change(&*store().0).await;
-        suite::tailnet_settings_are_kept(&*store().0).await;
-        suite::generation_only_goes_up(&*store().0).await;
-        suite::versions_follow_their_transaction(&*store().0).await;
-        suite::users_get_sequential_ids_and_unique_names(&*store().0).await;
-        suite::users_are_renamed_and_deleted(&*store().0).await;
-        suite::roles_are_set_by_hand_and_survive_logins(&*store().0).await;
-        suite::auth_keys_record_who_created_them(&*store().0).await;
-        suite::local_users_are_given_a_profile(&*store().0).await;
-        suite::provider_users_are_matched_only_by_issuer_and_subject(&*store().0).await;
-        suite::provider_user_profile_is_refreshed_on_login(&*store().0).await;
-        suite::provider_users_may_share_a_name(&*store().0).await;
-        suite::node_lifecycle(&*store().0).await;
-        suite::node_fields_round_trip(&*store().0).await;
-        suite::node_creation_validates_user_and_name(&*store().0).await;
-        suite::a_machine_can_hold_several_nodes(&*store().0).await;
-        suite::a_node_is_only_given_to_a_user_who_exists(&*store().0).await;
-        suite::tagged_nodes_and_keys_need_no_user(&*store().0).await;
-        suite::personal_tokens_are_found_by_prefix_and_go_with_their_user(&*store().0).await;
-        suite::oauth_clients_take_their_tokens_and_keys_with_them(&*store().0).await;
-        suite::addresses_are_unique(&*store().0).await;
-        suite::given_names_are_unique(&*store().0).await;
-        suite::node_ids_are_never_reused(&*store().0).await;
-        suite::auth_key_lifecycle(&*store().0).await;
-        suite::auth_keys_are_expired_and_deleted(&*store().0).await;
-        suite::ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(&*store().0).await;
-        suite::web_sessions_are_found_by_token_and_go_with_their_user(&*store().0).await;
-        suite::auth_key_can_be_marked_used_only_once(&*store().0).await;
-        suite::transaction_commits_everything_together(store().0).await;
-        suite::dropped_transaction_changes_nothing(&*store().0).await;
-        suite::failed_call_leaves_the_transaction_usable(&*store().0).await;
-        suite::abandoned_calls_leave_no_trace(&*store().0).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_timed_store_behaves_like_the_store_it_wraps_under_concurrency() {
-        suite::concurrent_first_logins_share_one_user(store().0).await;
-        suite::concurrent_use_of_a_key_has_one_winner(store().0).await;
-        suite::concurrent_transactions_run_one_at_a_time(store().0).await;
-    }
+    // Timing changes nothing about the store: the suite every backend
+    // passes, passed through the wrapper.
+    rustscale_plugin_api::store_tests!(store().0);
 
     #[tokio::test]
     async fn calls_are_timed_under_their_own_names_in_and_out_of_transactions() {

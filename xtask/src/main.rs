@@ -114,9 +114,11 @@ fn conformance(root: &Path, markdown: Option<&Path>) -> anyhow::Result<()> {
 }
 
 /// Every `crate::fn` that is marked as a test, by scanning sources for a
-/// test attribute followed by a function. Crate names come from directory
+/// test attribute followed by a function, and for the macros that make a
+/// test of every case of a plugin suite. Crate names come from directory
 /// names under `crates/`, which match package names by convention.
 fn collect_tests(crates_dir: &Path) -> anyhow::Result<BTreeSet<String>> {
+    let suites = shared_suites(&crates_dir.join("rustscale-plugin-api/src/testing"))?;
     let mut found = BTreeSet::new();
     for entry in std::fs::read_dir(crates_dir)? {
         let dir = entry?.path();
@@ -134,11 +136,57 @@ fn collect_tests(crates_dir: &Path) -> anyhow::Result<BTreeSet<String>> {
                 } else if pending_test && let Some(name) = fn_name(line) {
                     found.insert(format!("{krate}::{name}"));
                     pending_test = false;
+                } else if let Some(suite) = suite_used(line) {
+                    let cases = suites
+                        .get(suite)
+                        .with_context(|| format!("{}: unknown suite {suite}!", file.display()))?;
+                    found.extend(cases.iter().map(|case| format!("{krate}::{case}")));
                 }
             }
         }
     }
     Ok(found)
+}
+
+/// The cases of each shared plugin suite by the name of its macro, read
+/// from the list in that macro.
+fn shared_suites(testing_dir: &Path) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+    let mut files = Vec::new();
+    rust_files(testing_dir, &mut files)?;
+    let mut suites = BTreeMap::new();
+    for file in files {
+        suites.extend(suite_in(&std::fs::read_to_string(&file)?));
+    }
+    Ok(suites)
+}
+
+/// The suite whose macro `source` defines: `macro_rules! <name>_tests`,
+/// with one case and a comma on each line.
+fn suite_in(source: &str) -> Option<(String, Vec<String>)> {
+    let mut lines = source
+        .lines()
+        .skip_while(|line| !line.starts_with("macro_rules!"));
+    let name = lines.next()?.split_whitespace().nth(1)?;
+    let cases: Vec<String> = lines
+        .take_while(|line| *line != "}")
+        .filter_map(|line| line.trim().strip_suffix(','))
+        .filter(|case| is_name(case))
+        .map(str::to_owned)
+        .collect();
+    (!cases.is_empty()).then(|| (name.to_owned(), cases))
+}
+
+/// The macro a line calls to have a shared suite run:
+/// `rustscale_plugin_api::<name>_tests!(`.
+fn suite_used(line: &str) -> Option<&str> {
+    let (name, _) = line
+        .strip_prefix("rustscale_plugin_api::")?
+        .split_once('!')?;
+    (is_name(name) && name.ends_with("_tests")).then_some(name)
+}
+
+fn is_name(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 fn fn_name(line: &str) -> Option<&str> {
@@ -276,5 +324,30 @@ mod tests {
         assert_eq!(fn_name("fn foo_bar() {"), Some("foo_bar"));
         assert_eq!(fn_name("async fn baz() {"), Some("baz"));
         assert_eq!(fn_name("let x = 1;"), None);
+    }
+
+    #[test]
+    fn a_shared_suite_gives_a_test_for_each_case() {
+        let source = "/// Docs.\nmacro_rules! store_tests {\n    ($store:expr) => {\n        \
+                      $crate::plugin_tests! {\n            store: $crate::Store = $store;\n            \
+                      first_case,\n            second,\n        }\n    };\n}\n\n\
+                      pub async fn first_case(\n    a: u8,\n) {}\n";
+        assert_eq!(
+            suite_in(source),
+            Some((
+                "store_tests".into(),
+                vec!["first_case".into(), "second".into()]
+            ))
+        );
+        assert_eq!(suite_in("pub fn helper() {}"), None);
+        assert_eq!(
+            suite_used("rustscale_plugin_api::store_tests!(Arc::new(Store::new()));"),
+            Some("store_tests")
+        );
+        assert_eq!(
+            suite_used("rustscale_plugin_api::testing::run(case);"),
+            None
+        );
+        assert_eq!(suite_used("store_tests!(x);"), None);
     }
 }
