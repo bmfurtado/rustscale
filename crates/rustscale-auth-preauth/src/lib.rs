@@ -39,16 +39,19 @@ pub async fn create_key(
     created_by: Actor,
     opts: KeyOptions,
 ) -> PluginResult<(String, AuthKey)> {
-    create_described_key(store, user, created_by, opts, String::new()).await
+    let now = SystemTime::now();
+    create_described_key(store, user, created_by, opts, String::new(), now).await
 }
 
-/// [`create_key`], with what the creator wrote about the key.
+/// [`create_key`], with what the creator wrote about the key, and the
+/// time it counts as created: what `opts.expires_at` was reckoned from.
 pub async fn create_described_key(
     store: &dyn Store,
     user: Option<UserId>,
     created_by: Actor,
     opts: KeyOptions,
     description: String,
+    created_at: SystemTime,
 ) -> PluginResult<(String, AuthKey)> {
     let prefix = random_hex(PREFIX_LEN / 2)?;
     let secret = random_hex(32)?;
@@ -61,7 +64,7 @@ pub async fn create_described_key(
             reusable: opts.reusable,
             ephemeral: opts.ephemeral,
             tags: opts.tags,
-            created_at: SystemTime::now(),
+            created_at,
             expires_at: opts.expires_at,
             description,
         })

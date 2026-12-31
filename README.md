@@ -61,7 +61,8 @@ rustscale -c config.toml oauth-clients create \
 
 Programs written for [Tailscale's API](https://tailscale.com/api) call
 rustscale at `<server_url>/api/v2`. The first endpoints are there: OAuth
-tokens, pre-auth keys, and listing, tagging and deleting devices. See
+tokens, pre-auth keys, listing, tagging and deleting devices, and the
+policy file. See
 [docs/decisions/0017-api-v2.md](docs/decisions/0017-api-v2.md) for who
 may call what.
 

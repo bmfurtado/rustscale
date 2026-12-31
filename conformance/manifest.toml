@@ -1178,15 +1178,40 @@ tests = [
 ]
 
 [[feature]]
+id = "api.policy-file"
+area = "api-v2"
+source = "tailscale-api"
+description = "Read, replace, reset and validate the policy file (`/api/v2/tailnet/{tailnet}/acl`, `/acl/validate`), with `ETag` and `If-Match`; no `details=true`, no `/acl/preview`, and failed tests are not listed by user"
+status = "partial"
+tests = [
+    "rustscale-server::the_policy_file_is_read_and_replaced_by_version",
+    "rustscale-server::a_policy_file_set_through_the_api_is_in_force",
+    "rustscale-server::a_policy_file_or_its_tests_are_validated_without_being_stored",
+    "rustscale-server::the_policy_file_is_served_as_tailscales_schema_has_it",
+    "rustscale-server::tailscales_terraform_provider_reads_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
+id = "api.terraform-provider"
+area = "api-v2"
+source = "tailscale-api"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_device_tags` resource; those of the `tailscale_acl` resource write policy fields in letter cases the policy engine refuses, and the rest need endpoints not served or a person's API key"
+status = "partial"
+tests = [
+    "rustscale-server::tailscales_terraform_provider_reads_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
 id = "api.openapi-schema"
 area = "api-v2"
 source = "tailscale-api"
-description = "Requests taken and answers given by the key and device endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for 400 and 403 on key creation, which it leaves out; every refusal is its error object, also for a body that is not the JSON asked for"
+description = "Requests taken and answers given by the key, device and policy file endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for 400 and 403 on key creation, which it leaves out; every refusal is its error object, also for a body that is not the JSON asked for"
 status = "implemented"
 tests = [
     "rustscale-server::the_schema_is_read_strictly",
     "rustscale-server::keys_are_taken_and_given_as_tailscales_schema_has_them",
     "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::the_policy_file_is_served_as_tailscales_schema_has_it",
     "rustscale-server::a_body_is_read_as_json_and_a_wrong_one_is_refused_with_a_message",
 ]
 

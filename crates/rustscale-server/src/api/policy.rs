@@ -1,0 +1,203 @@
+//! The policy file: `/api/v2/tailnet/{tailnet}/acl`.
+//!
+//! The file is read and replaced whole, as text: HuJSON as its author
+//! wrote it. A caller that asks for JSON gets the same file without its
+//! comments and trailing commas.
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::header::{ACCEPT, CONTENT_TYPE, ETAG, IF_MATCH};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use rustscale_core::CoreError;
+use rustscale_plugin_api::PluginError;
+use rustscale_policy::hujson;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::auth::{Action, Caller};
+use super::{ApiError, ApiResult, allow, check_tailnet};
+use crate::AppState;
+use crate::config::DefaultPolicy;
+
+const HUJSON: &str = "application/hujson";
+
+/// The ETag of a tailnet whose policy file was never set, as on
+/// Tailscale.
+const UNSET_ETAG: &str = "ts-default";
+
+/// The file as it reads while none is set: one that allows what the
+/// server's `[policy] default` allows, so that saving it unchanged
+/// keeps devices reaching what they reached.
+fn default_file(state: &AppState) -> &'static str {
+    match state.default_policy {
+        DefaultPolicy::AllowAll => {
+            r#"{
+	// No policy file is set. By default every device reaches every other.
+	"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+}
+"#
+        }
+        DefaultPolicy::DenyAll => {
+            r#"{
+	// No policy file is set. By default no device reaches another.
+	"acls": [],
+}
+"#
+        }
+    }
+}
+
+/// The file's version: a hash of its text.
+fn etag(policy: Option<&str>) -> String {
+    match policy {
+        Some(text) => Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        None => UNSET_ETAG.to_owned(),
+    }
+}
+
+/// The policy file as an answer: HuJSON as written for a caller that
+/// accepts it, standard JSON otherwise, and its version in `ETag`.
+fn file(state: &AppState, headers: &HeaderMap, policy: Option<&str>) -> ApiResult<Response> {
+    let text = policy.unwrap_or(default_file(state));
+    let wants_hujson = headers
+        .get(ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains(HUJSON));
+    let (content_type, body) = match wants_hujson {
+        true => (HUJSON, text.to_owned()),
+        false => {
+            // A stored file has passed the engine, so it converts.
+            let json = hujson::to_json(text).map_err(|e| {
+                tracing::error!(error = %e, "the stored policy file is not HuJSON");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            })?;
+            ("application/json", json)
+        }
+    };
+    let version =
+        HeaderValue::from_str(&format!("\"{}\"", etag(policy))).expect("a hash is a header value");
+    let headers = [
+        (CONTENT_TYPE, HeaderValue::from_static(content_type)),
+        (ETAG, version),
+    ];
+    Ok((headers, body).into_response())
+}
+
+/// A body as the text of a policy file.
+fn text(body: &Bytes) -> ApiResult<&str> {
+    std::str::from_utf8(body).map_err(|_| ApiError::bad_request("the policy file is not UTF-8"))
+}
+
+/// What the engine says is wrong with a file it refuses.
+fn refusal(e: CoreError) -> Result<String, ApiError> {
+    match e {
+        CoreError::Plugin(PluginError::Invalid(why)) => Ok(why),
+        e => Err(e.into()),
+    }
+}
+
+/// `GET /api/v2/tailnet/{tailnet}/acl`: the policy file.
+pub(super) async fn get(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    check_tailnet(&state, &tailnet)?;
+    allow(&caller, Action::ReadPolicy)?;
+    let policy = state.tailnet.policy().await?;
+    file(&state, &headers, policy.as_deref())
+}
+
+/// `POST /api/v2/tailnet/{tailnet}/acl`: replace the policy file with
+/// the body, HuJSON or JSON. With `If-Match`, only if the file is still
+/// the version named: the `ETag` it was read with, or `ts-default` for
+/// a file that was never set. A file the policy engine refuses, which
+/// includes one whose tests fail, changes nothing. An empty body takes
+/// the file away, as on Tailscale, and the server's default applies.
+pub(super) async fn set(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    check_tailnet(&state, &tailnet)?;
+    allow(&caller, Action::WritePolicy)?;
+    let new = Some(text(&body)?).filter(|text| !text.trim().is_empty());
+    let expected = headers
+        .get(IF_MATCH)
+        .map(|value| value.to_str().unwrap_or_default().trim().trim_matches('"'));
+    let replaced = state
+        .tailnet
+        .replace_policy(new, |current| {
+            expected.is_none_or(|version| version == etag(current))
+        })
+        .await;
+    match replaced {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ApiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "precondition failed, invalid old hash",
+            ));
+        }
+        Err(e) => return Err(ApiError::bad_request(refusal(e)?)),
+    }
+    tracing::info!(by = ?caller.actor(), "policy file replaced through the API");
+    file(&state, &headers, new)
+}
+
+/// `POST /api/v2/tailnet/{tailnet}/acl/validate`: say whether a policy
+/// file would be accepted, or whether tests pass, and change nothing.
+///
+/// A body that is an object is a whole policy file. A body that is an
+/// array is a list of tests, run against the policy file in force.
+/// As on Tailscale the answer is 200 either way: an empty body when
+/// all is well, and otherwise a message saying what is not.
+pub(super) async fn validate(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    check_tailnet(&state, &tailnet)?;
+    allow(&caller, Action::ReadPolicy)?;
+    let given = text(&body)?;
+    let failed = |message: String| axum::Json(json!({ "message": message })).into_response();
+    let parsed = hujson::to_json(given)
+        .map_err(|e| e.to_string())
+        .and_then(|json| serde_json::from_str::<Value>(&json).map_err(|e| e.to_string()));
+    let candidate = match parsed {
+        Err(why) => return Ok(failed(format!("the body is not HuJSON: {why}"))),
+        Ok(Value::Array(tests)) => {
+            // The file in force, with these tests in place of its own.
+            let current = state.tailnet.policy().await?;
+            let json = hujson::to_json(current.as_deref().unwrap_or(default_file(&state)))
+                .map_err(|e| {
+                    tracing::error!(error = %e, "the stored policy file is not HuJSON");
+                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                })?;
+            let mut file: Value = serde_json::from_str(&json).map_err(|e| {
+                tracing::error!(error = %e, "the stored policy file is not JSON");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            })?;
+            file["tests"] = Value::Array(tests);
+            file.to_string()
+        }
+        Ok(Value::Object(_)) => given.to_owned(),
+        Ok(_) => {
+            return Ok(failed(
+                "the body is neither a policy file nor a list of tests".into(),
+            ));
+        }
+    };
+    match state.tailnet.check_policy(&candidate).await {
+        Ok(()) => Ok(StatusCode::OK.into_response()),
+        Err(e) => Ok(failed(refusal(e)?)),
+    }
+}

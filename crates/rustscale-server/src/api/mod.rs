@@ -12,6 +12,7 @@ pub mod auth;
 mod contract;
 mod devices;
 mod keys;
+mod policy;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +51,14 @@ pub fn routes() -> Router<AppState> {
             get(devices::get).delete(devices::delete),
         )
         .route("/api/v2/device/{id}/tags", post(devices::set_tags))
+        .route(
+            "/api/v2/tailnet/{tailnet}/acl",
+            get(policy::get).post(policy::set),
+        )
+        .route(
+            "/api/v2/tailnet/{tailnet}/acl/validate",
+            post(policy::validate),
+        )
 }
 
 /// An error as Tailscale's API reports one: a status and

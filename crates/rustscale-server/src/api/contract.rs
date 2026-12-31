@@ -242,6 +242,8 @@ fn check_answer(path: &str, method: &str, status: StatusCode, answered: &Answere
 
 const KEYS: &str = "/tailnet/{tailnet}/keys";
 const KEY: &str = "/tailnet/{tailnet}/keys/{keyId}";
+const POLICY_FILE: &str = "/tailnet/{tailnet}/acl";
+const POLICY_VALIDATE: &str = "/tailnet/{tailnet}/acl/validate";
 const DEVICES: &str = "/tailnet/{tailnet}/devices";
 const DEVICE: &str = "/device/{deviceId}";
 const DEVICE_TAGS: &str = "/device/{deviceId}/tags";
@@ -378,4 +380,49 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
     let (status, body) = call(&app, token, "DELETE", &one, None).await;
     assert_eq!(status, StatusCode::OK);
     check_answer(DEVICE, "DELETE", status, &body);
+}
+
+/// The policy file: reading, replacing and validating it answer as
+/// Tailscale's schema has them. The file itself is an object of no
+/// declared shape there.
+#[tokio::test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+async fn the_policy_file_is_served_as_tailscales_schema_has_it() {
+    let state = state().await;
+    let app = router(state.clone());
+    let reader = token(&state, &["policy_file:read"], &[]).await;
+    let token = token(&state, &["policy_file"], &[]).await;
+    let token = Some(token.as_str());
+    let acl = "/api/v2/tailnet/-/acl";
+    let validate = "/api/v2/tailnet/-/acl/validate";
+
+    let (status, file) = call(&app, token, "GET", acl, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(POLICY_FILE, "GET", status, &file);
+
+    let new = json!({"tagOwners": {"tag:ci": []}, "acls": []});
+    check_request(POLICY_FILE, "POST", &new);
+    let (status, body) = call(&app, token, "POST", acl, Some(new.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(*body, new);
+    check_answer(POLICY_FILE, "POST", status, &body);
+
+    let wrong = json!({"acl": []});
+    let (status, body) = call(&app, token, "POST", acl, Some(wrong.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    check_answer(POLICY_FILE, "POST", status, &body);
+    let (status, body) = call(&app, Some(&reader), "POST", acl, Some(new.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    check_answer(POLICY_FILE, "POST", status, &body);
+
+    // A file that fails is a 200 with a message. One that passes has an
+    // empty body, which the schema puts in the description of its 200
+    // and not in its shape.
+    let (status, body) = call(&app, token, "POST", validate, Some(wrong)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["message"].is_string(), "{body}");
+    check_answer(POLICY_VALIDATE, "POST", status, &body);
+    let (status, body) = call(&app, token, "POST", validate, Some(new)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.0.is_none(), "{body}");
 }

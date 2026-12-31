@@ -2298,6 +2298,18 @@ impl Tailnet {
     /// Replaces the policy and has every connected node told what it now
     /// may reach. A policy the engine refuses changes nothing.
     pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
+        self.replace_policy(Some(text), |_| true).await.map(drop)
+    }
+
+    /// [`Tailnet::set_policy`] if `expected` says so of the policy now
+    /// stored, and otherwise nothing: `false` is returned. No other
+    /// change of the policy comes between the question and the
+    /// replacement. `None` goes back to having no policy.
+    pub async fn replace_policy(
+        &self,
+        new: Option<&str>,
+        expected: impl FnOnce(Option<&str>) -> bool + Send,
+    ) -> CoreResult<bool> {
         let engine = self.policy_engine()?;
         let ctx = self.ctx();
         // Judged against the tailnet as it is now. A device that joins
@@ -2308,27 +2320,38 @@ impl Tailnet {
             users: &snapshot.users,
             nodes: &snapshot.nodes,
         };
-        engine.check(&ctx, Some(view), text)?;
+        if let Some(text) = new {
+            engine.check(&ctx, Some(view), text)?;
+        }
         // Stored first: if that fails the engine keeps enforcing what the
         // store still holds. Of two changes at once, the engine ends up
         // with the one the store kept, whichever reaches it last.
-        let (tx, version) = within(&ctx, async {
+        let changed = within(&ctx, async {
             let tx = self.store().begin().await?;
-            tx.set_policy(Some(text)).await?;
+            if !expected(tx.policy().await?.as_deref()) {
+                return Ok(None);
+            }
+            tx.set_policy(new).await?;
             let version = tx.policy_version().await?;
-            Ok((tx, version))
+            Ok(Some((tx, version)))
         })
         .await?;
+        let Some((tx, version)) = changed else {
+            return Ok(false);
+        };
         commit_change(tx).await?;
-        self.give_engine(&ctx, engine, version, Some(text))?;
+        self.give_engine(&ctx, engine, version, new)?;
         // The policy is in force either way; a failure here leaves routes
         // to be approved when their nodes next report them.
         if let Err(e) = self.approve_all_by_policy().await {
             tracing::warn!(error = %e, "approving routes under the new policy");
         }
         self.notify_changed();
-        tracing::info!(bytes = text.len(), version, "policy replaced");
-        Ok(())
+        match new {
+            Some(text) => tracing::info!(bytes = text.len(), version, "policy replaced"),
+            None => tracing::info!(version, "policy removed; the default applies"),
+        }
+        Ok(true)
     }
 
     /// The users and nodes of the tailnet's current generation.

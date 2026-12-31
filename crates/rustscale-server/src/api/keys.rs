@@ -186,6 +186,7 @@ pub(super) async fn create(
         caller.actor(),
         opts,
         request.description,
+        now,
     )
     .await?;
     tracing::info!(key = key.id.0, by = ?caller.actor(), "pre-auth key created through the API");
