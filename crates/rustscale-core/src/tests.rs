@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustscale_plugin_api::{
-    Grant, NewWebSession, StaticDerpSource, TagGiver, TailnetView, async_trait,
+    Grant, NewWebSession, StaticDerpSource, TagGiver, TailnetView, WebSession, async_trait,
 };
 use rustscale_store_memory::MemoryStore;
 use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId, UserProfile};
@@ -5159,14 +5159,24 @@ async fn a_console_session_runs_out_and_times_out_when_unused() {
     let (again, _) = net.web_session(&[4; 32]).await.unwrap().unwrap();
     assert_eq!(again.last_seen, seen);
 
-    // Opening a session clears away the ones that ran out unseen.
+    // One that ended without its browser coming back is not listed as
+    // signed in, whether it ran out or went unused.
     put(5, 11 * hour, 11 * hour, Duration::ZERO).await;
+    put(7, 5 * hour, 3 * hour, 5 * hour).await;
+    let listed = net.web_sessions().await.unwrap();
+    assert!(listed.iter().any(|(session, _)| session.id == fresh));
+    let ended = |session: &WebSession| [[5; 32], [7; 32]].contains(&session.token_hash);
+    assert!(!listed.iter().any(|(session, _)| ended(session)));
+
+    // Opening a session clears such ones away.
+    let held = store.list_web_sessions().await.unwrap();
+    assert_eq!(held.iter().filter(|session| ended(session)).count(), 2);
     net.open_web_session(bob.id, [6; 32])
         .await
         .unwrap()
         .unwrap();
     let left = store.list_web_sessions().await.unwrap();
-    assert!(left.iter().all(|session| session.token_hash != [5; 32]));
+    assert!(!left.iter().any(ended));
     let new = left.iter().find(|session| session.token_hash == [6; 32]);
     let lifetime = new
         .unwrap()

@@ -8,7 +8,7 @@
 //! The front end makes the token a browser holds and hands the core its
 //! hash; the core never sees a token.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rustscale_plugin_api::{Identity, NewWebSession, PluginError, WebSession, WebSessionId};
 use rustscale_types::{User, UserId};
@@ -89,8 +89,8 @@ impl Tailnet {
     /// token `token_hash` is the SHA-256 of. `None` if there is no such
     /// user or their role does not open the console.
     ///
-    /// Sessions that have run out are cleared away here, so the store
-    /// holds no more of them than people sign in.
+    /// Sessions that have ended, by running out or by going unused, are
+    /// cleared away here, so the store does not collect them.
     pub async fn open_web_session(
         &self,
         user: UserId,
@@ -110,6 +110,13 @@ impl Tailnet {
                 return Ok(None);
             };
             tx.delete_web_sessions_expiring_by(ctx.now()).await?;
+            if config.web_session_idle_timeout.is_some() {
+                for session in tx.list_web_sessions().await? {
+                    if self.has_ended(&session, ctx.now()) {
+                        tx.delete_web_session(session.id).await?;
+                    }
+                }
+            }
             let session = tx
                 .create_web_session(NewWebSession {
                     user: user.id,
@@ -143,23 +150,18 @@ impl Tailnet {
     ) -> CoreResult<Option<(WebSession, User)>> {
         let ctx = self.ctx();
         let now = ctx.now();
-        let idle_timeout = self.config().web_session_idle_timeout;
         within(&ctx, async {
             let store = self.store();
             let Some(mut session) = store.web_session_by_token_hash(token_hash).await? else {
                 return Ok(None);
             };
-            let idle = now.duration_since(session.last_seen).unwrap_or_default();
             let user = store.get_user(session.user).await?.filter(may_open);
-            let ended = session.expires_at <= now
-                || idle_timeout.is_some_and(|timeout| idle >= timeout)
-                || user.is_none();
-            let Some(user) = user.filter(|_| !ended) else {
+            let Some(user) = user.filter(|_| !self.has_ended(&session, now)) else {
                 store.delete_web_session(session.id).await?;
                 tracing::info!(session = session.id.0, "console session ended");
                 return Ok(None);
             };
-            if idle >= TOUCH_INTERVAL {
+            if unused_for(&session, now) >= TOUCH_INTERVAL {
                 store.touch_web_session(session.id, now).await?;
                 session.last_seen = now;
             }
@@ -168,15 +170,19 @@ impl Tailnet {
         .await
     }
 
-    /// Every console session with its user, oldest first, ended ones
-    /// that have not been cleared away included.
+    /// The console sessions that can still be used, each with its user,
+    /// oldest first. One that has ended is left out even while the store
+    /// still holds it, so the list is who has access now.
     pub async fn web_sessions(&self) -> CoreResult<Vec<(WebSession, User)>> {
         let ctx = self.ctx();
         within(&ctx, async {
             let tx = self.store().begin().await?;
             let mut sessions = Vec::new();
             for session in tx.list_web_sessions().await? {
-                if let Some(user) = tx.get_user(session.user).await? {
+                if self.has_ended(&session, ctx.now()) {
+                    continue;
+                }
+                if let Some(user) = tx.get_user(session.user).await?.filter(may_open) {
                     sessions.push((session, user));
                 }
             }
@@ -193,6 +199,18 @@ impl Tailnet {
         }
         Ok(closed)
     }
+
+    /// Whether a session's time is over at `now`: it ran out, or went
+    /// unused for as long as the idle timeout.
+    fn has_ended(&self, session: &WebSession, now: SystemTime) -> bool {
+        let idle_timeout = self.config().web_session_idle_timeout;
+        session.expires_at <= now
+            || idle_timeout.is_some_and(|timeout| unused_for(session, now) >= timeout)
+    }
+}
+
+fn unused_for(session: &WebSession, now: SystemTime) -> Duration {
+    now.duration_since(session.last_seen).unwrap_or_default()
 }
 
 fn may_open(user: &User) -> bool {

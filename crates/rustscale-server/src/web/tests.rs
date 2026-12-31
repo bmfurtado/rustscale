@@ -1,7 +1,7 @@
 //! Signing in to the console and using its session, driven the way a
 //! browser would, with the stand-in identity provider of the login
 //! tests. Against a real provider it is tested in
-//! `tests/official_clients.rs`.
+//! `tests/interactive_login.rs`.
 
 use std::collections::HashMap;
 use std::time::Duration;
