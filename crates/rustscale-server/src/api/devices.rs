@@ -9,7 +9,7 @@ use rustscale_types::{Node, NodeId, User};
 use serde::{Deserialize, Serialize};
 
 use super::auth::{Action, Caller};
-use super::{ApiError, ApiResult, allow, check_tailnet};
+use super::{ApiError, ApiJson, ApiResult, allow, check_tailnet};
 use crate::AppState;
 use crate::control::TAGGED_DEVICES_LOGIN;
 use crate::tailcfg::format_time;
@@ -196,7 +196,7 @@ pub(super) async fn set_tags(
     State(state): State<AppState>,
     caller: Caller,
     Path(id): Path<String>,
-    Json(request): Json<SetTags>,
+    ApiJson(request): ApiJson<SetTags>,
 ) -> ApiResult<()> {
     allow(&caller, Action::WriteDevices)?;
     let id = device_id(&id)?;

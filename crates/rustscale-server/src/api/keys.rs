@@ -10,7 +10,7 @@ use rustscale_types::{AuthKey, AuthKeyId};
 use serde::{Deserialize, Serialize};
 
 use super::auth::{Action, Caller};
-use super::{ApiError, ApiResult, allow, check_tailnet};
+use super::{ApiError, ApiJson, ApiResult, allow, check_tailnet};
 use crate::AppState;
 use crate::tailcfg::format_time;
 
@@ -113,7 +113,7 @@ pub(super) async fn create(
     State(state): State<AppState>,
     caller: Caller,
     Path(tailnet): Path<String>,
-    Json(request): Json<CreateKey>,
+    ApiJson(request): ApiJson<CreateKey>,
 ) -> ApiResult<Json<Key>> {
     check_tailnet(&state, &tailnet)?;
     allow(&caller, Action::WriteKeys)?;
