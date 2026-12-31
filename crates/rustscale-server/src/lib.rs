@@ -916,6 +916,13 @@ mod tests {
         );
         let (status, _) = rename(1, "bob").await;
         assert_eq!(status, StatusCode::CONFLICT);
+        // Letters are not only the ones English uses.
+        let (status, user) = rename(1, "zoë").await;
+        assert_eq!(
+            (status, &user["login"]),
+            (StatusCode::OK, &json!("zoë@local"))
+        );
+        assert_eq!(rename(1, "alicia").await.0, StatusCode::OK);
         for bad in [
             "alicia@local",
             "alicia@example.com",

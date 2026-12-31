@@ -270,6 +270,8 @@ fn may_be_ephemeral(node: NodeId, read: PluginResult<Option<Node>>) -> bool {
 /// login name. Users from before names were limited may have one; a name
 /// is refused while such a user is called what its holder would be known
 /// by, because a policy could then not tell the two apart.
+///
+/// Letters of any script are fine: only administrators give these names.
 async fn check_new_local_name(
     tx: &dyn Transaction,
     name: &str,

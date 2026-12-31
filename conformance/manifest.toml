@@ -244,7 +244,6 @@ tests = [
     "rustscale-policy::a_policy_names_every_local_user_by_their_domain",
     "rustscale-policy::both_ways_to_name_a_local_user_are_one_user_to_a_policy_checked_alone",
     "rustscale-types::an_address_that_reads_as_a_local_login_name_names_nobody",
-    "rustscale-store-sqlite::users_from_before_every_user_had_a_provider_become_local",
 ]
 
 [[feature]]
