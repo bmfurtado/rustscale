@@ -191,6 +191,11 @@ fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
             "/api/v2/tailnet/-/settings",
             Some(json!({"devicesApprovalOn": false})),
         ),
+        (
+            "POST",
+            "/api/v2/device/1/name",
+            Some(json!({"name": "renamed"})),
+        ),
     ]
 }
 
@@ -467,40 +472,47 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
 
     // The routes in the order of `routes()`: keys list, create, get,
     // delete; devices list, get, delete, tag; policy file read,
-    // replace, validate; device approve; settings read, change.
+    // replace, validate; device approve; settings read, change;
+    // device rename.
     const Y: bool = true;
     const N: bool = false;
-    let expectations: [(&[&str], [bool; 14]); 10] = [
-        (&["all:read"], [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N]),
+    let expectations: [(&[&str], [bool; 15]); 10] = [
+        (&["all:read"], [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N]),
         (
             &["auth_keys:read"],
-            [Y, N, Y, N, N, N, N, N, N, N, N, N, N, N],
+            [Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["devices:core:read"],
-            [N, N, N, N, Y, Y, N, N, N, N, N, N, N, N],
+            [N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N],
         ),
-        (&["auth_keys"], [Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N]),
+        (
+            &["auth_keys"],
+            [Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N],
+        ),
         (
             &["devices:core"],
-            [N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N],
+            [N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y],
         ),
         (
             &["auth_keys:read", "devices:core:read"],
-            [Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N],
+            [Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["policy_file:read"],
-            [N, N, N, N, N, N, N, N, Y, N, Y, N, N, N],
+            [N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N],
         ),
-        (&["policy_file"], [N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N]),
+        (
+            &["policy_file"],
+            [N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N],
+        ),
         (
             &["feature_settings"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, Y, Y],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N],
         ),
         (
             &["feature_settings:read"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, Y, N],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N],
         ),
     ];
     for (scopes, allowed) in expectations {
@@ -1046,6 +1058,60 @@ async fn a_setting_that_cannot_be_set_is_refused() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(shown["devicesApprovalOn"], true);
     }
+}
+
+/// A device is named through the API by its base name or its full one,
+/// and an empty name, or none, hands the name back to its hostname. A
+/// name that cannot be given is refused and changes nothing.
+#[tokio::test]
+async fn a_device_is_renamed_and_its_name_reset() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys", "devices:core"], &["tag:ci"]).await;
+    let token = Some(token.as_str());
+    let mut request = key_request(&["tag:ci"]);
+    request["capabilities"]["devices"]["create"]["reusable"] = json!(true);
+    let (_, key) = call(&app, token, "POST", "/api/v2/tailnet/-/keys", Some(request)).await;
+    for device in [1, 2] {
+        join(&state, device, key["key"].as_str().unwrap())
+            .await
+            .unwrap();
+    }
+    let rename =
+        async |body: Value| call(&app, token, "POST", "/api/v2/device/1/name", Some(body)).await;
+    let name = async || {
+        let (_, device) = call(&app, token, "GET", "/api/v2/device/1", None).await;
+        device["name"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(name().await, "device-1.ts.example.com");
+
+    for (body, expected) in [
+        (json!({"name": "db"}), "db.ts.example.com"),
+        (json!({"name": ""}), "device-1.ts.example.com"),
+        (json!({"name": "web.ts.example.com"}), "web.ts.example.com"),
+        (json!({}), "device-1.ts.example.com"),
+        (json!({"name": "db"}), "db.ts.example.com"),
+    ] {
+        let (status, answer) = rename(body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {answer}");
+        assert_eq!(name().await, expected, "{body}");
+    }
+    for (wrong, expected) in [
+        ("device-2", StatusCode::CONFLICT),
+        ("not a name", StatusCode::BAD_REQUEST),
+        ("db.other.example.com", StatusCode::BAD_REQUEST),
+        ("dbts.example.com", StatusCode::BAD_REQUEST),
+        (".ts.example.com", StatusCode::BAD_REQUEST),
+        ("ts.example.com", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, answer) = rename(json!({"name": wrong})).await;
+        assert_eq!(status, expected, "{wrong}");
+        assert!(answer["message"].is_string(), "{answer}");
+        assert_eq!(name().await, "db.ts.example.com", "{wrong}");
+    }
+    let body = Some(json!({"name": "db"}));
+    let (status, _) = call(&app, token, "POST", "/api/v2/device/9/name", body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 /// Automatic updates are switched in the configuration file. The API

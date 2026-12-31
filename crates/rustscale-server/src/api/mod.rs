@@ -52,6 +52,7 @@ pub fn routes() -> Router<AppState> {
             get(devices::get).delete(devices::delete),
         )
         .route("/api/v2/device/{id}/tags", post(devices::set_tags))
+        .route("/api/v2/device/{id}/name", post(devices::set_name))
         .route(
             "/api/v2/device/{id}/authorized",
             post(devices::set_authorized),

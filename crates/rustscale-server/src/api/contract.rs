@@ -188,12 +188,15 @@ fn check_request(path: &str, method: &str, body: &Value) {
 /// Refusals this server gives that Tailscale's schema does not declare
 /// for the operation: the schema declares 401 nowhere, and for creating
 /// a key neither a 400 for a body that cannot be used nor a 403 for a
-/// caller that may not. They are held to the schema's error object,
+/// caller that may not, and for naming a device nothing for a name that
+/// cannot be given or is taken. They are held to the schema's error object,
 /// which is all the schema says about them.
-const UNDECLARED: [(&str, &str, StatusCode); 3] = [
+const UNDECLARED: [(&str, &str, StatusCode); 5] = [
     ("GET", KEYS, StatusCode::UNAUTHORIZED),
     ("POST", KEYS, StatusCode::BAD_REQUEST),
     ("POST", KEYS, StatusCode::FORBIDDEN),
+    ("POST", DEVICE_NAME, StatusCode::BAD_REQUEST),
+    ("POST", DEVICE_NAME, StatusCode::CONFLICT),
 ];
 
 /// Hold an answer against the schema. Its status must be one the
@@ -247,6 +250,7 @@ const POLICY_VALIDATE: &str = "/tailnet/{tailnet}/acl/validate";
 const DEVICES: &str = "/tailnet/{tailnet}/devices";
 const DEVICE: &str = "/device/{deviceId}";
 const DEVICE_TAGS: &str = "/device/{deviceId}/tags";
+const DEVICE_NAME: &str = "/device/{deviceId}/name";
 const DEVICE_AUTHORIZED: &str = "/device/{deviceId}/authorized";
 const SETTINGS: &str = "/tailnet/{tailnet}/settings";
 
@@ -379,6 +383,18 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
     let (status, body) = call(&app, token, "POST", &authorized, Some(json!({}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     check_answer(DEVICE_AUTHORIZED, "POST", status, &body);
+
+    let path = format!("{one}/name");
+    for (name, expected) in [
+        ("renamed", StatusCode::OK),
+        ("not a name", StatusCode::BAD_REQUEST),
+    ] {
+        let name = json!({"name": name});
+        check_request(DEVICE_NAME, "POST", &name);
+        let (status, body) = call(&app, token, "POST", &path, Some(name)).await;
+        assert_eq!(status, expected, "{body}");
+        check_answer(DEVICE_NAME, "POST", status, &body);
+    }
 
     // Refusals: a tag the client may not give, and no such device.
     let tags = Some(json!({"tags": ["tag:db"]}));
