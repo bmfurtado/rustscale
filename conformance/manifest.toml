@@ -288,7 +288,7 @@ tests = [
 id = "cli.nodes.update-client"
 area = "nodes"
 source = "headscale"
-description = "Ask a node to update its Tailscale client (`nodes update-client`), and show the client version and a running update in `nodes list`; whether a newer client exists is not shown"
+description = "Ask a node to update its Tailscale client (`nodes update-client`), and show the client version and a running update in `nodes list`"
 status = "partial"
 tests = [
     "rustscale-server::a_client_asked_to_update_starts_updating_itself",
@@ -298,6 +298,22 @@ tests = [
     "rustscale-core::only_a_connected_device_that_allows_updates_is_asked",
     "rustscale-core::a_refusal_a_bad_answer_and_silence_are_told_apart",
     "rustscale-core::a_node_is_asked_once_however_many_ask_at_the_same_time",
+]
+
+[[feature]]
+id = "server.update-available"
+area = "nodes"
+source = "headscale"
+description = "Whether a newer Tailscale client exists for a device, from Tailscale's list of its newest clients (`auto_update.check_client_versions`, `auto_update.client_versions_url`), in `nodes list` and the API's `updateAvailable`"
+status = "partial"
+tests = [
+    "rustscale-server::a_client_older_than_the_newest_listed_is_shown_as_out_of_date",
+    "rustscale-server::admin_nodes_list_says_which_clients_are_out_of_date",
+    "rustscale-server::a_device_says_whether_a_newer_client_exists_for_it",
+    "rustscale-server::fetching_reads_a_served_list_and_fails_on_an_error_or_an_endless_one",
+    "rustscale-server::the_list_is_read_as_tailscale_writes_it",
+    "rustscale-server::the_list_is_only_read_over_https_or_from_this_machine",
+    "rustscale-core::a_newer_client_is_known_only_for_devices_the_list_covers",
 ]
 
 [[feature]]

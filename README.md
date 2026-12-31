@@ -86,7 +86,10 @@ run; `rustscale ssh-checks list` shows the connections waiting.
 its Tailscale client, as `tailscale update` on the device does. A device
 is asked only once its owner has allowed it with
 `tailscale set --auto-update`. `rustscale nodes list` shows each device's
-client version, and marks a client that is updating.
+client version, and marks a client that is updating or out of date. To
+know which is out of date, the server reads Tailscale's public list of
+its newest clients; `check_client_versions = false` under `[auto_update]`
+turns that off.
 
 With `metrics_listen_addr` set, the server serves Prometheus metrics at
 `/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists

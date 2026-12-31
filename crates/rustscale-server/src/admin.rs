@@ -160,6 +160,12 @@ pub struct Node {
     /// was asked for and has not yet reported another version.
     #[serde(default)]
     pub client_updating: bool,
+    /// Whether a newer Tailscale client exists for the device than the
+    /// one it reports. False also when the server does not know: it has
+    /// not read the list of newest clients, or the list has none for
+    /// this kind of device.
+    #[serde(default)]
+    pub update_available: bool,
     /// The node shares a subnet with another router and did not answer
     /// the server's last probe: it serves no subnet until it answers.
     #[serde(default)]
@@ -912,6 +918,7 @@ fn node_view(
             .and_then(|version| version.split('-').next())
             .map(str::to_owned),
         client_updating: state.tailnet.client_updating(&n),
+        update_available: state.tailnet.update_available(&n),
         advertised_routes: route_strings(&n.advertised_routes()),
         approved_routes: route_strings(&n.approved_routes),
         serving_routes: serving
