@@ -24,7 +24,11 @@ cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docke
 ```
 
 Run the first four before every push, and the Docker tests when you touch
-anything a Tailscale client can observe.
+anything a Tailscale client can observe. When you touch the admin console
+(`web/`, `crates/rustscale-web-ui`, the server's `/admin` routes), build
+it first with `npm ci && npm run build` in `web/` and run
+`cargo test -p rustscale-server --test console -- --ignored`, which drives
+it in a browser.
 
 ## Rules for authors
 

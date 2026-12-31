@@ -12,7 +12,7 @@ name = "rustscale"
 path = "src/main.rs"
 
 [features]
-default = ["certificates", "client-versions", "derp-server", "derp-url", "oidc"]
+default = ["certificates", "client-versions", "derp-server", "derp-url", "oidc", "web-ui"]
 # HTTPS certificates for nodes: publishes the DNS records that prove a
 # node holds its name, through RFC 2136 dynamic updates.
 certificates = ["dep:rustscale-dns-propagation", "dep:rustscale-dns-rfc2136"]
@@ -25,6 +25,9 @@ derp-server = ["dep:rustscale-derp-server"]
 derp-url = ["dep:rustscale-derp-url"]
 # Login through an OpenID Connect provider.
 oidc = ["dep:rustscale-auth-oidc"]
+# The admin console's pages, embedded in the binary. Without it the
+# console's sign-in and API are still served.
+web-ui = ["dep:rustscale-web-ui"]
 
 [dependencies]
 anyhow.workspace = true
@@ -50,6 +53,7 @@ rustscale-policy.workspace = true
 rustscale-store-memory.workspace = true
 rustscale-store-sqlite.workspace = true
 rustscale-types.workspace = true
+rustscale-web-ui = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 ruzstd.workspace = true
 sha2 = "0.10"

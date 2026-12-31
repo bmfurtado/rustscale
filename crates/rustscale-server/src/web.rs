@@ -66,6 +66,8 @@ const MAX_FORM_BYTES: usize = 1024;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(CONSOLE_PATH, get(console))
+        .route("/admin/", get(console))
+        .route("/admin/{*path}", get(console))
         .route("/admin/login", get(login))
         .route(
             "/admin/login/link/{token}",
@@ -413,16 +415,99 @@ pub(crate) async fn signed_in(state: &AppState, identity: Identity) -> Response 
     }
 }
 
-/// `GET /admin`: the console. Clients also send people here whose device
-/// waits for approval, so it says how a device is approved.
-// TODO(#31): the console's pages; until then this says where one is.
-async fn console() -> Response {
-    let body = format!(
-        "<p>This is where administrators of this tailnet sign in. The console's pages are not \
-         part of this version yet.</p><p><a href=\"/admin/login\">Sign in</a></p>\
-         <h2>Device approval</h2>{HOW_TO_APPROVE_A_DEVICE}"
-    );
-    page(StatusCode::OK, "Admin console", &body)
+/// What the console's page may do: load its own scripts and styles and
+/// talk to this server, and nothing else. No inline script, no other
+/// host, no framing.
+const CONSOLE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+     img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; \
+     frame-ancestors 'none'; base-uri 'none'";
+
+fn console_file(file: rustscale_web_ui_file::File, page: bool) -> Response {
+    let cache = match file.immutable {
+        true => "public, max-age=31536000, immutable",
+        false => "no-store",
+    };
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, file.content_type),
+            (header::CACHE_CONTROL, cache),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        file.bytes,
+    )
+        .into_response();
+    if page {
+        let headers = response.headers_mut();
+        let fixed = header::HeaderValue::from_static;
+        headers.insert(header::CONTENT_SECURITY_POLICY, fixed(CONSOLE_CSP));
+        headers.insert(header::X_FRAME_OPTIONS, fixed("DENY"));
+        // Not `no-referrer`: under it a browser names the origin of the
+        // console's own requests as `null`, and they would be refused.
+        headers.insert(header::REFERRER_POLICY, fixed("same-origin"));
+    }
+    response
+}
+
+/// The console's files, where this build has them.
+#[cfg(feature = "web-ui")]
+mod rustscale_web_ui_file {
+    pub(super) use rustscale_web_ui::{File, file, index};
+}
+
+/// A build without the console's pages has no files.
+#[cfg(not(feature = "web-ui"))]
+mod rustscale_web_ui_file {
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct File {
+        pub(super) bytes: &'static [u8],
+        pub(super) content_type: &'static str,
+        pub(super) immutable: bool,
+    }
+
+    pub(super) fn file(_: &str) -> Option<File> {
+        None
+    }
+
+    pub(super) fn index() -> Option<File> {
+        None
+    }
+}
+
+/// `GET /admin` and everything under it that no other route takes: the
+/// console's files, and its page for every address that is not a file,
+/// since the console's pages are addresses its script reads.
+///
+/// Clients also send people here whose device waits for approval, so the
+/// page says how a device is approved to whoever is not signed in.
+async fn console(path: Option<Path<String>>) -> Response {
+    let path = path.map(|Path(path)| path).unwrap_or_default();
+    // An address of the API that does not exist is not a page.
+    if path == "api" || path.starts_with("api/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !path.is_empty()
+        && let Some(file) = rustscale_web_ui_file::file(&path)
+    {
+        return console_file(file, path.ends_with(".html"));
+    }
+    // A file that is gone, such as a script of an earlier version, is
+    // not answered with the page: a browser would try to run it.
+    if path.starts_with("assets/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match rustscale_web_ui_file::index() {
+        Some(page) => console_file(page, true),
+        None => {
+            let body = format!(
+                "<p>This rustscale was built without the console's pages. To include them, \
+                 run <code>npm ci &amp;&amp; npm run build</code> in <code>web/</code> and build \
+                 rustscale again.</p>\
+                 <p>Signing in works all the same: <a href=\"/admin/login\">Sign in</a></p>\
+                 <h2>Device approval</h2>{HOW_TO_APPROVE_A_DEVICE}"
+            );
+            page(StatusCode::OK, "Admin console", &body)
+        }
+    }
 }
 
 /// `GET /admin/login`: sign in at the identity provider, or say how to
