@@ -5,7 +5,9 @@
 use std::pin::{Pin, pin};
 use std::task::Poll;
 
+use rustscale_plugin_api::{NewAuthKey, NewOAuthClient};
 use rustscale_store_sqlite::SqliteStore;
+use rustscale_types::{Actor, AuthKeyId, OAuthClientId};
 
 use super::*;
 
@@ -14,16 +16,72 @@ type Operation = for<'a> fn(&'a Tailnet, &'a Known) -> Work<'a>;
 
 /// What an operation finds in the tailnet.
 struct Known {
+    /// Is logged in on a node.
     user: UserId,
+    /// Has no nodes.
+    idle_user: UserId,
+    /// Is tagged and advertises exit routes.
     node: NodeId,
+    /// Is ephemeral, and has no addresses yet.
+    bare_node: NodeId,
     waiting: RegistrationId,
+    auth_key: AuthKeyId,
+    oauth_client: OAuthClientId,
 }
 
-/// A tailnet with a user who is logged in on a node, a tagged node that
-/// advertises exit routes and a client waiting to be let in. The store is one that really suspends.
+/// Lets a device in with the stored key it names, which that spends.
+#[derive(Debug)]
+struct SpendsKey(Grant);
+
+#[async_trait]
+impl AuthProvider for SpendsKey {
+    fn name(&self) -> &'static str {
+        "test-spends-key"
+    }
+
+    async fn authenticate(
+        &self,
+        state: &StateCtx<'_>,
+        r: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
+        let prefix = r.auth_key.as_deref().unwrap_or_default();
+        let Some(key) = state.store().auth_key_by_prefix(prefix).await? else {
+            return Ok(AuthDecision::NotHandled);
+        };
+        assert!(state.store().mark_auth_key_used(key.id).await?);
+        Ok(AuthDecision::Authorized(self.0.clone()))
+    }
+}
+
+/// A tailnet with what [`Known`] lists. The store is one that really
+/// suspends.
 async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<RouteApprover>) {
     let store: Arc<dyn Store> = Arc::new(SqliteStore::in_memory().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
+    let idle_user = store.create_user("erin").await.unwrap().id;
+    let key = NewAuthKey {
+        prefix: "stored".into(),
+        secret_hash: [0; 32],
+        user: Some(user),
+        created_by: Actor::Admin,
+        reusable: false,
+        ephemeral: false,
+        tags: [].into(),
+        created_at: SystemTime::now(),
+        expires_at: None,
+        preapproved: false,
+        description: String::new(),
+    };
+    let auth_key = store.create_auth_key(key).await.unwrap().id;
+    let client = NewOAuthClient {
+        client_id: "client".into(),
+        secret_hash: [0; 32],
+        scopes: [].into(),
+        tags: [].into(),
+        description: String::new(),
+        created_at: SystemTime::now(),
+    };
+    let oauth_client = store.create_oauth_client(client).await.unwrap().id;
     let engine = Arc::new(RouteApprover::default());
     let mut plugins = Plugins::with_store(store);
     plugins.policy = Some(engine.clone());
@@ -34,6 +92,7 @@ async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<RouteApprover>) {
             ..Grant::user(user)
         },
     }));
+    plugins.auth.push(Arc::new(SpendsKey(Grant::user(user))));
     // The preparations are not held to the time limit under test.
     let ready = Tailnet::new(plugins.clone());
     let router = RegisterInput {
@@ -47,6 +106,11 @@ async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<RouteApprover>) {
         .complete_registration(&login.unwrap(), Approval::Admin(user))
         .await
         .unwrap();
+    let bare = ready.register(input(5, 5, Some("good"))).await.unwrap();
+    let mut bare = authorized(bare);
+    (bare.ephemeral, bare.ipv4, bare.ipv6) = (true, None, None);
+    let bare_node = bare.id;
+    ready.store().update_node(bare).await.unwrap();
     let config = CoreConfig {
         operation_timeout: timeout,
         ..CoreConfig::default()
@@ -58,8 +122,12 @@ async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<RouteApprover>) {
         net,
         Known {
             user,
+            idle_user,
             node,
+            bare_node,
             waiting,
+            auth_key,
+            oauth_client,
         },
         engine,
     )
@@ -154,6 +222,12 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("rename_user", |net, known| {
         Box::pin(async { net.rename_user(known.user, "carol").await.map(drop) })
     }),
+    ("delete_user", |net, known| {
+        Box::pin(async {
+            assert!(net.delete_user(known.idle_user).await?);
+            Ok(())
+        })
+    }),
     ("update_endpoints", |net, known| {
         Box::pin(async {
             let endpoint = SocketAddr::from(([192, 0, 2, 1], 1));
@@ -178,6 +252,15 @@ const OPERATIONS: &[(&str, Operation)] = &[
     }),
     ("delete_node", |net, known| {
         Box::pin(async { net.delete_node(known.node).await.map(drop) })
+    }),
+    ("remove_if_ephemeral", |net, known| {
+        Box::pin(net.remove_if_ephemeral(known.bare_node))
+    }),
+    ("backfill_addresses", |net, _| {
+        Box::pin(async {
+            assert_eq!(net.backfill_addresses().await?.len(), 2);
+            Ok(())
+        })
     }),
     ("change_dns", |net, _| {
         Box::pin(async { net.change_dns(other_search_domains).await.map(drop) })
@@ -277,7 +360,8 @@ async fn a_stored_policy_takes_effect_when_the_caller_goes_away() {
 #[tokio::test]
 async fn an_operation_that_timed_out_stored_nothing() {
     const TIMEOUT: Duration = Duration::from_millis(20);
-    // These store something no client sees, besides those above.
+    // These store something no client sees, besides those above. The
+    // proof of an SSH check is private to its module and not here.
     let unseen: &[(&str, Operation)] = &[
         ("set_device_approval", |net, _| {
             Box::pin(async { net.set_device_approval(true).await.map(drop) })
@@ -286,6 +370,31 @@ async fn an_operation_that_timed_out_stored_nothing() {
             Box::pin(async {
                 let opened = net.open_web_session(known.user, [9; 32]).await?;
                 assert!(opened.is_some());
+                Ok(())
+            })
+        }),
+        ("authenticate", |net, _| {
+            Box::pin(async {
+                let decision = net.authenticate(&request(Some("stored"))).await?;
+                assert!(matches!(decision, AuthDecision::Authorized(_)));
+                Ok(())
+            })
+        }),
+        ("expire_auth_key", |net, known| {
+            Box::pin(async {
+                assert!(net.expire_auth_key(known.auth_key).await?);
+                Ok(())
+            })
+        }),
+        ("delete_auth_key", |net, known| {
+            Box::pin(async {
+                assert!(net.delete_auth_key(known.auth_key).await?);
+                Ok(())
+            })
+        }),
+        ("delete_oauth_client", |net, known| {
+            Box::pin(async {
+                assert!(net.delete_oauth_client(known.oauth_client).await?);
                 Ok(())
             })
         }),
@@ -332,5 +441,7 @@ async fn state(net: &Tailnet) -> impl PartialEq + std::fmt::Debug {
         store.generation().await.unwrap(),
         store.tailnet_settings().await.unwrap(),
         store.list_web_sessions().await.unwrap(),
+        store.list_auth_keys().await.unwrap(),
+        store.list_oauth_clients().await.unwrap(),
     )
 }
