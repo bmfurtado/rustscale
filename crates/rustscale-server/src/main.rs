@@ -489,7 +489,15 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         rustscale_server::client_versions::follow(state.tailnet.clone(), url)?;
     }
 
-    if state.tailnet.derp_map().await?.regions.is_empty() {
+    // The stored policy can take relays away too; that is said apart
+    // from what the configuration lacks, which only the configuration
+    // can mend.
+    state.tailnet.warn_if_policy_leaves_no_relays().await;
+    // Relays the policy adds are relays too: only a server that sends
+    // its nodes none has something to mend in its configuration.
+    let configured = state.tailnet.configured_derp_map().await?;
+    let sent = state.tailnet.derp_map().await?;
+    if configured.regions.is_empty() && sent.regions.is_empty() {
         if config.derp.urls.is_empty() {
             tracing::warn!(
                 "no DERP relays configured: clients need one to finish connecting. \
