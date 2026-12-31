@@ -175,28 +175,31 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         None => store,
     };
     let mut plugins = Plugins::with_store(store.clone());
-    if let Some(oidc) = &config.oidc {
+    for oidc in config.login_providers() {
         // Settings that can never work stop startup whatever the option
         // says. A provider that cannot be reached, or does not answer as
         // the issuer the config names, may be started without: a provider
         // that is down behind its proxy answers wrongly too, so the two
         // cannot be told apart.
+        let section = oidc.section();
         let settings = oidc_settings(oidc)?;
         match oidc_discover(settings).await {
             Ok(login) => {
-                tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
+                tracing::info!(%section, issuer = %oidc.issuer, "OIDC login enabled");
                 plugins.interactive.push(login);
             }
             Err(error) if !oidc.only_start_if_oidc_is_available && provider_unreachable(&error) => {
                 tracing::warn!(
+                    %section,
                     issuer = %oidc.issuer,
                     error = format!("{error:#}"),
                     "OIDC login is not available and stays off until the server is restarted \
                  (check the issuer if the provider is up); \
+                     without another provider, \
                      nodes without a pre-auth key wait for `rustscale nodes register`"
                 )
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.context(section)),
         }
     }
     login::check_providers(&config.server_url, &plugins.interactive)?;
@@ -461,6 +464,8 @@ fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: St
 #[cfg(feature = "oidc")]
 fn oidc_settings(oidc: &config::OidcConfig) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
     Ok(rustscale_auth_oidc::OidcConfig {
+        name: oidc.name.as_deref().unwrap_or(login::OIDC).to_owned(),
+        title: oidc.title.clone(),
         issuer: oidc.issuer.clone(),
         client_id: oidc.client_id.clone(),
         client_secret: oidc.read_client_secret()?,
@@ -509,7 +514,7 @@ enum NoOidc {}
 
 #[cfg(not(feature = "oidc"))]
 fn oidc_settings(_: &config::OidcConfig) -> anyhow::Result<NoOidc> {
-    anyhow::bail!("the config has an [oidc] section, but this rustscale was built without OIDC")
+    anyhow::bail!("the config has an OIDC provider, but this rustscale was built without OIDC")
 }
 
 #[cfg(not(feature = "oidc"))]
@@ -3169,6 +3174,27 @@ mod tests {
             .unwrap();
         // It runs as a server without OIDC: a node without a key waits
         // for an administrator.
+        assert!(tailnet.plugins().interactive.is_empty());
+
+        // Each provider is asked, and says for itself whether the server
+        // may start without it.
+        let two = |second: &str| {
+            let first = config("only_start_if_oidc_is_available = false\n");
+            let more = Config::from_toml(&format!(
+                "{NO_FETCHING}[[oidc_providers]]\nname = \"partners\"\n\
+                 issuer = \"http://127.0.0.1:9/partners\"\nclient_id = \"rustscale\"\n\
+                 client_secret = \"s\"\n{second}"
+            ))
+            .unwrap();
+            Config {
+                oidc_providers: more.oidc_providers,
+                ..first
+            }
+        };
+        let error = build_tailnet(&two("")).await.unwrap_err();
+        assert!(format!("{error:#}").contains("partners"), "{error:#}");
+        let without = two("only_start_if_oidc_is_available = false\n");
+        let tailnet = build_tailnet(&without).await.unwrap();
         assert!(tailnet.plugins().interactive.is_empty());
     }
 

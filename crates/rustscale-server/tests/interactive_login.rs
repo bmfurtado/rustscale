@@ -168,6 +168,73 @@ fn oidc_login_registers_a_node_that_reaches_its_peers() {
     assert_eq!(c.account().unwrap().0, "alice@example.com");
 }
 
+/// Two providers side by side: the person is asked which one, and the
+/// same address at both is two users.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn with_two_providers_people_choose_and_each_signs_in_its_own_users() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let port = free_port().unwrap();
+    let base = format!("http://host.docker.internal:{port}");
+    let staff = Dex::start(&net, "127.0.0.1", &format!("{base}/oidc/callback")).unwrap();
+    let callback = format!("{base}/login/partners/callback");
+    let partners = Dex::start(&net, "127.0.0.1", &callback).unwrap();
+    let config = format!(
+        "{}\n{}\n{}",
+        relay.rustscale_config(),
+        staff.rustscale_config("title = \"Staff\""),
+        partners.rustscale_named_config("partners", "title = \"Partner Ltd\""),
+    );
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start_on(bin, port, &config).unwrap();
+    let partners_issuer = partners.issuer().to_owned();
+    let s = Setup {
+        _relay: relay,
+        dex: staff,
+        server,
+        net,
+    };
+
+    for (hostname, provider, dex) in [
+        ("node-a", "oidc", &s.dex),
+        ("node-b", "partners", &partners),
+    ] {
+        let node = TailscaleNode::start(&s.net, hostname).unwrap();
+        let url = s.start_login(&node);
+        let browser = browser();
+        let choice = browser.get(&url).unwrap();
+        assert_eq!(choice.status, 200, "{}", choice.body);
+        for link in [
+            "<a href=\"?provider=oidc\">Sign in with Staff</a>",
+            "<a href=\"?provider=partners\">Sign in with Partner Ltd</a>",
+        ] {
+            assert!(choice.body.contains(link), "{}", choice.body);
+        }
+        let page = dex
+            .log_in(
+                &browser,
+                &format!("{url}?provider={provider}"),
+                "alice@example.com",
+            )
+            .unwrap_or_else(|e| panic!("{e:#}\nServer log:\n{}", s.server.logs()));
+        let done = browser.confirm_device(&page).unwrap();
+        assert_eq!(done.status, 200, "{}", done.body);
+        node.wait_running(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
+    }
+
+    let users = s.server.users().unwrap();
+    let mut issuers: Vec<_> = (users.iter())
+        .map(|user| user["provider"]["issuer"].as_str().unwrap())
+        .collect();
+    let mut expected = [s.dex.issuer(), &partners_issuer];
+    issuers.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(issuers, expected, "{users:?}");
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn groups_at_the_provider_give_roles_the_policy_follows() {

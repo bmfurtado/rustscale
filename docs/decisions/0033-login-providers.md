@@ -54,6 +54,14 @@ OpenID Connect:
   vouches for them. A user whose provider is no longer set up is shown what
   to ask an administrator for.
 
+- **The configuration file lists more providers under
+  `[[oidc_providers]]`**, with the keys of `[oidc]`, a `name` for the
+  callback address and a `title` for the page. `[oidc]` stays as it is, so
+  no existing file changes. Two providers with the same issuer are refused:
+  it could not be said which one's rules a user is under. `role_groups` and
+  the lists of who may join are each provider's own, and a provider without
+  `role_groups` gives no roles.
+
 ## What follows for administrators
 
 - The same person at two providers is two users, as in
@@ -66,10 +74,6 @@ OpenID Connect:
 
 ## What this leaves open
 
-- The configuration file describes one provider, `[oidc]`
-  ([#225](https://github.com/bmfurtado/rustscale/issues/225)). Until then
-  several can be offered only by a program that builds the server with
-  plugins of its own ([#9](https://github.com/bmfurtado/rustscale/issues/9)).
 - A login that starts at the provider, which SAML allows, is refused: no
   browser started it here.
 - A provider with no page of its own, such as passkeys, would need pages in
