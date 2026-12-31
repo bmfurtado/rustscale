@@ -53,14 +53,14 @@ fn policy_users(users: &[User]) -> Vec<PolicyUser> {
         .iter()
         .map(|user| PolicyUser {
             id: user.id.0,
-            name: match &user.provider {
-                Some(identity) => identity.to_string(),
-                None => user.name.clone(),
+            name: match user.provider.is_local() {
+                true => user.name.clone(),
+                false => user.provider.to_string(),
             },
             // Only an address an identity provider vouched for names a
             // user. One an administrator noted on a local user is for
             // people to read.
-            email: user.provider.as_ref().and(user.email.clone()),
+            email: user.vouched_email().map(str::to_owned),
             role: user.role,
         })
         .collect()
@@ -585,10 +585,7 @@ mod tests {
         // A user from an identity provider owns what names their e-mail,
         // never what names the name they chose there.
         let mut posing = User::local(UserId(3), "alice");
-        posing.provider = Some(rustscale_types::ProviderIdentity::new(
-            "https://idp.example",
-            "sub-3",
-        ));
+        posing.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-3");
         posing.email = Some("mallory@example.com".into());
         users.push(posing);
         assert!(ask(&users, TagGiver::User(UserId(3))).is_err());
@@ -686,15 +683,9 @@ mod tests {
         // Both come from an identity provider. One picked the name the
         // policy gives rights to; the other has the email it names.
         let mut posing = User::local(UserId(1), "alice");
-        posing.provider = Some(rustscale_types::ProviderIdentity::new(
-            "https://idp.example",
-            "sub-1",
-        ));
+        posing.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1");
         let mut bob = User::local(UserId(2), "bob");
-        bob.provider = Some(rustscale_types::ProviderIdentity::new(
-            "https://idp.example",
-            "sub-2",
-        ));
+        bob.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-2");
         bob.email = Some("bob@example.com".into());
         let users = [posing, bob];
         let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
@@ -716,10 +707,7 @@ mod tests {
         let mut local = User::local(UserId(1), "robert");
         local.email = Some("bob@example.com".into());
         let mut bob = User::local(UserId(2), "bob");
-        bob.provider = Some(rustscale_types::ProviderIdentity::new(
-            "https://idp.example",
-            "sub-2",
-        ));
+        bob.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-2");
         bob.email = Some("bob@example.com".into());
         let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
         let engine = AclPolicyEngine::new();
@@ -756,10 +744,7 @@ mod tests {
             "tagOwners": {"tag:web": []}}"#;
         let local = User::local(UserId(1), "alice@example.com");
         let mut provider = User::local(UserId(2), "alice");
-        provider.provider = Some(rustscale_types::ProviderIdentity::new(
-            "https://idp.example",
-            "sub-1",
-        ));
+        provider.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1");
         provider.email = Some("alice@example.com".into());
         let users = [local, provider];
         let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];

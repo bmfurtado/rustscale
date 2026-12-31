@@ -522,7 +522,7 @@ async fn register_response(
                 },
                 login: tailcfg::Login {
                     id: user.id.0,
-                    provider: if user.provider.is_some() {
+                    provider: if user.signs_in() {
                         "oidc".into()
                     } else {
                         String::new()

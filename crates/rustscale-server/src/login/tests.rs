@@ -328,10 +328,7 @@ async fn login_confirm_and_join() {
         .unwrap();
     assert_eq!(
         user.provider,
-        Some(rustscale_types::ProviderIdentity::new(
-            "https://idp.example",
-            "alice"
-        ))
+        rustscale_types::ProviderIdentity::new("https://idp.example", "alice")
     );
     assert!(nodes[0].key_expiry.is_some());
 

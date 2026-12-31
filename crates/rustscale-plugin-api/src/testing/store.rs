@@ -226,6 +226,7 @@ pub async fn users_are_renamed_and_deleted(store: &dyn Store) {
     // The name is free again, the id is not.
     let again = store.create_user("bob").await.unwrap();
     assert!(again.id > carol.id);
+    assert_eq!(again, User::local(again.id, "bob"));
 }
 
 /// Subject `sub` at the test provider.
@@ -254,7 +255,7 @@ pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn S
         .await
         .unwrap();
     assert_ne!(first.id, local.id);
-    assert_eq!(first.provider, Some(identity("sub-1")));
+    assert_eq!(first.provider, identity("sub-1"));
     assert_eq!(first.email.as_deref(), Some("alice@example.com"));
     assert_eq!(store.get_user(local.id).await.unwrap(), Some(local.clone()));
 
@@ -288,8 +289,23 @@ pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn S
     let left = store.upsert_provider_user(left).await.unwrap();
     let right = store.upsert_provider_user(right).await.unwrap();
     assert_ne!(left.id, right.id);
-    assert_eq!(by(left.provider.clone().unwrap()).await, Some(left));
-    assert_eq!(by(right.provider.clone().unwrap()).await, Some(right));
+    assert_eq!(by(left.provider.clone()).await, Some(left));
+    assert_eq!(by(right.provider.clone()).await, Some(right));
+
+    // A local user is found by identity as well, and is not one anybody
+    // can log in as, whatever their number.
+    assert_eq!(
+        by(ProviderIdentity::local(local.id)).await,
+        Some(local.clone())
+    );
+    for id in [local.id, UserId(99)] {
+        let mut posing = profile("x", "posing");
+        posing.identity = ProviderIdentity::local(id);
+        assert!(matches!(
+            store.upsert_provider_user(posing).await,
+            Err(PluginError::Invalid(_))
+        ));
+    }
 
     // By name, the local user wins over provider users.
     assert_eq!(store.user_by_name("alice").await.unwrap(), Some(local));
@@ -302,7 +318,7 @@ pub async fn provider_user_profile_is_refreshed_on_login(store: &dyn Store) {
         .await
         .unwrap();
     let changed = UserProfile {
-        identity: first.provider.clone().unwrap(),
+        identity: first.provider.clone(),
         name: "alice.smith".into(),
         display_name: None,
         email: None,

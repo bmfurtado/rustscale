@@ -827,11 +827,8 @@ async fn users(client: &admin::Client, output: Output, cmd: UsersCommand) -> any
                 u.role.to_string(),
                 u.name,
                 u.email.unwrap_or_default(),
-                u.provider
-                    .as_ref()
-                    .map(|p| p.issuer.clone())
-                    .unwrap_or_default(),
-                u.provider.map(|p| p.subject).unwrap_or_default(),
+                u.provider.issuer,
+                u.provider.subject,
             ]
         })
         .collect();

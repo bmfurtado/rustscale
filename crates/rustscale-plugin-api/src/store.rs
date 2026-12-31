@@ -118,7 +118,8 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// transaction: they do not nest.
     async fn begin(&self) -> PluginResult<Box<dyn Transaction>>;
 
-    /// Create a local user. Fails with [`crate::PluginError::Conflict`]
+    /// Create a local user, whose identity is
+    /// [`ProviderIdentity::local`] of the id they are given. Fails with [`crate::PluginError::Conflict`]
     /// if another local user has the name.
     async fn create_user(&self, name: &str) -> PluginResult<User>;
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>>;
@@ -134,7 +135,9 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// Atomically find the user with `profile.identity`, creating it
     /// if this is its first login, and store the profile on it. Two
     /// concurrent first logins of one identity get the same user. Never
-    /// matches an existing user by name or email.
+    /// matches an existing user by name or email. Fails with
+    /// [`crate::PluginError::Invalid`] for a local identity: nobody logs
+    /// in as a local user.
     async fn upsert_provider_user(&self, profile: UserProfile) -> PluginResult<User>;
     async fn list_users(&self) -> PluginResult<Vec<User>>;
     /// Give a user a role. A new user is a [`Role::Member`], and a login
