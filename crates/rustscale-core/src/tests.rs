@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use rustscale_plugin_api::{Grant, StaticDerpSource, TailnetView, async_trait};
+use rustscale_plugin_api::{Grant, StaticDerpSource, TagGiver, TailnetView, async_trait};
 use rustscale_store_memory::MemoryStore;
 use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId, UserProfile};
 
@@ -801,14 +801,14 @@ async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() 
     assert!(store.list_nodes().await.unwrap().is_empty());
     assert_eq!(store.generation().await.unwrap(), generation);
 
-    // Beside a credential the client's own choice of tags is refused:
-    // a key says which tags its nodes get.
+    // Beside a key of that user the same tag is refused in the same
+    // words.
     net.set_policy("open").await.unwrap();
     let outcome = net
-        .register(asking_for(&["tag:server"], 1, 1, Some("good")))
+        .register(asking_for(&["tag:notyours"], 1, 1, Some("good")))
         .await
         .unwrap();
-    assert_eq!(refusal(outcome), words);
+    assert_eq!(refusal(outcome), not_yours);
     assert!(store.list_nodes().await.unwrap().is_empty());
 
     // Without a policy engine nobody owns any tag.
@@ -976,8 +976,9 @@ async fn asking_for_tags_a_key_already_gives_changes_nothing() {
         ["tag:db".to_owned(), "tag:server".to_owned()].into()
     );
 
-    // Any tag beyond them refuses the registration and names that tag,
-    // though the policy would let a user give it.
+    // A tag beyond them that the key's tags do not own refuses the
+    // registration and names that tag, though the policy would let the
+    // key's user give it.
     let outcome = net
         .register(asking_for(&["tag:server", "tag:web"], 2, 2, Some("tagged")))
         .await
@@ -987,6 +988,158 @@ async fn asking_for_tags_a_key_already_gives_changes_nothing() {
         "requested tags [tag:web] are invalid or not permitted"
     );
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tags_a_key_may_give_replace_the_keys_own_when_asked_for() {
+    let store = Arc::new(MemoryStore::new());
+    let ops = store.create_user("ops").await.unwrap().id;
+    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "tagged",
+        grant: Grant {
+            tags: ["tag:ci".to_owned()].into(),
+            ..Grant::user(ops)
+        },
+    }));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "plain",
+        grant: Grant::user(ops),
+    }));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "nobody",
+        grant: Grant {
+            user: None,
+            tags: ["tag:ci".to_owned()].into(),
+            tags_by: Actor::Admin,
+            ephemeral: false,
+        },
+    }));
+    // A key for `ops` made by another user.
+    let maker = store.create_user("maker").await.unwrap().id;
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "made-by-another",
+        grant: Grant {
+            tags_by: Actor::User(maker),
+            ..Grant::user(ops)
+        },
+    }));
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+    let tags =
+        |tags: &[&str]| -> BTreeSet<String> { tags.iter().map(|t| (*t).to_owned()).collect() };
+
+    // Without a stored policy nobody owns a tag, and nothing replaces
+    // what a key gives.
+    let outcome = net
+        .register(asking_for(&["tag:owned"], 1, 1, Some("tagged")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:owned] are invalid or not permitted"
+    );
+    net.set_policy("open").await.unwrap();
+
+    // A tag the key's tags own replaces them: the node gets what it
+    // asked for and not the key's tag.
+    let node = authorized(
+        net.register(asking_for(&["tag:owned"], 1, 1, Some("tagged")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:owned"]));
+    // So does a mix of the key's tags and tags they own.
+    let node = authorized(
+        net.register(asking_for(&["tag:ci", "tag:owned"], 2, 2, Some("tagged")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:ci", "tag:owned"]));
+    // A tagged key stands for its tags alone, also when it has no user.
+    let node = authorized(
+        net.register(asking_for(&["tag:owned"], 3, 3, Some("nobody")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((node.user, node.tags), (None, tags(&["tag:owned"])));
+    // What its user owns does not count for a tagged key: one tag the
+    // key's tags do not own refuses the whole request.
+    let outcome = net
+        .register(asking_for(&["tag:owned", "tag:web"], 4, 4, Some("tagged")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:web] are invalid or not permitted"
+    );
+
+    // A key without tags gives the tags its user owns: the node is a
+    // tagged node, kept under the user who vouched for it.
+    let node = authorized(
+        net.register(asking_for(&["tag:web"], 5, 5, Some("plain")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((node.user, node.tags), (Some(ops), tags(&["tag:web"])));
+    assert_eq!(node.key_expiry, None);
+    // And refuses the ones they do not.
+    let outcome = net
+        .register(asking_for(
+            &["tag:web", "tag:notyours"],
+            6,
+            6,
+            Some("plain"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:notyours] are invalid or not permitted"
+    );
+    // As at a login, the tags a user's key gives this way never take
+    // over the tagged node someone else put on the machine.
+    let theirs = store.list_nodes().await.unwrap();
+    let outcome = net
+        .register(asking_for(&["tag:web"], 3, 9, Some("plain")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        CoreError::MachineTaggedByAnother.to_string()
+    );
+    assert_eq!(store.list_nodes().await.unwrap(), theirs);
+    // A tagged key is made to do so, as before.
+    let node = authorized(
+        net.register(asking_for(&["tag:owned"], 3, 9, Some("tagged")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((node.id, node.user), (theirs[2].id, Some(ops)));
+
+    // A key one user made for another gives only what both own:
+    // `tag:opsonly` is the key's user's to give and not its maker's.
+    let outcome = net
+        .register(asking_for(&["tag:opsonly"], 7, 7, Some("made-by-another")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:opsonly] are invalid or not permitted"
+    );
+    let node = authorized(
+        net.register(asking_for(&["tag:opsonly"], 7, 7, Some("plain")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:opsonly"]));
+    let node = authorized(
+        net.register(asking_for(&["tag:web"], 8, 8, Some("made-by-another")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:web"]));
+    assert_eq!(store.list_nodes().await.unwrap().len(), 6);
 }
 
 #[tokio::test]
@@ -1233,7 +1386,7 @@ async fn a_node_is_renamed_when_its_device_is() {
     rx.mark_unchanged();
     let report = async |node: NodeId, hostname: &str| {
         let hostinfo = serde_json::json!({"Hostname": hostname, "OS": "linux"});
-        net.update_endpoints(node, None, Vec::new(), Some(hostinfo))
+        net.update_endpoints(node, None, Vec::new(), Some(hostinfo), 0)
             .await
             .unwrap();
         net.plugins().store.get_node(node).await.unwrap().unwrap()
@@ -1264,6 +1417,7 @@ async fn a_node_is_renamed_when_its_device_is() {
         None,
         Vec::new(),
         Some(serde_json::json!({"OS": "linux"})),
+        0,
     )
     .await
     .unwrap();
@@ -1291,7 +1445,7 @@ async fn overlapping_map_requests_do_not_undo_a_rename() {
         let rename = {
             let (net, hostinfo) = (net.clone(), serde_json::json!({"Hostname": hostname}));
             tokio::spawn(async move {
-                net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo))
+                net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo), 0)
                     .await
             })
         };
@@ -1299,7 +1453,7 @@ async fn overlapping_map_requests_do_not_undo_a_rename() {
             let net = net.clone();
             let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], round));
             tokio::spawn(async move {
-                net.update_endpoints(node.id, None, vec![endpoint], None)
+                net.update_endpoints(node.id, None, vec![endpoint], None, 0)
                     .await
             })
         };
@@ -1372,6 +1526,7 @@ async fn a_node_is_not_given_the_name_of_an_extra_record() {
         None,
         vec![],
         Some(serde_json::json!({"Hostname": "grafana"})),
+        0,
     )
     .await
     .unwrap();
@@ -1456,6 +1611,7 @@ async fn changes_wake_subscribers() {
         None,
         vec!["192.0.2.1:41641".parse().unwrap()],
         None,
+        0,
     )
     .await
     .unwrap();
@@ -1468,6 +1624,7 @@ async fn changes_wake_subscribers() {
         None,
         vec!["192.0.2.1:41641".parse().unwrap()],
         None,
+        0,
     )
     .await
     .unwrap();
@@ -2109,14 +2266,30 @@ impl PolicyEngine for WordPolicy {
     fn check_tags(
         &self,
         _: &Ctx,
-        _: &[User],
-        by: Actor,
+        users: &[User],
+        by: TagGiver<'_>,
         tags: &BTreeSet<String>,
     ) -> PluginResult<()> {
         // `tag:notyours` is nobody's to give; while the policy is
         // `closed` no tag is defined at all.
-        if let (Some(tag), Actor::User(_)) = (tags.get("tag:notyours"), by) {
+        if let (Some(tag), TagGiver::User(_)) = (tags.get("tag:notyours"), by) {
             return Err(rustscale_plugin_api::tags_not_permitted([tag]));
+        }
+        // `tag:opsonly` is given only by the user called `ops`.
+        if let (Some(tag), TagGiver::User(id)) = (tags.get("tag:opsonly"), by)
+            && !users.iter().any(|user| user.id == id && user.name == "ops")
+        {
+            return Err(rustscale_plugin_api::tags_not_permitted([tag]));
+        }
+        // Tags own nothing but themselves and `tag:owned`.
+        if let TagGiver::Holding(held) = by {
+            let beyond: Vec<&String> = tags
+                .iter()
+                .filter(|tag| !held.contains(*tag) && *tag != "tag:owned")
+                .collect();
+            if !beyond.is_empty() {
+                return Err(rustscale_plugin_api::tags_not_permitted(beyond));
+            }
         }
         match tags.first() {
             Some(tag) if *self.closed.lock().unwrap() => {
@@ -2546,6 +2719,7 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
             tags: BTreeSet::new(),
             created_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
+            description: String::new(),
         })
         .await
         .unwrap();
@@ -2673,11 +2847,11 @@ async fn visible_changes_move_the_stored_generation() {
         moved("a key expiry for a node that is not there", false).await;
 
         let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], 1));
-        net.update_endpoints(a.id, None, vec![endpoint], None)
+        net.update_endpoints(a.id, None, vec![endpoint], None, 0)
             .await
             .unwrap();
         moved("new endpoints", true).await;
-        net.update_endpoints(a.id, None, vec![endpoint], None)
+        net.update_endpoints(a.id, None, vec![endpoint], None, 0)
             .await
             .unwrap();
         moved("the same endpoints again", false).await;
@@ -3000,6 +3174,7 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
             tags: BTreeSet::new(),
             created_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
+            description: String::new(),
         };
         store.create_auth_key(key(alice, "a1")).await.unwrap();
         store.create_auth_key(key(alice, "a2")).await.unwrap();
@@ -3103,6 +3278,7 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
             tags: BTreeSet::new(),
             created_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
+            description: String::new(),
         })
         .await
         .unwrap();
@@ -3168,7 +3344,7 @@ async fn operations_behind_a_stuck_one_wait_no_longer_than_the_limit() {
     let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], 1));
     let (registered, updated) = tokio::join!(
         net.register(input(3, 3, Some("good"))),
-        net.update_endpoints(node.id, None, vec![endpoint], None),
+        net.update_endpoints(node.id, None, vec![endpoint], None, 0),
     );
     // Both went through once the stuck one was given up, three seconds
     // later, well inside their own limit.
@@ -3428,7 +3604,7 @@ fn nets(routes: &[&str]) -> Vec<IpNet> {
 /// request.
 async fn advertise(net: &Tailnet, node: NodeId, routes: &[&str]) {
     let hostinfo = serde_json::json!({"RoutableIPs": routes});
-    net.update_endpoints(node, None, Vec::new(), Some(hostinfo))
+    net.update_endpoints(node, None, Vec::new(), Some(hostinfo), 0)
         .await
         .unwrap();
 }
@@ -4010,7 +4186,13 @@ impl PolicyEngine for RouteApprover {
         *self.exits.lock().unwrap() = text == Some("exits");
         Ok(())
     }
-    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(
+        &self,
+        _: &Ctx,
+        _: &[User],
+        _: TagGiver<'_>,
+        _: &BTreeSet<String>,
+    ) -> PluginResult<()> {
         Ok(())
     }
     fn filter_for(
@@ -4166,7 +4348,13 @@ impl PolicyEngine for Steerer {
         *self.through.lock().unwrap() = text.map(|id| id.parse().unwrap());
         Ok(())
     }
-    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(
+        &self,
+        _: &Ctx,
+        _: &[User],
+        _: TagGiver<'_>,
+        _: &BTreeSet<String>,
+    ) -> PluginResult<()> {
         Ok(())
     }
     fn filter_for(
@@ -4343,7 +4531,7 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         // The name stays when the device is renamed, and when it
         // registers again; only the hostname follows the device.
         let hostinfo = serde_json::json!({"Hostname": "Work Laptop"});
-        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo))
+        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo), 0)
             .await
             .unwrap();
         let reported = store.get_node(a.id).await.unwrap().unwrap();
@@ -4366,7 +4554,7 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         // kept all the same.
         net.rename_node(a.id, Some("tablet-2")).await.unwrap();
         let hostinfo = serde_json::json!({"Hostname": "slate"});
-        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo))
+        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo), 0)
             .await
             .unwrap();
         let kept = store.get_node(a.id).await.unwrap().unwrap();
@@ -4385,7 +4573,7 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         );
         assert!(store.generation().await.unwrap() > before);
         let hostinfo = serde_json::json!({"Hostname": "phone"});
-        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo))
+        net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo), 0)
             .await
             .unwrap();
         let following = store.get_node(a.id).await.unwrap().unwrap();
@@ -4658,7 +4846,13 @@ impl PolicyEngine for Attributor {
     fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
         Ok(())
     }
-    fn check_tags(&self, _: &Ctx, _: &[User], _: Actor, _: &BTreeSet<String>) -> PluginResult<()> {
+    fn check_tags(
+        &self,
+        _: &Ctx,
+        _: &[User],
+        _: TagGiver<'_>,
+        _: &BTreeSet<String>,
+    ) -> PluginResult<()> {
         Ok(())
     }
     fn filter_for(
@@ -4870,7 +5064,7 @@ async fn a_client_that_starts_updating_is_updating_until_its_version_changes() {
     assert!(net.client_updating(&node));
     // The updated client reports its new version when it is back.
     let hostinfo = serde_json::json!({"IPNVersion": "1.92.0-t2", "AllowsUpdate": true});
-    net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo))
+    net.update_endpoints(node.id, None, Vec::new(), Some(hostinfo), 0)
         .await
         .unwrap();
     let updated = net
@@ -5071,4 +5265,70 @@ async fn a_node_is_asked_once_however_many_ask_at_the_same_time() {
         stays.await.unwrap(),
         Some(ClientUpdate::Refused("later".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn a_newer_client_is_known_only_for_devices_the_list_covers() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let register = async |n: u8, hostinfo: serde_json::Value| {
+        let mut input = input(n, n, Some("good"));
+        input.hostinfo = Some(hostinfo);
+        authorized(net.register(input).await.unwrap())
+    };
+    let json = |os: &str, version: &str| serde_json::json!({"OS": os, "IPNVersion": version});
+    let old_linux = register(1, json("linux", "1.90.4-t1a2b3c")).await;
+    let current_linux = register(2, json("linux", "1.92.3-t1a2b3c")).await;
+    let ahead_linux = register(3, json("linux", "1.93.12-pre")).await;
+    let windows = register(4, json("windows", "1.92.1")).await;
+    let mac = register(5, json("macOS", "1.92.1")).await;
+    let phone = register(6, json("iOS", "1.2.3")).await;
+    let synology = register(
+        7,
+        serde_json::json!({"OS": "linux", "Distro": "synology", "IPNVersion": "1.80.0"}),
+    )
+    .await;
+    let silent = register(8, serde_json::json!({"OS": "linux"})).await;
+    let forged = register(9, json("linux", "1.0\u{1b}[2K")).await;
+    let all = [
+        &old_linux,
+        &current_linux,
+        &ahead_linux,
+        &windows,
+        &mac,
+        &phone,
+        &synology,
+        &silent,
+        &forged,
+    ];
+
+    // Until the tailnet is told which clients are newest, none is known
+    // to be out of date.
+    assert!(all.iter().all(|node| !net.update_available(node)));
+
+    net.set_newest_clients(NewestClients {
+        tarballs: "1.92.3".to_owned(),
+        msis: "1.92.2".to_owned(),
+        mac_zips: "1.92.1".to_owned(),
+        ..NewestClients::default()
+    });
+    let out_of_date: Vec<_> = all
+        .iter()
+        .filter(|node| net.update_available(node))
+        .collect();
+    // Linux behind the tarball, Windows behind its installer. Not: a
+    // client at or ahead of the newest, a phone, a kind of device the
+    // list names no client for, a device that reports no version or
+    // something that is not one.
+    assert_eq!(
+        out_of_date.iter().map(|node| node.id).collect::<Vec<_>>(),
+        [old_linux.id, windows.id]
+    );
+
+    // A later list replaces the earlier one.
+    net.set_newest_clients(NewestClients {
+        spks: "1.92.0".to_owned(),
+        ..NewestClients::default()
+    });
+    assert!(net.update_available(&synology));
+    assert!(!net.update_available(&old_linux));
 }

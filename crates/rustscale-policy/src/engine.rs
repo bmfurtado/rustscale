@@ -5,9 +5,10 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rustscale_plugin_api::{
-    Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TailnetView,
+    Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TagGiver, TailnetView,
+    tags_not_permitted,
 };
-use rustscale_types::{Actor, FilterRule, IpNet, NodeId, SshRule, User};
+use rustscale_types::{FilterRule, IpNet, NodeId, SshRule, User};
 
 use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Router, Tailnet};
 
@@ -214,25 +215,30 @@ impl PolicyEngine for AclPolicyEngine {
         &self,
         _ctx: &Ctx,
         users: &[User],
-        by: Actor,
+        by: TagGiver<'_>,
         tags: &BTreeSet<String>,
     ) -> PluginResult<()> {
-        // Without a policy nothing defines tags, so nothing refuses one.
-        let Some(policy) = self
+        let policy = self
             .policy
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        else {
-            return Ok(());
+            .clone();
+        let Some(policy) = policy else {
+            // Without a policy nothing defines tags, so nothing refuses
+            // one, except to someone who gives only what they hold.
+            return match by {
+                TagGiver::Holding(held) if !tags.is_subset(held) => {
+                    Err(tags_not_permitted(tags.difference(held)))
+                }
+                _ => Ok(()),
+            };
         };
-        let by = match by {
-            Actor::Admin => None,
-            Actor::User(id) => Some(id.0),
+        let checked = match by {
+            TagGiver::Admin => policy.check_tags(&policy_users(users), None, tags),
+            TagGiver::User(id) => policy.check_tags(&policy_users(users), Some(id.0), tags),
+            TagGiver::Holding(held) => policy.check_tags_held(held, tags),
         };
-        policy
-            .check_tags(&policy_users(users), by, tags)
-            .map_err(|e| PluginError::Invalid(e.to_string()))
+        checked.map_err(|e| PluginError::Invalid(e.to_string()))
     }
 
     fn filter_for(
@@ -409,6 +415,7 @@ mod tests {
             approved_routes: Vec::new(),
             name_chosen: false,
             tags_given: false,
+            cap_version: None,
         }
     }
 
@@ -498,18 +505,18 @@ mod tests {
         let engine = AclPolicyEngine::with_default(DefaultPolicy::DenyAll);
         // No policy defines tags, so none is refused, whatever the default.
         engine
-            .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:anything"]))
+            .check_tags(&ctx(), &[], TagGiver::Admin, &tags(&["tag:anything"]))
             .unwrap();
 
         engine.set_policy(&ctx(), Some(POLICY)).unwrap();
         engine
-            .check_tags(&ctx(), &[], Actor::Admin, &tags(&[]))
+            .check_tags(&ctx(), &[], TagGiver::Admin, &tags(&[]))
             .unwrap();
         engine
-            .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:web"]))
+            .check_tags(&ctx(), &[], TagGiver::Admin, &tags(&["tag:web"]))
             .unwrap();
         let err = engine
-            .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:web", "tag:db"]))
+            .check_tags(&ctx(), &[], TagGiver::Admin, &tags(&["tag:web", "tag:db"]))
             .unwrap_err();
         assert!(
             matches!(&err, PluginError::Invalid(m) if m == "tag:db is not defined in the policy's tagOwners"),
@@ -521,11 +528,11 @@ mod tests {
             .set_policy(&ctx(), Some(r#"{"tagOwners": {"tag:db": []}, "acls": []}"#))
             .unwrap();
         engine
-            .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:db"]))
+            .check_tags(&ctx(), &[], TagGiver::Admin, &tags(&["tag:db"]))
             .unwrap();
         assert!(
             engine
-                .check_tags(&ctx(), &[], Actor::Admin, &tags(&["tag:web"]))
+                .check_tags(&ctx(), &[], TagGiver::Admin, &tags(&["tag:web"]))
                 .is_err()
         );
     }
@@ -537,7 +544,7 @@ mod tests {
         let engine = AclPolicyEngine::new();
         let web = BTreeSet::from(["tag:web".to_owned()]);
         let mut users = users();
-        let (alice, bob) = (Actor::User(UserId(1)), Actor::User(UserId(2)));
+        let (alice, bob) = (TagGiver::User(UserId(1)), TagGiver::User(UserId(2)));
         let ask = |users: &[User], by| engine.check_tags(&ctx(), users, by, &web);
 
         // Without a policy nobody is refused anything.
@@ -545,7 +552,7 @@ mod tests {
 
         // `POLICY` gives the tag to alice alone.
         engine.set_policy(&ctx(), Some(POLICY)).unwrap();
-        ask(&users, Actor::Admin).unwrap();
+        ask(&users, TagGiver::Admin).unwrap();
         ask(&users, alice).unwrap();
         let err = ask(&users, bob).unwrap_err();
         assert!(
@@ -570,7 +577,7 @@ mod tests {
         ));
         posing.email = Some("mallory@example.com".into());
         users.push(posing);
-        assert!(ask(&users, Actor::User(UserId(3))).is_err());
+        assert!(ask(&users, TagGiver::User(UserId(3))).is_err());
         ask(&users, alice).unwrap();
     }
 
@@ -582,7 +589,7 @@ mod tests {
         let users = users();
         let engine = AclPolicyEngine::new();
         let may = |user: u64, wanted: &[&str]| {
-            engine.check_tags(&ctx(), &users, Actor::User(UserId(user)), &tags(wanted))
+            engine.check_tags(&ctx(), &users, TagGiver::User(UserId(user)), &tags(wanted))
         };
         engine
             .set_policy(
@@ -622,7 +629,7 @@ mod tests {
         assert!(may(1, &["tag:child"]).is_err());
         // The administrator is told which tag is not defined.
         let err = engine
-            .check_tags(&ctx(), &users, Actor::Admin, &tags(&["tag:undefined"]))
+            .check_tags(&ctx(), &users, TagGiver::Admin, &tags(&["tag:undefined"]))
             .unwrap_err();
         assert!(
             matches!(&err, PluginError::Invalid(m) if m == "tag:undefined is not defined in the policy's tagOwners"),

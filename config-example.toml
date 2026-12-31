@@ -141,6 +141,28 @@ enabled = false
 # nor receive files. Set this to false to turn it off for everyone.
 enabled = true
 
+[auto_update]
+# What a Tailscale client does about updating itself when its user has not
+# chosen: true makes clients that can update themselves do so. A client
+# reads this when it first connects, and a choice made on the device wins.
+enabled = false
+# To tell which devices run an outdated client (`rustscale nodes list`),
+# the server reads Tailscale's list of its newest clients when it starts
+# and every six hours. Tailscale's server sees the address of this server
+# and nothing about the tailnet. Set this to false and the server never
+# asks; no device is then shown as out of date.
+check_client_versions = true
+# Where the list is read. Only https, or http on this machine.
+# client_versions_url = "https://pkgs.tailscale.com/stable/?mode=json"
+
+[api]
+# The part of Tailscale's API v2 that rustscale serves, at
+# <server_url>/api/v2, for programs written for Tailscale such as its
+# Kubernetes operator. Nothing is served without a token of an OAuth
+# client, and there is none until `rustscale oauth-clients create` makes
+# one. Set this to false to not serve the API at all.
+enabled = true
+
 # Where users, nodes, keys and the policy are kept: a SQLite database file,
 # created on first start and readable by its owner only. Back it up together with the
 # Noise key. `backend = "memory"` keeps nothing across restarts.

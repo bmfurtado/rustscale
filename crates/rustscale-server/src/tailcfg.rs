@@ -207,6 +207,9 @@ pub struct PeerChange {
         skip_serializing_if = "Option::is_none"
     )]
     pub key_expiry: Option<SystemTime>,
+    /// The capability version of the peer's client, where it changed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cap: u32,
 }
 
 impl PeerChange {
@@ -223,6 +226,7 @@ impl PeerChange {
             disco_key: changed(old.disco_key != new.disco_key).and(new.disco_key.clone()),
             online: changed(old.online != new.online).and(new.online),
             key_expiry: changed(old.key_expiry != new.key_expiry).and(new.key_expiry),
+            cap: if old.cap != new.cap { new.cap } else { 0 },
         };
         (patch.applied_to(old) == *new).then_some(patch)
     }
@@ -244,6 +248,9 @@ impl PeerChange {
         }
         if self.key_expiry.is_some() {
             node.key_expiry = self.key_expiry;
+        }
+        if self.cap != 0 {
+            node.cap = self.cap;
         }
         node
     }
@@ -354,6 +361,11 @@ pub struct Node {
     pub machine_authorized: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+    /// The capability version of the node's client, once the server has
+    /// heard it. Clients read it from a peer to tell whether the peer is
+    /// new enough for a feature.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cap: u32,
     /// Capabilities of the node, each with its values: the node's own on
     /// the node a map is for, and on a peer the few a client reads from
     /// it, such as `suggest-exit-node`.
@@ -387,6 +399,9 @@ pub struct DnsConfig {
     /// dots; see `SetDnsRequest`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cert_domains: Vec<String>,
+    /// Suffixes of names an exit node refuses to look up for others.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exit_node_filtered_set: Vec<String>,
 }
 
 /// `dnstype.Resolver`: an IP address for plain DNS, or an `https://` URL
@@ -677,6 +692,17 @@ mod tests {
                 "NodeID": 2, "Key": "nodekey:bb", "DiscoKey": "discokey:bb",
                 "KeyExpiry": "1970-01-01T00:00:01Z",
             })
+        );
+
+        // The version of the peer's client, once it is heard or changes.
+        let new = Node {
+            cap: 130,
+            ..old.clone()
+        };
+        let patch = PeerChange::between(&old, &new).unwrap();
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            serde_json::json!({"NodeID": 2, "Cap": 130})
         );
 
         // A field that goes back to nothing, and any field a patch has

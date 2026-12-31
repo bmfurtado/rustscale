@@ -252,11 +252,19 @@ keeps the user as the one who tagged it and its key does not expire.
   is so even where no policy means everyone reaches everyone: giving a
   tag is a privilege a policy grants, not a default.
 - A pre-auth key says which tags its nodes get. A client that asks
-  beside a key for tags the key gives anyway gets what the key gives; one
-  that asks for any other tag is refused. Headscale's releases refuse
-  both; Tailscale and Headscale's development branch accept the first,
-  which is what clients joining with an OAuth-made key always do, and
-  also let owned tags replace the key's (#109).
+  beside a key for tags the key gives anyway gets what the key gives,
+  which is what clients joining with an OAuth-made key always do. One
+  that asks for any other tag gets the tags it asked for in place of the
+  key's, when the key may give every one of them, and is refused
+  otherwise. A key with tags may give those tags and the tags whose
+  owners name one of them, one step and no further; what its user owns
+  does not count. A key without tags may give the tags its user owns; one that
+  another user made gives only the tags that user owns too.
+  Tags a user's key gives this way are the user's choice, as at a
+  login: they never take over a tagged node someone else put on the
+  machine.
+  This is what Tailscale and Headscale's development branch do;
+  Headscale's releases refuse every request for tags beside a key.
 - A request is granted whole or refused. One that names more tags than
   the server keeps (32, of 128 characters) is refused whoever approves
   it, so that nobody confirms tags other than those asked for.

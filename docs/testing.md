@@ -18,8 +18,18 @@ equivalent. Five layers check this.
    `clients_hold_the_same_network_map_as_under_headscale` compares
    everything at once: see below. Planned: fuzz the policy engine against
    Headscale's with `proptest` (#6).
-3. **API v2 contracts.** Tailscale's OpenAPI schema, the Kubernetes operator
-   in kind, and the Terraform provider's acceptance tests. Planned (#8).
+3. **API v2 contracts.** `crates/rustscale-server/tests/api_v2.rs` calls
+   the API through Tailscale's own Go client
+   (`tailscale.com/client/tailscale/v2`, the library its Kubernetes
+   operator uses; a small Go program in
+   `crates/rustscale-harness/apiclient`, so these tests need Go), and
+   official clients join with the keys it creates.
+   `crates/rustscale-server/tests/k8s_operator.rs` installs Tailscale's
+   Kubernetes operator from its Helm chart into a kind cluster, with
+   rustscale as its control server, and reaches a Service it exposes
+   from a client on the tailnet (needs `kind`, `kubectl` and `helm`).
+   Not done yet (#8): checks against Tailscale's OpenAPI schema, and the
+   Terraform provider's acceptance tests.
 4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
    CLI command, config key and endpoint. `cargo xtask conformance` fails if a
    feature marked `partial` or `implemented` has no test, or names one that
@@ -77,7 +87,10 @@ that is not rustscale's (`DerpRelay`, the embedded relay of a Headscale
 container that no client registers with) stands in for other people's
 relays. Tests never use Tailscale's public relays or fetch their list:
 test configs set `[derp] urls = []`, and fetching is tested against a
-map the test serves itself (`DerpRelay::serve_map`). Relays in tests
+map the test serves itself (`DerpRelay::serve_map`). The same holds for
+Tailscale's list of its newest clients: the harness turns
+`auto_update.check_client_versions` off, and the test of it reads a
+list it serves itself. Relays in tests
 speak plain HTTP, which clients accept with `TS_DEBUG_USE_DERP_HTTP`;
 `clients_use_the_embedded_relay_over_the_servers_own_tls` runs clients
 without it against a server that serves HTTPS itself.

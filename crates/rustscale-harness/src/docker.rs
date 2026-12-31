@@ -46,17 +46,31 @@ where
         .context("running docker")
 }
 
-/// A Docker bridge network, removed on drop.
+/// A Docker bridge network. One made here is removed on drop.
 #[derive(Debug)]
 pub struct Network {
     name: String,
+    /// Whether [`Network::create`] made it, so that it is ours to
+    /// remove.
+    created: bool,
 }
 
 impl Network {
     pub fn create() -> anyhow::Result<Self> {
         let name = unique_name("net");
         docker(["network", "create", &name])?;
-        Ok(Self { name })
+        Ok(Self {
+            name,
+            created: true,
+        })
+    }
+
+    /// A network that something else made and will remove, by its name.
+    pub fn existing(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            created: false,
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -78,7 +92,9 @@ impl Network {
 
 impl Drop for Network {
     fn drop(&mut self) {
-        let _ = docker_unchecked(["network", "rm", &self.name]);
+        if self.created {
+            let _ = docker_unchecked(["network", "rm", &self.name]);
+        }
     }
 }
 

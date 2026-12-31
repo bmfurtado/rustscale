@@ -20,7 +20,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo xtask conformance
-cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker
+cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker, Go, kind, kubectl, helm
 ```
 
 Run the first four before every push, and the Docker tests when you touch

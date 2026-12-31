@@ -12,10 +12,13 @@ name = "rustscale"
 path = "src/main.rs"
 
 [features]
-default = ["certificates", "derp-server", "derp-url", "oidc"]
+default = ["certificates", "client-versions", "derp-server", "derp-url", "oidc"]
 # HTTPS certificates for nodes: publishes the DNS records that prove a
 # node holds its name, through RFC 2136 dynamic updates.
 certificates = ["dep:rustscale-dns-propagation", "dep:rustscale-dns-rfc2136"]
+# The newest Tailscale clients read from Tailscale's package server, to
+# tell which devices could be updated.
+client-versions = ["dep:reqwest"]
 # A DERP relay and STUN server inside rustscale.
 derp-server = ["dep:rustscale-derp-server"]
 # DERP maps fetched from URLs, such as Tailscale's public relay list.
@@ -61,6 +64,8 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 prometheus-client = "0.26"
+# As rustscale-derp-url: the system's CA store rather than a bundled one.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"], optional = true }
 
 [dev-dependencies]
 rustscale-derp-server = { workspace = true, features = ["test-client"] }

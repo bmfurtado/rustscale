@@ -126,6 +126,10 @@ pub struct Node {
     /// name could be a user's.
     pub user: Option<String>,
     pub ipv4: Option<String>,
+    /// Whether the policy's `disable-ipv4` attribute switches the IPv4
+    /// address off: it stays the node's, but nobody is told of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipv4_disabled: bool,
     pub ipv6: Option<String>,
     pub tags: Vec<String>,
     pub ephemeral: bool,
@@ -156,6 +160,12 @@ pub struct Node {
     /// was asked for and has not yet reported another version.
     #[serde(default)]
     pub client_updating: bool,
+    /// Whether a newer Tailscale client exists for the device than the
+    /// one it reports. False also when the server does not know: it has
+    /// not read the list of newest clients, or the list has none for
+    /// this kind of device.
+    #[serde(default)]
+    pub update_available: bool,
     /// The node shares a subnet with another router and did not answer
     /// the server's last probe: it serves no subnet until it answers.
     #[serde(default)]
@@ -221,8 +231,9 @@ pub struct PreAuthKey {
     /// The user the key's nodes belong to. `None` for a key whose
     /// nodes belong to their tags alone.
     pub user: Option<String>,
-    /// Login name of the user the key was made on behalf of; absent
-    /// when the administrator made it as their own.
+    /// Login name of the user the key was made on behalf of, or
+    /// `oauth-client:<client id>` for a key an OAuth client of the API
+    /// created; absent when the administrator made it as their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     pub reusable: bool,
@@ -231,6 +242,34 @@ pub struct PreAuthKey {
     pub tags: Vec<String>,
     pub created_at: String,
     pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateOAuthClient {
+    /// What the client may ask of the API, by Tailscale's scope names.
+    pub scopes: Vec<String>,
+    /// The tags the client holds: it gives these, and the tags the
+    /// policy lets one of them own, to the keys it creates and the
+    /// devices it tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// An OAuth client of the API, as `/v1/oauth-clients` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthClient {
+    pub id: u64,
+    pub client_id: String,
+    /// The client's secret. Only present in the response to its
+    /// creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    pub scopes: Vec<String>,
+    pub tags: Vec<String>,
+    pub description: String,
+    pub created_at: String,
 }
 
 /// An SSH connection a device holds until someone confirms who is behind
@@ -317,6 +356,11 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/preauthkeys", get(list_keys).post(create_key))
         .route("/v1/preauthkeys/{id}", delete(delete_key))
         .route("/v1/preauthkeys/{id}/expire", post(expire_key))
+        .route(
+            "/v1/oauth-clients",
+            get(list_oauth_clients).post(create_oauth_client),
+        )
+        .route("/v1/oauth-clients/{id}", delete(delete_oauth_client))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/backfillips", post(backfill_ips))
@@ -546,6 +590,7 @@ async fn user_names(
 fn key_view(
     key: rustscale_types::AuthKey,
     name_of: impl Fn(Option<rustscale_types::UserId>) -> Option<String>,
+    clients: &[rustscale_types::OAuthClient],
     text: Option<String>,
 ) -> PreAuthKey {
     PreAuthKey {
@@ -556,6 +601,15 @@ fn key_view(
         created_by: match key.created_by {
             Actor::Admin => None,
             Actor::User(creator) => name_of(Some(creator)),
+            Actor::OAuthClient(creator) => Some(
+                clients
+                    .iter()
+                    .find(|client| client.id == creator)
+                    .map_or_else(
+                        || format!("oauth-client:#{}", creator.0),
+                        |client| format!("oauth-client:{}", client.client_id),
+                    ),
+            ),
         },
         reusable: key.reusable,
         ephemeral: key.ephemeral,
@@ -644,15 +698,18 @@ async fn create_key(
     let store = &state.tailnet.plugins().store;
     let (text, key) = rustscale_auth_preauth::create_key(&**store, user, created_by, opts).await?;
     let name_of = user_names(&state).await?;
-    Ok(Json(key_view(key, name_of, Some(text))))
+    let clients = store.list_oauth_clients().await?;
+    Ok(Json(key_view(key, name_of, &clients, Some(text))))
 }
 
 async fn list_keys(State(state): State<AppState>) -> ApiResult<Vec<PreAuthKey>> {
     let name_of = user_names(&state).await?;
-    let keys = state.tailnet.plugins().store.list_auth_keys().await?;
+    let store = &state.tailnet.plugins().store;
+    let keys = store.list_auth_keys().await?;
+    let clients = store.list_oauth_clients().await?;
     Ok(Json(
         keys.into_iter()
-            .map(|k| key_view(k, &name_of, None))
+            .map(|k| key_view(k, &name_of, &clients, None))
             .collect(),
     ))
 }
@@ -685,6 +742,65 @@ async fn delete_key(
     match state.tailnet.delete_auth_key(AuthKeyId(id)).await {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(no_such_key(id)),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+fn oauth_client_view(client: rustscale_types::OAuthClient, secret: Option<String>) -> OAuthClient {
+    OAuthClient {
+        id: client.id.0,
+        client_id: client.client_id,
+        secret,
+        scopes: client.scopes.into_iter().collect(),
+        tags: client.tags.into_iter().collect(),
+        description: client.description,
+        created_at: format_time(client.created_at),
+    }
+}
+
+async fn create_oauth_client(
+    State(state): State<AppState>,
+    Json(req): Json<CreateOAuthClient>,
+) -> ApiResult<OAuthClient> {
+    if let Some(tag) = req.tags.iter().find(|tag| !rustscale_core::is_tag(tag)) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("tag {tag:?} must look like tag:name"),
+        ));
+    }
+    let store = &state.tailnet.plugins().store;
+    let (secret, client) = crate::api::auth::create_client(
+        &**store,
+        req.scopes.into_iter().collect(),
+        req.tags.into_iter().collect(),
+        req.description,
+    )
+    .await?;
+    tracing::info!(client = %client.client_id, scopes = ?client.scopes, tags = ?client.tags, "OAuth client created");
+    Ok(Json(oauth_client_view(client, Some(secret))))
+}
+
+async fn list_oauth_clients(State(state): State<AppState>) -> ApiResult<Vec<OAuthClient>> {
+    let clients = state.tailnet.plugins().store.list_oauth_clients().await?;
+    Ok(Json(
+        clients
+            .into_iter()
+            .map(|client| oauth_client_view(client, None))
+            .collect(),
+    ))
+}
+
+async fn delete_oauth_client(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+) -> Result<StatusCode, ApiError> {
+    let id = rustscale_types::OAuthClientId(id);
+    match state.tailnet.delete_oauth_client(id).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no OAuth client with id {}", id.0),
+        )),
         Err(e) => Err(core_error(e)),
     }
 }
@@ -767,12 +883,17 @@ async fn list_nodes(
     let name_of = user_names(&state).await?;
     let nodes = state.tailnet.plugins().store.list_nodes().await?;
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
+    let without_ipv4 = state
+        .tailnet
+        .nodes_without_ipv4()
+        .await
+        .map_err(core_error)?;
     Ok(Json(
         nodes
             .into_iter()
             .map(|n| {
                 let user = name_of(n.user);
-                node_view(&state, &serving, n, user)
+                node_view(&state, &serving, &without_ipv4, n, user)
             })
             .filter(|n| filter.user.is_none() || n.user == filter.user)
             .collect(),
@@ -786,6 +907,7 @@ fn route_strings(routes: &[IpNet]) -> Vec<String> {
 fn node_view(
     state: &AppState,
     serving: &BTreeMap<NodeId, Vec<IpNet>>,
+    without_ipv4: &BTreeSet<NodeId>,
     n: rustscale_types::Node,
     user: Option<String>,
 ) -> Node {
@@ -796,6 +918,7 @@ fn node_view(
             .and_then(|version| version.split('-').next())
             .map(str::to_owned),
         client_updating: state.tailnet.client_updating(&n),
+        update_available: state.tailnet.update_available(&n),
         advertised_routes: route_strings(&n.advertised_routes()),
         approved_routes: route_strings(&n.approved_routes),
         serving_routes: serving
@@ -805,6 +928,7 @@ fn node_view(
         id: n.id.0,
         user,
         ipv4: n.ipv4.map(|a| a.to_string()),
+        ipv4_disabled: without_ipv4.contains(&n.id),
         ipv6: n.ipv6.map(|a| a.to_string()),
         tags: n.tags.into_iter().collect(),
         ephemeral: n.ephemeral,
@@ -839,7 +963,18 @@ async fn register_node(
         Ok((node, user)) => {
             let owner = state.tailnet.login_name(&user).await.map_err(core_error)?;
             let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-            Ok(Json(node_view(&state, &serving, node, Some(owner))))
+            let without_ipv4 = state
+                .tailnet
+                .nodes_without_ipv4()
+                .await
+                .map_err(core_error)?;
+            Ok(Json(node_view(
+                &state,
+                &serving,
+                &without_ipv4,
+                node,
+                Some(owner),
+            )))
         }
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
         Err(
@@ -877,7 +1012,12 @@ async fn changed_node(
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
     let owner = user_names(state).await?(node.user);
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-    Ok(Json(node_view(state, &serving, node, owner)))
+    let without_ipv4 = state
+        .tailnet
+        .nodes_without_ipv4()
+        .await
+        .map_err(core_error)?;
+    Ok(Json(node_view(state, &serving, &without_ipv4, node, owner)))
 }
 
 /// Name a node in MagicDNS, or hand its name back to the device. A name
@@ -943,7 +1083,14 @@ async fn approve_routes(
     };
     let owner = user_names(&state).await?(node.user);
     let serving = tailnet.serving_routes().await.map_err(core_error)?;
-    Ok(Json(node_view(&state, &serving, node, owner)))
+    let without_ipv4 = tailnet.nodes_without_ipv4().await.map_err(core_error)?;
+    Ok(Json(node_view(
+        &state,
+        &serving,
+        &without_ipv4,
+        node,
+        owner,
+    )))
 }
 
 /// Ask a node to update its Tailscale client. Answers with the node
@@ -967,7 +1114,14 @@ async fn update_client(
         ClientUpdate::Started => {
             let owner = user_names(&state).await?(node.user);
             let serving = tailnet.serving_routes().await.map_err(core_error)?;
-            return Ok(Json(node_view(&state, &serving, node, owner)));
+            let without_ipv4 = tailnet.nodes_without_ipv4().await.map_err(core_error)?;
+            return Ok(Json(node_view(
+                &state,
+                &serving,
+                &without_ipv4,
+                node,
+                owner,
+            )));
         }
         ClientUpdate::NotConnected => (
             StatusCode::CONFLICT,
@@ -1040,7 +1194,12 @@ async fn expire_node(
     let name_of = user_names(&state).await?;
     let user = name_of(node.user);
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-    Ok(Json(node_view(&state, &serving, node, user)))
+    let without_ipv4 = state
+        .tailnet
+        .nodes_without_ipv4()
+        .await
+        .map_err(core_error)?;
+    Ok(Json(node_view(&state, &serving, &without_ipv4, node, user)))
 }
 
 /// Bind the admin socket, replacing a stale one, with file mode `mode`:

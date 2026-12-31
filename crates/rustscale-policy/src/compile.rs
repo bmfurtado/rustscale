@@ -224,6 +224,31 @@ impl Policy {
         }
     }
 
+    /// Whether someone who holds the tags `held`, and is nobody else,
+    /// may give a device `tags`: each has to be one they hold or one
+    /// whose `tagOwners` entry lists a tag they hold, and each has to
+    /// be defined. That is how Tailscale judges an OAuth client.
+    pub fn check_tags_held(
+        &self,
+        held: &BTreeSet<String>,
+        tags: &BTreeSet<String>,
+    ) -> Result<(), TagsRefused> {
+        let gives = |tag: &String| {
+            self.tag_owners.get(tag).is_some_and(|owners| {
+                held.contains(tag)
+                    || owners
+                        .iter()
+                        .any(|owner| matches!(owner, Owner::Tag(by) if held.contains(by)))
+            })
+        };
+        let refused: Vec<String> = tags.iter().filter(|tag| !gives(tag)).cloned().collect();
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(TagsRefused::NotPermitted(refused))
+        }
+    }
+
     /// Whether `user` owns `tag`.
     ///
     /// A tag listed as an owner stands for the devices carrying it, not
@@ -2382,6 +2407,47 @@ mod tests {
         // Someone who is not a user of the tailnet owns nothing, not
         // even what every member owns.
         assert!(may_apply(&users, Some(9)).is_empty());
+    }
+
+    /// One who holds tags and is nobody else, such as an OAuth client
+    /// of the API, gives the tags it holds and the tags that name one
+    /// of them as an owner. It owns nothing the way a person does.
+    #[test]
+    fn a_holder_of_tags_hands_out_those_and_the_tags_they_own() {
+        let policy = Policy::parse(OWNERS).unwrap();
+        let gives = |held: &[&str]| -> Vec<String> {
+            let held = tags(held);
+            policy
+                .tag_owners
+                .keys()
+                .filter(|tag| policy.check_tags_held(&held, &tags(&[tag])).is_ok())
+                .map(|tag| tag.strip_prefix("tag:").unwrap().to_owned())
+                .collect()
+        };
+        assert!(gives(&[]).is_empty());
+        assert_eq!(gives(&["tag:ops"]), ["mixed", "ops", "via-ops"]);
+        // Owning is not passed on: what `tag:via-ops` would own is not
+        // given by a holder of `tag:ops`.
+        assert_eq!(gives(&["tag:via-ops"]), ["via-ops"]);
+        assert_eq!(gives(&["tag:alice", "tag:nobody"]), ["alice", "nobody"]);
+        // Not what every member owns, nor what tagged devices own.
+        assert_eq!(gives(&["tag:it"]), ["it"]);
+        // A tag the policy does not define is given by nobody, not even
+        // by one who holds it.
+        let undefined = tags(&["tag:undefined"]);
+        assert!(policy.check_tags_held(&undefined, &undefined).is_err());
+        // Every tag asked for has to pass.
+        let held = tags(&["tag:ops"]);
+        assert!(
+            policy
+                .check_tags_held(&held, &tags(&["tag:ops", "tag:via-ops"]))
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_tags_held(&held, &tags(&["tag:ops", "tag:alice"]))
+                .is_err()
+        );
     }
 
     #[test]

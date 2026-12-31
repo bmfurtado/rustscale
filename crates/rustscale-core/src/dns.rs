@@ -88,6 +88,13 @@ pub struct DnsConfig {
     /// publishing the DNS records that prove it holds them: its own
     /// full name, or none.
     pub cert_domains: Vec<String>,
+    /// Names an exit node does not look up for the clients using it:
+    /// each is a suffix starting with a dot. With MagicDNS, the base
+    /// domain, so that a device let through an exit node cannot ask it
+    /// for the addresses behind the tailnet's names. Reverse lookups of
+    /// tailnet addresses are left open on purpose, as Tailscale's
+    /// service and Headscale leave them.
+    pub exit_node_filtered: Vec<String>,
 }
 
 impl DnsConfig {
@@ -133,6 +140,13 @@ impl DnsConfig {
             routes,
             extra_records: extra_records.to_vec(),
             cert_domains: Vec::new(),
+            // Without MagicDNS the base domain may be a public one whose
+            // names clients rightly ask an exit node for.
+            exit_node_filtered: if magic_dns && !base_domain.is_empty() {
+                vec![format!(".{}", base_domain.to_lowercase())]
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -461,6 +475,7 @@ mod tests {
             routes: BTreeMap::from([("corp.example.com".to_owned(), resolver)]),
             extra_records: Vec::new(),
             cert_domains: Vec::new(),
+            exit_node_filtered: Vec::new(),
         }
         .asked_by_device(&details, Some(&attributes));
         let Resolver::Https(url) = &sent.resolvers[0] else {
