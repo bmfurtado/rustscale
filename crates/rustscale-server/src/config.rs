@@ -506,12 +506,51 @@ pub struct Logtail {
     pub enabled: bool,
 }
 
-/// Whether clients update themselves, where their user has not chosen.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// Client updates: whether clients update themselves where their user
+/// has not chosen, and whether the server learns which client is newest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoUpdate {
     #[serde(default)]
     pub enabled: bool,
+    /// Whether the server reads the list of newest Tailscale clients, to
+    /// tell which devices could be updated. Off, the server never calls
+    /// `client_versions_url` and no device is shown as out of date.
+    #[serde(default = "default_true")]
+    pub check_client_versions: bool,
+    /// Where that list is read: Tailscale's package server, or a copy
+    /// of its list kept elsewhere.
+    #[serde(default = "default_client_versions_url")]
+    pub client_versions_url: String,
+}
+
+/// Tailscale's list of its newest stable clients. Written here too, so
+/// that the configuration reads the same in a build that cannot fetch.
+pub const DEFAULT_CLIENT_VERSIONS_URL: &str = "https://pkgs.tailscale.com/stable/?mode=json";
+
+fn default_client_versions_url() -> String {
+    DEFAULT_CLIENT_VERSIONS_URL.to_owned()
+}
+
+impl Default for AutoUpdate {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            check_client_versions: true,
+            client_versions_url: default_client_versions_url(),
+        }
+    }
+}
+
+impl AutoUpdate {
+    fn validate(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "client-versions")]
+        if self.check_client_versions {
+            crate::client_versions::check_url(&self.client_versions_url)
+                .context("auto_update.client_versions_url")?;
+        }
+        Ok(())
+    }
 }
 
 /// Taildrop: nodes send files to the other nodes of their user.
@@ -1184,6 +1223,7 @@ impl Config {
         config.prefixes.validate()?;
         config.dns.validate(&config.server_url)?;
         config.derp.validate(&config.server_url)?;
+        config.auto_update.validate()?;
         config.web.validate()?;
         anyhow::ensure!(
             config.tls_cert_path.is_some() == config.tls_key_path.is_some(),
@@ -1573,6 +1613,22 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.auto_update.enabled);
+        // The newest clients are looked up unless the config says not to.
+        assert!(cfg.auto_update.check_client_versions);
+        assert_eq!(
+            cfg.auto_update.client_versions_url,
+            "https://pkgs.tailscale.com/stable/?mode=json"
+        );
+        let cfg = Config::from_toml(
+            "server_url = \"https://ts.example.com\"\n[auto_update]\n\
+             check_client_versions = false\nclient_versions_url = \"http://127.0.0.1:9/list\"",
+        )
+        .unwrap();
+        assert!(!cfg.auto_update.check_client_versions);
+        assert_eq!(
+            cfg.auto_update.client_versions_url,
+            "http://127.0.0.1:9/list"
+        );
     }
 
     #[test]
@@ -2167,6 +2223,16 @@ mod tests {
         for bad in ["\"\"", "\"localhost\"", "\":9090\"", "9090", "true"] {
             assert!(with(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Whether new devices wait for approval is a setting of the
+    /// tailnet, kept in the store. Headscale's key for it is refused, so
+    /// that nobody runs a server believing it makes devices wait.
+    #[test]
+    fn the_config_file_does_not_say_whether_new_devices_wait() {
+        let config = "server_url = \"https://rs.example.com\"\n[node]\ndevice_approval = true";
+        let refused = Config::from_toml(config).unwrap_err().to_string();
+        assert!(refused.contains("device_approval"), "{refused}");
     }
 
     #[test]

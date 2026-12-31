@@ -38,8 +38,8 @@ use tokio::time::Instant;
 
 use crate::AppState;
 use crate::login::{
-    account_of, begin_login, cookie, escape, failed, hash, is_token, message, page, random_token,
-    redirect, same, with_cookie,
+    HOW_TO_APPROVE_A_DEVICE, account_of, begin_login, cookie, escape, failed, hash, is_token,
+    message, page, random_token, redirect, same, with_cookie,
 };
 use crate::tailcfg::format_time;
 
@@ -413,12 +413,16 @@ pub(crate) async fn signed_in(state: &AppState, identity: Identity) -> Response 
     }
 }
 
-/// `GET /admin`: the console.
+/// `GET /admin`: the console. Clients also send people here whose device
+/// waits for approval, so it says how a device is approved.
 // TODO(#31): the console's pages; until then this says where one is.
 async fn console() -> Response {
-    let body = "<p>This is where administrators of this tailnet sign in. The console's pages \
-                are not part of this version yet.</p><p><a href=\"/admin/login\">Sign in</a></p>";
-    page(StatusCode::OK, "Admin console", body)
+    let body = format!(
+        "<p>This is where administrators of this tailnet sign in. The console's pages are not \
+         part of this version yet.</p><p><a href=\"/admin/login\">Sign in</a></p>\
+         <h2>Device approval</h2>{HOW_TO_APPROVE_A_DEVICE}"
+    );
+    page(StatusCode::OK, "Admin console", &body)
 }
 
 /// `GET /admin/login`: sign in at the identity provider, or say how to

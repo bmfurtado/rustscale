@@ -23,13 +23,16 @@ echo "== the example config is valid"
 docker run --rm -v "$root/config-example.toml:/etc/rustscale/config.toml:ro" "$image" configtest
 
 # Every path is left at its default, so this also checks that the image
-# provides them. No relay list is fetched: the test must not need the
-# internet.
+# provides them. No relay list and no list of newest clients is fetched:
+# the test must not need the internet.
 cat >"$work/config.toml" <<CONFIG
 server_url = "http://127.0.0.1:8080"
 
 [derp]
 urls = []
+
+[auto_update]
+check_client_versions = false
 CONFIG
 chmod 0644 "$work/config.toml"
 

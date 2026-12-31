@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, OAuthClientId,
-    ProviderIdentity, Role, User, UserId, UserProfile,
+    ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
 };
 
 use crate::{
@@ -33,6 +33,7 @@ pub fn new_node(user: UserId, byte: u8) -> NewNode {
         created_at: SystemTime::UNIX_EPOCH,
         key_expiry: None,
         approved_routes: Vec::new(),
+        approved: true,
     }
 }
 
@@ -48,6 +49,7 @@ pub fn new_key(user: UserId, prefix: &str) -> NewAuthKey {
         tags: BTreeSet::new(),
         created_at: SystemTime::UNIX_EPOCH,
         expires_at: None,
+        preapproved: false,
         description: String::new(),
     }
 }
@@ -373,6 +375,7 @@ pub async fn auth_keys_record_who_created_them(store: &dyn Store) {
         .await
         .unwrap();
     assert_eq!(by_admin.created_by, Actor::Admin);
+    assert!(!by_admin.preapproved);
     // Made by one user for another: the two are kept apart.
     let by_bob = store
         .create_auth_key(NewAuthKey {
@@ -404,6 +407,19 @@ pub async fn auth_keys_record_who_created_them(store: &dyn Store) {
         Err(PluginError::NotFound(_))
     ));
     assert_eq!(store.auth_key_by_prefix("ccc").await.unwrap(), None);
+    // A key that approves the devices joining with it says so when read back.
+    let approving = store
+        .create_auth_key(NewAuthKey {
+            preapproved: true,
+            ..new_key(alice.id, "ddd")
+        })
+        .await
+        .unwrap();
+    assert!(approving.preapproved);
+    assert_eq!(
+        store.auth_key_by_prefix("ddd").await.unwrap(),
+        Some(approving)
+    );
 }
 
 pub async fn names_shared_by_provider_users_are_ambiguous(store: &dyn Store) {
@@ -518,8 +534,10 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
             "::/0".parse().unwrap(),
             "fd00:1::/64".parse().unwrap(),
         ],
+        approved: false,
     };
     let node = store.create_node(full.clone()).await.unwrap();
+    assert!(!node.approved);
     assert_eq!(node.approved_routes, full.approved_routes);
     assert_eq!(node.disco_key, full.disco_key);
     assert_eq!(node.tags, full.tags);
@@ -575,6 +593,20 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
         store.update_node(named.clone()).await.unwrap();
         assert_eq!(store.get_node(named.id).await.unwrap(), Some(named.clone()));
         assert_eq!(store.list_nodes().await.unwrap(), vec![named.clone()]);
+    }
+
+    // So is a device being approved, and that being taken back.
+    for approved in [true, false] {
+        named.approved = approved;
+        store.update_node(named.clone()).await.unwrap();
+        assert_eq!(store.get_node(named.id).await.unwrap(), Some(named.clone()));
+        assert_eq!(
+            store
+                .nodes_by_machine_key(&named.machine_key)
+                .await
+                .unwrap(),
+            vec![named.clone()]
+        );
     }
 }
 
@@ -1570,6 +1602,47 @@ pub async fn policy_version_counts_every_change(store: &dyn Store) {
     store.create_user("alice").await.unwrap();
     store.bump_generation().await.unwrap();
     assert_eq!(store.policy_version().await.unwrap(), 4);
+}
+
+/// The tailnet has the default settings until some are set, the last
+/// ones set are the ones read, and a transaction that is dropped sets
+/// none.
+pub async fn tailnet_settings_are_kept(store: &dyn Store) {
+    assert_eq!(
+        store.tailnet_settings().await.unwrap(),
+        TailnetSettings::default()
+    );
+    let waiting = TailnetSettings {
+        device_approval: true,
+    };
+    store.set_tailnet_settings(&waiting).await.unwrap();
+    assert_eq!(store.tailnet_settings().await.unwrap(), waiting);
+    store.set_tailnet_settings(&waiting).await.unwrap();
+    assert_eq!(store.tailnet_settings().await.unwrap(), waiting);
+
+    let tx = store.begin().await.unwrap();
+    tx.set_tailnet_settings(&TailnetSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        tx.tailnet_settings().await.unwrap(),
+        TailnetSettings::default()
+    );
+    drop(tx);
+    assert_eq!(store.tailnet_settings().await.unwrap(), waiting);
+
+    let tx = store.begin().await.unwrap();
+    tx.set_tailnet_settings(&TailnetSettings::default())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        store.tailnet_settings().await.unwrap(),
+        TailnetSettings::default()
+    );
+    // Nothing else moves with them.
+    assert_eq!(store.generation().await.unwrap(), 0);
+    assert_eq!(store.policy_version().await.unwrap(), 0);
 }
 
 /// The generation starts at 0 and moves only when asked to.

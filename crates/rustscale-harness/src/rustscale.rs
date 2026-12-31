@@ -30,6 +30,8 @@ pub struct RustscaleProcess {
     config_path: PathBuf,
     socket: PathBuf,
     port: u16,
+    /// The URL clients are told to reach the server at.
+    url: String,
     /// The root certificate clients must trust, when serving HTTPS.
     ca_file: Option<PathBuf>,
     log: Arc<Mutex<String>>,
@@ -48,21 +50,37 @@ impl RustscaleProcess {
     /// [`free_port`], for when something else has to know the server's
     /// URL before it starts (an identity provider's redirect URI).
     pub fn start_on(bin: &Path, port: u16, extra_config: &str) -> anyhow::Result<Self> {
-        Self::start_inner(bin, port, extra_config, false)
+        Self::start_inner(bin, port, extra_config, false, None)
+    }
+
+    /// Like [`start`](Self::start), telling clients to reach the server
+    /// at `host`, an address or name of this machine, for clients that
+    /// do not know `host.docker.internal`: pods of a cluster.
+    pub fn start_at(bin: &Path, host: &str, extra_config: &str) -> anyhow::Result<Self> {
+        Self::start_inner(bin, free_port()?, extra_config, false, Some(host))
     }
 
     /// Like [`start`](Self::start), serving HTTPS itself with a certificate
     /// for `host.docker.internal` from a certificate authority made for
     /// this server. Clients have to trust [`ca_file`](Self::ca_file).
     pub fn start_with_tls(bin: &Path, extra_config: &str) -> anyhow::Result<Self> {
-        Self::start_inner(bin, free_port()?, extra_config, true)
+        Self::start_inner(bin, free_port()?, extra_config, true, None)
     }
 
-    fn start_inner(bin: &Path, port: u16, extra_config: &str, tls: bool) -> anyhow::Result<Self> {
+    fn start_inner(
+        bin: &Path,
+        port: u16,
+        extra_config: &str,
+        tls: bool,
+        host: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let config_dir = tempfile::tempdir()?;
         let config_path = config_dir.path().join("config.toml");
         let socket = config_dir.path().join("admin.sock");
-        let mut url = server_url(port);
+        let mut url = match host {
+            Some(host) => format!("http://{host}:{port}"),
+            None => server_url(port),
+        };
         let mut tls_config = String::new();
         let mut ca_file = None;
         if tls {
@@ -80,6 +98,7 @@ impl RustscaleProcess {
             );
             ca_file = Some(path("ca.pem"));
         }
+        let extra_config = without_client_version_lookup(extra_config);
         std::fs::write(
             &config_path,
             format!(
@@ -105,6 +124,7 @@ impl RustscaleProcess {
             config_path,
             socket,
             port,
+            url,
             ca_file,
             log,
             _config_dir: config_dir,
@@ -147,10 +167,7 @@ impl RustscaleProcess {
 
     /// URL for clients inside containers.
     pub fn login_server(&self) -> String {
-        match self.ca_file {
-            Some(_) => format!("https://host.docker.internal:{}", self.port),
-            None => server_url(self.port),
-        }
+        self.url.clone()
     }
 
     /// The root certificate (PEM file) of a server started with
@@ -375,4 +392,56 @@ pub fn http_get(port: u16, path: &str) -> anyhow::Result<(u16, String)> {
         .and_then(|code| code.parse().ok())
         .with_context(|| format!("no status code in {head:?}"))?;
     Ok((status, body.to_owned()))
+}
+
+/// `extra_config` with `[auto_update] check_client_versions = false`, unless
+/// it sets that key itself: no test server asks Tailscale which clients are
+/// newest, and only a test that says where to ask has its server ask at all.
+fn without_client_version_lookup(extra_config: &str) -> String {
+    const OFF: &str = "check_client_versions = false";
+    if extra_config.contains("check_client_versions") {
+        return extra_config.to_owned();
+    }
+    if !extra_config.lines().any(|l| l.trim() == "[auto_update]") {
+        return format!("{extra_config}\n[auto_update]\n{OFF}\n");
+    }
+    // The key goes into the table the test wrote: a second table of the
+    // same name is not valid TOML.
+    extra_config
+        .lines()
+        .map(|line| match line.trim() == "[auto_update]" {
+            true => format!("{line}\n{OFF}\n"),
+            false => format!("{line}\n"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod client_version_lookup_tests {
+    use super::without_client_version_lookup as off;
+
+    #[test]
+    fn a_test_server_asks_for_newer_clients_only_when_its_config_says_so() {
+        let lookup = |config: &str| {
+            let table: toml::Table = off(config).parse().expect("valid TOML");
+            table["auto_update"]["check_client_versions"].as_bool()
+        };
+        assert_eq!(lookup(""), Some(false));
+        assert_eq!(lookup("[derp]\nregion_id = 900"), Some(false));
+        // A table written for another setting keeps it and gains the key.
+        let other = "[auto_update]\nenabled = true\n[derp]\nregion_id = 900";
+        assert_eq!(lookup(other), Some(false));
+        let table: toml::Table = off(other).parse().unwrap();
+        assert_eq!(table["auto_update"]["enabled"].as_bool(), Some(true));
+        assert_eq!(table["derp"]["region_id"].as_integer(), Some(900));
+        // Only naming the key leaves the choice to the test.
+        assert_eq!(
+            lookup("[auto_update]\ncheck_client_versions = true"),
+            Some(true)
+        );
+        assert_eq!(
+            lookup("[auto_update]\ncheck_client_versions = false"),
+            Some(false)
+        );
+    }
 }

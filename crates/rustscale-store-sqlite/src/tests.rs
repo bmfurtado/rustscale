@@ -139,6 +139,11 @@ async fn policy_version_counts_every_change() {
 }
 
 #[tokio::test]
+async fn tailnet_settings_are_kept() {
+    suite::tailnet_settings_are_kept(&store()).await;
+}
+
+#[tokio::test]
 async fn generation_only_goes_up() {
     suite::generation_only_goes_up(&store()).await;
 }

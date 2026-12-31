@@ -517,7 +517,17 @@ async fn turned_off_the_console_serves_nothing_and_makes_no_links() {
         state,
     };
     off.local_user("erin", Role::Admin).await;
-    for path in ["/admin", "/admin/login", "/admin/api/session"] {
+    // Clients still send people whose device waits for approval to
+    // `/admin`, which then is about that alone.
+    let page = off.get("/admin", "").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.contains("rustscale nodes approve"),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("/admin/login"), "{}", page.body);
+    for path in ["/admin/login", "/admin/api/session"] {
         assert_eq!(
             off.get(path, "").await.status,
             StatusCode::NOT_FOUND,

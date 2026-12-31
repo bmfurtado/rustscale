@@ -6,6 +6,7 @@
 //! a generation counter that map streams subscribe to.
 
 mod c2n;
+mod client_versions;
 pub mod dns;
 mod health;
 mod ipalloc;
@@ -38,6 +39,7 @@ pub use c2n::{
     ANSWER_PATH as C2N_ANSWER_PATH, ClientUpdate, MAX_ANSWER_BYTES as MAX_C2N_ANSWER_BYTES,
     UPDATE_WINDOW as CLIENT_UPDATE_WINDOW, clean_client_text, client_version,
 };
+pub use client_versions::NewestClients;
 pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
@@ -272,8 +274,9 @@ async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
 /// Tailscale's fast user switching, and at most one tagged node, which
 /// belongs to its tags whoever put it there. `by_login` says the grant
 /// comes from a user logging in, whose tags, if any, are ones the client
-/// asked for; otherwise it comes from a credential such as a pre-auth
-/// key, which an administrator made for that purpose:
+/// asked for, or from a user's credential without tags beside which the
+/// client asked for them; otherwise it comes from a credential such as
+/// a pre-auth key, which an administrator made for that purpose:
 ///
 /// - A login never touches another user's node. Without tags it renews
 ///   that user's node; failing that it takes back the tagged node, if
@@ -406,6 +409,8 @@ struct Inner {
     pings: ping::Streams,
     /// Requests to clients that wait for an answer; see [`c2n`].
     c2n: c2n::Requests,
+    /// The newest Tailscale clients, once the server has been told.
+    newest_clients: std::sync::RwLock<Option<NewestClients>>,
     /// Which node serves each subnet route; see [`routes::elect`]. Kept
     /// so that a route stays with the node serving it for as long as
     /// that node can.
@@ -454,6 +459,7 @@ impl Tailnet {
                 connections: Mutex::new(HashMap::new()),
                 pings: ping::Streams::default(),
                 c2n: c2n::Requests::default(),
+                newest_clients: std::sync::RwLock::new(None),
                 primaries: Mutex::new(BTreeMap::new()),
                 health: Mutex::new(health::Health::default()),
                 inactive: Mutex::new(Inactive::default()),
@@ -709,22 +715,6 @@ impl Tailnet {
             }
             Some(AuthDecision::NotHandled) | None => return Ok(Registered::NeedsLogin),
         };
-        // A credential says which tags its nodes get. A client that
-        // asks for some of those same tags beside it asks for nothing
-        // new, and gets what the credential gives. One that asks for
-        // any other tag is refused.
-        // TODO(#109): let tags the credential's own tags or user own
-        // replace the credential's, as Tailscale does.
-        let requested = pending::requested_tags(input.hostinfo.as_ref());
-        let beyond: BTreeSet<String> = requested.tags.difference(&grant.tags).cloned().collect();
-        if requested.cut || !beyond.is_empty() {
-            let refused_tags = if beyond.is_empty() {
-                &requested.tags
-            } else {
-                &beyond
-            };
-            return refused(invalid_reason(tags_not_permitted(refused_tags)));
-        }
         // The policy, or the standing of whoever the tags come from, may
         // have changed since the credential was issued. Refusing here
         // undoes what the provider wrote: a single-use key is not used up.
@@ -733,6 +723,34 @@ impl Tailnet {
             Ok(()) => {}
             Err(PluginError::Invalid(reason)) => return refused(reason),
             Err(e) => return Err(e.into()),
+        }
+        // A credential says which tags its nodes get. A client that
+        // asks for some of those same tags beside it asks for nothing
+        // new, and gets what the credential gives. One that asks for
+        // any other tag gets the tags it asked for in place of the
+        // credential's, where the credential may give every one of
+        // them, and is refused otherwise.
+        let mut grant = grant;
+        let requested = pending::requested_tags(input.hostinfo.as_ref());
+        if requested.cut {
+            return refused(invalid_reason(tags_not_permitted(&requested.tags)));
+        }
+        // Tags a user's credential gives because the client asked are
+        // that user's choice, as at a login, and reach no further on
+        // the machine than a login would.
+        let mut as_login = false;
+        if !requested.tags.is_subset(&grant.tags) {
+            match self
+                .tags_in_place_of(ctx, state, &grant, &requested.tags)
+                .await
+            {
+                Ok(()) => {
+                    as_login = grant.tags.is_empty();
+                    grant.tags = requested.tags;
+                }
+                Err(CoreError::Plugin(PluginError::Invalid(reason))) => return refused(reason),
+                Err(e) => return Err(e),
+            }
         }
 
         let admitted = self
@@ -744,14 +762,18 @@ impl Tailnet {
                 &input.hostname,
                 input.hostinfo.clone(),
                 grant,
-                false,
+                as_login,
                 None,
             )
             .await;
         let node = match admitted {
             Ok(node) => node,
             // For the user to see and act on, like a refused credential.
-            Err(e @ (CoreError::NodeKeyInUse | CoreError::AmbiguousMachine)) => {
+            Err(
+                e @ (CoreError::NodeKeyInUse
+                | CoreError::AmbiguousMachine
+                | CoreError::MachineTaggedByAnother),
+            ) => {
                 return refused(e.to_string());
             }
             Err(e) => return Err(e),
@@ -816,6 +838,9 @@ impl Tailnet {
                 .ok_or(CoreError::NoSuchRegistration)?;
             let done = waiting.insert(done);
             self.follow_stored_policy(&ctx, state).await?;
+            // An administrator who assigns a device to a user has looked
+            // at it: that is the approval. A login is not.
+            let by_administrator = matches!(approval, Approval::Admin(_));
             let (user, key_expiry) = match approval {
                 Approval::Login(identity) => {
                     let user = state.upsert_provider_user(identity.profile).await?;
@@ -847,6 +872,7 @@ impl Tailnet {
                 .await?;
             let grant = Grant {
                 tags,
+                approves_device: by_administrator,
                 ..Grant::user(user)
             };
             let node = self
@@ -939,6 +965,52 @@ impl Tailnet {
         Ok(requested)
     }
 
+    /// Whether a client that registers with a credential may have the
+    /// tags it asked for, `requested`, in place of the tags the
+    /// credential gives. As on Tailscale: a credential that gives tags
+    /// may give those and the tags the policy lets one of them own; one
+    /// that gives none may give the tags its user owns, and that the
+    /// user who made it owns if that is someone else. A tag it may not
+    /// give refuses the whole request with [`PluginError::Invalid`].
+    /// `store` is the caller's transaction.
+    async fn tags_in_place_of(
+        &self,
+        ctx: &Ctx,
+        store: &dyn Store,
+        grant: &Grant,
+        requested: &BTreeSet<String>,
+    ) -> CoreResult<()> {
+        // As for a login: without a policy nobody owns a tag, and a
+        // credential gives only its own.
+        let beyond = || tags_not_permitted(requested.difference(&grant.tags));
+        let Some(engine) = self.plugins.policy.as_deref() else {
+            return Err(beyond().into());
+        };
+        if store.policy().await?.is_none() {
+            return Err(beyond().into());
+        }
+        if !grant.tags.is_empty() {
+            let users = store.list_users().await?;
+            engine.check_tags(ctx, &users, TagGiver::Holding(&grant.tags), requested)?;
+            return Ok(());
+        }
+        match grant.user {
+            Some(user) => {
+                let asked = StateCtx::new(ctx, store, Some(engine));
+                asked.check_tags(Actor::User(user), requested).await?;
+                // A key made by one user for another gives nothing its
+                // maker could not give.
+                if let Actor::User(maker) = grant.tags_by
+                    && maker != user
+                {
+                    asked.check_tags(Actor::User(maker), requested).await?;
+                }
+                Ok(())
+            }
+            None => Err(beyond().into()),
+        }
+    }
+
     /// Tell everyone about a node just admitted.
     fn announce(&self, node: &Node) {
         tracing::info!(node = node.id.0, name = %node.given_name, "node registered");
@@ -973,6 +1045,29 @@ impl Tailnet {
         }
         let on_machine = store.nodes_by_machine_key(&machine_key).await?;
         let existing = node_for_grant(&on_machine, &grant, by_login)?.cloned();
+        // Approval is the device's, not the node's. A grant that
+        // approves the device does so for every node it has. Without
+        // one, a device that has nodes keeps the decision made for it,
+        // and a new device waits where new devices are to be approved.
+        let approved = if grant.approves_device {
+            let renewed = existing.as_ref().map(|node| node.id);
+            let others = on_machine.iter().filter(|node| Some(node.id) != renewed);
+            for mut sibling in others.filter(|node| !node.approved).cloned() {
+                sibling.approved = true;
+                // What it advertised while it waited is judged now.
+                self.approve_by_policy(ctx, store, &mut sibling).await?;
+                store.update_node(sibling).await?;
+            }
+            true
+        } else {
+            match on_machine.first() {
+                Some(known) => known.approved,
+                // Read with the registration, so that a device that
+                // registers as the setting is switched on is not let in
+                // by what the setting was a moment before.
+                None => !store.tailnet_settings().await?.device_approval,
+            }
+        };
         // A node key names one node. Checked here, in the transaction: a
         // waiting registration can change its node key until the moment
         // it is completed. The key may be the one the node already has,
@@ -1011,6 +1106,7 @@ impl Tailnet {
                     node.hostinfo = hostinfo;
                 }
                 node.key_expiry = key_expiry;
+                node.approved = approved;
                 store.update_node(node.clone()).await?;
                 node
             }
@@ -1043,6 +1139,7 @@ impl Tailnet {
                         created_at: ctx.now(),
                         key_expiry,
                         approved_routes: Vec::new(),
+                        approved,
                     })
                     .await?
             }
@@ -1129,6 +1226,93 @@ impl Tailnet {
         tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expiry set");
         self.notify_changed();
         Ok(Some(node))
+    }
+
+    /// Approve the device `node` runs on, or take its approval back.
+    /// The decision is the device's: every node of the machine takes it,
+    /// whoever they belong to. A device that is not approved stays
+    /// registered and may stay connected, but is told about nobody, and
+    /// nobody about it, until it is approved; no new login is needed
+    /// then. Returns the node as it now is, or `None` if there is no
+    /// such node.
+    ///
+    /// This holds whether or not new devices wait for approval
+    /// ([`Tailnet::device_approval`]): that setting only says what
+    /// happens to a device when it first registers.
+    pub async fn set_node_approval(
+        &self,
+        node: NodeId,
+        approved: bool,
+    ) -> CoreResult<Option<Node>> {
+        let ctx = self.ctx();
+        let found = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(node).await? else {
+                return Ok(None);
+            };
+            self.follow_stored_policy(&ctx, &*tx).await?;
+            let mut changed = Vec::new();
+            for mut sibling in tx.nodes_by_machine_key(&node.machine_key).await? {
+                if sibling.approved != approved {
+                    sibling.approved = approved;
+                    // The routes it advertised while it waited are
+                    // judged by the policy now that it is let in.
+                    self.approve_by_policy(&ctx, &*tx, &mut sibling).await?;
+                    changed.push(sibling.id);
+                    if sibling.id == node.id {
+                        node = sibling.clone();
+                    }
+                    tx.update_node(sibling).await?;
+                }
+            }
+            Ok(Some((tx, node, changed)))
+        })
+        .await?;
+        let Some((tx, node, changed)) = found else {
+            return Ok(None);
+        };
+        if changed.is_empty() {
+            return Ok(Some(node));
+        }
+        commit_change(tx).await?;
+        tracing::info!(node = node.id.0, nodes = ?changed, approved, "device approval changed");
+        self.notify_changed();
+        Ok(Some(node))
+    }
+
+    /// Whether a device that registers for the first time waits for an
+    /// administrator's approval before it is part of the tailnet (see
+    /// [`Node::approved`]).
+    pub async fn device_approval(&self) -> CoreResult<bool> {
+        within(&self.ctx(), async {
+            Ok(self.store().tailnet_settings().await?.device_approval)
+        })
+        .await
+    }
+
+    /// Say whether new devices wait for approval from now on. It is kept
+    /// in the store and holds across restarts. No device that is already
+    /// registered changes: the ones that wait keep waiting when it is
+    /// switched off, and the ones let in stay in when it is switched on.
+    /// Returns whether the setting changed.
+    pub async fn set_device_approval(&self, waits: bool) -> CoreResult<bool> {
+        let changed = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let mut settings = tx.tailnet_settings().await?;
+            if settings.device_approval == waits {
+                return Ok(false);
+            }
+            settings.device_approval = waits;
+            tx.set_tailnet_settings(&settings).await?;
+            // Nothing a client is told changes, so the generation stays.
+            tx.commit().await?;
+            Ok(true)
+        })
+        .await?;
+        if changed {
+            tracing::info!(waits, "device approval setting changed");
+        }
+        Ok(changed)
     }
 
     /// Create a local user, described by `profile`. A new user can change
@@ -1424,6 +1608,11 @@ impl Tailnet {
     /// transaction, which has followed the stored policy. An approval
     /// is only ever added here: one the policy no longer gives stays
     /// until an administrator withdraws it.
+    ///
+    /// Nothing is approved for a node whose device waits for approval,
+    /// and the policy is not shown the waiting ones: they are not part
+    /// of the tailnet. What such a node advertises is judged when its
+    /// device is approved.
     async fn approve_by_policy(
         &self,
         ctx: &Ctx,
@@ -1433,6 +1622,9 @@ impl Tailnet {
         let Some(engine) = &self.plugins.policy else {
             return Ok(false);
         };
+        if !node.approved {
+            return Ok(false);
+        }
         let advertised = node.advertised_routes();
         if advertised
             .iter()
@@ -1442,6 +1634,7 @@ impl Tailnet {
         }
         let users = state.list_users().await?;
         let mut nodes = state.list_nodes().await?;
+        nodes.retain(|n| n.approved);
         match nodes.iter_mut().find(|n| n.id == node.id) {
             Some(stored) => *stored = node.clone(),
             None => nodes.push(node.clone()),
@@ -1801,6 +1994,25 @@ impl Tailnet {
         }
     }
 
+    /// Tell the tailnet which Tailscale clients are the newest, for
+    /// [`update_available`](Self::update_available). Kept in memory.
+    pub fn set_newest_clients(&self, newest: NewestClients) {
+        let slot = self.inner.newest_clients.write();
+        *slot.unwrap_or_else(|e| e.into_inner()) = Some(newest);
+    }
+
+    /// Whether a newer Tailscale client exists than the one `node`
+    /// reports. False whenever that is not known: the tailnet was not
+    /// told which clients are newest, the node reports no version, or
+    /// nobody lists a client for its kind of device, as for phones.
+    pub fn update_available(&self, node: &Node) -> bool {
+        let newest = self.inner.newest_clients.read();
+        let newest = newest.unwrap_or_else(|e| e.into_inner());
+        newest
+            .as_ref()
+            .is_some_and(|newest| newest.newer_than(node))
+    }
+
     /// Send a connected node a request to call the server back. It goes
     /// out on every map stream the node has open, at once and in a map
     /// response of its own. Returns false, and sends nothing later, when
@@ -2092,17 +2304,57 @@ impl Tailnet {
         Ok(true)
     }
 
-    /// The DERP map sent to clients, merged from all configured sources.
+    /// The DERP map sent to clients: the configured sources merged, as
+    /// the policy in force changes them.
     pub async fn derp_map(&self) -> PluginResult<DerpMap> {
         self.derp_map_in(&self.ctx()).await
     }
 
     pub(crate) async fn derp_map_in(&self, ctx: &Ctx) -> PluginResult<DerpMap> {
+        let configured = self.configured_derp_map_in(ctx).await?;
+        // The policy has the last word: it can add relays of the
+        // tailnet's own and take configured ones out.
+        match &self.plugins.policy {
+            Some(engine) => engine.derp_map(ctx, configured),
+            None => Ok(configured),
+        }
+    }
+
+    /// The relays of the server's sources, before the policy changes
+    /// them.
+    pub async fn configured_derp_map(&self) -> PluginResult<DerpMap> {
+        self.configured_derp_map_in(&self.ctx()).await
+    }
+
+    async fn configured_derp_map_in(&self, ctx: &Ctx) -> PluginResult<DerpMap> {
         let mut maps = Vec::with_capacity(self.plugins.derp.len());
         for source in &self.plugins.derp {
             maps.push(source.derp_map(ctx).await?);
         }
         Ok(DerpMap::merge(maps))
+    }
+
+    /// Says so in the log when the policy in force takes every
+    /// configured relay away and adds none. Clients do not finish
+    /// connecting without a relay, and nothing else would tell the
+    /// administrator why. Returns whether that is the case.
+    pub async fn warn_if_policy_leaves_no_relays(&self) -> bool {
+        let ctx = self.ctx();
+        let (Ok(configured), Ok(sent)) = (
+            self.configured_derp_map_in(&ctx).await,
+            self.derp_map_in(&ctx).await,
+        ) else {
+            return false;
+        };
+        let none_left = sent.regions.is_empty() && !configured.regions.is_empty();
+        if none_left {
+            tracing::warn!(
+                configured = configured.regions.len(),
+                "the policy's derpMap removes every DERP relay this server is configured \
+                 with: clients need one to finish connecting"
+            );
+        }
+        none_left
     }
 
     fn policy_engine(&self) -> PluginResult<&dyn PolicyEngine> {
@@ -2250,6 +2502,7 @@ impl Tailnet {
         if let Err(e) = self.approve_all_by_policy().await {
             tracing::warn!(error = %e, "approving routes under the new policy");
         }
+        self.warn_if_policy_leaves_no_relays().await;
         self.notify_changed();
         tracing::info!(bytes = text.len(), version, "policy replaced");
         Ok(())
@@ -2287,9 +2540,12 @@ impl Tailnet {
             node.approved_routes
                 .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
         }
+        // A device that waits for approval is not part of the tailnet.
+        let (nodes, waiting) = nodes.into_iter().partition(|node| node.approved);
         let snapshot = Arc::new(Snapshot {
             generation: tx.generation().await?,
             nodes,
+            waiting,
             users: tx.list_users().await?,
         });
         drop(tx);
@@ -2309,7 +2565,12 @@ impl Tailnet {
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) generation: u64,
+    /// The nodes that are part of the tailnet: what peers, routes and
+    /// the policy are worked out from.
     pub(crate) nodes: Vec<Node>,
+    /// The nodes of devices that wait for approval. Nothing is worked
+    /// out from them: each is told only about itself.
+    pub(crate) waiting: Vec<Node>,
     pub(crate) users: Vec<User>,
 }
 

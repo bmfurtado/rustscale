@@ -160,10 +160,48 @@ pub struct Node {
     /// was asked for and has not yet reported another version.
     #[serde(default)]
     pub client_updating: bool,
+    /// Whether a newer Tailscale client exists for the device than the
+    /// one it reports. False also when the server does not know: it has
+    /// not read the list of newest clients, or the list has none for
+    /// this kind of device.
+    #[serde(default)]
+    pub update_available: bool,
     /// The node shares a subnet with another router and did not answer
     /// the server's last probe: it serves no subnet until it answers.
     #[serde(default)]
     pub unresponsive: bool,
+    /// Whether the device is part of the tailnet. One that is not waits
+    /// for `nodes approve`.
+    #[serde(default = "yes")]
+    pub approved: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Whether the device a node runs on is to be approved, for
+/// `/v1/nodes/{id}/approval`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveNode {
+    pub approved: bool,
+}
+
+/// The tailnet's settings, as `/v1/settings` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// Whether a new device waits for an administrator's approval.
+    pub device_approval: bool,
+}
+
+/// The settings to change, for `/v1/settings`. One left out stays as it
+/// is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_approval: Option<bool>,
 }
 
 /// The routes a node is to be approved for, replacing the ones it has.
@@ -213,6 +251,9 @@ pub struct CreatePreAuthKey {
     /// `None` makes it the administrator's own key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    /// A device that joins with the key does not wait for approval.
+    #[serde(default)]
+    pub preapproved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +277,9 @@ pub struct PreAuthKey {
     pub tags: Vec<String>,
     pub created_at: String,
     pub expires_at: Option<String>,
+    /// A device that joins with the key does not wait for approval.
+    #[serde(default)]
+    pub preapproved: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -393,6 +437,8 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/{id}", delete(delete_node))
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
+        .route("/v1/nodes/{id}/approval", put(approve_node))
+        .route("/v1/settings", get(settings).put(change_settings))
         .route("/v1/nodes/{id}/update-client", post(update_client))
         .route("/v1/ssh/checks", get(list_ssh_checks))
         .route("/v1/ssh/checks/{id}/approve", post(approve_ssh_check))
@@ -713,6 +759,7 @@ fn key_view(
         tags: key.tags.into_iter().collect(),
         created_at: format_time(key.created_at),
         expires_at: key.expires_at.map(format_time),
+        preapproved: key.preapproved,
     }
 }
 
@@ -790,6 +837,7 @@ async fn create_key(
         ephemeral: req.ephemeral,
         tags,
         expires_at,
+        preapproved: req.preapproved,
     };
     let store = &state.tailnet.plugins().store;
     let (text, key) = rustscale_auth_preauth::create_key(&**store, user, created_by, opts).await?;
@@ -970,6 +1018,8 @@ async fn deny_ssh_check(
 struct NodeFilter {
     /// Only the nodes of the user listings show under this name.
     user: Option<String>,
+    /// Only the nodes of approved devices, or only those of waiting ones.
+    approved: Option<bool>,
 }
 
 async fn list_nodes(
@@ -992,6 +1042,11 @@ async fn list_nodes(
                 node_view(&state, &serving, &without_ipv4, n, user)
             })
             .filter(|n| filter.user.is_none() || n.user == filter.user)
+            .filter(|n| {
+                filter
+                    .approved
+                    .is_none_or(|approved| n.approved == approved)
+            })
             .collect(),
     ))
 }
@@ -1014,6 +1069,7 @@ fn node_view(
             .and_then(|version| version.split('-').next())
             .map(str::to_owned),
         client_updating: state.tailnet.client_updating(&n),
+        update_available: state.tailnet.update_available(&n),
         advertised_routes: route_strings(&n.advertised_routes()),
         approved_routes: route_strings(&n.approved_routes),
         serving_routes: serving
@@ -1035,6 +1091,7 @@ fn node_view(
         name: n.given_name,
         name_chosen: n.name_chosen,
         hostname: n.hostname,
+        approved: n.approved,
     }
 }
 
@@ -1138,6 +1195,42 @@ async fn tag_node(
     let tags = req.tags.into_iter().collect();
     let result = state.tailnet.set_node_tags(NodeId(id), tags).await;
     changed_node(&state, id, result).await
+}
+
+/// Approve the device a node runs on, or take its approval back.
+async fn approve_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<ApproveNode>,
+) -> ApiResult<Node> {
+    let result = state
+        .tailnet
+        .set_node_approval(NodeId(id), req.approved)
+        .await;
+    changed_node(&state, id, result).await
+}
+
+/// The tailnet's settings.
+async fn settings(State(state): State<AppState>) -> ApiResult<Settings> {
+    Ok(Json(Settings {
+        device_approval: state.tailnet.device_approval().await.map_err(core_error)?,
+    }))
+}
+
+/// Change the tailnet's settings, and answer with all of them as they
+/// now are. They take effect at once and are kept across restarts.
+async fn change_settings(
+    State(state): State<AppState>,
+    Json(req): Json<ChangeSettings>,
+) -> ApiResult<Settings> {
+    if let Some(waits) = req.device_approval {
+        state
+            .tailnet
+            .set_device_approval(waits)
+            .await
+            .map_err(core_error)?;
+    }
+    settings(State(state)).await
 }
 
 /// Give nodes that lack an address one.

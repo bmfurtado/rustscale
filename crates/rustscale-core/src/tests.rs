@@ -164,6 +164,7 @@ async fn a_tagged_node_needs_no_user() {
         tags: tags.clone(),
         tags_by: Actor::Admin,
         ephemeral: false,
+        approves_device: false,
     };
     let mut plugins = Plugins::with_store(store);
     plugins.auth = vec![
@@ -803,14 +804,14 @@ async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() 
     assert!(store.list_nodes().await.unwrap().is_empty());
     assert_eq!(store.generation().await.unwrap(), generation);
 
-    // Beside a credential the client's own choice of tags is refused:
-    // a key says which tags its nodes get.
+    // Beside a key of that user the same tag is refused in the same
+    // words.
     net.set_policy("open").await.unwrap();
     let outcome = net
-        .register(asking_for(&["tag:server"], 1, 1, Some("good")))
+        .register(asking_for(&["tag:notyours"], 1, 1, Some("good")))
         .await
         .unwrap();
-    assert_eq!(refusal(outcome), words);
+    assert_eq!(refusal(outcome), not_yours);
     assert!(store.list_nodes().await.unwrap().is_empty());
 
     // Without a policy engine nobody owns any tag.
@@ -978,8 +979,9 @@ async fn asking_for_tags_a_key_already_gives_changes_nothing() {
         ["tag:db".to_owned(), "tag:server".to_owned()].into()
     );
 
-    // Any tag beyond them refuses the registration and names that tag,
-    // though the policy would let a user give it.
+    // A tag beyond them that the key's tags do not own refuses the
+    // registration and names that tag, though the policy would let the
+    // key's user give it.
     let outcome = net
         .register(asking_for(&["tag:server", "tag:web"], 2, 2, Some("tagged")))
         .await
@@ -989,6 +991,159 @@ async fn asking_for_tags_a_key_already_gives_changes_nothing() {
         "requested tags [tag:web] are invalid or not permitted"
     );
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tags_a_key_may_give_replace_the_keys_own_when_asked_for() {
+    let store = Arc::new(MemoryStore::new());
+    let ops = store.create_user("ops").await.unwrap().id;
+    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "tagged",
+        grant: Grant {
+            tags: ["tag:ci".to_owned()].into(),
+            ..Grant::user(ops)
+        },
+    }));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "plain",
+        grant: Grant::user(ops),
+    }));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "nobody",
+        grant: Grant {
+            user: None,
+            tags: ["tag:ci".to_owned()].into(),
+            tags_by: Actor::Admin,
+            ephemeral: false,
+            approves_device: false,
+        },
+    }));
+    // A key for `ops` made by another user.
+    let maker = store.create_user("maker").await.unwrap().id;
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "made-by-another",
+        grant: Grant {
+            tags_by: Actor::User(maker),
+            ..Grant::user(ops)
+        },
+    }));
+    plugins.policy = Some(Arc::new(WordPolicy::default()));
+    let net = Tailnet::new(plugins);
+    let tags =
+        |tags: &[&str]| -> BTreeSet<String> { tags.iter().map(|t| (*t).to_owned()).collect() };
+
+    // Without a stored policy nobody owns a tag, and nothing replaces
+    // what a key gives.
+    let outcome = net
+        .register(asking_for(&["tag:owned"], 1, 1, Some("tagged")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:owned] are invalid or not permitted"
+    );
+    net.set_policy("open").await.unwrap();
+
+    // A tag the key's tags own replaces them: the node gets what it
+    // asked for and not the key's tag.
+    let node = authorized(
+        net.register(asking_for(&["tag:owned"], 1, 1, Some("tagged")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:owned"]));
+    // So does a mix of the key's tags and tags they own.
+    let node = authorized(
+        net.register(asking_for(&["tag:ci", "tag:owned"], 2, 2, Some("tagged")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:ci", "tag:owned"]));
+    // A tagged key stands for its tags alone, also when it has no user.
+    let node = authorized(
+        net.register(asking_for(&["tag:owned"], 3, 3, Some("nobody")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((node.user, node.tags), (None, tags(&["tag:owned"])));
+    // What its user owns does not count for a tagged key: one tag the
+    // key's tags do not own refuses the whole request.
+    let outcome = net
+        .register(asking_for(&["tag:owned", "tag:web"], 4, 4, Some("tagged")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:web] are invalid or not permitted"
+    );
+
+    // A key without tags gives the tags its user owns: the node is a
+    // tagged node, kept under the user who vouched for it.
+    let node = authorized(
+        net.register(asking_for(&["tag:web"], 5, 5, Some("plain")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((node.user, node.tags), (Some(ops), tags(&["tag:web"])));
+    assert_eq!(node.key_expiry, None);
+    // And refuses the ones they do not.
+    let outcome = net
+        .register(asking_for(
+            &["tag:web", "tag:notyours"],
+            6,
+            6,
+            Some("plain"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:notyours] are invalid or not permitted"
+    );
+    // As at a login, the tags a user's key gives this way never take
+    // over the tagged node someone else put on the machine.
+    let theirs = store.list_nodes().await.unwrap();
+    let outcome = net
+        .register(asking_for(&["tag:web"], 3, 9, Some("plain")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        CoreError::MachineTaggedByAnother.to_string()
+    );
+    assert_eq!(store.list_nodes().await.unwrap(), theirs);
+    // A tagged key is made to do so, as before.
+    let node = authorized(
+        net.register(asking_for(&["tag:owned"], 3, 9, Some("tagged")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((node.id, node.user), (theirs[2].id, Some(ops)));
+
+    // A key one user made for another gives only what both own:
+    // `tag:opsonly` is the key's user's to give and not its maker's.
+    let outcome = net
+        .register(asking_for(&["tag:opsonly"], 7, 7, Some("made-by-another")))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(outcome),
+        "requested tags [tag:opsonly] are invalid or not permitted"
+    );
+    let node = authorized(
+        net.register(asking_for(&["tag:opsonly"], 7, 7, Some("plain")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:opsonly"]));
+    let node = authorized(
+        net.register(asking_for(&["tag:web"], 8, 8, Some("made-by-another")))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(node.tags, tags(&["tag:web"]));
+    assert_eq!(store.list_nodes().await.unwrap().len(), 6);
 }
 
 #[tokio::test]
@@ -2115,7 +2270,7 @@ impl PolicyEngine for WordPolicy {
     fn check_tags(
         &self,
         _: &Ctx,
-        _: &[User],
+        users: &[User],
         by: TagGiver<'_>,
         tags: &BTreeSet<String>,
     ) -> PluginResult<()> {
@@ -2123,6 +2278,22 @@ impl PolicyEngine for WordPolicy {
         // `closed` no tag is defined at all.
         if let (Some(tag), TagGiver::User(_)) = (tags.get("tag:notyours"), by) {
             return Err(rustscale_plugin_api::tags_not_permitted([tag]));
+        }
+        // `tag:opsonly` is given only by the user called `ops`.
+        if let (Some(tag), TagGiver::User(id)) = (tags.get("tag:opsonly"), by)
+            && !users.iter().any(|user| user.id == id && user.name == "ops")
+        {
+            return Err(rustscale_plugin_api::tags_not_permitted([tag]));
+        }
+        // Tags own nothing but themselves and `tag:owned`.
+        if let TagGiver::Holding(held) = by {
+            let beyond: Vec<&String> = tags
+                .iter()
+                .filter(|tag| !held.contains(*tag) && *tag != "tag:owned")
+                .collect();
+            if !beyond.is_empty() {
+                return Err(rustscale_plugin_api::tags_not_permitted(beyond));
+            }
         }
         match tags.first() {
             Some(tag) if *self.closed.lock().unwrap() => {
@@ -2265,6 +2436,7 @@ async fn an_ssh_check_rule_never_lets_in_a_node_without_a_user() {
                 tags: ["tag:server".to_owned()].into(),
                 tags_by: Actor::Admin,
                 ephemeral: false,
+                approves_device: false,
             },
         }),
     ];
@@ -2552,6 +2724,7 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
             tags: BTreeSet::new(),
             created_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
+            preapproved: false,
             description: String::new(),
         })
         .await
@@ -3007,6 +3180,7 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
             tags: BTreeSet::new(),
             created_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
+            preapproved: false,
             description: String::new(),
         };
         store.create_auth_key(key(alice, "a1")).await.unwrap();
@@ -3111,6 +3285,7 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
             tags: BTreeSet::new(),
             created_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
+            preapproved: false,
             description: String::new(),
         })
         .await
@@ -5000,6 +5175,285 @@ async fn a_console_session_runs_out_and_times_out_when_unused() {
     assert_eq!(lifetime.unwrap(), 10 * hour);
 }
 
+/// A tailnet where new devices wait for approval if `waits`. The key
+/// `good` lets a device join as alice; the key `approving` does too, and
+/// approves the device.
+async fn tailnet_with_device_approval(waits: bool) -> (Tailnet, UserId) {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "good",
+            grant: Grant::user(user),
+        }),
+        Arc::new(KeyAuth {
+            key: "approving",
+            grant: Grant {
+                approves_device: true,
+                ..Grant::user(user)
+            },
+        }),
+    ];
+    let net = Tailnet::new(plugins);
+    assert_eq!(net.set_device_approval(waits).await.unwrap(), waits);
+    (net, user)
+}
+
+/// The ids of the peers `viewer` is told about.
+async fn peers_of(net: &Tailnet, viewer: NodeId) -> Vec<NodeId> {
+    let map = net.netmap(viewer).await.unwrap().unwrap();
+    map.peers.iter().map(|(peer, _)| peer.id).collect()
+}
+
+/// Whether each of the stored nodes is approved, in order of id.
+async fn approvals(net: &Tailnet) -> Vec<bool> {
+    let nodes = net.plugins().store.list_nodes().await.unwrap();
+    nodes.iter().map(|node| node.approved).collect()
+}
+
+#[tokio::test]
+async fn a_new_device_waits_for_approval_and_is_told_about_nobody() {
+    let (net, _) = tailnet_with_device_approval(true).await;
+    let member = authorized(net.register(input(1, 1, Some("approving"))).await.unwrap());
+    assert!(member.approved);
+    let other = authorized(net.register(input(2, 2, Some("approving"))).await.unwrap());
+    let newcomer = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    assert!(!newcomer.approved);
+
+    // The newcomer is registered and knows who it is, and nothing else
+    // of the tailnet: no peers, no rules, no names or resolvers, no
+    // capabilities. It is still told the relays, to stay connected.
+    let map = net.netmap(newcomer.id).await.unwrap().unwrap();
+    assert_eq!((map.node.id, map.node.approved), (newcomer.id, false));
+    assert_eq!(map.user.unwrap().name, "alice");
+    assert!(map.peers.is_empty());
+    assert!(map.filter.is_empty());
+    assert!(map.ssh.is_empty());
+    assert!(map.routes.is_empty());
+    assert_eq!(map.dns, DnsConfig::default());
+    assert!(map.capabilities.is_empty());
+    assert_eq!(map.derp, net.netmap(member.id).await.unwrap().unwrap().derp);
+    // And nobody is told of it, though it is connected.
+    let _online = net.connect(newcomer.id);
+    assert_eq!(peers_of(&net, member.id).await, [other.id]);
+
+    // Approved, it is a node like the others, without logging in again.
+    let mut woken = net.subscribe();
+    woken.borrow_and_update();
+    let approved = net.set_node_approval(newcomer.id, true).await.unwrap();
+    assert!(approved.unwrap().approved);
+    assert!(woken.has_changed().unwrap());
+    assert_eq!(peers_of(&net, newcomer.id).await, [member.id, other.id]);
+    assert_eq!(peers_of(&net, member.id).await, [other.id, newcomer.id]);
+    let map = net.netmap(newcomer.id).await.unwrap().unwrap();
+    assert_eq!(map.filter, [rustscale_types::FilterRule::allow_all()]);
+    assert!(map.dns.magic_dns);
+    assert!(map.capabilities.contains_key(crate::netmap::CAP_SSH));
+
+    // Approving it again changes nothing and wakes nobody.
+    woken.borrow_and_update();
+    net.set_node_approval(newcomer.id, true).await.unwrap();
+    assert!(!woken.has_changed().unwrap());
+
+    // The approval can be taken back: the node is cut off again.
+    let waiting = net.set_node_approval(newcomer.id, false).await.unwrap();
+    assert!(!waiting.unwrap().approved);
+    assert!(peers_of(&net, newcomer.id).await.is_empty());
+    assert_eq!(peers_of(&net, member.id).await, [other.id]);
+
+    // There is no approving a node that does not exist.
+    let missing = net.set_node_approval(NodeId(99), true).await.unwrap();
+    assert!(missing.is_none());
+}
+
+#[tokio::test]
+async fn the_setting_is_switched_while_running_and_changes_no_registered_device() {
+    let (net, _) = tailnet_with_device_approval(false).await;
+    let store = net.plugins().store.clone();
+    assert!(!net.device_approval().await.unwrap());
+    let early = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert!(early.approved);
+
+    // Switched on, the next new device waits. The one let in before
+    // stays in, also when it comes back with a new node key.
+    // Switching tells no client anything, so the generation stays.
+    let generation = store.generation().await.unwrap();
+    assert!(net.set_device_approval(true).await.unwrap());
+    assert!(net.device_approval().await.unwrap());
+    assert!(!net.set_device_approval(true).await.unwrap());
+    assert_eq!(store.generation().await.unwrap(), generation);
+    let waiting = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    assert!(!waiting.approved);
+    let again = authorized(net.register(input(1, 11, Some("good"))).await.unwrap());
+    assert_eq!((again.id, again.approved), (early.id, true));
+
+    // The setting is the store's, so it holds for a server started on
+    // the same store.
+    let restarted = Tailnet::new(Plugins::with_store(store.clone()));
+    assert!(restarted.device_approval().await.unwrap());
+
+    // Switched off, new devices join at once, and the one that waits
+    // still waits for its approval.
+    assert!(net.set_device_approval(false).await.unwrap());
+    assert!(!restarted.device_approval().await.unwrap());
+    let late = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    assert!(late.approved);
+    assert_eq!(approvals(&net).await, [true, false, true]);
+    assert_eq!(peers_of(&net, early.id).await, [late.id]);
+}
+
+#[tokio::test]
+async fn devices_join_approved_unless_new_devices_are_to_wait() {
+    let (net, _) = tailnet_with_device_approval(false).await;
+    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    assert!(a.approved && b.approved);
+    assert_eq!(peers_of(&net, a.id).await, [b.id]);
+
+    // An administrator can still take one device's approval back.
+    net.set_node_approval(b.id, false).await.unwrap();
+    assert!(peers_of(&net, a.id).await.is_empty());
+    assert!(peers_of(&net, b.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_device_keeps_its_decision_when_it_comes_back_or_logs_in_again() {
+    let (net, _) = tailnet_with_device_approval(true).await;
+    let waiting = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    assert!(!waiting.approved);
+
+    // Coming back with its node key, or joining again with a key that
+    // approves nothing, leaves it waiting.
+    let back = authorized(net.register(input(1, 1, None)).await.unwrap());
+    assert!(!back.approved);
+    let again = authorized(net.register(input(1, 5, Some("good"))).await.unwrap());
+    assert_eq!((again.id, again.approved), (waiting.id, false));
+
+    // Once approved it stays so through the same.
+    net.set_node_approval(waiting.id, true).await.unwrap();
+    let back = authorized(net.register(input(1, 5, None)).await.unwrap());
+    assert!(back.approved);
+    let again = authorized(net.register(input(1, 6, Some("good"))).await.unwrap());
+    assert_eq!((again.id, again.approved), (waiting.id, true));
+
+    // Its key running out and a new login change nothing about it either.
+    net.set_node_expiry(waiting.id, Some(SystemTime::now()))
+        .await
+        .unwrap();
+    let renewed = authorized(net.register(input(1, 7, Some("good"))).await.unwrap());
+    assert_eq!((renewed.id, renewed.approved), (waiting.id, true));
+
+    // A device all of whose nodes were removed is a new device.
+    net.delete_node(waiting.id).await.unwrap();
+    let new = authorized(net.register(input(1, 8, Some("good"))).await.unwrap());
+    assert!(!new.approved);
+}
+
+#[tokio::test]
+async fn approval_belongs_to_the_device_and_all_its_nodes_share_it() {
+    let (net, alice) = tailnet_with_device_approval(true).await;
+
+    // Two people log in on one machine. A login approves nothing: both
+    // of the machine's nodes wait.
+    let first = log_in(&net, 1, 1, "bob").await;
+    let second = log_in(&net, 1, 2, "carol").await;
+    assert_eq!(approvals(&net).await, [false, false]);
+
+    // Approving either approves the device, and so both.
+    net.set_node_approval(second.id, true).await.unwrap();
+    assert_eq!(approvals(&net).await, [true, true]);
+    // Whoever logs in on it next needs no approval of their own.
+    let third = log_in(&net, 1, 3, "dave").await;
+    assert!(third.approved);
+
+    // Taking the approval back takes it from all three.
+    let mut woken = net.subscribe();
+    woken.borrow_and_update();
+    net.set_node_approval(first.id, false).await.unwrap();
+    assert_eq!(approvals(&net).await, [false, false, false]);
+    assert!(woken.has_changed().unwrap());
+    // A login on the waiting device waits with it.
+    let fourth = log_in(&net, 1, 4, "erin").await;
+    assert!(!fourth.approved);
+
+    // A key that approves the devices joining with it approves this one
+    // again: the node that used it and the others.
+    let joined = authorized(net.register(input(1, 5, Some("approving"))).await.unwrap());
+    assert_eq!(joined.user, Some(alice));
+    assert_eq!(approvals(&net).await, [true; 5]);
+
+    // Another machine is another device.
+    let elsewhere = log_in(&net, 2, 9, "bob").await;
+    assert!(!elsewhere.approved);
+}
+
+#[tokio::test]
+async fn an_administrator_who_registers_a_device_approves_it() {
+    let (net, alice) = tailnet_with_device_approval(true).await;
+
+    // Someone logging in at the identity provider is not a review.
+    let by_login = log_in(&net, 1, 1, "bob").await;
+    assert!(!by_login.approved);
+
+    // An administrator assigning the waiting device to a user is one.
+    let id = pending(net.register(input(2, 2, None)).await.unwrap());
+    let (by_admin, _) = net
+        .complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    assert!(by_admin.approved);
+
+    // Also for a device that was waiting: its other node is approved too.
+    let id = pending(net.register(input(1, 3, None)).await.unwrap());
+    net.complete_registration(&id, Approval::Admin(alice))
+        .await
+        .unwrap();
+    assert_eq!(approvals(&net).await, [true, true, true]);
+}
+
+#[tokio::test]
+async fn a_router_that_waits_for_approval_serves_no_routes() {
+    let (net, _) = tailnet_with_device_approval(true).await;
+    let client = authorized(net.register(input(1, 1, Some("approving"))).await.unwrap());
+    let router = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let _online = net.connect(router.id);
+    let routes = ["10.1.0.0/16", "0.0.0.0/0", "::/0"];
+    advertise(&net, router.id, &routes).await;
+    net.set_approved_routes(router.id, &nets(&routes))
+        .await
+        .unwrap();
+
+    // Its routes are approved and advertised, but the device is not part
+    // of the tailnet.
+    assert!(net.serving_routes().await.unwrap().is_empty());
+    assert!(
+        net.netmap(client.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .routes
+            .is_empty()
+    );
+    let own = net.netmap(router.id).await.unwrap().unwrap();
+    assert!(own.own_routes.is_empty() && own.routes.is_empty());
+
+    net.set_node_approval(router.id, true).await.unwrap();
+    assert_eq!(routes_seen(&net, client.id, router.id).await.len(), 3);
+    assert_eq!(net.serving_routes().await.unwrap().len(), 1);
+
+    net.set_node_approval(router.id, false).await.unwrap();
+    assert!(net.serving_routes().await.unwrap().is_empty());
+    assert!(
+        net.netmap(client.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .routes
+            .is_empty()
+    );
+}
+
 fn ping(url: &str) -> Ping {
     Ping {
         url: url.to_owned(),
@@ -5055,6 +5509,73 @@ async fn a_stream_that_stops_taking_pings_holds_only_a_few() {
         assert_eq!(stuck.next_ping().await.url, format!("https://control/{n}"));
     }
     assert!(net.send_ping(a.id, ping("https://control/again")));
+}
+
+#[tokio::test]
+async fn the_policy_approves_no_routes_for_a_device_until_the_device_is_approved() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(store.clone());
+    let router = |approves_device| Grant {
+        tags: ["tag:router".to_owned()].into(),
+        approves_device,
+        ..Grant::user(user)
+    };
+    plugins.auth = vec![
+        Arc::new(KeyAuth {
+            key: "good",
+            grant: router(false),
+        }),
+        Arc::new(KeyAuth {
+            key: "approving",
+            grant: router(true),
+        }),
+    ];
+    // Approves a tagged node's routes inside 10.0.0.0/8, and fails the
+    // test if asked about a node that is not in its view.
+    plugins.policy = Some(Arc::new(RouteApprover::default()));
+    let net = Tailnet::new(plugins);
+    net.set_device_approval(true).await.unwrap();
+    let approved_routes = async |node: NodeId| {
+        let node = store.get_node(node).await.unwrap().unwrap();
+        node.approved_routes
+    };
+    let offers = serde_json::json!({"RoutableIPs": ["10.1.0.0/16"]});
+    let join = |machine: u8, key: &'static str| {
+        net.register(RegisterInput {
+            hostinfo: Some(offers.clone()),
+            ..input(machine, machine, Some(key))
+        })
+    };
+
+    // A waiting router gets nothing approved: not as it registers, not
+    // as it advertises, not as it comes back, not as the policy changes.
+    let waiting = authorized(join(1, "good").await.unwrap());
+    assert!(!waiting.approved && waiting.approved_routes.is_empty());
+    advertise(&net, waiting.id, &["10.1.0.0/16", "10.2.0.0/16"]).await;
+    authorized(net.register(input(1, 1, None)).await.unwrap());
+    net.set_policy("exits").await.unwrap();
+    assert!(approved_routes(waiting.id).await.is_empty());
+
+    // The policy is asked once an administrator approves the device.
+    let let_in = net.set_node_approval(waiting.id, true).await.unwrap();
+    let expected = nets(&["10.1.0.0/16", "10.2.0.0/16"]);
+    assert_eq!(let_in.unwrap().approved_routes, expected);
+    assert_eq!(approved_routes(waiting.id).await, expected);
+
+    // And for a waiting device that a key approves.
+    let second = authorized(join(2, "good").await.unwrap());
+    assert!(second.approved_routes.is_empty());
+    let rejoined = authorized(
+        net.register(RegisterInput {
+            hostinfo: Some(offers.clone()),
+            ..input(2, 9, Some("approving"))
+        })
+        .await
+        .unwrap(),
+    );
+    assert_eq!((rejoined.id, rejoined.approved), (second.id, true));
+    assert_eq!(rejoined.approved_routes, nets(&["10.1.0.0/16"]));
 }
 
 /// A tailnet reached at `http://control:8080`, with two nodes of one
@@ -5337,4 +5858,171 @@ async fn a_node_is_asked_once_however_many_ask_at_the_same_time() {
         stays.await.unwrap(),
         Some(ClientUpdate::Refused("later".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn a_newer_client_is_known_only_for_devices_the_list_covers() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let register = async |n: u8, hostinfo: serde_json::Value| {
+        let mut input = input(n, n, Some("good"));
+        input.hostinfo = Some(hostinfo);
+        authorized(net.register(input).await.unwrap())
+    };
+    let json = |os: &str, version: &str| serde_json::json!({"OS": os, "IPNVersion": version});
+    let old_linux = register(1, json("linux", "1.90.4-t1a2b3c")).await;
+    let current_linux = register(2, json("linux", "1.92.3-t1a2b3c")).await;
+    let ahead_linux = register(3, json("linux", "1.93.12-pre")).await;
+    let windows = register(4, json("windows", "1.92.1")).await;
+    let mac = register(5, json("macOS", "1.92.1")).await;
+    let phone = register(6, json("iOS", "1.2.3")).await;
+    let synology = register(
+        7,
+        serde_json::json!({"OS": "linux", "Distro": "synology", "IPNVersion": "1.80.0"}),
+    )
+    .await;
+    let silent = register(8, serde_json::json!({"OS": "linux"})).await;
+    let forged = register(9, json("linux", "1.0\u{1b}[2K")).await;
+    let all = [
+        &old_linux,
+        &current_linux,
+        &ahead_linux,
+        &windows,
+        &mac,
+        &phone,
+        &synology,
+        &silent,
+        &forged,
+    ];
+
+    // Until the tailnet is told which clients are newest, none is known
+    // to be out of date.
+    assert!(all.iter().all(|node| !net.update_available(node)));
+
+    net.set_newest_clients(NewestClients {
+        tarballs: "1.92.3".to_owned(),
+        msis: "1.92.2".to_owned(),
+        mac_zips: "1.92.1".to_owned(),
+        ..NewestClients::default()
+    });
+    let out_of_date: Vec<_> = all
+        .iter()
+        .filter(|node| net.update_available(node))
+        .collect();
+    // Linux behind the tarball, Windows behind its installer. Not: a
+    // client at or ahead of the newest, a phone, a kind of device the
+    // list names no client for, a device that reports no version or
+    // something that is not one.
+    assert_eq!(
+        out_of_date.iter().map(|node| node.id).collect::<Vec<_>>(),
+        [old_linux.id, windows.id]
+    );
+
+    // A later list replaces the earlier one.
+    net.set_newest_clients(NewestClients {
+        spks: "1.92.0".to_owned(),
+        ..NewestClients::default()
+    });
+    assert!(net.update_available(&synology));
+    assert!(!net.update_available(&old_linux));
+}
+
+/// A policy engine that takes one relay region out of the configured
+/// ones.
+#[derive(Debug)]
+struct RelayRemover(u32);
+
+impl PolicyEngine for RelayRemover {
+    fn name(&self) -> &'static str {
+        "test-relay-remover"
+    }
+    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
+        Ok(())
+    }
+    fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
+        Ok(())
+    }
+    fn check_tags(
+        &self,
+        _: &Ctx,
+        _: &[User],
+        _: TagGiver<'_>,
+        _: &BTreeSet<String>,
+    ) -> PluginResult<()> {
+        Ok(())
+    }
+    fn filter_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
+        Ok(Vec::new())
+    }
+    fn visible_peers(&self, _: &Ctx, _: TailnetView<'_>, _: NodeId) -> PluginResult<Vec<NodeId>> {
+        Ok(Vec::new())
+    }
+    fn ssh_rules_for(
+        &self,
+        _: &Ctx,
+        _: TailnetView<'_>,
+        _: NodeId,
+    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
+        Ok(Vec::new())
+    }
+    fn derp_map(&self, _: &Ctx, mut configured: DerpMap) -> PluginResult<DerpMap> {
+        configured.regions.retain(|region| region.id != self.0);
+        Ok(configured)
+    }
+}
+
+#[tokio::test]
+async fn the_policy_engine_has_the_last_word_on_the_relays_nodes_are_sent() {
+    let region = |id| DerpRegion {
+        id,
+        code: format!("r{id}"),
+        name: String::new(),
+        avoid: false,
+        no_measure_no_home: false,
+        nodes: vec![],
+    };
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(Arc::clone(&store));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    }));
+    // Two sources, so the engine is asked about the merged map.
+    plugins.derp = vec![
+        Arc::new(StaticDerpSource(DerpMap {
+            regions: vec![region(1)],
+        })),
+        Arc::new(StaticDerpSource(DerpMap {
+            regions: vec![region(2)],
+        })),
+    ];
+    plugins.policy = Some(Arc::new(RelayRemover(2)));
+    let net = Tailnet::new(plugins);
+
+    let ids = |map: &DerpMap| map.regions.iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(&net.derp_map().await.unwrap()), [1]);
+    // What the configuration yields can still be told apart from what
+    // the policy leaves of it.
+    assert_eq!(ids(&net.configured_derp_map().await.unwrap()), [1, 2]);
+    assert!(!net.warn_if_policy_leaves_no_relays().await);
+    // A node's netmap carries the same map.
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let map = net.netmap(node.id).await.unwrap().unwrap();
+    assert_eq!(ids(&map.derp), [1]);
+
+    // An engine that takes the only configured relay away leaves
+    // clients without one, which is reported as the policy's doing.
+    let mut plugins = Plugins::with_store(Arc::new(MemoryStore::default()));
+    plugins.derp = vec![Arc::new(StaticDerpSource(DerpMap {
+        regions: vec![region(2)],
+    }))];
+    plugins.policy = Some(Arc::new(RelayRemover(2)));
+    let net = Tailnet::new(plugins);
+    assert!(net.derp_map().await.unwrap().regions.is_empty());
+    assert!(net.warn_if_policy_leaves_no_relays().await);
 }

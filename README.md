@@ -75,6 +75,16 @@ client prints a login URL; after signing in at the provider you confirm
 the device and it joins. Without `[oidc]`, the page behind that URL shows
 a `rustscale nodes register` command for an administrator to run.
 
+After `rustscale settings set --device-approval true`, a new device
+registers and then waits: it reaches no other device until an
+administrator approves it. `rustscale nodes list --approved false` shows
+the devices waiting,
+`rustscale nodes approve --identifier <id>` lets one in, and `nodes
+unapprove` takes that back. A device that joins with a key made with
+`preauthkeys create --preapproved` does not wait. The setting is kept in
+the database, takes effect at once, and changes no device that is
+already registered; `rustscale settings show` shows it.
+
 An `ssh` rule with `"action": "check"` holds a connection until the
 person connecting has shown that it is them. They are shown a link. With
 `[oidc]`, it has them sign in at the provider again and confirm the
@@ -86,7 +96,10 @@ run; `rustscale ssh-checks list` shows the connections waiting.
 its Tailscale client, as `tailscale update` on the device does. A device
 is asked only once its owner has allowed it with
 `tailscale set --auto-update`. `rustscale nodes list` shows each device's
-client version, and marks a client that is updating.
+client version, and marks a client that is updating or out of date. To
+know which is out of date, the server reads Tailscale's public list of
+its newest clients; `check_client_versions = false` under `[auto_update]`
+turns that off.
 
 Administrators sign in to the admin console at `<server_url>/admin`,
 through the identity provider of `[oidc]`: every role but `member` may.
@@ -129,7 +142,7 @@ them.
 ```sh
 cargo test --workspace                 # unit tests
 cargo xtask conformance                # coverage manifest summary
-cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker
+cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker, Go, kind, kubectl, helm
 ```
 
 `RUSTSCALE_TS_VERSION` picks the `tailscale/tailscale` image tag for

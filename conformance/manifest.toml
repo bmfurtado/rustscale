@@ -288,7 +288,7 @@ tests = [
 id = "cli.nodes.update-client"
 area = "nodes"
 source = "headscale"
-description = "Ask a node to update its Tailscale client (`nodes update-client`), and show the client version and a running update in `nodes list`; whether a newer client exists is not shown"
+description = "Ask a node to update its Tailscale client (`nodes update-client`), and show the client version and a running update in `nodes list`"
 status = "partial"
 tests = [
     "rustscale-server::a_client_asked_to_update_starts_updating_itself",
@@ -298,6 +298,22 @@ tests = [
     "rustscale-core::only_a_connected_device_that_allows_updates_is_asked",
     "rustscale-core::a_refusal_a_bad_answer_and_silence_are_told_apart",
     "rustscale-core::a_node_is_asked_once_however_many_ask_at_the_same_time",
+]
+
+[[feature]]
+id = "server.update-available"
+area = "nodes"
+source = "headscale"
+description = "Whether a newer Tailscale client exists for a device, from Tailscale's list of its newest clients (`auto_update.check_client_versions`, `auto_update.client_versions_url`), in `nodes list` and the API's `updateAvailable`"
+status = "partial"
+tests = [
+    "rustscale-server::a_client_older_than_the_newest_listed_is_shown_as_out_of_date",
+    "rustscale-server::admin_nodes_list_says_which_clients_are_out_of_date",
+    "rustscale-server::a_device_says_whether_a_newer_client_exists_for_it",
+    "rustscale-server::fetching_reads_a_served_list_and_fails_on_an_error_or_an_endless_one",
+    "rustscale-server::the_list_is_read_as_tailscale_writes_it",
+    "rustscale-server::the_list_is_only_read_over_https_or_from_this_machine",
+    "rustscale-core::a_newer_client_is_known_only_for_devices_the_list_covers",
 ]
 
 [[feature]]
@@ -544,6 +560,55 @@ tests = [
 ]
 
 [[feature]]
+id = "nodes.device-approval"
+area = "nodes"
+source = "tailscale-client"
+description = "Device approval: a new device waits, told `MachineAuthorized` false and nothing of the tailnet, until an administrator approves it; a setting of the tailnet kept in the store and switched while running (`settings set --device-approval`), where Headscale reads `node.device_approval` from its config file"
+status = "partial"
+tests = [
+    "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
+    "rustscale-server::a_device_that_waits_for_approval_is_told_so_and_joins_once_approved",
+    "rustscale-server::a_device_that_waits_for_approval_may_not_use_the_relay",
+    "rustscale-server::admin_settings_are_shown_and_changed_while_running",
+    "rustscale-server::the_config_file_does_not_say_whether_new_devices_wait",
+    "rustscale-core::the_setting_is_switched_while_running_and_changes_no_registered_device",
+    "rustscale-store-sqlite::tailnet_settings_are_kept",
+    "rustscale-store-memory::tailnet_settings_are_kept",
+    "rustscale-core::a_new_device_waits_for_approval_and_is_told_about_nobody",
+    "rustscale-core::devices_join_approved_unless_new_devices_are_to_wait",
+    "rustscale-core::a_device_keeps_its_decision_when_it_comes_back_or_logs_in_again",
+    "rustscale-core::approval_belongs_to_the_device_and_all_its_nodes_share_it",
+    "rustscale-core::an_administrator_who_registers_a_device_approves_it",
+    "rustscale-core::a_router_that_waits_for_approval_serves_no_routes",
+    "rustscale-core::the_policy_approves_no_routes_for_a_device_until_the_device_is_approved",
+    "rustscale-store-sqlite::devices_from_before_approval_existed_stay_approved_and_no_key_approves",
+]
+
+[[feature]]
+id = "cli.nodes.approve"
+area = "nodes"
+source = "headscale"
+description = "Approve a device or take its approval back (`nodes approve`, `nodes unapprove`), and list the waiting ones (`nodes list --approved false`)"
+status = "partial"
+tests = [
+    "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
+    "rustscale-server::admin_nodes_approve_and_unapprove_and_keys_preapprove",
+    "rustscale-server::the_page_clients_link_to_says_how_to_approve_a_device",
+]
+
+[[feature]]
+id = "cli.preauthkeys.preapproved"
+area = "auth"
+source = "headscale"
+description = "Pre-approved pre-auth keys (`preauthkeys create --preapproved`): a device that joins with one does not wait for approval"
+status = "partial"
+tests = [
+    "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
+    "rustscale-server::admin_nodes_approve_and_unapprove_and_keys_preapprove",
+    "rustscale-core::approval_belongs_to_the_device_and_all_its_nodes_share_it",
+]
+
+[[feature]]
 id = "policy.acls"
 area = "policy"
 source = "headscale"
@@ -621,6 +686,7 @@ tests = [
     "rustscale-core::requested_tags_are_read_from_hostinfo_and_marked_when_not_kept_whole",
     "rustscale-core::a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part",
     "rustscale-core::asking_for_tags_a_key_already_gives_changes_nothing",
+    "rustscale-core::tags_a_key_may_give_replace_the_keys_own_when_asked_for",
     "rustscale-core::a_first_login_gives_tags_to_the_user_it_creates",
     "rustscale-server::a_user_who_logs_in_gives_the_tags_they_own_under_the_policy",
     "rustscale-core::a_login_asking_for_tags_leaves_other_users_nodes_alone",
@@ -894,6 +960,24 @@ tests = [
 ]
 
 [[feature]]
+id = "policy.derp-map"
+area = "policy"
+source = "headscale"
+description = "Relays added and removed by the policy (`derpMap`), without Tailscale's refusal of its own relays' addresses"
+status = "partial"
+tests = [
+    "rustscale-policy::relay_sections_are_accepted_and_refused_as_by_tailscale",
+    "rustscale-policy::relays_a_policy_sets_are_sent_as_by_tailscale",
+    "rustscale-server::clients_use_the_relays_the_policy_sets",
+    "rustscale-server::relays_set_in_the_policy_reach_open_map_streams",
+    "rustscale-core::the_policy_engine_has_the_last_word_on_the_relays_nodes_are_sent",
+    "rustscale-policy::a_policy_adds_removes_and_replaces_relay_regions",
+    "rustscale-policy::an_added_relay_is_read_with_tailscales_defaults",
+    "rustscale-policy::a_relay_section_tailscale_would_refuse_is_refused",
+    "rustscale-policy::a_relay_this_server_cannot_announce_is_refused",
+]
+
+[[feature]]
 id = "derp.urls"
 area = "derp"
 source = "headscale"
@@ -1048,6 +1132,17 @@ tests = [
 ]
 
 [[feature]]
+id = "dns.exit-node-filter"
+area = "dns"
+source = "headscale"
+description = "With MagicDNS, `DNSConfig.ExitNodeFilteredSet` names the base domain, so an exit node looks up no name under it for the devices using it; reverse lookups stay open, as on Tailscale's service"
+status = "partial"
+tests = [
+    "rustscale-server::an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users",
+    "rustscale-server::map_stream_sends_self_then_peer_updates",
+]
+
+[[feature]]
 id = "protocol.node-cap-version"
 area = "protocol"
 source = "tailscale-client"
@@ -1150,11 +1245,27 @@ tests = [
 ]
 
 [[feature]]
+id = "api.openapi-schema"
+area = "api-v2"
+source = "tailscale-api"
+description = "Requests taken and answers given by the key and device endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for 400 and 403 on key creation, which it leaves out; every refusal is its error object, also for a body that is not the JSON asked for"
+status = "implemented"
+tests = [
+    "rustscale-server::the_schema_is_read_strictly",
+    "rustscale-server::keys_are_taken_and_given_as_tailscales_schema_has_them",
+    "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::a_body_is_read_as_json_and_a_wrong_one_is_refused_with_a_message",
+]
+
+[[feature]]
 id = "api.k8s-operator-e2e"
 area = "api-v2"
 source = "tailscale-api"
-description = "Official Kubernetes operator exposes a Service on the tailnet"
-status = "planned"
+description = "Tailscale's Kubernetes operator, installed from its Helm chart into a kind cluster, joins the tailnet, exposes a Service on it and deletes the proxy's device with the Service"
+status = "implemented"
+tests = [
+    "rustscale-server::tailscales_kubernetes_operator_exposes_a_service_on_the_tailnet",
+]
 
 [[feature]]
 id = "ext.web-ui.sign-in"

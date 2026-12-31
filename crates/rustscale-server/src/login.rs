@@ -73,6 +73,13 @@ pub(crate) fn routes() -> Router<AppState> {
         )
 }
 
+/// The page clients name to a person whose device waits for approval, on
+/// a server whose console is turned off. With the console on, the
+/// console has that address and says the same there.
+pub(crate) fn device_approval_routes() -> Router<AppState> {
+    Router::new().route("/admin", get(device_approval_page))
+}
+
 /// The login URL handed to a client for a pending registration.
 pub(crate) fn register_url(server_url: &str, id: &RegistrationId) -> String {
     format!("{server_url}/register/{id}")
@@ -189,6 +196,25 @@ pub(crate) fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// What `/admin` says to the person whose device waits for approval:
+/// `tailscale up` prints this server's address followed by `/admin`.
+/// Says how an administrator approves the device. Shown whether or not
+/// new devices wait: an administrator can take any device's approval
+/// back, and its client then names this address too. It says nothing
+/// about any device.
+pub(crate) const HOW_TO_APPROVE_A_DEVICE: &str = "<p>A device that shows this address has \
+     joined, and waits for an administrator to approve it. Until then it cannot reach other \
+     devices.</p>\
+     <p>An administrator approves it on the server:</p>\
+     <p><code>rustscale nodes list --approved false</code><br>\
+     <code>rustscale nodes approve --identifier ID</code></p>\
+     <p>The device starts working as soon as it is approved. \
+     Nobody has to log in on it again.</p>";
+
+async fn device_approval_page() -> Response {
+    page(StatusCode::OK, "Device approval", HOW_TO_APPROVE_A_DEVICE)
 }
 
 /// An HTML page. `body` must already be escaped. No page may be framed,

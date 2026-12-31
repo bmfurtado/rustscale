@@ -10,7 +10,7 @@ use rustscale_types::{AuthKey, AuthKeyId};
 use serde::{Deserialize, Serialize};
 
 use super::auth::{Action, Caller};
-use super::{ApiError, ApiResult, allow, check_tailnet};
+use super::{ApiError, ApiJson, ApiResult, allow, check_tailnet};
 use crate::AppState;
 use crate::tailcfg::format_time;
 
@@ -94,9 +94,7 @@ fn view(key: AuthKey, text: Option<String>, now: SystemTime) -> Key {
                 create: Create {
                     reusable: key.reusable,
                     ephemeral: key.ephemeral,
-                    // No device waits for approval here: every key
-                    // joins devices that work at once.
-                    preauthorized: true,
+                    preauthorized: key.preapproved,
                     tags: key.tags.into_iter().collect(),
                 },
             },
@@ -115,7 +113,7 @@ pub(super) async fn create(
     State(state): State<AppState>,
     caller: Caller,
     Path(tailnet): Path<String>,
-    Json(request): Json<CreateKey>,
+    ApiJson(request): ApiJson<CreateKey>,
 ) -> ApiResult<Json<Key>> {
     check_tailnet(&state, &tailnet)?;
     allow(&caller, Action::WriteKeys)?;
@@ -178,6 +176,9 @@ pub(super) async fn create(
         ephemeral: create.ephemeral,
         tags,
         expires_at: Some(now + lifetime),
+        // Whoever may create keys may create pre-approved ones, as on
+        // Tailscale: no right over devices is asked for (decision 0019).
+        preapproved: create.preauthorized,
     };
     let store = &state.tailnet.plugins().store;
     let (text, key) = rustscale_auth_preauth::create_described_key(

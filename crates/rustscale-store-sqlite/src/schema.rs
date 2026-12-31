@@ -260,7 +260,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // 14: the capability version of each node's client, unknown until
     // the node next asks for a map.
     "ALTER TABLE nodes ADD COLUMN cap_version INTEGER;",
-    // 15: the browsers signed in to the admin console. Only the hash of
+    // 15: whether a device is part of the tailnet or waits for an
+    // administrator's approval, and whether a key approves the devices
+    // that join with it. Every node from before was let in without
+    // waiting and stays so; no key from before approves. With them, the
+    // tailnet's settings, which say whether new devices wait: at most
+    // one row, and no row means the defaults.
+    "ALTER TABLE nodes ADD COLUMN approved INTEGER NOT NULL DEFAULT 1
+        CHECK (approved IN (0, 1));
+    ALTER TABLE auth_keys ADD COLUMN preapproved INTEGER NOT NULL DEFAULT 0
+        CHECK (preapproved IN (0, 1));
+    CREATE TABLE tailnet_settings (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        device_approval INTEGER NOT NULL DEFAULT 0 CHECK (device_approval IN (0, 1))
+    ) STRICT;",
+    // 16: the browsers signed in to the admin console. Only the hash of
     // a session's token is kept. Never reusing an id keeps a revoked
     // session's id from naming a later one.
     "CREATE TABLE web_sessions (
@@ -427,6 +441,7 @@ mod tests {
                 "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
+                "tailnet_settings",
                 "users",
                 "web_sessions"
             ]
@@ -608,6 +623,7 @@ mod tests {
                 "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
+                "tailnet_settings",
                 "users",
                 "web_sessions"
             ]
@@ -719,6 +735,7 @@ mod tests {
                 "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
+                "tailnet_settings",
                 "users",
                 "web_sessions"
             ]
@@ -779,6 +796,31 @@ mod tests {
             .query_row("SELECT cap_version FROM nodes", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, None);
+    }
+
+    #[test]
+    fn devices_from_before_approval_existed_stay_approved_and_no_key_approves() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..14]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('alice');
+             INSERT INTO nodes (user_id, hostname, given_name, machine_key, node_key, tags, \
+                                endpoints, ephemeral, created_at) \
+             VALUES (1, 'h', 'h', zeroblob(32), zeroblob(32), '[]', '[]', 0, 0);
+             INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used, \
+                                    tags, created_at) \
+             VALUES ('p', zeroblob(32), 1, 1, 0, 0, '[]', 0);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let approved: bool = conn
+            .query_row("SELECT approved FROM nodes", [], |row| row.get(0))
+            .unwrap();
+        let preapproved: bool = conn
+            .query_row("SELECT preapproved FROM auth_keys", [], |row| row.get(0))
+            .unwrap();
+        assert!(approved);
+        assert!(!preapproved);
     }
 
     #[test]
@@ -915,6 +957,7 @@ mod tests {
                 "oauth_clients",
                 "policy",
                 "ssh_check_proofs",
+                "tailnet_settings",
                 "users",
                 "web_sessions"
             ]

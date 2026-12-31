@@ -282,6 +282,19 @@ pub struct Node {
     /// until the node has asked for a map.
     #[serde(default)]
     pub cap_version: Option<u32>,
+    /// Whether the device is part of the tailnet. One that is not waits
+    /// for an administrator to approve it: it stays registered and
+    /// connected to the server, and is told about nobody and nobody
+    /// about it. The decision is about the device, so every node of one
+    /// machine has the same.
+    #[serde(default = "approved_by_default")]
+    pub approved: bool,
+}
+
+/// A node written down before devices could wait for approval was part
+/// of the tailnet.
+fn approved_by_default() -> bool {
+    true
 }
 
 /// Whether `route` is one of the two routes that make a node an exit
@@ -346,6 +359,11 @@ pub struct AuthKey {
     pub tags: BTreeSet<String>,
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
+    /// Whether a device that joins with the key is approved by it: it
+    /// does not wait for an administrator where new devices otherwise
+    /// do.
+    #[serde(default)]
+    pub preapproved: bool,
     /// What its creator wrote about the key, for people to read.
     #[serde(default)]
     pub description: String,

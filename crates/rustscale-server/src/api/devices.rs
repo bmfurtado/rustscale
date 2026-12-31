@@ -9,7 +9,7 @@ use rustscale_types::{Node, NodeId, User};
 use serde::{Deserialize, Serialize};
 
 use super::auth::{Action, Caller};
-use super::{ApiError, ApiResult, allow, check_tailnet};
+use super::{ApiError, ApiJson, ApiResult, allow, check_tailnet};
 use crate::AppState;
 use crate::control::TAGGED_DEVICES_LOGIN;
 use crate::tailcfg::format_time;
@@ -99,8 +99,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         name: format!("{}.{}", node.given_name, state.tailnet.config().base_domain),
         id: node.id.0.to_string(),
         node_id: node.id.0.to_string(),
-        // No device waits for approval here.
-        authorized: true,
+        authorized: node.approved,
         user,
         key_expiry_disabled: node.key_expiry.is_none(),
         blocks_incoming_connections: hostinfo("ShieldsUp")
@@ -120,7 +119,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         machine_key: node.machine_key.to_string(),
         node_key: node.node_key.to_string(),
         os: text("OS"),
-        update_available: false,
+        update_available: state.tailnet.update_available(&node),
         advertised_routes: all.then(|| routes(&advertised)),
         enabled_routes: all.then(|| routes(&enabled)),
         tags: node.tags.into_iter().collect(),
@@ -197,7 +196,7 @@ pub(super) async fn set_tags(
     State(state): State<AppState>,
     caller: Caller,
     Path(id): Path<String>,
-    Json(request): Json<SetTags>,
+    ApiJson(request): ApiJson<SetTags>,
 ) -> ApiResult<()> {
     allow(&caller, Action::WriteDevices)?;
     let id = device_id(&id)?;

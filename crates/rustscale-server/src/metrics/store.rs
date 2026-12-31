@@ -12,7 +12,7 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{
     ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient, OAuthClientId,
-    ProviderIdentity, Role, User, UserId, UserProfile,
+    ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
 };
 
 /// Upper bounds, in seconds, of the duration buckets: from a lookup in
@@ -181,6 +181,8 @@ timed_store! {
     policy() -> Option<String>;
     set_policy(text: Option<&str>) -> ();
     policy_version() -> u64;
+    tailnet_settings() -> TailnetSettings;
+    set_tailnet_settings(settings: &TailnetSettings) -> ();
     generation() -> u64;
     bump_generation() -> u64;
 }
@@ -237,6 +239,7 @@ mod tests {
     async fn a_timed_store_behaves_like_the_store_it_wraps() {
         suite::policy_text_is_kept_verbatim(&*store().0).await;
         suite::policy_version_counts_every_change(&*store().0).await;
+        suite::tailnet_settings_are_kept(&*store().0).await;
         suite::generation_only_goes_up(&*store().0).await;
         suite::versions_follow_their_transaction(&*store().0).await;
         suite::users_get_sequential_ids_and_unique_names(&*store().0).await;

@@ -26,7 +26,7 @@ const POLICY: &str = r#"{
     "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]
 }"#;
 
-async fn state() -> AppState {
+pub(super) async fn state() -> AppState {
     let cfg = Config::from_toml(
         "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\nbackend = \"memory\"\n\
          [dns]\nbase_domain = \"ts.example.com\"",
@@ -42,7 +42,7 @@ async fn state() -> AppState {
 }
 
 /// A client with `scopes` and `tags`: its id and its secret.
-async fn client(state: &AppState, scopes: &[&str], tags: &[&str]) -> (String, String) {
+pub(super) async fn client(state: &AppState, scopes: &[&str], tags: &[&str]) -> (String, String) {
     let set = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
     let store = &state.tailnet.plugins().store;
     let (secret, made) = auth::create_client(&**store, set(scopes), set(tags), "test".into())
@@ -93,7 +93,7 @@ async fn token_request(app: &Router, basic: Option<(&str, &str)>, form: &[(&str,
 }
 
 /// A token of a new client with `scopes` and `tags`.
-async fn token(state: &AppState, scopes: &[&str], tags: &[&str]) -> String {
+pub(super) async fn token(state: &AppState, scopes: &[&str], tags: &[&str]) -> String {
     let (id, secret) = client(state, scopes, tags).await;
     let form = [
         ("grant_type", "client_credentials"),
@@ -127,12 +127,12 @@ async fn call(
     (answer.status, answer.body)
 }
 
-fn key_request(tags: &[&str]) -> Value {
+pub(super) fn key_request(tags: &[&str]) -> Value {
     json!({"capabilities": {"devices": {"create": {"reusable": true, "tags": tags}}}})
 }
 
 /// Join a device with `auth_key`. Returns the outcome's error, if any.
-async fn join(state: &AppState, seed: u8, auth_key: &str) -> Result<(), String> {
+pub(super) async fn join(state: &AppState, seed: u8, auth_key: &str) -> Result<(), String> {
     let input = rustscale_core::RegisterInput {
         machine_key: MachineKey::from_bytes([seed; 32]),
         node_key: NodeKey::from_bytes([seed.wrapping_add(100); 32]),
@@ -877,6 +877,129 @@ async fn devices_are_listed_tagged_and_deleted() {
 }
 
 #[tokio::test]
+async fn a_key_and_a_device_say_whether_the_device_is_approved() {
+    let state = state().await;
+    state.tailnet.set_device_approval(true).await.unwrap();
+    let app = router(state.clone());
+    let token = token(&state, &["all"], &["tag:k8s-operator"]).await;
+    let keys = "/api/v2/tailnet/-/keys";
+    let key = |preauthorized: Option<bool>| {
+        let mut request = key_request(&["tag:k8s"]);
+        if let Some(preauthorized) = preauthorized {
+            request["capabilities"]["devices"]["create"]["preauthorized"] = json!(preauthorized);
+        }
+        request
+    };
+    let preauthorized =
+        |key: &Value| key["capabilities"]["devices"]["create"]["preauthorized"].clone();
+
+    // A key approves the devices that join with it only if asked to.
+    let (_, plain) = call(&app, Some(&token), "POST", keys, Some(key(None))).await;
+    assert_eq!(preauthorized(&plain), false);
+    let (_, approving) = call(&app, Some(&token), "POST", keys, Some(key(Some(true)))).await;
+    assert_eq!(preauthorized(&approving), true);
+    let path = format!("{keys}/{}", approving["id"].as_str().unwrap());
+    let (_, read) = call(&app, Some(&token), "GET", &path, None).await;
+    assert_eq!(preauthorized(&read), true);
+
+    join(&state, 1, plain["key"].as_str().unwrap())
+        .await
+        .unwrap();
+    join(&state, 2, approving["key"].as_str().unwrap())
+        .await
+        .unwrap();
+    let (_, listed) = call(&app, Some(&token), "GET", "/api/v2/tailnet/-/devices", None).await;
+    let authorized: Vec<_> = listed["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|device| (device["hostname"].clone(), device["authorized"].clone()))
+        .collect();
+    assert_eq!(
+        authorized,
+        [
+            (json!("device-1"), json!(false)),
+            (json!("device-2"), json!(true))
+        ]
+    );
+}
+
+/// As on Tailscale, the right to create keys is enough to create
+/// pre-approved ones: a client that may do nothing with devices lets
+/// devices in with the keys it makes.
+#[tokio::test]
+async fn a_client_that_only_creates_keys_can_create_preapproved_ones() {
+    let state = state().await;
+    state.tailnet.set_device_approval(true).await.unwrap();
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys"], &["tag:ci"]).await;
+    let devices = "/api/v2/tailnet/-/devices";
+    let (status, _) = call(&app, Some(&token), "GET", devices, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mut request = key_request(&["tag:ci"]);
+    request["capabilities"]["devices"]["create"]["preauthorized"] = json!(true);
+    let (status, key) = call(
+        &app,
+        Some(&token),
+        "POST",
+        "/api/v2/tailnet/-/keys",
+        Some(request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    assert_eq!(
+        key["capabilities"]["devices"]["create"]["preauthorized"],
+        true
+    );
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let nodes = state.tailnet.plugins().store.list_nodes().await.unwrap();
+    assert!(nodes[0].approved);
+}
+
+#[tokio::test]
+async fn a_device_says_whether_a_newer_client_exists_for_it() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["all"], &["tag:k8s-operator"]).await;
+    let (_, key) = call(
+        &app,
+        Some(&token),
+        "POST",
+        "/api/v2/tailnet/-/keys",
+        Some(key_request(&["tag:k8s"])),
+    )
+    .await;
+    // The device runs 1.90.0.
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let id = state.tailnet.plugins().store.list_nodes().await.unwrap()[0].id;
+    // What the list of devices and the device itself say.
+    let update_available = async || {
+        let (_, listed) = call(&app, Some(&token), "GET", "/api/v2/tailnet/-/devices", None).await;
+        let path = format!("/api/v2/device/{}", id.0);
+        let (_, one) = call(&app, Some(&token), "GET", &path, None).await;
+        [
+            listed["devices"][0]["updateAvailable"].clone(),
+            one["updateAvailable"].clone(),
+        ]
+    };
+    let newest = |tarballs: &str| {
+        state
+            .tailnet
+            .set_newest_clients(rustscale_core::NewestClients {
+                tarballs: tarballs.to_owned(),
+                ..Default::default()
+            });
+    };
+    // Nothing is known before the list of newest clients is read.
+    assert_eq!(update_available().await, [json!(false), json!(false)]);
+    newest("1.90.0");
+    assert_eq!(update_available().await, [json!(false), json!(false)]);
+    newest("1.92.3");
+    assert_eq!(update_available().await, [json!(true), json!(true)]);
+}
+
+#[tokio::test]
 async fn the_api_can_be_turned_off() {
     let mut state = state().await;
     let token = token(&state, &["all"], &["tag:ci"]).await;
@@ -892,4 +1015,39 @@ async fn the_api_can_be_turned_off() {
     // The control protocol is still there.
     let (status, _) = call(&app, None, "GET", "/health", None).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// A body is JSON whatever the request calls it, and one that is not
+/// the JSON asked for is refused with a message, as every refusal is.
+#[tokio::test]
+async fn a_body_is_read_as_json_and_a_wrong_one_is_refused_with_a_message() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys"], &["tag:ci"]).await;
+    let post = |content_type: Option<&str>, body: &str| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/v2/tailnet/-/keys")
+            .header("authorization", format!("Bearer {token}"));
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        send(&app, request.body(Body::from(body.to_owned())).unwrap())
+    };
+
+    // What `curl --data-binary` sends, and no content type at all.
+    let key = key_request(&["tag:ci"]).to_string();
+    for content_type in [Some("application/x-www-form-urlencoded"), None] {
+        let answer = post(content_type, &key).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    }
+
+    for wrong in [r#"{"capabilities": "all"}"#, "{", "", "tags=tag:ci"] {
+        let answer = post(Some("application/json"), wrong).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{wrong}");
+        let message = answer.body["message"].as_str().unwrap();
+        assert!(message.starts_with("invalid request body"), "{message}");
+    }
+    let keys = call(&app, Some(&token), "GET", "/api/v2/tailnet/-/keys", None).await;
+    assert_eq!(keys.1["keys"].as_array().unwrap().len(), 2);
 }

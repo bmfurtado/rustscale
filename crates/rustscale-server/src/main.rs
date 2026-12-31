@@ -68,6 +68,10 @@ enum Command {
     /// policy for someone to confirm who is behind them.
     #[command(subcommand)]
     SshChecks(SshChecksCommand),
+    /// Show or change the settings of the tailnet. They are kept in the
+    /// database and changed while the server runs.
+    #[command(subcommand)]
+    Settings(SettingsCommand),
     /// Manage who is signed in to the admin console.
     #[command(subcommand)]
     Web(WebCommand),
@@ -98,6 +102,21 @@ enum WebSessionsCommand {
     Revoke {
         /// The session's id, as `web sessions list` shows it.
         id: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SettingsCommand {
+    /// The settings as they are now.
+    Show,
+    /// Change settings. One that is not named stays as it is.
+    Set {
+        /// Whether a new device waits until an administrator approves
+        /// it (`nodes approve`) before it is part of the tailnet. It
+        /// changes no device that is already registered: switching it
+        /// off approves none of the devices that wait.
+        #[arg(long, value_name = "true|false")]
+        device_approval: Option<bool>,
     },
 }
 
@@ -297,6 +316,11 @@ struct CreateKey {
     /// administrator's own and may carry any tag the policy defines.
     #[arg(long = "as", value_name = "USER")]
     created_by: Option<String>,
+    /// A device that joins with this key is approved by it: it does not
+    /// wait for `nodes approve` where `settings set --device-approval true`
+    /// makes new devices wait.
+    #[arg(long)]
+    preapproved: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -305,6 +329,26 @@ enum NodesCommand {
         /// Only the nodes of this user, named as the USER column does.
         #[arg(short, long)]
         user: Option<String>,
+        /// Only the nodes of approved devices (`true`), or only those of
+        /// devices that wait for approval (`false`).
+        #[arg(long, value_name = "true|false")]
+        approved: Option<bool>,
+    },
+    /// Approve the device a node runs on, so that it becomes part of the
+    /// tailnet. Every node of that device is approved with it.
+    Approve {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short = 'i', long = "identifier", visible_alias = "id")]
+        id: u64,
+    },
+    /// Take a device's approval back: its nodes stay registered, but are
+    /// cut off from the others until it is approved again. A device that
+    /// holds a pre-approved key can approve itself again with it, so
+    /// expire that key first.
+    Unapprove {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short = 'i', long = "identifier", visible_alias = "id")]
+        id: u64,
     },
     Delete {
         id: u64,
@@ -444,6 +488,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Web(cmd) => web(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Nodes(cmd) => nodes(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
+        Command::Settings(cmd) => {
+            settings(&client(&cli.config, cli.socket)?, cli.output, cmd).await
+        }
         Command::Policy(cmd) => policy(&cli.config, cli.socket, cli.output, cmd).await,
     }
 }
@@ -468,7 +515,21 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         state.with_relay(relay)
     };
 
-    if state.tailnet.derp_map().await?.regions.is_empty() {
+    #[cfg(feature = "client-versions")]
+    if config.auto_update.check_client_versions {
+        let url = config.auto_update.client_versions_url.clone();
+        rustscale_server::client_versions::follow(state.tailnet.clone(), url)?;
+    }
+
+    // The stored policy can take relays away too; that is said apart
+    // from what the configuration lacks, which only the configuration
+    // can mend.
+    state.tailnet.warn_if_policy_leaves_no_relays().await;
+    // Relays the policy adds are relays too: only a server that sends
+    // its nodes none has something to mend in its configuration.
+    let configured = state.tailnet.configured_derp_map().await?;
+    let sent = state.tailnet.derp_map().await?;
+    if configured.regions.is_empty() && sent.regions.is_empty() {
         if config.derp.urls.is_empty() {
             tracing::warn!(
                 "no DERP relays configured: clients need one to finish connecting. \
@@ -809,6 +870,31 @@ fn ssh_check_id(text: &str) -> anyhow::Result<&str> {
     Ok(id)
 }
 
+async fn settings(
+    client: &admin::Client,
+    output: Output,
+    cmd: SettingsCommand,
+) -> anyhow::Result<()> {
+    let settings: admin::Settings = match cmd {
+        SettingsCommand::Show => client.get("/v1/settings").await?,
+        SettingsCommand::Set { device_approval } => {
+            let change = admin::ChangeSettings { device_approval };
+            client.put_for("/v1/settings", &change).await?
+        }
+    };
+    if output == Output::Json {
+        return print_json(&settings);
+    }
+    print_table(
+        &["SETTING", "VALUE"],
+        &[vec![
+            "device-approval".into(),
+            settings.device_approval.to_string(),
+        ]],
+    );
+    Ok(())
+}
+
 async fn ssh_checks(
     client: &admin::Client,
     output: Output,
@@ -1001,6 +1087,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                 tags: args.tags,
                 expires_in_secs,
                 created_by: args.created_by,
+                preapproved: args.preapproved,
             };
             let key: admin::PreAuthKey = client.post("/v1/preauthkeys", &req).await?;
             if output == Output::Json {
@@ -1039,6 +1126,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                         yes_no(k.reusable),
                         yes_no(k.ephemeral),
                         yes_no(k.used),
+                        yes_no(k.preapproved),
                         k.expires_at.unwrap_or_else(|| "never".into()),
                         k.tags.join(","),
                     ]
@@ -1053,6 +1141,7 @@ async fn keys(client: &admin::Client, output: Output, cmd: KeysCommand) -> anyho
                     "REUSABLE",
                     "EPHEMERAL",
                     "USED",
+                    "PREAPPROVED",
                     "EXPIRES",
                     "TAGS",
                 ],
@@ -1222,10 +1311,34 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
             }
             print_routes(vec![node]);
         }
-        NodesCommand::List { user } => {
-            let path = match user {
-                Some(user) => format!("/v1/nodes?user={}", query_value(&user)),
-                None => "/v1/nodes".into(),
+        NodesCommand::Approve { id } | NodesCommand::Unapprove { id } => {
+            let approved = matches!(cmd, NodesCommand::Approve { .. });
+            let node: admin::Node = client
+                .put_for(
+                    &format!("/v1/nodes/{id}/approval"),
+                    &admin::ApproveNode { approved },
+                )
+                .await?;
+            if output == Output::Json {
+                return print_json(&node);
+            }
+            if node.approved {
+                println!("node {id} ({}) approved", node.hostname);
+            } else {
+                println!("node {id} ({}) waits for approval", node.hostname);
+            }
+        }
+        NodesCommand::List { user, approved } => {
+            let mut query = Vec::new();
+            if let Some(user) = user {
+                query.push(format!("user={}", query_value(&user)));
+            }
+            if let Some(approved) = approved {
+                query.push(format!("approved={approved}"));
+            }
+            let path = match query.as_slice() {
+                [] => "/v1/nodes".into(),
+                query => format!("/v1/nodes?{}", query.join("&")),
             };
             let nodes: Vec<admin::Node> = client.get(&path).await?;
             if output == Output::Json {
@@ -1246,6 +1359,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         },
                         n.ipv6.unwrap_or_default(),
                         yes_no(n.online),
+                        yes_no(n.approved),
                         yes_no(n.ephemeral),
                         match n.key_expiry {
                             Some(_) if n.expired => "expired".into(),
@@ -1254,6 +1368,9 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         },
                         match (n.client_version, n.client_updating) {
                             (Some(version), true) => format!("{version} (updating)"),
+                            (Some(version), false) if n.update_available => {
+                                format!("{version} (update available)")
+                            }
                             (Some(version), false) => version,
                             (None, true) => "(updating)".into(),
                             (None, false) => String::new(),
@@ -1271,6 +1388,7 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                     "IPV4",
                     "IPV6",
                     "ONLINE",
+                    "APPROVED",
                     "EPHEMERAL",
                     "EXPIRES",
                     "CLIENT",

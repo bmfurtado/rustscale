@@ -1,0 +1,381 @@
+//! What the API takes and gives, held against the OpenAPI schema
+//! Tailscale publishes for its own API.
+//!
+//! The schema is downloaded when the tests run, so they are ignored by
+//! default and run with the other tests that need the network. A copy
+//! on disk is used instead when `RUSTSCALE_OPENAPI_SCHEMA` names one.
+//!
+//! Tailscale's schema says which fields there are and of what type, and
+//! lets any other field through. Here it is read strictly: a field the
+//! schema does not name is a failure, since a client written against
+//! Tailscale would never read it and a misspelt name would otherwise
+//! pass.
+
+use std::process::Command;
+use std::sync::OnceLock;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use serde_json::{Map, Value, json};
+use tower::ServiceExt;
+
+use super::tests::{join, key_request, state, token};
+use crate::router;
+
+/// An answer's body: `None` for an empty one, which is not the same as
+/// a body saying `null`.
+struct Answered(Option<Value>);
+
+impl std::ops::Deref for Answered {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        self.0.as_ref().unwrap_or(&Value::Null)
+    }
+}
+
+impl std::fmt::Display for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(body) => body.fmt(f),
+            None => f.write_str("no body"),
+        }
+    }
+}
+
+/// Send a request and give the answer's status and body. A body that
+/// is there has to be JSON.
+async fn call(
+    app: &Router,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Answered) {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let body = match body {
+        Some(json) => {
+            request = request.header("content-type", "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let res = app
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    if bytes.is_empty() {
+        return (status, Answered(None));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("{method} {path} answered {status} with {text:?}: {e}"));
+    (status, Answered(Some(json)))
+}
+
+const SCHEMA_URL: &str = "https://api.tailscale.com/api/v2?outputOpenapiSchema=true";
+
+/// Tailscale's schema, with every object that lists its properties
+/// closed to others.
+fn schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let text = match std::env::var("RUSTSCALE_OPENAPI_SCHEMA") {
+            Ok(path) => std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")),
+            Err(_) => {
+                let out = Command::new("curl")
+                    .args(["--silent", "--show-error", "--fail", "--max-time", "60"])
+                    .arg(SCHEMA_URL)
+                    .output()
+                    .expect("running curl");
+                assert!(
+                    out.status.success(),
+                    "downloading {SCHEMA_URL}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).expect("the schema is UTF-8")
+            }
+        };
+        let mut schema: Value = serde_norway::from_str(&text).expect("the schema is YAML");
+        close(&mut schema);
+        schema
+    })
+}
+
+/// Give every schema object with `properties` and no word on other
+/// properties `additionalProperties: false`.
+fn close(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let lists_properties = map.get("properties").is_some_and(Value::is_object)
+                && map.get("type").is_none_or(|kind| kind == "object");
+            if lists_properties && !map.contains_key("additionalProperties") {
+                map.insert("additionalProperties".into(), Value::Bool(false));
+            }
+            // An example is data, not a schema.
+            for (name, inner) in map.iter_mut() {
+                if name != "example" && name != "examples" {
+                    close(inner);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(close),
+        _ => {}
+    }
+}
+
+/// What the schema says about `method` on `path`, a path as the schema
+/// writes it: `/tailnet/{tailnet}/keys`.
+fn operation(path: &str, method: &str) -> &'static Map<String, Value> {
+    schema()["paths"][path][method.to_lowercase()]
+        .as_object()
+        .unwrap_or_else(|| panic!("Tailscale's schema has no {method} {path}"))
+}
+
+/// Problems `instance` has under the schema found at `pointer`, a JSON
+/// pointer into Tailscale's document.
+fn problems(pointer: &str, instance: &Value) -> Vec<String> {
+    let root = schema();
+    let Some(Value::Object(found)) = root.pointer(pointer) else {
+        panic!("Tailscale's schema has no schema at {pointer}");
+    };
+    // The schema as a document of its own, with the components its
+    // references point into carried along.
+    let mut document = found.clone();
+    document.insert(
+        "$schema".into(),
+        "https://json-schema.org/draft/2020-12/schema".into(),
+    );
+    document.insert("components".into(), root["components"].clone());
+    let document = Value::Object(document);
+    let validator = jsonschema::options()
+        .should_validate_formats(true)
+        .build(&document)
+        .expect("Tailscale's schema is a valid schema");
+    validator
+        .iter_errors(instance)
+        .map(|error| format!("{}: {error}", error.instance_path()))
+        .collect()
+}
+
+/// `~` and `/` as a JSON pointer writes them inside a name.
+fn escaped(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+
+/// Hold a request's body against what the schema lets `method` on
+/// `path` take.
+fn check_request(path: &str, method: &str, body: &Value) {
+    operation(path, method);
+    let pointer = format!(
+        "/paths/{}/{}/requestBody/content/application~1json/schema",
+        escaped(path),
+        method.to_lowercase()
+    );
+    let found = problems(&pointer, body);
+    assert!(found.is_empty(), "{method} {path} takes {body}: {found:#?}");
+}
+
+/// Refusals this server gives that Tailscale's schema does not declare
+/// for the operation: the schema declares 401 nowhere, and for creating
+/// a key neither a 400 for a body that cannot be used nor a 403 for a
+/// caller that may not. They are held to the schema's error object,
+/// which is all the schema says about them.
+const UNDECLARED: [(&str, &str, StatusCode); 3] = [
+    ("GET", KEYS, StatusCode::UNAUTHORIZED),
+    ("POST", KEYS, StatusCode::BAD_REQUEST),
+    ("POST", KEYS, StatusCode::FORBIDDEN),
+];
+
+/// Hold an answer against the schema. Its status must be one the
+/// operation declares, or a refusal listed in [`UNDECLARED`]. Its body
+/// must have the declared shape, or be absent where none is declared;
+/// an undeclared refusal must be Tailscale's error object.
+fn check_answer(path: &str, method: &str, status: StatusCode, answered: &Answered) {
+    let declared = &operation(path, method)["responses"][status.as_str()];
+    let pointer = if let Some(shared) = declared["$ref"].as_str() {
+        // One of the answers the schema writes once for all operations.
+        let shared = shared
+            .strip_prefix('#')
+            .expect("a reference into the schema");
+        format!("{shared}/content/application~1json/schema")
+    } else if declared.is_object() {
+        if declared["content"]["application/json"]["schema"].is_null() {
+            assert!(
+                answered.0.is_none(),
+                "{method} {path} answers {status} with no body on Tailscale, here with {answered}"
+            );
+            return;
+        }
+        format!(
+            "/paths/{}/{}/responses/{}/content/application~1json/schema",
+            escaped(path),
+            method.to_lowercase(),
+            status.as_str()
+        )
+    } else {
+        assert!(
+            UNDECLARED.contains(&(method, path, status)),
+            "Tailscale's schema has no {status} for {method} {path}"
+        );
+        "/components/schemas/Error".to_owned()
+    };
+    let body = answered
+        .0
+        .as_ref()
+        .unwrap_or_else(|| panic!("{method} {path} answered {status} with no body"));
+    let found = problems(&pointer, body);
+    assert!(
+        found.is_empty(),
+        "{method} {path} answered {status} with {body}: {found:#?}"
+    );
+}
+
+const KEYS: &str = "/tailnet/{tailnet}/keys";
+const KEY: &str = "/tailnet/{tailnet}/keys/{keyId}";
+const DEVICES: &str = "/tailnet/{tailnet}/devices";
+const DEVICE: &str = "/device/{deviceId}";
+const DEVICE_TAGS: &str = "/device/{deviceId}/tags";
+
+/// The reading of the schema is strict enough to catch what it is for:
+/// a field Tailscale does not have, a field of the wrong type, and a
+/// value outside those Tailscale lists.
+#[test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+fn the_schema_is_read_strictly() {
+    let key = json!({"id": "1", "keyType": "auth", "created": "2026-01-02T03:04:05Z"});
+    assert_eq!(problems("/components/schemas/Key", &key), [""; 0]);
+    for wrong in [
+        json!({"id": "1", "keytype": "auth"}),
+        json!({"id": 1}),
+        json!({"keyType": "password"}),
+        json!({"created": "yesterday"}),
+        json!({"capabilities": {"devices": {"create": {"reuseable": true}}}}),
+    ] {
+        assert!(
+            !problems("/components/schemas/Key", &wrong).is_empty(),
+            "{wrong} passed"
+        );
+    }
+    assert!(!problems("/components/schemas/Error", &json!({})).is_empty());
+}
+
+/// Keys: what a client sends to create one, and every answer about
+/// keys, are as Tailscale's schema has them.
+#[tokio::test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+async fn keys_are_taken_and_given_as_tailscales_schema_has_them() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys"], &["tag:ci"]).await;
+    let token = Some(token.as_str());
+
+    let mut request = key_request(&["tag:ci"]);
+    request["expirySeconds"] = json!(3600);
+    request["description"] = json!("ci runners");
+    request["capabilities"]["devices"]["create"]["ephemeral"] = json!(true);
+    request["capabilities"]["devices"]["create"]["preauthorized"] = json!(true);
+    check_request(KEYS, "POST", &request);
+    let (status, created) =
+        call(&app, token, "POST", "/api/v2/tailnet/-/keys", Some(request)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    check_answer(KEYS, "POST", status, &created);
+    let id = created["id"].as_str().unwrap();
+
+    let (status, list) = call(&app, token, "GET", "/api/v2/tailnet/-/keys", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["keys"].as_array().unwrap().len(), 1, "{list}");
+    check_answer(KEYS, "GET", status, &list);
+
+    let one = format!("/api/v2/tailnet/-/keys/{id}");
+    let (status, key) = call(&app, token, "GET", &one, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(KEY, "GET", status, &key);
+
+    let (status, body) = call(&app, token, "DELETE", &one, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(KEY, "DELETE", status, &body);
+
+    // Refusals: no such key, a body that is not a key request, and a
+    // token that may not write keys.
+    let (status, body) = call(&app, token, "GET", "/api/v2/tailnet/-/keys/999", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    check_answer(KEY, "GET", status, &body);
+    let bad = Some(json!({"capabilities": "all"}));
+    let (status, body) = call(&app, token, "POST", "/api/v2/tailnet/-/keys", bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    check_answer(KEYS, "POST", status, &body);
+    let reader = super::tests::token(&state, &["auth_keys:read"], &["tag:ci"]).await;
+    let request = Some(key_request(&["tag:ci"]));
+    let (status, body) = call(
+        &app,
+        Some(&reader),
+        "POST",
+        "/api/v2/tailnet/-/keys",
+        request,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    check_answer(KEYS, "POST", status, &body);
+    let (status, body) = call(&app, None, "GET", "/api/v2/tailnet/-/keys", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    check_answer(KEYS, "GET", status, &body);
+}
+
+/// Devices: the list, one device, its tags and its deletion are as
+/// Tailscale's schema has them.
+#[tokio::test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+async fn devices_are_given_as_tailscales_schema_has_them() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(
+        &state,
+        &["auth_keys", "devices:core"],
+        &["tag:k8s-operator"],
+    )
+    .await;
+    let token = Some(token.as_str());
+    let request = Some(key_request(&["tag:k8s"]));
+    let (_, key) = call(&app, token, "POST", "/api/v2/tailnet/-/keys", request).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+
+    let (status, list) = call(&app, token, "GET", "/api/v2/tailnet/-/devices", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["devices"].as_array().unwrap().len(), 1, "{list}");
+    check_answer(DEVICES, "GET", status, &list);
+    let id = list["devices"][0]["id"].as_str().unwrap();
+
+    let one = format!("/api/v2/device/{id}");
+    let (status, device) = call(&app, token, "GET", &one, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(DEVICE, "GET", status, &device);
+
+    let tags = json!({"tags": ["tag:k8s"]});
+    check_request(DEVICE_TAGS, "POST", &tags);
+    let (status, body) = call(&app, token, "POST", &format!("{one}/tags"), Some(tags)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    check_answer(DEVICE_TAGS, "POST", status, &body);
+
+    // Refusals: a tag the client may not give, and no such device.
+    let tags = Some(json!({"tags": ["tag:db"]}));
+    let (status, body) = call(&app, token, "POST", &format!("{one}/tags"), tags).await;
+    assert!(status.is_client_error(), "{status} {body}");
+    check_answer(DEVICE_TAGS, "POST", status, &body);
+    let (status, body) = call(&app, token, "GET", "/api/v2/device/999", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    check_answer(DEVICE, "GET", status, &body);
+
+    let (status, body) = call(&app, token, "DELETE", &one, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(DEVICE, "DELETE", status, &body);
+}

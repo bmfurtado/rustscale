@@ -83,6 +83,11 @@ ready components).
 - Sign-ins, refusals and sign-outs are logged with the user and the
   session's number, never a token.
 
+- `/admin` is also where clients send a person whose device waits for
+  approval (note 0019), who may be nobody the console admits. So the
+  page says how a device is approved before anyone signs in, and still
+  does with the console turned off.
+
 ## Trade-offs
 
 - 30 days is long for a session that can rewrite the policy. It follows

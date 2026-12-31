@@ -564,6 +564,17 @@ impl TailscaleNode {
             .with_context(|| format!("{} has no peer {hostname}: {status:#}", self.hostname))
     }
 
+    /// What `tailscale status` prints for a person to read, whether or
+    /// not it reports the client as working.
+    pub fn status_text(&self) -> anyhow::Result<String> {
+        let out = self.container.exec(&["tailscale", "status"])?;
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+
     /// `tailscale exit-node suggest`: the exit node the client would
     /// pick by itself, as the command prints it, or an error when it has
     /// none to suggest.
@@ -641,6 +652,34 @@ impl TailscaleNode {
         self.container
             .exec_ok(&["tailscale", "set", &flag])
             .map(drop)
+    }
+
+    /// Ask the peer `exit_node` to look up `name` as a client using it
+    /// as an exit node does, at the DNS endpoint peers serve for each
+    /// other. Gives the whole HTTP answer, status line first.
+    pub fn ask_exit_node_for_name(&self, exit_node: &str, name: &str) -> anyhow::Result<String> {
+        let peer = self.known_peer(exit_node)?;
+        let url = peer["PeerAPIURL"][0]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("{exit_node} serves nothing to peers: {peer:#}"))?;
+        let (ip, port) = url
+            .strip_prefix("http://")
+            .and_then(|at| at.rsplit_once(':'))
+            .ok_or_else(|| anyhow::anyhow!("unexpected peer URL {url}"))?;
+        // Userspace networking: only tailscaled itself reaches peers.
+        // The pause keeps the connection open for the answer.
+        let script = format!(
+            "(printf 'GET /dns-query?q={name}&t=A HTTP/1.0\\r\\nHost: {ip}:{port}\\r\\n\\r\\n'; sleep 5) \
+             | timeout 15 tailscale nc {ip} {port}"
+        );
+        let out = self.container.exec(&["sh", "-c", &script])?;
+        let answer = String::from_utf8_lossy(&out.stdout).into_owned();
+        anyhow::ensure!(
+            answer.starts_with("HTTP/"),
+            "no answer from {exit_node}: {answer}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(answer)
     }
 
     /// This node's first Tailscale IPv4 address.

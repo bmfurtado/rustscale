@@ -2,9 +2,9 @@
 //!
 //! Headscale publishes these under `hscontrol/policy/v2/testdata/`
 //! (BSD-3-Clause). A capture holds the whole netmap of every device, of
-//! which the policy tests need only the packet filter, the list of peers
-//! and, for `nodeAttrs`, the device's capabilities, so the import keeps
-//! those and drops the rest.
+//! which the policy tests need only the packet filter, the list of peers,
+//! for `nodeAttrs` the device's capabilities and for `derpMap` the relay
+//! regions it was sent, so the import keeps those and drops the rest.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -99,6 +99,12 @@ fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
         other => bail!("unexpected api_response_code: {other:?}"),
     };
 
+    // Filed with the `nodeAttrs` captures, but about the policy's
+    // `derpMap` section.
+    let about_relays = capture["test_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("nodeattrs-derpmap-"));
+
     let mut devices = BTreeMap::new();
     // Devices captured after a rejected policy still show the previous
     // policy, so they say nothing about this one.
@@ -156,6 +162,9 @@ fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
                 // serde_json keeps object keys sorted.
                 reduced["capabilities"] = json!(caps.keys().collect::<Vec<_>>());
                 reduced["addresses"] = device["netmap"]["SelfNode"]["Addresses"].clone();
+                if about_relays {
+                    reduced["relays"] = relays(&device["netmap"]["DERPMap"]);
+                }
             }
             devices.insert(name.clone(), reduced);
         }
@@ -190,6 +199,28 @@ fn reduce(text: &str, keep: Keep) -> anyhow::Result<Value> {
         reduced["failures"] = failures.clone();
     }
     Ok(reduced)
+}
+
+/// What a device was told of relays, for the captures about the policy's
+/// `derpMap`: the ids of the regions it was sent, in full those in the
+/// range a policy may add (Tailscale's own regions are someone else's
+/// servers and change over time), and whether it was sent `HomeParams`.
+fn relays(map: &Value) -> Value {
+    let mut ids = Vec::new();
+    let mut added = BTreeMap::new();
+    for (key, region) in map["Regions"].as_object().into_iter().flatten() {
+        let Ok(id) = key.parse::<u32>() else { continue };
+        ids.push(id);
+        if (900..=999).contains(&id) {
+            added.insert(key.clone(), region.clone());
+        }
+    }
+    ids.sort_unstable();
+    json!({
+        "region_ids": ids,
+        "added": added,
+        "home_params": !map["HomeParams"].is_null(),
+    })
 }
 
 /// The routes the control plane was serving for `name`: what it listed in
