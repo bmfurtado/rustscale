@@ -176,6 +176,8 @@ pub(super) async fn create(
         ephemeral: create.ephemeral,
         tags,
         expires_at: Some(now + lifetime),
+        // Whoever may create keys may create pre-approved ones, as on
+        // Tailscale: no right over devices is asked for (decision 0019).
         preapproved: create.preauthorized,
     };
     let store = &state.tailnet.plugins().store;

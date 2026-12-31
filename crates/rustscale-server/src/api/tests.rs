@@ -924,6 +924,39 @@ async fn a_key_and_a_device_say_whether_the_device_is_approved() {
     );
 }
 
+/// As on Tailscale, the right to create keys is enough to create
+/// pre-approved ones: a client that may do nothing with devices lets
+/// devices in with the keys it makes.
+#[tokio::test]
+async fn a_client_that_only_creates_keys_can_create_preapproved_ones() {
+    let state = state().await;
+    state.tailnet.set_device_approval(true).await.unwrap();
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys"], &["tag:ci"]).await;
+    let devices = "/api/v2/tailnet/-/devices";
+    let (status, _) = call(&app, Some(&token), "GET", devices, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mut request = key_request(&["tag:ci"]);
+    request["capabilities"]["devices"]["create"]["preauthorized"] = json!(true);
+    let (status, key) = call(
+        &app,
+        Some(&token),
+        "POST",
+        "/api/v2/tailnet/-/keys",
+        Some(request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    assert_eq!(
+        key["capabilities"]["devices"]["create"]["preauthorized"],
+        true
+    );
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let nodes = state.tailnet.plugins().store.list_nodes().await.unwrap();
+    assert!(nodes[0].approved);
+}
+
 #[tokio::test]
 async fn a_device_says_whether_a_newer_client_exists_for_it() {
     let state = state().await;

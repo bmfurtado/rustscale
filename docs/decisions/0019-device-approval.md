@@ -89,6 +89,20 @@ A device that holds a reusable pre-approved key can approve itself
 again by joining with it. Expire the key first. Tailscale and Headscale
 behave the same way.
 
+### Who may create pre-approved keys
+
+Whoever may create keys. On the admin socket that is the
+administrator. Through the API v2 it is the roles that manage keys
+(Owner, Admin, IT admin and Network admin) and OAuth clients with the
+`auth_keys` scope.
+
+A Network admin, and a client with only `auth_keys`, may not approve
+a device, but can let devices in with a pre-approved key. Tailscale
+works the same way: its documentation asks only for the right to
+generate keys, and for the `auth_keys` scope when an OAuth client
+passes `preauthorized=true`. Tailscale's GitHub Action and its
+Kubernetes operator rely on that.
+
 ### For the API v2
 
 `Tailnet::set_node_approval(node, approved)` is the operation behind
