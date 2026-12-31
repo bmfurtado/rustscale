@@ -3017,12 +3017,9 @@ fn force_a_new_login(
     // rather than being let through on the strength of its old key.
     let second_url = login();
     assert_ne!(second_url, first_url);
-    // Before 1.90 a client is on its way between two states here.
-    let state_while_waiting = if tailscale_is_at_least(90) {
-        a.backend_state().unwrap()
-    } else {
-        "Running".to_owned()
-    };
+    // Before 1.90 a client is on its way between two states here, so
+    // there is no one state to compare.
+    let state_while_waiting = tailscale_is_at_least(90).then(|| a.backend_state().unwrap());
     let nodes_while_waiting = nodes();
 
     approve(&second_url);
@@ -3077,7 +3074,8 @@ fn forcing_a_new_login_goes_through_the_login_page_as_on_headscale() {
     assert_eq!(
         ours,
         serde_json::json!({
-            "state while waiting for the new login": "Running",
+            // Not checked before 1.90.
+            "state while waiting for the new login": tailscale_is_at_least(90).then_some("Running"),
             "nodes before, while waiting, after": [1, 1, 1],
             "same node": true,
             "same address": true,
