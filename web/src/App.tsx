@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { type Session, describe, fetchSession, signOut } from "./api";
 import { MachinePage } from "./machine";
 import { Machines } from "./machines";
-import { Policy, type PolicyDraft } from "./policy";
+import { Policy, type PolicyDraft, isEdited } from "./policy";
 import { ROLES } from "./roles";
 import { Link, usePath } from "./router";
 import { ServerProvider } from "./server";
@@ -137,6 +137,15 @@ function Console({ session, onSignedOut }: ConsoleProps) {
 
 function Page({ path, session }: { path: string; session: Session }) {
   const [draft, setDraft] = useState<PolicyDraft | null>(null);
+  const edited = isEdited(draft);
+  useEffect(() => {
+    if (!edited) {
+      return;
+    }
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [edited]);
   if (path === "/") {
     return <Overview session={session} />;
   }

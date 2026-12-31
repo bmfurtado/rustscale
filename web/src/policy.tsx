@@ -28,6 +28,10 @@ export interface PolicyDraft {
   text: string;
 }
 
+export function isEdited(draft: PolicyDraft | null): boolean {
+  return draft !== null && draft.text !== draft.saved;
+}
+
 interface PolicyProps {
   /** Kept outside the page, so that a look at another loses nothing. */
   draft: PolicyDraft | null;
@@ -49,7 +53,7 @@ export function Policy({ draft, setDraft }: PolicyProps) {
   const [asking, setAsking] = useState<"save" | "discard" | null>(null);
   const [busy, setBusy] = useState(false);
   const writes = may("write-policy");
-  const edited = draft !== null && draft.text !== draft.saved;
+  const edited = isEdited(draft);
 
   const load = useCallback(
     async () => reading(await send("GET", PATH, { headers: { accept: HUJSON } })),
@@ -60,7 +64,7 @@ export function Policy({ draft, setDraft }: PolicyProps) {
   // those made while it is being read.
   const [before] = useState(draft);
   useEffect(() => {
-    if (before && before.text !== before.saved) {
+    if (isEdited(before)) {
       return;
     }
     load().then(
@@ -68,15 +72,6 @@ export function Policy({ draft, setDraft }: PolicyProps) {
       (error: unknown) => setVerdict({ ok: false, text: describe(error) }),
     );
   }, [before, load, setDraft]);
-
-  useEffect(() => {
-    if (!edited) {
-      return;
-    }
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [edited]);
 
   const change = useCallback(
     (text: string) => {

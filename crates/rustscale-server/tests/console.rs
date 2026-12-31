@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, require_docker};
@@ -47,6 +48,15 @@ macro_rules! require {
             return;
         }
     };
+}
+
+/// Has the tests of this file take turns. Chromium drops the requests
+/// under way when the machine's network changes, as it does when another
+/// test starts or removes a container.
+fn alone() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    // A test that failed has had its turn as well.
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A new one-time link that signs `user` in.
@@ -94,6 +104,7 @@ fn drive(
 #[ignore = "needs node and a browser; run in the integration CI job"]
 fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
     require!(missing());
+    let _turn = alone();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // No clients here, so no relays to fetch.
     let server = RustscaleProcess::start_with_tls(bin, "[derp]\nurls = []\n").unwrap();
@@ -129,6 +140,7 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
 #[ignore = "needs docker, node and a browser; run in the integration CI job"]
 fn an_administrator_manages_machines_in_a_browser() {
     require!(missing());
+    let _turn = alone();
     require_docker!();
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
@@ -231,6 +243,7 @@ fn an_administrator_manages_machines_in_a_browser() {
 #[ignore = "needs docker, node and a browser; run in the integration CI job"]
 fn an_administrator_edits_the_policy_in_a_browser() {
     require!(missing());
+    let _turn = alone();
     require_docker!();
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();

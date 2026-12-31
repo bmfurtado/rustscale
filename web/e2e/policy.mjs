@@ -69,6 +69,11 @@ const steps = {
     await editor.fill(POLICY);
     await page.getByRole("link", { name: "Machines" }).click();
     await page.getByRole("heading", { name: "Machines" }).waitFor();
+    // From there too the browser asks before it closes the console.
+    const closes = await page.evaluate(() =>
+      window.dispatchEvent(new Event("beforeunload", { cancelable: true })),
+    );
+    assert.equal(closes, false);
     await page.getByRole("link", { name: "Access policy" }).click();
     await editor.getByText("Written in the console.").waitFor();
     await page.getByText("Not saved yet").waitFor();
