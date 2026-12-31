@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -16,6 +17,28 @@ use anyhow::{Context, bail};
 /// A TCP port nothing is listening on right now.
 pub fn free_port() -> anyhow::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// A TCP port nothing is listening on right now, for a server to listen
+/// on both on this machine and inside its container.
+///
+/// Docker's DNS resolver listens in every container on a network of its
+/// own, on a port the system picks. [`free_port`] cannot see those and
+/// takes its ports from the same range, so the two would meet now and
+/// then. These are from below that range, which starts at 32768.
+pub(crate) fn free_port_for_container() -> anyhow::Result<u16> {
+    const PORTS: std::ops::Range<u16> = 20000..30000;
+    // Tests of one process take different ports, and so, most likely, do
+    // two processes.
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    for _ in PORTS {
+        let nth = std::process::id().wrapping_add(TAKEN.fetch_add(1, Ordering::Relaxed));
+        let port = PORTS.start + (nth % PORTS.len() as u32) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    bail!("no free port in {PORTS:?}")
 }
 
 /// The URL containers reach a rustscale on `port` of the host at.
