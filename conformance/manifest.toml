@@ -1346,7 +1346,7 @@ tests = [
 id = "api.openapi-schema"
 area = "api-v2"
 source = "tailscale-api"
-description = "Requests taken and answers given by the key, device, settings and policy file endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for 400 and 403 on key creation, which it leaves out; every refusal is its error object, also for a body that is not the JSON asked for"
+description = "Requests taken and answers given by the key, device, settings and policy file endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for some refusals (400, 403, 409) that it leaves out, each listed in the test by its request; every refusal is its error object, also for a body that is not the JSON asked for"
 status = "implemented"
 tests = [
     "rustscale-server::the_schema_is_read_strictly",
