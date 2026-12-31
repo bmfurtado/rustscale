@@ -9,6 +9,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hickory_net::client::{Client, ClientHandle};
@@ -72,12 +73,35 @@ pub enum Rfc2136Error {
     OutsideZone { name: String, zone: String },
     #[error("no address found for the nameserver {0}")]
     NoAddress(String),
+    #[error("the nameserver could not be reached: {0}")]
+    Unreachable(String),
     #[error("the nameserver did not answer in time")]
     TimedOut,
     #[error("talking to the nameserver failed: {0}")]
     Exchange(String),
     #[error("the nameserver refused the update: {0}")]
     Refused(ResponseCode),
+}
+
+impl Rfc2136Error {
+    /// Whether it is certain that the update changed nothing in the zone.
+    fn changed_nothing(&self) -> bool {
+        match self {
+            // Sent, and then no answer, or none that can be trusted.
+            Self::TimedOut | Self::Exchange(_) => false,
+            // Also what a nameserver says that passed the update on to
+            // another one and heard nothing back.
+            Self::Refused(code) => *code != ResponseCode::ServFail,
+            Self::Algorithm(_)
+            | Self::Name(_)
+            | Self::EmptyKey
+            | Self::Key(_)
+            | Self::Value
+            | Self::OutsideZone { .. }
+            | Self::NoAddress(_)
+            | Self::Unreachable(_) => true,
+        }
+    }
 }
 
 /// A nameserver that takes signed dynamic updates.
@@ -127,7 +151,7 @@ impl Rfc2136 {
     async fn address(&self) -> Result<SocketAddr, Rfc2136Error> {
         let mut found = tokio::net::lookup_host(&self.server)
             .await
-            .map_err(|e| Rfc2136Error::Exchange(e.to_string()))?;
+            .map_err(|e| Rfc2136Error::Unreachable(e.to_string()))?;
         found
             .next()
             .ok_or_else(|| Rfc2136Error::NoAddress(self.server.clone()))
@@ -154,17 +178,22 @@ impl Rfc2136 {
             .deadline()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or(DEFAULT_TIMEOUT);
+        // Set once the nameserver may have received the update.
+        let sent = AtomicBool::new(false);
         let exchange = async {
             let address = self.address().await?;
             let failed = |e: hickory_net::NetError| Rfc2136Error::Exchange(e.to_string());
             let (connecting, sender) =
                 TcpClientStream::new(address, None, Some(timeout), TokioRuntimeProvider::new());
-            let stream = connecting.await.map_err(failed)?;
+            let stream = connecting
+                .await
+                .map_err(|e| Rfc2136Error::Unreachable(e.to_string()))?;
             let signed = DnsMultiplexer::new(stream, sender)
                 .with_timeout(timeout)
                 .with_signer(self.signer.clone());
             let (mut client, background) = Client::<TokioRuntimeProvider>::from_sender(signed);
             let background = tokio::spawn(background);
+            sent.store(true, Ordering::Relaxed);
             let answer: Result<DnsResponse, _> = if add {
                 // Beside whatever the name holds; it need not exist yet.
                 client.append(rrset, zone, false).await
@@ -180,7 +209,12 @@ impl Rfc2136 {
         };
         tokio::time::timeout(timeout, exchange)
             .await
-            .unwrap_or(Err(Rfc2136Error::TimedOut))
+            .unwrap_or_else(|_| {
+                Err(match sent.load(Ordering::Relaxed) {
+                    true => Rfc2136Error::TimedOut,
+                    false => Rfc2136Error::Unreachable("timed out".into()),
+                })
+            })
     }
 }
 
@@ -209,9 +243,11 @@ fn name(text: &str) -> Result<Name, Rfc2136Error> {
 }
 
 fn backend(source: Rfc2136Error) -> PluginError {
-    PluginError::Backend {
-        plugin: PLUGIN,
-        source: Box::new(source),
+    let (plugin, unchanged) = (PLUGIN, source.changed_nothing());
+    let source = Box::new(source);
+    match unchanged {
+        true => PluginError::Unchanged { plugin, source },
+        false => PluginError::Backend { plugin, source },
     }
 }
 
@@ -287,6 +323,49 @@ mod tests {
             vec![],
         );
         assert!(matches!(made, Err(Rfc2136Error::EmptyKey)));
+    }
+
+    #[tokio::test]
+    async fn an_update_counts_as_not_made_only_when_that_is_certain() {
+        use tokio::io::AsyncReadExt;
+
+        let add_through = async |server: String, limit: Duration| {
+            let key = b"key".to_vec();
+            let provider =
+                Rfc2136::new(&server, "rustscale", KeyAlgorithm::HmacSha256, key).expect("valid");
+            let record = TxtRecord {
+                zone: "example.com".into(),
+                name: "_acme-challenge.laptop.example.com".into(),
+                value: "value".into(),
+                ttl: Duration::from_secs(60),
+            };
+            let ctx = Ctx::start(rustscale_plugin_api::RequestId(1)).until(Instant::now() + limit);
+            provider.add_txt(&ctx, &record).await.expect_err("fails")
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        // The nameserver takes the update and hangs up without a word.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut update = [0u8; 512];
+            assert!(stream.read(&mut update).await.unwrap() > 0);
+            drop(stream);
+            listener
+        });
+        let error = add_through(address.clone(), Duration::from_secs(10)).await;
+        assert!(matches!(error, PluginError::Backend { .. }), "{error}");
+        // It takes the connection and never answers.
+        let listener = server.await.unwrap();
+        let error = add_through(address.clone(), Duration::from_millis(300)).await;
+        assert!(matches!(error, PluginError::Backend { .. }), "{error}");
+        // Nobody is there to take it.
+        drop(listener);
+        let error = add_through(address, Duration::from_secs(10)).await;
+        assert!(matches!(error, PluginError::Unchanged { .. }), "{error}");
+
+        assert!(Rfc2136Error::Refused(ResponseCode::Refused).changed_nothing());
+        assert!(!Rfc2136Error::Refused(ResponseCode::ServFail).changed_nothing());
     }
 
     #[tokio::test]

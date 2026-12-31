@@ -17,6 +17,7 @@ pub mod derp;
 mod login;
 pub mod metrics;
 pub mod tailcfg;
+pub mod tcp;
 pub mod tls;
 mod web;
 
@@ -147,6 +148,45 @@ fn names_that_fit_two_users(
         }
     }
     found
+}
+
+/// Everything `serve` would refuse to start with that can be seen without
+/// starting: no network, no database, and nothing is written. The files
+/// the config names are read, so the caller needs the server's access to
+/// them.
+///
+/// Not part of [`Config::load`]: commands that only talk to a running
+/// server read the config too, and must work without that access.
+pub fn check_config(config: &Config) -> anyhow::Result<()> {
+    if let Some(files) = config.tls() {
+        files.check()?;
+    }
+    if let Some(oidc) = &config.oidc {
+        let settings = oidc_settings(config, oidc)?;
+        #[cfg(feature = "oidc")]
+        settings.check()?;
+        #[cfg(not(feature = "oidc"))]
+        match settings {}
+    }
+    if config.dns.certificates.enabled {
+        dns_plugins(&config.dns.certificates)?;
+    }
+    #[cfg(feature = "derp-url")]
+    if !config.derp.urls.is_empty() {
+        rustscale_derp_url::UrlDerpSource::new(&config.derp.urls)?;
+    }
+    // The server makes these two keys itself when they are missing.
+    let path = &config.noise_private_key_path;
+    if path.exists() {
+        ControlKey::load_or_create(path)
+            .with_context(|| format!("loading Noise key {}", path.display()))?;
+    }
+    #[cfg(feature = "derp-server")]
+    if config.derp.server.enabled && config.derp.server.private_key_path.exists() {
+        derp::load_key(&config.derp.server)?;
+    }
+    config.read_extra_records()?;
+    Ok(())
 }
 
 /// Build the tailnet from config by instantiating the selected plugins,
@@ -3188,12 +3228,35 @@ mod tests {
             |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         // The mode is the configured one, whatever the process's umask.
         let other = dir.path().join("other.sock");
-        let _owner_only = admin::bind(&other, config::SocketMode(0o600)).unwrap();
+        let owner_only = admin::bind(&other, config::SocketMode(0o600))
+            .await
+            .unwrap();
         assert_eq!(mode_of(&other), 0o600);
-        let _group_too = admin::bind(&other, config::SocketMode(0o770)).unwrap();
+        // A socket somebody listens on is another server's.
+        let error = admin::bind(&other, config::SocketMode(0o770))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already running"),
+            "{error:#}"
+        );
+        assert_eq!(mode_of(&other), 0o600);
+        // Once that server is gone, its socket is replaced. What it had
+        // left to clean up does not take the new one with it.
+        let left_behind = admin::SocketFile::new(&other).unwrap();
+        drop(owner_only);
+        let _group_too = admin::bind(&other, config::SocketMode(0o770))
+            .await
+            .unwrap();
         assert_eq!(mode_of(&other), 0o770);
+        drop(left_behind);
+        assert_eq!(mode_of(&other), 0o770);
+        drop(admin::SocketFile::new(&other).unwrap());
+        assert!(!other.exists());
 
-        let listener = admin::bind(&path, config::SocketMode::default()).unwrap();
+        let listener = admin::bind(&path, config::SocketMode::default())
+            .await
+            .unwrap();
         // Nothing is left next to the socket.
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -3208,7 +3271,9 @@ mod tests {
         std::fs::create_dir(&theirs).unwrap();
         std::fs::write(theirs.join("kept"), "x").unwrap();
         let other = beside.join("other.sock");
-        let _other = admin::bind(&other, config::SocketMode::default()).unwrap();
+        let _other = admin::bind(&other, config::SocketMode::default())
+            .await
+            .unwrap();
         assert!(theirs.join("kept").exists());
         let mut left: Vec<_> = std::fs::read_dir(beside)
             .unwrap()
@@ -3221,7 +3286,9 @@ mod tests {
         // path is no longer than its final one.
         let room = 107 - dir.path().as_os_str().len() - "/".len();
         let longest = dir.path().join("s".repeat(room));
-        let _at_the_limit = admin::bind(&longest, config::SocketMode::default()).unwrap();
+        let _at_the_limit = admin::bind(&longest, config::SocketMode::default())
+            .await
+            .unwrap();
         assert_eq!(mode_of(&longest), 0o660);
         // So does one with a short file name.
         for name in ["a.s", "ab.s", "abc.s", "abcd.s"] {
@@ -3230,7 +3297,9 @@ mod tests {
             std::fs::create_dir_all(&deep).unwrap();
             let short = deep.join(name);
             assert_eq!(short.as_os_str().len(), 107);
-            let _short = admin::bind(&short, config::SocketMode::default()).unwrap();
+            let _short = admin::bind(&short, config::SocketMode::default())
+                .await
+                .unwrap();
             assert_eq!(mode_of(&short), 0o660);
             assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 1);
         }

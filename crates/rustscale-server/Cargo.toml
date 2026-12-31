@@ -57,6 +57,8 @@ rustscale-web-ui = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 ruzstd.workspace = true
 sha2 = "0.10"
+# TCP keep-alive, which neither std nor tokio can switch on.
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 getrandom = "0.3"
 serde.workspace = true

@@ -14,6 +14,15 @@ pub enum PluginError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// Like [`Backend`](Self::Backend), when it is certain that the
+    /// failed call changed nothing: the service was never reached, or it
+    /// said no. After any other error the change may have been made.
+    #[error("{plugin}: {source}")]
+    Unchanged {
+        plugin: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 pub type PluginResult<T> = Result<T, PluginError>;

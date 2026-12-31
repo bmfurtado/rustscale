@@ -1331,9 +1331,39 @@ fn default_base_domain() -> String {
     "rustscale.internal".into()
 }
 
+/// Refuse a `server_url` that login links and redirect addresses could
+/// not be made from by adding a path to it.
+fn check_server_url(url: &str) -> anyhow::Result<()> {
+    let host_and_port = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme))
+        .with_context(|| format!("server_url = {url:?} must start with https:// (or http://)"))?;
+    let host_and_port = host_and_port.strip_suffix('/').unwrap_or(host_and_port);
+    anyhow::ensure!(
+        !host_and_port.contains(['/', '?', '#', '@']),
+        "server_url = {url:?} must be a host with an optional port, without a user name, a \
+         path or a query"
+    );
+    let uri = url.parse::<axum::http::Uri>();
+    let host = uri.as_ref().ok().and_then(|uri| uri.host());
+    let host = host.filter(|host| !host.is_empty());
+    let host = host.with_context(|| format!("server_url = {url:?} names no valid host"))?;
+    let port_is_valid = match host_and_port.strip_prefix(host) {
+        Some("") => true,
+        Some(port) => port
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok())
+            .is_some_and(|port| port != 0),
+        None => false,
+    };
+    anyhow::ensure!(port_is_valid, "server_url = {url:?} has no valid port");
+    Ok(())
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let config: Self = toml::from_str(text)?;
+        check_server_url(&config.server_url)?;
         config.prefixes.validate()?;
         config.dns.validate(&config.server_url)?;
         config.derp.validate(&config.server_url)?;
@@ -1417,6 +1447,43 @@ mod tests {
     }
 
     #[test]
+    fn server_url_is_a_scheme_and_a_host() {
+        let with = |url: &str| Config::from_toml(&format!("server_url = {url:?}"));
+        for good in [
+            "https://rs.example.com",
+            "https://rs.example.com/",
+            "http://rs.example.com:8080",
+            "https://192.0.2.1:8443/",
+            "https://[2001:db8::1]",
+            "https://[2001:db8::1]:8443",
+        ] {
+            with(good).unwrap_or_else(|e| panic!("{good}: {e:#}"));
+        }
+        for bad in [
+            "",
+            "rs.example.com",
+            "rs.example.com:8080",
+            "ftp://rs.example.com",
+            "https://",
+            "https:///",
+            "https://:8080",
+            "https://rs.example.com:",
+            "https://rs.example.com:0",
+            "https://rs.example.com:99999",
+            "https://rs.example.com/control",
+            "https://rs.example.com//",
+            "https://rs.example.com?a=b",
+            "https://rs.example.com/#top",
+            "https://admin@rs.example.com",
+            "https://rs example.com",
+            " https://rs.example.com",
+        ] {
+            let error = with(bad).expect_err(bad);
+            assert!(format!("{error:#}").contains("server_url"), "{error:#}");
+        }
+    }
+
+    #[test]
     fn routers_are_probed_only_when_an_interval_is_set() {
         let with = |ha: &str| {
             Config::from_toml(&format!(
@@ -1497,8 +1564,10 @@ mod tests {
     #[test]
     fn node_expiry_parses_durations_and_zero() {
         let expiry = |text: &str| {
-            Config::from_toml(&format!("server_url = \"x\"\n[node]\nexpiry = \"{text}\""))
-                .map(|c| c.node.expiry.0)
+            Config::from_toml(&format!(
+                "server_url = \"http://x\"\n[node]\nexpiry = \"{text}\""
+            ))
+            .map(|c| c.node.expiry.0)
         };
         assert_eq!(
             expiry("30d").unwrap(),
@@ -1580,7 +1649,7 @@ mod tests {
             (&rustscale_types::Role::NetworkAdmin, &vec!["netops".into()])
         );
         assert!(oidc.role_groups.is_empty());
-        let unknown = "server_url = \"x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\n\
+        let unknown = "server_url = \"http://x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\n\
                        role_groups = { root = [\"wheel\"] }";
         assert!(Config::from_toml(unknown).is_err());
         assert_eq!(full.extra_params["domain_hint"], "example.com");
@@ -1588,8 +1657,7 @@ mod tests {
         assert!(!full.require_auth_time);
         assert!(full.read_client_secret().is_err());
 
-        let typo =
-            "server_url = \"x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\nalowed_users = []";
+        let typo = "server_url = \"http://x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\nalowed_users = []";
         assert!(Config::from_toml(typo).is_err());
     }
 
@@ -1600,7 +1668,7 @@ mod tests {
         std::fs::write(&path, "from-file\n").unwrap();
         let oidc = |extra: &str| {
             Config::from_toml(&format!(
-                "server_url = \"x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\n{extra}"
+                "server_url = \"http://x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\n{extra}"
             ))
             .unwrap()
             .oidc
@@ -2335,7 +2403,8 @@ mod tests {
     #[test]
     fn store_backends_parse() {
         let with_store = |store: &str| {
-            Config::from_toml(&format!("server_url = \"x\"\n[store]\n{store}")).map(|c| c.store)
+            Config::from_toml(&format!("server_url = \"http://x\"\n[store]\n{store}"))
+                .map(|c| c.store)
         };
         assert_eq!(
             with_store("backend = \"sqlite\"\npath = \"/data/rs.db\"").unwrap(),
@@ -2469,7 +2538,8 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_rejected() {
-        let err = Config::from_toml("server_url = \"x\"\nlisten_adr = \"0.0.0.0:1\"").unwrap_err();
+        let err =
+            Config::from_toml("server_url = \"http://x\"\nlisten_adr = \"0.0.0.0:1\"").unwrap_err();
         assert!(err.to_string().contains("listen_adr"), "{err}");
     }
 

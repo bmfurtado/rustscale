@@ -2978,6 +2978,7 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sha2 0.10.9",
+ "socket2",
  "subtle",
  "tempfile",
  "time",

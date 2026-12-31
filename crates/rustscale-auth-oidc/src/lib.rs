@@ -218,17 +218,17 @@ fn hash(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
 
-impl OidcLogin {
-    /// Check the configuration and read the provider's discovery
-    /// document and signing keys. Fails if the provider is unreachable,
-    /// so a typo in the issuer is found at startup, not at first login.
-    pub async fn discover(config: OidcConfig) -> Result<Self, OidcError> {
-        if config.client_id.is_empty() {
+impl OidcConfig {
+    /// Find the mistakes that can be seen without asking the provider.
+    pub fn check(&self) -> Result<(), OidcError> {
+        if self.client_id.is_empty() {
             return Err(OidcError::Config("client_id is empty".into()));
         }
-        RedirectUrl::new(config.redirect_url.clone())
+        IssuerUrl::new(self.issuer.clone())
+            .map_err(|e| OidcError::Config(format!("issuer URL: {e}")))?;
+        RedirectUrl::new(self.redirect_url.clone())
             .map_err(|e| OidcError::Config(format!("redirect URL: {e}")))?;
-        if let Some(name) = config
+        if let Some(name) = self
             .extra_params
             .keys()
             .find(|k| RESERVED_PARAMS.contains(&k.as_str()))
@@ -237,6 +237,16 @@ impl OidcLogin {
                 "extra_params may not set {name:?}"
             )));
         }
+        Ok(())
+    }
+}
+
+impl OidcLogin {
+    /// Check the configuration and read the provider's discovery
+    /// document and signing keys. Fails if the provider is unreachable,
+    /// so a typo in the issuer is found at startup, not at first login.
+    pub async fn discover(config: OidcConfig) -> Result<Self, OidcError> {
+        config.check()?;
         let http = reqwest::Client::builder()
             // The provider's endpoints come from its discovery document;
             // following redirects from them would let it point the

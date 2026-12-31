@@ -109,7 +109,7 @@ against a real DNS server and Let's Encrypt's test CA.
    What this cannot see: a host created below a node's name while the
    server holds a record of its own there, which is at most ten minutes
    after the node last asked, or until a restart if the provider failed
-   to take the record back, and a name put to use after its node got
+   to write the record or to take it back, and a name put to use after its node got
    a certificate. The base domain is to be kept for the tailnet alone.
 5. The `https` attribute in a policy's `nodeAttrs` is accepted again. It
    decides nothing: a node is given the `https` capability by the rules
@@ -129,11 +129,17 @@ against a real DNS server and Let's Encrypt's test CA.
 3. Clients never ask for a record to be removed. The server removes each
    value 10 minutes after it was last asked for, and all of them when it
    shuts down.
-4. Nothing is stored. After a crash a few random TXT values stay in the
+4. When the provider fails in a way that leaves open whether the record
+   was written (its answer was lost, say), the server has the record
+   removed before it answers the node, and remembers until it restarts
+   that one of its own records may be under the name. Otherwise a record
+   that was written after all would make the name look taken, and the node
+   could not get a certificate any more.
+5. Nothing is stored. After a crash a few random TXT values stay in the
    zone until someone deletes them. They prove nothing once Let's
    Encrypt has used them.
 
-Steps 1 to 4 follow Headscale, which runs them against every supported
+Steps 1, 2, 3 and 5 follow Headscale, which runs them against every supported
 client version.
 
 ## What is not built

@@ -157,9 +157,10 @@ struct State {
     /// published and to show up, so that repeated requests cannot pile
     /// up provider calls and DNS lookups.
     waiting: HashMap<NodeId, usize>,
-    /// Names at which the provider failed to remove a value of this
-    /// server's. The value is still in the zone, where it makes its
-    /// node's name exist; it must not be taken for someone else's.
+    /// Names at which a value of this server's may still be in the zone:
+    /// the provider failed to remove it, or it is not known whether it
+    /// was written. Such a value makes its node's name exist, which must
+    /// not be taken for someone else's doing.
     left: HashSet<String>,
     /// Set at shutdown. Clients' connections outlive the listener, so
     /// requests still come in.
@@ -449,6 +450,13 @@ impl Tailnet {
         let added = added.unwrap_or_else(|_| Err(PluginError::Invalid("timed out".into())));
         if let Err(e) = added {
             tracing::warn!(name = %record.name, error = %e, "publishing a certificate challenge");
+            if !matches!(e, PluginError::Unchanged { .. }) {
+                // The record may be there all the same. The name is
+                // remembered even if the removal succeeds: an update
+                // that is only late can still arrive after it.
+                challenges.state().left.insert(record.name.clone());
+                self.remove_record(&record).await;
+            }
             return Err(ChallengeError::Provider(e));
         }
 
@@ -534,7 +542,7 @@ impl Tailnet {
             .unwrap_or_else(|_| Err(PluginError::Invalid("timed out".into())));
         if let Err(e) = removed {
             tracing::warn!(name = %record.name, error = %e,
-                "a certificate challenge could not be removed and stays in the DNS zone; \
+                "a certificate challenge could not be removed and may stay in the DNS zone; \
                  it is of no use to anyone and can be deleted there");
             let mut state = self.inner.challenges.state();
             state.left.insert(record.name.clone());
@@ -543,10 +551,12 @@ impl Tailnet {
 
     /// Remove every published record and refuse new ones. For shutdown.
     pub async fn close_challenges(&self) {
+        // Before waiting for the provider, so that the requests that wait
+        // for it too give up instead of publishing more.
+        self.inner.challenges.state().closed = true;
         let _changing = self.inner.challenges.provider.lock().await;
         let published: Vec<Published> = {
             let mut state = self.inner.challenges.state();
-            state.closed = true;
             state
                 .values
                 .drain()
@@ -597,6 +607,8 @@ mod tests {
         records: Mutex<Vec<TxtRecord>>,
         changes: Mutex<Vec<String>>,
         failing: AtomicBool,
+        /// Adds records and then fails, as when the answer is lost.
+        losing_answers: AtomicBool,
         /// Refuses to remove records.
         keeping: AtomicBool,
         /// Takes ten seconds over every record it adds.
@@ -631,13 +643,19 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
             if self.failing.load(Ordering::Relaxed) {
-                return Err(PluginError::Invalid("account 1234 is locked".into()));
+                return Err(PluginError::Unchanged {
+                    plugin: "test-zone",
+                    source: "account 1234 is locked".into(),
+                });
             }
             self.changes
                 .lock()
                 .unwrap()
                 .push(format!("add {}", &record.value[..1]));
             self.records.lock().unwrap().push(record.clone());
+            if self.losing_answers.load(Ordering::Relaxed) {
+                return Err(PluginError::Invalid("the answer was lost".into()));
+            }
             Ok(())
         }
 
@@ -1305,6 +1323,106 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(zone.values_at(&own).len(), 4);
+    }
+
+    /// A setup whose public DNS shows what is in the zone.
+    async fn mirrored() -> Setup {
+        let mut setup = setup().await;
+        let mirror = Mirror(setup.zone.clone(), Mutex::default());
+        let mut plugins = setup.net.plugins().clone();
+        plugins.dns_propagation = Some(Arc::new(mirror));
+        setup.net = Tailnet::with_config(plugins, config());
+        setup
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_written_by_a_failed_call_does_not_lock_the_node_out() {
+        let Setup { net, zone } = mirrored().await;
+        join(&net, 1, "laptop").await;
+        let own = challenge("laptop");
+        let failed = |answer: Result<(), ChallengeError>| {
+            assert!(
+                matches!(answer, Err(ChallengeError::Provider(_))),
+                "{answer:?}"
+            );
+        };
+
+        // The record was written, though the provider says it failed: it
+        // is taken out again before the node is answered.
+        zone.losing_answers.store(true, Ordering::Relaxed);
+        failed(publish(&net, 1, &own, &value('a')).await);
+        assert_eq!(zone.changes(), ["add a", "remove a"]);
+        assert!(zone.values_at(&own).is_empty());
+
+        // The update arrives once more, after the removal. The name now
+        // exists in the public DNS, by this server's own doing.
+        let late = TxtRecord {
+            zone: ZONE.into(),
+            name: own.clone(),
+            value: value('a'),
+            ttl: CHALLENGE_TTL,
+        };
+        zone.records.lock().unwrap().push(late);
+        zone.losing_answers.store(false, Ordering::Relaxed);
+        publish(&net, 1, &own, &value('b')).await.unwrap();
+
+        // The same when the removal fails too.
+        join(&net, 2, "phone").await;
+        let own = challenge("phone");
+        zone.losing_answers.store(true, Ordering::Relaxed);
+        zone.keeping.store(true, Ordering::Relaxed);
+        failed(publish(&net, 2, &own, &value('c')).await);
+        assert_eq!(zone.values_at(&own), [value('c')]);
+        zone.losing_answers.store(false, Ordering::Relaxed);
+        publish(&net, 2, &own, &value('d')).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_record_is_not_taken_for_this_servers_own() {
+        let Setup { net, zone } = mirrored().await;
+        join(&net, 1, "laptop").await;
+        let own = challenge("laptop");
+        zone.failing.store(true, Ordering::Relaxed);
+        let refused = publish(&net, 1, &own, &value('a')).await;
+        assert!(
+            matches!(refused, Err(ChallengeError::Provider(_))),
+            "{refused:?}"
+        );
+        // Nothing was written, so there is nothing to remove, and what
+        // appears under the name later is somebody else's.
+        assert!(zone.changes().is_empty());
+        zone.failing.store(false, Ordering::Relaxed);
+        zone.records.lock().unwrap().push(TxtRecord {
+            zone: ZONE.into(),
+            name: own.clone(),
+            value: value('z'),
+            ttl: CHALLENGE_TTL,
+        });
+        let refused = publish(&net, 1, &own, &value('b')).await;
+        assert!(
+            matches!(refused, Err(ChallengeError::NameInUse)),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_waiting_for_the_provider_publish_nothing_after_shutdown_began() {
+        let Setup { net, zone } = setup().await;
+        join(&net, 1, "laptop").await;
+        zone.slow.store(true, Ordering::Relaxed);
+        for letter in ['a', 'b', 'c'] {
+            let net = net.clone();
+            tokio::spawn(
+                async move { publish(&net, 1, &challenge("laptop"), &value(letter)).await },
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Only the one the provider is at work on is waited for.
+        let started = Instant::now();
+        net.close_challenges().await;
+        assert_eq!(started.elapsed(), Duration::from_secs(9));
+        assert_eq!(zone.changes().len(), 2, "{:?}", zone.changes());
+        assert!(zone.records.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
