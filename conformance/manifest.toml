@@ -619,9 +619,11 @@ tests = [
 id = "policy.field-names"
 area = "policy"
 source = "tailscale-api"
-description = "Policy fields are taken in any letter case (`ACLs`, `TagOwners`), and `users`, `ports`, `user` and `allow` as the older names of `src`, `dst` and `accept`; a field given under two names is refused"
+description = "Policy fields are taken in any letter case (`ACLs`, `TagOwners`), and `users`, `ports`, `user` and `allow` as the older names of `src`, `dst` and `accept`; a field given twice, under one name or two, is refused"
 status = "implemented"
 tests = [
+    "rustscale-policy::a_key_given_twice_is_refused_and_still_loads_from_the_store",
+    "rustscale-policy::a_key_given_twice_in_one_object_is_noted_at_any_depth",
     "rustscale-policy::field_names_are_taken_in_any_letter_case",
     "rustscale-policy::the_older_field_names_of_acls_and_tests_are_taken",
     "rustscale-policy::a_field_given_under_two_names_is_refused",
@@ -672,6 +674,8 @@ description = "Policy file `tests` section: a policy that fails its own tests is
 status = "implemented"
 tests = [
     "rustscale-policy::policy_tests_pass_and_fail_as_on_tailscale",
+    "rustscale-policy::made_up_devices_stay_in_the_tailnet_whatever_ranges_the_policy_names",
+    "rustscale-policy::tests_checked_alone_hold_when_the_policy_names_the_tailnets_ranges",
     "rustscale-server::a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing",
     "rustscale-server::policy_check_accepts_and_refuses_files_without_a_server",
 ]

@@ -180,12 +180,17 @@ pub(super) async fn validate(
     let given = text(&body)?;
     let failed = |message: String| axum::Json(json!({ "message": message })).into_response();
     let passed;
-    let parsed = hujson::to_json(given)
-        .map_err(|e| e.to_string())
-        .and_then(|json| serde_json::from_str::<Value>(&json).map_err(|e| e.to_string()));
-    let candidate = match parsed {
+    let parsed = match hujson::parse(given) {
         Err(why) => return Ok(failed(format!("the body is not HuJSON: {why}"))),
-        Ok(Value::Array(tests)) => {
+        Ok(parsed) => parsed,
+    };
+    let candidate = match parsed.value {
+        Value::Array(tests) => {
+            // The engine is given the tests without the repeats it would
+            // refuse in a file.
+            if let Some(repeated) = parsed.repeated.first() {
+                return Ok(failed(format!("tests{repeated}")));
+            }
             // The file in force, with these tests in place of its own.
             let current = state.tailnet.policy().await?;
             let json = hujson::to_json(current.as_deref().unwrap_or(default_file(&state)))
@@ -205,11 +210,11 @@ pub(super) async fn validate(
             passed = StatusCode::OK.into_response();
             file.to_string()
         }
-        Ok(Value::Object(_)) => {
+        Value::Object(_) => {
             passed = axum::Json(json!({})).into_response();
             given.to_owned()
         }
-        Ok(_) => {
+        _ => {
             return Ok(failed(
                 "the body is neither a policy file nor a list of tests".into(),
             ));

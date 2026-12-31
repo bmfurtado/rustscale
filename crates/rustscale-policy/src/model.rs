@@ -341,12 +341,15 @@ impl Policy {
     }
 
     fn parse_with(text: &str, tolerated: &mut Tolerated) -> Result<Self, PolicyError> {
-        let json = hujson::to_json(text).map_err(|e| PolicyError::Syntax(e.to_string()))?;
-        let value: Value =
-            serde_json::from_str(&json).map_err(|e| PolicyError::Syntax(e.to_string()))?;
-        let Value::Object(top) = value else {
+        let parsed = hujson::parse(text).map_err(|e| PolicyError::Syntax(e.to_string()))?;
+        let Value::Object(top) = parsed.value else {
             return syntax("the policy must be an object");
         };
+        // Only the last one counts, so whatever the others say would be
+        // without effect. Accepted before that was noticed.
+        for repeated in &parsed.repeated {
+            refuse(tolerated, repeated.to_string())?;
+        }
 
         let mut policy = Policy::default();
         let mut acls = None;
@@ -991,6 +994,7 @@ fn parse_auto_approvers(
     for (name, (key, value)) in fields(sections, "autoApprovers", &[])? {
         match name.as_str() {
             "routes" => {
+                let mut written = BTreeMap::new();
                 for (route, owners) in object(value, "autoApprovers.routes")?.into_iter().flatten()
                 {
                     let Ok(net) = route.parse::<IpNet>() else {
@@ -1005,6 +1009,16 @@ fn parse_auto_approvers(
                                 "autoApprovers.routes[{route:?}]: has non-address bits set; \
                                  expected {}",
                                 net.trunc()
+                            ),
+                        )?;
+                    }
+                    // `fd00::/8` and `fd00:0::/8` are one prefix.
+                    if let Some(earlier) = written.insert(net.trunc(), route) {
+                        refuse(
+                            tolerated,
+                            format!(
+                                "autoApprovers.routes gives the same route twice, as \
+                                 {earlier:?} and {route:?}"
                             ),
                         )?;
                     }
@@ -1777,6 +1791,42 @@ mod tests {
                 Err(PolicyError::Invalid(message.to_owned())),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_key_given_twice_is_refused_and_still_loads_from_the_store() {
+        for (text, message, last) in [
+            (
+                r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}], "acls": []}"#,
+                r#"the policy gives "acls" more than once"#,
+                r#"{"acls": []}"#,
+            ),
+            (
+                r#"{"tagOwners": {"tag:web": ["alice@"], "tag:web": ["bob@"]}}"#,
+                r#"tagOwners gives "tag:web" more than once"#,
+                r#"{"tagOwners": {"tag:web": ["bob@"]}}"#,
+            ),
+            (
+                r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:22"], "dst": ["*:80"]}]}"#,
+                r#"acls[0] gives "dst" more than once"#,
+                r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:80"]}]}"#,
+            ),
+            (
+                r#"{"autoApprovers": {"routes": {"fd00:0::/8": ["alice@"], "fd00::/8": ["bob@"]}}}"#,
+                r#"autoApprovers.routes gives the same route twice, as "fd00:0::/8" and "fd00::/8""#,
+                r#"{"autoApprovers": {"routes": {"fd00::/8": ["bob@"]}}}"#,
+            ),
+        ] {
+            assert_eq!(
+                Policy::parse(text),
+                Err(PolicyError::Invalid(message.to_owned())),
+                "{text}"
+            );
+            // In force since before it was refused: it keeps its meaning.
+            let (stored, notes) = Policy::parse_stored(text).unwrap();
+            assert_eq!(notes, [message]);
+            assert_eq!(stored, Policy::parse(last).unwrap(), "{text}");
         }
     }
 

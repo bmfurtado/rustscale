@@ -11,13 +11,13 @@ repository.workspace = true
 ipnet.workspace = true
 rustscale-plugin-api.workspace = true
 rustscale-types.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 ruzstd.workspace = true
-serde.workspace = true
 
 [lints]
 workspace = true

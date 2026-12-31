@@ -2144,6 +2144,10 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     assert_eq!(validate(COMMENTED).await, "{}");
     assert!(!message(validate("{").await).is_empty());
     assert!(!message(validate(r#"{"acl": []}"#).await).is_empty());
+    assert_eq!(
+        message(validate(r#"{"acls": [], "acls": []}"#).await),
+        r#"the policy gives "acls" more than once"#
+    );
     assert!(!message(validate("3").await).is_empty());
     assert_eq!(state.tailnet.policy().await.unwrap(), None);
 
@@ -2159,6 +2163,12 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     assert_eq!(validate(open).await, "");
     let closed = r#"[{"src": "tag:ci", "deny": ["100.64.0.9:80"]}]"#;
     assert!(message(validate(closed).await).contains("100.64.0.9:80"));
+    // An expectation that would be dropped is not said to hold.
+    let twice = r#"[{"src": "tag:ci", "accept": ["100.64.0.9:443"], "accept": ["100.64.0.9:80"]}]"#;
+    assert_eq!(
+        message(validate(twice).await),
+        r#"tests[0] gives "accept" more than once"#
+    );
     // They take the place of the file's own, however it spells the name.
     const OWN_TESTS: &str = r#"{"TagOwners": {"tag:ci": []},
         "Tests": [{"src": "tag:ci", "accept": ["100.64.0.9:443"]}]}"#;

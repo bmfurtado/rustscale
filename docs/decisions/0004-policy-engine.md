@@ -74,6 +74,15 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   access that the author thinks the other rule set replaced. A stored
   `derpMap` with such a field, which was accepted before, keeps loading
   with the last one counting, and a warning.
+- **A key given twice in one object is refused.** (Proposed in #175,
+  which the maintainer asked to have done, 2026-12-31.) Two `acls`
+  sections, one tag twice in `tagOwners` or `dst` twice in one rule are an error
+  that names the key, at any depth, and so is one `autoApprovers` route
+  in two spellings (`fd00::/8` and `fd00:0::/8`). The reason is that of
+  the point above: JSON parsers keep the last one and say nothing, so
+  access could stay open that the author closed. What Tailscale does
+  with such a file is not documented. A stored policy with one keeps
+  loading with the last one counting, and a warning.
 - **Node attributes go to the client as written, except those that
   cannot work here.** (Accepted by the maintainer, 2026-12-30.) An
   attribute in `nodeAttrs` is a name the client interprets, such as
@@ -210,7 +219,10 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   worse than a stale test.
 - **`policy check` needs no server**, so there it runs the tests in a
   made-up tailnet with one device for every user and tag the policy
-  names, as Headscale does. It can pass a test that the real tailnet
+  names, as Headscale does. The devices get addresses outside the ranges
+  the policy names, so that a `deny` is not failed by a rule for a range
+  they happen to be in. Ranges that take in the whole tailnet do not
+  count, since every device is in those. It can pass a test that the real tailnet
   fails; `policy set` is the judgement that counts.
 - `PolicyEngine::check` takes the tailnet (`Option<TailnetView>`, `None`
   away from a server) for this.
