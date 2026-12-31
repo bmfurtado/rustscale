@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::header::{self, HeaderMap};
@@ -38,8 +38,8 @@ use tokio::time::Instant;
 
 use crate::AppState;
 use crate::admin::update_refusal;
-use crate::api::auth::{Action, Caller};
-use crate::api::{ApiError, ApiResult, allow};
+use crate::api::auth::{Action, Caller, create_personal_token};
+use crate::api::{ApiError, ApiJson, ApiResult, allow};
 use crate::login::{
     HOW_TO_APPROVE_A_DEVICE, account_of, begin_login, cookie, escape, failed, hash, is_token,
     message, page, random_token, redirect, same, with_cookie,
@@ -81,6 +81,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/admin/logout", post(logout))
         .route("/admin/api/session", get(session))
         .route("/admin/api/devices/{id}/update", post(update_client))
+        .route("/admin/api/tokens", post(create_token))
 }
 
 /// A sign-in link made on the admin socket, waiting to be used.
@@ -676,6 +677,53 @@ async fn update_client(
     }
     tracing::info!(node = id.0, by = ?caller.actor(), "client update started from the console");
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateToken {
+    #[serde(default)]
+    description: String,
+    days: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CreatedToken {
+    id: String,
+    /// The token itself, in this answer only.
+    key: String,
+    expires: String,
+}
+
+/// `POST /admin/api/tokens`: a personal access token of the API for the
+/// person signed in, never for another. This is here because on
+/// Tailscale too only the console makes one: a token cannot make itself
+/// a successor.
+async fn create_token(
+    State(state): State<AppState>,
+    session: Session,
+    ApiJson(request): ApiJson<CreateToken>,
+) -> ApiResult<Response> {
+    let caller = Caller::User {
+        id: session.user.id,
+        role: session.user.role,
+    };
+    allow(&caller, Action::WriteTokens)?;
+    let store = &state.tailnet.plugins().store;
+    let (key, token) = create_personal_token(
+        &**store,
+        &session.user,
+        request.description,
+        request.days,
+        SystemTime::now(),
+    )
+    .await?;
+    tracing::info!(token = %token.prefix, by = ?caller.actor(), "API access token created in the console");
+    let created = CreatedToken {
+        id: token.prefix,
+        key,
+        expires: format_time(token.expires_at),
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(created)).into_response())
 }
 
 /// `POST /admin/logout`: end this browser's session.

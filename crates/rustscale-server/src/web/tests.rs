@@ -905,3 +905,50 @@ async fn a_client_is_asked_to_update_by_those_who_manage_devices() {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
+
+#[tokio::test]
+async fn a_person_makes_an_access_token_of_their_own_in_the_console() {
+    let site = site("https://rs.example", None);
+    let nora = site.local_user("nora", Role::NetworkAdmin).await;
+    site.local_user("ann", Role::Auditor).await;
+    let make = ("POST", "/admin/api/tokens");
+    let wanted = json!({"description": "laptop", "days": 30});
+    let (cookie, csrf) = site.console_of("nora").await;
+
+    let (status, _) = site.call(make, &cookie, None, None, wanted.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for wrong in [
+        json!({"days": 0}),
+        json!({"days": 91}),
+        json!({"description": "x"}),
+        json!({"days": 1, "description": "x".repeat(51)}),
+    ] {
+        let (status, why) = site.call(make, &cookie, Some(&csrf), None, wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{why}");
+    }
+    let store = &site.state.tailnet.plugins().store;
+    assert_eq!(store.list_personal_tokens().await.unwrap(), []);
+
+    let (status, made) = site
+        .call(make, &cookie, Some(&csrf), None, wanted.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let bearer = format!("Bearer {}", made["key"].as_str().unwrap());
+    // It speaks for the person who made it, and makes no other token.
+    let keys = ("GET", "/api/v2/tailnet/-/keys");
+    let (status, listed) = site.call(keys, "", None, Some(&bearer), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["keys"][0]["id"], made["id"]);
+    assert_eq!(listed["keys"][0]["description"], "laptop");
+    assert_eq!(listed["keys"][0]["userId"], nora.id.0.to_string());
+    assert!(!listed.to_string().contains(made["key"].as_str().unwrap()));
+    let (status, _) = site
+        .call(make, "", None, Some(&bearer), wanted.clone())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (cookie, csrf) = site.console_of("ann").await;
+    let (status, _) = site.call(make, &cookie, Some(&csrf), None, wanted).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(store.list_personal_tokens().await.unwrap().len(), 1);
+}

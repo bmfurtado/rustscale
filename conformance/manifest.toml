@@ -1519,10 +1519,21 @@ tests = [
 ]
 
 [[feature]]
+id = "ext.web-ui.keys"
+area = "web-ui"
+source = "rustscale"
+description = "Keys in the admin console: create, list and revoke auth keys and one's own API access tokens"
+status = "implemented"
+tests = [
+    "rustscale-server::an_administrator_makes_and_revokes_keys_in_a_browser",
+    "rustscale-server::a_person_makes_an_access_token_of_their_own_in_the_console",
+]
+
+[[feature]]
 id = "ext.web-ui"
 area = "web-ui"
 source = "rustscale"
-description = "Web admin UI: users, keys, DNS and settings pages"
+description = "Web admin UI: users, DNS and settings pages"
 status = "planned"
 
 [[feature]]

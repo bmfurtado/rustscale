@@ -156,7 +156,7 @@ ready components).
   official Tailscale clients: one approved in the browser starts
   running, and sees its peer renamed, with the route that was enabled,
   and gone once it is removed. A policy file saved in the browser takes
-  their peers away.
+  their peers away, and an auth key made there joins one.
 
 Headscale has no console, so there is nothing to compare against
 there.

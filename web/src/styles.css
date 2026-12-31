@@ -273,6 +273,7 @@ button:disabled {
 }
 
 input[type="text"],
+input[type="number"],
 input[type="search"] {
   font: inherit;
   width: 100%;
@@ -438,4 +439,30 @@ label {
 .unsaved {
   align-self: center;
   margin: 0;
+}
+
+.field {
+  margin-bottom: 0.75rem;
+}
+
+.secret {
+  font-size: 0.95rem;
+  user-select: all;
+}
+
+.first {
+  margin-top: 0;
+}
+
+section > .scroll {
+  margin-top: 1rem;
+}
+
+/* For screen readers only. */
+.hidden {
+  position: absolute;
+  overflow: hidden;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
 }

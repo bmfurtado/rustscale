@@ -13,6 +13,7 @@ import { Dialog } from "./dialog";
 import { Badges, Connection } from "./machines";
 import { Link, navigate } from "./router";
 import { useLoaded, useServer } from "./server";
+import { parseTags } from "./tags";
 
 type Asking =
   | "rename"
@@ -353,16 +354,12 @@ function Rename({ device, path, onDone, onClose }: EditProps) {
 function EditTags({ device, path, onDone, onClose }: EditProps) {
   const { post } = useServer();
   const [text, setText] = useState(device.tags?.join(" ") ?? "");
-  const tags = text
-    .split(/[\s,]+/)
-    .filter(Boolean)
-    .map((tag) => (tag.startsWith("tag:") ? tag : `tag:${tag}`));
   return (
     <Dialog
       title={`Edit the tags of ${shortName(device)}`}
       action="Save tags"
       onConfirm={async () => {
-        await post(`${path}/tags`, { tags });
+        await post(`${path}/tags`, { tags: parseTags(text) });
         await onDone("Tags saved.");
       }}
       onClose={onClose}

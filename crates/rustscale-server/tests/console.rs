@@ -73,7 +73,7 @@ fn drive(
     script: &str,
     user: &str,
     link: &str,
-    env: (&str, &str),
+    env: &[(&str, &str)],
 ) -> Option<String> {
     // `CONSOLE_CHROMIUM`, if set, reaches the script as it is.
     let out = Command::new("node")
@@ -81,7 +81,7 @@ fn drive(
         .env("CONSOLE_URL", server.login_server())
         .env("CONSOLE_LINK", link)
         .env("CONSOLE_LOGIN", user)
-        .env(env.0, env.1)
+        .envs(env.iter().copied())
         .output()
         .expect("running node");
     let said = format!(
@@ -122,8 +122,8 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
     };
     assert!(sessions().is_empty());
 
-    let role = ("CONSOLE_ROLE", "Network admin");
-    require!(drive(&server, "console.mjs", "erin@local", &first, role));
+    let role = [("CONSOLE_ROLE", "Network admin")];
+    require!(drive(&server, "console.mjs", "erin@local", &first, &role));
     // The browser signed out: the server holds no session of erin's, so
     // the click reached it and was let through.
     assert!(sessions().is_empty(), "{:?}", sessions());
@@ -172,14 +172,14 @@ fn an_administrator_manages_machines_in_a_browser() {
     assert_eq!(newcomer.backend_state().unwrap(), "NeedsMachineAuth");
 
     // Someone who may only look is offered nothing that changes.
-    let look = ("CONSOLE_STEP", "look");
+    let look = [("CONSOLE_STEP", "look")];
     let ann = link(&server, "ann");
-    require!(drive(&server, "machines.mjs", "ann@local", &ann, look));
+    require!(drive(&server, "machines.mjs", "ann@local", &ann, &look));
     assert_eq!(newcomer.backend_state().unwrap(), "NeedsMachineAuth");
 
-    let manage = ("CONSOLE_STEP", "manage");
+    let manage = [("CONSOLE_STEP", "manage")];
     let erin = link(&server, "erin");
-    require!(drive(&server, "machines.mjs", "erin@local", &erin, manage));
+    require!(drive(&server, "machines.mjs", "erin@local", &erin, &manage));
     newcomer
         .wait_running(Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
@@ -204,9 +204,9 @@ fn an_administrator_manages_machines_in_a_browser() {
         std::thread::sleep(Duration::from_millis(500));
     }
 
-    let remove = ("CONSOLE_STEP", "remove");
+    let remove = [("CONSOLE_STEP", "remove")];
     let erin = link(&server, "erin");
-    require!(drive(&server, "machines.mjs", "erin@local", &erin, remove));
+    require!(drive(&server, "machines.mjs", "erin@local", &erin, &remove));
     newcomer
         .wait_for_peer_names(&[], Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
@@ -218,9 +218,15 @@ fn an_administrator_manages_machines_in_a_browser() {
     // kept from fetching anything.
     newcomer.block_host("pkgs.tailscale.com").unwrap();
     newcomer.set(&["--auto-update"]).unwrap();
-    let cut_off = ("CONSOLE_STEP", "cut-off");
+    let cut_off = [("CONSOLE_STEP", "cut-off")];
     let erin = link(&server, "erin");
-    require!(drive(&server, "machines.mjs", "erin@local", &erin, cut_off));
+    require!(drive(
+        &server,
+        "machines.mjs",
+        "erin@local",
+        &erin,
+        &cut_off
+    ));
     let log = newcomer.container().logs();
     assert!(log.contains("c2n: POST /update"), "{log}");
     newcomer
@@ -228,9 +234,9 @@ fn an_administrator_manages_machines_in_a_browser() {
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     assert_eq!(server.nodes().unwrap()[0]["tags"], json!(["tag:edge"]));
 
-    let expire = ("CONSOLE_STEP", "expire");
+    let expire = [("CONSOLE_STEP", "expire")];
     let erin = link(&server, "erin");
-    require!(drive(&server, "machines.mjs", "erin@local", &erin, expire));
+    require!(drive(&server, "machines.mjs", "erin@local", &erin, &expire));
     newcomer
         .wait_for_state("NeedsLogin", Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
@@ -272,19 +278,70 @@ fn an_administrator_edits_the_policy_in_a_browser() {
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
 
     // Nobody has set a file yet, and an IT admin can only read it.
-    let read = ("CONSOLE_STEP", "read");
+    let read = [("CONSOLE_STEP", "read")];
     let ivan = link(&server, "ivan");
-    require!(drive(&server, "policy.mjs", "ivan@local", &ivan, read));
+    require!(drive(&server, "policy.mjs", "ivan@local", &ivan, &read));
     assert_eq!(server.policy().unwrap(), None);
 
     // Under the file saved here no machine reaches another, so the
     // clients are told of no peers.
-    let write = ("CONSOLE_STEP", "write");
+    let write = [("CONSOLE_STEP", "write")];
     let nora = link(&server, "nora");
-    require!(drive(&server, "policy.mjs", "nora@local", &nora, write));
+    require!(drive(&server, "policy.mjs", "nora@local", &nora, &write));
     let saved = server.policy().unwrap().unwrap();
     assert!(saved.contains("// Written in the console."), "{saved}");
     laptop
         .wait_for_peer_names(&[], Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+}
+
+/// Keys made in the browser do what they are for: an auth key joins an
+/// official client with the tag chosen for it, an access token calls the
+/// API, and once revoked neither does.
+#[test]
+#[ignore = "needs docker, node and a browser; run in the integration CI job"]
+fn an_administrator_makes_and_revokes_keys_in_a_browser() {
+    require!(missing());
+    let _turn = alone();
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("erin").unwrap();
+    server
+        .admin(&["users", "set-role", "erin", "admin"])
+        .unwrap();
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": []}, "acls": []}"#)
+        .unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let out_file = out.path().join("made.json");
+    let run = |step: &str| {
+        let erin = link(&server, "erin");
+        let env = [
+            ("CONSOLE_STEP", step),
+            ("CONSOLE_OUT", out_file.to_str().unwrap()),
+        ];
+        drive(&server, "keys.mjs", "erin@local", &erin, &env)
+    };
+    require!(run("make"));
+    let made = std::fs::read_to_string(&out_file).unwrap();
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    let auth_key = made["auth"].as_str().unwrap();
+
+    let ca = server.ca_file().unwrap();
+    let web = TailscaleNode::start_trusting(&net, "web", ca).unwrap();
+    let joined = web.up(&server.login_server(), auth_key, Duration::from_secs(60));
+    let joined = joined.unwrap();
+    assert!(joined.success, "{}\n{}", joined.output, server.logs());
+    assert_eq!(server.nodes().unwrap()[0]["tags"], json!(["tag:web"]));
+
+    // The script calls the API with the token before and after.
+    require!(run("revoke"));
+    let late = TailscaleNode::start_trusting(&net, "late", ca).unwrap();
+    let refused = late.up(&server.login_server(), auth_key, Duration::from_secs(15));
+    let refused = refused.unwrap();
+    assert!(!refused.success, "{}", refused.output);
+    assert_eq!(server.nodes().unwrap().len(), 1);
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { type Session, describe, fetchSession, signOut } from "./api";
+import { Keys } from "./keys";
 import { MachinePage } from "./machine";
 import { Machines } from "./machines";
 import { Policy, type PolicyDraft, isEdited } from "./policy";
@@ -110,6 +111,9 @@ function Console({ session, onSignedOut }: ConsoleProps) {
           <Link to="/policy" current={path === "/policy"}>
             Access policy
           </Link>
+          <Link to="/keys" current={path === "/keys"}>
+            Keys
+          </Link>
         </nav>
         <div className="who">
           <span className="account" title={user.login}>
@@ -151,6 +155,9 @@ function Page({ path, session }: { path: string; session: Session }) {
   }
   if (path === "/machines") {
     return <Machines />;
+  }
+  if (path === "/keys") {
+    return <Keys user={session.user} />;
   }
   if (path === "/policy") {
     return <Policy draft={draft} setDraft={setDraft} />;
