@@ -69,6 +69,9 @@ status = "partial"
 tests = [
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::invalid_and_spent_keys_are_rejected",
+    "rustscale-server::a_container_restarted_with_a_spent_auth_key_comes_back",
+    "rustscale-server::a_joined_client_applies_a_new_auth_key_only_when_forced_to_log_in_again",
+    "rustscale-core::a_known_machine_comes_back_whatever_auth_key_it_sends",
     "rustscale-server::register_over_noise_with_preauth_key",
     "rustscale-server::register_refusals_are_reported_in_the_error_field",
     "rustscale-auth-preauth::single_use_key_works_once",
@@ -115,12 +118,13 @@ source = "tailscale-client"
 description = "Streaming network map updates"
 # An open stream is sent only what changed: new and changed peers, patches
 # to single fields of a peer, removed peers, and the parts of the map that
-# differ. Clients older than capability version 36 get the whole map again.
+# differ.
 status = "partial"
 tests = [
     "rustscale-server::an_open_stream_is_sent_only_what_changed",
     "rustscale-server::a_change_a_patch_cannot_say_sends_the_peer_whole",
-    "rustscale-server::clients_too_old_for_changes_are_sent_the_whole_map_again",
+    "rustscale-server::a_change_that_leaves_a_clients_map_as_it_is_sends_nothing",
+    "rustscale-server::peer_changes_name_every_peer_that_differs",
     "rustscale-server::a_patch_sets_fields_and_cannot_clear_them",
     "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
@@ -546,6 +550,22 @@ tests = [
     "rustscale-core::logins_are_matched_to_users_by_issuer_and_subject_only",
     "rustscale-server::a_login_whose_address_is_a_local_users_name_is_not_shown_under_it",
     "rustscale-policy::logging_in_with_an_address_that_is_a_local_name_takes_nothing_from_that_user",
+]
+
+[[feature]]
+id = "auth.login-providers"
+area = "auth"
+source = "rustscale"
+description = "Login plugins for any provider that answers through the browser, with a query or a posted form, and several side by side with a page to choose; the configuration file describes one"
+status = "partial"
+tests = [
+    "rustscale-server::a_person_signs_in_through_a_provider_that_posts_its_answer",
+    "rustscale-server::an_answer_posted_from_the_provider_is_posted_again_with_the_cookie",
+    "rustscale-server::a_login_is_answered_once_in_time_by_its_browser_and_not_after_a_later_one",
+    "rustscale-server::with_several_providers_the_user_chooses_and_each_answers_at_its_own_address",
+    "rustscale-server::a_provider_cannot_sign_people_in_as_the_users_of_another",
+    "rustscale-server::an_ssh_check_goes_to_the_provider_that_knows_the_user",
+    "rustscale-auth-oidc::the_plugin_keeps_the_rules_of_every_login_provider",
 ]
 
 [[feature]]
@@ -1544,10 +1564,11 @@ tests = [
 id = "ext.web-ui.policy"
 area = "web-ui"
 source = "rustscale"
-description = "The policy file in the admin console: read, edit, check and save it, with a save refused when someone else changed the file meanwhile"
+description = "The policy file in the admin console: read, edit, check and save it, with a save refused when someone else changed the file meanwhile, and unsaved changes kept when the session ends"
 status = "implemented"
 tests = [
     "rustscale-server::an_administrator_edits_the_policy_in_a_browser",
+    "rustscale-server::unsaved_policy_changes_outlive_the_session_in_a_browser",
 ]
 
 [[feature]]

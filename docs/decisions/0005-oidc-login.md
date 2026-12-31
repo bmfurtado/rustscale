@@ -23,8 +23,9 @@ with `rustscale nodes register`.
   frameworks.** A plugin turns a registration into a URL to send the
   browser to (`begin`) and turns the provider's callback into an identity
   or a refusal (`finish`). The core owns the waiting registrations; the
-  server owns the pages, cookies and redirects. A different login method
-  (SAML, a passkey page) implements the same two calls.
+  server owns the pages, cookies, redirects and logins in progress. A
+  different login method such as SAML implements the same two calls (see
+  `0033-login-providers.md`).
 - **Waiting registrations live in memory.** At most 10,000, for 15
   minutes each, one per machine key, and one login in progress per
   registration, so repeating a request cannot use up the slots of

@@ -1488,43 +1488,65 @@ async fn a_change_a_patch_cannot_say_sends_the_peer_whole() {
     );
 }
 
+/// Every change in the tailnet wakes every stream. One that leaves a
+/// client's map as it is sends it nothing.
 #[tokio::test]
-async fn clients_too_old_for_changes_are_sent_the_whole_map_again() {
+async fn a_change_that_leaves_a_clients_map_as_it_is_sends_nothing() {
     let server = server().await;
-    let opts = rustscale_auth_preauth::KeyOptions {
-        reusable: true,
-        ..Default::default()
-    };
-    let key = server.auth_key("alice", opts).await;
+    let key = server.auth_key("alice", Default::default()).await;
     let mut a = server.connect(1).await;
     a.register(1, "node-a", Some(&key)).await;
-    let mut old = a
-        .map_stream_as(1, "", super::MIN_VERSION_FOR_CHANGES - 1)
-        .await;
-    old.raw().await.unwrap();
-    let mut b = server.connect(2).await;
-    b.register(2, "node-b", Some(&key)).await;
-    let sent = old.raw().await.unwrap();
-    assert!(sent.get("PeersChanged").is_none(), "{sent:#}");
-    assert_eq!(sent["Peers"][0]["ID"], 2);
-    assert_eq!(sent["Node"]["ID"], 1);
-    assert!(sent.get("DERPMap").is_some() && sent.get("DNSConfig").is_some());
-
-    // Every change in the tailnet wakes every stream. One that leaves
-    // this client's map as it is sends it nothing, whole or otherwise.
+    let mut stream = a.map_stream(1, "").await;
+    stream.raw().await.unwrap();
     server.state.tailnet.notify_changed();
-    let again = tokio::time::timeout(Duration::from_millis(300), old.raw()).await;
+    let again = tokio::time::timeout(Duration::from_millis(300), stream.raw()).await;
     assert!(again.is_err(), "{again:?}");
+}
 
-    // From the first version that understands every change, changes.
-    let mut c = server.connect(3).await;
-    c.register(3, "node-c", Some(&key)).await;
-    let mut new = c.map_stream_as(3, "", super::MIN_VERSION_FOR_CHANGES).await;
-    new.raw().await.unwrap();
-    assert!(server.state.tailnet.delete_node(NodeId(2)).await.unwrap());
-    let sent = raw_until(&mut new, "b removed", |m| m.get("PeersRemoved").is_some()).await;
-    let removed = sent.last().unwrap();
-    assert_eq!(fields(removed), ["PeersRemoved"], "{removed:#}");
+#[test]
+fn peer_changes_name_every_peer_that_differs() {
+    let peer = |id: u64, name: &str, online: bool| crate::tailcfg::Node {
+        id,
+        name: name.into(),
+        online: Some(online),
+        ..Default::default()
+    };
+    // Per id: gone, unchanged, renamed, gone online or new. Every id
+    // takes every turn, so that each happens first, last and in between.
+    for turn in 0..5 {
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        let (mut changed, mut patched, mut removed) = (Vec::new(), Vec::new(), Vec::new());
+        for id in 1..=9 {
+            if (id + turn) % 5 != 4 {
+                old.push(peer(id, "a", false));
+            }
+            match (id + turn) % 5 {
+                0 => removed.push(id),
+                1 => new.push(peer(id, "a", false)),
+                2 => {
+                    new.push(peer(id, "b", false));
+                    changed.push(id);
+                }
+                3 => {
+                    new.push(peer(id, "a", true));
+                    patched.push(id);
+                }
+                _ => {
+                    new.push(peer(id, "a", false));
+                    changed.push(id);
+                }
+            }
+        }
+        let changes = super::peer_changes(&new, &old);
+        let ids = |peers: &[crate::tailcfg::Node]| peers.iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&changes.changed), changed, "turn {turn}");
+        let patches: Vec<u64> = changes.patched.iter().map(|p| p.node_id).collect();
+        assert_eq!(patches, patched, "turn {turn}");
+        assert_eq!(changes.removed, removed, "turn {turn}");
+
+        assert_eq!(super::peer_changes(&[], &old).removed, ids(&old));
+        assert_eq!(ids(&super::peer_changes(&new, &[]).changed), ids(&new));
+    }
 }
 
 #[tokio::test]

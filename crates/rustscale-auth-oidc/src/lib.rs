@@ -7,14 +7,16 @@
 //! verified login means: which claims become the user's profile and who
 //! is allowed in.
 //!
-//! Every login uses PKCE with S256 and a single-use `state` and `nonce`.
+//! Every login uses PKCE with S256 and a `nonce` of its own. The server
+//! makes the `state` and takes each answer once.
 //! Providers without PKCE support ignore the extra parameter.
 
 mod claims;
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use openidconnect::core::{
@@ -30,21 +32,17 @@ use openidconnect::{
     StandardErrorResponse, StandardTokenResponse, UserInfoClaims, UserInfoError,
 };
 use rustscale_plugin_api::{
-    Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginPurpose, LoginStart,
-    PluginError, PluginResult, RegistrationId, async_trait,
+    Ctx, Identity, InteractiveAuth, LoginAnswer, LoginOutcome, LoginPurpose, LoginRequest,
+    LoginStart, PluginError, PluginResult, async_trait,
 };
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
+use rustscale_types::ProviderIdentity;
+use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
 use crate::claims::{Claims, ExtraClaims};
 
 const PLUGIN: &str = "oidc";
-/// How long a user has to finish logging in at the provider.
-const LOGIN_LIFETIME: Duration = Duration::from_secs(15 * 60);
-/// Logins in progress kept at once.
-const MAX_LOGINS: usize = 10_000;
 /// A provider that answers slower than this is treated as down.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The provider's signing keys are fetched again after a verification
@@ -71,9 +69,6 @@ pub struct OidcConfig {
     pub issuer: String,
     pub client_id: String,
     pub client_secret: String,
-    /// Where the provider sends the browser back to; must be registered
-    /// with the provider.
-    pub redirect_url: String,
     /// Scopes to ask for. `openid` is always requested.
     pub scopes: Vec<String>,
     /// Extra query parameters for the provider's login page.
@@ -109,7 +104,6 @@ impl fmt::Debug for OidcConfig {
         f.debug_struct("OidcConfig")
             .field("issuer", &self.issuer)
             .field("client_id", &self.client_id)
-            .field("redirect_url", &self.redirect_url)
             .field("scopes", &self.scopes)
             .finish_non_exhaustive()
     }
@@ -178,17 +172,12 @@ struct Verified {
     userinfo_failed: bool,
 }
 
-/// A login the browser has been sent to the provider for.
-struct InProgress {
-    registration: RegistrationId,
+/// What is needed to check the provider's answer to a login, kept by the
+/// server until then.
+#[derive(Serialize, Deserialize)]
+struct Kept {
     nonce: Nonce,
     pkce_verifier: PkceCodeVerifier,
-    /// SHA-256 of the secret only the starting browser holds.
-    browser_secret_hash: [u8; 32],
-    expires: Instant,
-    /// For a login that is to show the person is there now: when it
-    /// started. A sign-in from before then is not one.
-    fresh_since: Option<SystemTime>,
 }
 
 /// OpenID Connect as an [`InteractiveAuth`] provider.
@@ -196,7 +185,8 @@ pub struct OidcLogin {
     config: OidcConfig,
     http: reqwest::Client,
     provider: RwLock<Arc<Provider>>,
-    logins: Mutex<HashMap<String, InProgress>>,
+    /// The issuer's host, which people know the provider by.
+    title: String,
 }
 
 impl fmt::Debug for OidcLogin {
@@ -220,14 +210,9 @@ fn denied(reason: &str) -> PluginResult<LoginOutcome> {
     })
 }
 
-fn random_token() -> PluginResult<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(backend)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn hash(secret: &str) -> [u8; 32] {
-    Sha256::digest(secret.as_bytes()).into()
+fn redirect_url(login: &LoginRequest) -> PluginResult<RedirectUrl> {
+    RedirectUrl::new(login.callback_url.clone())
+        .map_err(|e| PluginError::Invalid(format!("callback address {}: {e}", login.callback_url)))
 }
 
 impl OidcConfig {
@@ -238,8 +223,6 @@ impl OidcConfig {
         }
         IssuerUrl::new(self.issuer.clone())
             .map_err(|e| OidcError::Config(format!("issuer URL: {e}")))?;
-        RedirectUrl::new(self.redirect_url.clone())
-            .map_err(|e| OidcError::Config(format!("redirect URL: {e}")))?;
         if let Some(name) = self
             .extra_params
             .keys()
@@ -268,22 +251,19 @@ impl OidcLogin {
             .build()
             .map_err(|e| OidcError::Config(format!("HTTP client: {e}")))?;
         let client = fetch_provider(&config, &http).await?;
+        let title = IssuerUrl::new(config.issuer.clone())
+            .ok()
+            .and_then(|issuer| issuer.url().host_str().map(str::to_owned))
+            .unwrap_or_else(|| config.issuer.clone());
         Ok(Self {
             config,
+            title,
             http,
             provider: RwLock::new(Arc::new(Provider {
                 client,
                 discovered: Instant::now(),
             })),
-            logins: Mutex::new(HashMap::new()),
         })
-    }
-
-    fn logins(&self) -> std::sync::MutexGuard<'_, HashMap<String, InProgress>> {
-        let mut logins = self.logins.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        logins.retain(|_, login| login.expires > now);
-        logins
     }
 
     /// Read the discovery document again if that was not done recently.
@@ -309,14 +289,19 @@ impl OidcLogin {
     }
 
     /// Exchange the code and return the verified claims of the user.
-    async fn verified_claims(&self, code: String, login: &InProgress) -> Result<Verified, String> {
+    async fn verified_claims(
+        &self,
+        code: String,
+        kept: Kept,
+        redirect: RedirectUrl,
+    ) -> Result<Verified, String> {
         let provider = self.provider.read().await.clone();
-        let verifier = PkceCodeVerifier::new(login.pkce_verifier.secret().clone());
         let tokens = provider
             .client
             .exchange_code(AuthorizationCode::new(code))
             .map_err(|e| format!("provider has no token endpoint: {e}"))?
-            .set_pkce_verifier(verifier)
+            .set_pkce_verifier(kept.pkce_verifier)
+            .set_redirect_uri(Cow::Owned(redirect))
             .request_async(&self.http)
             .await
             .map_err(|e| format!("code exchange failed: {e}"))?;
@@ -328,7 +313,7 @@ impl OidcLogin {
         let verify = |provider: &Provider| {
             let verifier = provider.client.id_token_verifier();
             id_token
-                .claims(&verifier, &login.nonce)
+                .claims(&verifier, &kept.nonce)
                 .map_err(|e| format!("ID token rejected: {e}"))
         };
         let mut provider = provider;
@@ -388,16 +373,13 @@ async fn fetch_provider(
             issuer: config.issuer.clone(),
             reason: describe(&e),
         })?;
-    let redirect = RedirectUrl::new(config.redirect_url.clone())
-        .map_err(|e| OidcError::Config(format!("redirect URL: {e}")))?;
     let secret =
         (!config.client_secret.is_empty()).then(|| ClientSecret::new(config.client_secret.clone()));
     Ok(OidcClient::from_provider_metadata(
         metadata,
         ClientId::new(config.client_id.clone()),
         secret,
-    )
-    .set_redirect_uri(redirect))
+    ))
 }
 
 /// An error with its causes, which carry the useful part for HTTP errors.
@@ -418,25 +400,29 @@ impl InteractiveAuth for OidcLogin {
         PLUGIN
     }
 
-    async fn begin(
-        &self,
-        _ctx: &Ctx,
-        registration: &RegistrationId,
-        purpose: LoginPurpose,
-    ) -> PluginResult<LoginStart> {
-        let fresh = purpose == LoginPurpose::ProveNow;
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn vouches_for(&self, identity: &ProviderIdentity) -> bool {
+        // As the ID token's issuer is compared with the configured one.
+        let issuer = |url: &str| IssuerUrl::new(url.to_owned()).ok();
+        issuer(&identity.issuer).is_some_and(|given| issuer(&self.config.issuer) == Some(given))
+    }
+
+    async fn begin(&self, _ctx: &Ctx, login: &LoginRequest) -> PluginResult<LoginStart> {
+        let fresh = login.purpose == LoginPurpose::ProveNow;
         let provider = self.provider.read().await.clone();
         let (challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-        let state = random_token()?;
-        let browser_secret = random_token()?;
-        let mut request = provider.client.authorize_url(
-            CoreAuthenticationFlow::AuthorizationCode,
-            {
-                let state = state.clone();
-                move || CsrfToken::new(state)
-            },
-            Nonce::new_random,
-        );
+        let state = CsrfToken::new(login.state.clone());
+        let mut request = provider
+            .client
+            .authorize_url(
+                CoreAuthenticationFlow::AuthorizationCode,
+                move || state,
+                Nonce::new_random,
+            )
+            .set_redirect_uri(Cow::Owned(redirect_url(login)?));
         for scope in self.config.scopes.iter().filter(|s| *s != "openid") {
             request = request.add_scope(Scope::new(scope.clone()));
         }
@@ -456,66 +442,37 @@ impl InteractiveAuth for OidcLogin {
         }
         let (url, _, nonce) = request.set_pkce_challenge(challenge).url();
 
-        let mut logins = self.logins();
-        // One login per registration: opening the login URL again starts
-        // over, so reloading it cannot use up the logins of others.
-        logins.retain(|_, login| login.registration != *registration);
-        if logins.len() >= MAX_LOGINS {
-            return Err(PluginError::Invalid(
-                "too many logins are in progress; try again later".into(),
-            ));
-        }
-        logins.insert(
-            state.clone(),
-            InProgress {
-                registration: registration.clone(),
-                nonce,
-                pkce_verifier,
-                browser_secret_hash: hash(&browser_secret),
-                expires: Instant::now() + LOGIN_LIFETIME,
-                fresh_since: fresh.then(SystemTime::now),
-            },
-        );
+        let kept = Kept {
+            nonce,
+            pkce_verifier,
+        };
         Ok(LoginStart {
             url: url.into(),
-            state,
-            browser_secret,
+            kept: serde_json::to_string(&kept).map_err(backend)?,
         })
     }
 
-    async fn finish(&self, _ctx: &Ctx, callback: LoginCallback) -> PluginResult<LoginOutcome> {
-        // Removed before anything is checked: whatever happens next, this
-        // state cannot be used again.
-        let Some(login) = self.logins().remove(&callback.state) else {
-            return denied("This login link is no longer valid. Start again from your device.");
-        };
-        let from_same_browser = callback
-            .browser_secret
-            .as_deref()
-            .is_some_and(|s| bool::from(hash(s).ct_eq(&login.browser_secret_hash)));
-        if !from_same_browser {
-            tracing::warn!(registration = ?login.registration, "OIDC callback from a browser that did not start the login");
-            return denied(
-                "This login was started in another browser. Start again from your device.",
-            );
-        }
-        if let Some(error) = &callback.error {
-            tracing::info!(registration = ?login.registration, %error, "the OIDC provider refused the login");
+    async fn finish(&self, ctx: &Ctx, answer: LoginAnswer) -> PluginResult<LoginOutcome> {
+        let request = ctx.request();
+        if let Some(error) = answer.parameter("error") {
+            tracing::info!(%request, %error, "the OIDC provider refused the login");
             return denied("The identity provider did not complete the login.");
         }
-        let Some(code) = callback.code else {
+        let Some(code) = answer.parameter("code") else {
             return denied("The identity provider sent no authorization code.");
         };
+        let kept: Kept = serde_json::from_str(&answer.kept).map_err(backend)?;
+        let redirect = redirect_url(&answer.login)?;
 
         let Verified {
             claims,
             token_expiry,
             signed_in,
             userinfo_failed,
-        } = match self.verified_claims(code, &login).await {
+        } = match self.verified_claims(code.to_owned(), kept, redirect).await {
             Ok(verified) => verified,
             Err(reason) => {
-                tracing::warn!(registration = ?login.registration, %reason, "OIDC login failed");
+                tracing::warn!(%request, %reason, "OIDC login failed");
                 return denied("The login could not be verified with the identity provider.");
             }
         };
@@ -525,13 +482,14 @@ impl InteractiveAuth for OidcLogin {
         // started. A provider that does not say may have gone by the
         // session it had, which is what was not to count, unless the
         // administrator said to take such a provider at its word.
-        if let Some(since) = login.fresh_since
+        let since = answer.login.started;
+        if answer.login.purpose == LoginPurpose::ProveNow
             && signed_in.map_or(self.config.require_auth_time, |at| {
                 at + CLOCK_LEEWAY < since
             })
         {
             tracing::info!(
-                registration = ?login.registration,
+                %request,
                 subject = %claims.subject,
                 reported = signed_in.is_some(),
                 "the OIDC provider did not show a new sign-in where one was asked for"
@@ -542,7 +500,7 @@ impl InteractiveAuth for OidcLogin {
         }
         if userinfo_failed && let Some(missing) = claims.undecided(&self.config) {
             tracing::warn!(
-                registration = ?login.registration,
+                %request,
                 subject = %claims.subject,
                 missing,
                 "OIDC login refused: the ID token does not say what the configuration decides on, \
@@ -554,22 +512,19 @@ impl InteractiveAuth for OidcLogin {
         }
         if let Err(reason) = claims.check_allowed(&self.config) {
             tracing::info!(
-                registration = ?login.registration,
+                %request,
                 subject = %claims.subject,
                 reason,
                 "OIDC login not allowed"
             );
             return denied("Your account is not allowed to join this network.");
         }
-        Ok(LoginOutcome::Authenticated {
-            registration: login.registration,
-            identity: Identity {
-                role: claims.role(&self.config),
-                email_unknown: userinfo_failed && claims.usable_email(&self.config).is_none(),
-                profile: claims.into_profile(&self.config),
-                key_expiry: self.config.use_expiry_from_token.then_some(token_expiry),
-            },
-        })
+        Ok(LoginOutcome::Authenticated(Identity {
+            role: claims.role(&self.config),
+            email_unknown: userinfo_failed && claims.usable_email(&self.config).is_none(),
+            profile: claims.into_profile(&self.config),
+            key_expiry: self.config.use_expiry_from_token.then_some(token_expiry),
+        }))
     }
 }
 

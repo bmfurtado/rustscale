@@ -264,7 +264,8 @@ inactivity_timeout = "30m"
 # # `rustscale nodes register`. A mistyped issuer on a host that answers
 # # looks the same, so read the warning the server logs.
 # only_start_if_oidc_is_available = true
-# # Extra query parameters for the provider's login page.
+# # Extra query parameters for the provider's login page. A provider may
+# # answer with a posted form (response_mode = "form_post").
 # [oidc.extra_params]
 # domain_hint = "example.com"
 

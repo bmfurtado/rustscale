@@ -36,8 +36,8 @@ pub mod testing;
 pub use async_trait::async_trait;
 
 pub use auth::{
-    AuthDecision, AuthProvider, Grant, Identity, InteractiveAuth, LoginCallback, LoginOutcome,
-    LoginPurpose, LoginStart, RegistrationId, RegistrationRequest,
+    AuthDecision, AuthProvider, Grant, Identity, InteractiveAuth, LoginAnswer, LoginOutcome,
+    LoginPurpose, LoginRequest, LoginStart, RegistrationId, RegistrationRequest,
 };
 pub use context::{Ctx, RequestId, StateCtx};
 pub use derp::{DerpSource, StaticDerpSource};

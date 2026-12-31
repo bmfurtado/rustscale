@@ -274,6 +274,100 @@ fn invalid_and_spent_keys_are_rejected() {
     assert_eq!(nodes[0]["hostname"], "node-a");
 }
 
+/// The official container sends its auth key each time it starts. A
+/// single-use key is spent by then, and the container comes back as the
+/// device it was all the same.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_container_restarted_with_a_spent_auth_key_comes_back() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let peer = TailscaleNode::start(&net, "peer").unwrap();
+    let key = server.create_auth_key("alice", &[]).unwrap();
+    // By address, because the container dials the server again soon
+    // after it did before.
+    let login_server = join_by_address(&server, &peer, &key);
+
+    let key = server.create_auth_key("alice", &[]).unwrap();
+    let container =
+        TailscaleNode::start_joining_by_itself(&net, "container", &login_server, &key).unwrap();
+    let shown = || {
+        format!(
+            "Server log:\n{}\nClient log:\n{}",
+            server.logs(),
+            container.container().logs()
+        )
+    };
+    container
+        .wait_for_peers(1, Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\n{}", shown()));
+    let id = node_id(&server, "container");
+    let address = container.ipv4().unwrap();
+
+    container.container().restart().unwrap();
+    wait_until(
+        "the container is back",
+        Duration::from_secs(60),
+        &server,
+        || {
+            // While the client starts there is nothing to ask yet.
+            container
+                .status()
+                .is_ok_and(|status| status["BackendState"] == "Running")
+        },
+    );
+    container
+        .wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\n{}", shown()));
+    let out = container
+        .ping(&peer.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\n{}", shown()));
+    assert!(out.contains("pong"), "{out}");
+
+    // The device it was, and no second one.
+    assert_eq!(node_id(&server, "container"), id);
+    assert_eq!(container.ipv4().unwrap(), address);
+    assert_eq!(server.nodes().unwrap().len(), 2);
+}
+
+/// As on Tailscale: `tailscale up` with another auth key leaves a device
+/// that has joined as it is and the key unused, and `--force-reauth`
+/// applies the key.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_joined_client_applies_a_new_auth_key_only_when_forced_to_log_in_again() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server
+        .set_policy(r#"{"tagOwners": {"tag:web": []}, "acls": []}"#)
+        .unwrap();
+    let node = TailscaleNode::start(&net, "node-a").unwrap();
+    let key = server.create_auth_key("alice", &[]).unwrap();
+    let login_server = join_by_address(&server, &node, &key);
+    let joined = listed(&server, "node-a").unwrap();
+    assert_eq!(joined["tags"], serde_json::json!([]));
+
+    let tagged = server.create_tagged_auth_key(&["tag:web"]).unwrap();
+    let wait = Duration::from_secs(60);
+    let up = node.up(&login_server, &tagged, wait).unwrap();
+    assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
+    let after = listed(&server, "node-a").unwrap();
+    for field in ["id", "user", "tags", "key_expiry", "ipv4"] {
+        assert_eq!(after[field], joined[field], "{field}");
+    }
+
+    // The key works once, so it was not used up before.
+    let up = node.up_again(&login_server, &tagged, wait).unwrap();
+    assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
+    wait_until("the login applies the key's tags", wait, &server, || {
+        listed(&server, "node-a").unwrap()["tags"] == serde_json::json!(["tag:web"])
+    });
+    assert_eq!(listed(&server, "node-a").unwrap()["id"], joined["id"]);
+    assert_eq!(server.nodes().unwrap().len(), 1);
+}
+
 /// A server that removes ephemeral nodes after `timeout` of inactivity.
 fn setup_with_ephemeral_timeout(timeout: &str) -> (Network, EmbeddedRelay, RustscaleProcess) {
     let net = Network::create().unwrap();

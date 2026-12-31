@@ -82,8 +82,9 @@ it means neither. The server says at startup which user to rename.
 
 - **Passkeys** may become a second built-in provider or a way for local
   users to sign in. Both fit.
-- **Several identity providers** already fit how users are stored. The
-  configuration takes one, and there is no page to choose between them.
+- **Several identity providers** fit how users are stored, and the server
+  can offer them side by side (`0033-login-providers.md`). The
+  configuration takes one.
 - **Moving a local user to an identity provider** would replace the pair
   and keep the user's nodes. It has to be an administrator's explicit
   step.

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::SystemTime;
 
-use rustscale_types::{Actor, MachineKey, NodeKey, Role, UserId, UserProfile};
+use rustscale_types::{Actor, MachineKey, NodeKey, ProviderIdentity, Role, UserId, UserProfile};
 
 use crate::{Ctx, PluginResult, StateCtx, async_trait};
 
@@ -147,44 +147,6 @@ pub struct Identity {
     pub email_unknown: bool,
 }
 
-/// Where to send the user's browser to log in.
-#[derive(Clone, PartialEq, Eq)]
-pub struct LoginStart {
-    /// The provider's login page, with everything the provider needs.
-    pub url: String,
-    /// The `state` value the provider will send back with its answer.
-    pub state: String,
-    /// A secret the front end must hand to this browser only (a cookie)
-    /// and give back in [`LoginCallback::browser_secret`]. It ties the
-    /// provider's answer to the browser that started the login.
-    pub browser_secret: String,
-}
-
-impl fmt::Debug for LoginStart {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoginStart").finish_non_exhaustive()
-    }
-}
-
-/// The provider's answer, as the browser delivered it.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct LoginCallback {
-    pub state: String,
-    pub code: Option<String>,
-    /// The provider's `error` parameter, if it refused.
-    pub error: Option<String>,
-    /// What the browser holds from [`LoginStart::browser_secret`].
-    pub browser_secret: Option<String>,
-}
-
-impl fmt::Debug for LoginCallback {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoginCallback")
-            .field("error", &self.error)
-            .finish_non_exhaustive()
-    }
-}
-
 /// What a login is for, which says how fresh it has to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginPurpose {
@@ -199,46 +161,142 @@ pub enum LoginPurpose {
     ProveNow,
 }
 
+/// A login the server is about to send a browser to a provider for.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginRequest {
+    /// Names the login: 64 lower-case hexadecimal digits the server made
+    /// at random. The provider has to send it back with its answer, in
+    /// the parameter [`InteractiveAuth::state_parameter`] names.
+    pub state: String,
+    /// Where the provider has to send the browser back to, with a query
+    /// or by posting a form. It is the same address for every login
+    /// with this provider, so it can be registered there.
+    pub callback_url: String,
+    pub purpose: LoginPurpose,
+    /// When the login started.
+    pub started: SystemTime,
+}
+
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("callback_url", &self.callback_url)
+            .field("purpose", &self.purpose)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where to send the user's browser to log in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginStart {
+    /// The provider's login page, with everything the provider needs.
+    pub url: String,
+    /// Whatever the plugin needs to check the answer, in a form of its
+    /// own: a nonce, the id of a request. The server keeps it in memory,
+    /// shows it to nobody and hands it back in [`LoginAnswer::kept`].
+    pub kept: String,
+}
+
+impl fmt::Debug for LoginStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginStart").finish_non_exhaustive()
+    }
+}
+
+/// The provider's answer to a login, as the browser delivered it.
+///
+/// The server has checked that the login was started here, by this
+/// browser, not too long ago, and that this is its first answer. What
+/// the parameters say is unchecked: anyone can have a browser send them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginAnswer {
+    /// The login this answers, as [`InteractiveAuth::begin`] got it.
+    pub login: LoginRequest,
+    /// The plugin's own [`LoginStart::kept`].
+    pub kept: String,
+    /// The names and values of the query or the form, decoded, in the
+    /// order they came in.
+    pub parameters: Vec<(String, String)>,
+}
+
+impl LoginAnswer {
+    /// The value of the parameter `name`, if there is exactly one. Of
+    /// two it cannot be said which one the provider meant.
+    pub fn parameter(&self, name: &str) -> Option<&str> {
+        let mut values = self.parameters.iter().filter(|(key, _)| key == name);
+        match (values.next(), values.next()) {
+            (Some((_, value)), None) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// Shows neither names nor values: they hold what logs a person in.
+impl fmt::Debug for LoginAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginAnswer")
+            .field("login", &self.login)
+            .finish_non_exhaustive()
+    }
+}
+
 /// How an interactive login ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginOutcome {
-    /// The user proved who they are and may join.
-    Authenticated {
-        registration: RegistrationId,
-        identity: Identity,
-    },
+    /// The user proved who they are.
+    Authenticated(Identity),
     /// The login failed or this user is not allowed. `reason` is shown
     /// to the user.
     Denied { reason: String },
 }
 
 /// A login that happens in the user's browser at an external identity
-/// provider: OIDC, and whatever else redirects there and back.
+/// provider: OpenID Connect, SAML, and whatever else redirects there and
+/// back.
 ///
-/// The core owns the registrations waiting for a login and the front end
-/// owns the HTTP routes, so an implementation only talks to its provider:
-/// it never sees the client's request and cannot admit a node by itself.
-/// Because it calls another service it gets no access to tailnet state:
-/// nothing may wait on a provider while a transaction is open.
+/// An implementation only talks to its provider. The server owns the
+/// pages and cookies and keeps the logins in progress: it makes each
+/// login's `state`, ties the login to the browser that started it, takes
+/// one answer to it, and forgets it after a while. The core owns what the
+/// login is for. So an implementation needs no table of its own, never
+/// learns which device or connection waits, and cannot admit a node by
+/// itself. Because it calls another service it gets no access to tailnet
+/// state: nothing may wait on a provider while a transaction is open.
+///
+/// `rustscale_plugin_api::testing::auth` checks what can be checked of
+/// this without knowing the provider. See
+/// `docs/decisions/0033-login-providers.md`.
 #[async_trait]
 pub trait InteractiveAuth: Send + Sync + fmt::Debug {
-    /// Short identifier used in config and logs, e.g. `"oidc"`.
+    /// Short identifier used in config, logs and the callback address,
+    /// e.g. `"oidc"`: lower-case letters, digits and `-`, and different
+    /// for each provider of a server.
     fn name(&self) -> &'static str;
 
-    /// Start a login for `registration`, which is for `purpose`.
-    ///
-    /// There is one login per registration: starting again for the same
-    /// one ends the login started before, whose callback is then
-    /// `Denied`. Callers rely on it to bound how many logins they keep
-    /// in progress.
-    async fn begin(
-        &self,
-        ctx: &Ctx,
-        registration: &RegistrationId,
-        purpose: LoginPurpose,
-    ) -> PluginResult<LoginStart>;
+    /// What people know the provider by, for the page that has them
+    /// choose between several: "Sign in with ...".
+    fn title(&self) -> &str {
+        self.name()
+    }
 
-    /// Finish the login the callback belongs to. Each login can be
-    /// finished once; a replayed or unknown `state` is `Denied`.
-    async fn finish(&self, ctx: &Ctx, callback: LoginCallback) -> PluginResult<LoginOutcome>;
+    /// The parameter of the answer that carries [`LoginRequest::state`]:
+    /// `state` in OAuth and OpenID Connect, `RelayState` in SAML.
+    fn state_parameter(&self) -> &'static str {
+        "state"
+    }
+
+    /// Whether `identity` is one this provider gives out, going by its
+    /// issuer. The server takes no other from it, so that one provider
+    /// cannot sign people in as the users of another, and sends a user
+    /// who has to sign in again to the provider that says yes. No two
+    /// providers of a server may both say yes to an identity.
+    fn vouches_for(&self, identity: &ProviderIdentity) -> bool;
+
+    /// Say where to send the browser for `login`.
+    async fn begin(&self, ctx: &Ctx, login: &LoginRequest) -> PluginResult<LoginStart>;
+
+    /// Judge the provider's answer. An answer that proves nothing, down
+    /// to one with no parameters, is `Denied`; an error is for when the
+    /// answer could not be judged.
+    async fn finish(&self, ctx: &Ctx, answer: LoginAnswer) -> PluginResult<LoginOutcome>;
 }

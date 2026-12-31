@@ -63,8 +63,10 @@ pub struct Plugins {
     /// Asked in order; the first answer other than `NotHandled` wins.
     pub auth: Vec<Arc<dyn AuthProvider>>,
     /// Where users log in when a client registers without a credential.
-    /// Without one, such registrations wait for an administrator.
-    pub interactive: Option<Arc<dyn InteractiveAuth>>,
+    /// Without any, such registrations wait for an administrator; with
+    /// several, the user chooses. No two may have the same name or vouch
+    /// for the same identities.
+    pub interactive: Vec<Arc<dyn InteractiveAuth>>,
     pub policy: Option<Arc<dyn PolicyEngine>>,
     pub exit_nodes: Vec<Arc<dyn ExitNodeProvider>>,
     pub posture: Vec<Arc<dyn PostureProvider>>,
@@ -85,7 +87,7 @@ impl Plugins {
         Self {
             store,
             auth: Vec::new(),
-            interactive: None,
+            interactive: Vec::new(),
             policy: None,
             exit_nodes: Vec::new(),
             posture: Vec::new(),
@@ -762,16 +764,22 @@ impl Tailnet {
             return refused(CoreError::NodeKeyInUse.to_string());
         }
 
-        // A known machine presenting its current node key without new
-        // credentials is re-attaching, not registering. Once its key has
-        // expired it has to authenticate again, and so it does under a
-        // new node key, whether or not it names the one it had: that is
-        // how `tailscale up --force-reauth` arrives, and what it asks
-        // for is a new login.
+        // A known machine presenting its current node key is
+        // re-attaching, not registering. Once its key has expired it has
+        // to authenticate again, and so it does under a new node key,
+        // whether or not it names the one it had: that is how `tailscale
+        // up --force-reauth` arrives, and what it asks for is a new
+        // login.
+        //
+        // An auth key vouches for a new node key. As on Tailscale, one
+        // sent along with a node key that still stands is not judged,
+        // used up or applied: programs that are given an auth key, such
+        // as the official container, send it at every start, long after
+        // a single-use one is spent.
+        //
         // A machine may hold a node for each user who logged in on it;
         // the node key says which of them is coming back.
-        if input.auth_key.is_none()
-            && let Some(mut node) = state.node_by_node_key(&input.node_key).await?
+        if let Some(mut node) = state.node_by_node_key(&input.node_key).await?
             && node.machine_key == input.machine_key
             && !key_expired(&node, ctx.now())
         {
@@ -2744,11 +2752,16 @@ impl Tailnet {
         }
         // A device that waits for approval is not part of the tailnet.
         let (nodes, waiting) = nodes.into_iter().partition(|node| node.approved);
+        let users = tx.list_users().await?;
         let snapshot = Arc::new(Snapshot {
             generation: tx.generation().await?,
             nodes,
             waiting,
-            users: tx.list_users().await?,
+            login_names: users
+                .iter()
+                .map(|user| (user.id, user.login_name(&users).into_owned()))
+                .collect(),
+            users,
             dns: DnsSettings::in_force(
                 &config.dns,
                 &tx.tailnet_settings().await?.dns,
@@ -2779,6 +2792,9 @@ pub(crate) struct Snapshot {
     /// out from them: each is told only about itself.
     pub(crate) waiting: Vec<Node>,
     pub(crate) users: Vec<User>,
+    /// What each user is known by to peers; see [`User::login_name`].
+    /// Worked out once, because each name is compared with every user.
+    pub(crate) login_names: BTreeMap<UserId, String>,
     /// The DNS settings in force.
     pub(crate) dns: DnsSettings,
 }
