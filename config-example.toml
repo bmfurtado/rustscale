@@ -135,6 +135,18 @@ base_domain = "rustscale.internal"
 # tells them not to. Set this to true to leave the uploads on.
 enabled = false
 
+[web]
+# The admin console, under /admin on listen_addr. People sign in through the
+# identity provider of [oidc]; every role but member may. Without [oidc], or
+# when the provider is down, `rustscale web login --user LOGIN` prints a
+# link that signs a browser in once, within ten minutes.
+enabled = true
+# How long a sign-in lasts.
+session_lifetime = "30d"
+# End a session that has not been used for this long. Left out, a session
+# runs for its whole lifetime.
+# session_idle_timeout = "1h"
+
 [taildrop]
 # Taildrop: a node can send files to the other nodes of its user
 # (`tailscale file cp`). Tagged nodes belong to no user, and neither send

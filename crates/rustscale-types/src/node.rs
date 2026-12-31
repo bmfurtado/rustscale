@@ -94,6 +94,13 @@ impl Role {
         }
     }
 
+    /// Whether holders may open the admin console. Every role may but
+    /// `member`, as on Tailscale: what each may do there is decided
+    /// action by action.
+    pub const fn opens_console(self) -> bool {
+        !matches!(self, Role::Member)
+    }
+
     /// Whether holders may apply any tag the policy defines, without
     /// being one of its owners.
     pub const fn applies_any_tag(self) -> bool {

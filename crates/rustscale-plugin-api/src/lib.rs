@@ -47,5 +47,6 @@ pub use exit_node::{ExitNodeProvider, ExternalExitNode};
 pub use policy::{PolicyEngine, RouterRoutes, TagGiver, TailnetView, tags_not_permitted};
 pub use posture::{PostureProvider, PostureValue};
 pub use store::{
-    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, SshCheckProof, Store, Transaction,
+    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, SshCheckProof, Store,
+    Transaction, WebSession, WebSessionId,
 };

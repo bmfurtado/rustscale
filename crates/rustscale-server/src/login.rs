@@ -65,13 +65,19 @@ pub(crate) fn routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_FORM_BYTES)),
         )
         .route(CALLBACK_PATH, get(callback))
-        .route("/admin", get(device_approval_page))
         .route(
             "/register/{id}/confirm",
             get(confirm_page)
                 .post(confirm)
                 .layer(DefaultBodyLimit::max(MAX_FORM_BYTES)),
         )
+}
+
+/// The page clients name to a person whose device waits for approval, on
+/// a server whose console is turned off. With the console on, the
+/// console has that address and says the same there.
+pub(crate) fn device_approval_routes() -> Router<AppState> {
+    Router::new().route("/admin", get(device_approval_page))
 }
 
 /// The login URL handed to a client for a pending registration.
@@ -120,21 +126,21 @@ impl Confirmations {
     }
 }
 
-fn random_token() -> Option<String> {
+pub(crate) fn random_token() -> Option<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).ok()?;
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn hash(secret: &str) -> [u8; 32] {
+pub(crate) fn hash(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     bool::from(hash(a).ct_eq(&hash(b)))
 }
 
-fn is_token(text: &str) -> bool {
+pub(crate) fn is_token(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -146,7 +152,7 @@ fn confirm_cookie_name(id: &RegistrationId) -> String {
     format!("rs_confirm_{}", &id.as_str()[..COOKIE_SUFFIX_LEN])
 }
 
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -177,7 +183,7 @@ fn clear_cookie(state: &AppState, name: &str, path: &str) -> String {
     set_cookie(state, name, "", path, Duration::ZERO)
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -192,29 +198,28 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// Where a client sends the person whose device waits for approval:
+/// What `/admin` says to the person whose device waits for approval:
 /// `tailscale up` prints this server's address followed by `/admin`.
-/// Says how an administrator approves the device. Served whether or not
+/// Says how an administrator approves the device. Shown whether or not
 /// new devices wait: an administrator can take any device's approval
-/// back, and its client then names this page too. It says nothing about
-/// any device.
+/// back, and its client then names this address too. It says nothing
+/// about any device.
+pub(crate) const HOW_TO_APPROVE_A_DEVICE: &str = "<p>A device that shows this address has \
+     joined, and waits for an administrator to approve it. Until then it cannot reach other \
+     devices.</p>\
+     <p>An administrator approves it on the server:</p>\
+     <p><code>rustscale nodes list --approved false</code><br>\
+     <code>rustscale nodes approve --identifier ID</code></p>\
+     <p>The device starts working as soon as it is approved. \
+     Nobody has to log in on it again.</p>";
+
 async fn device_approval_page() -> Response {
-    page(
-        StatusCode::OK,
-        "Device approval",
-        "<p>A device that shows this address has joined, and waits for an administrator \
-         to approve it. Until then it cannot reach other devices.</p>\
-         <p>An administrator approves it on the server:</p>\
-         <p><code>rustscale nodes list --approved false</code><br>\
-         <code>rustscale nodes approve --identifier ID</code></p>\
-         <p>The device starts working as soon as it is approved. \
-         Nobody has to log in on it again.</p>",
-    )
+    page(StatusCode::OK, "Device approval", HOW_TO_APPROVE_A_DEVICE)
 }
 
 /// An HTML page. `body` must already be escaped. No page may be framed,
 /// cached, or load anything: the confirmation page carries a token.
-fn page(status: StatusCode, title: &str, body: &str) -> Response {
+pub(crate) fn page(status: StatusCode, title: &str, body: &str) -> Response {
     let html = format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
@@ -243,7 +248,7 @@ fn page(status: StatusCode, title: &str, body: &str) -> Response {
     (status, headers, html).into_response()
 }
 
-fn message(status: StatusCode, title: &str, text: &str) -> Response {
+pub(crate) fn message(status: StatusCode, title: &str, text: &str) -> Response {
     page(status, title, &format!("<p>{}</p>", escape(text)))
 }
 
@@ -255,7 +260,7 @@ fn expired() -> Response {
     )
 }
 
-fn failed() -> Response {
+pub(crate) fn failed() -> Response {
     message(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Something went wrong",
@@ -263,14 +268,14 @@ fn failed() -> Response {
     )
 }
 
-fn with_cookie(mut response: Response, cookie: &str) -> Response {
+pub(crate) fn with_cookie(mut response: Response, cookie: &str) -> Response {
     if let Ok(value) = HeaderValue::from_str(cookie) {
         response.headers_mut().append(header::SET_COOKIE, value);
     }
     response
 }
 
-fn redirect(status: StatusCode, to: &str) -> Response {
+pub(crate) fn redirect(status: StatusCode, to: &str) -> Response {
     let no_store = (
         HeaderName::from_static("cache-control"),
         HeaderValue::from_static("no-store"),
@@ -400,7 +405,7 @@ async fn ssh_check(State(state): State<AppState>, Path(id): Path<String>) -> Res
 }
 
 /// Send the browser to the identity provider to sign in for `id`.
-async fn begin_login(
+pub(crate) async fn begin_login(
     state: &AppState,
     provider: &dyn InteractiveAuth,
     id: &RegistrationId,
@@ -480,6 +485,12 @@ async fn callback(
             return with_cookie(failed(), &spent_cookie);
         }
     };
+    // A sign-in to the admin console ends here: there is no device or
+    // connection to confirm, and the session goes to the browser that
+    // started the login, which the provider has just checked.
+    if state.console.take_login(&id) {
+        return with_cookie(crate::web::signed_in(&state, identity).await, &spent_cookie);
+    }
     // The login was for a device asking to join, or for an SSH
     // connection waiting for a check.
     let confirm_path = if state.tailnet.pending_registration(&id).is_some() {
@@ -679,7 +690,7 @@ fn not_their_connection(account: &str) -> Response {
     page(StatusCode::FORBIDDEN, "Not your connection", &body)
 }
 
-fn account_of(identity: &Identity) -> String {
+pub(crate) fn account_of(identity: &Identity) -> String {
     let profile = &identity.profile;
     profile
         .email
@@ -801,4 +812,4 @@ async fn ssh_check_confirm(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
