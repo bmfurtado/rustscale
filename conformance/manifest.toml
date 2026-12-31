@@ -76,6 +76,7 @@ tests = [
     "rustscale-server::register_refusals_are_reported_in_the_error_field",
     "rustscale-auth-preauth::single_use_key_works_once",
     "rustscale-auth-preauth::wrong_secret_and_expired_keys_are_denied",
+    "rustscale-auth-preauth::an_undone_registration_leaves_the_credential_as_it_was",
     "rustscale-core::known_machine_reattaches_without_credentials_but_others_cannot",
 ]
 
@@ -1108,6 +1109,10 @@ tests = [
     "rustscale-dns-rfc2136::a_record_outside_the_zone_is_never_sent",
     "rustscale-dns-rfc2136::only_full_length_sha2_signatures_are_offered",
     "rustscale-dns-propagation::a_value_is_found_only_at_its_own_name_and_whole",
+    "rustscale-server::values_are_added_beside_each_other",
+    "rustscale-server::a_value_is_removed_alone",
+    "rustscale-server::a_value_is_waited_for_until_it_is_served",
+    "rustscale-server::what_a_name_holds_is_told",
 ]
 
 [[feature]]

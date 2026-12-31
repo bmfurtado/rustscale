@@ -162,6 +162,22 @@ impl UpdatableZone {
             .collect())
     }
 
+    /// Add a record to the zone with BIND's own client, beside what
+    /// `name` holds: `kind` is its type, such as `A`, and `data` what a
+    /// zone file has after it.
+    pub fn add(&self, name: &str, kind: &str, data: &str) -> anyhow::Result<()> {
+        let key = std::fs::read_to_string(&self.key_file)?;
+        let script = format!(
+            "nsupdate -v -y 'hmac-sha256:{}:{}' <<'END'\n\
+             server 127.0.0.1\nzone {}.\nupdate add {name}. 60 {kind} {data}\nsend\nEND\n",
+            Self::KEY_NAME,
+            key.trim(),
+            self.zone
+        );
+        self.container.exec_ok(&["sh", "-c", &script])?;
+        Ok(())
+    }
+
     /// The address the nameserver answers at, on port 53, for other
     /// containers and for the machine running the tests.
     pub fn ip(&self) -> IpAddr {

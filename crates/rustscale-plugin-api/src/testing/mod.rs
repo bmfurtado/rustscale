@@ -9,23 +9,35 @@
 //! macro there. A test in this module fails for one that is not named.
 
 pub mod auth;
+pub mod auth_provider;
+pub mod derp_source;
+pub mod dns_propagation;
+pub mod dns_provider;
 pub mod store;
 
 /// One test for each named case of a suite, for the macros of the suites.
-/// Each gets a plugin of its own, made by the expression.
+/// Each gets a plugin of its own, made by the expression, and has the
+/// attributes after it, such as `#[ignore]` where that needs Docker.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! plugin_tests {
-    ($suite:ident: $plugin:path = $new:expr; $($case:ident,)+) => {
-        $(
+    ($suite:ident: $plugin:path = $new:expr $(, #[$attribute:meta])*; $($case:ident,)+) => {
+        $crate::plugin_tests! {
+            @ [$(#[$attribute])*] $suite: $plugin = $new; $($case,)+
+        }
+    };
+    (@ $attributes:tt $suite:ident: $plugin:path = $new:expr; $($case:ident,)+) => {
+        $( $crate::plugin_tests! { @case $attributes $suite: $plugin = $new; $case } )+
+    };
+    (@case [$($attributes:tt)*] $suite:ident: $plugin:path = $new:expr; $case:ident) => {
             #[test]
+            $($attributes)*
             fn $case() {
                 $crate::testing::run(async {
                     let plugin: ::std::sync::Arc<dyn $plugin> = $new;
                     $crate::testing::$suite::$case(plugin).await;
                 });
             }
-        )+
     };
 }
 
@@ -63,8 +75,16 @@ mod tests {
     /// list its suite's macro makes tests from.
     #[test]
     fn every_case_is_in_the_list_of_its_suite() {
-        let [defined, listed] = cases(include_str!("store.rs"));
-        assert!(!defined.is_empty());
-        assert_eq!(defined, listed);
+        for (suite, source) in [
+            ("auth_provider", include_str!("auth_provider.rs")),
+            ("derp_source", include_str!("derp_source.rs")),
+            ("dns_propagation", include_str!("dns_propagation.rs")),
+            ("dns_provider", include_str!("dns_provider.rs")),
+            ("store", include_str!("store.rs")),
+        ] {
+            let [defined, listed] = cases(source);
+            assert!(!defined.is_empty(), "{suite}");
+            assert_eq!(defined, listed, "{suite}");
+        }
     }
 }

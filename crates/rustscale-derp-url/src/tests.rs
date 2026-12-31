@@ -73,6 +73,17 @@ fn region(id: u32, code: &str) -> (u32, String) {
     (id, code.to_owned())
 }
 
+/// A source that has fetched its map.
+async fn fetched() -> Arc<UrlDerpSource> {
+    let (first, _) = serve(map_json(1, "nyc")).await;
+    let (second, _) = serve(map_json(2, "sfo")).await;
+    let source = UrlDerpSource::new(&[first, second]).unwrap();
+    source.refresh().await;
+    Arc::new(source)
+}
+
+rustscale_plugin_api::derp_source_tests!(fetched().await);
+
 #[tokio::test]
 async fn a_fetched_map_is_served_and_follows_its_url() {
     let (url, served) = serve(map_json(1, "nyc")).await;

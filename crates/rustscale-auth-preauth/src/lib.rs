@@ -156,7 +156,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, StoreOps, TagGiver, TailnetView};
+    use rustscale_plugin_api::testing::auth_provider::CredentialIssuer;
+    use rustscale_plugin_api::{
+        Ctx, PolicyEngine, RequestId, Store, StoreOps, TagGiver, TailnetView,
+    };
     use rustscale_store_memory::MemoryStore;
     use rustscale_types::{AuthKey, MachineKey, NodeKey};
 
@@ -208,6 +211,37 @@ mod tests {
         };
         (store, auth, user)
     }
+
+    /// The provider beside a store it can issue keys in.
+    #[derive(Debug)]
+    struct Issuer {
+        provider: PreAuthKeys,
+        store: MemoryStore,
+    }
+
+    #[async_trait]
+    impl CredentialIssuer for Issuer {
+        fn provider(&self) -> &dyn AuthProvider {
+            &self.provider
+        }
+
+        fn store(&self) -> &dyn Store {
+            &self.store
+        }
+
+        async fn issue(&self, user: UserId) -> String {
+            let options = KeyOptions::default();
+            create_key(&self.store, Some(user), Actor::Admin, options)
+                .await
+                .unwrap()
+                .0
+        }
+    }
+
+    rustscale_plugin_api::auth_provider_tests!(Arc::new(Issuer {
+        provider: PreAuthKeys::new(),
+        store: MemoryStore::new(),
+    }));
 
     #[tokio::test]
     async fn single_use_key_works_once() {
