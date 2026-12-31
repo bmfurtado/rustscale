@@ -6,6 +6,9 @@
 //     read   see the file and be offered no change
 //     write  be refused a file with a mistake and one that changed
 //            meanwhile, and save one that lets no machine reach another
+//     again  sign in again when the session ends under unsaved changes,
+//            and save them; CONSOLE_LINKS has two more links for the same
+//            user and one for somebody else, with spaces between
 //
 // and what browser.mjs asks for.
 
@@ -163,13 +166,80 @@ const steps = {
     await page.reload();
     await editor.getByText("Written in the console.").waitFor();
   },
+
+  async again(page, context) {
+    const [second, third, others] = need("CONSOLE_LINKS").split(" ");
+    await page.getByRole("link", { name: "Access policy" }).click();
+    const editor = page.getByRole("textbox", { name: "Policy file" });
+    await editor.getByText("Written in the console.").waitFor();
+    const mine = (mark) => POLICY.replace("Written", `${mark}, written`);
+
+    /** Sign in with `link` in another tab, as a person would. */
+    const elsewhere = async (link) => {
+      const tab = await context.newPage();
+      await tab.goto(link);
+      await tab.getByRole("button", { name: "Sign in" }).click();
+      await tab.getByRole("heading", { name: "Overview" }).waitFor();
+      await tab.close();
+    };
+    /** End the session, behind the page's back. */
+    const end = async () => {
+      const status = await page.evaluate(async () => {
+        const session = await (await fetch("/admin/api/session")).json();
+        const headers = { "x-rustscale-csrf": session.csrf };
+        return (await fetch("/admin/logout", { method: "POST", headers })).status;
+      });
+      assert.ok(status < 300, `signing out answered ${status}`);
+    };
+    const ended = page.getByRole("heading", { name: "Your session has ended" });
+
+    // The session ends, and saving is what finds out.
+    await write(editor, mine("First"));
+    await end();
+    await save(page);
+    await ended.waitFor();
+    assert.equal(await page.getByText("First, written").count(), 0);
+    await picture(page, "session-ended");
+    const link = page.getByRole("link", { name: "Sign in in a new tab" });
+    assert.equal(await link.getAttribute("target"), "_blank");
+    await press(page, "Continue");
+    await page.getByRole("alert").getByText("Nobody is signed in").waitFor();
+    await elsewhere(second);
+    await press(page, "Continue");
+    await editor.getByText("First, written").waitFor();
+    await page.getByText("Not saved yet").waitFor();
+    await save(page);
+    await page.getByText("Saved. The policy is in force.").waitFor();
+
+    // The person signs in again in another tab before this one finds
+    // out: coming back to it is enough.
+    await write(editor, mine("Second"));
+    await end();
+    await elsewhere(third);
+    const seen = page.waitForResponse(`${base}/admin/api/session`);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await (await seen).finished();
+    await editor.getByText("Second, written").waitFor();
+    await save(page);
+    await page.getByText("Saved. The policy is in force.").waitFor();
+
+    // Somebody else who signs in is not shown what the first one typed.
+    await write(editor, mine("Third"));
+    await end();
+    await press(page, "Check");
+    await ended.waitFor();
+    await elsewhere(others);
+    await press(page, "Continue");
+    await editor.getByText("Second, written").waitFor();
+    assert.equal(await page.getByText("Not saved yet").count(), 0);
+  },
 };
 
-// Expected: the refusals of a file with a mistake and of one that has
-// changed.
-await inBrowser(/400|412/, async (page) => {
+// Expected: the refusals of a file with a mistake, of one that has
+// changed, and of requests after the session has ended.
+await inBrowser(step === "again" ? /401/ : /400|412/, async (page, context) => {
   page.setDefaultTimeout(15_000);
   await signIn(page, need("CONSOLE_LOGIN"));
-  await steps[step](page);
+  await steps[step](page, context);
 });
 console.log(`policy, ${step}: ok`);
