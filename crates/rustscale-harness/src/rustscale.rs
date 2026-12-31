@@ -3,11 +3,13 @@
 
 use crate::certs::TestCa;
 
+use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,29 @@ use anyhow::{Context, bail};
 /// A TCP port nothing is listening on right now.
 pub fn free_port() -> anyhow::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// A TCP port nothing is listening on right now, for a server to listen
+/// on both on this machine and inside its container. Never the same one
+/// twice in a process, so a port may be chosen before it is used.
+///
+/// It is below the range, from 32768, that the kernel picks ports from.
+/// Inside a container those can be taken where [`free_port`] cannot see
+/// it: by Docker's DNS resolver, which listens in every container on a
+/// network of its own, or by a connection the server itself has made.
+pub(crate) fn free_port_for_container() -> anyhow::Result<u16> {
+    const PORTS: std::ops::Range<u16> = 20000..30000;
+    // Starts anywhere, to keep apart from tests in other processes.
+    static NEXT: LazyLock<AtomicU64> =
+        LazyLock::new(|| AtomicU64::new(RandomState::new().hash_one(()) >> 1));
+    for _ in PORTS {
+        let nth = NEXT.fetch_add(1, Ordering::Relaxed) % u64::from(PORTS.end - PORTS.start);
+        let port = PORTS.start + u16::try_from(nth)?;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    bail!("no free port in {PORTS:?}")
 }
 
 /// The URL containers reach a rustscale on `port` of the host at.
