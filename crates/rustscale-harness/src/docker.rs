@@ -3,12 +3,21 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, bail};
 
-/// Whether `docker info` succeeds.
-pub fn docker_available() -> bool {
-    Command::new("docker")
-        .arg("info")
-        .output()
-        .is_ok_and(|o| o.status.success())
+/// Why Docker cannot be used here, if it cannot.
+pub fn docker_missing() -> Option<String> {
+    why_info_fails(Command::new("docker").arg("info"))
+}
+
+/// What `docker info` said, if it failed.
+fn why_info_fails(info: &mut Command) -> Option<String> {
+    match info.output() {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => Some(format!(
+            "`docker info` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => Some(format!("`docker info` did not run: {e}")),
+    }
 }
 
 /// A name unique to this process and call, so parallel tests don't collide.
@@ -179,5 +188,19 @@ impl Container {
 impl Drop for Container {
     fn drop(&mut self) {
         let _ = docker_unchecked(["rm", "-f", &self.name]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs no Docker: a missing command is a reason as well.
+    #[test]
+    fn a_daemon_that_does_not_answer_is_missing() {
+        let mut info = Command::new("docker");
+        info.arg("info").env("DOCKER_HOST", "tcp://127.0.0.1:1");
+        let why = why_info_fails(&mut info).expect("nothing listens there");
+        assert!(why.starts_with("`docker info` "), "{why}");
     }
 }

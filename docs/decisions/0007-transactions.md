@@ -152,10 +152,16 @@ see its changes early.
   refused, so nothing of it is written on its own.
 - **In-memory** copies the state at begin and swaps the copy in at
   commit.
-- **A third-party store** may run transactions side by side, for example
-  on a pooled connection each at serialisable isolation. A conflict then
-  fails the commit, so the core has to be able to run an operation again.
-  A Postgres store of our own is not planned (#76).
+- **A third-party store** keeps to the same rule: `begin` waits until
+  the open transaction has ended. A database that could run them side by
+  side needs a lock in front, for example a single writer connection. A
+  Postgres store of our own is not planned (#76).
+
+The maintainer chose this rule on 2026-12-31 over letting a store run
+transactions in parallel and fail a commit that conflicts. That would
+need an error that says "try again", which `PluginError` does not have,
+and a core that runs the operation again. One server does not need it.
+It can be allowed later without breaking a store written to this rule.
 
 The shared store suite has the cases every backend must pass: everything
 commits together, a dropped transaction leaves no trace (a key spent in
@@ -170,7 +176,9 @@ leave neither an open transaction nor a stray write.
 - Whoever holds a transaction makes every store call of that operation
   through it. A call on the store itself would wait for the transaction
   to end, which is itself.
-- An operation must be safe to run twice, because a conflict retries it.
+- An operation runs once. The core does not run it again, so a store
+  reports a conflict only for what the operation asked for, such as a
+  name that is taken, never for another transaction being open.
 
 ## What this does not give
 

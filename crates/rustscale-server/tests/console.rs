@@ -340,6 +340,38 @@ fn an_administrator_edits_the_policy_in_a_browser() {
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
 }
 
+/// Changes to the policy that are not saved outlive the session: the
+/// person signs in again in another tab and saves them. Somebody else who
+/// signs in instead does not see them.
+#[test]
+#[ignore = "needs node and a browser; run in the integration CI job"]
+fn unsaved_policy_changes_outlive_the_session_in_a_browser() {
+    require!(missing());
+    let _turn = alone();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    // No clients here, so no relays to fetch.
+    let server = RustscaleProcess::start_with_tls(bin, "[derp]\nurls = []\n").unwrap();
+    for name in ["nora", "olga"] {
+        server.create_user(name).unwrap();
+        server
+            .admin(&["users", "set-role", name, "network-admin"])
+            .unwrap();
+    }
+    server
+        .set_policy("{\"acls\": []} // Written in the console.\n")
+        .unwrap();
+
+    let first = link(&server, "nora");
+    let links = ["nora", "nora", "olga"].map(|user| link(&server, user));
+    let again = [
+        ("CONSOLE_STEP", "again"),
+        ("CONSOLE_LINKS", &links.join(" ")),
+    ];
+    require!(drive(&server, "policy.mjs", "nora@local", &first, &again));
+    let saved = server.policy().unwrap().unwrap();
+    assert!(saved.contains("// Second, written"), "{saved}");
+}
+
 /// Keys made in the browser do what they are for: an auth key joins an
 /// official client with the tag chosen for it, an access token calls the
 /// API, and once revoked neither does.
