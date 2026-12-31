@@ -130,6 +130,16 @@ fn configtest_checks_the_oidc_section_without_asking_the_provider() {
         "{from_file}extra_params = {{ state = \"mine\" }}\n"
     ));
     assert!(!ok && said.contains("extra_params"), "{said}");
+    // Every provider is checked, and the message says which one is wrong.
+    let partners = "[[oidc_providers]]\nname = \"partners\"\n\
+                    issuer = \"http://127.0.0.1:10\"\nclient_id = \"rustscale\"\n";
+    let (ok, said) = check(&format!("{from_file}{partners}"));
+    assert!(
+        !ok && said.contains("partners") && said.contains("client_secret"),
+        "{said}"
+    );
+    let (ok, said) = check(&format!("{from_file}{partners}{from_file}"));
+    assert!(ok, "{said}");
 }
 
 #[cfg(feature = "certificates")]

@@ -1760,7 +1760,7 @@ mod tests {
             format!("[[oidc_providers]]\n{name}\nissuer = \"{issuer}\"\nclient_id = \"c\"\n")
         };
         let config = |sections: &[String]| {
-            Config::from_toml(&format!("server_url = \"x\"\n{}", sections.concat()))
+            Config::from_toml(&format!("server_url = \"http://x\"\n{}", sections.concat()))
         };
         let oidc = "[oidc]\nissuer = \"https://sso.example.com\"\nclient_id = \"c\"\n".to_owned();
         let partners = provider(

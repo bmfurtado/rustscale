@@ -164,12 +164,9 @@ pub fn check_config(config: &Config) -> anyhow::Result<()> {
     if let Some(files) = config.tls() {
         files.check()?;
     }
-    if let Some(oidc) = &config.oidc {
-        let settings = oidc_settings(oidc)?;
-        #[cfg(feature = "oidc")]
-        settings.check()?;
-        #[cfg(not(feature = "oidc"))]
-        match settings {}
+    for oidc in config.login_providers() {
+        let settings = oidc_settings(oidc).with_context(|| oidc.section())?;
+        settings.check().with_context(|| oidc.section())?;
     }
     if config.dns.certificates.enabled {
         dns_plugins(&config.dns.certificates)?;
@@ -551,6 +548,13 @@ fn provider_unreachable(_: &anyhow::Error) -> bool {
 /// never has any.
 #[cfg(not(feature = "oidc"))]
 enum NoOidc {}
+
+#[cfg(not(feature = "oidc"))]
+impl NoOidc {
+    fn check(&self) -> anyhow::Result<()> {
+        match *self {}
+    }
+}
 
 #[cfg(not(feature = "oidc"))]
 fn oidc_settings(_: &config::OidcConfig) -> anyhow::Result<NoOidc> {
