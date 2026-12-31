@@ -542,6 +542,7 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
     assert_eq!(node.hostinfo, full.hostinfo);
     assert_eq!(node.created_at, created_at);
     assert_eq!(node.key_expiry, full.key_expiry);
+    assert_eq!(node.paused_key_expiry, None);
     assert!(node.ephemeral);
     assert!(!node.name_chosen);
     assert!(!node.tags_given);
@@ -590,6 +591,13 @@ pub async fn node_fields_round_trip(store: &dyn Store) {
         store.update_node(named.clone()).await.unwrap();
         assert_eq!(store.get_node(named.id).await.unwrap(), Some(named.clone()));
         assert_eq!(store.list_nodes().await.unwrap(), vec![named.clone()]);
+    }
+
+    // So is when a key was to expire whose expiry is switched off.
+    for paused in [Some(created_at + Duration::from_secs(3600)), None] {
+        named.paused_key_expiry = paused;
+        store.update_node(named.clone()).await.unwrap();
+        assert_eq!(store.get_node(named.id).await.unwrap(), Some(named.clone()));
     }
 
     // So is a device being approved, and that being taken back.

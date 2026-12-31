@@ -1,6 +1,6 @@
 //! The API as a program sees it: requests through the public router.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -202,6 +202,12 @@ fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
             "/api/v2/device/1/routes",
             Some(json!({"routes": ["10.0.0.0/24"]})),
         ),
+        (
+            "POST",
+            "/api/v2/device/1/key",
+            Some(json!({"keyExpiryDisabled": true})),
+        ),
+        ("POST", "/api/v2/device/1/expire", None),
     ]
 }
 
@@ -479,57 +485,58 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
     // The routes in the order of `routes()`: keys list, create, get,
     // delete; devices list, get, delete, tag; policy file read,
     // replace, validate; device approve; settings read, change;
-    // device rename; device routes read, replace.
+    // device rename; device routes read, replace;
+    // device key expiry, expire.
     const Y: bool = true;
     const N: bool = false;
-    let expectations: [(&[&str], [bool; 17]); 12] = [
+    let expectations: [(&[&str], [bool; 19]); 12] = [
         (
             &["all:read"],
-            [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N],
+            [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N, N, N],
         ),
         (
             &["auth_keys:read"],
-            [Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+            [Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["devices:core:read"],
-            [N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N],
+            [N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["auth_keys"],
-            [Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+            [Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["devices:core"],
-            [N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y, N, N],
+            [N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y, N, N, Y, Y],
         ),
         (
             &["auth_keys:read", "devices:core:read"],
-            [Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N],
+            [Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N],
         ),
         (
             &["policy_file:read"],
-            [N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N, N, N],
+            [N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N, N, N, N, N],
         ),
         (
             &["policy_file"],
-            [N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N],
+            [N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N, N, N],
         ),
         (
             &["feature_settings"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N],
         ),
         (
             &["feature_settings:read"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N],
         ),
         (
             &["devices:routes"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y],
+            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N],
         ),
         (
             &["devices:routes:read"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N],
+            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N],
         ),
     ];
     for (scopes, allowed) in expectations {
@@ -1129,6 +1136,71 @@ async fn a_device_is_renamed_and_its_name_reset() {
     let body = Some(json!({"name": "db"}));
     let (status, _) = call(&app, token, "POST", "/api/v2/device/9/name", body).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A device's key is expired at once, and its expiry switched off and on
+/// again, each time as the device then says it.
+#[tokio::test]
+async fn a_devices_key_is_expired_and_its_expiry_switched() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys", "devices:core"], &["tag:ci"]).await;
+    let token = Some(token.as_str());
+    let keys = "/api/v2/tailnet/-/keys";
+    let (_, key) = call(&app, token, "POST", keys, Some(key_request(&["tag:ci"]))).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let ends = UNIX_EPOCH + Duration::from_secs(4_102_444_800);
+    let set = state.tailnet.set_node_expiry(NodeId(1), Some(ends)).await;
+    set.unwrap().unwrap();
+
+    let expiry = async || {
+        let (_, device) = call(&app, token, "GET", "/api/v2/device/1", None).await;
+        (
+            device["keyExpiryDisabled"].clone(),
+            device["expires"].clone(),
+        )
+    };
+    let switch = async |off: bool| {
+        let body = Some(json!({"keyExpiryDisabled": off}));
+        let (status, answer) = call(&app, token, "POST", "/api/v2/device/1/key", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    };
+    let original = (json!(false), json!("2100-01-01T00:00:00Z"));
+    assert_eq!(expiry().await, original);
+    switch(true).await;
+    assert_eq!(expiry().await.0, json!(true));
+    switch(false).await;
+    assert_eq!(expiry().await, original);
+
+    let (status, _) = call(&app, token, "POST", "/api/v2/device/1/expire", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let store = &state.tailnet.plugins().store;
+    let node = store.get_node(NodeId(1)).await.unwrap().unwrap();
+    assert!(node.key_expiry.unwrap() <= SystemTime::now());
+
+    let path = "/api/v2/device/1/key";
+    for wrong in [json!({}), json!({"keyExpiryDisabled": "yes"})] {
+        let (status, answer) = call(&app, token, "POST", path, Some(wrong.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}");
+        assert!(answer["message"].is_string(), "{answer}");
+    }
+    let unchanged = store.get_node(NodeId(1)).await.unwrap().unwrap();
+    assert_eq!(unchanged, node);
+    for (path, body) in [
+        (
+            "/api/v2/device/9/key",
+            Some(json!({"keyExpiryDisabled": true})),
+        ),
+        (
+            "/api/v2/device/9/key",
+            Some(json!({"keyExpiryDisabled": false})),
+        ),
+        ("/api/v2/device/9/expire", None),
+    ] {
+        let (status, answer) = call(&app, token, "POST", path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(answer["message"], "device not found");
+    }
 }
 
 /// The routes enabled for a device are replaced as a whole, whether or

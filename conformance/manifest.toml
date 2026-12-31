@@ -1306,6 +1306,21 @@ tests = [
 ]
 
 [[feature]]
+id = "api.device.key-expiry"
+area = "api-v2"
+source = "tailscale-api"
+description = "Expire a device's key (`POST /api/v2/device/{id}/expire`), and switch its expiry off, or on again at the time it had (`POST /api/v2/device/{id}/key`)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_devices_key_is_expired_and_its_expiry_switched",
+    "rustscale-core::a_key_whose_expiry_is_switched_on_again_expires_when_it_was_to",
+    "rustscale-core::a_key_that_never_expired_is_given_the_configured_lifetime",
+    "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
 id = "api.device.authorized"
 area = "api-v2"
 source = "tailscale-api"
@@ -1349,7 +1364,7 @@ tests = [
 id = "api.terraform-provider"
 area = "api-v2"
 source = "tailscale-api"
-description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_subnet_routes` and `tailscale_device_tags` resources; the rest need endpoints not served or a person's API key"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes` and `tailscale_device_tags` resources; the rest need endpoints not served or a person's API key"
 status = "partial"
 tests = [
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",

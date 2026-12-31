@@ -2,6 +2,7 @@
 //! `/api/v2/device/{id}`.
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -218,6 +219,47 @@ pub(super) async fn set_name(
         }
         None => Err(ApiError::not_found("device")),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SetKey {
+    key_expiry_disabled: bool,
+}
+
+/// `POST /api/v2/device/{id}/key`: keep the device's key from expiring,
+/// or let it expire again when it was to before.
+pub(super) async fn set_key(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<SetKey>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    let node = match request.key_expiry_disabled {
+        true => state.tailnet.set_node_expiry(id, None).await?,
+        false => state.tailnet.resume_node_expiry(id).await?,
+    };
+    let node = node.ok_or_else(|| ApiError::not_found("device"))?;
+    tracing::info!(node = id.0, expiry = ?node.key_expiry, by = ?caller.actor(), "key expiry switched through the API");
+    Ok(())
+}
+
+/// `POST /api/v2/device/{id}/expire`: cut the device off until someone
+/// logs in on it again.
+pub(super) async fn expire(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    let now = SystemTime::now();
+    let node = state.tailnet.set_node_expiry(id, Some(now)).await?;
+    node.ok_or_else(|| ApiError::not_found("device"))?;
+    tracing::info!(node = id.0, by = ?caller.actor(), "key expired through the API");
+    Ok(())
 }
 
 /// The routes of a device. A route is served once it is both advertised

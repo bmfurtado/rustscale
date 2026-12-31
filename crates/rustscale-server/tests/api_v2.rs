@@ -354,10 +354,63 @@ fn tailscales_api_client_enables_the_routes_of_a_subnet_router() {
     });
 }
 
+/// Switched off with Tailscale's library, a key's expiry is gone from
+/// the client's own view and its peers', and is back at the same time
+/// when switched on. Expired through the API, the device is cut off and
+/// has to log in again.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let (id, secret) = server.create_oauth_client(&["devices:core"], &[]).unwrap();
+    let api = ApiClient::new(server.port(), &id, &secret).unwrap();
+
+    let phone = TailscaleNode::start(&net, "phone").unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    join(&server, &phone, &key);
+    join(&server, &laptop, &key);
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let devices = api.ok(&["devices"]).unwrap();
+    let phone_id = named(&devices, "phone")["nodeId"].as_str().unwrap();
+    let own_expiry = || phone.status().unwrap()["Self"]["KeyExpiry"].clone();
+    let original = own_expiry();
+    assert!(original.is_string(), "{original}");
+
+    api.ok(&["set-key-expiry", phone_id, "off"]).unwrap();
+    wait_until("the phone's key no longer expires", &server, || {
+        own_expiry() == Value::Null
+    });
+    let device = api.ok(&["device", phone_id]).unwrap();
+    assert_eq!(device["keyExpiryDisabled"], true, "{device}");
+    api.ok(&["set-key-expiry", phone_id, "on"]).unwrap();
+    wait_until("the phone's key expires when it was to", &server, || {
+        own_expiry() == original
+    });
+
+    let token = server.api_token(&id, &secret).unwrap();
+    server.api_expire_device(&token, phone_id).unwrap();
+    phone
+        .wait_for_state("NeedsLogin", Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    wait_until("the laptop is cut off from the phone", &server, || {
+        laptop
+            .peer("phone")
+            .unwrap()
+            .is_none_or(|peer| peer["Expired"] == true)
+    });
+    assert_eq!(laptop.backend_state().unwrap(), "Running");
+}
+
 /// The acceptance tests of Tailscale's Terraform provider, unmodified,
 /// for the policy file as a resource and as a data source, for its data
 /// source of the devices, and for its resources of a device's approval,
-/// routes and tags; those of the tags first set a policy file that
+/// key expiry, routes and tags; those of the tags first set a policy file that
 /// defines them. Most also compare with an older release of the
 /// provider. The others need more of the API than this server has.
 #[test]
@@ -394,6 +447,8 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
             "TestAccTailscaleDevices",
             "TestAccTailscaleDeviceAuthorization",
             "TestAccTailscaleDeviceAuthorization_UsesNodeID",
+            "TestAccTailscaleDeviceKey",
+            "TestAccTailscaleDeviceKey_UsesNodeID",
             "TestAccTailscaleDeviceSubnetRoutes",
             "TestAccTailscaleDeviceTags",
             "TestAccTailscaleDeviceTags_UsesNodeID",

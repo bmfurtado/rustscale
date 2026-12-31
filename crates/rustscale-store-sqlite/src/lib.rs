@@ -342,7 +342,7 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
 const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, \
                             tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, \
                             given_name, approved_routes, name_chosen, tags_given, \
-                            cap_version, approved";
+                            cap_version, approved, paused_key_expiry";
 
 /// A node row as SQLite returns it, before validation.
 struct RawNode {
@@ -366,6 +366,7 @@ struct RawNode {
     tags_given: bool,
     cap_version: Option<u32>,
     approved: bool,
+    paused_key_expiry: Option<i64>,
 }
 
 fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
@@ -390,6 +391,7 @@ fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
         tags_given: row.get(17)?,
         cap_version: row.get(18)?,
         approved: row.get(19)?,
+        paused_key_expiry: row.get(20)?,
     })
 }
 
@@ -424,6 +426,7 @@ impl RawNode {
             ephemeral: self.ephemeral,
             created_at: from_nanos(self.created_at),
             key_expiry: self.key_expiry.map(from_nanos),
+            paused_key_expiry: self.paused_key_expiry.map(from_nanos),
             approved_routes: serde_json::from_str(&self.approved_routes)
                 .map_err(|e| corrupt("approved routes", e))?,
             name_chosen: self.name_chosen,
@@ -922,6 +925,7 @@ impl Store for SqliteStore {
                 ephemeral: new.ephemeral,
                 created_at: new.created_at,
                 key_expiry: new.key_expiry,
+                paused_key_expiry: None,
                 approved_routes: new.approved_routes,
                 approved: new.approved,
                 name_chosen: false,
@@ -947,8 +951,8 @@ impl Store for SqliteStore {
                  disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
                  ephemeral = ?11, created_at = ?12, key_expiry = ?13, given_name = ?14, \
                  approved_routes = ?15, name_chosen = ?16, tags_given = ?17, cap_version = ?18, \
-                 approved = ?19 \
-                 WHERE id = ?20",
+                 approved = ?19, paused_key_expiry = ?20 \
+                 WHERE id = ?21",
                 params![
                     c.user,
                     c.hostname,
@@ -969,6 +973,7 @@ impl Store for SqliteStore {
                     node.tags_given,
                     node.cap_version,
                     c.approved,
+                    node.paused_key_expiry.map(to_nanos).transpose()?,
                     node.id.0 as i64
                 ],
             );

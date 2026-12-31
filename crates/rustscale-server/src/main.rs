@@ -367,7 +367,7 @@ enum NodesCommand {
         /// When the login ends, in RFC 3339, e.g. `2030-01-31T10:00:00Z`.
         #[arg(short, long, conflicts_with = "disable")]
         expiry: Option<String>,
-        /// The node's key never expires.
+        /// Keep the key from expiring.
         #[arg(short, long)]
         disable: bool,
     },

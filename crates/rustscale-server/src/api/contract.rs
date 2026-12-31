@@ -253,6 +253,8 @@ const DEVICE: &str = "/device/{deviceId}";
 const DEVICE_TAGS: &str = "/device/{deviceId}/tags";
 const DEVICE_NAME: &str = "/device/{deviceId}/name";
 const DEVICE_ROUTES: &str = "/device/{deviceId}/routes";
+const DEVICE_KEY: &str = "/device/{deviceId}/key";
+const DEVICE_EXPIRE: &str = "/device/{deviceId}/expire";
 const DEVICE_AUTHORIZED: &str = "/device/{deviceId}/authorized";
 const SETTINGS: &str = "/tailnet/{tailnet}/settings";
 
@@ -412,6 +414,19 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
     let (status, body) = call(&app, token, "GET", &path, None).await;
     assert_eq!(status, StatusCode::OK);
     check_answer(DEVICE_ROUTES, "GET", status, &body);
+
+    let path = format!("{one}/key");
+    for off in [true, false] {
+        let key = json!({"keyExpiryDisabled": off});
+        check_request(DEVICE_KEY, "POST", &key);
+        let (status, body) = call(&app, token, "POST", &path, Some(key)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        check_answer(DEVICE_KEY, "POST", status, &body);
+    }
+    let path = format!("{one}/expire");
+    let (status, body) = call(&app, token, "POST", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    check_answer(DEVICE_EXPIRE, "POST", status, &body);
 
     // Refusals: a tag the client may not give, and no such device.
     let tags = Some(json!({"tags": ["tag:db"]}));
