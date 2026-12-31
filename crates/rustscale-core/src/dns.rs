@@ -4,32 +4,15 @@
 //! that the naming scheme can change in one place (#33).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::net::IpAddr;
 
 use ipnet::{Ipv4Net, Ipv6Net};
-use rustscale_types::{Node, NodeId};
+use rustscale_types::{DnsChoices, Node, NodeId, Resolver};
+
+use crate::{CoreError, CoreResult, Tailnet, commit_change, within};
 
 /// The longest DNS label.
 const MAX_LABEL: usize = 63;
-
-/// A DNS server clients are told to send queries to.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Resolver {
-    /// Plain DNS on port 53 of this address.
-    Ip(IpAddr),
-    /// DNS over HTTPS at this `https://` URL.
-    Https(String),
-}
-
-impl fmt::Display for Resolver {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ip(ip) => ip.fmt(f),
-            Self::Https(url) => url.fmt(f),
-        }
-    }
-}
 
 /// An address record clients answer themselves, next to the names of
 /// their peers: an A record for an IPv4 address, an AAAA record for an
@@ -41,10 +24,12 @@ pub struct DnsRecord {
     pub addr: IpAddr,
 }
 
-/// The DNS settings of the tailnet beyond node names, the same for every
-/// node. Domains are lowercase and carry no trailing dot.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The DNS settings of the tailnet in force, the same for every node.
+/// Domains are lowercase and carry no trailing dot.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsSettings {
+    /// Whether clients are told to resolve node names themselves (MagicDNS).
+    pub magic_dns: bool,
     /// Resolvers for every name no other rule covers.
     pub nameservers: Vec<Resolver>,
     /// Whether `nameservers` replace the resolvers a device already has
@@ -55,10 +40,207 @@ pub struct DnsSettings {
     pub split: BTreeMap<String, Vec<Resolver>>,
     /// Domains bare names are tried under, after the base domain.
     pub search_domains: Vec<String>,
-    /// The records clients answer themselves when the server starts;
-    /// [`Tailnet::set_extra_records`](crate::Tailnet::set_extra_records)
-    /// replaces them while it runs.
-    pub extra_records: Vec<DnsRecord>,
+}
+
+impl Default for DnsSettings {
+    fn default() -> Self {
+        Self {
+            magic_dns: true,
+            nameservers: Vec::new(),
+            override_local_dns: true,
+            split: BTreeMap::new(),
+            search_domains: Vec::new(),
+        }
+    }
+}
+
+impl DnsSettings {
+    /// What is in force: each setting as the configuration file fixes
+    /// it, else as it was `stored` while the server ran, else the
+    /// default.
+    pub(crate) fn in_force(fixed: &DnsChoices, stored: &DnsChoices, base_domain: &str) -> Self {
+        let default = Self::default();
+        let magic_dns = fixed
+            .magic_dns
+            .or(stored.magic_dns)
+            .unwrap_or(default.magic_dns);
+        let mut split = first(&fixed.split, &stored.split).unwrap_or_default();
+        // A stored domain was allowed when it was set, and the file may
+        // have come to say otherwise since. MagicDNS answers for the
+        // base domain then.
+        if magic_dns && fixed.split.is_none() {
+            split.remove(base_domain);
+        }
+        Self {
+            magic_dns,
+            nameservers: first(&fixed.nameservers, &stored.nameservers).unwrap_or_default(),
+            override_local_dns: fixed
+                .override_local_dns
+                .or(stored.override_local_dns)
+                .unwrap_or(default.override_local_dns),
+            split,
+            search_domains: first(&fixed.search_domains, &stored.search_domains)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+fn first<T: Clone>(fixed: &Option<T>, stored: &Option<T>) -> Option<T> {
+    fixed.as_ref().or(stored.as_ref()).cloned()
+}
+
+/// Take `wanted` for one setting: into `stored`, unless the file has it
+/// `fixed`, where only the value it has already is accepted.
+fn choose<T: PartialEq>(
+    setting: &'static str,
+    wanted: Option<T>,
+    fixed: Option<&T>,
+    stored: &mut Option<T>,
+) -> CoreResult<()> {
+    match (wanted, fixed) {
+        (None, _) => Ok(()),
+        (Some(wanted), Some(fixed)) if wanted == *fixed => Ok(()),
+        (Some(_), Some(_)) => Err(CoreError::FixedInConfig(setting)),
+        (Some(wanted), None) => {
+            *stored = Some(wanted);
+            Ok(())
+        }
+    }
+}
+
+/// Whether `domain` is a domain name as this server writes them:
+/// lowercase letters, digits and hyphens in labels separated by dots,
+/// without a trailing dot.
+pub fn is_domain(domain: &str) -> bool {
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && label.len() <= MAX_LABEL
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    domain.len() <= 253 && domain.split('.').all(label_ok)
+}
+
+/// What [`is_domain`] asks for, to tell a person.
+pub const DOMAIN_RULES: &str = "use lowercase letters, digits and hyphens in labels separated by \
+                                dots, without a trailing dot";
+
+/// Whether clients could use what is asked for. Returns what is wrong.
+fn check(settings: &DnsSettings, base_domain: &str) -> Result<(), String> {
+    for domain in settings.search_domains.iter().chain(settings.split.keys()) {
+        if !is_domain(domain) {
+            return Err(format!("{domain:?} is not a domain name: {DOMAIN_RULES}"));
+        }
+    }
+    for (domain, resolvers) in &settings.split {
+        if resolvers.is_empty() {
+            return Err(format!(
+                "{domain} has no nameservers: give at least one, or leave the domain out"
+            ));
+        }
+    }
+    if settings.magic_dns && settings.split.contains_key(base_domain) {
+        return Err(format!(
+            "{base_domain} is the tailnet's own domain, which clients resolve themselves while \
+             MagicDNS is on: it cannot have nameservers"
+        ));
+    }
+    Ok(())
+}
+
+impl Tailnet {
+    /// The DNS settings in force. Extra records are apart, see
+    /// [`Tailnet::extra_records`].
+    pub async fn dns_settings(&self) -> CoreResult<DnsSettings> {
+        Ok(self.snapshot().await?.dns.clone())
+    }
+
+    /// Change DNS settings while the server runs. `change` is given the
+    /// ones in force and answers with those to set; what it leaves out
+    /// stays. They are kept in the store, and connected clients are sent
+    /// them. A setting the configuration file has cannot be given
+    /// another value, and a change that cannot be made in full is not
+    /// made at all. Returns the settings in force afterwards, and
+    /// whether they differ from before.
+    pub async fn change_dns(
+        &self,
+        change: impl FnOnce(&DnsSettings) -> DnsChoices + Send,
+    ) -> CoreResult<(DnsSettings, bool)> {
+        let config = self.config();
+        let fixed = &config.dns;
+        let (now, changed) = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let mut settings = tx.tailnet_settings().await?;
+            let before = DnsSettings::in_force(fixed, &settings.dns, &config.base_domain);
+            let wanted = change(&before);
+            let stored_before = settings.dns.clone();
+            let stored = &mut settings.dns;
+            // One that is passed over is nowhere to be seen, so it must
+            // not get in the way of this change.
+            if before.magic_dns
+                && let Some(split) = &mut stored.split
+            {
+                split.remove(&config.base_domain);
+            }
+            choose(
+                "dns.magic_dns",
+                wanted.magic_dns,
+                fixed.magic_dns.as_ref(),
+                &mut stored.magic_dns,
+            )?;
+            choose(
+                "dns.nameservers.global",
+                wanted.nameservers,
+                fixed.nameservers.as_ref(),
+                &mut stored.nameservers,
+            )?;
+            choose(
+                "dns.override_local_dns",
+                wanted.override_local_dns,
+                fixed.override_local_dns.as_ref(),
+                &mut stored.override_local_dns,
+            )?;
+            choose(
+                "dns.nameservers.split",
+                wanted.split,
+                fixed.split.as_ref(),
+                &mut stored.split,
+            )?;
+            choose(
+                "dns.search_domains",
+                wanted.search_domains,
+                fixed.search_domains.as_ref(),
+                &mut stored.search_domains,
+            )?;
+            // As asked for, before a domain that cannot be is passed over.
+            let asked = DnsSettings {
+                split: first(&fixed.split, &stored.split).unwrap_or_default(),
+                ..DnsSettings::in_force(fixed, stored, &config.base_domain)
+            };
+            check(&asked, &config.base_domain).map_err(CoreError::UnusableDns)?;
+            if settings.dns == stored_before {
+                return Ok((before, false));
+            }
+            tx.set_tailnet_settings(&settings).await?;
+            let changed = asked != before;
+            if changed {
+                commit_change(tx).await?;
+            } else {
+                // A default was chosen by name; clients are told the same.
+                tx.commit().await?;
+            }
+            Ok((asked, changed))
+        })
+        .await?;
+        if changed {
+            tracing::info!("DNS settings changed");
+            self.notify_changed();
+        }
+        Ok((now, changed))
+    }
 }
 
 /// The DNS settings one node is sent.
@@ -99,12 +281,12 @@ pub struct DnsConfig {
 
 impl DnsConfig {
     pub(crate) fn for_node(
-        magic_dns: bool,
         base_domain: &str,
         prefixes: (Ipv4Net, Ipv6Net),
         settings: &DnsSettings,
         extra_records: &[DnsRecord],
     ) -> Self {
+        let magic_dns = settings.magic_dns;
         // The base domain only helps as a search domain where something
         // answers for it, and only MagicDNS answers for it.
         let mut search_domains = Vec::new();
@@ -593,22 +775,17 @@ mod tests {
             override_local_dns: true,
             split: BTreeMap::from([("corp.example.com".to_owned(), vec![ip("10.0.0.53")])]),
             search_domains: vec!["corp.example.com".into(), "ts.example.com".into()],
-            extra_records: vec![DnsRecord {
-                name: "grafana.ts.example.com".into(),
-                addr: "100.64.0.9".parse().unwrap(),
-            }],
+            ..DnsSettings::default()
         };
+        let records = [DnsRecord {
+            name: "grafana.ts.example.com".into(),
+            addr: "100.64.0.9".parse().unwrap(),
+        }];
         let prefixes = (
             "100.64.0.0/10".parse().unwrap(),
             "fd7a:115c:a1e0::/48".parse().unwrap(),
         );
-        let sent = DnsConfig::for_node(
-            true,
-            "ts.example.com",
-            prefixes,
-            &settings,
-            &settings.extra_records,
-        );
+        let sent = DnsConfig::for_node("ts.example.com", prefixes, &settings, &records);
         assert_eq!(sent.resolvers, settings.nameservers);
         assert_eq!(sent.fallback_resolvers, []);
         // The split domain keeps its resolvers; the zones for looking
@@ -618,18 +795,13 @@ mod tests {
         assert_eq!(sent.routes["127.100.in-addr.arpa"], []);
         assert_eq!(sent.routes["0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"], []);
         assert_eq!(sent.routes.len(), 1 + 64 + 1);
-        assert_eq!(sent.extra_records, settings.extra_records);
+        assert_eq!(sent.extra_records, records);
         // The base domain comes first and is not repeated.
         assert_eq!(sent.search_domains, ["ts.example.com", "corp.example.com"]);
 
         settings.override_local_dns = false;
-        let sent = DnsConfig::for_node(
-            false,
-            "ts.example.com",
-            prefixes,
-            &settings,
-            &settings.extra_records,
-        );
+        settings.magic_dns = false;
+        let sent = DnsConfig::for_node("ts.example.com", prefixes, &settings, &records);
         assert_eq!(sent.resolvers, []);
         assert_eq!(sent.fallback_resolvers, settings.nameservers);
         // Without MagicDNS the base domain is a search domain only if
@@ -637,7 +809,7 @@ mod tests {
         assert_eq!(sent.search_domains, ["corp.example.com", "ts.example.com"]);
         // And nothing answers for the nodes' addresses.
         assert_eq!(sent.routes, settings.split);
-        assert_eq!(sent.extra_records, settings.extra_records);
+        assert_eq!(sent.extra_records, records);
     }
 
     #[test]
@@ -651,7 +823,7 @@ mod tests {
             "100.64.0.0/10".parse().unwrap(),
             "fd7a:115c:a1e0::/48".parse().unwrap(),
         );
-        let sent = DnsConfig::for_node(true, "ts.example.com", prefixes, &settings, &[]);
+        let sent = DnsConfig::for_node("ts.example.com", prefixes, &settings, &[]);
         assert_eq!(sent.routes["64.100.in-addr.arpa"], [ip("10.0.0.53")]);
         assert_eq!(sent.routes["65.100.in-addr.arpa"], []);
     }

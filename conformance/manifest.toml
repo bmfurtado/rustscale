@@ -1417,6 +1417,24 @@ tests = [
 ]
 
 [[feature]]
+id = "api.dns"
+area = "api-v2"
+source = "tailscale-api"
+description = "Read and change DNS settings (`/api/v2/tailnet/{tailnet}/dns/nameservers`, `/preferences`, `/searchpaths`, `/split-dns`, `/configuration`); a setting of the configuration file is refused another value (docs/decisions/0026); no `useWithExitNode`, and MagicDNS does not depend on nameservers"
+status = "partial"
+tests = [
+    "rustscale-server::dns_settings_are_read_and_changed",
+    "rustscale-server::dns_settings_that_cannot_be_are_refused",
+    "rustscale-server::dns_settings_of_the_configuration_file_are_not_changed",
+    "rustscale-server::dns_settings_are_taken_and_given_as_tailscales_schema_has_them",
+    "rustscale-core::dns_settings_the_file_leaves_open_are_changed_and_kept",
+    "rustscale-core::the_base_domain_has_no_nameservers_while_clients_answer_for_it",
+    "rustscale-server::an_open_stream_is_sent_dns_settings_as_they_change",
+    "rustscale-server::a_connected_client_uses_dns_settings_set_through_the_api",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
 id = "api.policy-file"
 area = "api-v2"
 source = "tailscale-api"
@@ -1434,7 +1452,7 @@ tests = [
 id = "api.terraform-provider"
 area = "api-v2"
 source = "tailscale-api"
-description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes`, `tailscale_device_tags` and `tailscale_tailnet_key` resources; the rest need endpoints not served, but for the one of the users, which names Terraform resources by user id and so takes no id that starts with a digit"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes`, `tailscale_device_tags`, `tailscale_dns_nameservers`, `tailscale_dns_preferences`, `tailscale_dns_search_paths`, `tailscale_dns_split_nameservers` and `tailscale_tailnet_key` resources; the rest need endpoints not served, but for the one of the users, which names Terraform resources by user id and so takes no id that starts with a digit"
 status = "partial"
 tests = [
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",

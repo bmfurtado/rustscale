@@ -14,6 +14,9 @@
 //	apiclient devices | device <id> | delete-device <id>
 //	apiclient set-tags <id> <tag>...
 //	apiclient routes <id> | set-routes <id> <route>...
+//	apiclient dns | set-dns <configuration as JSON> | set-magic-dns on|off
+//	apiclient set-nameservers <address>... | set-search-paths <domain>...
+//	apiclient split-dns | set-split-dns <domain> <address>...
 //	apiclient rename <id> [<name>] | set-key-expiry <id> on|off
 //
 // A refusal by the API ends the program with status 2 and prints
@@ -187,6 +190,35 @@ func run(ctx context.Context, client *tailscale.Client, command string, args []s
 			name = args[1]
 		}
 		return "renamed", client.Devices().SetName(ctx, id, name)
+	case "dns":
+		return client.DNS().Configuration(ctx)
+	case "set-dns":
+		text, err := one()
+		if err != nil {
+			return nil, err
+		}
+		var configuration tailscale.DNSConfiguration
+		if err := json.Unmarshal([]byte(text), &configuration); err != nil {
+			return nil, err
+		}
+		return "set", client.DNS().SetConfiguration(ctx, configuration)
+	case "set-magic-dns":
+		if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
+			return nil, errors.New("set-magic-dns takes on or off")
+		}
+		return "set", client.DNS().SetPreferences(ctx, tailscale.DNSPreferences{MagicDNS: args[0] == "on"})
+	case "set-nameservers":
+		return "set", client.DNS().SetNameservers(ctx, args)
+	case "set-search-paths":
+		return "set", client.DNS().SetSearchPaths(ctx, args)
+	case "split-dns":
+		return client.DNS().SplitDNS(ctx)
+	case "set-split-dns":
+		domain, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return client.DNS().UpdateSplitDNS(ctx, tailscale.SplitDNSRequest{domain: args[1:]})
 	case "settings":
 		return client.TailnetSettings().Get(ctx)
 	case "set-device-approval":

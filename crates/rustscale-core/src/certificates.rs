@@ -15,7 +15,7 @@ use rustscale_plugin_api::{Ctx, DnsProvider, PluginError, PublicRecord, TxtRecor
 use rustscale_types::{MachineKey, Node, NodeId, NodeKey};
 use tokio::time::Instant;
 
-use crate::{CoreConfig, CoreError, DnsRecord, Tailnet, dns};
+use crate::{CoreConfig, CoreError, CoreResult, DnsRecord, Tailnet, dns};
 
 /// What goes in front of a certificate's name to make the name of the
 /// record that proves it.
@@ -99,12 +99,13 @@ pub enum ChallengeError {
 pub(crate) fn cert_domain(
     node: &Node,
     config: &CoreConfig,
+    magic_dns: bool,
     has_provider: bool,
     extra_records: &[DnsRecord],
 ) -> Option<String> {
     // A device that waits for an administrator's approval is not part of
     // the tailnet yet, and picked its own name.
-    if !has_provider || !config.magic_dns || !node.approved {
+    if !has_provider || !magic_dns || !node.approved {
         return None;
     }
     config.certificates.as_ref()?;
@@ -222,11 +223,12 @@ impl Drop for Waiting<'_> {
 }
 
 impl Tailnet {
-    /// Whether nodes can get certificates at all.
+    /// What it takes for nodes to get certificates, if the server has it.
+    /// It takes MagicDNS too, which [`cert_domain`] looks at.
     fn certificates(&self) -> Option<(&CertificateSettings, &Arc<dyn DnsProvider>)> {
         let settings = self.inner.config.certificates.as_ref()?;
         let provider = self.plugins.dns.as_ref()?;
-        (self.inner.config.magic_dns && self.can_publish()).then_some((settings, provider))
+        self.can_publish().then_some((settings, provider))
     }
 
     /// Whether the plugins certificates need are there: one that writes
@@ -237,13 +239,14 @@ impl Tailnet {
     }
 
     /// The name `node` may get a certificate for, if any.
-    pub fn cert_domain(&self, node: &Node) -> Option<String> {
-        cert_domain(
+    pub async fn cert_domain(&self, node: &Node) -> CoreResult<Option<String>> {
+        Ok(cert_domain(
             node,
             &self.inner.config,
+            self.snapshot().await?.dns.magic_dns,
             self.can_publish(),
             &self.extra_records(),
-        )
+        ))
     }
 
     /// A context for one call to the DNS provider or one wait for the
@@ -276,6 +279,9 @@ impl Tailnet {
         let Some((settings, _)) = self.certificates() else {
             return Err(ChallengeError::NotEnabled);
         };
+        if !self.dns_settings().await?.magic_dns {
+            return Err(ChallengeError::NotEnabled);
+        }
         let node = self
             .node_for_session(machine_key, node_key)
             .await?
@@ -285,6 +291,7 @@ impl Tailnet {
         }
         let domain = self
             .cert_domain(&node)
+            .await?
             .ok_or(ChallengeError::NoCertificateName)?;
         if record_type != "TXT" {
             return Err(ChallengeError::NotTxt);
@@ -802,7 +809,10 @@ mod tests {
                 ..config()
             },
             CoreConfig {
-                magic_dns: false,
+                dns: crate::DnsChoices {
+                    magic_dns: Some(false),
+                    ..crate::DnsChoices::default()
+                },
                 ..config()
             },
         ];

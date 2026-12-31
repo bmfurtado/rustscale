@@ -226,6 +226,41 @@ fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
             "/api/v2/users/1/role",
             Some(json!({"role": "auditor"})),
         ),
+        ("GET", "/api/v2/tailnet/-/dns/nameservers", None),
+        (
+            "POST",
+            "/api/v2/tailnet/-/dns/nameservers",
+            Some(json!({"dns": ["9.9.9.9"]})),
+        ),
+        ("GET", "/api/v2/tailnet/-/dns/preferences", None),
+        (
+            "POST",
+            "/api/v2/tailnet/-/dns/preferences",
+            Some(json!({"magicDNS": true})),
+        ),
+        ("GET", "/api/v2/tailnet/-/dns/searchpaths", None),
+        (
+            "POST",
+            "/api/v2/tailnet/-/dns/searchpaths",
+            Some(json!({"searchPaths": ["corp.example.com"]})),
+        ),
+        ("GET", "/api/v2/tailnet/-/dns/split-dns", None),
+        (
+            "PATCH",
+            "/api/v2/tailnet/-/dns/split-dns",
+            Some(json!({"corp.example.com": ["10.0.0.53"]})),
+        ),
+        (
+            "PUT",
+            "/api/v2/tailnet/-/dns/split-dns",
+            Some(json!({"corp.example.com": ["10.0.0.53"]})),
+        ),
+        ("GET", "/api/v2/tailnet/-/dns/configuration", None),
+        (
+            "POST",
+            "/api/v2/tailnet/-/dns/configuration",
+            Some(json!({"preferences": {"magicDNS": true}})),
+        ),
     ]
 }
 
@@ -343,7 +378,7 @@ async fn a_token_can_carry_less_than_its_client_holds_and_never_more() {
         ("all", "invalid_scope"),
         ("all:read", "invalid_scope"),
         ("auth_keys devices:core", "invalid_scope"),
-        ("dns", "invalid_scope"),
+        ("logs", "invalid_scope"),
     ] {
         let answer = ask(scope, "").await;
         assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{scope}");
@@ -848,105 +883,138 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
     // delete; devices list, get, delete, tag; policy file read,
     // replace, validate; device approve; settings read, change;
     // device rename; device routes read, replace;
-    // device key expiry, expire; users list, get, give a role.
+    // device key expiry, expire; users list, get, give a role; DNS
+    // nameservers read, replace; preferences read, set; search paths
+    // read, replace; split DNS read, update, replace; all of it read,
+    // replace.
     const Y: bool = true;
     const N: bool = false;
-    let expectations: [(&[&str], [bool; 22]); 16] = [
+    let expectations: [(&[&str], [bool; 33]); 18] = [
         (
             &["all:read"],
             [
-                Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N, N, N, Y, Y, N,
+                Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N, N, N, Y, Y, N, Y, N, Y, N, Y, N,
+                Y, N, N, Y, N,
             ],
         ),
         (
             &["auth_keys:read"],
             [
-                Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["devices:core:read"],
             [
-                N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["auth_keys"],
             [
-                Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["devices:core"],
             [
-                N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y, N, N, Y, Y, N, N, N,
+                N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y, N, N, Y, Y, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["auth_keys:read", "devices:core:read"],
             [
-                Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["policy_file:read"],
             [
-                N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["policy_file"],
             [
-                N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["feature_settings"],
             [
-                N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N, N, N, N,
+                N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["feature_settings:read"],
             [
-                N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["devices:routes"],
             [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N,
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["devices:routes:read"],
             [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N,
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         // The list, for the tokens in it. Key 1 is an auth key.
         (
             &["api_access_tokens"],
             [
-                Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["api_access_tokens:read"],
             [
-                Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["users"],
             [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, Y,
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N,
+                N, N, N, N, N,
             ],
         ),
         (
             &["users:read"],
             [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N,
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N, N, N,
+                N, N, N, N, N,
+            ],
+        ),
+        (
+            &["dns"],
+            [
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, Y, Y, Y, Y,
+                Y, Y, Y, Y, Y,
+            ],
+        ),
+        (
+            &["dns:read"],
+            [
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, Y, N, Y, N,
+                Y, N, N, Y, N,
             ],
         ),
     ];
@@ -2101,4 +2169,203 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
         state.tailnet.policy().await.unwrap().as_deref(),
         Some(COMMENTED)
     );
+}
+
+const DNS: &str = "/api/v2/tailnet/-/dns/configuration";
+
+/// A server whose configuration file has `dns` in its `[dns]` table.
+async fn state_with_dns(dns: &str) -> AppState {
+    let cfg = Config::from_toml(&format!(
+        "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\nbackend = \"memory\"\n\
+         [dns]\nbase_domain = \"ts.example.com\"\n{dns}"
+    ))
+    .unwrap();
+    AppState::new(
+        build_tailnet(&cfg).await.unwrap(),
+        Arc::new(ControlKey::generate().unwrap()),
+        &cfg.server_url,
+    )
+}
+
+/// Each DNS setting is read and replaced at its own address, and all of
+/// them at one.
+#[tokio::test]
+async fn dns_settings_are_read_and_changed() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["dns"], &[]).await;
+    let dns = async |method: &str, what: &str, body: Option<Value>| {
+        let path = format!("/api/v2/tailnet/-/dns/{what}");
+        let (status, answer) = call(&app, Some(&token), method, &path, body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {what}: {answer}");
+        answer
+    };
+    assert_eq!(
+        dns("GET", "configuration", None).await,
+        json!({
+            "nameservers": [],
+            "splitDNS": {},
+            "searchPaths": [],
+            "preferences": {"overrideLocalDNS": true, "magicDNS": true},
+        })
+    );
+
+    let set = Some(json!({"dns": ["9.9.9.9", "https://dns.example.net/dns-query"]}));
+    let list = json!(["9.9.9.9", "https://dns.example.net/dns-query"]);
+    assert_eq!(
+        dns("POST", "nameservers", set).await,
+        json!({"dns": list, "magicDNS": true})
+    );
+    assert_eq!(dns("GET", "nameservers", None).await, json!({"dns": list}));
+
+    let paths = json!({"searchPaths": ["corp.example.com", "lab.example.com"]});
+    assert_eq!(dns("POST", "searchpaths", Some(paths.clone())).await, paths);
+    assert_eq!(dns("GET", "searchpaths", None).await, paths);
+
+    let off = json!({"magicDNS": false});
+    assert_eq!(dns("POST", "preferences", Some(off.clone())).await, off);
+    assert_eq!(dns("GET", "preferences", None).await, off);
+
+    // One domain after the other, then one taken away, then another set.
+    let corp = json!({"corp.example.com": ["10.0.0.53"]});
+    let both = json!({"corp.example.com": ["10.0.0.53"], "lab.example.com": ["fd00::53"]});
+    assert_eq!(dns("PATCH", "split-dns", Some(corp.clone())).await, corp);
+    let lab = Some(json!({"lab.example.com": ["fd00::53"]}));
+    assert_eq!(dns("PATCH", "split-dns", lab).await, both);
+    for none in [json!(null), json!([])] {
+        dns("PUT", "split-dns", Some(both.clone())).await;
+        let gone = Some(json!({"lab.example.com": none}));
+        assert_eq!(dns("PATCH", "split-dns", gone).await, corp);
+    }
+    assert_eq!(dns("GET", "split-dns", None).await, corp);
+
+    // The sum of it.
+    let all = json!({
+        "nameservers": [
+            {"address": "9.9.9.9", "useWithExitNode": false},
+            {"address": "https://dns.example.net/dns-query", "useWithExitNode": false},
+        ],
+        "splitDNS": {"corp.example.com": [{"address": "10.0.0.53", "useWithExitNode": false}]},
+        "searchPaths": ["corp.example.com", "lab.example.com"],
+        "preferences": {"overrideLocalDNS": true, "magicDNS": false},
+    });
+    assert_eq!(dns("GET", "configuration", None).await, all);
+
+    // No list is sent as null by Go.
+    dns("POST", "nameservers", Some(json!({"dns": null}))).await;
+    dns("POST", "searchpaths", Some(json!({"searchPaths": null}))).await;
+    assert_eq!(dns("PUT", "split-dns", Some(json!({}))).await, json!({}));
+    let left = dns("GET", "configuration", None).await;
+    assert_eq!(left["nameservers"], json!([]));
+    assert_eq!(left["searchPaths"], json!([]));
+
+    // All at once; what is left out is empty or off.
+    assert_eq!(dns("POST", "configuration", Some(all.clone())).await, all);
+    assert_eq!(
+        dns("POST", "configuration", Some(json!({}))).await,
+        json!({
+            "nameservers": [],
+            "splitDNS": {},
+            "searchPaths": [],
+            "preferences": {"overrideLocalDNS": false, "magicDNS": false},
+        })
+    );
+}
+
+/// What clients could not use, or this server cannot do, is refused, and
+/// nothing of the request is done.
+#[tokio::test]
+async fn dns_settings_that_cannot_be_are_refused() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["dns"], &[]).await;
+    let before = state.tailnet.dns_settings().await.unwrap();
+    for (method, what, body) in [
+        ("POST", "nameservers", json!({})),
+        ("POST", "nameservers", json!({"dns": ["dns.example.com"]})),
+        (
+            "POST",
+            "nameservers",
+            json!({"dns": ["http://dns.example.com/"]}),
+        ),
+        ("POST", "preferences", json!({"magicDns": false})),
+        ("POST", "searchpaths", json!({"searchpaths": []})),
+        (
+            "POST",
+            "searchpaths",
+            json!({"searchPaths": ["Corp.example.com."]}),
+        ),
+        ("PATCH", "split-dns", json!({"corp example": ["10.0.0.53"]})),
+        ("PUT", "split-dns", json!({"corp.example.com": ["here"]})),
+        // Clients answer for it themselves.
+        ("PUT", "split-dns", json!({"ts.example.com": ["10.0.0.53"]})),
+        (
+            "POST",
+            "configuration",
+            json!({"nameservers": [{"address": "9.9.9.9", "useWithExitNode": true}]}),
+        ),
+        (
+            "POST",
+            "configuration",
+            json!({"searchPaths": ["lab.example.com"], "splitDNS": {"a..b": [{"address": "10.0.0.53"}]}}),
+        ),
+        ("POST", "configuration", json!({"magicDNS": true})),
+    ] {
+        let path = format!("/api/v2/tailnet/-/dns/{what}");
+        let (status, answer) = call(&app, Some(&token), method, &path, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what} {body}: {answer}");
+        assert!(answer["message"].is_string(), "{answer}");
+        assert_eq!(
+            state.tailnet.dns_settings().await.unwrap(),
+            before,
+            "{body}"
+        );
+    }
+}
+
+/// A setting the configuration file has is shown and keeps its value;
+/// the others can be changed.
+#[tokio::test]
+async fn dns_settings_of_the_configuration_file_are_not_changed() {
+    let state = state_with_dns(
+        "magic_dns = true\nsearch_domains = []\n[dns.nameservers]\nglobal = [\"9.9.9.9\"]",
+    )
+    .await;
+    let app = router(state.clone());
+    let token = token(&state, &["dns"], &[]).await;
+    let post = async |what: &str, body: Value| {
+        let path = format!("/api/v2/tailnet/-/dns/{what}");
+        call(&app, Some(&token), "POST", &path, Some(body)).await
+    };
+    for (what, body, setting) in [
+        ("preferences", json!({"magicDNS": false}), "dns.magic_dns"),
+        ("nameservers", json!({"dns": []}), "dns.nameservers.global"),
+        (
+            "searchpaths",
+            json!({"searchPaths": ["corp.example.com"]}),
+            "dns.search_domains",
+        ),
+        // Left out is off, which is not what the file says.
+        (
+            "configuration",
+            json!({"nameservers": [{"address": "9.9.9.9"}]}),
+            "dns.magic_dns",
+        ),
+    ] {
+        let (status, answer) = post(what, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        let why = answer["message"].as_str().unwrap();
+        assert!(why.starts_with(setting), "{why}");
+        assert!(why.contains("configuration file"), "{why}");
+    }
+    // Said again, it is no change, and does not stand in the way of one.
+    let (status, answer) = post("preferences", json!({"magicDNS": true})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (_, mut all) = call(&app, Some(&token), "GET", DNS, None).await;
+    all["preferences"]["overrideLocalDNS"] = json!(false);
+    all["splitDNS"] =
+        json!({"corp.example.com": [{"address": "10.0.0.53", "useWithExitNode": false}]});
+    let (status, answer) = post("configuration", all.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, all);
 }

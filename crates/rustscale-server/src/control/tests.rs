@@ -805,6 +805,44 @@ async fn clients_follow_an_extra_records_file_as_it_changes() {
 }
 
 #[tokio::test]
+async fn an_open_stream_is_sent_dns_settings_as_they_change() {
+    let server = server_with("[dns]\nsearch_domains = [\"corp.example.com\"]").await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "laptop", Some(&key)).await;
+    let mut stream = a.map_stream(1, "").await;
+    let first = stream.next().await.unwrap();
+    assert!(first["DNSConfig"].get("Resolvers").is_none());
+    let tailnet = &server.state.tailnet;
+    let choose = async |choices: rustscale_core::DnsChoices| {
+        tailnet.change_dns(|_| choices).await.unwrap();
+    };
+    choose(rustscale_core::DnsChoices {
+        nameservers: Some(vec!["9.9.9.9".to_owned().into()]),
+        ..Default::default()
+    })
+    .await;
+    stream
+        .until("the nameserver", |m| {
+            m["DNSConfig"]["Resolvers"] == json!([{"Addr": "9.9.9.9"}])
+                && m["DNSConfig"]["Domains"] == json!(["rustscale.internal", "corp.example.com"])
+        })
+        .await;
+    // Everything gone is sent too, and clears what the client had.
+    choose(rustscale_core::DnsChoices {
+        nameservers: Some(vec![]),
+        magic_dns: Some(false),
+        ..Default::default()
+    })
+    .await;
+    stream
+        .until("only what the file says", |m| {
+            m["DNSConfig"] == json!({"Domains": ["corp.example.com"]})
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn an_extra_records_file_that_cannot_be_used_stops_the_start() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records.json");

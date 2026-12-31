@@ -329,6 +329,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX personal_tokens_by_user ON personal_tokens(user_id);",
     // 20: when a user was created. Not known of those already there.
     "ALTER TABLE users ADD COLUMN created_at INTEGER;",
+    // 21: the DNS settings chosen while the server runs, as a JSON
+    // object with the ones that were.
+    "ALTER TABLE tailnet_settings ADD COLUMN dns TEXT NOT NULL DEFAULT '{}';",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.

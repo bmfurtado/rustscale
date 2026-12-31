@@ -1,0 +1,367 @@
+//! The tailnet's DNS settings through the API:
+//! `/api/v2/tailnet/{tailnet}/dns/...`.
+//!
+//! What the configuration file gives cannot be given another value here;
+//! see `docs/decisions/0026-dns-settings.md`.
+
+use std::collections::BTreeMap;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use rustscale_core::{DnsChoices, DnsSettings, Resolver};
+use serde::{Deserialize, Serialize};
+
+use super::auth::{Action, Caller};
+use super::{ApiError, ApiJson, ApiResult, allow, check_tailnet};
+use crate::AppState;
+use crate::config::parse_resolver;
+
+async fn read(state: &AppState, caller: &Caller, tailnet: &str) -> ApiResult<DnsSettings> {
+    check_tailnet(state, tailnet)?;
+    allow(caller, Action::ReadDns)?;
+    Ok(state.tailnet.dns_settings().await?)
+}
+
+/// Refuse a caller that may not change DNS settings, before anything is
+/// said about what they asked for.
+fn may_change(state: &AppState, caller: &Caller, tailnet: &str) -> ApiResult<()> {
+    check_tailnet(state, tailnet)?;
+    allow(caller, Action::WriteDns)
+}
+
+async fn change(
+    state: &AppState,
+    caller: &Caller,
+    change: impl FnOnce(&DnsSettings) -> DnsChoices + Send,
+) -> ApiResult<DnsSettings> {
+    let (now, changed) = state.tailnet.change_dns(change).await?;
+    if changed {
+        tracing::info!(by = ?caller.actor(), "DNS settings changed through the API");
+    }
+    Ok(now)
+}
+
+fn resolvers(list: &[String]) -> ApiResult<Vec<Resolver>> {
+    list.iter()
+        .map(|text| {
+            parse_resolver("the list of nameservers", text)
+                .map_err(|e| ApiError::bad_request(e.to_string()))
+        })
+        .collect()
+}
+
+fn texts(list: &[Resolver]) -> Vec<String> {
+    list.iter().map(Resolver::to_string).collect()
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct Nameservers {
+    dns: Vec<String>,
+    /// Told when nameservers are set, not when they are read, as on
+    /// Tailscale.
+    #[serde(rename = "magicDNS", skip_serializing_if = "Option::is_none")]
+    magic_dns: Option<bool>,
+}
+
+/// `GET /api/v2/tailnet/{tailnet}/dns/nameservers`
+pub(super) async fn nameservers(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+) -> ApiResult<Json<Nameservers>> {
+    let settings = read(&state, &caller, &tailnet).await?;
+    Ok(Json(Nameservers {
+        dns: texts(&settings.nameservers),
+        magic_dns: None,
+    }))
+}
+
+/// The lists here may be `null`, which is how Go sends an empty one. A
+/// body without the list is refused, so that a misspelt one does not
+/// empty it.
+#[derive(Debug, Deserialize)]
+pub(super) struct SetNameservers {
+    #[serde(deserialize_with = "Option::deserialize")]
+    dns: Option<Vec<String>>,
+}
+
+/// `POST /api/v2/tailnet/{tailnet}/dns/nameservers`: replace the
+/// nameservers for every name no other rule covers.
+pub(super) async fn set_nameservers(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    ApiJson(request): ApiJson<SetNameservers>,
+) -> ApiResult<Json<Nameservers>> {
+    may_change(&state, &caller, &tailnet)?;
+    let nameservers = resolvers(&request.dns.unwrap_or_default())?;
+    let now = change(&state, &caller, |_| DnsChoices {
+        nameservers: Some(nameservers),
+        ..DnsChoices::default()
+    })
+    .await?;
+    Ok(Json(Nameservers {
+        dns: texts(&now.nameservers),
+        magic_dns: Some(now.magic_dns),
+    }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Preferences {
+    #[serde(rename = "magicDNS")]
+    magic_dns: bool,
+}
+
+/// `GET /api/v2/tailnet/{tailnet}/dns/preferences`
+pub(super) async fn preferences(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+) -> ApiResult<Json<Preferences>> {
+    let DnsSettings { magic_dns, .. } = read(&state, &caller, &tailnet).await?;
+    Ok(Json(Preferences { magic_dns }))
+}
+
+/// `POST /api/v2/tailnet/{tailnet}/dns/preferences`: turn MagicDNS on or
+/// off.
+pub(super) async fn set_preferences(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    ApiJson(request): ApiJson<Preferences>,
+) -> ApiResult<Json<Preferences>> {
+    may_change(&state, &caller, &tailnet)?;
+    let DnsSettings { magic_dns, .. } = change(&state, &caller, |_| DnsChoices {
+        magic_dns: Some(request.magic_dns),
+        ..DnsChoices::default()
+    })
+    .await?;
+    Ok(Json(Preferences { magic_dns }))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SearchPaths {
+    search_paths: Vec<String>,
+}
+
+/// `GET /api/v2/tailnet/{tailnet}/dns/searchpaths`
+pub(super) async fn search_paths(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+) -> ApiResult<Json<SearchPaths>> {
+    let settings = read(&state, &caller, &tailnet).await?;
+    Ok(Json(SearchPaths {
+        search_paths: settings.search_domains,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SetSearchPaths {
+    #[serde(deserialize_with = "Option::deserialize")]
+    search_paths: Option<Vec<String>>,
+}
+
+/// `POST /api/v2/tailnet/{tailnet}/dns/searchpaths`: replace the search
+/// domains.
+pub(super) async fn set_search_paths(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    ApiJson(request): ApiJson<SetSearchPaths>,
+) -> ApiResult<Json<SearchPaths>> {
+    may_change(&state, &caller, &tailnet)?;
+    let now = change(&state, &caller, |_| DnsChoices {
+        search_domains: Some(request.search_paths.unwrap_or_default()),
+        ..DnsChoices::default()
+    })
+    .await?;
+    Ok(Json(SearchPaths {
+        search_paths: now.search_domains,
+    }))
+}
+
+/// Nameservers by domain. In a request, `null` or an empty list is a
+/// domain that is to have none.
+type SplitDns<T> = BTreeMap<String, Option<Vec<T>>>;
+
+fn split_texts(settings: &DnsSettings) -> BTreeMap<String, Vec<String>> {
+    let split = settings.split.iter();
+    split
+        .map(|(domain, list)| (domain.clone(), texts(list)))
+        .collect()
+}
+
+fn split_resolvers(request: &SplitDns<String>) -> ApiResult<BTreeMap<String, Vec<Resolver>>> {
+    let split = request.iter();
+    split
+        .map(|(domain, list)| Ok((domain.clone(), resolvers(list.as_deref().unwrap_or(&[]))?)))
+        .collect()
+}
+
+/// `GET /api/v2/tailnet/{tailnet}/dns/split-dns`
+pub(super) async fn split_dns(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+) -> ApiResult<Json<BTreeMap<String, Vec<String>>>> {
+    let settings = read(&state, &caller, &tailnet).await?;
+    Ok(Json(split_texts(&settings)))
+}
+
+/// `PATCH /api/v2/tailnet/{tailnet}/dns/split-dns`: replace the
+/// nameservers of the domains named, and answer with all domains.
+pub(super) async fn update_split_dns(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    ApiJson(request): ApiJson<SplitDns<String>>,
+) -> ApiResult<Json<BTreeMap<String, Vec<String>>>> {
+    may_change(&state, &caller, &tailnet)?;
+    let changes = split_resolvers(&request)?;
+    let now = change(&state, &caller, |before| {
+        let mut split = before.split.clone();
+        split.extend(changes);
+        split.retain(|_, list| !list.is_empty());
+        DnsChoices {
+            split: Some(split),
+            ..DnsChoices::default()
+        }
+    })
+    .await?;
+    Ok(Json(split_texts(&now)))
+}
+
+/// `PUT /api/v2/tailnet/{tailnet}/dns/split-dns`: replace all of it.
+pub(super) async fn set_split_dns(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    ApiJson(request): ApiJson<SplitDns<String>>,
+) -> ApiResult<Json<BTreeMap<String, Vec<String>>>> {
+    may_change(&state, &caller, &tailnet)?;
+    let mut split = split_resolvers(&request)?;
+    split.retain(|_, list| !list.is_empty());
+    let now = change(&state, &caller, |_| DnsChoices {
+        split: Some(split),
+        ..DnsChoices::default()
+    })
+    .await?;
+    Ok(Json(split_texts(&now)))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Address {
+    address: String,
+    /// Whether a device that uses an exit node asks this nameserver all
+    /// the same.
+    // TODO(#170): send it to clients. Until then it is refused.
+    #[serde(default)]
+    use_with_exit_node: bool,
+}
+
+/// All DNS settings at once. Tailscale's Go library leaves out what is
+/// empty or off, so in a request a setting left out is empty or off.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Configuration {
+    #[serde(default)]
+    nameservers: Option<Vec<Address>>,
+    #[serde(default, rename = "splitDNS")]
+    split_dns: Option<SplitDns<Address>>,
+    #[serde(default)]
+    search_paths: Option<Vec<String>>,
+    #[serde(default)]
+    preferences: ConfigurationPreferences,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigurationPreferences {
+    #[serde(default, rename = "overrideLocalDNS")]
+    override_local_dns: bool,
+    #[serde(default, rename = "magicDNS")]
+    magic_dns: bool,
+}
+
+impl Configuration {
+    fn of(settings: &DnsSettings) -> Self {
+        let addresses = |list: &[Resolver]| {
+            let addresses = texts(list).into_iter().map(|address| Address {
+                address,
+                use_with_exit_node: false,
+            });
+            Some(addresses.collect())
+        };
+        let split = settings.split.iter();
+        Self {
+            nameservers: addresses(&settings.nameservers),
+            split_dns: Some(
+                split
+                    .map(|(d, list)| (d.clone(), addresses(list)))
+                    .collect(),
+            ),
+            search_paths: Some(settings.search_domains.clone()),
+            preferences: ConfigurationPreferences {
+                override_local_dns: settings.override_local_dns,
+                magic_dns: settings.magic_dns,
+            },
+        }
+    }
+
+    fn choices(self) -> ApiResult<DnsChoices> {
+        let addresses = |list: Option<Vec<Address>>| {
+            let list = list.unwrap_or_default();
+            if let Some(asked) = list.iter().find(|address| address.use_with_exit_node) {
+                return Err(ApiError::bad_request(format!(
+                    "{} has useWithExitNode set, which this server does not have",
+                    asked.address
+                )));
+            }
+            let texts: Vec<String> = list.into_iter().map(|address| address.address).collect();
+            resolvers(&texts)
+        };
+        let mut split = BTreeMap::new();
+        for (domain, list) in self.split_dns.unwrap_or_default() {
+            let list = addresses(list)?;
+            if !list.is_empty() {
+                split.insert(domain, list);
+            }
+        }
+        Ok(DnsChoices {
+            magic_dns: Some(self.preferences.magic_dns),
+            nameservers: Some(addresses(self.nameservers)?),
+            override_local_dns: Some(self.preferences.override_local_dns),
+            split: Some(split),
+            search_domains: Some(self.search_paths.unwrap_or_default()),
+        })
+    }
+}
+
+/// `GET /api/v2/tailnet/{tailnet}/dns/configuration`
+pub(super) async fn configuration(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+) -> ApiResult<Json<Configuration>> {
+    let settings = read(&state, &caller, &tailnet).await?;
+    Ok(Json(Configuration::of(&settings)))
+}
+
+/// `POST /api/v2/tailnet/{tailnet}/dns/configuration`: replace all of
+/// it. A setting of the configuration file has to be named with the
+/// value it has there.
+pub(super) async fn set_configuration(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    ApiJson(request): ApiJson<Configuration>,
+) -> ApiResult<Json<Configuration>> {
+    may_change(&state, &caller, &tailnet)?;
+    let choices = request.choices()?;
+    let now = change(&state, &caller, |_| choices).await?;
+    Ok(Json(Configuration::of(&now)))
+}

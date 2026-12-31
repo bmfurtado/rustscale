@@ -1690,17 +1690,19 @@ impl Store for SqliteStore {
         self.with(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT device_approval FROM tailnet_settings WHERE id = 1",
+                    "SELECT device_approval, dns FROM tailnet_settings WHERE id = 1",
                     [],
-                    |row| {
-                        Ok(TailnetSettings {
-                            device_approval: row.get(0)?,
-                        })
-                    },
+                    |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
                 )
                 .optional()
                 .map_err(backend)?;
-            Ok(row.unwrap_or_default())
+            let Some((device_approval, dns)) = row else {
+                return Ok(TailnetSettings::default());
+            };
+            Ok(TailnetSettings {
+                device_approval,
+                dns: serde_json::from_str(&dns).map_err(|e| corrupt("dns settings", e))?,
+            })
         })
         .await
     }
@@ -1709,9 +1711,13 @@ impl Store for SqliteStore {
         let settings = settings.clone();
         self.with(move |conn| {
             conn.execute(
-                "INSERT INTO tailnet_settings (id, device_approval) VALUES (1, ?1)
-                 ON CONFLICT (id) DO UPDATE SET device_approval = excluded.device_approval",
-                [settings.device_approval],
+                "INSERT INTO tailnet_settings (id, device_approval, dns) VALUES (1, ?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET device_approval = excluded.device_approval,
+                                                dns = excluded.dns",
+                params![
+                    settings.device_approval,
+                    to_json("dns settings", &settings.dns)?
+                ],
             )
             .map_err(backend)?;
             Ok(())

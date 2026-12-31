@@ -867,11 +867,12 @@ async fn the_console_is_told_what_its_person_may_do() {
         "read-routes",
         "read-policy",
         "read-settings",
+        "read-dns",
         "read-users"
     ]);
     assert_eq!(may("ann", Role::Auditor).await, reads);
     let owner = may("olga", Role::Owner).await;
-    assert_eq!(owner.as_array().unwrap().len(), 14, "{owner}");
+    assert_eq!(owner.as_array().unwrap().len(), 16, "{owner}");
 }
 
 #[tokio::test]

@@ -46,7 +46,7 @@ const TOKEN_PREFIX_LEN: usize = 16;
 
 /// The scopes a client can hold, by Tailscale's names: each names a
 /// part of the API, with `:read` for reading it only.
-pub const SCOPES: [&str; 16] = [
+pub const SCOPES: [&str; 18] = [
     "all",
     "all:read",
     "api_access_tokens",
@@ -61,6 +61,8 @@ pub const SCOPES: [&str; 16] = [
     "feature_settings:read",
     "policy_file",
     "policy_file:read",
+    "dns",
+    "dns:read",
     "users",
     "users:read",
 ];
@@ -84,13 +86,15 @@ pub enum Action {
     WritePolicy,
     ReadSettings,
     WriteSettings,
+    ReadDns,
+    WriteDns,
     ReadUsers,
     /// Change the roles of others.
     WriteUsers,
 }
 
 impl Action {
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 16] = [
         Action::ReadKeys,
         Action::WriteKeys,
         Action::ReadTokens,
@@ -103,6 +107,8 @@ impl Action {
         Action::WritePolicy,
         Action::ReadSettings,
         Action::WriteSettings,
+        Action::ReadDns,
+        Action::WriteDns,
         Action::ReadUsers,
         Action::WriteUsers,
     ];
@@ -117,6 +123,7 @@ impl Action {
                 | Action::ReadRoutes
                 | Action::ReadPolicy
                 | Action::ReadSettings
+                | Action::ReadDns
         )
     }
 
@@ -137,6 +144,8 @@ impl Action {
             Action::WritePolicy => "policy_file",
             Action::ReadSettings => "feature_settings:read",
             Action::WriteSettings => "feature_settings",
+            Action::ReadDns => "dns:read",
+            Action::WriteDns => "dns",
         }
     }
 }
@@ -169,8 +178,8 @@ impl Caller {
     /// and for a person by their role, as on Tailscale. Keys and
     /// personal access tokens are managed by Owners, Admins, Network admins and IT admins, devices
     /// and the tailnet's settings by Owners, Admins and IT admins, and
-    /// the policy file and the routes devices serve by Owners, Admins
-    /// and Network admins. Those and Billing admins and Auditors read
+    /// the policy file, the DNS settings and the routes devices serve by
+    /// Owners, Admins and Network admins. Those and Billing admins and Auditors read
     /// everything. Members administer nothing.
     pub fn may(&self, action: Action) -> bool {
         match self {
@@ -181,14 +190,17 @@ impl Caller {
                 (Role::Member, _) => false,
                 (_, action) if action.is_read() => true,
                 (Role::Owner | Role::Admin, _) => true,
-                (Role::ItAdmin, Action::WritePolicy | Action::WriteRoutes) => false,
+                (Role::ItAdmin, Action::WritePolicy | Action::WriteRoutes | Action::WriteDns) => {
+                    false
+                }
                 (Role::ItAdmin, _) => true,
                 (
                     Role::NetworkAdmin,
                     Action::WriteKeys
                     | Action::WriteTokens
                     | Action::WritePolicy
-                    | Action::WriteRoutes,
+                    | Action::WriteRoutes
+                    | Action::WriteDns,
                 ) => true,
                 (Role::NetworkAdmin | Role::BillingAdmin | Role::Auditor, _) => false,
             },
@@ -519,7 +531,7 @@ mod tests {
         }
     }
 
-    const ACTIONS: [Action; 14] = Action::ALL;
+    const ACTIONS: [Action; 16] = Action::ALL;
 
     fn allowed(caller: &Caller) -> Vec<Action> {
         ACTIONS.into_iter().filter(|a| caller.may(*a)).collect()
@@ -539,6 +551,7 @@ mod tests {
                 ReadRoutes,
                 ReadPolicy,
                 ReadSettings,
+                ReadDns,
                 ReadUsers
             ]
         );
@@ -557,6 +570,8 @@ mod tests {
             [ReadSettings, WriteSettings]
         );
         assert_eq!(allowed(&client(&["feature_settings:read"])), [ReadSettings]);
+        assert_eq!(allowed(&client(&["dns"])), [ReadDns, WriteDns]);
+        assert_eq!(allowed(&client(&["dns:read"])), [ReadDns]);
         assert_eq!(allowed(&client(&["users"])), [ReadUsers, WriteUsers]);
         assert_eq!(allowed(&client(&["users:read"])), [ReadUsers]);
         assert_eq!(
@@ -576,7 +591,7 @@ mod tests {
             [ReadKeys, WriteKeys, ReadDevices]
         );
         // A scope this server does not know allows nothing.
-        assert_eq!(allowed(&client(&["dns", "auth_keys:write", "ALL"])), []);
+        assert_eq!(allowed(&client(&["logs", "auth_keys:write", "ALL"])), []);
     }
 
     #[test]
@@ -603,6 +618,7 @@ mod tests {
                 ReadPolicy,
                 ReadSettings,
                 WriteSettings,
+                ReadDns,
                 ReadUsers,
                 WriteUsers
             ]
@@ -620,6 +636,8 @@ mod tests {
                 ReadPolicy,
                 WritePolicy,
                 ReadSettings,
+                ReadDns,
+                WriteDns,
                 ReadUsers
             ]
         );
@@ -632,6 +650,7 @@ mod tests {
                 ReadRoutes,
                 ReadPolicy,
                 ReadSettings,
+                ReadDns,
                 ReadUsers
             ]
         );
@@ -644,6 +663,7 @@ mod tests {
                 ReadRoutes,
                 ReadPolicy,
                 ReadSettings,
+                ReadDns,
                 ReadUsers
             ]
         );
@@ -658,7 +678,7 @@ mod tests {
         };
         for (scopes, tags) in [
             (&[][..], &["tag:ci"][..]),
-            (&["dns"], &["tag:ci"]),
+            (&["logs"], &["tag:ci"]),
             (&["auth_keys", "nonsense"], &["tag:ci"]),
             (&["auth_keys"], &[]),
             (&["all"], &[]),
