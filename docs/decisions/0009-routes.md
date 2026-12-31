@@ -64,7 +64,8 @@ the places where it does not are listed under trade-offs.
   the captures, apart from the overlapping-router captures Headscale
   also leaves out of its comparison. The engine answers through
   `PolicyEngine::peer_routes`, which defaults to keeping no route
-  back. The router itself is always told of everything it serves.
+  back (now a method of `TailnetPolicy`, see `0030-one-policy-answer.md`).
+  The router itself is always told of everything it serves.
   The exit routes cover every address, so they go by another test: a
   device is told of an exit node only if a rule lets it send to the
   internet, and only of a node serving both exit routes.

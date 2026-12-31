@@ -26,10 +26,10 @@ use std::time::{Duration, SystemTime};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
-    AuthDecision, AuthProvider, Ctx, DerpSource, DnsPropagation, DnsProvider, Grant, Identity,
-    InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
+    AllowAll, AuthDecision, AuthProvider, Ctx, DerpSource, DnsPropagation, DnsProvider, Grant,
+    Identity, InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
     RegistrationId, RegistrationRequest, RequestId, RouterRoutes, StateCtx, Store, StoreOps,
-    TagGiver, TailnetView, Transaction, tags_not_permitted,
+    TagGiver, TailnetPolicy, TailnetView, Transaction, tags_not_permitted,
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
@@ -2563,18 +2563,21 @@ impl Tailnet {
 
     /// The DERP map sent to clients: the configured sources merged, as
     /// the policy in force changes them.
-    pub async fn derp_map(&self) -> PluginResult<DerpMap> {
-        self.derp_map_in(&self.ctx()).await
+    pub async fn derp_map(&self) -> CoreResult<DerpMap> {
+        let ctx = self.ctx();
+        let snapshot = self.snapshot().await?;
+        let policy = self.policy_for(&ctx, &snapshot).await?;
+        Ok(self.derp_map_in(&ctx, &*policy).await?)
     }
 
-    pub(crate) async fn derp_map_in(&self, ctx: &Ctx) -> PluginResult<DerpMap> {
-        let configured = self.configured_derp_map_in(ctx).await?;
+    pub(crate) async fn derp_map_in(
+        &self,
+        ctx: &Ctx,
+        policy: &dyn TailnetPolicy,
+    ) -> PluginResult<DerpMap> {
         // The policy has the last word: it can add relays of the
         // tailnet's own and take configured ones out.
-        match &self.plugins.policy {
-            Some(engine) => engine.derp_map(ctx, configured),
-            None => Ok(configured),
-        }
+        Ok(policy.derp_map(self.configured_derp_map_in(ctx).await?))
     }
 
     /// The relays of the server's sources, before the policy changes
@@ -2596,11 +2599,8 @@ impl Tailnet {
     /// connecting without a relay, and nothing else would tell the
     /// administrator why. Returns whether that is the case.
     pub async fn warn_if_policy_leaves_no_relays(&self) -> bool {
-        let ctx = self.ctx();
-        let (Ok(configured), Ok(sent)) = (
-            self.configured_derp_map_in(&ctx).await,
-            self.derp_map_in(&ctx).await,
-        ) else {
+        let (Ok(configured), Ok(sent)) = (self.configured_derp_map().await, self.derp_map().await)
+        else {
             return false;
         };
         let none_left = sent.regions.is_empty() && !configured.regions.is_empty();
@@ -2692,10 +2692,7 @@ impl Tailnet {
     pub async fn check_policy(&self, text: &str) -> CoreResult<()> {
         let engine = self.policy_engine()?;
         let snapshot = self.snapshot().await?;
-        let view = TailnetView {
-            users: &snapshot.users,
-            nodes: &snapshot.nodes,
-        };
+        let view = snapshot.view();
         Ok(engine.check(&self.ctx(), Some(view), text)?)
     }
 
@@ -2749,10 +2746,7 @@ impl Tailnet {
         // while the policy is being stored is not part of the judgement,
         // which is the case for every device that joins afterwards too.
         let snapshot = self.snapshot().await?;
-        let view = TailnetView {
-            users: &snapshot.users,
-            nodes: &snapshot.nodes,
-        };
+        let view = snapshot.view();
         if let Some(text) = new {
             engine.check(&ctx, Some(view), text)?;
         }
@@ -2841,10 +2835,41 @@ impl Tailnet {
                 &tx.tailnet_settings().await?.dns,
                 &config.base_domain,
             ),
+            policy: tokio::sync::Mutex::new(None),
         });
         drop(tx);
         *latest = Some(Arc::clone(&snapshot));
         Ok(snapshot)
+    }
+
+    /// What the policy in force means for the tailnet of `snapshot`. The
+    /// engine is asked once, however many maps are built from the answer.
+    /// Without an engine every node may reach every other, matching
+    /// Headscale's behaviour without a policy file.
+    pub(crate) async fn policy_for(
+        &self,
+        ctx: &Ctx,
+        snapshot: &Snapshot,
+    ) -> PluginResult<Arc<dyn TailnetPolicy>> {
+        let mut answered = snapshot.policy.lock().await;
+        // Read before the engine is asked. If it is given another policy
+        // meanwhile, its answer may be by either, and is asked for again.
+        let version = *self.engine_policy();
+        if let Some(answer) = &*answered
+            && answer.version == version
+        {
+            return Ok(Arc::clone(&answer.policy));
+        }
+        let view = snapshot.view();
+        let policy = match &self.plugins.policy {
+            Some(engine) => engine.evaluate(ctx, view)?,
+            None => Arc::new(AllowAll::new(view)),
+        };
+        *answered = Some(PolicyAnswer {
+            version,
+            policy: Arc::clone(&policy),
+        });
+        Ok(policy)
     }
 
     /// Everything node `id` should currently be told, or `None` if the
@@ -2871,6 +2896,26 @@ pub(crate) struct Snapshot {
     pub(crate) login_names: BTreeMap<UserId, String>,
     /// The DNS settings in force.
     pub(crate) dns: DnsSettings,
+    /// What the policy engine last answered for this tailnet; see
+    /// [`Tailnet::policy_for`].
+    policy: tokio::sync::Mutex<Option<PolicyAnswer>>,
+}
+
+#[derive(Debug)]
+struct PolicyAnswer {
+    /// The version of the stored policy the engine had when asked.
+    version: Option<u64>,
+    policy: Arc<dyn TailnetPolicy>,
+}
+
+impl Snapshot {
+    /// What the policy engine is shown of it.
+    pub(crate) fn view(&self) -> TailnetView<'_> {
+        TailnetView {
+            users: &self.users,
+            nodes: &self.nodes,
+        }
+    }
 }
 
 /// Keeps a node marked online; dropping it marks the stream closed.

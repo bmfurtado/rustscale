@@ -160,7 +160,7 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   other when either may send to the other. Tailscale also tells a device
   about some that are not told about it, for example the devices of a
   user whose router carries another user's address, so
-  `PolicyEngine::visible_peers` is asked per device and its answers are
+  `TailnetPolicy::visible_peers` is asked per device and its answers are
   not assumed symmetric.
 
 ## Grants
@@ -243,10 +243,11 @@ packet filter and peer list of every node. `Policy` in that crate is pure
 
 ## Performance
 
-`AclPolicyEngine` evaluates the policy for the whole tailnet at once and
-keeps the last result. A change to the tailnet rebuilds every node's
-netmap against the same snapshot, so the policy is evaluated once per
-change rather than once per node. One evaluation is quadratic in the
+`AclPolicyEngine` evaluates the policy for the whole tailnet at once, and
+the core builds every node's netmap from that one answer (see
+`0030-one-policy-answer.md`). The engine also keeps its last result, for
+the changes to the tailnet that mean nothing to a policy, such as a
+node's new endpoint. One evaluation is quadratic in the
 number of nodes for peer visibility; revisit when tailnets of thousands of
 nodes are a target.
 

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rustscale_types::{DerpMap, FilterRule, IpNet, Node, NodeId, SshRule, User, UserId};
 
@@ -46,11 +47,96 @@ pub fn tags_not_permitted<'a>(tags: impl IntoIterator<Item = &'a String>) -> cra
     ))
 }
 
+/// What a policy means for one tailnet: everything the core needs of it
+/// to build the network map of any of its nodes. The answer of
+/// [`PolicyEngine::evaluate`].
+///
+/// It speaks of the users and nodes it was made for and of the policy in
+/// force at that moment, and never changes: the core keeps it and reads
+/// the maps of all nodes from it, at the same time and for as long as
+/// both stay as they are. It is asked only about nodes it was made for.
+///
+/// Peers and the packet filter have to be answered. What else a policy
+/// may have a say in has a default, for engines without such a notion.
+pub trait TailnetPolicy: Send + Sync + std::fmt::Debug {
+    /// Which peers `node` should see in its netmap.
+    fn visible_peers(&self, node: NodeId) -> Vec<NodeId>;
+
+    /// Packet-filter rules to send to `node`.
+    fn filter_for(&self, node: NodeId) -> Vec<FilterRule>;
+
+    /// The Tailscale SSH rules to send to `node`, in the order its SSH
+    /// server is to try them. The node lets in only what a rule accepts,
+    /// so by default nobody.
+    fn ssh_rules_for(&self, _node: NodeId) -> Vec<SshRule> {
+        Vec::new()
+    }
+
+    /// The routes `node` is told each of its peers carries, given what
+    /// every router can hand out now: that changes as routers come and
+    /// go, without the tailnet or the policy changing. A route it is not
+    /// told of is left out of the peer's `AllowedIPs`, so the node never
+    /// sends that way. A policy can also send a node to a router standing
+    /// by for a route, by telling it of the route there and not on the
+    /// router serving it for everyone else. By default every node is told
+    /// what each router serves.
+    fn peer_routes(&self, node: NodeId, routers: &[RouterRoutes]) -> BTreeMap<NodeId, Vec<IpNet>> {
+        routers
+            .iter()
+            .filter(|router| router.node != node && !router.serving.is_empty())
+            .map(|router| (router.node, router.serving.clone()))
+            .collect()
+    }
+
+    /// The attributes the policy gives `node` (a policy file's
+    /// `nodeAttrs`), by Tailscale's name for them, such as `drive:share`.
+    /// The core passes them to the node, whose client decides what each
+    /// means, and acts itself on the few that change what the server
+    /// sends. By default none.
+    fn attributes(&self, _node: NodeId) -> Option<&BTreeSet<String>> {
+        None
+    }
+
+    /// The relays nodes are sent, `configured` being the map merged from
+    /// the server's [`DerpSource`](crate::DerpSource)s. A Tailscale
+    /// policy file can add regions of the tailnet's own and take regions
+    /// out (its `derpMap`). By default the configured relays are sent as
+    /// they are.
+    fn derp_map(&self, configured: DerpMap) -> DerpMap {
+        configured
+    }
+}
+
+/// Lets every node reach every other, as when there is no policy. SSH
+/// sessions are let in by rules only, so this lets in none.
+#[derive(Debug, Clone)]
+pub struct AllowAll {
+    nodes: Vec<NodeId>,
+}
+
+impl AllowAll {
+    pub fn new(view: TailnetView<'_>) -> Self {
+        Self {
+            nodes: view.nodes.iter().map(|node| node.id).collect(),
+        }
+    }
+}
+
+impl TailnetPolicy for AllowAll {
+    fn visible_peers(&self, node: NodeId) -> Vec<NodeId> {
+        self.nodes.iter().copied().filter(|n| *n != node).collect()
+    }
+
+    fn filter_for(&self, _node: NodeId) -> Vec<FilterRule> {
+        vec![FilterRule::allow_all()]
+    }
+}
+
 /// Turns the tailnet policy (ACLs, grants, tags, SSH rules) into what each
-/// node is told. Synchronous on purpose: compilation is pure and runs on
-/// every map rebuild, so it must not do I/O, and its context gives it
-/// nothing to do I/O with. The core owns where the policy
-/// text is kept and hands it to the engine with [`PolicyEngine::set_policy`].
+/// node is told. Synchronous on purpose: compilation is pure, so it must
+/// not do I/O, and its context gives it nothing to do I/O with. The core
+/// owns where the policy text is kept and hands it to the engine with
+/// [`PolicyEngine::set_policy`].
 pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
 
@@ -84,23 +170,14 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
         tags: &BTreeSet<String>,
     ) -> PluginResult<()>;
 
-    /// Packet-filter rules to send to `node`.
-    fn filter_for(
-        &self,
-        ctx: &Ctx,
-        view: TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<FilterRule>>;
-
-    /// The Tailscale SSH rules to send to `node`, in the order its SSH
-    /// server is to try them. The node lets in only what a rule accepts,
-    /// so an engine without SSH rules returns none.
-    fn ssh_rules_for(
-        &self,
-        ctx: &Ctx,
-        view: TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<SshRule>>;
+    /// What the policy in force means for the tailnet `view`. One policy
+    /// answers all of it: a policy set meanwhile is for the next call.
+    ///
+    /// The core calls this again when the users or nodes change in any
+    /// way, or the policy does, and not in between. Many of those changes
+    /// mean nothing to a policy, such as a node's new endpoint, so an
+    /// engine whose answer is costly may return the last one again.
+    fn evaluate(&self, ctx: &Ctx, view: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>>;
 
     /// The routes `node` advertises that the policy approves for it
     /// without an administrator, as Tailscale's `autoApprovers` do. The
@@ -114,57 +191,5 @@ pub trait PolicyEngine: Send + Sync + std::fmt::Debug {
         _node: NodeId,
     ) -> PluginResult<Vec<IpNet>> {
         Ok(Vec::new())
-    }
-
-    /// The routes `node` is told each of its peers carries, given what
-    /// every router can hand out now. A route it is not told of is left
-    /// out of the peer's `AllowedIPs`, so the node never sends that way.
-    /// A policy can also send a node to a router standing by for a
-    /// route, by telling it of the route there and not on the router
-    /// serving it for everyone else. An engine that tells every node
-    /// what each router serves keeps the default.
-    fn peer_routes(
-        &self,
-        _ctx: &Ctx,
-        _view: TailnetView<'_>,
-        node: NodeId,
-        routers: &[RouterRoutes],
-    ) -> PluginResult<BTreeMap<NodeId, Vec<IpNet>>> {
-        Ok(routers
-            .iter()
-            .filter(|router| router.node != node && !router.serving.is_empty())
-            .map(|router| (router.node, router.serving.clone()))
-            .collect())
-    }
-
-    /// The relays nodes are sent, `configured` being the map merged from
-    /// the server's [`DerpSource`](crate::DerpSource)s. A Tailscale
-    /// policy file can add regions of the tailnet's own and take regions
-    /// out (its `derpMap`). An engine without such a notion keeps the
-    /// default, which sends the configured relays as they are.
-    fn derp_map(&self, _ctx: &Ctx, configured: DerpMap) -> PluginResult<DerpMap> {
-        Ok(configured)
-    }
-
-    /// Which peers `node` should see in its netmap.
-    fn visible_peers(
-        &self,
-        ctx: &Ctx,
-        view: TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<NodeId>>;
-
-    /// The attributes the policy gives each node (a policy file's
-    /// `nodeAttrs`), by Tailscale's name for them, such as `drive:share`.
-    /// A node the policy gives none may be left out. The core passes them
-    /// to the node, whose client decides what each means, and acts
-    /// itself on the few that change what the server sends.
-    /// An engine without such a notion gives none.
-    fn node_attributes(
-        &self,
-        _ctx: &Ctx,
-        _view: TailnetView<'_>,
-    ) -> PluginResult<BTreeMap<NodeId, BTreeSet<String>>> {
-        Ok(BTreeMap::new())
     }
 }
