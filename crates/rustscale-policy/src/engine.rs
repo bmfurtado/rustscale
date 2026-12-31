@@ -829,6 +829,11 @@ mod tests {
         engine.check(&ctx(), None, &policy("alice@local")).unwrap();
         // Someone else's devices are still no SSH destination.
         assert!(engine.check(&ctx(), None, &policy("bob@local")).is_err());
+        // So are the two ways to name one who is called like an address.
+        let policy = r#"{"acls": [{"action": "accept",
+                "src": ["bob@example.com@local"], "dst": ["10.1.0.1:22"]}],
+            "tests": [{"src": "bob@example.com", "accept": ["10.1.0.1:22"]}]}"#;
+        engine.check(&ctx(), None, policy).unwrap();
     }
 
     #[test]

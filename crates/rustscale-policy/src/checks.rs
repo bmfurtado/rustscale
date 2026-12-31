@@ -6,7 +6,7 @@
 //! the Headscale authors). What a failure says follows Tailscale's hosted
 //! control plane, as recorded in the captures under `testdata/tailscale/`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -382,19 +382,17 @@ impl Policy {
             written.add_net(*net);
         }
 
-        // `alice@` and `alice@local` are one user, not two.
-        let names: BTreeSet<(String, bool)> = names
-            .into_iter()
-            .map(|name| match without_local(&name) {
-                Some(bare) => (bare.to_owned(), true),
-                None => {
-                    let local = !name.contains('@');
-                    (name, local)
-                }
-            })
-            .collect();
+        // `alice@` and `alice@local` are one user, not two. So are
+        // `bob@example.com` and `bob@example.com@local`: a local user
+        // called like an address is who the address means.
+        let mut users: BTreeMap<String, bool> = BTreeMap::new();
+        for name in names {
+            let bare = without_local(&name);
+            let local = bare.is_some() || !name.contains('@');
+            *users.entry(bare.unwrap_or(&name).to_owned()).or_default() |= local;
+        }
         let users: Vec<PolicyUser> = (1..)
-            .zip(names)
+            .zip(users)
             .map(|(id, (name, local))| PolicyUser {
                 id,
                 email: (!local).then(|| name.clone()),
