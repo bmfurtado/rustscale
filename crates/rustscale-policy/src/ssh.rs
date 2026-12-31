@@ -443,6 +443,17 @@ impl<'p> CompiledSsh<'p> {
             if *alias == Alias::AutoGroup(AutoGroup::SelfDevices) {
                 to_self = true;
             } else {
+                // `validate_ssh` made sure that the two are written as one
+                // user. An address and the same with `@local` can still
+                // fit two, if one is the name of a local user from before
+                // names were limited. Nobody gets into another's devices
+                // that way.
+                if let Alias::User(name) = alias
+                    && let Some(owner) = policy.user_id(tailnet, name)
+                    && by_user.keys().any(|user| *user != owner)
+                {
+                    continue;
+                }
                 destinations
                     .get_or_insert_with(IpSet::new)
                     .add_set(&policy.resolve(tailnet, alias).set);

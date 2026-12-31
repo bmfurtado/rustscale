@@ -866,6 +866,45 @@ mod tests {
     }
 
     #[test]
+    fn an_ssh_rule_never_opens_the_devices_of_another_user_with_a_similar_name() {
+        let mut provider = User::local(UserId(1), "bob");
+        provider.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1");
+        provider.email = Some("bob@example.com".into());
+        // A name from before they were limited.
+        let old = User::local(UserId(2), "bob@example.com@local");
+        let users = [provider, old];
+        let nodes = [
+            node(1, 1, &[]),
+            node(2, 1, &[]),
+            node(3, 2, &[]),
+            node(4, 2, &[]),
+        ];
+        let opened = |source: &str, destination: &str| -> Vec<u64> {
+            let engine = AclPolicyEngine::new();
+            let policy = format!(
+                r#"{{"ssh": [{{"action": "accept", "src": ["{source}"],
+                    "dst": ["{destination}"], "users": ["root"]}}]}}"#
+            );
+            engine.set_policy(&ctx(), Some(&policy)).unwrap();
+            let view = TailnetView {
+                users: &users,
+                nodes: &nodes,
+            };
+            (1..=4)
+                .filter(|id| {
+                    let rules = engine.ssh_rules_for(&ctx(), view, NodeId(*id)).unwrap();
+                    !rules.is_empty()
+                })
+                .collect()
+        };
+        let (one, other) = ("bob@example.com", "bob@example.com@local");
+        assert_eq!(opened(one, one), [1, 2]);
+        assert_eq!(opened(other, other), [3, 4]);
+        assert_eq!(opened(one, other), [0; 0]);
+        assert_eq!(opened(other, one), [0; 0]);
+    }
+
+    #[test]
     fn the_local_domain_gives_nobody_an_ssh_login() {
         let from_provider = |id: u64, name: &str, email: &str| {
             let mut user = User::local(UserId(id), name);
