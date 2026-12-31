@@ -11,8 +11,9 @@
 //! Run with: cargo test -p rustscale-server --test console -- --ignored
 
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,12 @@ fn drive(
         .envs(env.iter().copied())
         .output()
         .expect("running node");
+    outcome(server, &out)
+}
+
+/// What a script came to: why it cannot run here, if it cannot. Panics
+/// if the browser did not see what it should.
+fn outcome(server: &RustscaleProcess, out: &Output) -> Option<String> {
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -177,6 +184,47 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
     let log = server.logs();
     assert!(log.contains("signed in to the console"), "{log}");
     assert!(log.contains("signed out of the console"), "{log}");
+}
+
+/// A provider may have the browser post its answer, from the provider's
+/// site and so without the cookie that tells the browser is the one that
+/// started the login.
+#[test]
+#[ignore = "needs node and a browser; run in the integration CI job"]
+fn a_person_signs_in_through_a_provider_that_posts_its_answer() {
+    require!(missing());
+    let _turn = alone();
+    wait_for_a_quiet_network();
+    // The provider, which the server asks about itself as it starts, and
+    // the browser that uses both.
+    let mut script = Command::new("node")
+        .arg(web_dir().join("e2e/form-post.mjs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("running node");
+    let mut first = String::new();
+    BufReader::new(script.stdout.as_mut().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let issuer = first.trim().strip_prefix("issuer ").unwrap_or_default();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "[derp]\nurls = []\n[oidc]\nissuer = {issuer:?}\nclient_id = \"rustscale\"\n\
+         client_secret = \"secret\"\nrole_groups = {{ admin = [\"netops\"] }}\n\
+         extra_params = {{ response_mode = \"form_post\" }}\n"
+    );
+    let server = RustscaleProcess::start_with_tls(bin, &config);
+    if server.is_err() {
+        script.kill().unwrap();
+    }
+    let server = server.unwrap();
+    let mut stdin = script.stdin.take().unwrap();
+    writeln!(stdin, "{}", server.login_server()).unwrap();
+    let out = script.wait_with_output().unwrap();
+    require!(outcome(&server, &out));
+    assert_eq!(server.users().unwrap()[0]["role"], "admin");
 }
 
 /// An administrator does everything the console offers to machines in

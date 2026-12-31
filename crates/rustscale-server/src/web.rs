@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::header::{self, HeaderMap};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
@@ -41,8 +41,8 @@ use crate::admin::update_refusal;
 use crate::api::auth::{Action, Caller, create_personal_token};
 use crate::api::{ApiError, ApiJson, ApiResult, allow};
 use crate::login::{
-    HOW_TO_APPROVE_A_DEVICE, account_of, begin_login, cookie, escape, failed, hash, is_token,
-    message, page, provider_silent, random_token, redirect, same, with_cookie,
+    Choice, HOW_TO_APPROVE_A_DEVICE, account_of, begin_login, chosen, cookie, escape, failed, hash,
+    is_token, message, page, provider_silent, random_token, redirect, same, with_cookie,
 };
 use crate::tailcfg::format_time;
 
@@ -56,8 +56,8 @@ const LOGIN_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// How long a sign-in link from the admin socket can be used.
 pub(crate) const LINK_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// How many sign-ins may be under way at the provider at once. Anyone
-/// can start one without a credential, and the provider's table of
-/// logins in progress is shared with devices joining and SSH checks, so
+/// can start one without a credential, and the table of logins in
+/// progress is shared with devices joining and SSH checks, so
 /// the console keeps to a small part of it: past this, a new sign-in
 /// takes the place of the oldest one still waiting.
 const MAX_LOGINS: usize = 1_000;
@@ -111,10 +111,9 @@ impl SignIns {
     /// the console. `None` if no random name could be made.
     ///
     /// While fewer than `max` are waiting the name is new. Past that it
-    /// is the name of the oldest one waiting: a provider keeps one login
-    /// per name, so starting a login under it ends that sign-in at the
-    /// provider too, and the console never holds more than `max` of the
-    /// provider's logins in progress.
+    /// is the name of the oldest one waiting: one login is kept per
+    /// name, so starting a login under it ends that sign-in too, and the
+    /// console never holds more than `max` of the logins in progress.
     fn login_id(&self, max: usize) -> Option<RegistrationId> {
         let mut logins = self.logins.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -532,20 +531,25 @@ async fn console(path: Option<Path<String>>) -> Response {
 
 /// `GET /admin/login`: sign in at the identity provider, or say how to
 /// sign in without one.
-async fn login(State(state): State<AppState>) -> Response {
-    let Some(provider) = &state.tailnet.plugins().interactive else {
+async fn login(State(state): State<AppState>, Query(choice): Query<Choice>) -> Response {
+    let providers = &state.tailnet.plugins().interactive;
+    if providers.is_empty() {
         let body = "<p>This server has no identity provider to sign in with. An \
                     administrator can make a sign-in link, valid once and for ten minutes, by \
                     running on the server:</p>\
                     <p><code>rustscale web login --user LOGIN</code></p>";
         return page(StatusCode::OK, "Sign in to the console", body);
+    }
+    let provider = match chosen(providers, &choice) {
+        Ok(provider) => provider,
+        Err(ask) => return ask,
     };
     let Some(id) = state.console.login_id(MAX_LOGINS) else {
         return failed();
     };
     // Who the person is matters here, as when a device joins; a session
     // the provider already has with this browser will do.
-    begin_login(&state, provider.as_ref(), &id, LoginPurpose::Join).await
+    begin_login(&state, provider, &id, LoginPurpose::Join).await
 }
 
 fn link_gone() -> Response {

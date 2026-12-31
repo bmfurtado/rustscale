@@ -126,12 +126,10 @@ ready components).
 - `InteractiveAuth` has no new method. A console sign-in is a login
   with `LoginPurpose::Join`: who the person is matters, and a session
   the provider already has with the browser will do.
-- `InteractiveAuth::begin` gains a rule every provider must keep:
-  starting again for a registration ends the login started before. The
-  console's bound on its sign-ins at the provider rests on it, since it
-  takes a waiting sign-in's place by reusing its registration. The OIDC
-  provider already kept the rule; a check any provider can run is in
-  `rustscale_plugin_api::testing::auth`.
+- Starting a login again for a registration ends the login started
+  before. The console's bound on its sign-ins in progress rests on it,
+  since it takes a waiting sign-in's place by reusing its registration.
+  The server keeps the rule for every provider (note 0033).
 - SQLite: one migration adding `web_sessions`.
 
 ## How it is checked

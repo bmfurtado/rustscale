@@ -63,8 +63,10 @@ pub struct Plugins {
     /// Asked in order; the first answer other than `NotHandled` wins.
     pub auth: Vec<Arc<dyn AuthProvider>>,
     /// Where users log in when a client registers without a credential.
-    /// Without one, such registrations wait for an administrator.
-    pub interactive: Option<Arc<dyn InteractiveAuth>>,
+    /// Without any, such registrations wait for an administrator; with
+    /// several, the user chooses. No two may have the same name or vouch
+    /// for the same identities.
+    pub interactive: Vec<Arc<dyn InteractiveAuth>>,
     pub policy: Option<Arc<dyn PolicyEngine>>,
     pub exit_nodes: Vec<Arc<dyn ExitNodeProvider>>,
     pub posture: Vec<Arc<dyn PostureProvider>>,
@@ -85,7 +87,7 @@ impl Plugins {
         Self {
             store,
             auth: Vec::new(),
-            interactive: None,
+            interactive: Vec::new(),
             policy: None,
             exit_nodes: Vec::new(),
             posture: Vec::new(),

@@ -54,6 +54,8 @@ pub struct AppState {
     /// What devices may do while no policy is set.
     pub default_policy: config::DefaultPolicy,
     logins: Arc<login::Confirmations>,
+    /// Logins that browsers have been sent to a provider for.
+    logging_in: Arc<login::LoginsInProgress>,
     /// Sign-ins to the admin console that are under way.
     console: Arc<web::SignIns>,
     /// Whether the admin console and its sign-in are served.
@@ -82,6 +84,7 @@ impl AppState {
             api_enabled: true,
             default_policy: config::DefaultPolicy::default(),
             logins: Arc::default(),
+            logging_in: Arc::default(),
             console: Arc::default(),
             web: true,
             #[cfg(feature = "derp-server")]
@@ -178,11 +181,11 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         // the issuer the config names, may be started without: a provider
         // that is down behind its proxy answers wrongly too, so the two
         // cannot be told apart.
-        let settings = oidc_settings(config, oidc)?;
+        let settings = oidc_settings(oidc)?;
         match oidc_discover(settings).await {
             Ok(login) => {
                 tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
-                plugins.interactive = Some(login);
+                plugins.interactive.push(login);
             }
             Err(error) if !oidc.only_start_if_oidc_is_available && provider_unreachable(&error) => {
                 tracing::warn!(
@@ -196,6 +199,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             Err(error) => return Err(error),
         }
     }
+    login::check_providers(&config.server_url, &plugins.interactive)?;
     let default = match config.policy.default {
         config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
         config::DefaultPolicy::DenyAll => rustscale_policy::DefaultPolicy::DenyAll,
@@ -455,19 +459,11 @@ fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: St
 
 /// The provider settings the config describes.
 #[cfg(feature = "oidc")]
-fn oidc_settings(
-    config: &Config,
-    oidc: &config::OidcConfig,
-) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
+fn oidc_settings(oidc: &config::OidcConfig) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
     Ok(rustscale_auth_oidc::OidcConfig {
         issuer: oidc.issuer.clone(),
         client_id: oidc.client_id.clone(),
         client_secret: oidc.read_client_secret()?,
-        redirect_url: format!(
-            "{}{}",
-            config.server_url.trim_end_matches('/'),
-            login::CALLBACK_PATH
-        ),
         scopes: oidc.scope.clone(),
         extra_params: oidc.extra_params.clone(),
         allowed_domains: oidc.allowed_domains.clone(),
@@ -512,7 +508,7 @@ fn provider_unreachable(_: &anyhow::Error) -> bool {
 enum NoOidc {}
 
 #[cfg(not(feature = "oidc"))]
-fn oidc_settings(_: &Config, _: &config::OidcConfig) -> anyhow::Result<NoOidc> {
+fn oidc_settings(_: &config::OidcConfig) -> anyhow::Result<NoOidc> {
     anyhow::bail!("the config has an [oidc] section, but this rustscale was built without OIDC")
 }
 
@@ -3173,7 +3169,7 @@ mod tests {
             .unwrap();
         // It runs as a server without OIDC: a node without a key waits
         // for an administrator.
-        assert!(tailnet.plugins().interactive.is_none());
+        assert!(tailnet.plugins().interactive.is_empty());
     }
 
     #[tokio::test]

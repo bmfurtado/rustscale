@@ -541,6 +541,22 @@ tests = [
 ]
 
 [[feature]]
+id = "auth.login-providers"
+area = "auth"
+source = "rustscale"
+description = "Login plugins for any provider that answers through the browser, with a query or a posted form, and several side by side with a page to choose; the configuration file describes one"
+status = "partial"
+tests = [
+    "rustscale-server::a_person_signs_in_through_a_provider_that_posts_its_answer",
+    "rustscale-server::an_answer_posted_from_the_provider_is_posted_again_with_the_cookie",
+    "rustscale-server::a_login_is_answered_once_in_time_by_its_browser_and_not_after_a_later_one",
+    "rustscale-server::with_several_providers_the_user_chooses_and_each_answers_at_its_own_address",
+    "rustscale-server::a_provider_cannot_sign_people_in_as_the_users_of_another",
+    "rustscale-server::an_ssh_check_goes_to_the_provider_that_knows_the_user",
+    "rustscale-auth-oidc::the_plugin_keeps_the_rules_of_every_login_provider",
+]
+
+[[feature]]
 id = "cli.nodes.register"
 area = "nodes"
 source = "headscale"
