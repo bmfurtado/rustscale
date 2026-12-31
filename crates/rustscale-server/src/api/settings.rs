@@ -10,23 +10,25 @@ use super::auth::{Action, Caller};
 use super::{ApiError, ApiJson, ApiResult, allow, check_tailnet};
 use crate::AppState;
 
-/// The settings that can be changed while the server runs. Tailscale's
-/// others are left out of the answer: it does not have them, or they are
-/// in its configuration file, like HTTPS certificates.
+/// The settings of Tailscale's that this server has under the scope
+/// `feature_settings`. The others are left out of the answer.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Settings {
     /// Whether new devices wait for approval.
     devices_approval_on: bool,
+    /// What clients take for their own setting to update themselves. It
+    /// is in the configuration file and cannot be changed here.
+    devices_auto_updates_on: bool,
 }
 
 const DEVICES_APPROVAL: &str = "devicesApprovalOn";
+const DEVICES_AUTO_UPDATES: &str = "devicesAutoUpdatesOn";
 
 /// Settings of Tailscale's that this server does not have and that are
 /// off here. Asking for them to be off is no request for anything.
-const ALWAYS_OFF: [&str; 6] = [
+const ALWAYS_OFF: [&str; 5] = [
     "aclsExternallyManagedOn",
-    "devicesAutoUpdatesOn",
     "networkFlowLoggingOn",
     "postureIdentityCollectionOn",
     "regionalRoutingOn",
@@ -36,6 +38,7 @@ const ALWAYS_OFF: [&str; 6] = [
 async fn current(state: &AppState) -> ApiResult<Json<Settings>> {
     Ok(Json(Settings {
         devices_approval_on: state.tailnet.device_approval().await?,
+        devices_auto_updates_on: state.tailnet.config().auto_update,
     }))
 }
 
@@ -51,7 +54,8 @@ pub(super) async fn get(
 }
 
 /// `PATCH /api/v2/tailnet/{tailnet}/settings`: change the settings the
-/// body names and answer with all of them. Another setting is refused,
+/// body names and answer with all of them. One that cannot be set
+/// here may be named with the value it has. With another it is refused,
 /// and then nothing changes: a caller told that it was set would rely on
 /// something that is not so.
 pub(super) async fn update(
@@ -72,6 +76,8 @@ pub(super) async fn update(
                     "{DEVICES_APPROVAL} must be true or false"
                 )));
             }
+            (DEVICES_AUTO_UPDATES, Value::Bool(on))
+                if *on == state.tailnet.config().auto_update => {}
             (name, Value::Bool(false)) if ALWAYS_OFF.contains(&name) => {}
             (name, _) => {
                 return Err(ApiError::bad_request(format!(

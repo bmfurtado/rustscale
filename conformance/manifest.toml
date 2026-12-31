@@ -1296,11 +1296,12 @@ tests = [
 id = "api.settings"
 area = "api-v2"
 source = "tailscale-api"
-description = "Read and change the tailnet's settings (`GET`, `PATCH /api/v2/tailnet/{tailnet}/settings`): `devicesApprovalOn` only; switching on another setting is refused"
+description = "Read and change the tailnet's settings (`GET`, `PATCH /api/v2/tailnet/{tailnet}/settings`): `devicesApprovalOn` can be changed and `devicesAutoUpdatesOn` is shown; a change to another setting is refused"
 status = "partial"
 tests = [
     "rustscale-server::device_approval_is_switched_and_given",
     "rustscale-server::a_setting_that_cannot_be_set_is_refused",
+    "rustscale-server::automatic_updates_are_shown_and_not_changed",
     "rustscale-server::settings_are_taken_and_given_as_tailscales_schema_has_them",
     "rustscale-server::tailscales_api_client_switches_device_approval_and_approves_a_waiting_device",
 ]

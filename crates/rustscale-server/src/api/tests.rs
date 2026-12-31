@@ -977,10 +977,14 @@ async fn device_approval_is_switched_and_given() {
 
     let (status, shown) = call(&app, token, "GET", settings, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(shown, json!({"devicesApprovalOn": false}));
-    let on = json!({"devicesApprovalOn": true});
-    let (status, shown) = call(&app, token, "PATCH", settings, Some(on.clone())).await;
-    assert_eq!((status, &shown), (StatusCode::OK, &on));
+    assert_eq!(
+        shown,
+        json!({"devicesApprovalOn": false, "devicesAutoUpdatesOn": false})
+    );
+    let on = Some(json!({"devicesApprovalOn": true}));
+    let (status, shown) = call(&app, token, "PATCH", settings, on).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["devicesApprovalOn"], true);
     assert!(state.tailnet.device_approval().await.unwrap());
 
     let request = Some(key_request(&["tag:ci"]));
@@ -1040,7 +1044,39 @@ async fn a_setting_that_cannot_be_set_is_refused() {
     for nothing in [json!({}), json!({"devicesApprovalOn": null})] {
         let (status, shown) = change(nothing).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(shown, json!({"devicesApprovalOn": true}));
+        assert_eq!(shown["devicesApprovalOn"], true);
+    }
+}
+
+/// Automatic updates are switched in the configuration file. The API
+/// shows how, and refuses to say that it changed them, either way.
+#[tokio::test]
+async fn automatic_updates_are_shown_and_not_changed() {
+    for enabled in [true, false] {
+        let cfg = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\n\
+             backend = \"memory\"\n[dns]\nbase_domain = \"ts.example.com\"\n\
+             [auto_update]\nenabled = {enabled}"
+        ))
+        .unwrap();
+        let state = AppState::new(
+            build_tailnet(&cfg).await.unwrap(),
+            Arc::new(ControlKey::generate().unwrap()),
+            &cfg.server_url,
+        );
+        let app = router(state.clone());
+        let token = token(&state, &["feature_settings"], &[]).await;
+        for (asked, expected) in [
+            (enabled, StatusCode::OK),
+            (!enabled, StatusCode::BAD_REQUEST),
+        ] {
+            let path = "/api/v2/tailnet/-/settings";
+            let change = Some(json!({"devicesAutoUpdatesOn": asked}));
+            let (status, answer) = call(&app, Some(&token), "PATCH", path, change).await;
+            assert_eq!(status, expected, "{enabled} {asked}: {answer}");
+            let (_, shown) = call(&app, Some(&token), "GET", path, None).await;
+            assert_eq!(shown["devicesAutoUpdatesOn"], enabled);
+        }
     }
 }
 
