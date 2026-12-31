@@ -133,6 +133,40 @@ impl TailscaleNode {
         Self::start_with_env(net, hostname, &[])
     }
 
+    /// The official container as people deploy it: it is given an auth
+    /// key in `TS_AUTHKEY`, keeps its state in `TS_STATE_DIR`, and joins
+    /// by itself each time it starts. Returns once the client runs,
+    /// which may be before it has joined.
+    pub fn start_joining_by_itself(
+        net: &Network,
+        hostname: &str,
+        login_server: &str,
+        auth_key: &str,
+    ) -> anyhow::Result<Self> {
+        let image = format!("tailscale/tailscale:{}", tailscale_version());
+        let env = [
+            format!("TS_AUTHKEY={auth_key}"),
+            format!("TS_HOSTNAME={hostname}"),
+            format!("TS_EXTRA_ARGS=--login-server={login_server}"),
+            "TS_STATE_DIR=/var/lib/tailscale".to_owned(),
+            "TS_SOCKET=/var/run/tailscale/tailscaled.sock".to_owned(),
+            "TS_USERSPACE=true".to_owned(),
+            "TS_DEBUG_USE_DERP_HTTP=true".to_owned(),
+        ];
+        let mut args = vec!["--network", net.name(), "--hostname", hostname];
+        for var in &env {
+            args.extend_from_slice(&["--env", var]);
+        }
+        args.push(&image);
+        let container = Container::run(unique_name(hostname), &args)?;
+        let node = Self {
+            container,
+            hostname: hostname.to_owned(),
+        };
+        node.wait_for_daemon()?;
+        Ok(node)
+    }
+
     /// A client that never talks to its peers directly: everything goes
     /// through a relay, as between two networks that let nothing else
     /// through.

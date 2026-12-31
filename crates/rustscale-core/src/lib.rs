@@ -410,6 +410,9 @@ enum Registered {
     },
     /// Nothing is to be kept.
     Refused(RegisterOutcome),
+    /// The credential was not accepted, for this reason. Nothing is to
+    /// be kept, but the client may still be one that can do without it.
+    CredentialRefused(String),
     /// No credential was offered and no provider spoke up: the client is
     /// to wait for someone to log in or approve it.
     NeedsLogin,
@@ -688,6 +691,28 @@ impl Tailnet {
         let (tx, registered) = within(&ctx, async {
             let tx = store.begin().await?;
             let registered = self.register_in(&ctx, &*tx, &input).await?;
+            let Registered::CredentialRefused(reason) = registered else {
+                return Ok((tx, registered));
+            };
+            // Programs that are given an auth key at start, such as the
+            // official container, send it at every start, long after a
+            // single-use one is spent. Their node key still stands, and
+            // would let them back in had they sent no credential. In a
+            // transaction of its own, so that nothing the provider wrote
+            // before it refused is kept.
+            drop(tx);
+            let tx = store.begin().await?;
+            let registered = match self.reattach(&ctx, &*tx, &input).await? {
+                Some(reattached) => {
+                    tracing::info!(
+                        machine_key = %input.machine_key,
+                        %reason,
+                        "a known device reconnects; its credential was not accepted"
+                    );
+                    reattached
+                }
+                None => Registered::Refused(RegisterOutcome::Denied { reason }),
+            };
             Ok((tx, registered))
         })
         .await?;
@@ -715,6 +740,7 @@ impl Tailnet {
                 Ok(RegisterOutcome::Authorized { node, user })
             }
             Registered::Refused(outcome) => Ok(outcome),
+            Registered::CredentialRefused(reason) => Ok(RegisterOutcome::Denied { reason }),
             Registered::NeedsLogin => {
                 drop(tx);
                 Ok(match self.inner.pending.insert(&input)? {
@@ -744,31 +770,10 @@ impl Tailnet {
             return refused(CoreError::NodeKeyInUse.to_string());
         }
 
-        // A known machine presenting its current node key without new
-        // credentials is re-attaching, not registering. Once its key has
-        // expired it has to authenticate again, and so it does under a
-        // new node key, whether or not it names the one it had: that is
-        // how `tailscale up --force-reauth` arrives, and what it asks
-        // for is a new login.
-        // A machine may hold a node for each user who logged in on it;
-        // the node key says which of them is coming back.
         if input.auth_key.is_none()
-            && let Some(mut node) = state.node_by_node_key(&input.node_key).await?
-            && node.machine_key == input.machine_key
-            && !key_expired(&node, ctx.now())
+            && let Some(reattached) = self.reattach(ctx, state, input).await?
         {
-            if input.hostinfo.is_some() {
-                node.hostinfo.clone_from(&input.hostinfo);
-                self.approve_by_policy(ctx, state, &mut node).await?;
-            }
-            state.update_node(node.clone()).await?;
-            let user = user_of(state, &node).await?;
-            self.inner.pending.remove_machine(&input.machine_key);
-            return Ok(Registered::Node {
-                node: Box::new(node),
-                user,
-                reattached: true,
-            });
+            return Ok(reattached);
         }
 
         let request = RegistrationRequest {
@@ -782,11 +787,15 @@ impl Tailnet {
             Some(AuthDecision::Interactive { url }) => {
                 return Ok(Registered::Refused(RegisterOutcome::Interactive { url }));
             }
-            Some(AuthDecision::Denied { reason }) => return refused(reason),
+            Some(AuthDecision::Denied { reason }) => {
+                return Ok(Registered::CredentialRefused(reason));
+            }
             // A credential nobody recognises is an error the user should
             // see, not a reason to offer a login.
             Some(AuthDecision::NotHandled) | None if input.auth_key.is_some() => {
-                return refused("no authentication method accepted this request".into());
+                return Ok(Registered::CredentialRefused(
+                    "no authentication method accepted this request".into(),
+                ));
             }
             Some(AuthDecision::NotHandled) | None => return Ok(Registered::NeedsLogin),
         };
@@ -796,7 +805,9 @@ impl Tailnet {
         let asked = StateCtx::new(ctx, state, self.plugins.policy.as_deref());
         match asked.check_tags(grant.tags_by, &grant.tags).await {
             Ok(()) => {}
-            Err(PluginError::Invalid(reason)) => return refused(reason),
+            Err(PluginError::Invalid(reason)) => {
+                return Ok(Registered::CredentialRefused(reason));
+            }
             Err(e) => return Err(e.into()),
         }
         // A credential says which tags its nodes get. A client that
@@ -859,6 +870,47 @@ impl Tailnet {
             user,
             reattached: false,
         })
+    }
+
+    /// Let a known machine back in under its current node key, which is
+    /// re-attaching and not registering: nobody has to vouch for it
+    /// again, and nothing but what it reports of itself changes. `None`
+    /// if it is not known by that key, or the key has expired. `state`
+    /// is the caller's transaction.
+    ///
+    /// Once its key has expired a machine has to authenticate again, and
+    /// so it does under a new node key, whether or not it names the one
+    /// it had: that is how `tailscale up --force-reauth` arrives, and
+    /// what it asks for is a new login.
+    ///
+    /// A machine may hold a node for each user who logged in on it; the
+    /// node key says which of them is coming back.
+    async fn reattach(
+        &self,
+        ctx: &Ctx,
+        state: &dyn Store,
+        input: &RegisterInput,
+    ) -> CoreResult<Option<Registered>> {
+        let Some(mut node) = state
+            .node_by_node_key(&input.node_key)
+            .await?
+            .filter(|node| node.machine_key == input.machine_key && !key_expired(node, ctx.now()))
+        else {
+            return Ok(None);
+        };
+        if input.hostinfo.is_some() {
+            node.hostinfo.clone_from(&input.hostinfo);
+            self.follow_stored_policy(ctx, state).await?;
+            self.approve_by_policy(ctx, state, &mut node).await?;
+        }
+        state.update_node(node.clone()).await?;
+        let user = user_of(state, &node).await?;
+        self.inner.pending.remove_machine(&input.machine_key);
+        Ok(Some(Registered::Node {
+            node: Box::new(node),
+            user,
+            reattached: true,
+        }))
     }
 
     /// Wait for the pending registration `id` to be completed. `None` if

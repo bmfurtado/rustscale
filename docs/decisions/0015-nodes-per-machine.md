@@ -56,6 +56,14 @@ by that key and checks it is on the machine the Noise session proved. A
 node key belongs to one node. It cannot be claimed for a node on another
 machine, or for another user's node on the same machine.
 
+A client may send an auth key along with its current node key. The
+official container and `tsnet` programs do so at every start, long after
+a single-use key is spent. If the key is not accepted (spent, expired,
+deleted, unknown, or its tags no longer allowed), the client reconnects as if
+it had sent none. This gives nothing a request without a key does not
+already give. It needs a node key that has not expired: a new or expired
+one takes a key that is accepted.
+
 ### Storage
 
 Machine keys are no longer unique in the stores. `Store` has

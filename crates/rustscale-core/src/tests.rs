@@ -337,6 +337,68 @@ async fn known_machine_reattaches_without_credentials_but_others_cannot() {
     assert_eq!(nodes, vec![again]);
 }
 
+/// A device that sends its auth key at every start comes back under the
+/// node key it has once the key is no longer accepted, and as it was.
+#[tokio::test]
+async fn a_known_machine_comes_back_whatever_became_of_its_auth_key() {
+    for store in both_stores() {
+        let net = tailnet_with_single_use_key(store, None).await;
+        let store = &net.plugins().store;
+        net.set_policy("open").await.unwrap();
+        let first = authorized(net.register(input(1, 1, Some("k"))).await.unwrap());
+        // What an administrator changed since stays.
+        let expiry = SystemTime::now() + Duration::from_secs(3600);
+        net.set_node_expiry(first.id, Some(expiry)).await.unwrap();
+        let before = store.get_node(first.id).await.unwrap().unwrap();
+
+        // Spent, and unknown to every provider.
+        for key in ["k", "unknown"] {
+            let again = authorized(net.register(input(1, 1, Some(key))).await.unwrap());
+            assert_eq!(again, before, "{key}");
+        }
+        assert_eq!(store.list_nodes().await.unwrap(), [before]);
+
+        // Another machine, or a new node key, needs a credential that is
+        // accepted, and so does the device itself once its key expired.
+        let spent = RegisterOutcome::Denied {
+            reason: "already used".into(),
+        };
+        for (machine, node_key) in [(2, 2), (1, 3)] {
+            let outcome = net.register(input(machine, node_key, Some("k"))).await;
+            assert_eq!(outcome.unwrap(), spent, "{machine} {node_key}");
+        }
+        assert!(matches!(
+            net.register(input(2, 1, Some("k"))).await.unwrap(),
+            RegisterOutcome::Denied { .. }
+        ));
+        let now = SystemTime::now();
+        net.set_node_expiry(first.id, Some(now)).await.unwrap();
+        let outcome = net.register(input(1, 1, Some("k"))).await.unwrap();
+        assert_eq!(outcome, spent);
+        assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+    }
+}
+
+/// Coming back without its credential keeps nothing the provider wrote
+/// before the credential was refused.
+#[tokio::test]
+async fn a_machine_that_comes_back_does_not_use_up_a_refused_key() {
+    for store in both_stores() {
+        let net = tailnet_with_single_use_key(store, None).await;
+        let store = &net.plugins().store;
+        let alice = store.list_users().await.unwrap()[0].id;
+        let id = pending(net.register(input(1, 1, None)).await.unwrap());
+        let approval = Approval::Admin(alice);
+        let (node, _) = net.complete_registration(&id, approval).await.unwrap();
+        net.set_policy("closed").await.unwrap();
+
+        // The provider spends the key, and the policy refuses its tags.
+        let again = authorized(net.register(input(1, 1, Some("k"))).await.unwrap());
+        assert_eq!(again, node);
+        assert!(!key_is_used(&net).await);
+    }
+}
+
 #[tokio::test]
 async fn a_new_node_key_takes_a_new_login_even_on_a_known_machine() {
     let (net, alice) = tailnet_with_user(Grant::user).await;
@@ -2939,8 +3001,11 @@ impl AuthProvider for Spender {
     async fn authenticate(
         &self,
         ctx: &StateCtx<'_>,
-        _: &RegistrationRequest,
+        request: &RegistrationRequest,
     ) -> PluginResult<AuthDecision> {
+        if request.auth_key.as_deref() != Some("k") {
+            return Ok(AuthDecision::NotHandled);
+        }
         let key = ctx.store().auth_key_by_prefix("one").await?.unwrap();
         if !ctx.store().mark_auth_key_used(key.id).await? {
             return Ok(AuthDecision::Denied {
