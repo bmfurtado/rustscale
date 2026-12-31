@@ -1744,10 +1744,11 @@ mod tests {
                 Some(json!({"user": "alice", "role": role})),
             )
         };
-        // Not for an Owner either: the group is exactly the admins.
-        role("owner").await;
+        // Not for a network admin either: no other role is in the group.
+        role("network-admin").await;
         assert!(approved().await.is_empty());
-        role("admin").await;
+        // But for an Owner, who is among the admins.
+        role("owner").await;
         let subnet: Vec<rustscale_types::IpNet> = vec!["10.1.0.0/16".parse().unwrap()];
         assert_eq!(approved().await, subnet);
         // The policy only ever adds an approval.

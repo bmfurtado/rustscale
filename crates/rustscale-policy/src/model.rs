@@ -61,7 +61,7 @@ pub enum AutoGroup {
     /// Every address, including ones outside the tailnet.
     DangerAll,
     /// The untagged devices of the users holding a role:
-    /// `autogroup:admin` and the like, each exactly its own role.
+    /// `autogroup:admin` and the like. Owners count as admins too.
     Role(Role),
 }
 

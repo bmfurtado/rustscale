@@ -2819,19 +2819,30 @@ fn role_autogroups_follow_the_roles_users_hold() {
     phone.wait_for_peer_names(&[], wait).unwrap();
     assert!(reach(&phone).is_err());
 
-    // An Owner is not an Admin to the policy; the role moves to bob.
+    // An Owner is an admin to the policy, as on Tailscale: alice's
+    // laptop still gets through once bob's phone does too.
     role("alice", "owner");
     role("bob", "admin");
     phone
         .wait_for_peer_names(&["web"], wait)
         .unwrap_or_else(|e| panic!("{e}\n{}", context()));
+    web.wait_for_peer_names(&["laptop", "phone"], wait).unwrap();
+    laptop.wait_for_peer_names(&["web"], wait).unwrap();
+    assert_eq!(reach(&phone).unwrap(), "open");
+    assert_eq!(reach(&laptop).unwrap(), "open");
+
+    // The Owner's role moves to bob: his phone stays, and alice's
+    // laptop, a member's again, is shut out.
+    role("bob", "owner");
+    role("alice", "member");
     laptop.wait_for_peer_names(&[], wait).unwrap();
+    web.wait_for_peer_names(&["phone"], wait).unwrap();
     assert_eq!(reach(&phone).unwrap(), "open");
     assert!(reach(&laptop).is_err());
 
     let users = server.users().unwrap();
     let roles: Vec<_> = users.iter().map(|u| u["role"].as_str().unwrap()).collect();
-    assert_eq!(roles, ["owner", "admin"]);
+    assert_eq!(roles, ["member", "owner"]);
 }
 
 #[test]
@@ -4947,6 +4958,9 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
     require_docker!();
     let (net, _relay, server) = setup();
     server.create_user("alice").unwrap();
+    server
+        .admin(&["users", "set-role", "alice", "owner"])
+        .unwrap();
     let alice = server.create_auth_key("alice", &[]).unwrap();
     let tagged = server
         .create_auth_key("alice", &["--tag", "tag:web"])
@@ -4970,6 +4984,7 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
                 "nodeAttrs": [
                     {"target": ["tag:web"], "attr": ["drive:share", "disable-ipv4"]},
                     {"target": ["autogroup:member"], "attr": ["drive:access"]},
+                    {"target": ["autogroup:admin"], "attr": ["custom:for-admins"]},
                 ],
             }"#,
         )
@@ -4987,6 +5002,8 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
     // Each client has what the policy aimed at it and no more.
     assert!(!has(&web, "drive:access") && !has(&laptop, "drive:share"));
     assert!(has(&web, "disable-ipv4") && !has(&laptop, "disable-ipv4"));
+    // Alice is the tailnet's Owner, and Owners are among the admins.
+    assert!(has(&laptop, "custom:for-admins") && !has(&web, "custom:for-admins"));
 
     // The web server lost its IPv4 address, for itself and for its peer,
     // and stays reachable over IPv6.
