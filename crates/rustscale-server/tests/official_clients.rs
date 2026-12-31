@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use rustscale_harness::{
     DerpRelay, EmbeddedRelay, GreetingHost, Headscale, HeadscaleSetup, LogSink, Nameserver,
-    Network, RustscaleProcess, SshLogin, TailscaleNode, UpOutcome, require_docker,
-    tailscale_is_at_least,
+    Network, RustscaleProcess, SERVERS_OWN_ALLOCATION, SshLogin, TailscaleNode, UpOutcome,
+    require_docker, tailscale_is_at_least,
 };
 
 /// A network, and a rustscale server that relays for its nodes itself.
@@ -129,8 +129,9 @@ fn nodes_with_randomly_allocated_addresses_reach_each_other() {
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    // Random is what a server does that is not told how to pick.
     let config = format!(
-        "{}\n[prefixes]\nv4 = \"100.72.0.0/16\"\nallocation = \"random\"\n",
+        "{SERVERS_OWN_ALLOCATION}{}\n[prefixes]\nv4 = \"100.72.0.0/16\"\n",
         relay.rustscale_config()
     );
     let server = RustscaleProcess::start(bin, &config).unwrap();

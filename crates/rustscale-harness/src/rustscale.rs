@@ -123,7 +123,7 @@ impl RustscaleProcess {
             );
             ca_file = Some(path("ca.pem"));
         }
-        let extra_config = without_client_version_lookup(extra_config);
+        let extra_config = with_test_defaults(extra_config);
         std::fs::write(
             &config_path,
             format!(
@@ -484,36 +484,82 @@ pub fn http_get(port: u16, path: &str) -> anyhow::Result<(u16, String)> {
     Ok((status, body.to_owned()))
 }
 
-/// `extra_config` with `[auto_update] check_client_versions = false`, unless
-/// it sets that key itself: no test server asks Tailscale which clients are
-/// newest, and only a test that says where to ask has its server ask at all.
-fn without_client_version_lookup(extra_config: &str) -> String {
-    const OFF: &str = "check_client_versions = false";
-    if extra_config.contains("check_client_versions") {
-        return extra_config.to_owned();
+/// Configuration text for a test of how the server picks addresses when
+/// its configuration does not say: `prefixes.allocation` stays unset.
+pub const SERVERS_OWN_ALLOCATION: &str = "# prefixes.allocation is left to the server\n";
+
+/// `extra_config` with the settings every test server has unless its test
+/// sets them itself:
+///
+/// - No server asks Tailscale which clients are newest, and only a test
+///   that says where to ask has its server ask at all.
+/// - Nodes get addresses in the order they join, so a test knows them.
+///   With [`SERVERS_OWN_ALLOCATION`] in it, the server decides.
+fn with_test_defaults(extra_config: &str) -> String {
+    let config = with_default(
+        extra_config,
+        "auto_update",
+        "check_client_versions",
+        "false",
+    );
+    if config.contains(SERVERS_OWN_ALLOCATION) {
+        return config;
     }
-    if !extra_config.lines().any(|l| l.trim() == "[auto_update]") {
-        return format!("{extra_config}\n[auto_update]\n{OFF}\n");
+    with_default(&config, "prefixes", "allocation", "\"sequential\"")
+}
+
+/// `config` with `key` set to `value` in `[table]`, unless it sets that
+/// key itself. Text that is not TOML is left for the server to refuse.
+fn with_default(config: &str, table: &str, key: &str, value: &str) -> String {
+    let sets_it = |config: toml::Table| config.get(table).is_some_and(|t| t.get(key).is_some());
+    if config.parse().map_or(true, sets_it) {
+        return config.to_owned();
+    }
+    let header = format!("[{table}]");
+    if !config.lines().any(|l| l.trim() == header) {
+        return format!("{config}\n{header}\n{key} = {value}\n");
     }
     // The key goes into the table the test wrote: a second table of the
     // same name is not valid TOML.
-    extra_config
+    config
         .lines()
-        .map(|line| match line.trim() == "[auto_update]" {
-            true => format!("{line}\n{OFF}\n"),
+        .map(|line| match line.trim() == header {
+            true => format!("{line}\n{key} = {value}\n"),
             false => format!("{line}\n"),
         })
         .collect()
 }
 
 #[cfg(test)]
-mod client_version_lookup_tests {
-    use super::without_client_version_lookup as off;
+mod test_defaults_tests {
+    use super::{SERVERS_OWN_ALLOCATION, with_test_defaults};
+
+    #[test]
+    fn nodes_get_addresses_in_order_unless_the_config_says_otherwise() {
+        let allocation = |config: &str| {
+            let table: toml::Table = with_test_defaults(config).parse().expect("valid TOML");
+            let value = table.get("prefixes")?.get("allocation")?;
+            Some(value.as_str().unwrap().to_owned())
+        };
+        let sequential = Some("sequential".to_owned());
+        assert_eq!(allocation(""), sequential);
+        assert_eq!(allocation("[prefixes]\nv4 = \"100.72.0.0/16\""), sequential);
+        // The word elsewhere is not the setting.
+        assert_eq!(
+            allocation("# allocation\n[dns]\nallocation = 1"),
+            sequential
+        );
+        assert_eq!(
+            allocation("[prefixes]\nallocation = \"random\""),
+            Some("random".to_owned())
+        );
+        assert_eq!(allocation(SERVERS_OWN_ALLOCATION), None);
+    }
 
     #[test]
     fn a_test_server_asks_for_newer_clients_only_when_its_config_says_so() {
         let lookup = |config: &str| {
-            let table: toml::Table = off(config).parse().expect("valid TOML");
+            let table: toml::Table = with_test_defaults(config).parse().expect("valid TOML");
             table["auto_update"]["check_client_versions"].as_bool()
         };
         assert_eq!(lookup(""), Some(false));
@@ -521,9 +567,10 @@ mod client_version_lookup_tests {
         // A table written for another setting keeps it and gains the key.
         let other = "[auto_update]\nenabled = true\n[derp]\nregion_id = 900";
         assert_eq!(lookup(other), Some(false));
-        let table: toml::Table = off(other).parse().unwrap();
+        let table: toml::Table = with_test_defaults(other).parse().unwrap();
         assert_eq!(table["auto_update"]["enabled"].as_bool(), Some(true));
         assert_eq!(table["derp"]["region_id"].as_integer(), Some(900));
+        assert_eq!(table["prefixes"]["allocation"].as_str(), Some("sequential"));
         // Only naming the key leaves the choice to the test.
         assert_eq!(
             lookup("[auto_update]\ncheck_client_versions = true"),

@@ -529,10 +529,10 @@ pub enum LogFormat {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Allocation {
-    /// The lowest free address.
-    #[default]
+    /// The lowest free address: often the one a deleted node had.
     Sequential,
     /// A free address picked at random.
+    #[default]
     Random,
 }
 
@@ -2587,7 +2587,7 @@ mod tests {
             ))
         };
         let default = Config::from_toml("server_url = \"http://x\"").unwrap();
-        assert_eq!(default.prefixes.allocation, Allocation::Sequential);
+        assert_eq!(default.prefixes.allocation, Allocation::Random);
         assert_eq!(
             with("sequential").unwrap().prefixes.allocation,
             Allocation::Sequential

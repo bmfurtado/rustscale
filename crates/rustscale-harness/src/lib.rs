@@ -52,7 +52,7 @@ pub use headscale::{Headscale, HeadscaleSetup};
 pub use kind::KindCluster;
 pub use logsink::LogSink;
 pub use nameserver::Nameserver;
-pub use rustscale::{RustscaleProcess, free_port, http_get};
+pub use rustscale::{RustscaleProcess, SERVERS_OWN_ALLOCATION, free_port, http_get};
 pub use tailscale::{
     GreetingHost, HeldSsh, SshLogin, TailscaleNode, UpOutcome, tailscale_is_at_least,
     tailscale_version,

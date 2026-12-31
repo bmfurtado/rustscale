@@ -46,10 +46,15 @@ operation_timeout = "10s"
 [prefixes]
 v4 = "100.64.0.0/10"
 v6 = "fd7a:115c:a1e0::/48"
-# How a new node's addresses are picked: "sequential" takes the lowest free
-# address, "random" a free address anywhere in the range, so that addresses
-# do not show the order nodes joined in. Nodes keep the addresses they have.
-allocation = "sequential"
+# How a new node's addresses are picked. Nodes keep the addresses they have.
+#
+# "random" takes a free address anywhere in the range. A new node hardly ever
+# gets the address of a deleted one, unless the range is made small.
+#
+# "sequential" takes the lowest free address. The next node to join then often
+# gets the address of a node that was deleted, and with it every policy rule
+# and `hosts` entry written for that address.
+allocation = "random"
 
 [log]
 # The least severe messages logged: "error", "warn", "info", "debug" or

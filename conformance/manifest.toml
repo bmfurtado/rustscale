@@ -1114,7 +1114,7 @@ tests = [
 id = "config.prefixes.allocation"
 area = "server"
 source = "headscale"
-description = "Sequential or random address allocation (`prefixes.allocation`)"
+description = "Random or sequential address allocation (`prefixes.allocation`)"
 status = "implemented"
 tests = [
     "rustscale-server::nodes_with_randomly_allocated_addresses_reach_each_other",
