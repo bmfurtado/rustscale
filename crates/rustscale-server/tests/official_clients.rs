@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use rustscale_harness::{
     DerpRelay, EmbeddedRelay, GreetingHost, Headscale, HeadscaleSetup, LogSink, Nameserver,
-    Network, RustscaleProcess, SshLogin, TailscaleNode, require_docker,
+    Network, RustscaleProcess, SshLogin, TailscaleNode, UpOutcome, require_docker,
+    tailscale_is_at_least,
 };
 
 /// A network, and a rustscale server that relays for its nodes itself.
@@ -20,8 +21,28 @@ fn setup() -> (Network, EmbeddedRelay, RustscaleProcess) {
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    let config = format!("{}\n{}", nameserver_if_needed(), relay.rustscale_config());
+    let server = RustscaleProcess::start(bin, &config).unwrap();
     (net, relay, server)
+}
+
+/// Whether the client under test looks names up when the server gives it
+/// no nameserver. Before 1.96 a client in a container like the tests'
+/// then drops all its DNS settings, whatever the server, because it
+/// cannot read how the machine itself looks names up.
+fn needs_no_nameserver() -> bool {
+    tailscale_is_at_least(96)
+}
+
+/// Configuration for tests that look up the tailnet's own names: for a
+/// client that needs one, a nameserver, at an address where there is
+/// none since it has nothing to answer.
+fn nameserver_if_needed() -> &'static str {
+    if needs_no_nameserver() {
+        ""
+    } else {
+        "[dns.nameservers]\nglobal = [\"192.0.2.53\"]"
+    }
 }
 
 fn join(server: &RustscaleProcess, node: &TailscaleNode, key: &str) {
@@ -1449,8 +1470,15 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
     assert_eq!(eventually(&phone, "deploy"), "deploy");
     refused(&phone, "root");
     // Nor under a number: the web server looks a name up with `getent`,
-    // which reads a number as a user id, and zero is root's.
-    for number in ["0", "00", "000", "+0"] {
+    // which reads a number as a user id, and zero is root's. The server
+    // refuses the name `0`. Every other spelling is the client's to
+    // refuse, and it does since 1.104 (see note 0010).
+    let numbers: &[&str] = if tailscale_is_at_least(104) {
+        &["0", "00", "000", "+0"]
+    } else {
+        &["0"]
+    };
+    for number in numbers {
         refused(&phone, number);
     }
 
@@ -2003,10 +2031,12 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
         let second_name = name(second);
         assert_ne!(second_name, "box.ts.test.");
         assert!(second_name.ends_with(".ts.test."), "{second_name}");
-        assert_eq!(
-            first.resolve(&second_name).unwrap(),
-            [second.ipv4().unwrap().as_str()]
-        );
+        if needs_no_nameserver() {
+            assert_eq!(
+                first.resolve(&second_name).unwrap(),
+                [second.ipv4().unwrap().as_str()]
+            );
+        }
     }
 }
 
@@ -2132,7 +2162,8 @@ fn clients_answer_records_from_a_file_and_follow_its_changes() {
     write("100.64.0.9");
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
-        "[dns]\nextra_records_path = {path:?}\n{}",
+        "[dns]\nextra_records_path = {path:?}\n{}\n{}",
+        nameserver_if_needed(),
         relay.rustscale_config()
     );
     let server = RustscaleProcess::start(bin, &config).unwrap();
@@ -2217,9 +2248,11 @@ fn clients_report_the_same_records_from_a_file_as_under_headscale() {
         Some(3),
         "{our_dns:#}"
     );
-    for node in [&our_node, &their_node] {
-        assert_eq!(node.resolve("grafana.ts.test").unwrap(), ["100.64.0.9"]);
-        assert_eq!(node.resolve("wiki.elsewhere.test").unwrap(), ["10.2.2.2"]);
+    if needs_no_nameserver() {
+        for node in [&our_node, &their_node] {
+            assert_eq!(node.resolve("grafana.ts.test").unwrap(), ["100.64.0.9"]);
+            assert_eq!(node.resolve("wiki.elsewhere.test").unwrap(), ["10.2.2.2"]);
+        }
     }
 }
 
@@ -2306,9 +2339,12 @@ fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
             Some(3),
             "{our_dns:#}"
         );
-        for node in [&our_node, &their_node] {
-            assert_eq!(node.resolve("grafana.ts.test").unwrap(), ["100.64.0.9"]);
-            assert_eq!(node.resolve("wiki.elsewhere.test").unwrap(), ["10.2.2.2"]);
+        // Nameservers that only stand in for missing ones count as none.
+        if override_local_dns || needs_no_nameserver() {
+            for node in [&our_node, &their_node] {
+                assert_eq!(node.resolve("grafana.ts.test").unwrap(), ["100.64.0.9"]);
+                assert_eq!(node.resolve("wiki.elsewhere.test").unwrap(), ["10.2.2.2"]);
+            }
         }
     }
 }
@@ -2610,13 +2646,6 @@ impl Control<'_> {
             .unwrap_or_else(|| panic!("no {hostname} in {nodes:?}"))
             .clone()
     }
-
-    fn join(&self, node: &TailscaleNode) {
-        let up = node
-            .up(&self.login_server, &self.key, Duration::from_secs(60))
-            .unwrap();
-        assert!(up.success, "{}\nServer log:\n{}", up.output, (self.logs)());
-    }
 }
 
 fn rustscale_nodes(server: &RustscaleProcess) -> Vec<Listed> {
@@ -2691,10 +2720,18 @@ fn log_out_expire_and_return(net: &Network, control: &Control<'_>) -> serde_json
     let a = TailscaleNode::start(net, "node-a").unwrap();
     let b = TailscaleNode::start(net, "node-b").unwrap();
     let c = TailscaleNode::start(net, "node-c").unwrap();
+    // By address, so that the clients can log in again right away: they
+    // redial a server with a name on port 443 only if they dialled it
+    // less than two minutes before, and the test servers do not listen
+    // there. Waiting is not enough. A client of 1.86 may dial twice for
+    // one login.
+    let login_server = a.with_address(&control.login_server).unwrap();
     for node in [&a, &b, &c] {
-        control.join(node);
+        let up = node
+            .up(&login_server, &control.key, Duration::from_secs(60))
+            .unwrap();
+        assert!(up.success, "{}\nServer log:\n{}", up.output, logs());
     }
-    let joined = Instant::now();
     c.wait_for_peers(2, Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
     let (a_first, b_first) = (control.node("node-a"), control.node("node-b"));
@@ -2721,14 +2758,10 @@ fn log_out_expire_and_return(net: &Network, control: &Control<'_>) -> serde_json
     assert_eq!(c.backend_state().unwrap(), "Running");
     let listed_while_out = (control.nodes)().len();
 
-    // A client that redials within two minutes of its last dial insists
-    // on HTTPS on port 443, which the test servers do not offer.
-    std::thread::sleep(Duration::from_secs(125).saturating_sub(joined.elapsed()));
-
     // Both log in again and are the nodes they were.
     for node in [&a, &b] {
         let up = node
-            .up_again(&control.login_server, &control.key, Duration::from_secs(60))
+            .up_again(&login_server, &control.key, Duration::from_secs(60))
             .unwrap();
         assert!(up.success, "{}\nServer log:\n{}", up.output, logs());
     }
@@ -2755,6 +2788,67 @@ fn log_out_expire_and_return(net: &Network, control: &Control<'_>) -> serde_json
             && b.ipv4().unwrap() == b_first.ipv4,
         "expired after logging in again": a_back.expired || b_back.expired,
     })
+}
+
+/// A client of release `version` tries to join with a single-use key,
+/// and then a client under test does with the same key. Returns what the
+/// first was told, the nodes there were after it, and whether the second
+/// got in.
+fn join_after_a_client_of(
+    version: &str,
+    net: &Network,
+    login_server: &str,
+    key: &str,
+    nodes: &dyn Fn() -> Vec<Listed>,
+) -> (UpOutcome, usize, UpOutcome) {
+    let old = TailscaleNode::start_version(net, "old", version).unwrap();
+    let refused = old.up(login_server, key, Duration::from_secs(20)).unwrap();
+    let nodes = nodes().len();
+    let current = TailscaleNode::start(net, "current").unwrap();
+    let joined = current
+        .up(login_server, key, Duration::from_secs(60))
+        .unwrap();
+    (refused, nodes, joined)
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_older_than_the_oldest_supported_are_refused_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let headscale = Headscale::start(&net).unwrap();
+    let hs_user = headscale.create_user("alice").unwrap();
+
+    // The last release before the oldest supported one, and one that the
+    // Headscale release compared with refuses too: its own window starts
+    // at 1.80.
+    for version in ["v1.84", "v1.78"] {
+        let before = server.nodes().unwrap().len();
+        let key = server.create_auth_key("alice", &[]).unwrap();
+        let (refused, nodes, joined) =
+            join_after_a_client_of(version, &net, &server.login_server(), &key, &|| {
+                rustscale_nodes(&server)
+            });
+        assert!(!refused.success, "{version}: {}", refused.output);
+        assert!(
+            refused.output.contains("needs Tailscale 1.86 or newer"),
+            "{version} was told: {}\nServer log:\n{}",
+            refused.output,
+            server.logs()
+        );
+        assert_eq!(nodes, before, "{version}");
+        assert!(joined.success, "{}\n{}", joined.output, server.logs());
+    }
+
+    let key = headscale.create_auth_key(hs_user).unwrap();
+    let (refused, nodes, joined) =
+        join_after_a_client_of("v1.78", &net, &headscale.login_server(), &key, &|| {
+            headscale_nodes(&headscale)
+        });
+    assert!(!refused.success, "{}", refused.output);
+    assert_eq!(nodes, 0);
+    assert!(joined.success, "{}\n{}", joined.output, headscale.logs());
 }
 
 #[test]
@@ -2927,7 +3021,12 @@ fn force_a_new_login(
     // rather than being let through on the strength of its old key.
     let second_url = login();
     assert_ne!(second_url, first_url);
-    let state_while_waiting = a.backend_state().unwrap();
+    // Before 1.90 a client is on its way between two states here.
+    let state_while_waiting = if tailscale_is_at_least(90) {
+        a.backend_state().unwrap()
+    } else {
+        "Running".to_owned()
+    };
     let nodes_while_waiting = nodes();
 
     approve(&second_url);

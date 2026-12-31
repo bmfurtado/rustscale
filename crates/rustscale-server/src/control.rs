@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
@@ -48,7 +49,16 @@ pub fn routes() -> Router<AppState> {
 #[derive(Debug, Clone, Copy)]
 struct Session {
     machine_key: MachineKey,
+    /// The capability version the client opened the connection with.
+    version: u16,
 }
+
+/// The oldest Tailscale release served, and the capability version it
+/// speaks. The window is the latest ten minor releases, as Headscale's
+/// is; the CI runs the official-client tests with this release too, so
+/// the two move together.
+const OLDEST_CLIENT: &str = "1.86";
+const OLDEST_CLIENT_VERSION: u16 = 123;
 
 async fn noise_key(State(state): State<AppState>) -> Json<tailcfg::OverTlsPublicKeyResponse> {
     Json(tailcfg::OverTlsPublicKeyResponse {
@@ -126,7 +136,16 @@ where
     io.flush().await?;
     let session = Session {
         machine_key: MachineKey::from_bytes(accepted.machine_key),
+        version: accepted.protocol_version,
     };
+    if session.version < OLDEST_CLIENT_VERSION {
+        tracing::info!(
+            machine_key = %session.machine_key,
+            version = session.version,
+            oldest = OLDEST_CLIENT_VERSION,
+            "refusing a client older than Tailscale {OLDEST_CLIENT}"
+        );
+    }
     let mut app = rustscale_noise::spawn_transport(io, accepted.tx, accepted.rx);
 
     // Clients accept an optional early payload before HTTP/2 starts. The
@@ -141,6 +160,10 @@ where
 
     let router = noise_routes()
         .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            refuse_old_clients,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             state.metrics.clone(),
             metrics::track_http,
         ))
@@ -152,10 +175,38 @@ where
     Ok(())
 }
 
+/// Answer every request of a client older than [`OLDEST_CLIENT`] with a
+/// refusal, before anything acts on it: such a request must not use up
+/// an auth key or log a device out.
+///
+/// The connection itself is let through, because a client shows its user
+/// what a registration is answered and not why a connection failed.
+async fn refuse_old_clients(
+    State(state): State<AppState>,
+    Extension(session): Extension<Session>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if session.version >= OLDEST_CLIENT_VERSION {
+        return next.run(request).await;
+    }
+    let refusal = format!(
+        "this server needs Tailscale {OLDEST_CLIENT} or newer: \
+         update Tailscale on this device and try again"
+    );
+    if request.uri().path() == REGISTER_PATH {
+        state.metrics.registration(Registration::Denied);
+        return Json(register_error(&refusal)).into_response();
+    }
+    bad_request(refusal)
+}
+
+const REGISTER_PATH: &str = "/machine/register";
+
 /// Routes served over HTTP/2 inside the Noise channel.
 fn noise_routes() -> Router<AppState> {
     Router::new()
-        .route("/machine/register", post(register))
+        .route(REGISTER_PATH, post(register))
         .route("/machine/map", post(map))
         .route("/machine/set-dns", post(set_dns))
         .route(

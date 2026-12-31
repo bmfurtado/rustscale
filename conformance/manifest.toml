@@ -1191,6 +1191,17 @@ tests = [
 ]
 
 [[feature]]
+id = "protocol.oldest-client"
+area = "protocol"
+source = "headscale"
+description = "Clients older than the latest ten minor releases (today 1.86) are refused before anything they ask is acted on, and `tailscale up` prints that the client has to be updated"
+status = "partial"
+tests = [
+    "rustscale-server::clients_older_than_the_oldest_supported_change_nothing",
+    "rustscale-server::clients_older_than_the_oldest_supported_are_refused_as_on_headscale",
+]
+
+[[feature]]
 id = "protocol.is-admin"
 area = "protocol"
 source = "tailscale-client"

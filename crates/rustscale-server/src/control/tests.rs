@@ -84,9 +84,15 @@ impl Server {
 
     /// Open a Noise session as the machine with private key `[machine; 32]`.
     async fn connect(&self, machine: u8) -> NoiseClient {
+        self.connect_as(machine, 130).await
+    }
+
+    /// [`connect`](Self::connect) for a client of capability version
+    /// `version`.
+    async fn connect_as(&self, machine: u8, version: u16) -> NoiseClient {
         let secret = StaticSecret::from([machine; 32]);
         let (init, handshake) =
-            rustscale_noise::client_initiate(&secret, &self.state.control_key.public(), 130);
+            rustscale_noise::client_initiate(&secret, &self.state.control_key.public(), version);
         let req = hyper::Request::post("/ts2021")
             .header("host", "localhost")
             .header("upgrade", UPGRADE_PROTOCOL)
@@ -456,6 +462,44 @@ async fn register_over_noise_with_preauth_key() {
     // The machine key is the one the Noise handshake authenticated.
     let expected = x25519_dalek::PublicKey::from(&StaticSecret::from([1; 32])).to_bytes();
     assert_eq!(nodes[0].machine_key.as_bytes(), &expected);
+}
+
+#[tokio::test]
+async fn clients_older_than_the_oldest_supported_change_nothing() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut supported = server.connect_as(1, super::OLDEST_CLIENT_VERSION).await;
+    let mut old = server.connect_as(1, super::OLDEST_CLIENT_VERSION - 1).await;
+
+    // Told why, in the words the client shows its user.
+    let res = old.register(1, "a", Some(&key)).await;
+    let error = res["Error"].as_str().unwrap();
+    assert!(error.contains("needs Tailscale 1.86 or newer"), "{res}");
+    assert_eq!(res["MachineAuthorized"], false);
+    // The single-use key is still there for a supported client.
+    let res = supported.register(1, "a", Some(&key)).await;
+    assert_eq!(res["MachineAuthorized"], true, "{res}");
+
+    // The same machine on an older client gets no map either, and
+    // cannot log the device out.
+    let res = old
+        .post(
+            "/machine/map",
+            json!({"Version": 130, "NodeKey": node_key(1), "Stream": true}),
+        )
+        .await;
+    assert_eq!(res.status(), 400);
+    let text = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&text).contains("needs Tailscale 1.86 or newer"));
+    old.post(
+        "/machine/register",
+        json!({"Version": 130, "NodeKey": node_key(1), "Expiry": "1970-01-01T00:02:03Z"}),
+    )
+    .await;
+    let nodes = server.state.tailnet.plugins().store.list_nodes();
+    let nodes = nodes.await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert!(!rustscale_core::key_expired(&nodes[0], SystemTime::now()));
 }
 
 #[tokio::test]

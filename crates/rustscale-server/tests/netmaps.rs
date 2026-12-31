@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use rustscale_harness::netmap::{Difference, comparable, differences};
 use rustscale_harness::{
     DerpRelay, Headscale, HeadscaleSetup, Network, RustscaleProcess, TailscaleNode, require_docker,
+    tailscale_is_at_least,
 };
 use serde_json::{Value, json};
 
@@ -252,6 +253,13 @@ fn explanation(seen: &Seen) -> Option<usize> {
 #[ignore = "needs docker; run in the integration CI job"]
 fn clients_hold_the_same_network_map_as_under_headscale() {
     require_docker!();
+    // Before 1.100 `tailscale debug netmap` prints the last whole map
+    // and leaves out what changed about peers since, so what it prints
+    // is not the map the client holds.
+    if !tailscale_is_at_least(100) {
+        eprintln!("skipping: this client does not print the map it holds");
+        return;
+    }
     let net = Network::create().unwrap();
     let _relay = DerpRelay::start(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
