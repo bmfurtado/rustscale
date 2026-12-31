@@ -128,6 +128,16 @@ func run(ctx context.Context, client *tailscale.Client, command string, args []s
 			return nil, err
 		}
 		return command, client.Devices().SetAuthorized(ctx, id, command == "authorize")
+	case "rename":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		name := ""
+		if len(args) > 1 {
+			name = args[1]
+		}
+		return "renamed", client.Devices().SetName(ctx, id, name)
 	case "settings":
 		return client.TailnetSettings().Get(ctx)
 	case "set-device-approval":

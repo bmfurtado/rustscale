@@ -166,6 +166,25 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
         proxy.status().unwrap()["Self"]["Tags"] == json!(["tag:k8s-operator"])
     });
 
+    // Named by its full name, the device is known to its peers by the
+    // new name; without a name it goes by its hostname again.
+    api.ok(&["rename", &device_id, "ingress.rustscale.internal"])
+        .unwrap();
+    let renamed_to = |name: &str| {
+        let status = laptop.status().unwrap();
+        let peers = status["Peer"].as_object().unwrap();
+        peers.values().any(|peer| peer["DNSName"] == name)
+    };
+    wait_until("the laptop knows the new name", &server, || {
+        renamed_to("ingress.rustscale.internal.")
+    });
+    let taken = api.call(&["rename", &device_id, "laptop"]).unwrap();
+    assert_eq!(taken.unwrap_err().status, 409);
+    api.ok(&["rename", &device_id]).unwrap();
+    wait_until("the laptop knows the old name", &server, || {
+        renamed_to("proxy.rustscale.internal.")
+    });
+
     // A token asked for with less than the client's scopes does less,
     // and another client's secret gets no token at all.
     let reading = api.clone().with_scopes(&["devices:core:read"]);
@@ -176,6 +195,7 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     for args in [
         &["delete-device", device_id.as_str()][..],
         &["set-tags", &device_id, "tag:k8s"],
+        &["rename", &device_id, "ingress"],
         &["keys"],
         &["create-key", "tag:k8s"],
     ] {

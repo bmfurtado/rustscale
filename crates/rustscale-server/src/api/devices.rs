@@ -185,6 +185,40 @@ pub(super) async fn delete(
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct SetName {
+    /// Alone or with the base domain. Without one, or with an empty one,
+    /// the device's name follows its hostname again.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `POST /api/v2/device/{id}/name`: name the device, or let its name
+/// follow its hostname again.
+pub(super) async fn set_name(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<SetName>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    let base_domain = &state.tailnet.config().base_domain;
+    let name = request.name.as_deref().map(|name| {
+        name.strip_suffix(base_domain.as_str())
+            .and_then(|name| name.strip_suffix('.'))
+            .unwrap_or(name)
+    });
+    let name = name.filter(|name| !name.is_empty());
+    match state.tailnet.rename_node(id, name).await? {
+        Some(node) => {
+            tracing::info!(node = id.0, name = %node.given_name, by = ?caller.actor(), "device named through the API");
+            Ok(())
+        }
+        None => Err(ApiError::not_found("device")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct SetAuthorized {
     authorized: bool,
 }
