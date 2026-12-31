@@ -31,6 +31,18 @@ const open = async (page) => {
 
 const press = (within, name) => within.getByRole("button", { name, exact: true }).click();
 
+/**
+ * Put `text` in the place of what the editor holds. Cleared first, by
+ * the editor: text typed over a selection is given the style of what it
+ * replaces by Chromium itself, inline, and the page's security policy
+ * refuses that with an error.
+ */
+const write = async (editor, text) => {
+  await editor.press("ControlOrMeta+a");
+  await editor.press("Delete");
+  await editor.page().keyboard.insertText(text);
+};
+
 /** Hold back the requests for `url` until the answer is called for. */
 const hold = async (page, url) => {
   let release;
@@ -76,7 +88,7 @@ const steps = {
     const content = await page.locator(".cm-content").boundingBox();
     assert.ok(gutter.x + gutter.width <= content.x + 1, JSON.stringify({ gutter, content }));
 
-    await editor.fill('{"acls": [{"action": "accept", "src": ["group:nobody"], "dst": ["*:*"]}]}');
+    await write(editor, '{"acls": [{"action": "accept", "src": ["group:nobody"], "dst": ["*:*"]}]}');
     await press(page, "Check");
     await page.getByRole("alert").getByText("group:nobody").waitFor();
     const refused = await save(page);
@@ -84,7 +96,7 @@ const steps = {
     await press(refused, "Cancel");
 
     // A look at another page and back loses nothing that was typed.
-    await editor.fill(POLICY);
+    await write(editor, POLICY);
     await page.getByRole("link", { name: "Machines" }).click();
     await page.getByRole("heading", { name: "Machines" }).waitFor();
     // From there too the browser asks before it closes the console.
@@ -101,8 +113,8 @@ const steps = {
 
     // The server would take a list of tests for one to run against the
     // file in force, and say nothing about what is in the editor.
-    for (const list of ["[]", '// mine\n[{"src": "x@local", "accept": ["100.64.0.1:22"]}]']) {
-      await editor.fill(list);
+    for (const list of ['// mine\n[{"src": "x@local", "accept": ["100.64.0.1:22"]}]', "[]"]) {
+      await write(editor, list);
       await press(page, "Check");
       await page.getByRole("alert").getByText("list of tests").waitFor();
     }
@@ -114,7 +126,7 @@ const steps = {
     await page.getByRole("link", { name: "Machines" }).click();
     const readAgain = await hold(page, ACL);
     await page.getByRole("link", { name: "Access policy" }).click();
-    await editor.fill(POLICY);
+    await write(editor, POLICY);
     await readAgain();
     await page.getByRole("heading", { name: "Access policy" }).click();
     await page.getByText("Not saved yet").waitFor();
@@ -144,7 +156,7 @@ const steps = {
     await press(page.getByRole("dialog"), "Discard changes");
     await editor.getByText("theirs").waitFor();
 
-    await editor.fill(POLICY);
+    await write(editor, POLICY);
     await save(page);
     await page.getByText("Saved. The policy is in force.").waitFor();
     assert.equal(await page.getByText("Not saved yet").count(), 0);
