@@ -10,6 +10,7 @@
 //!
 //! Run with: cargo test -p rustscale-server --test console -- --ignored
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -59,6 +60,47 @@ fn alone() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The machine's network as far as Chromium notices it: its interfaces
+/// and their addresses.
+fn network() -> (Vec<OsString>, String, String) {
+    let entries = std::fs::read_dir("/sys/class/net").into_iter().flatten();
+    let mut interfaces: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
+    interfaces.sort();
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    (
+        interfaces,
+        read("/proc/net/fib_trie"),
+        read("/proc/net/if_inet6"),
+    )
+}
+
+/// Waits until the network has stopped changing. Docker is done with a
+/// container before the kernel is: interfaces go a moment later, and a
+/// new one's IPv6 address is tried out for a second or two before it is
+/// in use. Gives up after a while, for a machine whose network is never
+/// quiet for reasons of its own.
+fn wait_for_a_quiet_network() {
+    const QUIET: Duration = Duration::from_secs(1);
+    let give_up = Instant::now() + Duration::from_secs(15);
+    let mut last = network();
+    let mut since = Instant::now();
+    while since.elapsed() < QUIET && Instant::now() < give_up {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = network();
+        // The fifth column has the address's flags; 0x40 is tentative.
+        let tentative = now.2.lines().any(|line| {
+            let flags = line.split_whitespace().nth(4);
+            flags
+                .and_then(|flags| u32::from_str_radix(flags, 16).ok())
+                .is_some_and(|flags| flags & 0x40 != 0)
+        });
+        if tentative || now != last {
+            last = now;
+            since = Instant::now();
+        }
+    }
+}
+
 /// A new one-time link that signs `user` in.
 fn link(server: &RustscaleProcess, user: &str) -> String {
     let link = server.admin(&["web", "login", "--user", user]).unwrap();
@@ -75,6 +117,7 @@ fn drive(
     link: &str,
     env: &[(&str, &str)],
 ) -> Option<String> {
+    wait_for_a_quiet_network();
     // `CONSOLE_CHROMIUM`, if set, reaches the script as it is.
     let out = Command::new("node")
         .arg(web_dir().join("e2e").join(script))

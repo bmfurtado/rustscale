@@ -960,10 +960,12 @@ impl Dns {
         let nameservers = global
             .map(|list| resolvers("dns.nameservers.global", list))
             .transpose()?;
+        // Left out, the nameservers may be chosen while the server runs.
         anyhow::ensure!(
-            self.override_local_dns != Some(true) || global.is_some_and(|list| !list.is_empty()),
-            "dns.override_local_dns is true but dns.nameservers.global is empty: devices \
-             would be left with no resolver. List the nameservers that replace theirs"
+            self.override_local_dns != Some(true) || global.is_none_or(|list| !list.is_empty()),
+            "dns.override_local_dns is true but dns.nameservers.global is empty: there is \
+             nothing to replace a device's nameservers with. List some, or leave the \
+             setting out to choose them while the server runs"
         );
 
         let mut split = BTreeMap::new();
@@ -1955,11 +1957,16 @@ mod tests {
                 "neither an IP address nor an https:// URL",
             );
         }
-        // Overriding with nothing would leave devices without DNS.
+        // There is nothing to override with, and nobody could add it.
+        // With the nameservers left out, somebody can.
         refused(
-            "override_local_dns = true",
+            "override_local_dns = true\n[dns.nameservers]\nglobal = []",
             "dns.nameservers.global is empty",
         );
+        Config::from_toml(
+            "server_url = \"https://rs.example.com\"\n[dns]\noverride_local_dns = true",
+        )
+        .unwrap();
         // Split DNS needs a domain, other than the one clients answer
         // for themselves, and somewhere to send its queries.
         for bad in ["Corp.example.com", "corp.example.com.", "*.example.com", ""] {
