@@ -39,6 +39,11 @@ fitted neither side.
   the bare name instead, and the comparisons with it allow for that.
 - **The bare name goes on working where a user is named**: `alice@` in a
   policy, and `alice` in commands.
+- **`user:*@local` in a policy is every local user**, as
+  `user:*@example.com` is everyone with an address there. The SSH login
+  `localpart:*@local` gives nobody a login: it would turn names into
+  accounts on devices, which stays with addresses an identity provider
+  vouches for (see `0010-tailscale-ssh.md`).
 - **A name has only letters, digits, `-`, `_` and `.`**, when a user is
   created or renamed. With an `@` it could read as an address or as
   another local user's login name. This is stricter than Headscale,

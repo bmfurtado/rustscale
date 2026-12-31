@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use ipnet::IpNet;
 use rustscale_types::{
-    CapGrant, CapMap, FilterRule, NetPortRange, PortRange, Role, SshRule, without_local,
+    CapGrant, CapMap, FilterRule, NetPortRange, PortRange, ProviderIdentity, Role, SshRule,
+    without_local,
 };
 
 use crate::ipset::{IpSet, net_string};
@@ -375,6 +376,9 @@ impl Policy {
             Alias::User(name) => self.user_devices(tailnet, name, &mut set),
             Alias::UserDomain(domain) => {
                 let in_domain = |user: &&PolicyUser| {
+                    if user.local {
+                        return domain.eq_ignore_ascii_case(ProviderIdentity::LOCAL);
+                    }
                     user.email
                         .as_deref()
                         .and_then(|email| email.rsplit_once('@'))

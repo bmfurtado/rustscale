@@ -814,6 +814,39 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_names_every_local_user_by_their_domain() {
+        let mut posing = User::local(UserId(3), "carol");
+        posing.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-3");
+        posing.email = Some("carol@local".into());
+        // An address an administrator noted puts nobody in its domain.
+        let mut noted = User::local(UserId(2), "bob");
+        noted.email = Some("bob@example.com".into());
+        let users = [User::local(UserId(1), "alice"), noted, posing];
+        let nodes = [
+            node(1, 1, &[]),
+            node(2, 2, &[]),
+            node(3, 3, &[]),
+            node(4, 1, &["tag:web"]),
+        ];
+        let seen_by_web = |source: &str| {
+            let engine = AclPolicyEngine::new();
+            let policy = format!(
+                r#"{{"tagOwners": {{"tag:web": []}},
+                    "acls": [{{"action": "accept", "src": ["{source}"], "dst": ["tag:web:*"]}}]}}"#
+            );
+            engine.set_policy(&ctx(), Some(&policy)).unwrap();
+            let view = TailnetView {
+                users: &users,
+                nodes: &nodes,
+            };
+            peers(&engine, view, 4)
+        };
+        assert_eq!(seen_by_web("user:*@local"), [1, 2]);
+        assert_eq!(seen_by_web("user:*@LOCAL"), [1, 2]);
+        assert!(seen_by_web("user:*@example.com").is_empty());
+    }
+
+    #[test]
     fn both_ways_to_name_a_local_user_are_one_user_to_a_policy_checked_alone() {
         // Checked without a tailnet, against users made up from the
         // names in the file.
