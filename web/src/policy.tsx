@@ -38,7 +38,12 @@ interface PolicyProps {
   setDraft: (change: (now: PolicyDraft | null) => PolicyDraft | null) => void;
 }
 
-type Verdict = { ok: boolean; text: string };
+interface Verdict {
+  ok: boolean;
+  text: string;
+  /** The file it is about: it says nothing about one changed since. */
+  file?: string;
+}
 
 async function reading(response: Response): Promise<PolicyDraft> {
   const text = await response.text();
@@ -83,7 +88,7 @@ export function Policy({ draft, setDraft }: PolicyProps) {
 
   const check = async (text: string) => {
     if (LIST.test(text)) {
-      setVerdict({ ok: false, text: "This is a list of tests, not a policy file." });
+      setVerdict({ ok: false, text: "This is a list of tests, not a policy file.", file: text });
       return;
     }
     setBusy(true);
@@ -92,8 +97,8 @@ export function Policy({ draft, setDraft }: PolicyProps) {
       const answer = (await response.json()) as { message?: string };
       setVerdict(
         answer.message
-          ? { ok: false, text: answer.message }
-          : { ok: true, text: "The file is valid and its tests pass." },
+          ? { ok: false, text: answer.message, file: text }
+          : { ok: true, text: "The file is valid and its tests pass.", file: text },
       );
     } catch (error) {
       setVerdict({ ok: false, text: describe(error) });
@@ -130,7 +135,7 @@ export function Policy({ draft, setDraft }: PolicyProps) {
         Who may reach what in the tailnet, in JSON that may have comments.{" "}
         {!writes && "Your role lets you read it, not change it."}
       </p>
-      {verdict && (
+      {verdict && (verdict.file === undefined || verdict.file === draft?.text) && (
         <p
           className={verdict.ok ? "callout notice" : "problem inset verdict"}
           role={verdict.ok ? "status" : "alert"}

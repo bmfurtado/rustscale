@@ -31,6 +31,24 @@ const open = async (page) => {
 
 const press = (within, name) => within.getByRole("button", { name, exact: true }).click();
 
+/** Hold back the requests for `url` until the answer is called for. */
+const hold = async (page, url) => {
+  let release;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  await page.route(url, async (route) => {
+    await held;
+    await route.continue();
+  });
+  return async () => {
+    const answer = page.waitForResponse(url);
+    release();
+    await (await answer).finished();
+    await page.unroute(url);
+  };
+};
+
 /** Save the file, and leave the dialog open if it is refused. */
 const save = async (page) => {
   await press(page, "Save");
@@ -94,23 +112,22 @@ const steps = {
     await press(page.getByRole("dialog"), "Discard changes");
     await editor.getByText("No policy file is set.").waitFor();
     await page.getByRole("link", { name: "Machines" }).click();
-    let answer;
-    const held = new Promise((resolve) => {
-      answer = resolve;
-    });
-    await page.route(ACL, async (route) => {
-      await held;
-      await route.continue();
-    });
+    const readAgain = await hold(page, ACL);
     await page.getByRole("link", { name: "Access policy" }).click();
     await editor.fill(POLICY);
-    const read = page.waitForResponse(ACL);
-    answer();
-    await (await read).finished();
-    await page.unroute(ACL);
+    await readAgain();
     await page.getByRole("heading", { name: "Access policy" }).click();
     await page.getByText("Not saved yet").waitFor();
     await editor.getByText("Written in the console.").waitFor();
+
+    // What is typed during a check was not checked.
+    const checked = await hold(page, `${ACL}/validate`);
+    await press(page, "Check");
+    await editor.press("End");
+    await page.keyboard.type(" // more");
+    await checked();
+    await page.getByRole("button", { name: "Check", exact: true, disabled: false }).waitFor();
+    assert.equal(await page.getByText("The file is valid").count(), 0);
 
     // Someone else saves the file first, as another tab would.
     const status = await page.evaluate(async (path) => {
