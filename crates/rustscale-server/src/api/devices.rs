@@ -203,12 +203,14 @@ pub(super) async fn set_name(
     allow(&caller, Action::WriteDevices)?;
     let id = device_id(&id)?;
     let base_domain = &state.tailnet.config().base_domain;
-    let name = request.name.as_deref().map(|name| {
+    // Asked before the base domain is taken off: a full name with
+    // nothing in front of the domain is a mistake, not a reset.
+    let name = request.name.as_deref().filter(|name| !name.is_empty());
+    let name = name.map(|name| {
         name.strip_suffix(base_domain.as_str())
             .and_then(|name| name.strip_suffix('.'))
             .unwrap_or(name)
     });
-    let name = name.filter(|name| !name.is_empty());
     match state.tailnet.rename_node(id, name).await? {
         Some(node) => {
             tracing::info!(node = id.0, name = %node.given_name, by = ?caller.actor(), "device named through the API");

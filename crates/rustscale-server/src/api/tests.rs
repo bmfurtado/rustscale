@@ -1101,6 +1101,8 @@ async fn a_device_is_renamed_and_its_name_reset() {
         ("not a name", StatusCode::BAD_REQUEST),
         ("db.other.example.com", StatusCode::BAD_REQUEST),
         ("dbts.example.com", StatusCode::BAD_REQUEST),
+        (".ts.example.com", StatusCode::BAD_REQUEST),
+        ("ts.example.com", StatusCode::BAD_REQUEST),
     ] {
         let (status, answer) = rename(json!({"name": wrong})).await;
         assert_eq!(status, expected, "{wrong}");
