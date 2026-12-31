@@ -701,7 +701,7 @@ source = "tailscale-api"
 description = "Role autogroups (`autogroup:admin`, `autogroup:owner`, ...) as tag owners, in rules and as auto-approvers"
 status = "partial"
 tests = [
-    "rustscale-policy::role_autogroups_are_the_untagged_devices_of_exactly_that_role",
+    "rustscale-policy::role_autogroups_are_the_untagged_devices_of_that_role_and_owners_are_admins",
     "rustscale-policy::role_autogroups_are_destinations_and_reach_their_own_devices",
     "rustscale-policy::a_tag_is_handed_out_only_by_its_owners",
     "rustscale-policy::role_autogroups_approve_routes_for_the_devices_of_that_role",

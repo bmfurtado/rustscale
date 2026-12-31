@@ -54,7 +54,8 @@ every pre-auth key a creator, and checks tags against the creator.
     counts unless the provider puts it in that claim.
   - Local users and the socket are untouched: the first-Owner rule above
     stands unless the mapping names a group for `owner`.
-- **Role autogroups name exactly the holders of that role.**
+- **Role autogroups name the holders of that role, and Owners are
+  admins too.**
   `autogroup:owner`, `autogroup:admin`, `autogroup:network-admin`,
   `autogroup:it-admin`, `autogroup:billing-admin` and `autogroup:auditor`
   resolve to the users with that role, as tag owners and as sources and
@@ -62,9 +63,12 @@ every pre-auth key a creator, and checks tags against the creator.
   they approve routes for those same devices, also at the moment a user
   is given the role. As with every approval by the policy, losing the
   role withdraws none (see `0009-routes.md`).
-  `autogroup:admin` does not include Owners: Tailscale documents each as
-  "all members in the tailnet with the X role". `autogroup:member` stays
-  every user, whatever their role.
+  `autogroup:admin` also holds the Owners, wherever it is used.
+  Tailscale's service does this: an attribute targeted at
+  `autogroup:admin` reaches the Owner's devices, while
+  `autogroup:owner` reaches only theirs. No other role is counted in
+  another's group. `autogroup:member` stays every user, whatever their
+  role.
 - **A role change takes effect at once.** Roles feed the packet filter
   through the role autogroups, so `set-role` is a change to the tailnet
   like a new policy: every connected node is sent its new filter and
