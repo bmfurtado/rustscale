@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, OAuthClientId,
-    ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
+    PersonalToken, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
 };
 
 use crate::{
@@ -1111,6 +1111,66 @@ pub async fn auth_keys_are_expired_and_deleted(store: &dyn Store) {
         .await
         .unwrap();
     assert!(next.id > key.id);
+}
+
+pub async fn personal_tokens_are_found_by_prefix_and_go_with_their_user(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    let token = |prefix: &str, user, created| PersonalToken {
+        prefix: prefix.into(),
+        secret_hash: [7; 32],
+        user,
+        description: format!("for {prefix}"),
+        created_at: at(created),
+        expires_at: at(created + 100),
+    };
+    assert_eq!(store.list_personal_tokens().await.unwrap(), []);
+    let (late, early, bobs) = (
+        token("a", alice.id, 200),
+        token("b", alice.id, 100),
+        token("c", bob.id, 300),
+    );
+    for token in [&late, &early, &bobs] {
+        store.create_personal_token(token.clone()).await.unwrap();
+    }
+    assert!(matches!(
+        store.create_personal_token(token("a", bob.id, 1)).await,
+        Err(PluginError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.create_personal_token(token("d", UserId(99), 1)).await,
+        Err(PluginError::NotFound(_))
+    ));
+    let list = async || store.list_personal_tokens().await.unwrap();
+    assert_eq!(list().await, [early.clone(), late.clone(), bobs.clone()]);
+    let found = async |prefix: &str| store.personal_token_by_prefix(prefix).await.unwrap();
+    assert_eq!(found("a").await, Some(late.clone()));
+    assert_eq!(found("d").await, None);
+    // They are no access tokens of OAuth clients, nor cleared like them.
+    assert_eq!(store.api_token_by_prefix("a").await.unwrap(), None);
+    store.delete_api_tokens_expired_by(at(9999)).await.unwrap();
+
+    assert!(store.delete_personal_token("b").await.unwrap());
+    assert!(!store.delete_personal_token("b").await.unwrap());
+    assert_eq!(list().await, [late, bobs.clone()]);
+    assert!(store.delete_user(alice.id).await.unwrap());
+    assert_eq!(list().await, std::slice::from_ref(&bobs));
+
+    // A role that can have tokens leaves them. Any other ends them, and
+    // they are not there again when the user is given a role later.
+    let having = [Role::Admin, Role::NetworkAdmin, Role::ItAdmin, Role::Owner];
+    for without in [Role::Member, Role::Auditor, Role::BillingAdmin] {
+        for role in having {
+            store.set_user_role(bob.id, role).await.unwrap();
+            assert_eq!(list().await, std::slice::from_ref(&bobs), "{role}");
+        }
+        for role in [without, Role::Admin] {
+            store.set_user_role(bob.id, role).await.unwrap();
+            assert_eq!(list().await, [], "{without}");
+        }
+        store.create_personal_token(bobs.clone()).await.unwrap();
+    }
 }
 
 pub async fn web_sessions_are_found_by_token_and_go_with_their_user(store: &dyn Store) {

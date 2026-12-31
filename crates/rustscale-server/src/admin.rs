@@ -309,6 +309,29 @@ pub struct OAuthClient {
     pub created_at: String,
 }
 
+/// A personal access token of the API, as `/v1/api-tokens` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalToken {
+    pub id: String,
+    /// The token itself. Only present in the response to its creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// The login of the user it speaks for.
+    pub user: String,
+    pub description: String,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreatePersonalToken {
+    /// The login of the user it is to speak for.
+    pub user: String,
+    pub days: u64,
+    #[serde(default)]
+    pub description: String,
+}
+
 /// An SSH connection a device holds until someone confirms who is behind
 /// it, as `/v1/ssh/checks` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,6 +451,11 @@ pub fn routes() -> Router<AppState> {
             get(list_oauth_clients).post(create_oauth_client),
         )
         .route("/v1/oauth-clients/{id}", delete(delete_oauth_client))
+        .route(
+            "/v1/api-tokens",
+            get(list_personal_tokens).post(create_personal_token),
+        )
+        .route("/v1/api-tokens/{id}", delete(delete_personal_token))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/register", post(register_node))
         .route("/v1/nodes/backfillips", post(backfill_ips))
@@ -945,6 +973,71 @@ async fn delete_oauth_client(
             format!("no OAuth client with id {}", id.0),
         )),
         Err(e) => Err(core_error(e)),
+    }
+}
+
+fn personal_token_view(
+    record: rustscale_types::PersonalToken,
+    user: String,
+    token: Option<String>,
+) -> PersonalToken {
+    PersonalToken {
+        id: record.prefix,
+        token,
+        user,
+        description: record.description,
+        created_at: format_time(record.created_at),
+        expires_at: format_time(record.expires_at),
+    }
+}
+
+async fn create_personal_token(
+    State(state): State<AppState>,
+    Json(req): Json<CreatePersonalToken>,
+) -> ApiResult<PersonalToken> {
+    let user = user_by_login(&state, &req.user).await?;
+    let store = &state.tailnet.plugins().store;
+    let now = SystemTime::now();
+    let (token, record) =
+        crate::api::auth::create_personal_token(&**store, &user, req.description, req.days, now)
+            .await?;
+    tracing::info!(token = %record.prefix, user = user.id.0, "API access token created by an administrator");
+    Ok(Json(personal_token_view(record, req.user, Some(token))))
+}
+
+async fn list_personal_tokens(State(state): State<AppState>) -> ApiResult<Vec<PersonalToken>> {
+    let store = &state.tailnet.plugins().store;
+    let users = store.list_users().await?;
+    let login = |id| {
+        let user = users.iter().find(|user| user.id == id);
+        user.map(|user| user.login_name(&users).into_owned())
+    };
+    let tokens = store.list_personal_tokens().await?;
+    Ok(Json(
+        tokens
+            .into_iter()
+            .map(|token| {
+                let user = login(token.user).unwrap_or_else(|| format!("#{}", token.user.0));
+                personal_token_view(token, user, None)
+            })
+            .collect(),
+    ))
+}
+
+async fn delete_personal_token(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let store = &state.tailnet.plugins().store;
+    match store.delete_personal_token(&id).await? {
+        true => {
+            tracing::info!(token = %id, "API access token revoked by an administrator");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        false => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no API access token with id {id:?}"),
+        )),
     }
 }
 

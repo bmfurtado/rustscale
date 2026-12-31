@@ -15,7 +15,7 @@ pub use derp::{DerpMap, DerpNode, DerpRegion};
 pub use ipnet::IpNet;
 pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey};
 pub use node::{
-    Actor, ApiToken, AuthKey, AuthKeyId, Node, NodeId, OAuthClient, OAuthClientId,
+    Actor, ApiToken, AuthKey, AuthKeyId, Node, NodeId, OAuthClient, OAuthClientId, PersonalToken,
     ProviderIdentity, Role, UnknownRole, User, UserId, UserProfile, is_exit_route,
 };
 pub use policy::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange, SshAction, SshRule};

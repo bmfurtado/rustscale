@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use rustscale_noise::ControlKey;
-use rustscale_types::{MachineKey, NodeId, NodeKey};
+use rustscale_types::{MachineKey, NodeId, NodeKey, Role, User};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -103,6 +103,17 @@ pub(crate) async fn token(state: &AppState, scopes: &[&str], tags: &[&str]) -> S
     let answer = token_request(&router(state.clone()), None, &form).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     answer.body["access_token"].as_str().unwrap().to_owned()
+}
+
+/// A user called `name` with `role`, and an access token of theirs.
+pub(super) async fn person(state: &AppState, name: &str, role: Role) -> (User, String) {
+    let store = &state.tailnet.plugins().store;
+    let user = store.create_user(name).await.unwrap();
+    store.set_user_role(user.id, role).await.unwrap();
+    let user = store.get_user(user.id).await.unwrap().unwrap();
+    let made =
+        auth::create_personal_token(&**store, &user, "laptop".into(), 90, SystemTime::now()).await;
+    (user, made.unwrap().0)
 }
 
 async fn call(
@@ -472,6 +483,187 @@ async fn a_token_stops_working_after_an_hour_and_when_its_client_is_deleted() {
 }
 
 #[tokio::test]
+async fn a_persons_token_does_what_their_role_allows_at_the_time() {
+    let state = state().await;
+    let app = router(state.clone());
+    let (alice, token) = person(&state, "alice", Role::Owner).await;
+    let status = async |method, path, body| {
+        let (status, _) = call(&app, Some(&token), method, path, body).await;
+        status.as_u16()
+    };
+    let store = &state.tailnet.plugins().store;
+    let keys = "/api/v2/tailnet/-/keys";
+    let policy: Value = serde_json::from_str(POLICY).unwrap();
+
+    // Create a key; replace the policy file; list devices.
+    for (role, expected) in [
+        (Role::Owner, [200, 200, 200]),
+        (Role::Admin, [200, 200, 200]),
+        (Role::NetworkAdmin, [200, 200, 200]),
+        (Role::ItAdmin, [200, 403, 200]),
+    ] {
+        store.set_user_role(alice.id, role).await.unwrap();
+        let request = key_request(&[]);
+        let found = [
+            status("POST", keys, Some(request)).await,
+            status("POST", "/api/v2/tailnet/-/acl", Some(policy.clone())).await,
+            status("GET", "/api/v2/tailnet/-/devices", None).await,
+        ];
+        assert_eq!(found, expected, "{role}");
+    }
+
+    // A role that cannot have a token ends it for good.
+    for role in [Role::Auditor, Role::Owner] {
+        store.set_user_role(alice.id, role).await.unwrap();
+        assert_eq!(status("GET", keys, None).await, 401, "{role}");
+    }
+}
+
+#[tokio::test]
+async fn a_persons_token_ends_with_its_days_and_with_its_user() {
+    let state = state().await;
+    let app = router(state.clone());
+    let store = state.tailnet.plugins().store.clone();
+    let keys = "/api/v2/tailnet/-/keys";
+    let (alice, token) = person(&state, "alice", Role::Admin).await;
+    let now = SystemTime::now();
+    let day = Duration::from_secs(24 * 3600);
+    let made = |at, days| auth::create_personal_token(&*store, &alice, String::new(), days, at);
+
+    let fresh = made(now - day + Duration::from_secs(60), 1)
+        .await
+        .unwrap()
+        .0;
+    let over = made(now - day - Duration::from_secs(1), 1).await.unwrap().0;
+    // The right token's id with another one's secret.
+    let mixed = format!(
+        "{}-{}",
+        token.rsplit_once('-').unwrap().0,
+        fresh.rsplit_once('-').unwrap().1
+    );
+    for (token, expected) in [(&token, 200), (&fresh, 200), (&over, 401), (&mixed, 401)] {
+        let (status, _) = call(&app, Some(token), "GET", keys, None).await;
+        assert_eq!(status.as_u16(), expected);
+    }
+    // One that is over is still listed, as over.
+    let (_, listed) = call(&app, Some(&token), "GET", keys, None).await;
+    let invalid = |key: &Value| key["invalid"].as_bool().unwrap();
+    let listed: Vec<bool> = listed["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(invalid)
+        .collect();
+    assert_eq!(listed.iter().filter(|over| **over).count(), 1, "{listed:?}");
+    assert_eq!(listed.len(), 3);
+
+    for days in [0, 91, u64::MAX] {
+        assert!(made(now, days).await.is_err(), "{days} days");
+    }
+    let long = "x".repeat(51);
+    let refused = auth::create_personal_token(&*store, &alice, long, 1, now).await;
+    assert!(refused.is_err());
+    for role in [Role::Member, Role::Auditor, Role::BillingAdmin] {
+        let person = User {
+            role,
+            ..alice.clone()
+        };
+        let refused = auth::create_personal_token(&*store, &person, String::new(), 1, now).await;
+        assert!(refused.is_err(), "{role}");
+    }
+
+    assert!(store.delete_user(alice.id).await.unwrap());
+    let (status, _) = call(&app, Some(&token), "GET", keys, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_person_lists_their_own_keys_or_all_and_revokes_tokens() {
+    let state = state().await;
+    let app = router(state.clone());
+    let (alice, alices) = person(&state, "alice", Role::Owner).await;
+    let (bob, bobs) = person(&state, "bob", Role::ItAdmin).await;
+    let keys = "/api/v2/tailnet/-/keys";
+    let id = |token: &str| token.split('-').nth(2).unwrap().to_owned();
+    let mut created = Vec::new();
+    for token in [&alices, &bobs] {
+        // As Tailscale's Go library asks for a key without tags.
+        let mut request = key_request(&[]);
+        request["capabilities"]["devices"]["create"]["tags"] = Value::Null;
+        let (status, key) = call(&app, Some(token), "POST", keys, Some(request)).await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+        created.push(key["id"].as_str().unwrap().to_owned());
+    }
+    let list = async |token: &str, query: &str| -> Vec<String> {
+        let path = format!("{keys}{query}");
+        let (status, body) = call(&app, Some(token), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let keys = body["keys"].as_array().unwrap();
+        keys.iter()
+            .map(|key| key["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let every = [
+        created[0].clone(),
+        created[1].clone(),
+        id(&alices),
+        id(&bobs),
+    ];
+    assert_eq!(list(&alices, "").await, [created[0].clone(), id(&alices)]);
+    assert_eq!(
+        list(&bobs, "?all=false").await,
+        [created[1].clone(), id(&bobs)]
+    );
+    assert_eq!(list(&bobs, "?all=true").await, every);
+
+    // An OAuth client sees the kinds its scopes name.
+    let auth_keys = token(&state, &["auth_keys"], &["tag:ci"]).await;
+    let tokens = token(&state, &["api_access_tokens:read"], &[]).await;
+    assert_eq!(list(&auth_keys, "").await, created);
+    assert_eq!(list(&tokens, "").await, [id(&alices), id(&bobs)]);
+
+    let bobs_token = format!("{keys}/{}", id(&bobs));
+    let (status, shown) = call(&app, Some(&tokens), "GET", &bobs_token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["keyType"], "api");
+    assert_eq!(shown["userId"], bob.id.0.to_string());
+    assert_eq!(shown["description"], "laptop");
+    assert_eq!(shown["expirySeconds"], 90 * 24 * 3600);
+    assert_eq!(shown["invalid"], false);
+    let secret = bobs.rsplit('-').next().unwrap();
+    assert!(!shown.to_string().contains(secret));
+    assert!(shown.get("capabilities").is_none(), "{shown}");
+
+    // Neither the scope of the other kind nor a read-only one revokes,
+    // and the first is not even told that the token exists.
+    let (status, _) = call(&app, Some(&auth_keys), "GET", &bobs_token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, Some(&auth_keys), "DELETE", &bobs_token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, Some(&tokens), "DELETE", &bobs_token, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Nor does the scope for tokens delete an auth key.
+    let writer = token(&state, &["api_access_tokens"], &[]).await;
+    let alices_key = format!("{keys}/{}", created[0]);
+    let (status, _) = call(&app, Some(&writer), "DELETE", &alices_key, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(list(&alices, "?all=true").await, every);
+
+    let (status, _) = call(&app, Some(&alices), "DELETE", &bobs_token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, Some(&bobs), "GET", keys, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, Some(&alices), "DELETE", &bobs_token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let alices_token = format!("{keys}/{}", id(&alices));
+    let (status, _) = call(&app, Some(&writer), "DELETE", &alices_token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let store = &state.tailnet.plugins().store;
+    assert_eq!(store.list_personal_tokens().await.unwrap(), []);
+    assert!(store.get_user(alice.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn each_scope_opens_its_part_of_the_api_and_no_other() {
     let state = state().await;
     let app = router(state.clone());
@@ -495,7 +687,7 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
     // device key expiry, expire.
     const Y: bool = true;
     const N: bool = false;
-    let expectations: [(&[&str], [bool; 19]); 12] = [
+    let expectations: [(&[&str], [bool; 19]); 14] = [
         (
             &["all:read"],
             [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N, N, N],
@@ -543,6 +735,15 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
         (
             &["devices:routes:read"],
             [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N],
+        ),
+        // The list, for the tokens in it. Key 1 is an auth key.
+        (
+            &["api_access_tokens"],
+            [Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+        ),
+        (
+            &["api_access_tokens:read"],
+            [Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
         ),
     ];
     for (scopes, allowed) in expectations {

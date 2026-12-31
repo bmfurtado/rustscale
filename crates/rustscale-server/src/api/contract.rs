@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use rustscale_types::Role;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt;
 
@@ -314,6 +315,21 @@ async fn keys_are_taken_and_given_as_tailscales_schema_has_them() {
     check_answer(KEY, "GET", status, &key);
 
     let (status, body) = call(&app, token, "DELETE", &one, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(KEY, "DELETE", status, &body);
+
+    // A person's access token is one of the keys.
+    let (_, persons) = super::tests::person(&state, "alice", Role::Admin).await;
+    let (status, list) = call(&app, Some(&persons), "GET", "/api/v2/tailnet/-/keys", None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(KEYS, "GET", status, &list);
+    let own = &list["keys"].as_array().unwrap()[0];
+    assert_eq!(own["keyType"], "api", "{list}");
+    let one = format!("/api/v2/tailnet/-/keys/{}", own["id"].as_str().unwrap());
+    let (status, own) = call(&app, Some(&persons), "GET", &one, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(KEY, "GET", status, &own);
+    let (status, body) = call(&app, Some(&persons), "DELETE", &one, None).await;
     assert_eq!(status, StatusCode::OK);
     check_answer(KEY, "DELETE", status, &body);
 

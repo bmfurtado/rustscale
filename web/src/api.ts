@@ -23,6 +23,8 @@ export interface SessionUser {
 export type Action =
   | "read-keys"
   | "write-keys"
+  | "read-tokens"
+  | "write-tokens"
   | "read-devices"
   | "write-devices"
   | "read-routes"

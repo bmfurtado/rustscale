@@ -862,6 +862,7 @@ async fn the_console_is_told_what_its_person_may_do() {
     };
     let reads = json!([
         "read-keys",
+        "read-tokens",
         "read-devices",
         "read-routes",
         "read-policy",
@@ -869,7 +870,7 @@ async fn the_console_is_told_what_its_person_may_do() {
     ]);
     assert_eq!(may("ann", Role::Auditor).await, reads);
     let owner = may("olga", Role::Owner).await;
-    assert_eq!(owner.as_array().unwrap().len(), 10, "{owner}");
+    assert_eq!(owner.as_array().unwrap().len(), 12, "{owner}");
 }
 
 #[tokio::test]

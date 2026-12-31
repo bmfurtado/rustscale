@@ -16,7 +16,8 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient,
-    OAuthClientId, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
+    OAuthClientId, PersonalToken, ProviderIdentity, Role, TailnetSettings, User, UserId,
+    UserProfile,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -30,6 +31,7 @@ struct State {
     auth_keys: BTreeMap<AuthKeyId, AuthKey>,
     oauth_clients: BTreeMap<OAuthClientId, OAuthClient>,
     api_tokens: BTreeMap<String, ApiToken>,
+    personal_tokens: BTreeMap<String, PersonalToken>,
     ssh_check_proofs: BTreeMap<(NodeId, NodeId), SshCheckProof>,
     next_web_session: u64,
     web_sessions: BTreeMap<WebSessionId, WebSession>,
@@ -211,6 +213,9 @@ impl Store for MemoryStore {
         if !role.opens_console() {
             s.web_sessions.retain(|_, session| session.user != id);
         }
+        if !role.has_personal_tokens() {
+            s.personal_tokens.retain(|_, token| token.user != id);
+        }
         Ok(())
     }
 
@@ -262,6 +267,7 @@ impl Store for MemoryStore {
             )));
         }
         s.web_sessions.retain(|_, session| session.user != id);
+        s.personal_tokens.retain(|_, token| token.user != id);
         Ok(s.users.remove(&id).is_some())
     }
 
@@ -508,6 +514,38 @@ impl Store for MemoryStore {
         let before = s.api_tokens.len();
         s.api_tokens.retain(|_, token| token.expires_at > at);
         Ok((before - s.api_tokens.len()) as u64)
+    }
+
+    async fn create_personal_token(&self, token: PersonalToken) -> PluginResult<()> {
+        let mut s = self.lock().await;
+        if !s.users.contains_key(&token.user) {
+            return Err(PluginError::NotFound(format!("user {}", token.user.0)));
+        }
+        if s.personal_tokens.contains_key(&token.prefix) {
+            return Err(PluginError::Conflict("access token prefix exists".into()));
+        }
+        s.personal_tokens.insert(token.prefix.clone(), token);
+        Ok(())
+    }
+
+    async fn personal_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<PersonalToken>> {
+        Ok(self.lock().await.personal_tokens.get(prefix).cloned())
+    }
+
+    async fn list_personal_tokens(&self) -> PluginResult<Vec<PersonalToken>> {
+        let mut tokens: Vec<_> = self
+            .lock()
+            .await
+            .personal_tokens
+            .values()
+            .cloned()
+            .collect();
+        tokens.sort_by_key(|token| token.created_at);
+        Ok(tokens)
+    }
+
+    async fn delete_personal_token(&self, prefix: &str) -> PluginResult<bool> {
+        Ok(self.lock().await.personal_tokens.remove(prefix).is_some())
     }
 
     async fn put_ssh_check_proof(&self, proof: SshCheckProof) -> PluginResult<()> {
@@ -763,6 +801,12 @@ mod tests {
     #[tokio::test]
     async fn tagged_nodes_and_keys_need_no_user() {
         suite::tagged_nodes_and_keys_need_no_user(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn personal_tokens_are_found_by_prefix_and_go_with_their_user() {
+        suite::personal_tokens_are_found_by_prefix_and_go_with_their_user(&MemoryStore::new())
+            .await;
     }
 
     #[tokio::test]
