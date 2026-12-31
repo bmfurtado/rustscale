@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
-    OAuthClientId, ProviderIdentity, Role, User, UserId, UserProfile,
+    OAuthClientId, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
 };
 
 use crate::{PluginResult, async_trait};
@@ -28,6 +28,8 @@ pub struct NewNode {
     pub created_at: SystemTime,
     pub key_expiry: Option<SystemTime>,
     pub approved_routes: Vec<rustscale_types::IpNet>,
+    /// See [`Node::approved`].
+    pub approved: bool,
 }
 
 /// Fields needed to create a pre-auth key; the store assigns the id.
@@ -43,6 +45,8 @@ pub struct NewAuthKey {
     pub tags: BTreeSet<String>,
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
+    /// See [`AuthKey::preapproved`].
+    pub preapproved: bool,
     /// See [`AuthKey::description`].
     pub description: String,
 }
@@ -228,6 +232,12 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// policy something was judged by, and tells a writer whether the
     /// policy changed since they read it.
     async fn policy_version(&self) -> PluginResult<u64>;
+
+    /// The settings an administrator has chosen for the tailnet; the
+    /// defaults until some are set.
+    async fn tailnet_settings(&self) -> PluginResult<TailnetSettings>;
+    /// Replaces the tailnet's settings.
+    async fn set_tailnet_settings(&self, settings: &TailnetSettings) -> PluginResult<()>;
 
     /// Keep `proof`, in place of the one for the same source and
     /// destination if there is one. Fails with

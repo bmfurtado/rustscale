@@ -877,6 +877,87 @@ async fn devices_are_listed_tagged_and_deleted() {
 }
 
 #[tokio::test]
+async fn a_key_and_a_device_say_whether_the_device_is_approved() {
+    let state = state().await;
+    state.tailnet.set_device_approval(true).await.unwrap();
+    let app = router(state.clone());
+    let token = token(&state, &["all"], &["tag:k8s-operator"]).await;
+    let keys = "/api/v2/tailnet/-/keys";
+    let key = |preauthorized: Option<bool>| {
+        let mut request = key_request(&["tag:k8s"]);
+        if let Some(preauthorized) = preauthorized {
+            request["capabilities"]["devices"]["create"]["preauthorized"] = json!(preauthorized);
+        }
+        request
+    };
+    let preauthorized =
+        |key: &Value| key["capabilities"]["devices"]["create"]["preauthorized"].clone();
+
+    // A key approves the devices that join with it only if asked to.
+    let (_, plain) = call(&app, Some(&token), "POST", keys, Some(key(None))).await;
+    assert_eq!(preauthorized(&plain), false);
+    let (_, approving) = call(&app, Some(&token), "POST", keys, Some(key(Some(true)))).await;
+    assert_eq!(preauthorized(&approving), true);
+    let path = format!("{keys}/{}", approving["id"].as_str().unwrap());
+    let (_, read) = call(&app, Some(&token), "GET", &path, None).await;
+    assert_eq!(preauthorized(&read), true);
+
+    join(&state, 1, plain["key"].as_str().unwrap())
+        .await
+        .unwrap();
+    join(&state, 2, approving["key"].as_str().unwrap())
+        .await
+        .unwrap();
+    let (_, listed) = call(&app, Some(&token), "GET", "/api/v2/tailnet/-/devices", None).await;
+    let authorized: Vec<_> = listed["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|device| (device["hostname"].clone(), device["authorized"].clone()))
+        .collect();
+    assert_eq!(
+        authorized,
+        [
+            (json!("device-1"), json!(false)),
+            (json!("device-2"), json!(true))
+        ]
+    );
+}
+
+/// As on Tailscale, the right to create keys is enough to create
+/// pre-approved ones: a client that may do nothing with devices lets
+/// devices in with the keys it makes.
+#[tokio::test]
+async fn a_client_that_only_creates_keys_can_create_preapproved_ones() {
+    let state = state().await;
+    state.tailnet.set_device_approval(true).await.unwrap();
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys"], &["tag:ci"]).await;
+    let devices = "/api/v2/tailnet/-/devices";
+    let (status, _) = call(&app, Some(&token), "GET", devices, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mut request = key_request(&["tag:ci"]);
+    request["capabilities"]["devices"]["create"]["preauthorized"] = json!(true);
+    let (status, key) = call(
+        &app,
+        Some(&token),
+        "POST",
+        "/api/v2/tailnet/-/keys",
+        Some(request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    assert_eq!(
+        key["capabilities"]["devices"]["create"]["preauthorized"],
+        true
+    );
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let nodes = state.tailnet.plugins().store.list_nodes().await.unwrap();
+    assert!(nodes[0].approved);
+}
+
+#[tokio::test]
 async fn a_device_says_whether_a_newer_client_exists_for_it() {
     let state = state().await;
     let app = router(state.clone());

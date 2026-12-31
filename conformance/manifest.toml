@@ -560,6 +560,55 @@ tests = [
 ]
 
 [[feature]]
+id = "nodes.device-approval"
+area = "nodes"
+source = "tailscale-client"
+description = "Device approval: a new device waits, told `MachineAuthorized` false and nothing of the tailnet, until an administrator approves it; a setting of the tailnet kept in the store and switched while running (`settings set --device-approval`), where Headscale reads `node.device_approval` from its config file"
+status = "partial"
+tests = [
+    "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
+    "rustscale-server::a_device_that_waits_for_approval_is_told_so_and_joins_once_approved",
+    "rustscale-server::a_device_that_waits_for_approval_may_not_use_the_relay",
+    "rustscale-server::admin_settings_are_shown_and_changed_while_running",
+    "rustscale-server::the_config_file_does_not_say_whether_new_devices_wait",
+    "rustscale-core::the_setting_is_switched_while_running_and_changes_no_registered_device",
+    "rustscale-store-sqlite::tailnet_settings_are_kept",
+    "rustscale-store-memory::tailnet_settings_are_kept",
+    "rustscale-core::a_new_device_waits_for_approval_and_is_told_about_nobody",
+    "rustscale-core::devices_join_approved_unless_new_devices_are_to_wait",
+    "rustscale-core::a_device_keeps_its_decision_when_it_comes_back_or_logs_in_again",
+    "rustscale-core::approval_belongs_to_the_device_and_all_its_nodes_share_it",
+    "rustscale-core::an_administrator_who_registers_a_device_approves_it",
+    "rustscale-core::a_router_that_waits_for_approval_serves_no_routes",
+    "rustscale-core::the_policy_approves_no_routes_for_a_device_until_the_device_is_approved",
+    "rustscale-store-sqlite::devices_from_before_approval_existed_stay_approved_and_no_key_approves",
+]
+
+[[feature]]
+id = "cli.nodes.approve"
+area = "nodes"
+source = "headscale"
+description = "Approve a device or take its approval back (`nodes approve`, `nodes unapprove`), and list the waiting ones (`nodes list --approved false`)"
+status = "partial"
+tests = [
+    "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
+    "rustscale-server::admin_nodes_approve_and_unapprove_and_keys_preapprove",
+    "rustscale-server::the_page_clients_link_to_says_how_to_approve_a_device",
+]
+
+[[feature]]
+id = "cli.preauthkeys.preapproved"
+area = "auth"
+source = "headscale"
+description = "Pre-approved pre-auth keys (`preauthkeys create --preapproved`): a device that joins with one does not wait for approval"
+status = "partial"
+tests = [
+    "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
+    "rustscale-server::admin_nodes_approve_and_unapprove_and_keys_preapprove",
+    "rustscale-core::approval_belongs_to_the_device_and_all_its_nodes_share_it",
+]
+
+[[feature]]
 id = "policy.acls"
 area = "policy"
 source = "headscale"

@@ -75,6 +75,16 @@ client prints a login URL; after signing in at the provider you confirm
 the device and it joins. Without `[oidc]`, the page behind that URL shows
 a `rustscale nodes register` command for an administrator to run.
 
+After `rustscale settings set --device-approval true`, a new device
+registers and then waits: it reaches no other device until an
+administrator approves it. `rustscale nodes list --approved false` shows
+the devices waiting,
+`rustscale nodes approve --identifier <id>` lets one in, and `nodes
+unapprove` takes that back. A device that joins with a key made with
+`preauthkeys create --preapproved` does not wait. The setting is kept in
+the database, takes effect at once, and changes no device that is
+already registered; `rustscale settings show` shows it.
+
 An `ssh` rule with `"action": "check"` holds a connection until the
 person connecting has shown that it is them. They are shown a link. With
 `[oidc]`, it has them sign in at the provider again and confirm the

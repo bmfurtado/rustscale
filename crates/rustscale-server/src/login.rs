@@ -65,6 +65,7 @@ pub(crate) fn routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_FORM_BYTES)),
         )
         .route(CALLBACK_PATH, get(callback))
+        .route("/admin", get(device_approval_page))
         .route(
             "/register/{id}/confirm",
             get(confirm_page)
@@ -189,6 +190,26 @@ fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// Where a client sends the person whose device waits for approval:
+/// `tailscale up` prints this server's address followed by `/admin`.
+/// Says how an administrator approves the device. Served whether or not
+/// new devices wait: an administrator can take any device's approval
+/// back, and its client then names this page too. It says nothing about
+/// any device.
+async fn device_approval_page() -> Response {
+    page(
+        StatusCode::OK,
+        "Device approval",
+        "<p>A device that shows this address has joined, and waits for an administrator \
+         to approve it. Until then it cannot reach other devices.</p>\
+         <p>An administrator approves it on the server:</p>\
+         <p><code>rustscale nodes list --approved false</code><br>\
+         <code>rustscale nodes approve --identifier ID</code></p>\
+         <p>The device starts working as soon as it is approved. \
+         Nobody has to log in on it again.</p>",
+    )
 }
 
 /// An HTML page. `body` must already be escaped. No page may be framed,

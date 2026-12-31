@@ -1096,6 +1096,82 @@ async fn removed_peers_and_deleted_nodes_are_signalled() {
     assert!(stream_b.next().await.is_none());
 }
 
+#[tokio::test]
+async fn a_device_that_waits_for_approval_is_told_so_and_joins_once_approved() {
+    let server = server().await;
+    let tailnet = &server.state.tailnet;
+    assert!(tailnet.set_device_approval(true).await.unwrap());
+    let key = |preapproved| rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        preapproved,
+        ..Default::default()
+    };
+    let approving = server.auth_key("alice", key(true)).await;
+    let plain = server.auth_key("alice", key(false)).await;
+
+    let mut a = server.connect(1).await;
+    let res = a.register(1, "node-a", Some(&approving)).await;
+    assert_eq!(res["MachineAuthorized"], true, "{res}");
+    let mut stream_a = a.map_stream(1, "zstd").await;
+    let first = stream_a.next().await.unwrap();
+    assert_eq!(first["Node"]["MachineAuthorized"], true);
+
+    // The device is registered, and told it is not authorized yet: that
+    // is what makes a client say it waits for an administrator.
+    let mut b = server.connect(2).await;
+    let res = b.register(2, "node-b", Some(&plain)).await;
+    assert!(res.get("Error").is_none(), "{res}");
+    assert_ne!(res["MachineAuthorized"], true, "{res}");
+    assert_eq!(res["User"]["DisplayName"], "alice");
+    // It can open its map stream, which says the same and nothing of
+    // the tailnet: no peers, no rules, no names or resolvers.
+    let mut stream_b = b.map_stream(2, "zstd").await;
+    let waiting = stream_b.next().await.unwrap();
+    assert_eq!(waiting["Node"]["Key"], node_key(2));
+    assert_ne!(waiting["Node"]["MachineAuthorized"], true, "{waiting}");
+    assert!(waiting["Node"].get("CapMap").is_none(), "{waiting}");
+    assert_eq!(waiting["Peers"], json!([]));
+    assert_eq!(waiting["PacketFilter"], json!([]));
+    assert_eq!(waiting["SSHPolicy"], json!({"rules": []}));
+    assert_eq!(waiting["DNSConfig"], json!({}));
+    assert!(waiting["DERPMap"]["Regions"].is_object());
+
+    // Approved, the same stream is told so, and each learns of the
+    // other. The device did not register again.
+    let approved = server.state.tailnet.set_node_approval(NodeId(2), true);
+    assert!(approved.await.unwrap().unwrap().approved);
+    let joined = stream_b
+        .until("approved with peer a", |m| {
+            m["Node"]["MachineAuthorized"] == true && m["Peers"][0]["Key"] == node_key(1)
+        })
+        .await;
+    assert_eq!(joined["DNSConfig"]["Proxied"], true);
+    assert_ne!(joined["PacketFilter"], json!([]));
+    assert!(joined["Node"]["CapMap"].is_object());
+    stream_a
+        .until("peer b", |m| m["Peers"][0]["Key"] == node_key(2))
+        .await;
+
+    // The approval taken back, it is cut off again, and gone for the
+    // other, while its stream stays open.
+    let unapproved = server.state.tailnet.set_node_approval(NodeId(2), false);
+    unapproved.await.unwrap();
+    let cut_off = stream_b
+        .until("waiting again", |m| m["Node"]["MachineAuthorized"] != true)
+        .await;
+    assert_eq!(cut_off["Peers"], json!([]));
+    assert_eq!(cut_off["PeersRemoved"], json!([1]));
+    assert_eq!(cut_off["PacketFilter"], json!([]));
+    assert_eq!(cut_off["DNSConfig"], json!({}));
+    stream_a
+        .until("peer b removed", |m| m["PeersRemoved"] == json!([2]))
+        .await;
+
+    // Registering again with its node key does not let it back in.
+    let res = b.register(2, "node-b", None).await;
+    assert_ne!(res["MachineAuthorized"], true, "{res}");
+}
+
 /// Responses of `stream` as the server sent them, up to and including
 /// the first that satisfies `pred`.
 async fn raw_until(

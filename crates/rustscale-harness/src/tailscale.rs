@@ -564,6 +564,17 @@ impl TailscaleNode {
             .with_context(|| format!("{} has no peer {hostname}: {status:#}", self.hostname))
     }
 
+    /// What `tailscale status` prints for a person to read, whether or
+    /// not it reports the client as working.
+    pub fn status_text(&self) -> anyhow::Result<String> {
+        let out = self.container.exec(&["tailscale", "status"])?;
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+
     /// `tailscale exit-node suggest`: the exit node the client would
     /// pick by itself, as the command prints it, or an error when it has
     /// none to suggest.

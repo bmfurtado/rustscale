@@ -99,8 +99,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         name: format!("{}.{}", node.given_name, state.tailnet.config().base_domain),
         id: node.id.0.to_string(),
         node_id: node.id.0.to_string(),
-        // No device waits for approval here.
-        authorized: true,
+        authorized: node.approved,
         user,
         key_expiry_disabled: node.key_expiry.is_none(),
         blocks_incoming_connections: hostinfo("ShieldsUp")
