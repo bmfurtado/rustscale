@@ -247,6 +247,8 @@ const POLICY_VALIDATE: &str = "/tailnet/{tailnet}/acl/validate";
 const DEVICES: &str = "/tailnet/{tailnet}/devices";
 const DEVICE: &str = "/device/{deviceId}";
 const DEVICE_TAGS: &str = "/device/{deviceId}/tags";
+const DEVICE_AUTHORIZED: &str = "/device/{deviceId}/authorized";
+const SETTINGS: &str = "/tailnet/{tailnet}/settings";
 
 /// The reading of the schema is strict enough to catch what it is for:
 /// a field Tailscale does not have, a field of the wrong type, and a
@@ -368,6 +370,16 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
     assert_eq!(status, StatusCode::OK, "{body}");
     check_answer(DEVICE_TAGS, "POST", status, &body);
 
+    let authorized = format!("{one}/authorized");
+    let approval = json!({"authorized": true});
+    check_request(DEVICE_AUTHORIZED, "POST", &approval);
+    let (status, body) = call(&app, token, "POST", &authorized, Some(approval)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    check_answer(DEVICE_AUTHORIZED, "POST", status, &body);
+    let (status, body) = call(&app, token, "POST", &authorized, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    check_answer(DEVICE_AUTHORIZED, "POST", status, &body);
+
     // Refusals: a tag the client may not give, and no such device.
     let tags = Some(json!({"tags": ["tag:db"]}));
     let (status, body) = call(&app, token, "POST", &format!("{one}/tags"), tags).await;
@@ -380,6 +392,31 @@ async fn devices_are_given_as_tailscales_schema_has_them() {
     let (status, body) = call(&app, token, "DELETE", &one, None).await;
     assert_eq!(status, StatusCode::OK);
     check_answer(DEVICE, "DELETE", status, &body);
+}
+
+/// The tailnet's settings, read and changed, are as Tailscale's schema
+/// has them, and so is the refusal of one that this server lacks.
+#[tokio::test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+async fn settings_are_taken_and_given_as_tailscales_schema_has_them() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["feature_settings"], &[]).await;
+    let token = Some(token.as_str());
+    let path = "/api/v2/tailnet/-/settings";
+
+    let (status, body) = call(&app, token, "GET", path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(SETTINGS, "GET", status, &body);
+    for (change, expected) in [
+        (json!({"devicesApprovalOn": true}), StatusCode::OK),
+        (json!({"usersApprovalOn": true}), StatusCode::BAD_REQUEST),
+    ] {
+        check_request(SETTINGS, "PATCH", &change);
+        let (status, body) = call(&app, token, "PATCH", path, Some(change)).await;
+        assert_eq!(status, expected, "{body}");
+        check_answer(SETTINGS, "PATCH", status, &body);
+    }
 }
 
 /// The policy file: reading, replacing and validating it answer as
