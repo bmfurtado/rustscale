@@ -218,7 +218,8 @@ enum OAuthClientsCommand {
     Create {
         /// What the client may do: all, auth_keys (create and delete
         /// pre-auth keys), devices:core (list, delete, name, tag and
-        /// approve devices), policy_file (replace the policy file, and with it
+        /// approve devices), devices:routes (enable the routes a device
+        /// serves), policy_file (replace the policy file, and with it
         /// who may do what) or feature_settings (change the tailnet's
         /// settings), or one of them followed by :read for reading only.
         /// May be repeated.

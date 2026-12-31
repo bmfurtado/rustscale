@@ -293,13 +293,73 @@ fn tailscales_api_client_switches_device_approval_and_approves_a_waiting_device(
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
 }
 
+/// A subnet router's routes reach its peers once they are enabled with
+/// Tailscale's library, and leave them when that is taken back.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn tailscales_api_client_enables_the_routes_of_a_subnet_router() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let scopes = ["devices:core:read", "devices:routes"];
+    let (id, secret) = server.create_oauth_client(&scopes, &[]).unwrap();
+    let api = ApiClient::new(server.port(), &id, &secret).unwrap();
+
+    let router = TailscaleNode::start(&net, "router").unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    join(&server, &router, &key);
+    join(&server, &laptop, &key);
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    router
+        .set(&["--advertise-routes=10.33.0.0/16,10.34.0.0/16"])
+        .unwrap();
+    let devices = api.ok(&["devices"]).unwrap();
+    let router_id = named(&devices, "router")["nodeId"].as_str().unwrap();
+    let advertised = json!(["10.33.0.0/16", "10.34.0.0/16"]);
+    wait_until("the API shows what is advertised", &server, || {
+        let routes = api.ok(&["routes", router_id]).unwrap();
+        assert_eq!(routes["enabledRoutes"], json!([]), "{routes}");
+        routes["advertisedRoutes"] == advertised
+    });
+
+    let served = || {
+        let status = laptop.status().unwrap();
+        let peers = status["Peer"].as_object().unwrap();
+        peers.values().next().unwrap()["PrimaryRoutes"].clone()
+    };
+    assert_eq!(served(), Value::Null);
+    api.ok(&["set-routes", router_id, "10.33.0.0/16"]).unwrap();
+    wait_until("the laptop is given the enabled route", &server, || {
+        served() == json!(["10.33.0.0/16"])
+    });
+    assert_eq!(
+        api.ok(&["routes", router_id]).unwrap(),
+        json!({"advertisedRoutes": advertised, "enabledRoutes": ["10.33.0.0/16"]})
+    );
+    let reading = api.clone().with_scopes(&["devices:core:read"]);
+    for args in [
+        &["routes", router_id][..],
+        &["set-routes", router_id, "10.34.0.0/16"],
+    ] {
+        let refused = reading.call(args).unwrap().unwrap_err();
+        assert_eq!(refused.status, 403, "{args:?}: {refused:?}");
+    }
+    api.ok(&["set-routes", router_id]).unwrap();
+    wait_until("the laptop no longer has the route", &server, || {
+        served() == Value::Null
+    });
+}
+
 /// The acceptance tests of Tailscale's Terraform provider, unmodified,
 /// for the policy file as a resource and as a data source, for its data
-/// source of the devices, and for its resources of a device's approval
-/// and tags; those of the tags first set a policy file that defines
-/// them. Most also compare
-/// with an older release of the provider. The others need more of the
-/// API than this server has.
+/// source of the devices, and for its resources of a device's approval,
+/// routes and tags; those of the tags first set a policy file that
+/// defines them. Most also compare with an older release of the
+/// provider. The others need more of the API than this server has.
 #[test]
 #[ignore = "needs docker and go; run in the integration CI job"]
 fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
@@ -313,7 +373,7 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
     let device = TailscaleNode::start(&net, "managed").unwrap();
     join(&server, &device, &key);
 
-    let scopes = ["devices:core", "policy_file"];
+    let scopes = ["devices:core", "devices:routes", "policy_file"];
     let tags = ["tag:a", "tag:b", "tag:c"];
     let (id, secret) = server.create_oauth_client(&scopes, &tags).unwrap();
     let devices = ApiClient::new(server.port(), &id, &secret)
@@ -334,6 +394,7 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
             "TestAccTailscaleDevices",
             "TestAccTailscaleDeviceAuthorization",
             "TestAccTailscaleDeviceAuthorization_UsesNodeID",
+            "TestAccTailscaleDeviceSubnetRoutes",
             "TestAccTailscaleDeviceTags",
             "TestAccTailscaleDeviceTags_UsesNodeID",
         ],

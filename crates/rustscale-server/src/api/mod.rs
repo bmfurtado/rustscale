@@ -54,6 +54,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v2/device/{id}/tags", post(devices::set_tags))
         .route("/api/v2/device/{id}/name", post(devices::set_name))
         .route(
+            "/api/v2/device/{id}/routes",
+            get(devices::routes).post(devices::set_routes),
+        )
+        .route(
             "/api/v2/device/{id}/authorized",
             post(devices::set_authorized),
         )
