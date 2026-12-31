@@ -1538,10 +1538,18 @@ status = "implemented"
 tests = ["rustscale-server::roles_are_changed_in_a_browser_by_those_who_may"]
 
 [[feature]]
+id = "ext.web-ui.settings"
+area = "web-ui"
+source = "rustscale"
+description = "Tailnet settings in the admin console: switch device approval on and off"
+status = "implemented"
+tests = ["rustscale-server::an_administrator_switches_device_approval_in_a_browser"]
+
+[[feature]]
 id = "ext.web-ui"
 area = "web-ui"
 source = "rustscale"
-description = "Web admin UI: DNS and settings pages"
+description = "Web admin UI: DNS page"
 status = "planned"
 
 [[feature]]

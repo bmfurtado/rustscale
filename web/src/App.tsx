@@ -7,6 +7,7 @@ import { Policy, type PolicyDraft, isEdited } from "./policy";
 import { ROLES } from "./roles";
 import { Link, usePath } from "./router";
 import { ServerProvider } from "./server";
+import { Settings } from "./settings";
 import { Users } from "./users";
 
 type State =
@@ -118,6 +119,9 @@ function Console({ session, onSignedOut }: ConsoleProps) {
           <Link to="/keys" current={path === "/keys"}>
             Keys
           </Link>
+          <Link to="/settings" current={path === "/settings"}>
+            Settings
+          </Link>
         </nav>
         <div className="who">
           <span className="account" title={user.login}>
@@ -162,6 +166,9 @@ function Page({ path, session }: { path: string; session: Session }) {
   }
   if (path === "/users") {
     return <Users user={session.user} />;
+  }
+  if (path === "/settings") {
+    return <Settings />;
   }
   if (path === "/keys") {
     return <Keys user={session.user} />;
