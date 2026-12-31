@@ -37,13 +37,15 @@ const TOKEN_PREFIX_LEN: usize = 16;
 
 /// The scopes a client can hold, by Tailscale's names: each names a
 /// part of the API, with `:read` for reading it only.
-pub const SCOPES: [&str; 6] = [
+pub const SCOPES: [&str; 8] = [
     "all",
     "all:read",
     "auth_keys",
     "auth_keys:read",
     "devices:core",
     "devices:core:read",
+    "policy_file",
+    "policy_file:read",
 ];
 
 /// What a caller asks to do.
@@ -53,11 +55,16 @@ pub enum Action {
     WriteKeys,
     ReadDevices,
     WriteDevices,
+    ReadPolicy,
+    WritePolicy,
 }
 
 impl Action {
     fn is_read(self) -> bool {
-        matches!(self, Action::ReadKeys | Action::ReadDevices)
+        matches!(
+            self,
+            Action::ReadKeys | Action::ReadDevices | Action::ReadPolicy
+        )
     }
 
     /// The scope that allows this and nothing else.
@@ -67,6 +74,8 @@ impl Action {
             Action::WriteKeys => "auth_keys",
             Action::ReadDevices => "devices:core:read",
             Action::WriteDevices => "devices:core",
+            Action::ReadPolicy => "policy_file:read",
+            Action::WritePolicy => "policy_file",
         }
     }
 }
@@ -98,8 +107,9 @@ impl Caller {
     /// Whether the caller may do `action`: by its scopes for a client,
     /// and for a person by their role, as on Tailscale. Keys are
     /// managed by Owners, Admins, Network admins and IT admins, devices
-    /// by Owners, Admins and IT admins. Those and Billing admins and
-    /// Auditors read everything. Members administer nothing.
+    /// by Owners, Admins and IT admins, and the policy file by Owners,
+    /// Admins and Network admins. Those and Billing admins and Auditors
+    /// read everything. Members administer nothing.
     pub fn may(&self, action: Action) -> bool {
         match self {
             Caller::OAuthClient { scopes, .. } => {
@@ -108,8 +118,10 @@ impl Caller {
             Caller::User { role, .. } => match (role, action) {
                 (Role::Member, _) => false,
                 (_, action) if action.is_read() => true,
-                (Role::Owner | Role::Admin | Role::ItAdmin, _) => true,
-                (Role::NetworkAdmin, Action::WriteKeys) => true,
+                (Role::Owner | Role::Admin, _) => true,
+                (Role::ItAdmin, Action::WritePolicy) => false,
+                (Role::ItAdmin, _) => true,
+                (Role::NetworkAdmin, Action::WriteKeys | Action::WritePolicy) => true,
                 (Role::NetworkAdmin | Role::BillingAdmin | Role::Auditor, _) => false,
             },
         }
@@ -337,11 +349,13 @@ mod tests {
         }
     }
 
-    const ACTIONS: [Action; 4] = [
+    const ACTIONS: [Action; 6] = [
         Action::ReadKeys,
         Action::WriteKeys,
         Action::ReadDevices,
         Action::WriteDevices,
+        Action::ReadPolicy,
+        Action::WritePolicy,
     ];
 
     fn allowed(caller: &Caller) -> Vec<Action> {
@@ -353,7 +367,15 @@ mod tests {
         use Action::*;
         assert_eq!(allowed(&client(&[])), []);
         assert_eq!(allowed(&client(&["all"])), ACTIONS);
-        assert_eq!(allowed(&client(&["all:read"])), [ReadKeys, ReadDevices]);
+        assert_eq!(
+            allowed(&client(&["all:read"])),
+            [ReadKeys, ReadDevices, ReadPolicy]
+        );
+        assert_eq!(
+            allowed(&client(&["policy_file"])),
+            [ReadPolicy, WritePolicy]
+        );
+        assert_eq!(allowed(&client(&["policy_file:read"])), [ReadPolicy]);
         assert_eq!(allowed(&client(&["auth_keys"])), [ReadKeys, WriteKeys]);
         assert_eq!(allowed(&client(&["auth_keys:read"])), [ReadKeys]);
         assert_eq!(
@@ -380,10 +402,16 @@ mod tests {
         };
         assert_eq!(may(Role::Owner), ACTIONS);
         assert_eq!(may(Role::Admin), ACTIONS);
-        assert_eq!(may(Role::ItAdmin), ACTIONS);
-        assert_eq!(may(Role::NetworkAdmin), [ReadKeys, WriteKeys, ReadDevices]);
-        assert_eq!(may(Role::BillingAdmin), [ReadKeys, ReadDevices]);
-        assert_eq!(may(Role::Auditor), [ReadKeys, ReadDevices]);
+        assert_eq!(
+            may(Role::ItAdmin),
+            [ReadKeys, WriteKeys, ReadDevices, WriteDevices, ReadPolicy]
+        );
+        assert_eq!(
+            may(Role::NetworkAdmin),
+            [ReadKeys, WriteKeys, ReadDevices, ReadPolicy, WritePolicy]
+        );
+        assert_eq!(may(Role::BillingAdmin), [ReadKeys, ReadDevices, ReadPolicy]);
+        assert_eq!(may(Role::Auditor), [ReadKeys, ReadDevices, ReadPolicy]);
         assert_eq!(may(Role::Member), []);
     }
 

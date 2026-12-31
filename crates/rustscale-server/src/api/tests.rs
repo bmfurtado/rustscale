@@ -169,6 +169,17 @@ fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
             "/api/v2/device/1/tags",
             Some(json!({"tags": ["tag:ci"]})),
         ),
+        ("GET", "/api/v2/tailnet/-/acl", None),
+        (
+            "POST",
+            "/api/v2/tailnet/-/acl",
+            Some(serde_json::from_str(POLICY).unwrap()),
+        ),
+        (
+            "POST",
+            "/api/v2/tailnet/-/acl/validate",
+            Some(serde_json::from_str(POLICY).unwrap()),
+        ),
     ]
 }
 
@@ -444,32 +455,22 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
     join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
 
     // The routes in the order of `routes()`: keys list, create, get,
-    // delete; devices list, get, delete, tag.
-    let expectations: [(&[&str], [bool; 8]); 6] = [
-        (
-            &["all:read"],
-            [true, false, true, false, true, true, false, false],
-        ),
-        (
-            &["auth_keys:read"],
-            [true, false, true, false, false, false, false, false],
-        ),
-        (
-            &["devices:core:read"],
-            [false, false, false, false, true, true, false, false],
-        ),
-        (
-            &["auth_keys"],
-            [true, true, true, false, false, false, false, false],
-        ),
-        (
-            &["devices:core"],
-            [false, false, false, false, true, true, false, true],
-        ),
+    // delete; devices list, get, delete, tag; policy file read,
+    // replace, validate.
+    const Y: bool = true;
+    const N: bool = false;
+    let expectations: [(&[&str], [bool; 11]); 8] = [
+        (&["all:read"], [Y, N, Y, N, Y, Y, N, N, Y, N, Y]),
+        (&["auth_keys:read"], [Y, N, Y, N, N, N, N, N, N, N, N]),
+        (&["devices:core:read"], [N, N, N, N, Y, Y, N, N, N, N, N]),
+        (&["auth_keys"], [Y, Y, Y, N, N, N, N, N, N, N, N]),
+        (&["devices:core"], [N, N, N, N, Y, Y, N, Y, N, N, N]),
         (
             &["auth_keys:read", "devices:core:read"],
-            [true, false, true, false, true, true, false, false],
+            [Y, N, Y, N, Y, Y, N, N, N, N, N],
         ),
+        (&["policy_file:read"], [N, N, N, N, N, N, N, N, Y, N, Y]),
+        (&["policy_file"], [N, N, N, N, N, N, N, N, Y, Y, Y]),
     ];
     for (scopes, allowed) in expectations {
         let token = token(&state, scopes, &["tag:ci"]).await;
@@ -613,6 +614,8 @@ async fn a_client_creates_keys_for_its_tags_and_those_they_own() {
     assert!(expires >= before + Duration::from_secs(600));
     assert!(expires <= SystemTime::now() + Duration::from_secs(600));
     assert_eq!(key["expires"], crate::tailcfg::format_time(expires));
+    // Exactly as long after its creation as was asked for.
+    assert_eq!(stored[0].created_at + Duration::from_secs(600), expires);
 
     // Without a time the key lasts 90 days.
     let (_, default) = call(
@@ -1050,4 +1053,254 @@ async fn a_body_is_read_as_json_and_a_wrong_one_is_refused_with_a_message() {
     }
     let keys = call(&app, Some(&token), "GET", "/api/v2/tailnet/-/keys", None).await;
     assert_eq!(keys.1["keys"].as_array().unwrap().len(), 2);
+}
+
+/// A request about the policy file, with headers and a body as text.
+async fn policy_call(
+    app: &Router,
+    token: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, Option<String>, String) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("/api/v2/tailnet/-/{path}"))
+        .header("authorization", format!("Bearer {token}"));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let res = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let etag = res
+        .headers()
+        .get("etag")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, etag, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// A server on which no policy file was ever set.
+async fn state_without_a_policy() -> AppState {
+    let cfg = Config::from_toml(
+        "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\nbackend = \"memory\"\n\
+         [dns]\nbase_domain = \"ts.example.com\"",
+    )
+    .unwrap();
+    let tailnet = build_tailnet(&cfg).await.unwrap();
+    AppState::new(
+        tailnet,
+        Arc::new(ControlKey::generate().unwrap()),
+        &cfg.server_url,
+    )
+}
+
+const COMMENTED: &str = r#"{
+    // Who may give which tag.
+    "tagOwners": {"tag:ci": [], "tag:web": [],},
+    "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+}"#;
+
+/// The policy file is read as it was written or as plain JSON, and is
+/// replaced whole. `If-Match` lets a caller replace only the version it
+/// read. A file the engine refuses changes nothing.
+#[tokio::test]
+async fn the_policy_file_is_read_and_replaced_by_version() {
+    let state = state_without_a_policy().await;
+    let app = router(state.clone());
+    let token = token(&state, &["policy_file"], &[]).await;
+    let hujson = [("accept", "application/hujson")];
+
+    // Never set: a file that allows what the default allows, under the
+    // version Tailscale gives a tailnet's untouched default.
+    let (status, etag, body) = policy_call(&app, &token, "GET", "acl", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(etag.as_deref(), Some("\"ts-default\""));
+    let default: Value = serde_json::from_str(&body).unwrap();
+    let allow_all = json!({"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]});
+    assert_eq!(default, allow_all);
+    let mut closed = state.clone();
+    closed.default_policy = crate::config::DefaultPolicy::DenyAll;
+    let (_, _, body) = policy_call(&router(closed), &token, "GET", "acl", &[], "").await;
+    let default: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(default, json!({"acls": []}));
+
+    // Replaced only by a caller that read that version.
+    let stale = [("if-match", "\"0123\"")];
+    let (status, _, body) = policy_call(&app, &token, "POST", "acl", &stale, COMMENTED).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let refused: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refused["message"], "precondition failed, invalid old hash");
+    assert_eq!(state.tailnet.policy().await.unwrap(), None);
+    let fresh = [("if-match", "\"ts-default\""), hujson[0]];
+    let (status, first, body) = policy_call(&app, &token, "POST", "acl", &fresh, COMMENTED).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, COMMENTED);
+    assert_eq!(
+        state.tailnet.policy().await.unwrap().as_deref(),
+        Some(COMMENTED)
+    );
+    let first = first.unwrap();
+    assert_ne!(first, "\"ts-default\"");
+
+    // Read as written, and as JSON without the comment and the commas.
+    let (_, etag, body) = policy_call(&app, &token, "GET", "acl", &hujson, "").await;
+    assert_eq!((etag.as_deref(), body.as_str()), (Some(&*first), COMMENTED));
+    let (_, etag, body) = policy_call(&app, &token, "GET", "acl", &[], "").await;
+    assert_eq!(etag.as_deref(), Some(&*first));
+    let json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["tagOwners"], json!({"tag:ci": [], "tag:web": []}));
+
+    // The default's version no longer matches; the file's own does,
+    // quoted or not. Without the header the file is replaced whatever
+    // its version.
+    let next = r#"{"tagOwners": {"tag:ci": []}}"#;
+    let (status, _, _) = policy_call(&app, &token, "POST", "acl", &fresh, next).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let unquoted = [("if-match", first.trim_matches('"'))];
+    let (status, second, _) = policy_call(&app, &token, "POST", "acl", &unquoted, next).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(second.as_deref(), Some(&*first));
+    let (status, third, _) = policy_call(&app, &token, "POST", "acl", &[], COMMENTED).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        third.as_deref(),
+        Some(&*first),
+        "the same text, the same version"
+    );
+
+    // Refused files: not HuJSON, an unknown section, a failing test.
+    for wrong in [
+        "{",
+        r#"{"acl": []}"#,
+        r#"{"acls": [], "tests": [{"src": "tag:ci", "accept": ["tag:web:80"]}], "tagOwners": {"tag:ci": [], "tag:web": []}}"#,
+    ] {
+        let (status, _, body) = policy_call(&app, &token, "POST", "acl", &[], wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}: {body}");
+        let refused: Value = serde_json::from_str(&body).unwrap();
+        assert!(!refused["message"].as_str().unwrap().is_empty());
+    }
+    assert_eq!(
+        state.tailnet.policy().await.unwrap().as_deref(),
+        Some(COMMENTED)
+    );
+
+    // An empty file takes it away, under the same rule about versions.
+    let (status, _, _) = policy_call(&app, &token, "POST", "acl", &stale, "").await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert!(state.tailnet.policy().await.unwrap().is_some());
+    let (status, etag, _) = policy_call(&app, &token, "POST", "acl", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(etag.as_deref(), Some("\"ts-default\""));
+    assert_eq!(state.tailnet.policy().await.unwrap(), None);
+}
+
+/// What the API stores is the policy in force: a tag it defines can be
+/// given at once, and one it drops no longer.
+#[tokio::test]
+async fn a_policy_file_set_through_the_api_is_in_force() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["policy_file", "auth_keys"], &["tag:ci"]).await;
+    let create = |tag: &'static str| {
+        let request = Some(key_request(&[tag]));
+        call(
+            &app,
+            Some(&token),
+            "POST",
+            "/api/v2/tailnet/-/keys",
+            request,
+        )
+    };
+    assert_eq!(create("tag:web").await.0, StatusCode::BAD_REQUEST);
+
+    let owned = r#"{"tagOwners": {"tag:ci": [], "tag:web": ["tag:ci"]}}"#;
+    let (status, _, body) = policy_call(&app, &token, "POST", "acl", &[], owned).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(create("tag:web").await.0, StatusCode::OK);
+
+    let dropped = r#"{"tagOwners": {"tag:ci": []}}"#;
+    let (status, _, _) = policy_call(&app, &token, "POST", "acl", &[], dropped).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(create("tag:web").await.0, StatusCode::BAD_REQUEST);
+}
+
+/// Saving the file shown while none is set puts a policy without tag
+/// owners in force, which the file warns of: tags given freely until then
+/// no longer can be.
+#[tokio::test]
+async fn saving_the_default_file_ends_giving_tags_freely_as_it_says() {
+    let state = state_without_a_policy().await;
+    let app = router(state.clone());
+    let token = token(&state, &["policy_file"], &[]).await;
+    let give = || async {
+        let tags = std::collections::BTreeSet::from(["tag:ci".to_owned()]);
+        state
+            .tailnet
+            .check_tags(rustscale_types::Actor::Admin, &tags)
+            .await
+    };
+
+    assert!(give().await.is_ok());
+    let hujson = [("accept", "application/hujson")];
+    let (_, _, body) = policy_call(&app, &token, "GET", "acl", &hujson, "").await;
+    assert!(body.contains("only tags listed in \"tagOwners\""), "{body}");
+    let (status, _, _) = policy_call(&app, &token, "POST", "acl", &[], &body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(give().await.is_err());
+}
+
+/// Validation answers 200, with a message only when a file or a list of
+/// tests does not pass, as on Tailscale, and changes nothing.
+#[tokio::test]
+async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
+    let state = state_without_a_policy().await;
+    let app = router(state.clone());
+    let keys_token = token(&state, &["auth_keys"], &["tag:ci"]).await;
+    let token = token(&state, &["policy_file:read"], &[]).await;
+    let validate = |body: &'static str| {
+        let app = &app;
+        let token = &token;
+        async move {
+            let (status, _, body) =
+                policy_call(app, token, "POST", "acl/validate", &[], body).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let message = |body: String| {
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        answer["message"].as_str().unwrap().to_owned()
+    };
+
+    // Older Tailscale clients read the answer about a file as JSON.
+    assert_eq!(validate(COMMENTED).await, "{}");
+    assert!(!message(validate("{").await).is_empty());
+    assert!(!message(validate(r#"{"acl": []}"#).await).is_empty());
+    assert!(!message(validate("3").await).is_empty());
+    assert_eq!(state.tailnet.policy().await.unwrap(), None);
+
+    // Tests alone are run against the file in force.
+    // `tag:ci` is defined only by that file.
+    let open = r#"[{"src": "tag:ci", "accept": ["100.64.0.9:80"]}]"#;
+    assert!(!message(validate(open).await).is_empty());
+    state.tailnet.set_policy(COMMENTED).await.unwrap();
+    let request = Some(key_request(&["tag:ci"]));
+    let keys = "/api/v2/tailnet/-/keys";
+    let (_, key) = call(&app, Some(&keys_token), "POST", keys, request).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    assert_eq!(validate(open).await, "");
+    let closed = r#"[{"src": "tag:ci", "deny": ["100.64.0.9:80"]}]"#;
+    assert!(message(validate(closed).await).contains("100.64.0.9:80"));
+    assert_eq!(
+        state.tailnet.policy().await.unwrap().as_deref(),
+        Some(COMMENTED)
+    );
 }
