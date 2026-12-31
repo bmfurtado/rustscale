@@ -1530,10 +1530,18 @@ tests = [
 ]
 
 [[feature]]
+id = "ext.web-ui.users"
+area = "web-ui"
+source = "rustscale"
+description = "Users in the admin console: list and search them, and change their roles"
+status = "implemented"
+tests = ["rustscale-server::roles_are_changed_in_a_browser_by_those_who_may"]
+
+[[feature]]
 id = "ext.web-ui"
 area = "web-ui"
 source = "rustscale"
-description = "Web admin UI: users, DNS and settings pages"
+description = "Web admin UI: DNS and settings pages"
 status = "planned"
 
 [[feature]]

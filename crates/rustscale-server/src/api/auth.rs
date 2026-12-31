@@ -74,7 +74,7 @@ pub enum Action {
     WriteKeys,
     /// See the personal access tokens, without the tokens themselves.
     ReadTokens,
-    /// Revoke personal access tokens.
+    /// Create and revoke personal access tokens.
     WriteTokens,
     ReadDevices,
     WriteDevices,

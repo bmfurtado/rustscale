@@ -6,6 +6,7 @@ import type { SessionUser } from "./api";
 import { Dialog } from "./dialog";
 import { useLoaded, useServer } from "./server";
 import { parseTags } from "./tags";
+import { USERS_PATH, type User } from "./users";
 
 const PATH = "/api/v2/tailnet/-/keys";
 const DAY = 24 * 60 * 60;
@@ -37,6 +38,8 @@ export function Keys({ user }: { user: SessionUser }) {
   const { may, remove } = useServer();
   const [everyone, setEveryone] = useState(false);
   const { data, problem, reload } = useLoaded<{ keys: Key[] }>(everyone ? `${PATH}?all=true` : PATH);
+  // Keys name their users by number only.
+  const users = useLoaded<{ users: User[] }>(USERS_PATH).data?.users ?? [];
   const [asking, setAsking] = useState<"auth" | "api" | null>(null);
   const [revoking, setRevoking] = useState<Key | null>(null);
   const [made, setMade] = useState<Made | null>(null);
@@ -48,6 +51,7 @@ export function Keys({ user }: { user: SessionUser }) {
       loading={!data && !problem}
       none={none}
       user={user}
+      users={users}
       onRevoke={may(type === "auth" ? "write-keys" : "write-tokens") ? setRevoking : null}
     />
   );
@@ -163,10 +167,11 @@ interface KeyTableProps {
   loading: boolean;
   none: string;
   user: SessionUser;
+  users: User[];
   onRevoke: ((key: Key) => void) | null;
 }
 
-function KeyTable({ keys, loading, none, user, onRevoke }: KeyTableProps) {
+function KeyTable({ keys, loading, none, user, users, onRevoke }: KeyTableProps) {
   if (keys.length === 0) {
     return <p>{loading ? "Loading…" : none}</p>;
   }
@@ -193,7 +198,7 @@ function KeyTable({ keys, loading, none, user, onRevoke }: KeyTableProps) {
                 <p className="quiet">{key.id}</p>
                 <KeyBadges item={key} />
               </td>
-              <td>{owner(key, user)}</td>
+              <td>{owner(key, user, users)}</td>
               <td>{day(key.created)}</td>
               <td>{key.expires ? day(key.expires) : "Never"}</td>
               <td>
@@ -211,11 +216,14 @@ function KeyTable({ keys, loading, none, user, onRevoke }: KeyTableProps) {
   );
 }
 
-function owner(key: Key, user: SessionUser): ReactNode {
+function owner(key: Key, user: SessionUser, users: User[]): string {
   if (key.userId === undefined) {
     return "None";
   }
-  return key.userId === String(user.id) ? "You" : `User ${key.userId}`;
+  if (key.userId === String(user.id)) {
+    return "You";
+  }
+  return users.find(({ id }) => id === key.userId)?.loginName ?? `User ${key.userId}`;
 }
 
 function KeyBadges({ item }: { item: Key }) {

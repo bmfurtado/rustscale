@@ -466,3 +466,17 @@ section > .scroll {
   width: 1px;
   height: 1px;
 }
+
+fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.check.choice {
+  align-items: baseline;
+}
+
+.block {
+  display: block;
+}
