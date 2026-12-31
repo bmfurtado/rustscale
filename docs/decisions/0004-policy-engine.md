@@ -58,6 +58,14 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   operator with rules that silently do nothing. `autoApprovers` is the
   exception: it is validated and stored but approves nothing until nodes
   can advertise routes (#19), which cannot widen access.
+- **Field names are taken in any letter case.** `ACLs` and `TagOwners`
+  mean `acls` and `tagOwners`, as on Tailscale, whose Terraform provider
+  is tested with such files, and on Headscale. An ACL's `users` and
+  `ports` and a test's `user` and `allow`, the older names of `src`,
+  `dst`, `src` and `accept`, are taken too, as on Tailscale. One field
+  given under two names is refused, since which of them counts would be a
+  guess about who has access. Names of groups, tags, hosts and
+  capabilities are the policy's own and stay as written.
 - **Node attributes go to the client as written, except those that
   cannot work here.** (Accepted by the maintainer, 2026-12-30.) An
   attribute in `nodeAttrs` is a name the client interprets, such as

@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::compile::{PolicyNode, Tailnet};
 use crate::ipset::IpSet;
-use crate::model::{Alias, AutoGroup, Policy, PolicyError, array, invalid, string, syntax};
+use crate::model::{Alias, AutoGroup, Policy, PolicyError, array, fields, invalid, string, syntax};
 
 /// The longest a `checkPeriod` may be.
 const CHECK_PERIOD_MAX: Duration = Duration::from_secs(168 * 60 * 60);
@@ -79,7 +79,7 @@ fn localpart_domain(user: &str) -> Option<&str> {
 }
 
 pub(crate) fn parse_ssh(value: &Value) -> Result<Ssh, PolicyError> {
-    let Value::Object(fields) = value else {
+    let Value::Object(entry) = value else {
         return syntax("an ssh entry must be an object");
     };
 
@@ -89,8 +89,8 @@ pub(crate) fn parse_ssh(value: &Value) -> Result<Ssh, PolicyError> {
     let mut users = Vec::new();
     let mut check_period = None;
     let mut accept_env = Vec::new();
-    for (key, value) in fields {
-        match key.as_str() {
+    for (name, (key, value)) in fields(entry, "an ssh entry", &[])? {
+        match name.as_str() {
             "action" => {
                 action = match string(value, "ssh action")?.trim() {
                     "" => None,
@@ -117,7 +117,7 @@ pub(crate) fn parse_ssh(value: &Value) -> Result<Ssh, PolicyError> {
                     users.push(string(user, "an ssh users entry")?.trim().to_owned());
                 }
             }
-            "checkPeriod" => {
+            "checkperiod" => {
                 check_period = match value {
                     Value::Null => None,
                     value => Some(match string(value, "ssh checkPeriod")? {
@@ -126,12 +126,12 @@ pub(crate) fn parse_ssh(value: &Value) -> Result<Ssh, PolicyError> {
                     }),
                 }
             }
-            "acceptEnv" => {
+            "acceptenv" => {
                 for name in array(value, "ssh acceptEnv")? {
                     accept_env.push(string(name, "an ssh acceptEnv entry")?.to_owned());
                 }
             }
-            other => return invalid(format!("json: unknown field {other:?}")),
+            _ => return invalid(format!("json: unknown field {key:?}")),
         }
     }
 

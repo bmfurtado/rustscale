@@ -216,15 +216,14 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
 }
 
 /// The acceptance tests of Tailscale's Terraform provider, unmodified,
-/// for its data sources of the policy file and the devices, and for its
-/// resource of a device's tags, whose tests first set a policy file
-/// that defines them. Each also compares with an older release of the
-/// provider. Its tests of the policy file as a resource write field
-/// names in other letter cases, which the policy engine refuses, and
-/// the others need more of the API than this server has.
+/// for the policy file as a resource and as a data source, for its data
+/// source of the devices, and for its resource of a device's tags, whose
+/// tests first set a policy file that defines them. Most also compare
+/// with an older release of the provider. The others need more of the
+/// API than this server has.
 #[test]
 #[ignore = "needs docker and go; run in the integration CI job"]
-fn tailscales_terraform_provider_reads_the_policy_file_and_tags_devices() {
+fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
     require_docker!();
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
@@ -249,6 +248,8 @@ fn tailscales_terraform_provider_reads_the_policy_file_and_tags_devices() {
         &token,
         name,
         &[
+            "TestAccACL",
+            "TestAccACL_resetOnDestroy",
             "TestAccTailscaleACL",
             "TestAccTailscaleACL_UpgradeToPluginFramework",
             "TestAccTailscaleDevices",

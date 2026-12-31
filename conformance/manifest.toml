@@ -597,6 +597,19 @@ tests = [
 ]
 
 [[feature]]
+id = "policy.field-names"
+area = "policy"
+source = "tailscale-api"
+description = "Policy fields are taken in any letter case (`ACLs`, `TagOwners`), and `users`, `ports`, `user` and `allow` as the older names of `src`, `dst` and `accept`; a field given under two names is refused"
+status = "implemented"
+tests = [
+    "rustscale-policy::field_names_are_taken_in_any_letter_case",
+    "rustscale-policy::the_older_field_names_of_acls_and_tests_are_taken",
+    "rustscale-policy::a_field_given_under_two_names_is_refused",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
+]
+
+[[feature]]
 id = "policy.node-attrs"
 area = "policy"
 source = "headscale"
@@ -1240,17 +1253,17 @@ tests = [
     "rustscale-server::a_policy_file_set_through_the_api_is_in_force",
     "rustscale-server::a_policy_file_or_its_tests_are_validated_without_being_stored",
     "rustscale-server::the_policy_file_is_served_as_tailscales_schema_has_it",
-    "rustscale-server::tailscales_terraform_provider_reads_the_policy_file_and_tags_devices",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
 ]
 
 [[feature]]
 id = "api.terraform-provider"
 area = "api-v2"
 source = "tailscale-api"
-description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_device_tags` resource; those of the `tailscale_acl` resource write policy fields in letter cases the policy engine refuses, and the rest need endpoints not served or a person's API key"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl` and `tailscale_device_tags` resources; the rest need endpoints not served or a person's API key"
 status = "partial"
 tests = [
-    "rustscale-server::tailscales_terraform_provider_reads_the_policy_file_and_tags_devices",
+    "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
 ]
 
 [[feature]]
