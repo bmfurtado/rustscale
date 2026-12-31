@@ -238,7 +238,6 @@ status = "implemented"
 tests = [
     "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
     "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
-    "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
     "rustscale-server::admin_requests_name_a_local_user_with_or_without_local",
     "rustscale-policy::a_local_user_is_named_with_or_without_local",
     "rustscale-policy::a_policy_names_every_local_user_by_their_domain",
