@@ -1,6 +1,10 @@
 //! Whether a credential may exist is decided when it is stored.
 
+use std::pin::pin;
+use std::task::Poll;
+
 use rustscale_plugin_api::{NewAuthKey, NewOAuthClient};
+use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::{ApiToken, OAuthClientId, PersonalToken};
 
 use super::*;
@@ -74,8 +78,53 @@ async fn a_role_taken_away_meanwhile_creates_no_credentials() {
     }
 }
 
-/// Nor does it remove one: revoking asks for the role in the transaction
-/// that revokes.
+/// The role is judged in the transaction that stores the token. The
+/// request is held up at each point where it waits, long enough for a
+/// demotion to go through, and no token outlives the role.
+#[tokio::test]
+async fn a_role_taken_away_at_any_point_leaves_no_token() {
+    let (mut demoted_first, mut demoted_after) = (false, false);
+    for polls in 0.. {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::in_memory().unwrap());
+        let (net, alice) = with_alice(&store).await;
+        let mut creation = pin!(net.create_personal_token(Actor::User(alice), token(alice)));
+        let mut left = polls;
+        let finished = std::future::poll_fn(|cx| {
+            if left == 0 {
+                return Poll::Ready(false);
+            }
+            left -= 1;
+            creation.as_mut().poll(cx).map(|_| true)
+        })
+        .await;
+        if finished {
+            break;
+        }
+        // Goes through now unless the creation holds the store; then it
+        // waits for that to end.
+        let mut demotion = tokio::spawn({
+            let net = net.clone();
+            async move { net.set_user_role(alice, Role::Auditor).await }
+        });
+        let now = tokio::time::timeout(Duration::from_millis(50), &mut demotion).await;
+        let created = creation.await;
+        match now {
+            Ok(done) => {
+                done.unwrap().unwrap();
+                demoted_first |= matches!(created, Err(CoreError::NotAllowed));
+            }
+            Err(_) => {
+                demotion.await.unwrap().unwrap();
+                demoted_after |= created.is_ok();
+            }
+        }
+        let left = store.list_personal_tokens().await.unwrap();
+        assert_eq!(left, [], "held up after {polls} polls: {created:?}");
+    }
+    assert!(demoted_first && demoted_after, "one order never happened");
+}
+
+/// Nor is one removed for someone whose role was taken away meanwhile.
 #[tokio::test]
 async fn a_role_taken_away_meanwhile_revokes_no_credentials() {
     for store in both_stores() {
