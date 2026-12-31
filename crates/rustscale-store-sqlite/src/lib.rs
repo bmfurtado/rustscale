@@ -28,8 +28,8 @@ use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, PluginError, PluginResult, SshCheckProof,
-    Store, Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, PluginError, PluginResult,
+    SshCheckProof, Store, Transaction, WebSession, WebSessionId, async_trait,
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
@@ -282,6 +282,45 @@ fn count_up(conn: &Connection, name: &str) -> PluginResult<u64> {
         )
         .map_err(backend)?;
     Ok(value as u64)
+}
+
+/// The console sessions `filter` selects.
+fn web_sessions<P: rusqlite::Params>(
+    conn: &Connection,
+    filter: &str,
+    params: P,
+) -> PluginResult<Vec<WebSession>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT id, user_id, token_hash, created_at, expires_at, last_seen
+             FROM web_sessions {filter}"
+        ))
+        .map_err(backend)?;
+    let rows = stmt
+        .query_map(params, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(backend)?;
+    let mut sessions = Vec::new();
+    for row in rows {
+        let (id, user, token_hash, created_at, expires_at, last_seen) = row.map_err(backend)?;
+        sessions.push(WebSession {
+            id: WebSessionId(id as u64),
+            user: UserId(user as u64),
+            token_hash: key32("session token hash", token_hash)?,
+            created_at: from_nanos(created_at),
+            expires_at: from_nanos(expires_at),
+            last_seen: from_nanos(last_seen),
+        });
+    }
+    Ok(sessions)
 }
 
 fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
@@ -795,6 +834,15 @@ impl Store for SqliteStore {
 
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()> {
         self.with(move |conn| {
+            // First, so that whatever happens next no session outlives
+            // the role it was opened under.
+            if !role.opens_console() {
+                conn.execute(
+                    "DELETE FROM web_sessions WHERE user_id = ?1",
+                    params![id.0 as i64],
+                )
+                .map_err(backend)?;
+            }
             let changed = conn
                 .execute(
                     "UPDATE users SET role = ?2 WHERE id = ?1",
@@ -1410,6 +1458,90 @@ impl Store for SqliteStore {
         self.with(move |conn| {
             conn.execute(
                 "DELETE FROM ssh_check_proofs WHERE proved_at < ?1",
+                [to_nanos(at)?],
+            )
+            .map(|deleted| deleted as u64)
+            .map_err(backend)
+        })
+        .await
+    }
+
+    async fn create_web_session(&self, new: NewWebSession) -> PluginResult<WebSession> {
+        self.with(move |conn| {
+            let created = to_nanos(new.created_at)?;
+            let inserted = conn.execute(
+                "INSERT INTO web_sessions (user_id, token_hash, created_at, expires_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?3)",
+                params![
+                    new.user.0 as i64,
+                    new.token_hash.as_slice(),
+                    created,
+                    to_nanos(new.expires_at)?,
+                ],
+            );
+            match inserted {
+                Ok(_) => Ok(WebSession {
+                    id: WebSessionId(conn.last_insert_rowid() as u64),
+                    user: new.user,
+                    token_hash: new.token_hash,
+                    created_at: from_nanos(created),
+                    expires_at: new.expires_at,
+                    last_seen: from_nanos(created),
+                }),
+                Err(e) if is_foreign_key_violation(&e) => {
+                    Err(PluginError::NotFound(format!("user {}", new.user.0)))
+                }
+                Err(e) if is_unique_violation(&e) => {
+                    Err(PluginError::Conflict("session token in use".into()))
+                }
+                Err(e) => Err(backend(e)),
+            }
+        })
+        .await
+    }
+
+    async fn web_session_by_token_hash(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> PluginResult<Option<WebSession>> {
+        let token_hash = *token_hash;
+        self.with(move |conn| {
+            let mut found = web_sessions(conn, "WHERE token_hash = ?1", [token_hash.as_slice()])?;
+            Ok(found.pop())
+        })
+        .await
+    }
+
+    async fn list_web_sessions(&self) -> PluginResult<Vec<WebSession>> {
+        self.with(|conn| web_sessions(conn, "ORDER BY id", []))
+            .await
+    }
+
+    async fn touch_web_session(&self, id: WebSessionId, at: SystemTime) -> PluginResult<bool> {
+        self.with(move |conn| {
+            conn.execute(
+                "UPDATE web_sessions SET last_seen = ?2 WHERE id = ?1",
+                params![id.0 as i64, to_nanos(at)?],
+            )
+            .map(|touched| touched > 0)
+            .map_err(backend)
+        })
+        .await
+    }
+
+    async fn delete_web_session(&self, id: WebSessionId) -> PluginResult<bool> {
+        self.with(move |conn| {
+            conn.execute("DELETE FROM web_sessions WHERE id = ?1", [id.0 as i64])
+                .map(|deleted| deleted > 0)
+                .map_err(backend)
+        })
+        .await
+    }
+
+    async fn delete_web_sessions_expiring_by(&self, at: SystemTime) -> PluginResult<u64> {
+        self.with(move |conn| {
+            conn.execute(
+                "DELETE FROM web_sessions WHERE expires_at <= ?1",
                 [to_nanos(at)?],
             )
             .map(|deleted| deleted as u64)

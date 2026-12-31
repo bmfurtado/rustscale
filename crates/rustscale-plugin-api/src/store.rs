@@ -94,6 +94,37 @@ pub struct SshCheckProof {
     pub for_every_device: Option<SystemTime>,
 }
 
+/// Names a console session where sessions are listed and revoked. It is
+/// not a secret: holding it opens nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WebSessionId(pub u64);
+
+/// Fields needed to create a console session; the store assigns the id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWebSession {
+    pub user: UserId,
+    /// SHA-256 of the token the person's browser holds. The token itself
+    /// is never stored, so reading the store opens no session.
+    pub token_hash: [u8; 32],
+    pub created_at: SystemTime,
+    pub expires_at: SystemTime,
+}
+
+/// That a person signed in to the admin console in a browser, and until
+/// when that browser acts as them. What they may do is not kept here: it
+/// is their role at the moment of each request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSession {
+    pub id: WebSessionId,
+    pub user: UserId,
+    pub token_hash: [u8; 32],
+    pub created_at: SystemTime,
+    pub expires_at: SystemTime,
+    /// When the session was last used, as last noted by
+    /// [`Store::touch_web_session`]; when it was created, until then.
+    pub last_seen: SystemTime,
+}
+
 /// Persistent tailnet state. Implementations: in-memory (tests) and SQLite.
 /// The core is the only caller; front ends go through the core.
 ///
@@ -143,6 +174,11 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// Give a user a role. A new user is a [`Role::Member`], and a login
     /// never changes the role. Fails with
     /// [`crate::PluginError::NotFound`] if there is no such user.
+    ///
+    /// A role that does not open the admin console
+    /// ([`Role::opens_console`]) ends the user's console sessions with
+    /// the same change, so that a role given back later does not bring
+    /// an old browser back.
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()>;
     /// Give a local user another name. Fails with
     /// [`crate::PluginError::NotFound`] if there is no such user, with
@@ -157,7 +193,8 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn set_user_profile(&self, id: UserId, profile: LocalProfile) -> PluginResult<User>;
     /// Returns whether a user was deleted. Fails with
     /// [`crate::PluginError::Conflict`] while a node or a pre-auth key
-    /// belongs to the user, or a pre-auth key was created by them.
+    /// belongs to the user, or a pre-auth key was created by them. The
+    /// user's console sessions go with them.
     async fn delete_user(&self, id: UserId) -> PluginResult<bool>;
 
     /// Fails with [`crate::PluginError::Conflict`] if another node has
@@ -251,6 +288,26 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn ssh_check_proofs(&self, source: NodeId) -> PluginResult<Vec<SshCheckProof>>;
     /// Delete the proofs given before `at`, and say how many went.
     async fn delete_ssh_check_proofs_before(&self, at: SystemTime) -> PluginResult<u64>;
+
+    /// Keep a new console session. Fails with
+    /// [`crate::PluginError::NotFound`] if there is no such user, and
+    /// with [`crate::PluginError::Conflict`] if a session has the token.
+    async fn create_web_session(&self, session: NewWebSession) -> PluginResult<WebSession>;
+    /// The session whose token hashes to `token_hash`, expired or not.
+    async fn web_session_by_token_hash(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> PluginResult<Option<WebSession>>;
+    /// Every session, oldest first.
+    async fn list_web_sessions(&self) -> PluginResult<Vec<WebSession>>;
+    /// Note that a session was used at `at`. Returns whether there is
+    /// such a session.
+    async fn touch_web_session(&self, id: WebSessionId, at: SystemTime) -> PluginResult<bool>;
+    /// Returns whether a session was deleted.
+    async fn delete_web_session(&self, id: WebSessionId) -> PluginResult<bool>;
+    /// Delete the sessions that expire at `at` or earlier, and say how
+    /// many went.
+    async fn delete_web_sessions_expiring_by(&self, at: SystemTime) -> PluginResult<u64>;
 
     /// The tailnet generation: a counter that only goes up, 0 in a new
     /// store. Whoever makes a change that clients can see bumps it as

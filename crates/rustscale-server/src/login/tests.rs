@@ -29,11 +29,16 @@ use crate::{AppState, router};
 /// Like a real one it finishes a login once, and only for the browser
 /// that holds the secret.
 #[derive(Debug, Default)]
-struct StubProvider {
+pub(crate) struct StubProvider {
     logins: Mutex<HashMap<String, (RegistrationId, String)>>,
-    deny: Option<String>,
+    /// How many logins were started, which names the next one.
+    started: std::sync::atomic::AtomicU8,
+    pub(crate) deny: Option<String>,
     /// When the provider says the login runs out.
-    key_expiry: Option<std::time::SystemTime>,
+    pub(crate) key_expiry: Option<std::time::SystemTime>,
+    /// The role the provider gives each person it has a word on, by the
+    /// name it signs them in as.
+    pub(crate) roles: HashMap<&'static str, rustscale_types::Role>,
 }
 
 #[async_trait]
@@ -49,7 +54,12 @@ impl InteractiveAuth for StubProvider {
         purpose: LoginPurpose,
     ) -> PluginResult<LoginStart> {
         let mut logins = self.logins.lock().unwrap();
-        let n = logins.len() as u8 + 1;
+        // One login per registration, as the trait asks.
+        logins.retain(|_, (started_for, _)| started_for != registration);
+        let n = self
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         let state = format!("{n:02x}").repeat(32);
         let browser_secret = format!("{:02x}", n + 100).repeat(32);
         logins.insert(
@@ -99,18 +109,18 @@ impl InteractiveAuth for StubProvider {
                     profile_pic_url: None,
                 },
                 key_expiry: self.key_expiry,
-                role: None,
+                role: self.roles.get(who).copied(),
             },
         })
     }
 }
 
-struct Site {
-    app: Router,
-    state: AppState,
+pub(crate) struct Site {
+    pub(crate) app: Router,
+    pub(crate) state: AppState,
 }
 
-fn site(server_url: &str, provider: Option<StubProvider>) -> Site {
+pub(crate) fn site(server_url: &str, provider: Option<StubProvider>) -> Site {
     let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));
     plugins.policy = Some(Arc::new(rustscale_policy::AclPolicyEngine::with_default(
         rustscale_policy::DefaultPolicy::AllowAll,
@@ -127,19 +137,19 @@ fn site(server_url: &str, provider: Option<StubProvider>) -> Site {
     }
 }
 
-struct Page {
-    status: StatusCode,
-    headers: header::HeaderMap,
-    body: String,
+pub(crate) struct Page {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: header::HeaderMap,
+    pub(crate) body: String,
 }
 
 impl Page {
-    fn location(&self) -> &str {
+    pub(crate) fn location(&self) -> &str {
         self.headers[header::LOCATION].to_str().unwrap()
     }
 
     /// The `Set-Cookie` lines that set (rather than clear) a cookie.
-    fn new_cookies(&self) -> Vec<&str> {
+    pub(crate) fn new_cookies(&self) -> Vec<&str> {
         self.headers
             .get_all(header::SET_COOKIE)
             .iter()
@@ -149,7 +159,7 @@ impl Page {
     }
 
     /// The one cookie this response set, as a browser would send it back.
-    fn cookie(&self) -> String {
+    pub(crate) fn cookie(&self) -> String {
         let cookies = self.new_cookies();
         assert_eq!(cookies.len(), 1, "{cookies:?}");
         cookies[0].split(';').next().unwrap().to_owned()
@@ -162,7 +172,13 @@ impl Page {
 }
 
 impl Site {
-    async fn send(&self, method: &str, path: &str, cookie: &str, form: Option<&str>) -> Page {
+    pub(crate) async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        form: Option<&str>,
+    ) -> Page {
         let mut req = Request::builder().method(method).uri(path);
         if !cookie.is_empty() {
             req = req.header(header::COOKIE, cookie);
@@ -191,7 +207,7 @@ impl Site {
         }
     }
 
-    async fn get(&self, path: &str, cookie: &str) -> Page {
+    pub(crate) async fn get(&self, path: &str, cookie: &str) -> Page {
         self.send("GET", path, cookie, None).await
     }
 

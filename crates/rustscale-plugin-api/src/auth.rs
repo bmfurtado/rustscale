@@ -184,8 +184,9 @@ impl fmt::Debug for LoginCallback {
 /// What a login is for, which says how fresh it has to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginPurpose {
-    /// A device joins. Who the person is matters; a session the
-    /// provider already has with their browser will do.
+    /// A device joins, or a person signs in to the admin console. Who
+    /// the person is matters; a session the provider already has with
+    /// their browser will do.
     Join,
     /// The person shows that they are there now, as an SSH `check` rule
     /// asks. The provider is to have them sign in again, and a login
@@ -221,6 +222,11 @@ pub trait InteractiveAuth: Send + Sync + fmt::Debug {
     fn name(&self) -> &'static str;
 
     /// Start a login for `registration`, which is for `purpose`.
+    ///
+    /// There is one login per registration: starting again for the same
+    /// one ends the login started before, whose callback is then
+    /// `Denied`. Callers rely on it to bound how many logins they keep
+    /// in progress.
     async fn begin(
         &self,
         ctx: &Ctx,
