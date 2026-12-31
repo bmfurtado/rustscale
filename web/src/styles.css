@@ -9,6 +9,9 @@
   --accent-text: #ffffff;
   --problem-bg: #fdecec;
   --problem-text: #8f1d1d;
+  --danger: #b3261e;
+  --attention: #8a4b00;
+  --on: #1a8a4a;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: 15px;
   line-height: 1.5;
@@ -25,6 +28,9 @@
     --accent-text: #0c1320;
     --problem-bg: #3a1717;
     --problem-text: #ffc9c9;
+    --danger: #ff9a92;
+    --attention: #f2b866;
+    --on: #4cc77f;
   }
 }
 
@@ -80,13 +86,6 @@ button,
 button:hover,
 .button:hover {
   border-color: var(--quiet);
-}
-
-.button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-text);
-  font-weight: 600;
 }
 
 :focus-visible {
@@ -213,4 +212,202 @@ button:hover,
   .facts dd {
     margin-bottom: 0.75rem;
   }
+}
+
+section {
+  margin-top: 2rem;
+}
+
+.primary,
+.button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.problem.inset,
+.callout {
+  margin: 0 0 1rem;
+  padding: 0.6rem 0.9rem;
+  border-radius: 6px;
+}
+
+.callout {
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+/* In sight wherever on the page the button was. */
+.notice {
+  position: sticky;
+  top: 1rem;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+}
+
+.buttons.start {
+  justify-content: flex-start;
+}
+
+input[type="text"],
+input[type="search"] {
+  font: inherit;
+  width: 100%;
+  padding: 0.4rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.bar input {
+  max-width: 28rem;
+  background: var(--surface);
+}
+
+.bar .quiet {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.scroll {
+  overflow-x: auto;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 0.7rem 1rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+th {
+  color: var(--quiet);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+tbody tr {
+  border-top: 1px solid var(--line);
+}
+
+.name {
+  font-weight: 600;
+}
+
+.address {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.badge {
+  display: inline-block;
+  margin: 0.25rem 0.35rem 0 0;
+  padding: 0 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--quiet);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.badge.attention {
+  color: var(--attention);
+  border-color: currentColor;
+}
+
+.badges {
+  margin: -0.5rem 0 1rem;
+}
+
+.state {
+  color: var(--quiet);
+  font-size: 0.95rem;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.state::before {
+  content: "";
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  margin-right: 0.4rem;
+  border: 1px solid var(--quiet);
+  border-radius: 50%;
+}
+
+.state.on::before {
+  background: var(--on);
+  border-color: var(--on);
+}
+
+.routes {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.routes li {
+  margin-bottom: 0.35rem;
+}
+
+.routes code {
+  font-size: 0.95rem;
+}
+
+dialog {
+  width: min(30rem, calc(100vw - 2rem));
+  padding: 1.5rem;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+label {
+  display: block;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
 }

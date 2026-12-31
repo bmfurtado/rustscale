@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
-use rustscale_core::{Approval, CoreError};
+use rustscale_core::{Approval, ClientUpdate, CoreError};
 use rustscale_plugin_api::{LocalProfile, PluginError, RegistrationId};
 use rustscale_types::{Actor, AuthKeyId, IpNet, NodeId, Role};
 use serde::de::DeserializeOwned;
@@ -1280,36 +1280,15 @@ async fn approve_routes(
     )))
 }
 
-/// Ask a node to update its Tailscale client. Answers with the node
-/// once its client has started the update, which goes on after that.
-async fn update_client(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<u64>,
-) -> ApiResult<Node> {
-    use rustscale_core::ClientUpdate;
-    let tailnet = &state.tailnet;
-    let no_such_node = || ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}"));
-    let outcome = tailnet
-        .update_client(NodeId(id))
-        .await
-        .map_err(core_error)?;
-    let outcome = outcome.ok_or_else(no_such_node)?;
-    let node = tailnet.plugins().store.get_node(NodeId(id)).await?;
-    let node = node.ok_or_else(no_such_node)?;
-    let named = format!("node {id} ({})", node.hostname);
-    let (status, why) = match outcome {
-        ClientUpdate::Started => {
-            let owner = user_names(&state).await?(node.user);
-            let serving = tailnet.serving_routes().await.map_err(core_error)?;
-            let without_ipv4 = tailnet.nodes_without_ipv4().await.map_err(core_error)?;
-            return Ok(Json(node_view(
-                &state,
-                &serving,
-                &without_ipv4,
-                node,
-                owner,
-            )));
-        }
+/// Why `node`'s client did not start to update, with the status to
+/// answer: `None` if it did.
+pub(crate) fn update_refusal(
+    node: &rustscale_types::Node,
+    outcome: ClientUpdate,
+) -> Option<(StatusCode, String)> {
+    let named = format!("node {} ({})", node.id.0, node.hostname);
+    Some(match outcome {
+        ClientUpdate::Started => return None,
         ClientUpdate::NotConnected => (
             StatusCode::CONFLICT,
             format!("{named} is not connected, so it cannot be asked to update"),
@@ -1337,6 +1316,35 @@ async fn update_client(
             StatusCode::GATEWAY_TIMEOUT,
             format!("{named} did not answer the request to update in time"),
         ),
+    })
+}
+
+/// Ask a node to update its Tailscale client. Answers with the node
+/// once its client has started the update, which goes on after that.
+async fn update_client(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+) -> ApiResult<Node> {
+    let tailnet = &state.tailnet;
+    let no_such_node = || ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}"));
+    let outcome = tailnet
+        .update_client(NodeId(id))
+        .await
+        .map_err(core_error)?;
+    let outcome = outcome.ok_or_else(no_such_node)?;
+    let node = tailnet.plugins().store.get_node(NodeId(id)).await?;
+    let node = node.ok_or_else(no_such_node)?;
+    let Some((status, why)) = update_refusal(&node, outcome) else {
+        let owner = user_names(&state).await?(node.user);
+        let serving = tailnet.serving_routes().await.map_err(core_error)?;
+        let without_ipv4 = tailnet.nodes_without_ipv4().await.map_err(core_error)?;
+        return Ok(Json(node_view(
+            &state,
+            &serving,
+            &without_ipv4,
+            node,
+            owner,
+        )));
     };
     Err(ApiError(status, why))
 }

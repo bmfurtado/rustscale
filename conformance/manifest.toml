@@ -1435,10 +1435,24 @@ tests = [
 ]
 
 [[feature]]
+id = "ext.web-ui.machines"
+area = "web-ui"
+source = "rustscale"
+description = "Machines in the admin console: list and search them, and approve, rename, tag, expire, update and remove them and enable their routes, each as the person's role allows"
+status = "implemented"
+tests = [
+    "rustscale-server::an_administrator_manages_machines_in_a_browser",
+    "rustscale-server::the_console_calls_the_api_as_the_person_signed_in",
+    "rustscale-server::a_request_with_an_access_token_stands_or_falls_by_it",
+    "rustscale-server::the_console_and_the_api_are_turned_off_apart_from_each_other",
+    "rustscale-server::a_client_is_asked_to_update_by_those_who_manage_devices",
+]
+
+[[feature]]
 id = "ext.web-ui"
 area = "web-ui"
 source = "rustscale"
-description = "Web admin UI: machines, users, keys, access controls, DNS and settings pages"
+description = "Web admin UI: users, keys, access controls, DNS and settings pages"
 status = "planned"
 
 [[feature]]

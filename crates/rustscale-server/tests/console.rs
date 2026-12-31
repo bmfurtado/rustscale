@@ -1,5 +1,6 @@
-//! The admin console in a real browser: Chromium, driven by
-//! `web/e2e/console.mjs`, against the `rustscale` binary serving HTTPS.
+//! The admin console in a real browser: Chromium, driven by the scripts
+//! in `web/e2e`, against the `rustscale` binary serving HTTPS. What is
+//! done to a machine there is checked on official Tailscale clients.
 //!
 //! It needs the console built into the binary (`npm ci && npm run build`
 //! in `web/` before `cargo build`), Node, and Playwright's Chromium.
@@ -11,8 +12,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
-use rustscale_harness::RustscaleProcess;
+use rustscale_harness::{EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, require_docker};
+use serde_json::json;
 
 fn web_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web")
@@ -46,6 +49,47 @@ macro_rules! require {
     };
 }
 
+/// A new one-time link that signs `user` in.
+fn link(server: &RustscaleProcess, user: &str) -> String {
+    let link = server.admin(&["web", "login", "--user", user]).unwrap();
+    link["url"].as_str().unwrap().to_owned()
+}
+
+/// Run `web/e2e/<script>` in the browser, signing in as `user` with
+/// `link`. Returns why it cannot run here, if it cannot, and panics if
+/// the browser did not see what it should.
+fn drive(
+    server: &RustscaleProcess,
+    script: &str,
+    user: &str,
+    link: &str,
+    env: (&str, &str),
+) -> Option<String> {
+    // `CONSOLE_CHROMIUM`, if set, reaches the script as it is.
+    let out = Command::new("node")
+        .arg(web_dir().join("e2e").join(script))
+        .env("CONSOLE_URL", server.login_server())
+        .env("CONSOLE_LINK", link)
+        .env("CONSOLE_LOGIN", user)
+        .env(env.0, env.1)
+        .output()
+        .expect("running node");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if said.contains("Executable doesn't exist") {
+        return Some(format!("Playwright's Chromium is missing:\n{said}"));
+    }
+    assert!(
+        out.status.success(),
+        "the browser did not see what it should:\n{said}\nServer log:\n{}",
+        server.logs()
+    );
+    None
+}
+
 #[test]
 #[ignore = "needs node and a browser; run in the integration CI job"]
 fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
@@ -60,43 +104,122 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
     server
         .admin(&["users", "set-role", "erin", "network-admin"])
         .unwrap();
-    let link = server.admin(&["web", "login", "--user", "erin"]).unwrap();
-    let link = link["url"].as_str().unwrap().to_owned();
+    let first = link(&server, "erin");
     let sessions = || {
         let listed = server.admin(&["web", "sessions", "list"]).unwrap();
         listed.as_array().cloned().unwrap_or_default()
     };
     assert!(sessions().is_empty());
 
-    let mut script = Command::new("node");
-    // `CONSOLE_CHROMIUM`, if set, reaches the script as it is.
-    script
-        .arg(web_dir().join("e2e/console.mjs"))
-        .env("CONSOLE_URL", &base)
-        .env("CONSOLE_LINK", &link)
-        .env("CONSOLE_LOGIN", "erin")
-        .env("CONSOLE_ROLE", "Network admin");
-    let out = script.output().expect("running node");
-    let said = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if said.contains("Executable doesn't exist") {
-        require!(Some(format!("Playwright's Chromium is missing:\n{said}")));
-    }
-    assert!(
-        out.status.success(),
-        "the browser did not see what it should:\n{said}\nServer log:\n{}",
-        server.logs()
-    );
+    let role = ("CONSOLE_ROLE", "Network admin");
+    require!(drive(&server, "console.mjs", "erin", &first, role));
     // The browser signed out: the server holds no session of erin's, so
     // the click reached it and was let through.
     assert!(sessions().is_empty(), "{:?}", sessions());
     // And it had signed in: the link is spent.
-    let spent = server.admin(&["web", "login", "--user", "erin"]).unwrap();
-    assert_ne!(spent["url"].as_str().unwrap(), link);
+    assert_ne!(link(&server, "erin"), first);
     let log = server.logs();
     assert!(log.contains("signed in to the console"), "{log}");
     assert!(log.contains("signed out of the console"), "{log}");
+}
+
+/// An administrator does everything the console offers to machines in
+/// the browser, and the machines' own clients see each of it.
+#[test]
+#[ignore = "needs docker, node and a browser; run in the integration CI job"]
+fn an_administrator_manages_machines_in_a_browser() {
+    require!(missing());
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    for (name, role) in [("alice", "member"), ("erin", "admin"), ("ann", "auditor")] {
+        server.create_user(name).unwrap();
+        server.admin(&["users", "set-role", name, role]).unwrap();
+    }
+    server
+        .set_policy(
+            r#"{"tagOwners": {"tag:edge": []},
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#,
+        )
+        .unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let ca = server.ca_file().unwrap();
+    let gateway = TailscaleNode::start_trusting(&net, "gateway", ca).unwrap();
+    let joined = gateway.up(&server.login_server(), &key, Duration::from_secs(60));
+    let joined = joined.unwrap();
+    assert!(joined.success, "{}\n{}", joined.output, server.logs());
+    gateway.set(&["--advertise-routes=10.33.0.0/16"]).unwrap();
+    let approval = ["settings", "set", "--device-approval", "true"];
+    server.admin(&approval).unwrap();
+    let newcomer = TailscaleNode::start_trusting(&net, "newcomer", ca).unwrap();
+    let up = newcomer.up(&server.login_server(), &key, Duration::from_secs(15));
+    let up = up.unwrap();
+    assert!(!up.success, "{}", up.output);
+    assert_eq!(newcomer.backend_state().unwrap(), "NeedsMachineAuth");
+
+    // Someone who may only look is offered nothing that changes.
+    let look = ("CONSOLE_STEP", "look");
+    let ann = link(&server, "ann");
+    require!(drive(&server, "machines.mjs", "ann", &ann, look));
+    assert_eq!(newcomer.backend_state().unwrap(), "NeedsMachineAuth");
+
+    let manage = ("CONSOLE_STEP", "manage");
+    let erin = link(&server, "erin");
+    require!(drive(&server, "machines.mjs", "erin", &erin, manage));
+    newcomer
+        .wait_running(Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    // The newcomer's client sees its peer by the new name, with the
+    // route, and with a key that does not expire.
+    let peer = || {
+        let status = newcomer.status().unwrap();
+        let peers = status["Peer"].as_object().cloned().unwrap_or_default();
+        peers.into_values().next().unwrap_or_default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let peer = peer();
+        let name = peer["DNSName"].as_str().unwrap_or_default();
+        if name.starts_with("office-router.")
+            && peer["PrimaryRoutes"] == json!(["10.33.0.0/16"])
+            && peer["KeyExpiry"].is_null()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{peer}\n{}", server.logs());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let remove = ("CONSOLE_STEP", "remove");
+    let erin = link(&server, "erin");
+    require!(drive(&server, "machines.mjs", "erin", &erin, remove));
+    newcomer
+        .wait_for_peer_names(&[], Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let nodes = server.nodes().unwrap();
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
+    assert_eq!(nodes[0]["hostname"], "newcomer");
+
+    // Asked to update, the client runs Tailscale's own updater, which is
+    // kept from fetching anything.
+    newcomer.block_host("pkgs.tailscale.com").unwrap();
+    newcomer.set(&["--auto-update"]).unwrap();
+    let cut_off = ("CONSOLE_STEP", "cut-off");
+    let erin = link(&server, "erin");
+    require!(drive(&server, "machines.mjs", "erin", &erin, cut_off));
+    let log = newcomer.container().logs();
+    assert!(log.contains("c2n: POST /update"), "{log}");
+    newcomer
+        .wait_for_state("NeedsMachineAuth", Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(server.nodes().unwrap()[0]["tags"], json!(["tag:edge"]));
+
+    let expire = ("CONSOLE_STEP", "expire");
+    let erin = link(&server, "erin");
+    require!(drive(&server, "machines.mjs", "erin", &erin, expire));
+    newcomer
+        .wait_for_state("NeedsLogin", Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
 }

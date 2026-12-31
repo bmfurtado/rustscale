@@ -19,8 +19,23 @@ export interface SessionUser {
   role: Role;
 }
 
+/** What a role may let a person do, by the server's names. */
+export type Action =
+  | "read-keys"
+  | "write-keys"
+  | "read-devices"
+  | "write-devices"
+  | "read-routes"
+  | "write-routes"
+  | "read-policy"
+  | "write-policy"
+  | "read-settings"
+  | "write-settings";
+
 export interface Session {
   user: SessionUser;
+  /** What to offer the person. The server decides again each time. */
+  may: Action[];
   /** Sent back with every request that changes something. */
   csrf: string;
   /** When the session ends if nothing ends it sooner, in RFC 3339. */
@@ -76,4 +91,40 @@ export async function signOut(session: Session): Promise<void> {
   if (!response.ok && response.status !== 401) {
     throw await failure(response);
   }
+}
+
+/**
+ * Call the server as the signed-in person: a path of the API under
+ * `/api/v2`, or of the console's own `/admin/api`. Answers with what the
+ * server sent, or `null` where it sent nothing.
+ */
+export async function callServer(
+  session: Session,
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<unknown> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (method !== "GET") {
+    headers[CSRF_HEADER] = session.csrf;
+  }
+  if (body !== undefined) {
+    headers["content-type"] = "application/json";
+  }
+  const response = await fetch(path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    throw await failure(response);
+  }
+  const text = await response.text();
+  return text ? (JSON.parse(text) as unknown) : null;
+}
+
+export function describe(error: unknown): string {
+  // A request that got no answer fails with the browser's own words.
+  return error instanceof ApiError ? error.message : "The server could not be reached.";
 }
