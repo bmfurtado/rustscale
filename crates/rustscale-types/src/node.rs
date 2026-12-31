@@ -115,6 +115,14 @@ impl Role {
         )
     }
 
+    /// Whether holders may create auth keys, as on Tailscale.
+    pub const fn creates_auth_keys(self) -> bool {
+        matches!(
+            self,
+            Role::Owner | Role::Admin | Role::NetworkAdmin | Role::ItAdmin
+        )
+    }
+
     /// Whether holders may apply any tag the policy defines, without
     /// being one of its owners.
     pub const fn applies_any_tag(self) -> bool {

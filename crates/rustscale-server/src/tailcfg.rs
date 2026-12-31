@@ -43,10 +43,16 @@ pub struct RegisterRequest {
     pub ephemeral: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct RegisterAuth {
     pub auth_key: String,
+}
+
+impl std::fmt::Debug for RegisterAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegisterAuth(hidden)")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -603,6 +609,7 @@ mod tests {
             "NodeKeySignature": null
         }"#;
         let req: RegisterRequest = serde_json::from_str(json).unwrap();
+        assert!(!format!("{req:?}").contains("abc-def"));
         assert_eq!(req.auth.unwrap().auth_key, "rskey-auth-abc-def");
         assert_eq!(req.expiry, None);
         assert!(parse_key::<NodeKey>(&req.old_node_key).unwrap().is_none());

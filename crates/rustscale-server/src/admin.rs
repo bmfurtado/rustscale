@@ -841,55 +841,37 @@ async fn create_key(
             "a key without tags needs a user: name one with --user".into(),
         ));
     }
-    let mut tags = BTreeSet::new();
-    for tag in req.tags {
-        if !rustscale_core::is_tag(&tag) {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                format!("tag {tag:?} must look like tag:name"),
-            ));
-        }
-        tags.insert(tag);
-    }
+    let now = SystemTime::now();
     let expires_at = match req.expires_in_secs {
-        Some(secs) => Some(
-            SystemTime::now()
-                .checked_add(Duration::from_secs(secs))
-                .ok_or_else(|| {
-                    ApiError(
-                        StatusCode::BAD_REQUEST,
-                        "expiration too far in the future".into(),
-                    )
-                })?,
-        ),
+        Some(secs) => Some(now.checked_add(Duration::from_secs(secs)).ok_or_else(|| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "expiration too far in the future".into(),
+            )
+        })?),
         None => None,
     };
     let created_by = match &req.created_by {
         Some(login) => Actor::User(user_by_login(&state, login).await?.id),
         None => Actor::Admin,
     };
-    // A key with a tag the policy does not define, or one its creator
-    // may not apply, could never register a node, so it is refused here
-    // rather than at `tailscale up`.
-    if let Err(e) = state.tailnet.check_tags(created_by, &tags).await {
-        return Err(match e {
-            CoreError::Plugin(PluginError::Invalid(reason)) => {
-                ApiError(StatusCode::BAD_REQUEST, reason)
-            }
-            e => core_error(e),
-        });
-    }
     let opts = KeyOptions {
         reusable: req.reusable,
         ephemeral: req.ephemeral,
-        tags,
+        tags: req.tags.into_iter().collect(),
         expires_at,
         preapproved: req.preapproved,
     };
-    let store = &state.tailnet.plugins().store;
-    let (text, key) = rustscale_auth_preauth::create_key(&**store, user, created_by, opts).await?;
+    let (text, key) = rustscale_auth_preauth::make_key(user, created_by, opts, String::new(), now)?;
+    let key = state.tailnet.create_auth_key(Actor::Admin, None, key).await;
+    let key = key.map_err(|e| match e {
+        CoreError::Plugin(PluginError::Invalid(reason)) => {
+            ApiError(StatusCode::BAD_REQUEST, reason)
+        }
+        e => core_error(e),
+    })?;
     let name_of = user_names(&state).await?;
-    let clients = store.list_oauth_clients().await?;
+    let clients = state.tailnet.plugins().store.list_oauth_clients().await?;
     Ok(Json(key_view(key, name_of, &clients, Some(text))))
 }
 
@@ -918,7 +900,11 @@ async fn expire_key(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<u64>,
 ) -> Result<StatusCode, ApiError> {
-    match state.tailnet.expire_auth_key(AuthKeyId(id)).await {
+    match state
+        .tailnet
+        .expire_auth_key(Actor::Admin, AuthKeyId(id))
+        .await
+    {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(no_such_key(id)),
         Err(e) => Err(core_error(e)),
@@ -930,7 +916,11 @@ async fn delete_key(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<u64>,
 ) -> Result<StatusCode, ApiError> {
-    match state.tailnet.delete_auth_key(AuthKeyId(id)).await {
+    match state
+        .tailnet
+        .delete_auth_key(Actor::Admin, AuthKeyId(id))
+        .await
+    {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(no_such_key(id)),
         Err(e) => Err(core_error(e)),
@@ -953,21 +943,14 @@ async fn create_oauth_client(
     State(state): State<AppState>,
     Json(req): Json<CreateOAuthClient>,
 ) -> ApiResult<OAuthClient> {
-    if let Some(tag) = req.tags.iter().find(|tag| !rustscale_core::is_tag(tag)) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("tag {tag:?} must look like tag:name"),
-        ));
-    }
-    let store = &state.tailnet.plugins().store;
     let (secret, client) = crate::api::auth::create_client(
-        &**store,
+        &state.tailnet,
         req.scopes.into_iter().collect(),
         req.tags.into_iter().collect(),
         req.description,
     )
-    .await?;
-    tracing::info!(client = %client.client_id, scopes = ?client.scopes, tags = ?client.tags, "OAuth client created");
+    .await
+    .map_err(core_error)?;
     Ok(Json(oauth_client_view(client, Some(secret))))
 }
 
@@ -1017,12 +1000,16 @@ async fn create_personal_token(
 ) -> ApiResult<PersonalToken> {
     let user = user_by_login(&state, &req.user).await?;
     let login = state.tailnet.login_name(&user).await.map_err(core_error)?;
-    let store = &state.tailnet.plugins().store;
-    let now = SystemTime::now();
-    let (token, record) =
-        crate::api::auth::create_personal_token(&**store, &user, req.description, req.days, now)
-            .await?;
-    tracing::info!(token = %record.prefix, user = user.id.0, "API access token created by an administrator");
+    let (token, record) = crate::api::auth::create_personal_token(
+        &state.tailnet,
+        Actor::Admin,
+        user.id,
+        req.description,
+        req.days,
+        SystemTime::now(),
+    )
+    .await
+    .map_err(core_error)?;
     Ok(Json(personal_token_view(record, login, Some(token))))
 }
 
@@ -1049,12 +1036,9 @@ async fn delete_personal_token(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let store = &state.tailnet.plugins().store;
-    match store.delete_personal_token(&id).await? {
-        true => {
-            tracing::info!(token = %id, "API access token revoked by an administrator");
-            Ok(StatusCode::NO_CONTENT)
-        }
+    let deleted = state.tailnet.delete_personal_token(Actor::Admin, &id);
+    match deleted.await.map_err(core_error)? {
+        true => Ok(StatusCode::NO_CONTENT),
         false => Err(ApiError(
             StatusCode::NOT_FOUND,
             format!("no API access token with id {id:?}"),

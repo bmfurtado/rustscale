@@ -10,6 +10,7 @@ use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId,
 
 use super::*;
 
+mod credentials;
 mod saving;
 
 /// Authorizes requests carrying a specific key for a user.

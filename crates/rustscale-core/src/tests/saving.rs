@@ -7,7 +7,7 @@ use std::task::Poll;
 
 use rustscale_plugin_api::{NewAuthKey, NewOAuthClient};
 use rustscale_store_sqlite::SqliteStore;
-use rustscale_types::{Actor, AuthKeyId, OAuthClientId};
+use rustscale_types::{Actor, ApiToken, AuthKeyId, OAuthClientId, PersonalToken};
 
 use super::*;
 
@@ -53,35 +53,56 @@ impl AuthProvider for SpendsKey {
     }
 }
 
+fn auth_key(prefix: &str) -> NewAuthKey {
+    NewAuthKey {
+        prefix: prefix.into(),
+        secret_hash: [0; 32],
+        user: None,
+        created_by: Actor::Admin,
+        reusable: false,
+        ephemeral: false,
+        tags: ["tag:router".to_owned()].into(),
+        created_at: SystemTime::now(),
+        expires_at: None,
+        preapproved: false,
+        description: String::new(),
+    }
+}
+
+fn oauth_client(client_id: &str) -> NewOAuthClient {
+    NewOAuthClient {
+        client_id: client_id.into(),
+        secret_hash: [0; 32],
+        scopes: [].into(),
+        tags: [].into(),
+        description: String::new(),
+        created_at: SystemTime::now(),
+    }
+}
+
+fn personal_token(prefix: &str, user: UserId) -> PersonalToken {
+    let now = SystemTime::now();
+    PersonalToken {
+        prefix: prefix.into(),
+        secret_hash: [0; 32],
+        user,
+        description: String::new(),
+        created_at: now,
+        expires_at: now + Duration::from_secs(60),
+    }
+}
+
 /// A tailnet with what [`Known`] lists. The store is one that really
 /// suspends.
 async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<RouteApprover>) {
     let store: Arc<dyn Store> = Arc::new(SqliteStore::in_memory().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
     let idle_user = store.create_user("erin").await.unwrap().id;
-    let key = NewAuthKey {
-        prefix: "stored".into(),
-        secret_hash: [0; 32],
-        user: Some(user),
-        created_by: Actor::Admin,
-        reusable: false,
-        ephemeral: false,
-        tags: [].into(),
-        created_at: SystemTime::now(),
-        expires_at: None,
-        preapproved: false,
-        description: String::new(),
-    };
-    let auth_key = store.create_auth_key(key).await.unwrap().id;
-    let client = NewOAuthClient {
-        client_id: "client".into(),
-        secret_hash: [0; 32],
-        scopes: [].into(),
-        tags: [].into(),
-        description: String::new(),
-        created_at: SystemTime::now(),
-    };
-    let oauth_client = store.create_oauth_client(client).await.unwrap().id;
+    let auth_key = store.create_auth_key(auth_key("stored")).await.unwrap().id;
+    let oauth_client = store.create_oauth_client(oauth_client("stored")).await;
+    let oauth_client = oauth_client.unwrap().id;
+    let token = personal_token("stored", user);
+    store.create_personal_token(token).await.unwrap();
     let engine = Arc::new(RouteApprover::default());
     let mut plugins = Plugins::with_store(store);
     plugins.policy = Some(engine.clone());
@@ -387,15 +408,46 @@ async fn an_operation_that_timed_out_stored_nothing() {
                 Ok(())
             })
         }),
+        ("create_auth_key", |net, _| {
+            Box::pin(async {
+                net.create_auth_key(Actor::Admin, None, auth_key("new"))
+                    .await
+                    .map(drop)
+            })
+        }),
+        ("create_oauth_client", |net, _| {
+            Box::pin(async { net.create_oauth_client(oauth_client("new")).await.map(drop) })
+        }),
+        ("create_api_token", |net, known| {
+            Box::pin(net.create_api_token(ApiToken {
+                prefix: "new".into(),
+                secret_hash: [0; 32],
+                client: known.oauth_client,
+                scopes: [].into(),
+                tags: [].into(),
+                created_at: SystemTime::now(),
+                expires_at: SystemTime::now() + Duration::from_secs(60),
+            }))
+        }),
+        ("create_personal_token", |net, known| {
+            let token = personal_token("new", known.user);
+            Box::pin(net.create_personal_token(Actor::Admin, token))
+        }),
+        ("delete_personal_token", |net, _| {
+            Box::pin(async {
+                assert!(net.delete_personal_token(Actor::Admin, "stored").await?);
+                Ok(())
+            })
+        }),
         ("expire_auth_key", |net, known| {
             Box::pin(async {
-                assert!(net.expire_auth_key(known.auth_key).await?);
+                assert!(net.expire_auth_key(Actor::Admin, known.auth_key).await?);
                 Ok(())
             })
         }),
         ("delete_auth_key", |net, known| {
             Box::pin(async {
-                assert!(net.delete_auth_key(known.auth_key).await?);
+                assert!(net.delete_auth_key(Actor::Admin, known.auth_key).await?);
                 Ok(())
             })
         }),
@@ -450,5 +502,7 @@ async fn state(net: &Tailnet) -> impl PartialEq + std::fmt::Debug {
         store.list_web_sessions().await.unwrap(),
         store.list_auth_keys().await.unwrap(),
         store.list_oauth_clients().await.unwrap(),
+        store.list_personal_tokens().await.unwrap(),
+        store.api_token_by_prefix("new").await.unwrap(),
     )
 }

@@ -118,7 +118,7 @@ impl Server {
                 .await
                 .unwrap(),
         };
-        let (auth_key, _) = rustscale_auth_preauth::create_key(
+        let (auth_key, _) = crate::create_test_key(
             &**store,
             Some(user.id),
             rustscale_types::Actor::Admin,

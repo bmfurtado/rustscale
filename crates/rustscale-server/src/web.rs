@@ -714,16 +714,15 @@ async fn create_token(
         role: session.user.role,
     };
     allow(&caller, Action::WriteTokens)?;
-    let store = &state.tailnet.plugins().store;
     let (key, token) = create_personal_token(
-        &**store,
-        &session.user,
+        &state.tailnet,
+        caller.actor(),
+        session.user.id,
         request.description,
         request.days,
         SystemTime::now(),
     )
     .await?;
-    tracing::info!(token = %token.prefix, by = ?caller.actor(), "API access token created in the console");
     let created = CreatedToken {
         id: token.prefix,
         key,

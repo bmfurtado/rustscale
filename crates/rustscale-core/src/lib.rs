@@ -8,6 +8,7 @@
 mod c2n;
 mod certificates;
 mod client_versions;
+mod credentials;
 pub mod dns;
 mod health;
 mod ipalloc;
@@ -32,8 +33,7 @@ use rustscale_plugin_api::{
     TagGiver, TailnetPolicy, TailnetView, Transaction, tags_not_permitted,
 };
 use rustscale_types::{
-    Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
-    check_hostinfo,
+    Actor, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId, check_hostinfo,
 };
 use tokio::sync::watch;
 
@@ -226,6 +226,9 @@ pub enum CoreError {
     OwnRole,
     #[error("only an Owner can make someone an Owner or change an Owner's role")]
     NotAnOwner,
+    /// Whoever asked could do this when they asked, and no longer can.
+    #[error("your role no longer allows this")]
+    NotAllowed,
     /// Nothing the operation wrote to the store is kept. A login that
     /// was waiting on it is over, as after any failed completion: the
     /// client asks again and is handed a new login URL.
@@ -456,7 +459,7 @@ enum Registered {
 
 /// A client's registration attempt, as decoded by the front end. The
 /// machine key must come from the authenticated Noise session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RegisterInput {
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
@@ -468,6 +471,20 @@ pub struct RegisterInput {
     /// The pending registration the client is waiting on, from the login
     /// URL it was given.
     pub followup: Option<RegistrationId>,
+}
+
+impl std::fmt::Debug for RegisterInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterInput")
+            .field("machine_key", &self.machine_key)
+            .field("node_key", &self.node_key)
+            .field("hostname", &self.hostname)
+            .field("hostinfo", &self.hostinfo)
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "(hidden)"))
+            .field("expiry", &self.expiry)
+            .field("followup", &self.followup)
+            .finish()
+    }
 }
 
 /// What lets a pending registration through.
@@ -1657,79 +1674,6 @@ impl Tailnet {
         .await
     }
 
-    /// Stop a pre-auth key from registering nodes, from now on. The key
-    /// stays, and so do the nodes it registered. A key that expired
-    /// earlier keeps that time. Returns whether there is such a key.
-    pub async fn expire_auth_key(&self, id: AuthKeyId) -> CoreResult<bool> {
-        let ctx = self.ctx();
-        let expired = within(&ctx, async {
-            let tx = self.store().begin().await?;
-            let keys = tx.list_auth_keys().await?;
-            let Some(key) = keys.iter().find(|key| key.id == id) else {
-                return Ok(None);
-            };
-            if key.expires_at.is_some_and(|at| at <= ctx.now()) {
-                return Ok(Some(None));
-            }
-            tx.set_auth_key_expiry(id, ctx.now()).await?;
-            Ok(Some(Some(tx)))
-        })
-        .await?;
-        let Some(expired) = expired else {
-            return Ok(false);
-        };
-        if let Some(tx) = expired {
-            self.save_unseen(tx, async move {
-                tracing::info!(key = id.0, "pre-auth key expired by an administrator");
-            })
-            .await?;
-        }
-        Ok(true)
-    }
-
-    /// Remove a pre-auth key. The nodes it registered stay. Returns
-    /// whether the key existed.
-    pub async fn delete_auth_key(&self, id: AuthKeyId) -> CoreResult<bool> {
-        let deleted = within(&self.ctx(), async {
-            let tx = self.store().begin().await?;
-            Ok(tx.delete_auth_key(id).await?.then_some(tx))
-        })
-        .await?;
-        let Some(tx) = deleted else {
-            return Ok(false);
-        };
-        self.save_unseen(tx, async move {
-            tracing::info!(key = id.0, "pre-auth key deleted");
-            true
-        })
-        .await
-    }
-
-    /// Remove an OAuth client of the API, with its access tokens and
-    /// the pre-auth keys it created. The nodes those keys registered
-    /// stay. Returns whether the client existed.
-    pub async fn delete_oauth_client(
-        &self,
-        id: rustscale_types::OAuthClientId,
-    ) -> CoreResult<bool> {
-        let deleted = within(&self.ctx(), async {
-            let tx = self.store().begin().await?;
-            Ok(tx.delete_oauth_client(id).await?.then_some(tx))
-        })
-        .await?;
-        let Some(tx) = deleted else {
-            return Ok(false);
-        };
-        self.save_unseen(tx, async move {
-            tracing::info!(
-                client = id.0,
-                "OAuth client deleted with its tokens and keys"
-            );
-            true
-        })
-        .await
-    }
-
     /// What `user` is known by to peers and in listings; see
     /// [`User::login_name`].
     pub async fn login_name(&self, user: &User) -> CoreResult<String> {
@@ -2175,11 +2119,7 @@ impl Tailnet {
             )
             .into());
         }
-        if let Some(tag) = tags.iter().find(|tag| !is_tag(tag)) {
-            return Err(
-                PluginError::Invalid(format!("tag {tag:?} must look like tag:name")).into(),
-            );
-        }
+        check_tag_names(&tags)?;
         let ctx = self.ctx();
         let tagged = within(&ctx, async {
             let tx = self.store().begin().await?;
@@ -2745,26 +2685,6 @@ impl Tailnet {
         Ok(asked.check_tags(by, tags).await?)
     }
 
-    /// Whether the policy in force lets someone who holds the tags
-    /// `held`, and is nobody else, give a node `tags`; see
-    /// [`TagGiver::Holding`]. Without a policy engine they give what
-    /// they hold.
-    pub async fn check_tags_held(
-        &self,
-        held: &BTreeSet<String>,
-        tags: &BTreeSet<String>,
-    ) -> CoreResult<()> {
-        let Some(engine) = &self.plugins.policy else {
-            return match tags.is_subset(held) {
-                true => Ok(()),
-                false => Err(tags_not_permitted(tags.difference(held)).into()),
-            };
-        };
-        let ctx = self.ctx();
-        let users = self.store().list_users().await?;
-        Ok(engine.check_tags(&ctx, &users, TagGiver::Holding(held), tags)?)
-    }
-
     /// Replaces the policy and has every connected node told what it now
     /// may reach. A policy the engine refuses changes nothing.
     pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
@@ -2999,6 +2919,17 @@ impl Drop for Connection {
 pub fn is_tag(tag: &str) -> bool {
     tag.strip_prefix("tag:")
         .is_some_and(|name| !name.is_empty())
+}
+
+/// Fails with [`PluginError::Invalid`] if one of `tags` does not have the
+/// form of a tag.
+fn check_tag_names(tags: &BTreeSet<String>) -> PluginResult<()> {
+    match tags.iter().find(|tag| !is_tag(tag)) {
+        Some(tag) => Err(PluginError::Invalid(format!(
+            "tag {tag:?} must look like tag:name"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Whether the node's key has expired, so that it has to log in again
