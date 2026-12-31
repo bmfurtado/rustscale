@@ -55,6 +55,8 @@ jobs:
         tailscale: [stable, unstable, v1.86]
     env:
       RUSTSCALE_TS_VERSION: ${{ matrix.tailscale }}
+      # Tests that need Docker fail rather than pass untested if it is down.
+      RUSTSCALE_REQUIRE_DOCKER: "1"
       # The console's browser test fails rather than skips if the console,
       # Node or the browser is missing.
       RUSTSCALE_REQUIRE_CONSOLE: "1"
@@ -90,6 +92,7 @@ jobs:
         tailscale: [stable, unstable]
     env:
       RUSTSCALE_TS_VERSION: ${{ matrix.tailscale }}
+      RUSTSCALE_REQUIRE_DOCKER: "1"
     steps:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
