@@ -9,6 +9,7 @@ mod derp;
 mod keys;
 mod node;
 mod policy;
+mod settings;
 
 pub use derp::{DerpMap, DerpNode, DerpRegion};
 pub use ipnet::IpNet;
@@ -18,3 +19,4 @@ pub use node::{
     ProviderIdentity, Role, UnknownRole, User, UserId, UserProfile, is_exit_route,
 };
 pub use policy::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange, SshAction, SshRule};
+pub use settings::TailnetSettings;

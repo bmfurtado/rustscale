@@ -220,6 +220,30 @@ async fn only_current_nodes_of_the_tailnet_may_use_the_relay() {
     assert_eq!(server.relay.stats().refused, 4);
 }
 
+/// A device that waits for approval is not part of the tailnet, and the
+/// relay is not for it either, until it is approved.
+#[tokio::test]
+async fn a_device_that_waits_for_approval_may_not_use_the_relay() {
+    let server = server("").await;
+    let key = RelayKey::generate().unwrap();
+    let node = server.register(1, &key).await;
+    assert!(server.connect(&key).await.is_ok());
+
+    let approval = async |approved| {
+        let changed = server.tailnet.set_node_approval(node.id, approved).await;
+        assert_eq!(changed.unwrap().unwrap().approved, approved);
+    };
+    approval(false).await;
+    assert!(server.connect(&key).await.is_err());
+    assert!(
+        !server
+            .relay
+            .is_connected(&NodeKey::from_bytes(key.public()))
+    );
+    approval(true).await;
+    assert!(server.connect(&key).await.is_ok());
+}
+
 fn disco() -> Vec<u8> {
     let mut packet = b"TS\xf0\x9f\x92\xac".to_vec();
     packet.extend_from_slice(&[0; 32 + 24]);

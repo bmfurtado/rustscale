@@ -1096,6 +1096,82 @@ async fn removed_peers_and_deleted_nodes_are_signalled() {
     assert!(stream_b.next().await.is_none());
 }
 
+#[tokio::test]
+async fn a_device_that_waits_for_approval_is_told_so_and_joins_once_approved() {
+    let server = server().await;
+    let tailnet = &server.state.tailnet;
+    assert!(tailnet.set_device_approval(true).await.unwrap());
+    let key = |preapproved| rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        preapproved,
+        ..Default::default()
+    };
+    let approving = server.auth_key("alice", key(true)).await;
+    let plain = server.auth_key("alice", key(false)).await;
+
+    let mut a = server.connect(1).await;
+    let res = a.register(1, "node-a", Some(&approving)).await;
+    assert_eq!(res["MachineAuthorized"], true, "{res}");
+    let mut stream_a = a.map_stream(1, "zstd").await;
+    let first = stream_a.next().await.unwrap();
+    assert_eq!(first["Node"]["MachineAuthorized"], true);
+
+    // The device is registered, and told it is not authorized yet: that
+    // is what makes a client say it waits for an administrator.
+    let mut b = server.connect(2).await;
+    let res = b.register(2, "node-b", Some(&plain)).await;
+    assert!(res.get("Error").is_none(), "{res}");
+    assert_ne!(res["MachineAuthorized"], true, "{res}");
+    assert_eq!(res["User"]["DisplayName"], "alice");
+    // It can open its map stream, which says the same and nothing of
+    // the tailnet: no peers, no rules, no names or resolvers.
+    let mut stream_b = b.map_stream(2, "zstd").await;
+    let waiting = stream_b.next().await.unwrap();
+    assert_eq!(waiting["Node"]["Key"], node_key(2));
+    assert_ne!(waiting["Node"]["MachineAuthorized"], true, "{waiting}");
+    assert!(waiting["Node"].get("CapMap").is_none(), "{waiting}");
+    assert_eq!(waiting["Peers"], json!([]));
+    assert_eq!(waiting["PacketFilter"], json!([]));
+    assert_eq!(waiting["SSHPolicy"], json!({"rules": []}));
+    assert_eq!(waiting["DNSConfig"], json!({}));
+    assert!(waiting["DERPMap"]["Regions"].is_object());
+
+    // Approved, the same stream is told so, and each learns of the
+    // other. The device did not register again.
+    let approved = server.state.tailnet.set_node_approval(NodeId(2), true);
+    assert!(approved.await.unwrap().unwrap().approved);
+    let joined = stream_b
+        .until("approved with peer a", |m| {
+            m["Node"]["MachineAuthorized"] == true && m["Peers"][0]["Key"] == node_key(1)
+        })
+        .await;
+    assert_eq!(joined["DNSConfig"]["Proxied"], true);
+    assert_ne!(joined["PacketFilter"], json!([]));
+    assert!(joined["Node"]["CapMap"].is_object());
+    stream_a
+        .until("peer b", |m| m["Peers"][0]["Key"] == node_key(2))
+        .await;
+
+    // The approval taken back, it is cut off again, and gone for the
+    // other, while its stream stays open.
+    let unapproved = server.state.tailnet.set_node_approval(NodeId(2), false);
+    unapproved.await.unwrap();
+    let cut_off = stream_b
+        .until("waiting again", |m| m["Node"]["MachineAuthorized"] != true)
+        .await;
+    assert_eq!(cut_off["Peers"], json!([]));
+    assert_eq!(cut_off["PeersRemoved"], json!([1]));
+    assert_eq!(cut_off["PacketFilter"], json!([]));
+    assert_eq!(cut_off["DNSConfig"], json!({}));
+    stream_a
+        .until("peer b removed", |m| m["PeersRemoved"] == json!([2]))
+        .await;
+
+    // Registering again with its node key does not let it back in.
+    let res = b.register(2, "node-b", None).await;
+    assert_ne!(res["MachineAuthorized"], true, "{res}");
+}
+
 /// Responses of `stream` as the server sent them, up to and including
 /// the first that satisfies `pred`.
 async fn raw_until(
@@ -2551,6 +2627,132 @@ async fn a_policy_change_reaches_open_map_streams() {
             .await;
         assert_eq!(update["PacketFilter"], json!([]));
     }
+}
+
+#[tokio::test]
+async fn relays_set_in_the_policy_reach_open_map_streams() {
+    let server = server_with(
+        r#"
+        [derp]
+        urls = []
+        [[derp.regions]]
+        id = 1
+        code = "one"
+        name = "Configured one"
+        [[derp.regions.nodes]]
+        name = "1a"
+        host_name = "one.example.com"
+        derp_port = 443
+        [[derp.regions]]
+        id = 2
+        code = "two"
+        name = "Configured two"
+        [[derp.regions.nodes]]
+        name = "2a"
+        host_name = "two.example.com"
+        derp_port = 443
+        "#,
+    )
+    .await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut client = server.connect(1).await;
+    client.register(1, "node-a", Some(&key)).await;
+    let mut stream = client.map_stream(1, "").await;
+    let regions = |map: &serde_json::Value| -> Vec<String> {
+        let regions = map["DERPMap"]["Regions"].as_object();
+        regions
+            .into_iter()
+            .flatten()
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let first = stream.next().await.unwrap();
+    assert_eq!(regions(&first), ["1", "2"]);
+
+    // The policy takes one configured region out and adds one of its
+    // own. The node on the open stream is sent the new map.
+    let tailnet = &server.state.tailnet;
+    tailnet
+        .set_policy(
+            r#"{"derpMap": {"Regions": {
+                "2": null,
+                "900": {"RegionID": 900, "RegionCode": "own", "RegionName": "From the policy",
+                        "Nodes": [{"Name": "900a", "RegionID": 900,
+                                   "HostName": "relay.example.com", "IPv4": "192.0.2.1",
+                                   "STUNPort": -1, "DERPPort": 8443}]},
+            }}}"#,
+        )
+        .await
+        .unwrap();
+    let update = stream
+        .until("the policy's relay", |m| {
+            m["DERPMap"]["Regions"]["900"].is_object()
+        })
+        .await;
+    assert_eq!(regions(&update), ["1", "900"]);
+    assert_eq!(
+        update["DERPMap"]["Regions"]["900"],
+        json!({
+            "RegionID": 900, "RegionCode": "own", "RegionName": "From the policy",
+            "Nodes": [{
+                "Name": "900a", "RegionID": 900, "HostName": "relay.example.com",
+                "IPv4": "192.0.2.1", "STUNPort": -1, "DERPPort": 8443,
+            }],
+        })
+    );
+
+    // A section Tailscale would refuse is refused, in its words, and
+    // the relays stay as they were.
+    let refused = tailnet
+        .set_policy(
+            r#"{"derpMap": {"Regions": {"1": {"RegionID": 1, "Nodes": [
+                {"Name": "1a", "RegionID": 1, "HostName": "mine.example.com"}]}}}}"#,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("invalid region ID 1; must be in range [900,999]"),
+        "{refused}"
+    );
+    assert_eq!(
+        regions(&json!({"DERPMap": derp_map_of(&server).await})),
+        ["1", "900"]
+    );
+
+    // Only the policy's relays: every configured region goes.
+    tailnet
+        .set_policy(
+            r#"{"derpMap": {"OmitDefaultRegions": true, "Regions": {
+                "901": {"RegionID": 901, "RegionCode": "only",
+                        "Nodes": [{"Name": "901a", "RegionID": 901,
+                                   "HostName": "only.example.com"}]},
+            }}}"#,
+        )
+        .await
+        .unwrap();
+    let update = stream
+        .until("only the policy's relay", |m| {
+            m["DERPMap"]["Regions"]["901"].is_object()
+        })
+        .await;
+    assert_eq!(regions(&update), ["901"]);
+
+    // Without the section the configured relays are back.
+    tailnet.set_policy(r#"{"acls": []}"#).await.unwrap();
+    let update = stream
+        .until("the configured relays", |m| {
+            m["DERPMap"]["Regions"]["2"].is_object()
+        })
+        .await;
+    assert_eq!(regions(&update), ["1", "2"]);
+}
+
+/// The relay map the server sends now, as clients read it.
+async fn derp_map_of(server: &Server) -> serde_json::Value {
+    let map = server.state.tailnet.derp_map().await.unwrap();
+    serde_json::to_value(super::derp_map(&map)).unwrap()
 }
 
 #[tokio::test]

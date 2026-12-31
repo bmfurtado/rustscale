@@ -2368,6 +2368,16 @@ mod tests {
         }
     }
 
+    /// Whether new devices wait for approval is a setting of the
+    /// tailnet, kept in the store. Headscale's key for it is refused, so
+    /// that nobody runs a server believing it makes devices wait.
+    #[test]
+    fn the_config_file_does_not_say_whether_new_devices_wait() {
+        let config = "server_url = \"https://rs.example.com\"\n[node]\ndevice_approval = true";
+        let refused = Config::from_toml(config).unwrap_err().to_string();
+        assert!(refused.contains("device_approval"), "{refused}");
+    }
+
     #[test]
     fn unknown_keys_are_rejected() {
         let err = Config::from_toml("server_url = \"x\"\nlisten_adr = \"0.0.0.0:1\"").unwrap_err();

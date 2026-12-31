@@ -390,6 +390,35 @@ enabled = true
   `urls = ["https://controlplane.tailscale.com/derpmap/default"]` under
   `[derp]`.
 
+### Relays in the policy
+
+The policy file can change the relays as well, in its `derpMap` section,
+the way a Tailscale policy does. It starts from the relays the
+configuration yields: a region set to `null` is removed, a region under
+an id from 900 to 999 is added (and replaces a configured region with
+that id), and `OmitDefaultRegions` leaves only the regions the policy
+adds. Connected nodes are told as soon as the policy is set.
+
+```json
+{
+  "derpMap": {
+    "Regions": {
+      // Do not use Tailscale's New York relays.
+      "1": null,
+      "900": {
+        "RegionID": 900,
+        "RegionCode": "own",
+        "RegionName": "Our own relay",
+        "Nodes": [{"Name": "900a", "RegionID": 900, "HostName": "relay.example.com"}]
+      }
+    }
+  }
+}
+```
+
+A node whose relay is removed while it is connected can take a few
+minutes to settle on another.
+
 ## First node
 
 ```sh

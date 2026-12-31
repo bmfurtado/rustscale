@@ -178,6 +178,11 @@ path = "/var/lib/rustscale/db.sqlite"
 # expire: give servers a tagged pre-auth key.
 expiry = "180d"
 
+# Whether new devices wait for an administrator's approval is not set
+# here: it is a setting of the tailnet, kept in the database and changed
+# while the server runs, with `rustscale settings set --device-approval
+# true`.
+
 [node.ephemeral]
 # How long a node registered with an ephemeral pre-auth key may stay
 # disconnected before it is removed: a whole number and s, m, h, d or w.

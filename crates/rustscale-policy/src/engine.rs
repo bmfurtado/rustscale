@@ -8,7 +8,7 @@ use rustscale_plugin_api::{
     Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TagGiver, TailnetView,
     tags_not_permitted,
 };
-use rustscale_types::{FilterRule, IpNet, NodeId, SshRule, User};
+use rustscale_types::{DerpMap, FilterRule, IpNet, NodeId, SshRule, User};
 
 use crate::{Evaluation, Policy, PolicyNode, PolicyUser, Router, Tailnet};
 
@@ -271,6 +271,18 @@ impl PolicyEngine for AclPolicyEngine {
             .unwrap_or_default())
     }
 
+    fn derp_map(&self, _ctx: &Ctx, configured: DerpMap) -> PluginResult<DerpMap> {
+        let policy = self
+            .policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Ok(match policy {
+            Some(policy) => policy.relays.apply(configured),
+            None => configured,
+        })
+    }
+
     fn auto_approved_routes(
         &self,
         _ctx: &Ctx,
@@ -415,6 +427,7 @@ mod tests {
             approved_routes: Vec::new(),
             name_chosen: false,
             tags_given: false,
+            approved: true,
             cap_version: None,
         }
     }

@@ -371,7 +371,9 @@ impl Tailnet {
         let Some(source) = self.store().get_node(connection.source).await? else {
             return Ok(None);
         };
-        if key_expired(&source, self.ctx().now()) {
+        // A node that is cut off, by an expired key or because its
+        // device waits for approval, has no connection to be checked.
+        if key_expired(&source, self.ctx().now()) || !source.approved {
             return Ok(None);
         }
         // A check asks a person to sign in. A node that belongs to its

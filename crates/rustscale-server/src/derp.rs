@@ -92,8 +92,9 @@ async fn upgrade(State(state): State<AppState>, mut req: Request) -> Response {
     res
 }
 
-/// Admits the nodes of this server whose key has not expired, the same
-/// nodes the server sends to each other as peers.
+/// Admits the nodes of this server whose key has not expired and whose
+/// device does not wait for approval, the same nodes the server sends to
+/// each other as peers.
 #[derive(Debug)]
 pub struct NodesOnly(pub Tailnet);
 
@@ -101,7 +102,7 @@ pub struct NodesOnly(pub Tailnet);
 impl Admission for NodesOnly {
     async fn admits(&self, key: &NodeKey) -> bool {
         match self.0.plugins().store.node_by_node_key(key).await {
-            Ok(Some(node)) => !key_expired(&node, SystemTime::now()),
+            Ok(Some(node)) => node.approved && !key_expired(&node, SystemTime::now()),
             Ok(None) => false,
             Err(e) => {
                 // Not knowing is a no: the client asks again shortly.

@@ -33,7 +33,7 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
-    OAuthClientId, ProviderIdentity, Role, User, UserId, UserProfile,
+    OAuthClientId, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
 };
 
 const PLUGIN: &str = "sqlite";
@@ -342,7 +342,7 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
 const NODE_COLUMNS: &str = "id, user_id, hostname, machine_key, node_key, disco_key, ipv4, ipv6, \
                             tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, \
                             given_name, approved_routes, name_chosen, tags_given, \
-                            cap_version";
+                            cap_version, approved";
 
 /// A node row as SQLite returns it, before validation.
 struct RawNode {
@@ -365,6 +365,7 @@ struct RawNode {
     name_chosen: bool,
     tags_given: bool,
     cap_version: Option<u32>,
+    approved: bool,
 }
 
 fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
@@ -388,6 +389,7 @@ fn raw_node(row: &Row<'_>) -> rusqlite::Result<RawNode> {
         name_chosen: row.get(16)?,
         tags_given: row.get(17)?,
         cap_version: row.get(18)?,
+        approved: row.get(19)?,
     })
 }
 
@@ -427,6 +429,7 @@ impl RawNode {
             name_chosen: self.name_chosen,
             tags_given: self.tags_given,
             cap_version: self.cap_version,
+            approved: self.approved,
         })
     }
 }
@@ -460,6 +463,7 @@ struct NodeColumns {
     created_at: i64,
     key_expiry: Option<i64>,
     approved_routes: String,
+    approved: bool,
 }
 
 impl NodeColumns {
@@ -484,6 +488,7 @@ impl NodeColumns {
             created_at: to_nanos(node.created_at)?,
             key_expiry: node.key_expiry.map(to_nanos).transpose()?,
             approved_routes: to_json("approved routes", &node.approved_routes)?,
+            approved: node.approved,
         })
     }
 }
@@ -505,11 +510,12 @@ fn node_fields(node: &Node) -> NewNode {
         created_at: node.created_at,
         key_expiry: node.key_expiry,
         approved_routes: node.approved_routes.clone(),
+        approved: node.approved,
     }
 }
 
 const AUTH_KEY_COLUMNS: &str = "id, prefix, secret_hash, user_id, reusable, ephemeral, used, tags, created_at, expires_at, \
-     created_by, created_by_client, description";
+     created_by, created_by_client, description, preapproved";
 
 struct RawAuthKey {
     id: i64,
@@ -525,6 +531,7 @@ struct RawAuthKey {
     created_by: Option<i64>,
     created_by_client: Option<i64>,
     description: String,
+    preapproved: bool,
 }
 
 fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
@@ -542,6 +549,7 @@ fn raw_auth_key(row: &Row<'_>) -> rusqlite::Result<RawAuthKey> {
         created_by: row.get(10)?,
         created_by_client: row.get(11)?,
         description: row.get(12)?,
+        preapproved: row.get(13)?,
     })
 }
 
@@ -565,6 +573,7 @@ impl RawAuthKey {
             tags,
             created_at: from_nanos(self.created_at),
             expires_at: self.expires_at.map(from_nanos),
+            preapproved: self.preapproved,
             description: self.description,
         })
     }
@@ -866,8 +875,8 @@ impl Store for SqliteStore {
             let inserted = tx.execute(
                 "INSERT INTO nodes (user_id, hostname, machine_key, node_key, disco_key, ipv4, \
                  ipv6, tags, endpoints, hostinfo, ephemeral, created_at, key_expiry, given_name, \
-                 approved_routes) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 approved_routes, approved) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     c.user,
                     c.hostname,
@@ -883,7 +892,8 @@ impl Store for SqliteStore {
                     c.created_at,
                     c.key_expiry,
                     c.given_name,
-                    c.approved_routes
+                    c.approved_routes,
+                    c.approved
                 ],
             );
             match inserted {
@@ -913,6 +923,7 @@ impl Store for SqliteStore {
                 created_at: new.created_at,
                 key_expiry: new.key_expiry,
                 approved_routes: new.approved_routes,
+                approved: new.approved,
                 name_chosen: false,
                 tags_given: false,
                 cap_version: None,
@@ -935,8 +946,9 @@ impl Store for SqliteStore {
                 "UPDATE nodes SET user_id = ?1, hostname = ?2, machine_key = ?3, node_key = ?4, \
                  disco_key = ?5, ipv4 = ?6, ipv6 = ?7, tags = ?8, endpoints = ?9, hostinfo = ?10, \
                  ephemeral = ?11, created_at = ?12, key_expiry = ?13, given_name = ?14, \
-                 approved_routes = ?15, name_chosen = ?16, tags_given = ?17, cap_version = ?18 \
-                 WHERE id = ?19",
+                 approved_routes = ?15, name_chosen = ?16, tags_given = ?17, cap_version = ?18, \
+                 approved = ?19 \
+                 WHERE id = ?20",
                 params![
                     c.user,
                     c.hostname,
@@ -956,6 +968,7 @@ impl Store for SqliteStore {
                     node.name_chosen,
                     node.tags_given,
                     node.cap_version,
+                    c.approved,
                     node.id.0 as i64
                 ],
             );
@@ -1033,8 +1046,9 @@ impl Store for SqliteStore {
             };
             let inserted = tx.execute(
                 "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used, \
-                 tags, created_at, expires_at, created_by, created_by_client, description) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 tags, created_at, expires_at, created_by, created_by_client, description, \
+                 preapproved) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     new.prefix,
                     new.secret_hash,
@@ -1046,7 +1060,8 @@ impl Store for SqliteStore {
                     expires_at,
                     created_by,
                     created_by_client,
-                    new.description
+                    new.description,
+                    new.preapproved
                 ],
             );
             match inserted {
@@ -1070,6 +1085,7 @@ impl Store for SqliteStore {
                 tags: new.tags,
                 created_at: new.created_at,
                 expires_at: new.expires_at,
+                preapproved: new.preapproved,
                 description: new.description,
             })
         })
@@ -1411,6 +1427,39 @@ impl Store for SqliteStore {
 
     async fn policy_version(&self) -> PluginResult<u64> {
         self.with(|conn| counter(conn, POLICY_VERSION)).await
+    }
+
+    async fn tailnet_settings(&self) -> PluginResult<TailnetSettings> {
+        self.with(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT device_approval FROM tailnet_settings WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok(TailnetSettings {
+                            device_approval: row.get(0)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(backend)?;
+            Ok(row.unwrap_or_default())
+        })
+        .await
+    }
+
+    async fn set_tailnet_settings(&self, settings: &TailnetSettings) -> PluginResult<()> {
+        let settings = settings.clone();
+        self.with(move |conn| {
+            conn.execute(
+                "INSERT INTO tailnet_settings (id, device_approval) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET device_approval = excluded.device_approval",
+                [settings.device_approval],
+            )
+            .map_err(backend)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn generation(&self) -> PluginResult<u64> {

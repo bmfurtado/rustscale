@@ -16,7 +16,7 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient,
-    OAuthClientId, ProviderIdentity, Role, User, UserId, UserProfile,
+    OAuthClientId, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -33,6 +33,7 @@ struct State {
     ssh_check_proofs: BTreeMap<(NodeId, NodeId), SshCheckProof>,
     policy: Option<String>,
     policy_version: u64,
+    settings: TailnetSettings,
     generation: u64,
 }
 
@@ -288,6 +289,7 @@ impl Store for MemoryStore {
             created_at: new.created_at,
             key_expiry: new.key_expiry,
             approved_routes: new.approved_routes,
+            approved: new.approved,
             name_chosen: false,
             tags_given: false,
             cap_version: None,
@@ -378,6 +380,7 @@ impl Store for MemoryStore {
             secret_hash: new.secret_hash,
             user: new.user,
             created_by: new.created_by,
+            preapproved: new.preapproved,
             reusable: new.reusable,
             ephemeral: new.ephemeral,
             used: false,
@@ -540,6 +543,15 @@ impl Store for MemoryStore {
         Ok(self.lock().await.policy_version)
     }
 
+    async fn tailnet_settings(&self) -> PluginResult<TailnetSettings> {
+        Ok(self.lock().await.settings.clone())
+    }
+
+    async fn set_tailnet_settings(&self, settings: &TailnetSettings) -> PluginResult<()> {
+        self.lock().await.settings = settings.clone();
+        Ok(())
+    }
+
     async fn generation(&self) -> PluginResult<u64> {
         Ok(self.lock().await.generation)
     }
@@ -610,6 +622,11 @@ mod tests {
     #[tokio::test]
     async fn policy_version_counts_every_change() {
         suite::policy_version_counts_every_change(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn tailnet_settings_are_kept() {
+        suite::tailnet_settings_are_kept(&MemoryStore::new()).await;
     }
 
     #[tokio::test]

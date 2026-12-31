@@ -77,6 +77,20 @@ struct CapturedDevice {
     /// The device's own addresses, recorded with its capabilities.
     #[serde(default)]
     addresses: Vec<String>,
+    /// The relays the device was sent. Only recorded for captures about
+    /// `derpMap`.
+    relays: Option<CapturedRelays>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CapturedRelays {
+    /// The ids of every region sent.
+    region_ids: Vec<u32>,
+    /// By id, the regions sent that a policy can have added, as
+    /// Tailscale serialises them.
+    added: BTreeMap<String, serde_json::Value>,
+    /// Whether the map came with `HomeParams`.
+    home_params: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -834,11 +848,217 @@ const ROLES: &str =
     "Tailscale counts the Owner among autogroup:admin; here it is the users with that role (#111)";
 
 /// Captures filed with the `nodeAttrs` ones that are about the policy's
-/// `derpMap` section instead. Relays are set in the server's
-/// configuration, and the section is refused as unsupported, so these
-/// say nothing about node attributes.
+/// `derpMap` section instead, and say nothing about node attributes.
 fn about_node_attrs(capture: &&Capture) -> bool {
-    !capture.test_id.starts_with("nodeattrs-derpmap-")
+    !about_relays(capture)
+}
+
+fn about_relays(capture: &&Capture) -> bool {
+    capture.test_id.starts_with("nodeattrs-derpmap-")
+}
+
+#[test]
+fn relay_sections_are_accepted_and_refused_as_by_tailscale() {
+    let captures = load("nodeattrs");
+    let captures: Vec<&Capture> = captures.iter().filter(about_relays).collect();
+    assert!(captures.len() >= 35, "only {} captures", captures.len());
+    let refused = captures.iter().filter(|c| !c.accepted).count();
+    assert!(refused >= 15, "only {refused} rejections");
+
+    let mut failures = BTreeMap::new();
+    for capture in captures {
+        let answer = Policy::parse(&capture.policy).map_err(|e| e.to_string());
+        let difference = match (&answer, capture.error.as_deref()) {
+            (Ok(_), None) => continue,
+            (Ok(_), Some(want)) => format!("accepted; want {want:?}"),
+            (Err(got), None) => format!("rejected: {got}"),
+            // A value of the wrong type is refused in the words of Go's
+            // JSON decoder, which name its own types.
+            (Err(_), Some(want)) if want.starts_with("json: cannot unmarshal") => continue,
+            (Err(got), Some(want)) => {
+                // Tailscale knows the names of its relays and says "host
+                // name" of one. Here every name under its domain gets
+                // the words it uses for the rest of the domain.
+                let want = want.replace("Tailscale host name", "Tailscale hostname or subdomain");
+                if *got == want {
+                    continue;
+                }
+                format!("want {want:?}\n    got {got:?}")
+            }
+        };
+        failures.insert(capture.test_id.clone(), difference);
+    }
+    check_against_known_gaps(
+        failures,
+        &[(
+            "nodeattrs-derpmap-node-tailscale-ip",
+            "Tailscale refuses the addresses of its own relays, which takes its list of them",
+        )],
+    );
+}
+
+/// The relay regions Tailscale sends a tailnet whose policy changes
+/// none, by the capture of a policy that only scores regions.
+fn tailscales_regions(captures: &[&Capture]) -> rustscale_types::DerpMap {
+    let unchanged = captures
+        .iter()
+        .find(|c| c.test_id == "nodeattrs-derpmap-homeparams-regionscore")
+        .expect("the capture of a policy that changes no region");
+    let relays = unchanged.devices.values().next().expect("a device");
+    let ids = &relays.relays.as_ref().expect("its relays").region_ids;
+    assert!(ids.len() >= 20 && ids.iter().all(|id| *id < 900), "{ids:?}");
+    rustscale_types::DerpMap {
+        regions: ids
+            .iter()
+            .map(|id| rustscale_types::DerpRegion {
+                id: *id,
+                code: format!("tailscale-{id}"),
+                name: String::new(),
+                avoid: false,
+                no_measure_no_home: false,
+                nodes: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+/// A relay region as Tailscale serialises it, reduced to what clients
+/// act on, with the defaults they apply to a field that is left out.
+fn captured_region(region: &serde_json::Value) -> serde_json::Value {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+    let on = |value: &serde_json::Value| value.as_bool().unwrap_or_default();
+    let nodes: Vec<_> = region["Nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|node| {
+            serde_json::json!({
+                "name": text(&node["Name"]),
+                "region": node["RegionID"],
+                "host": text(&node["HostName"]),
+                "cert": text(&node["CertName"]),
+                "ipv4": text(&node["IPv4"]),
+                "ipv6": text(&node["IPv6"]),
+                "derp_port": match node["DERPPort"].as_i64().unwrap_or_default() {
+                    0 => 443,
+                    port => port,
+                },
+                "stun_port": match node["STUNPort"].as_i64().unwrap_or_default() {
+                    0 => 3478,
+                    port => port.max(-1),
+                },
+                "stun_only": on(&node["STUNOnly"]),
+                "port_80": on(&node["CanPort80"]),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": region["RegionID"],
+        "code": text(&region["RegionCode"]),
+        "name": text(&region["RegionName"]),
+        "avoid": on(&region["Avoid"]),
+        "no_measure_no_home": on(&region["NoMeasureNoHome"]),
+        "nodes": nodes,
+    })
+}
+
+/// The same reduction of a region this engine adds.
+fn added_region(region: &rustscale_types::DerpRegion) -> serde_json::Value {
+    let nodes: Vec<_> = region
+        .nodes
+        .iter()
+        .map(|node| {
+            let address = |fixed: Option<String>, unused: bool| match fixed {
+                Some(address) => address,
+                None if unused => "none".to_owned(),
+                None => String::new(),
+            };
+            serde_json::json!({
+                "name": node.name,
+                "region": region.id,
+                "host": node.host_name,
+                "cert": node.cert_name.clone().unwrap_or_default(),
+                "ipv4": address(node.ipv4.map(|a| a.to_string()), node.no_ipv4),
+                "ipv6": address(node.ipv6.map(|a| a.to_string()), node.no_ipv6),
+                "derp_port": node.derp_port,
+                "stun_port": node.stun_port.map_or(-1, i64::from),
+                "stun_only": node.stun_only,
+                "port_80": node.can_port_80,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": region.id,
+        "code": region.code,
+        "name": region.name,
+        "avoid": region.avoid,
+        "no_measure_no_home": region.no_measure_no_home,
+        "nodes": nodes,
+    })
+}
+
+#[test]
+fn relays_a_policy_sets_are_sent_as_by_tailscale() {
+    let captures = load("nodeattrs");
+    let captures: Vec<&Capture> = captures.iter().filter(about_relays).collect();
+    let configured = tailscales_regions(&captures);
+
+    let mut failures = BTreeMap::new();
+    let mut compared = 0;
+    let (mut adding, mut removing, mut omitting) = (0, 0, 0);
+    for capture in captures.iter().filter(|c| c.accepted) {
+        let policy = match Policy::parse(&capture.policy) {
+            Ok(policy) => policy,
+            // Counted by the test of what is accepted.
+            Err(_) => continue,
+        };
+        let sent = policy.relays.apply(configured.clone());
+        let ids: Vec<u32> = sent.regions.iter().map(|region| region.id).collect();
+        let added: BTreeMap<String, serde_json::Value> = sent
+            .regions
+            .iter()
+            .filter(|region| region.id >= 900)
+            .map(|region| (region.id.to_string(), added_region(region)))
+            .collect();
+        for (name, device) in &capture.devices {
+            let Some(relays) = &device.relays else {
+                continue;
+            };
+            compared += 1;
+            // Tailscale sends no region scores, whatever the policy's
+            // `HomeParams` say, and this engine keeps none to send.
+            let want_added: BTreeMap<String, serde_json::Value> = relays
+                .added
+                .iter()
+                .map(|(id, region)| (id.clone(), captured_region(region)))
+                .collect();
+            if relays.home_params {
+                failures.insert(capture.test_id.clone(), format!("{name}: HomeParams sent"));
+            } else if relays.region_ids != ids {
+                failures.insert(
+                    capture.test_id.clone(),
+                    format!("{name}:\n   want {:?}\n    got {ids:?}", relays.region_ids),
+                );
+            } else if want_added != added {
+                failures.insert(
+                    capture.test_id.clone(),
+                    format!("{name}:\n   want {want_added:?}\n    got {added:?}"),
+                );
+            }
+        }
+        if !capture.devices.is_empty() {
+            adding += usize::from(!policy.relays.added.is_empty());
+            removing += usize::from(!policy.relays.removed.is_empty());
+            omitting += usize::from(policy.relays.omit_configured);
+        }
+    }
+    assert!(compared >= 15, "only {compared} devices compared");
+    // Each thing a policy can do is among what was compared.
+    assert!(
+        adding >= 3 && removing >= 1 && omitting >= 1,
+        "{adding} {removing} {omitting}"
+    );
+    check_against_known_gaps(failures, &[]);
 }
 
 const SERVERS_OWN: &str = "Tailscale accepts its own capability names as attributes; here the \

@@ -4735,6 +4735,121 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
+fn a_new_device_waits_until_an_administrator_approves_it() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    // New devices are made to wait while the server runs.
+    let shown = server.admin_text(&["settings", "show"]).unwrap();
+    assert!(shown.contains("false"), "{shown}");
+    let set = ["settings", "set", "--device-approval", "true"];
+    let shown = server.admin_text(&set).unwrap();
+    assert!(shown.contains("true"), "{shown}");
+    server.create_user("alice").unwrap();
+    let plain = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let approving = server
+        .create_auth_key("alice", &["--reusable", "--preapproved"])
+        .unwrap();
+    let logs = |why: String| -> String { format!("{why}\nServer log:\n{}", server.logs()) };
+
+    // A device with a pre-approved key joins as usual.
+    let member = TailscaleNode::start(&net, "member").unwrap();
+    join(&server, &member, &approving);
+
+    // One with an ordinary key registers, and then waits: `tailscale up`
+    // does not finish, and says where an administrator approves it.
+    let newcomer = TailscaleNode::start(&net, "newcomer").unwrap();
+    let up = newcomer
+        .up(&server.login_server(), &plain, Duration::from_secs(15))
+        .unwrap();
+    assert!(!up.success, "{}", up.output);
+    let approve_at = format!("{}/admin", server.login_server());
+    assert!(
+        up.output.contains("To approve your machine") && up.output.contains(&approve_at),
+        "{}",
+        logs(up.output.clone())
+    );
+    assert_eq!(newcomer.backend_state().unwrap(), "NeedsMachineAuth");
+    let said = newcomer.status_text().unwrap();
+    assert!(said.contains("not yet approved"), "{said}");
+    // The page the client names says how.
+    let (status, page) = rustscale_harness::http_get(server.port(), "/admin").unwrap();
+    assert_eq!(status, 200);
+    assert!(page.contains("rustscale nodes approve"), "{page}");
+
+    // It is registered and connected, and not part of the tailnet:
+    // neither device knows of the other.
+    let waiting = server
+        .admin(&["nodes", "list", "--approved", "false"])
+        .unwrap();
+    assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
+    assert_eq!(waiting[0]["hostname"], "newcomer");
+    assert_eq!(waiting[0]["online"], true, "{waiting}");
+    assert!(newcomer.status().unwrap()["Peer"].is_null());
+    member
+        .wait_for_peer_names(&[], Duration::from_secs(5))
+        .unwrap();
+    let member_ip = member.ipv4().unwrap();
+    assert!(newcomer.ping(&member_ip).is_err());
+
+    // Approved, it starts working without logging in again.
+    let id = node_id(&server, "newcomer").to_string();
+    let approved = server.admin(&["nodes", "approve", "--identifier", &id]);
+    assert_eq!(approved.unwrap()["approved"], true);
+    newcomer
+        .wait_running(Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
+    newcomer.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    member.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = newcomer
+        .ping(&member_ip)
+        .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
+    assert!(out.contains("pong"), "{out}");
+    let out = member.ping(&newcomer.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
+
+    // The approval taken back, it waits again and is gone for the other.
+    let unapproved = server.admin(&["nodes", "unapprove", "--identifier", &id]);
+    assert_eq!(unapproved.unwrap()["approved"], false);
+    newcomer
+        .wait_for_state("NeedsMachineAuth", Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
+    member
+        .wait_for_peer_names(&[], Duration::from_secs(30))
+        .unwrap();
+    assert!(member.ping(&newcomer.ipv4().unwrap_or_default()).is_err());
+
+    // Approved once more, the two reach each other again.
+    let approved = server.admin(&["nodes", "approve", "--identifier", &id]);
+    assert_eq!(approved.unwrap()["approved"], true);
+    newcomer
+        .wait_running(Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
+    member.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = member
+        .ping(&newcomer.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
+    assert!(out.contains("pong"), "{out}");
+
+    // Switched off while the server runs, the next new device joins at
+    // once with the ordinary key.
+    let set = ["settings", "set", "--device-approval", "false"];
+    let shown = server.admin_text(&set).unwrap();
+    assert!(shown.contains("false"), "{shown}");
+    let late = TailscaleNode::start(&net, "late").unwrap();
+    join(&server, &late, &plain);
+    late.wait_for_peers(2, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
+    let out = late
+        .ping(&member_ip)
+        .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
+    assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
 fn a_client_asked_to_update_starts_updating_itself() {
     require_docker!();
     let (net, _relay, server) = setup();
@@ -4932,4 +5047,110 @@ fn a_client_older_than_the_newest_listed_is_shown_as_out_of_date() {
     // Told not to look, the server knows of no newer client.
     let (node, _) = listed_under(false, all_newer, false);
     assert_eq!(node["update_available"], false);
+}
+
+/// A policy's `derpMap` decides the relays clients use. It takes the
+/// configured region out and announces the same relay as a region of
+/// its own: clients make that their relay and reach each other through
+/// it, and follow when the policy changes the region.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_use_the_relays_the_policy_sets() {
+    require_docker!();
+    let (net, relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+
+    // The server's relay, announced by the policy under another region.
+    let url = server.login_server();
+    let (host, port) = url
+        .trim_start_matches("http://")
+        .split_once(':')
+        .expect("a host and a port");
+    let policy = |code: &str| {
+        format!(
+            r#"{{
+                "derpMap": {{"Regions": {{
+                    "{configured}": null,
+                    "900": {{
+                        "RegionID": 900, "RegionCode": "{code}", "RegionName": "Set in the policy",
+                        "Nodes": [{{"Name": "900a", "RegionID": 900, "HostName": "{host}",
+                                   "DERPPort": {port}, "STUNPort": {stun}}}],
+                    }},
+                }}}},
+            }}"#,
+            configured = EmbeddedRelay::REGION_ID,
+            stun = relay.stun_port(),
+        )
+    };
+    server.set_policy(&policy("policy")).unwrap();
+
+    // Clients do not finish `tailscale up` without a relay, and the
+    // configured one is not announced: the policy's is the one they use.
+    let a = TailscaleNode::start_relay_only(&net, "node-a").unwrap();
+    let b = TailscaleNode::start_relay_only(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let home_relay = |node: &TailscaleNode| node.status().unwrap()["Self"]["Relay"].clone();
+    let both_on = |code: &str| {
+        wait_until(
+            &format!("both clients make {code:?} their relay"),
+            Duration::from_secs(100),
+            &server,
+            || home_relay(&a) == code && home_relay(&b) == code,
+        );
+    };
+    both_on("policy");
+
+    let b_ip = b.ipv4().unwrap();
+    let ping = [
+        "tailscale",
+        "ping",
+        "--until-direct=false",
+        "-c",
+        "5",
+        &b_ip,
+    ];
+    let pings_via = |code: &str| {
+        // The first relayed ping can time out while the path warms up.
+        a.container().exec(&ping).unwrap();
+        let pings = a.container().exec_ok(&ping).unwrap_or_else(|e| {
+            panic!(
+                "{e}\nServer log:\n{}\nClient log:\n{}",
+                server.logs(),
+                a.container().logs()
+            )
+        });
+        let via = format!("via DERP({code})");
+        assert_eq!(
+            pings.lines().filter(|line| line.contains(&via)).count(),
+            5,
+            "{pings}"
+        );
+    };
+    pings_via("policy");
+
+    // The policy changes its region: connected clients learn it without
+    // reconnecting.
+    server.set_policy(&policy("changed")).unwrap();
+    both_on("changed");
+    pings_via("changed");
+
+    // A section Tailscale would refuse is refused in its words and
+    // changes nothing.
+    let err = server
+        .set_policy(r#"{"derpMap": {"OmitDefaultRegions": true}}"#)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("OmitDefaultRegions specified but no custom DERP regions specified"),
+        "{err}"
+    );
+    assert_eq!(
+        server.policy().unwrap().as_deref(),
+        Some(policy("changed").as_str())
+    );
+    assert_eq!(home_relay(&a), "changed");
 }

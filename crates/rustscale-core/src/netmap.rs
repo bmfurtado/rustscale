@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
-use rustscale_plugin_api::TailnetView;
+use rustscale_plugin_api::{Ctx, TailnetView};
 use rustscale_types::{
     DerpMap, FilterRule, Node, NodeId, Role, SshRule, User, UserId, is_exit_route,
 };
@@ -92,6 +92,46 @@ impl NetMap {
     }
 }
 
+/// What a node is told while its device waits for approval: who it is,
+/// that it waits, and the relays, which a client needs to stay
+/// connected. It is not part of the tailnet, so it learns nothing of
+/// it: no peers, no rules, no names or resolvers, no capabilities.
+async fn waiting(
+    tailnet: &Tailnet,
+    ctx: &Ctx,
+    node: &Node,
+    all_users: &[User],
+) -> CoreResult<Option<NetMap>> {
+    let user = match node.user {
+        Some(id) => match all_users.iter().find(|u| u.id == id) {
+            Some(user) => Some(user.clone()),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let config = tailnet.config();
+    Ok(Some(NetMap {
+        node: node.clone(),
+        login_names: user
+            .iter()
+            .map(|u| (u.id, u.login_name(all_users).into_owned()))
+            .collect(),
+        users: user.iter().cloned().collect(),
+        user,
+        peers: Vec::new(),
+        filter: Vec::new(),
+        ssh: Vec::new(),
+        routes: BTreeMap::new(),
+        own_routes: Vec::new(),
+        derp: tailnet.derp_map_in(ctx).await?,
+        dns: DnsConfig::default(),
+        base_domain: config.base_domain.clone(),
+        client_log_upload: config.client_log_upload,
+        capabilities: BTreeMap::new(),
+        peer_capabilities: BTreeMap::new(),
+    }))
+}
+
 /// Whether `node`, given the policy `attributes` it holds, goes without
 /// its IPv4 address: the address stays the node's, but neither it nor
 /// its peers are told of it. A node with no IPv6 address keeps the one
@@ -136,6 +176,9 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     let ctx = tailnet.ctx();
     let snapshot = tailnet.snapshot().await?;
     let (nodes, all_users) = (&snapshot.nodes, &snapshot.users);
+    if let Some(node) = snapshot.waiting.iter().find(|n| n.id == id) {
+        return waiting(tailnet, &ctx, node, all_users).await;
+    }
     let Some(node) = nodes.iter().find(|n| n.id == id).cloned() else {
         return Ok(None);
     };
