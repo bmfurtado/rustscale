@@ -283,7 +283,8 @@ fn may_be_ephemeral(node: NodeId, read: PluginResult<Option<Node>>) -> bool {
 /// by, because a policy could then not tell the two apart.
 ///
 /// A letter may be of any script, since only administrators give these
-/// names. Combining marks are not letters.
+/// names. Letters are what Unicode calls alphabetic: that takes in some
+/// combining marks, such as vowel signs, and not others, such as accents.
 async fn check_new_local_name(
     tx: &dyn Transaction,
     name: &str,

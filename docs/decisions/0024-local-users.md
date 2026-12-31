@@ -48,9 +48,11 @@ fitted neither side.
   created or renamed. With an `@` it could read as an address or as
   another local user's login name. This is stricter than Headscale,
   which allows one `@`. As there, a letter may be of
-  any script (`zoë`), but a combining mark is no letter, so names in
-  scripts that need them go in `--display-name`. Only administrators
-  give these names, so it is up to them not to make two that look alike.
+  any script (`zoë`). What Unicode calls alphabetic counts as one, which
+  leaves out some combining marks; a name that needs those goes in
+  `--display-name`. Two spellings of one name are two names. Only
+  administrators give them, so it is up to them not to make two that
+  look alike.
 - **An address in `@local` from an identity provider names nobody.** The
   user is known by issuer and subject instead, as when the provider
   gives no address, so that no login can pass for a local user.
