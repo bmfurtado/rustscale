@@ -2470,8 +2470,8 @@ async fn dns_settings_of_the_configuration_file_are_not_changed() {
     assert_eq!(answer, all);
 }
 
-/// As on Tailscale, a pre-approved key outlives its creator's right to
-/// make one: a change of role leaves it as it is.
+/// Records what happens today, which note 0019 proposes to keep: a
+/// change of role leaves the pre-approved keys someone made as they are.
 #[tokio::test]
 async fn a_former_administrators_key_still_approves_devices() {
     let state = state().await;

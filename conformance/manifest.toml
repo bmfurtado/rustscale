@@ -632,7 +632,6 @@ tests = [
     "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
     "rustscale-server::admin_nodes_approve_and_unapprove_and_keys_preapprove",
     "rustscale-core::approval_belongs_to_the_device_and_all_its_nodes_share_it",
-    "rustscale-server::a_former_administrators_key_still_approves_devices",
 ]
 
 [[feature]]
