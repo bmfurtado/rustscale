@@ -1308,7 +1308,7 @@ tests = [
 id = "api.users"
 area = "api-v2"
 source = "tailscale-api"
-description = "List and read users and give them roles (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`); without `lastSeen`, and without a `status` unless it is known to be `active`; approving, suspending, restoring and deleting users are not served"
+description = "List and read users and give them roles (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`); without `lastSeen`, and without a `status` unless it is known to be `active`; a role given lasts until the next login where `[oidc] role_groups` is set; approving, suspending, restoring and deleting users are not served"
 status = "partial"
 tests = [
     "rustscale-server::users_are_listed_and_read",
