@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
-import { type Session, fetchSession, signOut } from "./api";
+import { type Session, describe, fetchSession, signOut } from "./api";
+import { MachinePage } from "./machine";
+import { Machines } from "./machines";
 import { ROLES } from "./roles";
 import { Link, usePath } from "./router";
+import { ServerProvider } from "./server";
 
 type State =
   | { at: "loading" }
   | { at: "signed-out" }
   | { at: "failed"; why: string }
   | { at: "signed-in"; session: Session };
-
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : "The server could not be reached.";
-}
 
 export function App() {
   const [state, setState] = useState<State>({ at: "loading" });
@@ -68,7 +67,7 @@ function SignIn() {
         <h2>Is your device waiting for approval?</h2>
         <p>
           If Tailscale showed you this address, your device has joined and waits for an administrator
-          to approve it. They do so on the server:
+          to approve it. They do so on the Machines page of this console, or on the server:
         </p>
         <p>
           <code>rustscale nodes list --approved false</code>
@@ -104,6 +103,9 @@ function Console({ session, onSignedOut }: ConsoleProps) {
           <Link to="/" current={path === "/"}>
             Overview
           </Link>
+          <Link to="/machines" current={path.startsWith("/machines")}>
+            Machines
+          </Link>
         </nav>
         <div className="who">
           <span className="account" title={user.login}>
@@ -120,9 +122,24 @@ function Console({ session, onSignedOut }: ConsoleProps) {
           {problem}
         </p>
       )}
-      <main className="page">{path === "/" ? <Overview session={session} /> : <NotFound />}</main>
+      <main className="page">
+        <ServerProvider session={session} onSignedOut={onSignedOut}>
+          <Page path={path} session={session} />
+        </ServerProvider>
+      </main>
     </div>
   );
+}
+
+function Page({ path, session }: { path: string; session: Session }) {
+  if (path === "/") {
+    return <Overview session={session} />;
+  }
+  if (path === "/machines") {
+    return <Machines />;
+  }
+  const machine = /^\/machines\/(\d+)$/.exec(path)?.[1];
+  return machine ? <MachinePage key={machine} id={machine} /> : <NotFound />;
 }
 
 function Overview({ session }: { session: Session }) {

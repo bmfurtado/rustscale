@@ -4,7 +4,8 @@
 //! a program needs only this server's URL.
 //!
 //! Callers are OAuth clients, created by an administrator with
-//! `rustscale oauth-clients create`. Who may do what is decided in
+//! `rustscale oauth-clients create`, and people signed in to the admin
+//! console, which is a client of this API. Who may do what is decided in
 //! [`auth`], in one place for every endpoint.
 
 pub mod auth;
@@ -15,7 +16,7 @@ mod keys;
 mod policy;
 mod settings;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;
@@ -35,9 +36,13 @@ use serde::{Deserialize, Serialize};
 use self::auth::{Action, Caller, TOKEN_LIFETIME};
 use crate::AppState;
 
+/// Where programs get their access tokens.
+pub fn token_routes() -> Router<AppState> {
+    Router::new().route("/api/v2/oauth/token", post(token))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/v2/oauth/token", post(token))
         .route(
             "/api/v2/tailnet/{tailnet}/keys",
             get(keys::list).post(keys::create),
@@ -102,7 +107,7 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 
-    fn not_found(what: &str) -> Self {
+    pub(crate) fn not_found(what: &str) -> Self {
         Self::new(StatusCode::NOT_FOUND, format!("{what} not found"))
     }
 }
@@ -170,10 +175,10 @@ impl From<CoreError> for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 /// Refuse a caller that may not do `action`.
-fn allow(caller: &Caller, action: Action) -> ApiResult<()> {
+pub(crate) fn allow(caller: &Caller, action: Action) -> ApiResult<()> {
     match caller.may(action) {
         true => Ok(()),
         false => Err(ApiError::new(

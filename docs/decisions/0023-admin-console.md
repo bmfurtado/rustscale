@@ -80,6 +80,12 @@ ready components).
   `Sec-Fetch-Site`), it must be the server's own.
 - These checks are made where the session is read, so a handler cannot
   leave them out.
+- `/api/v2` takes the session as it takes an access token, under the
+  same checks, and the person may do what their role allows at the time
+  of the request. A request that presents an access token is judged by
+  the token alone. With `[api] enabled = false` programs get no answer
+  there, and the console goes on working; with the console turned off a
+  session opens nothing.
 - Sign-in pages may not be framed or cached and load nothing.
 - Starting a sign-in needs no credential, and the provider's table of
   logins in progress is shared with devices joining and SSH checks. The
@@ -146,6 +152,10 @@ ready components).
   cookie's attributes as the browser stores them, the anti-forgery
   header and `Origin` on the sign-out request, and that the page's
   content security policy refuses nothing the console needs.
+- What the console does to a machine is checked where it counts, on
+  official Tailscale clients: one approved in the browser starts
+  running, and sees its peer renamed, with the route that was enabled,
+  and gone once it is removed.
 
 Headscale has no console, so there is nothing to compare against
-there. No Tailscale client sees any of this.
+there.

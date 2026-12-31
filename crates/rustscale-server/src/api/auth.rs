@@ -1,7 +1,9 @@
 //! Who is calling the API, and what they may do.
 //!
-//! A person calls the API with a personal access token, which does what
-//! the person's role allows at that moment.
+//! A person calls the API with a personal access token, or from the
+//! admin console with the session their browser holds (see
+//! [`crate::web`]). Either does what the person's role allows at that
+//! moment.
 //!
 //! A program calls the API as an OAuth client: it trades its client
 //! secret for an access token that lasts an hour, and sends the token
@@ -25,11 +27,13 @@ use rustscale_plugin_api::{NewOAuthClient, PluginError, PluginResult, Store};
 use rustscale_types::{
     Actor, ApiToken, OAuthClient, OAuthClientId, PersonalToken, Role, User, UserId,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::ApiError;
 use crate::AppState;
+use crate::web::{NoSession, Session};
 
 /// How long an access token lasts. Tailscale's last as long, and there
 /// as here the time cannot be changed.
@@ -59,8 +63,10 @@ pub const SCOPES: [&str; 14] = [
     "policy_file:read",
 ];
 
-/// What a caller asks to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a caller asks to do. The console is told by these names what
+/// the person using it may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Action {
     ReadKeys,
     WriteKeys,
@@ -79,6 +85,21 @@ pub enum Action {
 }
 
 impl Action {
+    pub const ALL: [Action; 12] = [
+        Action::ReadKeys,
+        Action::WriteKeys,
+        Action::ReadTokens,
+        Action::WriteTokens,
+        Action::ReadDevices,
+        Action::WriteDevices,
+        Action::ReadRoutes,
+        Action::WriteRoutes,
+        Action::ReadPolicy,
+        Action::WritePolicy,
+        Action::ReadSettings,
+        Action::WriteSettings,
+    ];
+
     fn is_read(self) -> bool {
         matches!(
             self,
@@ -429,18 +450,44 @@ fn presented_token(headers: &HeaderMap) -> Option<String> {
     basic_credentials(headers).map(|(user, _)| user)
 }
 
-/// Every handler of the API takes the caller from here: a request
-/// without a valid access token gets no further.
+/// Every handler of the API takes the caller from here: a request with
+/// neither a valid access token nor a console session gets no further.
+///
+/// A request that presents an access token stands or falls by it. Any
+/// other is the console's if its browser is signed in there, by the
+/// rules of [`Session`]: one that changes something must also show that
+/// the console made it. An `Authorization` header that holds something
+/// else does not stand in the way, since a reverse proxy that asks for a
+/// password of its own passes it on.
 impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let unauthorized = || ApiError::new(StatusCode::UNAUTHORIZED, "API token invalid");
-        let token = presented_token(&parts.headers).ok_or_else(unauthorized)?;
-        let store = &state.tailnet.plugins().store;
-        caller_for_token(&**store, SystemTime::now(), &token)
-            .await?
-            .ok_or_else(unauthorized)
+        let nobody = || match state.api_enabled {
+            true => ApiError::new(StatusCode::UNAUTHORIZED, "API token invalid"),
+            // Turned off, the API is there for the console alone.
+            false => ApiError::new(StatusCode::NOT_FOUND, "the API is turned off"),
+        };
+        let token = presented_token(&parts.headers).filter(|token| token.starts_with(TOKEN_PREFIX));
+        if let Some(token) = token {
+            if !state.api_enabled {
+                return Err(nobody());
+            }
+            let store = &state.tailnet.plugins().store;
+            let caller = caller_for_token(&**store, SystemTime::now(), &token).await?;
+            return caller.ok_or_else(nobody);
+        }
+        if !state.web {
+            return Err(nobody());
+        }
+        match Session::of(state, &parts.method, &parts.headers).await {
+            Ok(session) => Ok(Caller::User {
+                id: session.user.id,
+                role: session.user.role,
+            }),
+            Err(NoSession::SignedOut) => Err(nobody()),
+            Err(refused) => Err(refused.into()),
+        }
     }
 }
 
@@ -462,20 +509,7 @@ mod tests {
         }
     }
 
-    const ACTIONS: [Action; 12] = [
-        Action::ReadKeys,
-        Action::WriteKeys,
-        Action::ReadTokens,
-        Action::WriteTokens,
-        Action::ReadDevices,
-        Action::WriteDevices,
-        Action::ReadRoutes,
-        Action::WriteRoutes,
-        Action::ReadPolicy,
-        Action::WritePolicy,
-        Action::ReadSettings,
-        Action::WriteSettings,
-    ];
+    const ACTIONS: [Action; 12] = Action::ALL;
 
     fn allowed(caller: &Caller) -> Vec<Action> {
         ACTIONS.into_iter().filter(|a| caller.may(*a)).collect()
