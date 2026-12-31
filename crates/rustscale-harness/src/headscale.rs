@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 
 use crate::docker::{Container, Network, docker, unique_name};
+use crate::rustscale::free_port_for_container;
 
 /// Pinned so differential results don't move under us; bump deliberately.
 pub(crate) const DEFAULT_IMAGE: &str = "headscale/headscale:0.29.8";
@@ -195,26 +196,12 @@ impl Headscale {
         Self::run_with_policy(net, port, PLAIN_DNS, &oidc, &["-p", &publish], None, policy)
     }
 
-    /// A port for [`start_with_oidc`](Self::start_with_oidc): free on
-    /// this machine, and below the range the kernel takes source ports
-    /// from. Headscale connects to the provider before it listens, and
-    /// inside its container such a connection can be given the very
-    /// port it is about to listen on, which then fails with "address
-    /// already in use".
+    /// A port for [`start_with_oidc`](Self::start_with_oidc). Headscale
+    /// connects to the provider before it listens, and inside its
+    /// container the kernel can give such a connection the very port it
+    /// is about to listen on, so this is not one the kernel picks.
     pub fn oidc_port() -> anyhow::Result<u16> {
-        use std::hash::{BuildHasher, Hasher};
-        const RANGE: std::ops::Range<u16> = 20000..30000;
-        let random = std::collections::hash_map::RandomState::new();
-        for attempt in 0..100u64 {
-            let mut hasher = random.build_hasher();
-            hasher.write_u64(attempt);
-            let span = u64::from(RANGE.end - RANGE.start);
-            let port = RANGE.start + u16::try_from(hasher.finish() % span)?;
-            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                return Ok(port);
-            }
-        }
-        bail!("no free port between {} and {}", RANGE.start, RANGE.end)
+        free_port_for_container()
     }
 
     /// The redirect URI of a Headscale started on `port`.
@@ -363,6 +350,15 @@ impl Headscale {
     /// Create a reusable pre-auth key for `user_id` whose nodes get
     /// `tags`, e.g. `tag:server`.
     pub fn create_tagged_auth_key(&self, user_id: u64, tags: &[&str]) -> anyhow::Result<String> {
+        self.create_key(user_id, &["--reusable"], tags)
+    }
+
+    /// Create a pre-auth key for `user_id` that one node can use, once.
+    pub fn create_single_use_auth_key(&self, user_id: u64) -> anyhow::Result<String> {
+        self.create_key(user_id, &[], &[])
+    }
+
+    fn create_key(&self, user_id: u64, options: &[&str], tags: &[&str]) -> anyhow::Result<String> {
         let user = user_id.to_string();
         let tags = tags.join(",");
         let mut args = vec![
@@ -371,10 +367,10 @@ impl Headscale {
             "create",
             "--user",
             &user,
-            "--reusable",
             "--expiration",
             "1h",
         ];
+        args.extend_from_slice(options);
         if !tags.is_empty() {
             args.extend_from_slice(&["--tags", &tags]);
         }

@@ -170,9 +170,11 @@ check_client_versions = true
 [api]
 # The part of Tailscale's API v2 that rustscale serves, at
 # <server_url>/api/v2, for programs written for Tailscale such as its
-# Kubernetes operator. Nothing is served without a token of an OAuth
-# client, and there is none until `rustscale oauth-clients create` makes
-# one. Set this to false to not serve the API at all.
+# Kubernetes operator. Nothing is served to a program without a token of
+# an OAuth client, and there is none until `rustscale oauth-clients
+# create` makes one. Set this to false to serve no program at all. The
+# admin console calls the API as the person signed in there, and does so
+# either way.
 enabled = true
 
 # Where users, nodes, keys and the policy are kept: a SQLite database file,

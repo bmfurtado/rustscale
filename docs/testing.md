@@ -149,7 +149,7 @@ These tests are not compared with Headscale yet: the pinned release
 answers the request to publish a record with 501, and the feature is
 only on its main branch (#136).
 
-The admin console is tested in Chromium. `web/e2e/console.mjs` drives
+The admin console is tested in Chromium. The scripts in `web/e2e` drive
 it with Playwright against a `RustscaleProcess` serving HTTPS, started
 by the `console` test of `rustscale-server`. Locally the test is skipped
 with a message where the built console, `web/node_modules` or Node is

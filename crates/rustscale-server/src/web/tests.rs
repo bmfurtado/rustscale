@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use rustscale_types::{Role, User};
+use rustscale_types::{NodeId, Role, User};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -54,6 +54,57 @@ impl Site {
             headers,
             body: String::from_utf8(bytes.to_vec()).unwrap(),
         }
+    }
+
+    /// A call to the API as the console's script makes it, or, without
+    /// `csrf`, as another site's page could have the browser make it.
+    /// `authorization` is what such a header of the request holds.
+    async fn call(
+        &self,
+        (method, path): (&str, &str),
+        cookie: &str,
+        csrf: Option<&str>,
+        authorization: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if !cookie.is_empty() {
+            req = req.header(header::COOKIE, cookie);
+        }
+        if let Some(csrf) = csrf {
+            req = (req.header(CSRF_HEADER, csrf)).header("origin", &*self.state.server_url);
+        }
+        if let Some(authorization) = authorization {
+            req = req.header(header::AUTHORIZATION, authorization);
+        }
+        let body = match body {
+            Value::Null => Body::empty(),
+            body => Body::from(body.to_string()),
+        };
+        let app = self.app.clone();
+        let res = app.oneshot(req.body(body).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Sign the local user `name` in with a link: their session cookie
+    /// and its anti-forgery token.
+    async fn console_of(&self, name: &str) -> (String, String) {
+        let path = self.link_for(name).await;
+        let cookie = self.send("POST", &path, "", None).await.cookie();
+        let csrf = self.session_info(&cookie).await.csrf;
+        (cookie, csrf)
+    }
+
+    async fn given_name(&self, node: NodeId) -> String {
+        let store = &self.state.tailnet.plugins().store;
+        store.get_node(node).await.unwrap().unwrap().given_name
     }
 
     /// Sign in at the provider as `who`, up to the provider's answer.
@@ -692,4 +743,165 @@ async fn the_console_page_answers_its_addresses_and_loads_only_from_this_server(
         page.body
     );
     assert!(page.body.contains("href=\"/admin/login\""), "{}", page.body);
+}
+
+const DEVICES: (&str, &str) = ("GET", "/api/v2/tailnet/-/devices");
+
+#[tokio::test]
+async fn the_console_calls_the_api_as_the_person_signed_in() {
+    let site = site("https://rs.example", None);
+    let node = site.node_of(1, "laptop", "carol").await;
+    let rename = format!("/api/v2/device/{}/name", node.0);
+    let rename = ("POST", rename.as_str());
+    let erin = site.local_user("erin", Role::ItAdmin).await;
+    let (cookie, csrf) = site.console_of("erin").await;
+
+    let (status, seen) = site.call(DEVICES, &cookie, None, None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["devices"][0]["hostname"], "laptop");
+    let (status, _) = site
+        .call(rename, &cookie, Some(&csrf), None, json!({"name": "desk"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(site.given_name(node).await, "desk");
+
+    // What the browser sends by itself is not enough to change anything,
+    // whatever the endpoint.
+    for csrf in [None, Some("cd".repeat(32))] {
+        let body = json!({"name": "taken"});
+        let (status, why) = site
+            .call(rename, &cookie, csrf.as_deref(), None, body)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+        assert_eq!(why["message"], "the request does not come from the console");
+        assert_eq!(site.given_name(node).await, "desk");
+    }
+
+    // The role is the one held now, not the one signed in with.
+    let net = &site.state.tailnet;
+    net.set_user_role(erin.id, Role::Auditor).await.unwrap();
+    let (status, _) = site.call(DEVICES, &cookie, None, None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = site
+        .call(rename, &cookie, Some(&csrf), None, json!({"name": "mine"}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(site.given_name(node).await, "desk");
+    net.set_user_role(erin.id, Role::Member).await.unwrap();
+    let (status, _) = site.call(DEVICES, &cookie, None, None, Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_request_with_an_access_token_stands_or_falls_by_it() {
+    let site = site("https://rs.example", None);
+    site.local_user("erin", Role::Owner).await;
+    let (cookie, _) = site.console_of("erin").await;
+    let list = async |authorization: &str| {
+        let answer = site.call(DEVICES, &cookie, None, Some(authorization), Value::Null);
+        answer.await.0
+    };
+    let token = crate::api::tests::token(&site.state, &["auth_keys:read"], &[]).await;
+    // The token may not read devices, and the session does not add to it.
+    assert_eq!(
+        list(&format!("Bearer {token}")).await,
+        StatusCode::FORBIDDEN
+    );
+    let unknown = format!("Bearer {token}0");
+    assert_eq!(list(&unknown).await, StatusCode::UNAUTHORIZED);
+    // The password a reverse proxy asked for is not a token: the session
+    // counts. On its own it opens nothing.
+    let proxy = "Basic b3BzOnNlY3JldA==";
+    assert_eq!(list(proxy).await, StatusCode::OK);
+    let (status, _) = site.call(DEVICES, "", None, Some(proxy), Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_console_and_the_api_are_turned_off_apart_from_each_other() {
+    let on = site("https://rs.example", None);
+    on.local_user("erin", Role::Owner).await;
+    let (cookie, _) = on.console_of("erin").await;
+    let token = crate::api::tests::token(&on.state, &["all:read"], &[]).await;
+    let bearer = format!("Bearer {token}");
+    let with = |api: bool, web: bool| {
+        let mut state = on.state.clone().with_web(web);
+        state.api_enabled = api;
+        Site {
+            app: crate::router(state.clone()),
+            state,
+        }
+    };
+    let by_session = async |site: &Site| {
+        let answer = site.call(DEVICES, &cookie, None, None, Value::Null);
+        answer.await.0
+    };
+    let by_token = async |site: &Site| {
+        let answer = site.call(DEVICES, "", None, Some(&bearer), Value::Null);
+        answer.await.0
+    };
+    let no_api = with(false, true);
+    assert_eq!(by_session(&no_api).await, StatusCode::OK);
+    assert_eq!(by_token(&no_api).await, StatusCode::NOT_FOUND);
+    let no_console = with(true, false);
+    assert_eq!(by_session(&no_console).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(by_token(&no_console).await, StatusCode::OK);
+    let neither = with(false, false);
+    assert_eq!(by_session(&neither).await, StatusCode::NOT_FOUND);
+    assert_eq!(by_token(&neither).await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_console_is_told_what_its_person_may_do() {
+    let site = site("https://rs.example", None);
+    let may = async |name: &str, role| {
+        site.local_user(name, role).await;
+        let (cookie, _) = site.console_of(name).await;
+        let page = site.session(&cookie).await;
+        serde_json::from_str::<Value>(&page.body).unwrap()["may"].clone()
+    };
+    let reads = json!([
+        "read-keys",
+        "read-tokens",
+        "read-devices",
+        "read-routes",
+        "read-policy",
+        "read-settings",
+        "read-users"
+    ]);
+    assert_eq!(may("ann", Role::Auditor).await, reads);
+    let owner = may("olga", Role::Owner).await;
+    assert_eq!(owner.as_array().unwrap().len(), 14, "{owner}");
+}
+
+#[tokio::test]
+async fn a_client_is_asked_to_update_by_those_who_manage_devices() {
+    let site = site("https://rs.example", None);
+    let node = site.node_of(1, "laptop", "carol").await;
+    site.local_user("erin", Role::ItAdmin).await;
+    site.local_user("nora", Role::NetworkAdmin).await;
+    let path = format!("/admin/api/devices/{}/update", node.0);
+    let update = ("POST", path.as_str());
+
+    let (cookie, csrf) = site.console_of("nora").await;
+    let (status, _) = site
+        .call(update, &cookie, Some(&csrf), None, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (cookie, csrf) = site.console_of("erin").await;
+    let (status, why) = site.call(update, &cookie, None, None, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+    let (status, why) = site
+        .call(update, &cookie, Some(&csrf), None, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let why = why["message"].as_str().unwrap();
+    assert!(why.contains("is not connected"), "{why}");
+    for missing in ["99", "laptop"] {
+        let path = format!("/admin/api/devices/{missing}/update");
+        let (status, _) = site
+            .call(("POST", &path), &cookie, Some(&csrf), None, Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }

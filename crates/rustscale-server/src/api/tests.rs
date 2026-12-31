@@ -93,7 +93,7 @@ async fn token_request(app: &Router, basic: Option<(&str, &str)>, form: &[(&str,
 }
 
 /// A token of a new client with `scopes` and `tags`.
-pub(super) async fn token(state: &AppState, scopes: &[&str], tags: &[&str]) -> String {
+pub(crate) async fn token(state: &AppState, scopes: &[&str], tags: &[&str]) -> String {
     let (id, secret) = client(state, scopes, tags).await;
     let form = [
         ("grant_type", "client_credentials"),

@@ -31,12 +31,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rustscale_core::ConsoleSignIn;
 use rustscale_plugin_api::{Identity, LoginPurpose, RegistrationId, WebSession};
-use rustscale_types::{Role, User, UserId};
+use rustscale_types::{NodeId, Role, User, UserId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::AppState;
+use crate::admin::update_refusal;
+use crate::api::auth::{Action, Caller};
+use crate::api::{ApiError, ApiResult, allow};
 use crate::login::{
     HOW_TO_APPROVE_A_DEVICE, account_of, begin_login, cookie, escape, failed, hash, is_token,
     message, page, random_token, redirect, same, with_cookie,
@@ -77,6 +80,7 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route("/admin/logout", post(logout))
         .route("/admin/api/session", get(session))
+        .route("/admin/api/devices/{id}/update", post(update_client))
 }
 
 /// A sign-in link made on the admin socket, waiting to be used.
@@ -266,9 +270,9 @@ struct Message {
     message: String,
 }
 
-impl IntoResponse for NoSession {
-    fn into_response(self) -> Response {
-        let (status, message) = match self {
+impl NoSession {
+    fn answer(&self) -> (StatusCode, &'static str) {
+        match self {
             NoSession::SignedOut => (StatusCode::UNAUTHORIZED, "not signed in"),
             NoSession::Forged => (
                 StatusCode::FORBIDDEN,
@@ -278,7 +282,20 @@ impl IntoResponse for NoSession {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the session could not be read",
             ),
-        };
+        }
+    }
+}
+
+impl From<NoSession> for ApiError {
+    fn from(refused: NoSession) -> Self {
+        let (status, message) = refused.answer();
+        ApiError::new(status, message)
+    }
+}
+
+impl IntoResponse for NoSession {
+    fn into_response(self) -> Response {
+        let (status, message) = self.answer();
         let body = Json(Message {
             message: message.into(),
         });
@@ -580,6 +597,9 @@ async fn link_sign_in(State(state): State<AppState>, Path(token): Path<String>) 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub user: SessionUser,
+    /// What the user's role lets them do now, so that the console offers
+    /// nothing the server would refuse. The server asks again each time.
+    pub may: Vec<Action>,
     /// Sent back in the `x-rustscale-csrf` header of every request that
     /// changes something.
     pub csrf: String,
@@ -610,7 +630,14 @@ async fn session(State(state): State<AppState>, session: Session) -> Response {
             return NoSession::Failed.into_response();
         }
     };
+    let caller = Caller::User {
+        id: session.user.id,
+        role: session.user.role,
+    };
     let info = SessionInfo {
+        may: (Action::ALL.into_iter())
+            .filter(|action| caller.may(*action))
+            .collect(),
         user: SessionUser {
             id: session.user.id.0,
             login,
@@ -623,6 +650,32 @@ async fn session(State(state): State<AppState>, session: Session) -> Response {
         expires: format_time(session.session.expires_at),
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(info)).into_response()
+}
+
+/// `POST /admin/api/devices/{id}/update`: ask the device's Tailscale
+/// client to update itself. Answers 204 once the client has started;
+/// the version the device reports later says whether it worked. This is
+/// here because Tailscale's API has no such request.
+async fn update_client(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let caller = Caller::User {
+        id: session.user.id,
+        role: session.user.role,
+    };
+    allow(&caller, Action::WriteDevices)?;
+    let missing = || ApiError::not_found("device");
+    let id = NodeId(id.parse().map_err(|_| missing())?);
+    let node = state.tailnet.plugins().store.get_node(id).await?;
+    let node = node.ok_or_else(missing)?;
+    let outcome = state.tailnet.update_client(id).await?;
+    if let Some((status, why)) = update_refusal(&node, outcome.ok_or_else(missing)?) {
+        return Err(ApiError::new(status, why));
+    }
+    tracing::info!(node = id.0, by = ?caller.actor(), "client update started from the console");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /admin/logout`: end this browser's session.

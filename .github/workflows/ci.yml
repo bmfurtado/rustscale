@@ -50,8 +50,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # TODO(#10): add pinned older releases once the support window is decided.
-        tailscale: [stable, unstable]
+        # The pinned release is the oldest one supported, the same as
+        # OLDEST_CLIENT in crates/rustscale-server/src/control.rs.
+        tailscale: [stable, unstable, v1.86]
     env:
       RUSTSCALE_TS_VERSION: ${{ matrix.tailscale }}
       # The console's browser test fails rather than skips if the console,

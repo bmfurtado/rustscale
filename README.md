@@ -116,10 +116,11 @@ Administrators sign in to the admin console at `<server_url>/admin`,
 through the identity provider of `[oidc]`: every role but `member` may.
 Without a provider, `rustscale web login --user LOGIN` prints a link
 that signs a browser in once, and `rustscale web sessions list` and
-`revoke` show and end sessions. So far the console shows who is signed
-in and what their role may do;
+`revoke` show and end sessions. So far the console has the tailnet's
+machines, to approve, rename, tag, expire, update and remove, and to
+enable the routes of;
 [`docs/decisions/0023-admin-console.md`](docs/decisions/0023-admin-console.md)
-says what its pages will be.
+says what more it will have.
 
 With `metrics_listen_addr` set, the server serves Prometheus metrics at
 `/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists
@@ -171,6 +172,13 @@ install chromium` in `web/`) and is skipped where a piece is missing.
 
 `RUSTSCALE_TS_VERSION` picks the `tailscale/tailscale` image tag for
 integration tests (default `stable`).
+
+### Supported Tailscale clients
+
+The latest ten minor releases, today 1.86 to 1.104. An older client is
+refused and told to update. The tests run with the newest stable release,
+the newest unstable one and the oldest supported one. See
+[the decision](docs/decisions/0025-client-versions.md).
 
 See [docs/testing.md](docs/testing.md) for how conformance is checked.
 

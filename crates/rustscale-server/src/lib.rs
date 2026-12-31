@@ -48,7 +48,8 @@ pub struct AppState {
     /// trailing slash. Login URLs handed to clients are built on it.
     pub server_url: Arc<str>,
     pub metrics: Arc<Metrics>,
-    /// Whether the public listener serves the API under `/api/v2`.
+    /// Whether programs may call the API under `/api/v2`. The admin
+    /// console calls it either way.
     pub api_enabled: bool,
     /// What devices may do while no policy is set.
     pub default_policy: config::DefaultPolicy,
@@ -548,6 +549,10 @@ pub fn router(state: AppState) -> Router {
         .merge(control::routes())
         .merge(login::routes());
     let router = match state.api_enabled {
+        true => router.merge(api::token_routes()),
+        false => router,
+    };
+    let router = match state.api_enabled || state.web {
         true => router.merge(api::routes()),
         false => router,
     };

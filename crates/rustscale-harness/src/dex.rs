@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 
 use crate::browser::{Browser, Page};
 use crate::docker::{Container, Network, unique_name};
-use crate::rustscale::free_port;
+use crate::rustscale::free_port_for_container;
 
 /// Pinned so results don't move under us; bump deliberately.
 const DEFAULT_IMAGE: &str = "dexidp/dex:v2.45.0";
@@ -45,7 +45,7 @@ impl Dex {
     /// Docker, so the test's [`Browser`] can follow the URL too.
     pub fn start(net: &Network, issuer_host: &str, redirect_uri: &str) -> anyhow::Result<Self> {
         let image = std::env::var("RUSTSCALE_DEX_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
-        let port = free_port()?;
+        let port = free_port_for_container()?;
         let issuer = format!("http://{issuer_host}:{port}/dex");
         let config = format!(
             r#"issuer: {issuer}

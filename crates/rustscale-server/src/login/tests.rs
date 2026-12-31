@@ -694,7 +694,7 @@ fn identity(subject: &str) -> Identity {
 
 impl Site {
     /// A node of the provider user `subject`, on machine `machine`.
-    async fn node_of(&self, machine: u8, hostname: &str, subject: &str) -> NodeId {
+    pub(crate) async fn node_of(&self, machine: u8, hostname: &str, subject: &str) -> NodeId {
         let id = self.device(machine, hostname).await;
         let approval = rustscale_core::Approval::Login(identity(subject));
         let (node, _) = self
