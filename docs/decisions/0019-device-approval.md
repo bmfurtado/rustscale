@@ -100,8 +100,10 @@ A Network admin, and a client with only `auth_keys`, may not approve
 a device, but can let devices in with a pre-approved key. Tailscale
 works the same way: its documentation asks only for the right to
 generate keys, and for the `auth_keys` scope when an OAuth client
-passes `preauthorized=true`. Tailscale's GitHub Action and its
-Kubernetes operator rely on that.
+passes `preauthorized=true`. Tailscale's GitHub Action relies on that:
+its identity needs only `auth_keys`, and the nodes it makes are
+pre-approved. The maintainer chose this over asking for the right to
+approve devices as well (2026-12-31).
 
 ### For the API v2
 
