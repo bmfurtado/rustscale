@@ -99,9 +99,9 @@ the database, takes effect at once, and changes no device that is
 already registered; `rustscale settings show` shows it.
 
 An `ssh` rule with `"action": "check"` holds a connection until the
-person connecting has shown that it is them. They are shown a link. With
-`[oidc]`, it has them sign in at the provider again and confirm the
-connection. For a user the administrator created, the page behind it
+person connecting has shown that it is them. They are shown a link. For
+a user of a login provider, it has them sign in there again and confirm
+the connection. For a user the administrator created, the page behind it
 names the `rustscale ssh-checks approve` command for an administrator to
 run; `rustscale ssh-checks list` shows the connections waiting.
 
@@ -115,8 +115,8 @@ its newest clients; `check_client_versions = false` under `[auto_update]`
 turns that off.
 
 Administrators sign in to the admin console at `<server_url>/admin`,
-through the identity provider of `[oidc]`: every role but `member` may.
-Without a provider, `rustscale web login --user LOGIN` prints a link
+through a login provider: every role but `member` may.
+Without one, `rustscale web login --user LOGIN` prints a link
 that signs a browser in once, and `rustscale web sessions list` and
 `revoke` show and end sessions. The console has the tailnet's
 machines, to approve, rename, tag, expire, update and remove, and to
