@@ -103,6 +103,7 @@ fn identity(sub: &str, name: &str) -> Identity {
         },
         key_expiry: None,
         role: None,
+        email_unknown: false,
     }
 }
 
@@ -2330,6 +2331,54 @@ async fn logins_are_matched_to_users_by_issuer_and_subject_only() {
     assert_eq!(same.name, "alice.smith");
     assert_eq!((first.user, second.user), (Some(user.id), Some(user.id)));
     assert_eq!(net.plugins().store.list_users().await.unwrap().len(), 2);
+}
+
+/// A login whose provider could not be asked for the email leaves the
+/// email it would have cleared, and the user with it, alone.
+#[tokio::test]
+async fn a_login_does_not_clear_an_email_the_provider_could_not_be_asked_for() {
+    for store in both_stores() {
+        let net = Tailnet::new(Plugins::with_store(Arc::clone(&store)));
+        let mut unanswered = identity("sub-1", "alice");
+        unanswered.profile.email = None;
+        unanswered.profile.name = "renamed".into();
+        unanswered.role = Some(Role::Admin);
+        unanswered.email_unknown = true;
+
+        // Someone new has no email to lose.
+        let id = pending(net.register(input(1, 1, None)).await.unwrap());
+        net.complete_registration(&id, Approval::Login(unanswered.clone()))
+            .await
+            .unwrap();
+        let id = pending(net.register(input(2, 2, None)).await.unwrap());
+        let (_, alice) = net
+            .complete_registration(&id, Approval::Login(identity("sub-1", "alice")))
+            .await
+            .unwrap();
+        assert_eq!(alice.email.as_deref(), Some("alice@example.com"));
+
+        let id = pending(net.register(input(3, 3, None)).await.unwrap());
+        assert!(matches!(
+            net.complete_registration(&id, Approval::Login(unanswered.clone()))
+                .await,
+            Err(CoreError::ProviderSilent)
+        ));
+        assert!(matches!(
+            net.console_sign_in(unanswered.clone()).await,
+            Err(CoreError::ProviderSilent)
+        ));
+        assert_eq!(
+            store.get_user(alice.id).await.unwrap().as_ref(),
+            Some(&alice)
+        );
+        assert_eq!(store.list_nodes().await.unwrap().len(), 2);
+
+        // A provider that says there is none is believed.
+        unanswered.email_unknown = false;
+        net.console_sign_in(unanswered).await.unwrap();
+        let user = store.get_user(alice.id).await.unwrap().unwrap();
+        assert_eq!(user.email, None);
+    }
 }
 
 #[tokio::test]

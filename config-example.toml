@@ -244,7 +244,9 @@ inactivity_timeout = "30m"
 # # Roles by group, set at every login; a user in none of these groups
 # # becomes a member, whatever `users set-role` said. Leave out to set
 # # roles only with `users set-role`. Roles: owner, admin, network-admin,
-# # it-admin, billing-admin, auditor.
+# # it-admin, billing-admin, auditor. If the provider sends groups only
+# # from its userinfo endpoint and that does not answer, the login is
+# # refused and has to be tried again.
 # role_groups = { admin = ["netops"], auditor = ["security"] }
 # # Set to false to accept emails the provider does not mark as verified.
 # # The policy and peers then know users by addresses nobody checked.

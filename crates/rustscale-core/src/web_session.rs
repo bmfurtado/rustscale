@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use rustscale_plugin_api::{Identity, NewWebSession, PluginError, WebSession, WebSessionId};
 use rustscale_types::{User, UserId};
 
-use crate::{CoreResult, Tailnet, within};
+use crate::{CoreResult, Tailnet, keeps_email, within};
 
 /// How often, at most, the use of a session is written down. An idle
 /// timeout is exact to within this.
@@ -47,6 +47,7 @@ impl Tailnet {
             let before = tx
                 .user_by_provider_identity(&identity.profile.identity)
                 .await?;
+            keeps_email(before.as_ref(), &identity)?;
             let role = identity
                 .role
                 .or(before.as_ref().map(|user| user.role))

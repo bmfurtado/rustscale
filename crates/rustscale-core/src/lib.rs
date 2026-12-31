@@ -214,6 +214,13 @@ pub enum CoreError {
     FixedInConfig(&'static str),
     #[error("{0}")]
     UnusableDns(String),
+    /// A login that would have cleared the user's email because the
+    /// provider could not be asked for it.
+    #[error(
+        "the identity provider did not answer when asked about your account; \
+         try again in a few minutes"
+    )]
+    ProviderSilent,
     #[error("you cannot change your own role")]
     OwnRole,
     #[error("only an Owner can make someone an Owner or change an Owner's role")]
@@ -236,6 +243,17 @@ async fn node_key_in_use(
 ) -> CoreResult<bool> {
     let holder = store.node_by_node_key(node_key).await?;
     Ok(holder.is_some_and(|node| &node.machine_key != machine_key))
+}
+
+/// Refuse a login that would clear the email of `before`, the user as
+/// stored, only because the provider could not be asked for it. Policy
+/// rules that name the email would stop matching.
+fn keeps_email(before: Option<&User>, identity: &Identity) -> CoreResult<()> {
+    let stored = before.is_some_and(|user| user.email.is_some());
+    match identity.email_unknown && identity.profile.email.is_none() && stored {
+        true => Err(CoreError::ProviderSilent),
+        false => Ok(()),
+    }
 }
 
 /// The user `node` belongs to; `None` for a tagged node that belongs
@@ -978,6 +996,10 @@ impl Tailnet {
             let by_administrator = matches!(approval, Approval::Admin(_));
             let (user, key_expiry) = match approval {
                 Approval::Login(identity) => {
+                    let before = state
+                        .user_by_provider_identity(&identity.profile.identity)
+                        .await?;
+                    keeps_email(before.as_ref(), &identity)?;
                     let user = state.upsert_provider_user(identity.profile).await?;
                     // The provider's word on the role, where it has one,
                     // replaces what was stored: in the same transaction,
