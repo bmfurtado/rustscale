@@ -26,6 +26,7 @@ interface Server {
   send: (method: Method, path: string, sent?: Sent) => Promise<Response>;
   get: (path: string) => Promise<unknown>;
   post: (path: string, body?: unknown) => Promise<unknown>;
+  patch: (path: string, body: unknown) => Promise<unknown>;
   remove: (path: string) => Promise<unknown>;
   /** Whether to offer the person something of this kind. */
   may: (action: Action) => boolean;
@@ -63,6 +64,7 @@ export function ServerProvider({ session, onSignedOut, children }: ServerProvide
       send,
       get: (path) => call("GET", path),
       post: (path, body) => call("POST", path, body),
+      patch: (path, body) => call("PATCH", path, body),
       remove: (path) => call("DELETE", path),
       may: (action) => session.may.includes(action),
     };

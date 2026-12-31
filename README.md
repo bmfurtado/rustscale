@@ -119,8 +119,8 @@ that signs a browser in once, and `rustscale web sessions list` and
 `revoke` show and end sessions. So far the console has the tailnet's
 machines, to approve, rename, tag, expire, update and remove, and to
 enable the routes of, its users, to change the roles of, the policy file,
-to edit, check and save, and auth keys and API access tokens, to create
-and revoke;
+to edit, check and save, auth keys and API access tokens, to create and
+revoke, and the setting that new devices wait for approval;
 [`docs/decisions/0023-admin-console.md`](docs/decisions/0023-admin-console.md)
 says what more it will have.
 

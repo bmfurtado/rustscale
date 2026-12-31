@@ -97,7 +97,7 @@ export async function signOut(session: Session): Promise<void> {
   }
 }
 
-export type Method = "GET" | "POST" | "DELETE";
+export type Method = "GET" | "POST" | "PATCH" | "DELETE";
 
 export interface Sent {
   headers?: Record<string, string>;

@@ -383,3 +383,43 @@ fn roles_are_changed_in_a_browser_by_those_who_may() {
     assert_eq!(role_of("olga"), "owner");
     assert_eq!(role_of("ann"), "auditor");
 }
+
+/// Device approval switched on in the browser holds up the next official
+/// client, and switched off lets one in again.
+#[test]
+#[ignore = "needs docker, node and a browser; run in the integration CI job"]
+fn an_administrator_switches_device_approval_in_a_browser() {
+    require!(missing());
+    let _turn = alone();
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    for (name, role) in [("erin", "it-admin"), ("nora", "network-admin")] {
+        server.create_user(name).unwrap();
+        server.admin(&["users", "set-role", name, role]).unwrap();
+    }
+    let run = |step: &str, name: &str| {
+        let link = link(&server, name);
+        let login = format!("{name}@local");
+        let step = [("CONSOLE_STEP", step)];
+        drive(&server, "settings.mjs", &login, &link, &step)
+    };
+    let ca = server.ca_file().unwrap();
+    let state_of_new = |name: &str| {
+        let node = TailscaleNode::start_trusting(&net, name, ca).unwrap();
+        let key = server.create_auth_key("erin", &[]).unwrap();
+        let joined = node.up(&server.login_server(), &key, Duration::from_secs(20));
+        let joined = joined.unwrap();
+        let state = node.backend_state().unwrap();
+        eprintln!("{name}: {state}, {}", joined.output);
+        state
+    };
+
+    require!(run("on", "erin"));
+    assert_eq!(state_of_new("held"), "NeedsMachineAuth");
+    require!(run("look", "nora"));
+    require!(run("off", "erin"));
+    assert_eq!(state_of_new("free"), "Running");
+}
