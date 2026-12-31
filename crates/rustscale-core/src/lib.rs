@@ -26,11 +26,10 @@ use std::time::{Duration, SystemTime};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{
-    AllowAll, AuthDecision, AuthProvider, Ctx, DerpSource, DnsPropagation, DnsProvider,
-    ExitNodeProvider, Grant, Identity, InteractiveAuth, LocalProfile, NewNode, PluginError,
-    PluginResult, PolicyEngine, PostureProvider, RegistrationId, RegistrationRequest, RequestId,
-    RouterRoutes, StateCtx, Store, TagGiver, TailnetPolicy, TailnetView, Transaction,
-    tags_not_permitted,
+    AllowAll, AuthDecision, AuthProvider, Ctx, DerpSource, DnsPropagation, DnsProvider, Grant,
+    Identity, InteractiveAuth, LocalProfile, NewNode, PluginError, PluginResult, PolicyEngine,
+    RegistrationId, RegistrationRequest, RequestId, RouterRoutes, StateCtx, Store, StoreOps,
+    TagGiver, TailnetPolicy, TailnetView, Transaction, tags_not_permitted,
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
@@ -70,8 +69,6 @@ pub struct Plugins {
     /// for the same identities.
     pub interactive: Vec<Arc<dyn InteractiveAuth>>,
     pub policy: Option<Arc<dyn PolicyEngine>>,
-    pub exit_nodes: Vec<Arc<dyn ExitNodeProvider>>,
-    pub posture: Vec<Arc<dyn PostureProvider>>,
     /// Merged in order; later sources override earlier regions with the same id.
     pub derp: Vec<Arc<dyn DerpSource>>,
     /// Writes the DNS records that prove a node holds its name to a
@@ -91,8 +88,6 @@ impl Plugins {
             auth: Vec::new(),
             interactive: Vec::new(),
             policy: None,
-            exit_nodes: Vec::new(),
-            posture: Vec::new(),
             derp: Vec::new(),
             dns: None,
             dns_propagation: None,
@@ -241,7 +236,7 @@ pub type CoreResult<T> = Result<T, CoreError>;
 /// Whether `node_key` is the key of a node on a machine other than
 /// `machine_key`.
 async fn node_key_in_use(
-    store: &dyn Store,
+    store: &dyn StoreOps,
     node_key: &NodeKey,
     machine_key: &MachineKey,
 ) -> CoreResult<bool> {
@@ -262,7 +257,7 @@ fn keeps_email(before: Option<&User>, identity: &Identity) -> CoreResult<()> {
 
 /// The user `node` belongs to; `None` for a tagged node that belongs
 /// to its tags alone.
-async fn user_of(store: &dyn Store, node: &Node) -> CoreResult<Option<User>> {
+async fn user_of(store: &dyn StoreOps, node: &Node) -> CoreResult<Option<User>> {
     let Some(id) = node.user else {
         return Ok(None);
     };
@@ -723,7 +718,7 @@ impl Tailnet {
     async fn ask_providers(
         &self,
         ctx: &Ctx,
-        store: &dyn Store,
+        store: &dyn StoreOps,
         request: &RegistrationRequest,
     ) -> PluginResult<Option<AuthDecision>> {
         let state = StateCtx::new(ctx, store, self.plugins.policy.as_deref());
@@ -813,7 +808,7 @@ impl Tailnet {
     async fn register_in(
         &self,
         ctx: &Ctx,
-        state: &dyn Store,
+        state: &dyn StoreOps,
         input: &RegisterInput,
     ) -> CoreResult<Registered> {
         let refused = |reason: String| Ok(Registered::Refused(RegisterOutcome::Denied { reason }));
@@ -988,7 +983,7 @@ impl Tailnet {
         // and none can be admitted between here and the commit below.
         let completed = within(&ctx, async {
             let tx = self.store().begin().await?;
-            let state: &dyn Store = &*tx;
+            let state: &dyn StoreOps = &*tx;
             let mut role_changed = false;
             // Taken out first, so two completions cannot both admit a node.
             // If admitting fails the waiting client finds the registration
@@ -1105,7 +1100,7 @@ impl Tailnet {
     async fn tags_for(
         &self,
         ctx: &Ctx,
-        store: &dyn Store,
+        store: &dyn StoreOps,
         user: UserId,
         requested: BTreeSet<String>,
         cut: bool,
@@ -1143,7 +1138,7 @@ impl Tailnet {
     async fn tags_in_place_of(
         &self,
         ctx: &Ctx,
-        store: &dyn Store,
+        store: &dyn StoreOps,
         grant: &Grant,
         requested: &BTreeSet<String>,
     ) -> CoreResult<()> {
@@ -1192,7 +1187,7 @@ impl Tailnet {
     async fn admit(
         &self,
         ctx: &Ctx,
-        store: &dyn Store,
+        store: &dyn StoreOps,
         machine_key: MachineKey,
         node_key: NodeKey,
         hostname: &str,
@@ -1904,7 +1899,7 @@ impl Tailnet {
     async fn approve_by_policy(
         &self,
         ctx: &Ctx,
-        state: &dyn Store,
+        state: &dyn StoreOps,
         node: &mut Node,
     ) -> CoreResult<bool> {
         let Some(engine) = &self.plugins.policy else {
@@ -2690,7 +2685,7 @@ impl Tailnet {
     /// judges by the policy calls this first, and no policy change can
     /// commit while its transaction is open, so the whole operation is
     /// judged by the one policy the store holds.
-    async fn follow_stored_policy(&self, ctx: &Ctx, store: &dyn Store) -> PluginResult<()> {
+    async fn follow_stored_policy(&self, ctx: &Ctx, store: &dyn StoreOps) -> PluginResult<()> {
         let Some(engine) = &self.plugins.policy else {
             return Ok(());
         };

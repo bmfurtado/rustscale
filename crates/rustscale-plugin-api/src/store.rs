@@ -122,33 +122,21 @@ pub struct WebSession {
     pub created_at: SystemTime,
     pub expires_at: SystemTime,
     /// When the session was last used, as last noted by
-    /// [`Store::touch_web_session`]; when it was created, until then.
+    /// [`StoreOps::touch_web_session`]; when it was created, until then.
     pub last_seen: SystemTime,
 }
 
-/// Persistent tailnet state. Implementations: in-memory (tests) and SQLite.
-/// The core is the only caller; front ends go through the core.
+/// What can be done with the stored state of a tailnet, both on a
+/// [`Store`] and in one of its [`Transaction`]s. Whoever may be given
+/// either, such as an authentication plugin, takes this, so it can
+/// neither begin a transaction nor end the one it was given. See
+/// `docs/decisions/0029-store-traits.md`.
 ///
-/// Each method takes effect on its own. To make several take effect
-/// together or not at all, run them on a [`Transaction`] from
-/// [`Store::begin`].
+/// On a [`Store`] each method takes effect on its own; in a transaction,
+/// with the rest of the transaction.
 #[async_trait]
-pub trait Store: Send + Sync + std::fmt::Debug {
+pub trait StoreOps: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
-
-    /// Start a transaction: a view of the store whose changes take effect
-    /// together when it is committed, and not at all when it is dropped.
-    ///
-    /// Until then the changes are visible only through the transaction.
-    /// Transactions run one at a time: `begin` waits for an open one to
-    /// end, and so may any other call on the store, so whoever holds a
-    /// transaction makes every call of that operation through it. Keep
-    /// one open only for store calls, never across a call to another
-    /// service.
-    ///
-    /// Fails with [`crate::PluginError::Invalid`] when called on a
-    /// transaction: they do not nest.
-    async fn begin(&self) -> PluginResult<Box<dyn Transaction>>;
 
     /// Create a local user, whose identity is
     /// [`ProviderIdentity::local`] of the id they are given. Fails with [`crate::PluginError::Conflict`]
@@ -156,10 +144,6 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// every user it creates ([`User::created_at`]).
     async fn create_user(&self, name: &str) -> PluginResult<User>;
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>>;
-    /// The local user with this name. If there is none, the user from an
-    /// identity provider with this name, or
-    /// [`crate::PluginError::Conflict`] if several of them share it.
-    async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>>;
     /// The user with exactly this issuer and this subject.
     async fn user_by_provider_identity(
         &self,
@@ -192,7 +176,7 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn rename_user(&self, id: UserId, name: &str) -> PluginResult<User>;
     /// Replace a local user's display name, email and picture with
     /// `profile`, absent fields included. Fails like
-    /// [`Store::rename_user`] for a missing user and for one from an
+    /// [`StoreOps::rename_user`] for a missing user and for one from an
     /// identity provider.
     async fn set_user_profile(&self, id: UserId, profile: LocalProfile) -> PluginResult<User>;
     /// Returns whether a user was deleted. Fails with
@@ -283,7 +267,7 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn policy(&self) -> PluginResult<Option<String>>;
     /// Replaces the policy file; `None` goes back to having no policy.
     async fn set_policy(&self, text: Option<&str>) -> PluginResult<()>;
-    /// How many times [`Store::set_policy`] has taken effect: 0 until the
+    /// How many times [`StoreOps::set_policy`] has taken effect: 0 until the
     /// first, and one more with each, removals included. It names the
     /// policy something was judged by, and tells a writer whether the
     /// policy changed since they read it.
@@ -336,11 +320,32 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     async fn bump_generation(&self) -> PluginResult<u64>;
 }
 
-/// An open transaction: everything a [`Store`] does, applied together by
-/// [`Transaction::commit`]. Dropping it without committing undoes all of
-/// it. A call that fails leaves the transaction usable.
+/// Persistent tailnet state. Implementations: in-memory (tests) and SQLite.
+/// The core is the only caller; front ends go through the core.
+///
+/// Each method takes effect on its own. To make several take effect
+/// together or not at all, run them on a [`Transaction`] from
+/// [`Store::begin`].
 #[async_trait]
-pub trait Transaction: Store {
+pub trait Store: StoreOps {
+    /// Start a transaction: a view of the store whose changes take effect
+    /// together when it is committed, and not at all when it is dropped.
+    ///
+    /// Until then the changes are visible only through the transaction.
+    /// Transactions run one at a time: `begin` waits for an open one to
+    /// end, and so may any other call on the store, so whoever holds a
+    /// transaction makes every call of that operation through it. Keep
+    /// one open only for store calls, never across a call to another
+    /// service.
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>>;
+}
+
+/// An open transaction: every operation of a [`Store`], applied together
+/// by [`Transaction::commit`]. Dropping it without committing undoes all
+/// of it. A call that fails leaves the transaction usable. Transactions
+/// do not nest.
+#[async_trait]
+pub trait Transaction: StoreOps {
     /// Make the transaction's changes take effect. If this fails, none of
     /// them did.
     async fn commit(self: Box<Self>) -> PluginResult<()>;
