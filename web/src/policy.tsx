@@ -12,6 +12,12 @@ const Editor = lazy(() => import("./editor").then(({ Editor }) => ({ default: Ed
 const PATH = "/api/v2/tailnet/-/acl";
 const HUJSON = "application/hujson";
 
+/**
+ * A list, after any comments. The server takes one for tests to run
+ * against the file in force, and answers about that file.
+ */
+const LIST = /^(?:\s|\/\/[^\n]*\n|\/\*[^]*?\*\/)*\[/;
+
 /** The policy file as it was read, and what has been made of it. */
 export interface PolicyDraft {
   /** Tells one reading of the file from the next. */
@@ -45,18 +51,23 @@ export function Policy({ draft, setDraft }: PolicyProps) {
   const writes = may("write-policy");
   const edited = draft !== null && draft.text !== draft.saved;
 
-  const load = useCallback(async () => {
-    const file = await reading(await send("GET", PATH, { headers: { accept: HUJSON } }));
-    setDraft(() => file);
-  }, [send, setDraft]);
+  const load = useCallback(
+    async () => reading(await send("GET", PATH, { headers: { accept: HUJSON } })),
+    [send],
+  );
 
-  // Read again on every visit, unless there are changes to keep.
-  const [keep] = useState(edited);
+  // Read again on every visit, unless there are changes to keep, also
+  // those made while it is being read.
+  const [before] = useState(draft);
   useEffect(() => {
-    if (!keep) {
-      load().catch((error: unknown) => setVerdict({ ok: false, text: describe(error) }));
+    if (before && before.text !== before.saved) {
+      return;
     }
-  }, [keep, load]);
+    load().then(
+      (file) => setDraft((now) => (now === before ? file : now)),
+      (error: unknown) => setVerdict({ ok: false, text: describe(error) }),
+    );
+  }, [before, load, setDraft]);
 
   useEffect(() => {
     if (!edited) {
@@ -76,6 +87,10 @@ export function Policy({ draft, setDraft }: PolicyProps) {
   );
 
   const check = async (text: string) => {
+    if (LIST.test(text)) {
+      setVerdict({ ok: false, text: "This is a list of tests, not a policy file." });
+      return;
+    }
     setBusy(true);
     try {
       const response = await send("POST", `${PATH}/validate`, { body: text });
@@ -186,7 +201,8 @@ export function Policy({ draft, setDraft }: PolicyProps) {
           action="Discard changes"
           danger
           onConfirm={async () => {
-            await load();
+            const file = await load();
+            setDraft(() => file);
             setVerdict(null);
           }}
           onClose={() => setAsking(null)}

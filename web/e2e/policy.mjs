@@ -76,6 +76,37 @@ const steps = {
     await page.getByText("The file is valid and its tests pass.").waitFor();
     await picture(page, "policy");
 
+    // The server would take a list of tests for one to run against the
+    // file in force, and say nothing about what is in the editor.
+    for (const list of ["[]", '// mine\n[{"src": "x@local", "accept": ["100.64.0.1:22"]}]']) {
+      await editor.fill(list);
+      await press(page, "Check");
+      await page.getByRole("alert").getByText("list of tests").waitFor();
+    }
+
+    // Nor is anything lost that is typed while the file is read again.
+    await press(page, "Discard changes");
+    await press(page.getByRole("dialog"), "Discard changes");
+    await editor.getByText("No policy file is set.").waitFor();
+    await page.getByRole("link", { name: "Machines" }).click();
+    let answer;
+    const held = new Promise((resolve) => {
+      answer = resolve;
+    });
+    await page.route(ACL, async (route) => {
+      await held;
+      await route.continue();
+    });
+    await page.getByRole("link", { name: "Access policy" }).click();
+    await editor.fill(POLICY);
+    const read = page.waitForResponse(ACL);
+    answer();
+    await (await read).finished();
+    await page.unroute(ACL);
+    await page.getByRole("heading", { name: "Access policy" }).click();
+    await page.getByText("Not saved yet").waitFor();
+    await editor.getByText("Written in the console.").waitFor();
+
     // Someone else saves the file first, as another tab would.
     const status = await page.evaluate(async (path) => {
       const session = await (await fetch("/admin/api/session")).json();
