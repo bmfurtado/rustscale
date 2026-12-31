@@ -82,9 +82,14 @@ then runs to the end and prints them all before it fails for the
 unlisted ones.
 
 Plugins of the same kind are held to one behaviour by shared suites in
-`rustscale_plugin_api::testing`. Every `Store` backend calls each function
-of `testing::store` from a test of its own; add new store behaviour there,
-not to one backend's tests.
+`rustscale_plugin_api::testing`. A plugin crate runs the suite of its
+trait with one line in its tests, such as
+`rustscale_plugin_api::store_tests!(Arc::new(MyStore::new()));`, which
+makes one test per case under the case's own name. A case added to a
+suite reaches every plugin that way, also those kept elsewhere. Add new
+store behaviour there, not to one backend's tests.
+`cargo xtask conformance` knows these tests, so the manifest can name
+them.
 
 Tests that run clients against rustscale turn on its own relay and
 STUN server (`EmbeddedRelay` in the harness), so the relay is exercised

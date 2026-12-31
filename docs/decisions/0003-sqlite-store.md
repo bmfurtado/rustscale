@@ -45,8 +45,8 @@ Transactions on that one connection are described in
 ## Every store passes the same suite
 
 `rustscale_plugin_api::testing::store` (feature `testing`) holds what any
-`Store` must do. Each backend calls every function of the suite from its
-own tests, so the in-memory store used by most tests cannot drift from
+`Store` must do. Each backend has every case of the suite run by one line
+in its own tests, `store_tests!`, so the in-memory store used by most tests cannot drift from
 the one used in production, and third-party stores can hold themselves to
 the same behaviour.
 
