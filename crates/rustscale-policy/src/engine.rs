@@ -5,8 +5,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rustscale_plugin_api::{
-    Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TagGiver, TailnetView,
-    tags_not_permitted,
+    AllowAll, Ctx, PluginError, PluginResult, PolicyEngine, RouterRoutes, TagGiver, TailnetPolicy,
+    TailnetView, tags_not_permitted,
 };
 use rustscale_types::{DerpMap, FilterRule, IpNet, NodeId, SshRule, User};
 
@@ -67,12 +67,74 @@ fn policy_users(users: &[User]) -> Vec<PolicyUser> {
         .collect()
 }
 
-/// An evaluation and what it was computed from.
+/// What one policy means for one tailnet.
+#[derive(Debug)]
+struct InForce {
+    policy: Arc<Policy>,
+    evaluation: Evaluation,
+}
+
+impl TailnetPolicy for InForce {
+    fn visible_peers(&self, node: NodeId) -> Vec<NodeId> {
+        self.evaluation.peers(node.0).map(NodeId).collect()
+    }
+
+    fn filter_for(&self, node: NodeId) -> Vec<FilterRule> {
+        self.evaluation.filter(node.0).to_vec()
+    }
+
+    fn ssh_rules_for(&self, node: NodeId) -> Vec<SshRule> {
+        self.evaluation.ssh(node.0).to_vec()
+    }
+
+    fn peer_routes(&self, node: NodeId, routers: &[RouterRoutes]) -> BTreeMap<NodeId, Vec<IpNet>> {
+        let routers: Vec<Router> = routers
+            .iter()
+            .map(|router| Router {
+                id: router.node.0,
+                serving: router.serving.clone(),
+                standby: router.standby.clone(),
+            })
+            .collect();
+        self.evaluation
+            .peer_routes(node.0, &routers)
+            .into_iter()
+            .map(|(peer, routes)| (NodeId(peer), routes))
+            .collect()
+    }
+
+    fn attributes(&self, node: NodeId) -> Option<&BTreeSet<String>> {
+        self.evaluation.attributes().get(&node.0)
+    }
+
+    fn derp_map(&self, configured: DerpMap) -> DerpMap {
+        self.policy.relays.apply(configured)
+    }
+}
+
+/// Nodes reach nothing, see no peers and are told of no routes.
+#[derive(Debug)]
+struct Nothing;
+
+impl TailnetPolicy for Nothing {
+    fn visible_peers(&self, _node: NodeId) -> Vec<NodeId> {
+        Vec::new()
+    }
+
+    fn filter_for(&self, _node: NodeId) -> Vec<FilterRule> {
+        Vec::new()
+    }
+
+    fn peer_routes(&self, _: NodeId, _: &[RouterRoutes]) -> BTreeMap<NodeId, Vec<IpNet>> {
+        BTreeMap::new()
+    }
+}
+
+/// An evaluation and the tailnet it was computed from.
 #[derive(Debug)]
 struct Cached {
-    policy: Arc<Policy>,
     snapshot: Snapshot,
-    evaluation: Arc<Evaluation>,
+    in_force: Arc<InForce>,
 }
 
 /// What nodes may do while no policy has been set.
@@ -93,10 +155,8 @@ pub enum DefaultPolicy {
 pub struct AclPolicyEngine {
     default: DefaultPolicy,
     policy: RwLock<Option<Arc<Policy>>>,
-    /// The last evaluation. Building one
-    /// netmap asks for a filter and a peer list, and a change to the
-    /// tailnet rebuilds every node's netmap, all against the same policy
-    /// and snapshot.
+    /// The last evaluation. Most changes to the tailnet, such as a node's
+    /// new endpoint, leave everything a policy goes by as it was.
     cache: Mutex<Option<Cached>>,
 }
 
@@ -114,35 +174,13 @@ impl AclPolicyEngine {
         }
     }
 
-    /// The evaluation of the policy in force for `view`, or `None` when no
-    /// policy is set.
-    fn evaluation(&self, view: TailnetView<'_>) -> Option<Arc<Evaluation>> {
-        // Neither lock is held while user code runs, and each guards a
-        // plain value swap, so a poisoned lock still holds a whole value.
-        let policy = self
-            .policy
+    fn policy(&self) -> Option<Arc<Policy>> {
+        // Each lock guards a plain value swap, so a poisoned one still
+        // holds a whole value.
+        self.policy
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()?;
-        let snapshot = Snapshot::of(view);
-
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = &*cache
-            && Arc::ptr_eq(&cached.policy, &policy)
-            && cached.snapshot == snapshot
-        {
-            return Some(Arc::clone(&cached.evaluation));
-        }
-        let evaluation = Arc::new(policy.evaluate(Tailnet {
-            users: &snapshot.users,
-            nodes: &snapshot.nodes,
-        }));
-        *cache = Some(Cached {
-            policy,
-            snapshot,
-            evaluation: Arc::clone(&evaluation),
-        });
-        Some(evaluation)
+            .clone()
     }
 }
 
@@ -219,12 +257,7 @@ impl PolicyEngine for AclPolicyEngine {
         by: TagGiver<'_>,
         tags: &BTreeSet<String>,
     ) -> PluginResult<()> {
-        let policy = self
-            .policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some(policy) = policy else {
+        let Some(policy) = self.policy() else {
             // Without a policy nothing defines tags, so nothing refuses
             // one, except to someone who gives only what they hold.
             return match by {
@@ -242,46 +275,31 @@ impl PolicyEngine for AclPolicyEngine {
         checked.map_err(|e| PluginError::Invalid(e.to_string()))
     }
 
-    fn filter_for(
-        &self,
-        _ctx: &Ctx,
-        view: TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<FilterRule>> {
-        Ok(match self.evaluation(view) {
-            Some(evaluation) => evaluation.filter(node.0).to_vec(),
-            None => match self.default {
-                DefaultPolicy::AllowAll => vec![FilterRule::allow_all()],
-                DefaultPolicy::DenyAll => Vec::new(),
-            },
-        })
-    }
-
-    fn ssh_rules_for(
-        &self,
-        _ctx: &Ctx,
-        view: TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<SshRule>> {
-        // SSH access is only ever granted by a rule. With no policy set
-        // there are none, even where the default lets every device reach
-        // every other.
-        Ok(self
-            .evaluation(view)
-            .map(|evaluation| evaluation.ssh(node.0).to_vec())
-            .unwrap_or_default())
-    }
-
-    fn derp_map(&self, _ctx: &Ctx, configured: DerpMap) -> PluginResult<DerpMap> {
-        let policy = self
-            .policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        Ok(match policy {
-            Some(policy) => policy.relays.apply(configured),
-            None => configured,
-        })
+    fn evaluate(&self, _ctx: &Ctx, view: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
+        let Some(policy) = self.policy() else {
+            return Ok(match self.default {
+                DefaultPolicy::AllowAll => Arc::new(AllowAll::new(view)),
+                DefaultPolicy::DenyAll => Arc::new(Nothing),
+            });
+        };
+        let snapshot = Snapshot::of(view);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = &*cache
+            && Arc::ptr_eq(&cached.in_force.policy, &policy)
+            && cached.snapshot == snapshot
+        {
+            return Ok(Arc::clone(&cached.in_force) as _);
+        }
+        let evaluation = policy.evaluate(Tailnet {
+            users: &snapshot.users,
+            nodes: &snapshot.nodes,
+        });
+        let in_force = Arc::new(InForce { policy, evaluation });
+        *cache = Some(Cached {
+            snapshot,
+            in_force: Arc::clone(&in_force),
+        });
+        Ok(in_force)
     }
 
     fn auto_approved_routes(
@@ -292,12 +310,7 @@ impl PolicyEngine for AclPolicyEngine {
     ) -> PluginResult<Vec<IpNet>> {
         // Without a policy there are no `autoApprovers`, whatever the
         // default lets nodes reach.
-        let Some(policy) = self
-            .policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        else {
+        let Some(policy) = self.policy() else {
             return Ok(Vec::new());
         };
         let Some(advertised) = view
@@ -321,78 +334,6 @@ impl PolicyEngine for AclPolicyEngine {
             .into_iter()
             .filter(|route| policy.auto_approves(tailnet, device, *route))
             .collect())
-    }
-
-    fn peer_routes(
-        &self,
-        _ctx: &Ctx,
-        view: TailnetView<'_>,
-        node: NodeId,
-        routers: &[RouterRoutes],
-    ) -> PluginResult<BTreeMap<NodeId, Vec<IpNet>>> {
-        Ok(match self.evaluation(view) {
-            Some(evaluation) => {
-                let routers: Vec<Router> = routers
-                    .iter()
-                    .map(|router| Router {
-                        id: router.node.0,
-                        serving: router.serving.clone(),
-                        standby: router.standby.clone(),
-                    })
-                    .collect();
-                evaluation
-                    .peer_routes(node.0, &routers)
-                    .into_iter()
-                    .map(|(peer, routes)| (NodeId(peer), routes))
-                    .collect()
-            }
-            None => match self.default {
-                DefaultPolicy::AllowAll => routers
-                    .iter()
-                    .filter(|router| router.node != node && !router.serving.is_empty())
-                    .map(|router| (router.node, router.serving.clone()))
-                    .collect(),
-                DefaultPolicy::DenyAll => BTreeMap::new(),
-            },
-        })
-    }
-
-    fn visible_peers(
-        &self,
-        _ctx: &Ctx,
-        view: TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<NodeId>> {
-        Ok(match self.evaluation(view) {
-            Some(evaluation) => evaluation.peers(node.0).map(NodeId).collect(),
-            None => match self.default {
-                DefaultPolicy::AllowAll => view
-                    .nodes
-                    .iter()
-                    .map(|n| n.id)
-                    .filter(|id| *id != node)
-                    .collect(),
-                DefaultPolicy::DenyAll => Vec::new(),
-            },
-        })
-    }
-
-    fn node_attributes(
-        &self,
-        _ctx: &Ctx,
-        view: TailnetView<'_>,
-    ) -> PluginResult<BTreeMap<NodeId, BTreeSet<String>>> {
-        // Without a policy no node is given any, under either default.
-        Ok(self
-            .evaluation(view)
-            .map(|evaluation| {
-                evaluation
-                    .attributes()
-                    .iter()
-                    .map(|(node, attributes)| (NodeId(*node), attributes.clone()))
-                    .collect()
-            })
-            .unwrap_or_default())
     }
 }
 
@@ -450,12 +391,18 @@ mod tests {
     }"#;
 
     fn peers(engine: &AclPolicyEngine, view: TailnetView<'_>, node: u64) -> Vec<u64> {
-        let peers = engine.visible_peers(&ctx(), view, NodeId(node)).unwrap();
+        let peers = engine
+            .evaluate(&ctx(), view)
+            .unwrap()
+            .visible_peers(NodeId(node));
         peers.into_iter().map(|id| id.0).collect()
     }
 
     fn sources(engine: &AclPolicyEngine, view: TailnetView<'_>, node: u64) -> Vec<Vec<String>> {
-        let rules = engine.filter_for(&ctx(), view, NodeId(node)).unwrap();
+        let rules = engine
+            .evaluate(&ctx(), view)
+            .unwrap()
+            .filter_for(NodeId(node));
         rules.into_iter().map(|rule| rule.src_ips).collect()
     }
 
@@ -469,7 +416,7 @@ mod tests {
         let engine = AclPolicyEngine::new();
         assert_eq!(peers(&engine, view, 2), [1, 3]);
         assert_eq!(
-            engine.filter_for(&ctx(), view, NodeId(2)).unwrap(),
+            engine.evaluate(&ctx(), view).unwrap().filter_for(NodeId(2)),
             [FilterRule::allow_all()]
         );
 
@@ -491,8 +438,9 @@ mod tests {
         assert!(peers(&engine, view, 3).is_empty());
         assert!(
             engine
-                .filter_for(&ctx(), view, NodeId(3))
+                .evaluate(&ctx(), view)
                 .unwrap()
+                .filter_for(NodeId(3))
                 .is_empty()
         );
 
@@ -892,7 +840,10 @@ mod tests {
             };
             (1..=4)
                 .filter(|id| {
-                    let rules = engine.ssh_rules_for(&ctx(), view, NodeId(*id)).unwrap();
+                    let rules = engine
+                        .evaluate(&ctx(), view)
+                        .unwrap()
+                        .ssh_rules_for(NodeId(*id));
                     !rules.is_empty()
                 })
                 .collect()
@@ -940,7 +891,10 @@ mod tests {
                 users: &users,
                 nodes: &nodes,
             };
-            let rules = engine.ssh_rules_for(&ctx(), view, NodeId(5)).unwrap();
+            let rules = engine
+                .evaluate(&ctx(), view)
+                .unwrap()
+                .ssh_rules_for(NodeId(5));
             (rules.iter())
                 .flat_map(|rule| rule.ssh_users.values())
                 .filter(|login| !login.is_empty())
@@ -1068,6 +1022,37 @@ mod tests {
             )
             .unwrap();
         assert!(peers(&engine, view, 3).is_empty());
+    }
+
+    /// Whoever holds an answer goes on being told what it said, and a
+    /// change that means nothing to the policy gives the same one.
+    #[test]
+    fn an_answer_is_of_one_policy_and_one_tailnet() {
+        let (users, mut nodes) = (users(), [node(1, 1, &[]), node(3, 1, &["tag:web"])]);
+        let engine = AclPolicyEngine::new();
+        engine.set_policy(&ctx(), Some(POLICY)).unwrap();
+        let ask = |nodes: &[Node]| {
+            let view = TailnetView {
+                users: &users,
+                nodes,
+            };
+            engine.evaluate(&ctx(), view).unwrap()
+        };
+        let first = ask(&nodes);
+        nodes[0].endpoints = vec!["192.0.2.1:41641".parse().unwrap()];
+        assert!(Arc::ptr_eq(&first, &ask(&nodes)));
+
+        engine
+            .set_policy(
+                &ctx(),
+                Some(r#"{"tagOwners": {"tag:web": []}, "acls": []}"#),
+            )
+            .unwrap();
+        let second = ask(&nodes);
+        assert_eq!(first.visible_peers(NodeId(3)), [NodeId(1)]);
+        assert_eq!(first.filter_for(NodeId(3)).len(), 1);
+        assert!(second.visible_peers(NodeId(3)).is_empty());
+        assert!(second.filter_for(NodeId(3)).is_empty());
     }
 
     #[test]

@@ -2529,6 +2529,19 @@ async fn an_expired_node_must_log_in_again_and_is_cut_off_meanwhile() {
     assert_eq!(net.netmap(peer.id).await.unwrap().unwrap().peers.len(), 1);
 }
 
+/// The answer of a test engine that shows no node to another.
+#[derive(Debug)]
+struct Isolated;
+
+impl TailnetPolicy for Isolated {
+    fn visible_peers(&self, _: NodeId) -> Vec<NodeId> {
+        Vec::new()
+    }
+    fn filter_for(&self, _: NodeId) -> Vec<rustscale_types::FilterRule> {
+        Vec::new()
+    }
+}
+
 /// A policy engine with a two-word language: `open` lets everyone see
 /// everyone, `closed` isolates every node and knows no tags, anything
 /// else is refused.
@@ -2538,6 +2551,46 @@ struct WordPolicy {
     /// Whether the SSH rule holds connections for a check instead of
     /// letting them in: the policy `checking`.
     checking: Mutex<bool>,
+    /// How often it was asked what its policy means.
+    asked: Mutex<usize>,
+}
+
+/// What a [`WordPolicy`] that is not closed means for a tailnet.
+#[derive(Debug)]
+struct Open {
+    nodes: Vec<Node>,
+    checking: bool,
+}
+
+impl TailnetPolicy for Open {
+    fn visible_peers(&self, node: NodeId) -> Vec<NodeId> {
+        let ids = self.nodes.iter().map(|n| n.id);
+        ids.filter(|id| *id != node).collect()
+    }
+
+    fn filter_for(&self, _: NodeId) -> Vec<rustscale_types::FilterRule> {
+        Vec::new()
+    }
+
+    /// Every other node may log in as root; while `checking`, after a
+    /// check.
+    fn ssh_rules_for(&self, node: NodeId) -> Vec<rustscale_types::SshRule> {
+        vec![rustscale_types::SshRule {
+            principals: self
+                .nodes
+                .iter()
+                .filter(|n| n.id != node)
+                .filter_map(|n| n.ipv4.map(std::net::IpAddr::V4))
+                .collect(),
+            ssh_users: [("root".to_owned(), "root".to_owned())].into(),
+            action: match self.checking {
+                true => rustscale_types::SshAction::Check,
+                false => rustscale_types::SshAction::Accept,
+            },
+            check_period: None,
+            accept_env: Vec::new(),
+        }]
+    }
 }
 
 impl PolicyEngine for WordPolicy {
@@ -2596,59 +2649,15 @@ impl PolicyEngine for WordPolicy {
             _ => Ok(()),
         }
     }
-
-    fn filter_for(
-        &self,
-        _: &Ctx,
-        _: rustscale_plugin_api::TailnetView<'_>,
-        _: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
-        Ok(Vec::new())
-    }
-
-    /// While open, every other node may log in as root; while
-    /// `checking`, after a check.
-    fn ssh_rules_for(
-        &self,
-        _: &Ctx,
-        view: rustscale_plugin_api::TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
+    fn evaluate(&self, _: &Ctx, view: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
+        *self.asked.lock().unwrap() += 1;
         if *self.closed.lock().unwrap() {
-            return Ok(Vec::new());
+            return Ok(Arc::new(Isolated));
         }
-        Ok(vec![rustscale_types::SshRule {
-            principals: view
-                .nodes
-                .iter()
-                .filter(|n| n.id != node)
-                .filter_map(|n| n.ipv4.map(std::net::IpAddr::V4))
-                .collect(),
-            ssh_users: [("root".to_owned(), "root".to_owned())].into(),
-            action: match *self.checking.lock().unwrap() {
-                true => rustscale_types::SshAction::Check,
-                false => rustscale_types::SshAction::Accept,
-            },
-            check_period: None,
-            accept_env: Vec::new(),
-        }])
-    }
-
-    fn visible_peers(
-        &self,
-        _: &Ctx,
-        view: rustscale_plugin_api::TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<NodeId>> {
-        if *self.closed.lock().unwrap() {
-            return Ok(Vec::new());
-        }
-        Ok(view
-            .nodes
-            .iter()
-            .map(|n| n.id)
-            .filter(|id| *id != node)
-            .collect())
+        Ok(Arc::new(Open {
+            nodes: view.nodes.to_vec(),
+            checking: *self.checking.lock().unwrap(),
+        }))
     }
 }
 
@@ -3333,6 +3342,55 @@ async fn netmaps_of_a_generation_share_one_snapshot() {
         );
         drop(online);
     }
+}
+
+/// The policy engine is asked once for all maps of a tailnet that stays
+/// as it is, and again when the policy or the tailnet changes.
+#[tokio::test]
+async fn the_policy_engine_is_asked_once_for_the_maps_of_all_nodes() {
+    let store = Arc::new(MemoryStore::new());
+    let user = store.create_user("alice").await.unwrap();
+    let mut plugins = Plugins::with_store(store);
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user.id),
+    }));
+    let engine = Arc::new(WordPolicy::default());
+    plugins.policy = Some(Arc::clone(&engine) as _);
+    let net = Tailnet::new(plugins);
+    let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    let peers = async |of: &Node| net.netmap(of.id).await.unwrap().unwrap().peers.len();
+    let asked = || std::mem::take(&mut *engine.asked.lock().unwrap());
+
+    asked();
+    for node in [&a, &b, &a] {
+        assert_eq!(peers(node).await, 1);
+    }
+    net.derp_map().await.unwrap();
+    net.nodes_without_ipv4().await.unwrap();
+    // A node that comes online changes nothing a policy speaks of.
+    let _online = net.connect(b.id);
+    assert_eq!(peers(&a).await, 1);
+    assert_eq!(asked(), 1);
+
+    let c = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+    assert_eq!((peers(&a).await, peers(&c).await), (2, 2));
+    assert_eq!(asked(), 1);
+
+    net.set_policy("closed").await.unwrap();
+    asked();
+    assert_eq!((peers(&a).await, peers(&c).await), (0, 0));
+    assert!(asked() <= 1);
+
+    // An engine given another policy for the same tailnet is asked again.
+    let snapshot = net.snapshot().await.unwrap();
+    let ctx = net.ctx();
+    let answer = async || net.policy_for(&ctx, &snapshot).await.unwrap();
+    assert!(answer().await.visible_peers(a.id).is_empty());
+    engine.set_policy(&ctx, Some("open")).unwrap();
+    *net.engine_policy() = Some(99);
+    assert_eq!(answer().await.visible_peers(a.id).len(), 2);
 }
 
 /// A snapshot is of one moment: read while nodes register, it never
@@ -4556,25 +4614,6 @@ impl PolicyEngine for RouteApprover {
     ) -> PluginResult<()> {
         Ok(())
     }
-    fn filter_for(
-        &self,
-        _: &Ctx,
-        _: TailnetView<'_>,
-        _: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
-        Ok(Vec::new())
-    }
-    fn ssh_rules_for(
-        &self,
-        _: &Ctx,
-        _: TailnetView<'_>,
-        _: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
-        Ok(Vec::new())
-    }
-    fn visible_peers(&self, _: &Ctx, _: TailnetView<'_>, _: NodeId) -> PluginResult<Vec<NodeId>> {
-        Ok(Vec::new())
-    }
     fn auto_approved_routes(
         &self,
         _: &Ctx,
@@ -4593,6 +4632,9 @@ impl PolicyEngine for RouteApprover {
                 _ => ten.contains(route),
             })
             .collect())
+    }
+    fn evaluate(&self, _: &Ctx, _: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
+        Ok(Arc::new(Isolated))
     }
 }
 
@@ -4698,6 +4740,34 @@ struct Steerer {
     through: Mutex<Option<u64>>,
 }
 
+/// The answer of a [`Steerer`].
+#[derive(Debug)]
+struct Steered {
+    nodes: Vec<NodeId>,
+    through: Option<NodeId>,
+}
+
+impl TailnetPolicy for Steered {
+    fn visible_peers(&self, node: NodeId) -> Vec<NodeId> {
+        self.nodes.iter().copied().filter(|n| *n != node).collect()
+    }
+    fn filter_for(&self, _: NodeId) -> Vec<rustscale_types::FilterRule> {
+        Vec::new()
+    }
+    fn peer_routes(&self, _: NodeId, routers: &[RouterRoutes]) -> BTreeMap<NodeId, Vec<IpNet>> {
+        routers
+            .iter()
+            .map(|router| {
+                let mut routes = nets(&["10.9.0.0/16"]);
+                if Some(router.node) == self.through {
+                    routes.extend(router.serving.iter().chain(&router.standby));
+                }
+                (router.node, routes)
+            })
+            .collect()
+    }
+}
+
 impl PolicyEngine for Steerer {
     fn name(&self) -> &'static str {
         "test-steerer"
@@ -4718,53 +4788,11 @@ impl PolicyEngine for Steerer {
     ) -> PluginResult<()> {
         Ok(())
     }
-    fn filter_for(
-        &self,
-        _: &Ctx,
-        _: TailnetView<'_>,
-        _: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
-        Ok(Vec::new())
-    }
-    fn ssh_rules_for(
-        &self,
-        _: &Ctx,
-        _: TailnetView<'_>,
-        _: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
-        Ok(Vec::new())
-    }
-    fn visible_peers(
-        &self,
-        _: &Ctx,
-        view: TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<NodeId>> {
-        Ok(view
-            .nodes
-            .iter()
-            .map(|n| n.id)
-            .filter(|n| *n != node)
-            .collect())
-    }
-    fn peer_routes(
-        &self,
-        _: &Ctx,
-        _: TailnetView<'_>,
-        _: NodeId,
-        routers: &[RouterRoutes],
-    ) -> PluginResult<BTreeMap<NodeId, Vec<IpNet>>> {
-        let through = self.through.lock().unwrap().map(NodeId);
-        Ok(routers
-            .iter()
-            .map(|router| {
-                let mut routes = nets(&["10.9.0.0/16"]);
-                if Some(router.node) == through {
-                    routes.extend(router.serving.iter().chain(&router.standby));
-                }
-                (router.node, routes)
-            })
-            .collect())
+    fn evaluate(&self, _: &Ctx, view: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
+        Ok(Arc::new(Steered {
+            nodes: view.nodes.iter().map(|n| n.id).collect(),
+            through: self.through.lock().unwrap().map(NodeId),
+        }))
     }
 }
 
@@ -5197,6 +5225,22 @@ async fn a_machine_is_not_given_a_second_tagged_node() {
 #[derive(Debug)]
 struct Attributor;
 
+/// The answer of an [`Attributor`].
+#[derive(Debug)]
+struct Attributed(BTreeSet<String>);
+
+impl TailnetPolicy for Attributed {
+    fn visible_peers(&self, _: NodeId) -> Vec<NodeId> {
+        Vec::new()
+    }
+    fn filter_for(&self, _: NodeId) -> Vec<rustscale_types::FilterRule> {
+        Vec::new()
+    }
+    fn attributes(&self, _: NodeId) -> Option<&BTreeSet<String>> {
+        Some(&self.0)
+    }
+}
+
 impl PolicyEngine for Attributor {
     fn name(&self) -> &'static str {
         "test-attributor"
@@ -5216,43 +5260,17 @@ impl PolicyEngine for Attributor {
     ) -> PluginResult<()> {
         Ok(())
     }
-    fn filter_for(
-        &self,
-        _: &Ctx,
-        _: TailnetView<'_>,
-        _: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
-        Ok(Vec::new())
-    }
-    fn visible_peers(&self, _: &Ctx, _: TailnetView<'_>, _: NodeId) -> PluginResult<Vec<NodeId>> {
-        Ok(Vec::new())
-    }
-    fn ssh_rules_for(
-        &self,
-        _: &Ctx,
-        _: TailnetView<'_>,
-        _: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
-        Ok(Vec::new())
-    }
-    fn node_attributes(
-        &self,
-        _: &Ctx,
-        view: TailnetView<'_>,
-    ) -> PluginResult<BTreeMap<NodeId, BTreeSet<String>>> {
-        let attributes: BTreeSet<String> = [
-            "drive:share",
-            "https",
-            "https://tailscale.com/cap/file-sharing",
-            "https://tailscale.com/cap/is-admin",
-        ]
-        .map(str::to_owned)
-        .into();
-        Ok(view
-            .nodes
-            .iter()
-            .map(|node| (node.id, attributes.clone()))
-            .collect())
+    fn evaluate(&self, _: &Ctx, _: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
+        Ok(Arc::new(Attributed(
+            [
+                "drive:share",
+                "https",
+                "https://tailscale.com/cap/file-sharing",
+                "https://tailscale.com/cap/is-admin",
+            ]
+            .map(str::to_owned)
+            .into(),
+        )))
     }
 }
 
@@ -6298,6 +6316,23 @@ async fn a_newer_client_is_known_only_for_devices_the_list_covers() {
 #[derive(Debug)]
 struct RelayRemover(u32);
 
+/// The answer of a [`RelayRemover`], which takes out this region.
+#[derive(Debug)]
+struct WithoutRelay(u32);
+
+impl TailnetPolicy for WithoutRelay {
+    fn visible_peers(&self, _: NodeId) -> Vec<NodeId> {
+        Vec::new()
+    }
+    fn filter_for(&self, _: NodeId) -> Vec<rustscale_types::FilterRule> {
+        Vec::new()
+    }
+    fn derp_map(&self, mut configured: DerpMap) -> DerpMap {
+        configured.regions.retain(|region| region.id != self.0);
+        configured
+    }
+}
+
 impl PolicyEngine for RelayRemover {
     fn name(&self) -> &'static str {
         "test-relay-remover"
@@ -6317,28 +6352,8 @@ impl PolicyEngine for RelayRemover {
     ) -> PluginResult<()> {
         Ok(())
     }
-    fn filter_for(
-        &self,
-        _: &Ctx,
-        _: TailnetView<'_>,
-        _: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
-        Ok(Vec::new())
-    }
-    fn visible_peers(&self, _: &Ctx, _: TailnetView<'_>, _: NodeId) -> PluginResult<Vec<NodeId>> {
-        Ok(Vec::new())
-    }
-    fn ssh_rules_for(
-        &self,
-        _: &Ctx,
-        _: TailnetView<'_>,
-        _: NodeId,
-    ) -> PluginResult<Vec<rustscale_types::SshRule>> {
-        Ok(Vec::new())
-    }
-    fn derp_map(&self, _: &Ctx, mut configured: DerpMap) -> PluginResult<DerpMap> {
-        configured.regions.retain(|region| region.id != self.0);
-        Ok(configured)
+    fn evaluate(&self, _: &Ctx, _: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
+        Ok(Arc::new(WithoutRelay(self.0)))
     }
 }
 
