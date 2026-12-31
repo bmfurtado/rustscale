@@ -33,6 +33,8 @@ export type Action =
   | "write-policy"
   | "read-settings"
   | "write-settings"
+  | "read-dns"
+  | "write-dns"
   | "read-users"
   | "write-users";
 

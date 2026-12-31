@@ -16,7 +16,9 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use rustscale_harness::{EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, require_docker};
+use rustscale_harness::{
+    EmbeddedRelay, Nameserver, Network, RustscaleProcess, TailscaleNode, require_docker,
+};
 use serde_json::json;
 
 fn web_dir() -> PathBuf {
@@ -465,4 +467,75 @@ fn an_administrator_switches_device_approval_in_a_browser() {
     require!(run("look", "nora"));
     require!(run("off", "erin"));
     assert_eq!(state_of_new("free"), "Running");
+}
+
+/// A Network admin gives the tailnet nameservers on the DNS page, and a
+/// connected official client asks them. What the configuration file has
+/// cannot be changed there, and an IT admin only looks.
+#[test]
+#[ignore = "needs docker, node and a browser; run in the integration CI job"]
+fn a_network_admin_changes_dns_settings_in_a_browser() {
+    require!(missing());
+    let _turn = alone();
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let names = |corp| {
+        let records = [("www.example.test", "10.1.1.1"), ("db.corp.test", corp)];
+        Nameserver::start(&net, &records).unwrap()
+    };
+    let (everything, corp) = (names("10.6.6.6"), names("10.9.8.7"));
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "[dns]\nsearch_domains = [\"fixed.test\"]\n\
+         extra_records = [{{ name = \"wiki.test\", value = \"10.2.2.2\" }}]\n{}",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start_with_tls(bin, &config).unwrap();
+    for (name, role) in [("erin", "it-admin"), ("nora", "network-admin")] {
+        server.create_user(name).unwrap();
+        server.admin(&["users", "set-role", name, role]).unwrap();
+    }
+    let ca = server.ca_file().unwrap();
+    let laptop = TailscaleNode::start_trusting(&net, "laptop", ca).unwrap();
+    let key = server.create_auth_key("nora", &[]).unwrap();
+    let joined = laptop
+        .up(&server.login_server(), &key, Duration::from_secs(60))
+        .unwrap();
+    assert!(joined.success, "{}", joined.output);
+
+    let (global, split) = (everything.ip().to_string(), corp.ip().to_string());
+    let run = |step: &str, name: &str| {
+        let link = link(&server, name);
+        let login = format!("{name}@local");
+        let env = [
+            ("CONSOLE_STEP", step),
+            ("GLOBAL", &global),
+            ("CORP", &split),
+        ];
+        drive(&server, "dns.mjs", &login, &link, &env)
+    };
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            let status = laptop.dns_status().unwrap();
+            assert!(Instant::now() < deadline, "not {what}: {status:#}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let resolves = |name: &str, address: &str| {
+        let found = laptop.resolve(name);
+        found.is_ok_and(|found| found == [address.to_owned()])
+    };
+
+    require!(run("set", "nora"));
+    wait("asking each nameserver", &|| {
+        resolves("db.corp.test", "10.9.8.7") && resolves("www.example.test", "10.1.1.1")
+    });
+    require!(run("look", "erin"));
+    require!(run("clear", "nora"));
+    wait("without MagicDNS and split DNS", &|| {
+        let status = laptop.dns_status().unwrap();
+        status["CurrentTailnet"]["MagicDNSEnabled"] == false && resolves("db.corp.test", "10.6.6.6")
+    });
 }

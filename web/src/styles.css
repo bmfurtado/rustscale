@@ -272,9 +272,25 @@ button:disabled {
   justify-content: flex-start;
 }
 
+.buttons.flush {
+  margin-top: 0;
+}
+
+.locked {
+  margin-top: 0.75rem;
+}
+
+textarea {
+  display: block;
+  resize: vertical;
+  font-family: ui-monospace, monospace;
+  font-size: 0.9rem;
+}
+
 input[type="text"],
 input[type="number"],
-input[type="search"] {
+input[type="search"],
+textarea {
   font: inherit;
   width: 100%;
   padding: 0.4rem 0.7rem;
