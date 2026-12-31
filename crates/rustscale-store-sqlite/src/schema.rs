@@ -316,6 +316,17 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         last_seen  INTEGER NOT NULL
     ) STRICT;
     CREATE INDEX web_sessions_by_user ON web_sessions(user_id);",
+    // 19: the personal access tokens of the API. Only the hash of a
+    // token's secret is kept. A token goes with its user.
+    "CREATE TABLE personal_tokens (
+        prefix      TEXT PRIMARY KEY,
+        secret_hash BLOB NOT NULL CHECK (length(secret_hash) = 32),
+        user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        description TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
+        expires_at  INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX personal_tokens_by_user ON personal_tokens(user_id);",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -469,6 +480,7 @@ mod tests {
                 "counters",
                 "nodes",
                 "oauth_clients",
+                "personal_tokens",
                 "policy",
                 "ssh_check_proofs",
                 "tailnet_settings",
@@ -651,6 +663,7 @@ mod tests {
                 "counters",
                 "nodes",
                 "oauth_clients",
+                "personal_tokens",
                 "policy",
                 "ssh_check_proofs",
                 "tailnet_settings",
@@ -763,6 +776,7 @@ mod tests {
                 "counters",
                 "nodes",
                 "oauth_clients",
+                "personal_tokens",
                 "policy",
                 "ssh_check_proofs",
                 "tailnet_settings",
@@ -985,6 +999,7 @@ mod tests {
                 "counters",
                 "nodes",
                 "oauth_clients",
+                "personal_tokens",
                 "policy",
                 "ssh_check_proofs",
                 "tailnet_settings",

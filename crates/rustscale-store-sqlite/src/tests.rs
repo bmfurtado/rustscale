@@ -74,6 +74,11 @@ async fn tagged_nodes_and_keys_need_no_user() {
 }
 
 #[tokio::test]
+async fn personal_tokens_are_found_by_prefix_and_go_with_their_user() {
+    suite::personal_tokens_are_found_by_prefix_and_go_with_their_user(&store()).await;
+}
+
+#[tokio::test]
 async fn oauth_clients_take_their_tokens_and_keys_with_them() {
     suite::oauth_clients_take_their_tokens_and_keys_with_them(&store()).await;
 }
