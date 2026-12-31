@@ -501,8 +501,6 @@ async fn a_persons_token_does_what_their_role_allows_at_the_time() {
         (Role::Admin, [200, 200, 200]),
         (Role::NetworkAdmin, [200, 200, 200]),
         (Role::ItAdmin, [200, 403, 200]),
-        (Role::Auditor, [403, 403, 200]),
-        (Role::BillingAdmin, [403, 403, 200]),
     ] {
         store.set_user_role(alice.id, role).await.unwrap();
         let request = key_request(&[]);
@@ -514,11 +512,11 @@ async fn a_persons_token_does_what_their_role_allows_at_the_time() {
         assert_eq!(found, expected, "{role}");
     }
 
-    // Being an ordinary member ends the token for good.
-    store.set_user_role(alice.id, Role::Member).await.unwrap();
-    assert_eq!(status("GET", keys, None).await, 401);
-    store.set_user_role(alice.id, Role::Owner).await.unwrap();
-    assert_eq!(status("GET", keys, None).await, 401);
+    // A role that cannot have a token ends it for good.
+    for role in [Role::Auditor, Role::Owner] {
+        store.set_user_role(alice.id, role).await.unwrap();
+        assert_eq!(status("GET", keys, None).await, 401, "{role}");
+    }
 }
 
 #[tokio::test]

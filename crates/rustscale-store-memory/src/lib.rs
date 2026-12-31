@@ -212,6 +212,8 @@ impl Store for MemoryStore {
         }
         if !role.opens_console() {
             s.web_sessions.retain(|_, session| session.user != id);
+        }
+        if !role.has_personal_tokens() {
             s.personal_tokens.retain(|_, token| token.user != id);
         }
         Ok(())

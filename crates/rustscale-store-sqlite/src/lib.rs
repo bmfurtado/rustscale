@@ -878,8 +878,12 @@ impl Store for SqliteStore {
         self.with(move |conn| {
             // First, so that whatever happens next no session or token
             // outlives the role it was made under.
-            if !role.opens_console() {
-                for table in ["web_sessions", "personal_tokens"] {
+            let ended = [
+                ("web_sessions", !role.opens_console()),
+                ("personal_tokens", !role.has_personal_tokens()),
+            ];
+            for (table, ended) in ended {
+                if ended {
                     conn.execute(
                         &format!("DELETE FROM {table} WHERE user_id = ?1"),
                         params![id.0 as i64],

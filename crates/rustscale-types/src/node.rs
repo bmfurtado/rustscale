@@ -101,6 +101,15 @@ impl Role {
         !matches!(self, Role::Member)
     }
 
+    /// Whether a user with this role can have personal access tokens of
+    /// the API, as on Tailscale.
+    pub fn has_personal_tokens(self) -> bool {
+        matches!(
+            self,
+            Role::Owner | Role::Admin | Role::NetworkAdmin | Role::ItAdmin
+        )
+    }
+
     /// Whether holders may apply any tag the policy defines, without
     /// being one of its owners.
     pub const fn applies_any_tag(self) -> bool {

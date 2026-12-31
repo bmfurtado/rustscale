@@ -66,7 +66,7 @@ pub enum Action {
     WriteKeys,
     /// See the personal access tokens, without the tokens themselves.
     ReadTokens,
-    /// Revoke personal access tokens and, for a person, have some.
+    /// Revoke personal access tokens.
     WriteTokens,
     ReadDevices,
     WriteDevices,
@@ -317,11 +317,7 @@ pub async fn create_personal_token(
     days: u64,
     now: SystemTime,
 ) -> PluginResult<(String, PersonalToken)> {
-    let person = Caller::User {
-        id: user.id,
-        role: user.role,
-    };
-    if !person.may(Action::WriteTokens) {
+    if !user.role.has_personal_tokens() {
         return Err(PluginError::Invalid(format!(
             "a user with the role {} cannot have an API access token: it takes the role owner, \
              admin, network-admin or it-admin",
