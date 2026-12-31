@@ -172,9 +172,9 @@ enum UsersCommand {
         email: Option<String>,
     },
     /// Give a user a role: owner, admin, network-admin, it-admin,
-    /// billing-admin, auditor or member. Where `[oidc] role_groups` is
-    /// set, a user of the identity provider gets their role from their
-    /// groups again at their next login.
+    /// billing-admin, auditor or member. Where a login provider has
+    /// `role_groups`, its users get their role from their groups again at
+    /// their next login.
     SetRole {
         /// The user, as the LOGIN column of `users list` shows them. The
         /// `@local` may be left out.
