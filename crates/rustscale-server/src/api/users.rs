@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use rustscale_plugin_api::{Store, WebSession};
+use rustscale_core::CoreError;
+use rustscale_plugin_api::{PluginError, Store, WebSession};
 use rustscale_types::{Node, Role, UnknownRole, UserId};
 use serde::{Deserialize, Serialize};
 
@@ -171,26 +172,16 @@ pub(super) async fn set_role(
     allow(&caller, Action::WriteUsers)?;
     let id = user_id(&id)?;
     let role = role(&request.role)?;
-    let own = match caller {
-        Caller::User { id, role } => Some((id, role)),
-        Caller::OAuthClient { .. } => None,
-    };
-    if own.is_some_and(|(own, _)| own == id) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "you cannot change your own role",
-        ));
+    let changed = state.tailnet.set_user_role_by(caller.actor(), id, role);
+    match changed.await {
+        Err(e @ (CoreError::OwnRole | CoreError::NotAnOwner)) => {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, e.to_string()));
+        }
+        Err(CoreError::Plugin(PluginError::NotFound(_))) => {
+            return Err(ApiError::not_found("user"));
+        }
+        changed => changed?,
     }
-    let user = state.tailnet.plugins().store.get_user(id).await?;
-    let user = user.ok_or_else(|| ApiError::not_found("user"))?;
-    let by_owner = own.is_some_and(|(_, role)| role == Role::Owner);
-    if (role == Role::Owner || user.role == Role::Owner) && !by_owner {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "only an Owner can make someone an Owner or change an Owner's role",
-        ));
-    }
-    state.tailnet.set_user_role(id, role).await?;
     tracing::info!(user = id.0, %role, by = ?caller.actor(), "user role changed through the API");
     Ok(())
 }
