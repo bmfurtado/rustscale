@@ -196,6 +196,7 @@ impl From<CoreError> for ApiError {
             CoreError::FixedInConfig(_) | CoreError::UnusableDns(_) => {
                 Self::bad_request(e.to_string())
             }
+            CoreError::NotAllowed => Self::new(StatusCode::FORBIDDEN, e.to_string()),
             CoreError::TimedOut => Self::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
             e => {
                 tracing::error!(error = %e, "API request failed");
@@ -332,8 +333,7 @@ async fn token(
     };
     let scope = scopes.iter().cloned().collect::<Vec<_>>().join(" ");
     let access_token =
-        auth::issue_token(&**store, SystemTime::now(), client.id, scopes, tags).await?;
-    tracing::info!(client = %client.client_id, "API access token issued");
+        auth::issue_token(&state.tailnet, SystemTime::now(), client.id, scopes, tags).await?;
     let body = TokenResponse {
         access_token,
         token_type: "Bearer",

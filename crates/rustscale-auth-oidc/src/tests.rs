@@ -1011,3 +1011,14 @@ async fn claim_text_is_cleaned_before_it_is_stored() {
     assert_eq!(profile.name.chars().count(), 253);
     assert_eq!(profile.display_name.as_deref(), Some("[31m"));
 }
+
+#[test]
+fn text_from_outside_stays_on_its_line_of_the_log() {
+    let forged = "access_denied\n2026-01-01T00:00:00Z  INFO \u{1b}[32mall is well\r\n";
+    let logged = one_line(forged);
+    assert!(!logged.contains(char::is_control), "{logged:?}");
+    assert!(logged.starts_with("\"access_denied\\n2026"), "{logged:?}");
+
+    let logged = one_line(&"é".repeat(100_000));
+    assert_eq!(logged, format!("\"{}\" (cut)", "é".repeat(500)));
+}

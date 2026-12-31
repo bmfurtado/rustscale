@@ -7,13 +7,25 @@ use rustscale_types::{Actor, MachineKey, NodeKey, ProviderIdentity, Role, UserId
 use crate::{Ctx, PluginResult, StateCtx, async_trait};
 
 /// What a client presents when it registers or re-registers.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RegistrationRequest {
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
     pub hostname: String,
-    /// Pre-auth key from `tailscale up --authkey`, if any.
+    /// Pre-auth key from `tailscale up --authkey`, if any. Its `Debug`
+    /// form says only whether there is one.
     pub auth_key: Option<String>,
+}
+
+impl fmt::Debug for RegistrationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistrationRequest")
+            .field("machine_key", &self.machine_key)
+            .field("node_key", &self.node_key)
+            .field("hostname", &self.hostname)
+            .field("auth_key", &self.auth_key.as_ref().map(|_| "(hidden)"))
+            .finish()
+    }
 }
 
 /// What a successful authentication grants the registering node.

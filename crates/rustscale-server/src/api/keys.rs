@@ -177,16 +177,8 @@ pub(super) async fn create(
         }
     };
     let create = request.capabilities.devices.create;
-    let mut tags = BTreeSet::new();
-    for tag in create.tags {
-        if !rustscale_core::is_tag(&tag) {
-            return Err(ApiError::bad_request(format!(
-                "tag {tag:?} must look like tag:name"
-            )));
-        }
-        tags.insert(tag);
-    }
-    let user = match &caller {
+    let tags: BTreeSet<String> = create.tags.into_iter().collect();
+    let (user, held) = match &caller {
         Caller::OAuthClient { tags: held, .. } => {
             if tags.is_empty() {
                 return Err(ApiError::bad_request(
@@ -196,14 +188,10 @@ pub(super) async fn create(
             }
             // By what this token carries, which may be less than its
             // client holds.
-            state.tailnet.check_tags_held(held, &tags).await?;
-            None
+            (None, Some(held))
         }
-        Caller::User { id, .. } => Some(*id),
+        Caller::User { id, .. } => (Some(*id), None),
     };
-    // And by the caller itself, as it will be asked when the key is
-    // used: a key that could never join a device is refused here.
-    state.tailnet.check_tags(caller.actor(), &tags).await?;
     let now = SystemTime::now();
     let opts = KeyOptions {
         reusable: create.reusable,
@@ -214,17 +202,9 @@ pub(super) async fn create(
         // Tailscale: no right over devices is asked for (decision 0019).
         preapproved: create.preauthorized,
     };
-    let store = &state.tailnet.plugins().store;
-    let (text, key) = rustscale_auth_preauth::create_described_key(
-        &**store,
-        user,
-        caller.actor(),
-        opts,
-        request.description,
-        now,
-    )
-    .await?;
-    tracing::info!(key = key.id.0, by = ?caller.actor(), "pre-auth key created through the API");
+    let by = caller.actor();
+    let (text, key) = rustscale_auth_preauth::make_key(user, by, opts, request.description, now)?;
+    let key = state.tailnet.create_auth_key(by, held, key).await?;
     Ok(Json(view(key, Some(text), now)))
 }
 
@@ -308,15 +288,12 @@ pub(super) async fn delete(
     Path((tailnet, id)): Path<(String, String)>,
 ) -> ApiResult<()> {
     check_tailnet(&state, &tailnet)?;
-    if caller.may(Action::WriteTokens) {
-        let store = &state.tailnet.plugins().store;
-        if store.delete_personal_token(&id).await? {
-            tracing::info!(token = %id, by = ?caller.actor(), "API access token revoked through the API");
-            return Ok(());
-        }
+    let by = caller.actor();
+    if caller.may(Action::WriteTokens) && state.tailnet.delete_personal_token(by, &id).await? {
+        return Ok(());
     }
     allow(&caller, Action::WriteKeys)?;
-    match state.tailnet.delete_auth_key(key_id(&id)?).await? {
+    match state.tailnet.delete_auth_key(by, key_id(&id)?).await? {
         true => Ok(()),
         false => Err(ApiError::not_found("key")),
     }

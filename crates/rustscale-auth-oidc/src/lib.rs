@@ -372,6 +372,17 @@ async fn fetch_provider(
     ))
 }
 
+/// `text` from outside as it can go in the log: quoted, so that a line
+/// break in it does not start what looks like an entry of the server's
+/// own, and cut to a length.
+fn one_line(text: &str) -> String {
+    const MOST: usize = 500;
+    match text.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{:?} (cut)", &text[..end]),
+        None => format!("{text:?}"),
+    }
+}
+
 /// An error with its causes, which carry the useful part for HTTP errors.
 fn describe(e: &dyn std::error::Error) -> String {
     let mut text = e.to_string();
@@ -445,7 +456,7 @@ impl InteractiveAuth for OidcLogin {
     async fn finish(&self, ctx: &Ctx, answer: LoginAnswer) -> PluginResult<LoginOutcome> {
         let request = ctx.request();
         if let Some(error) = answer.parameter("error") {
-            tracing::info!(%request, %error, "the OIDC provider refused the login");
+            tracing::info!(%request, error = %one_line(error), "the OIDC provider refused the login");
             return denied("The identity provider did not complete the login.");
         }
         let Some(code) = answer.parameter("code") else {
@@ -462,7 +473,7 @@ impl InteractiveAuth for OidcLogin {
         } = match self.verified_claims(code.to_owned(), kept, redirect).await {
             Ok(verified) => verified,
             Err(reason) => {
-                tracing::warn!(%request, %reason, "OIDC login failed");
+                tracing::warn!(%request, reason = %one_line(&reason), "OIDC login failed");
                 return denied("The login could not be verified with the identity provider.");
             }
         };

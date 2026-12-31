@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use rustscale_noise::ControlKey;
-use rustscale_types::{MachineKey, NodeId, NodeKey, Role, User};
+use rustscale_types::{Actor, MachineKey, NodeId, NodeKey, Role, User};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -44,8 +44,7 @@ pub(super) async fn state() -> AppState {
 /// A client with `scopes` and `tags`: its id and its secret.
 pub(super) async fn client(state: &AppState, scopes: &[&str], tags: &[&str]) -> (String, String) {
     let set = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
-    let store = &state.tailnet.plugins().store;
-    let (secret, made) = auth::create_client(&**store, set(scopes), set(tags), "test".into())
+    let (secret, made) = auth::create_client(&state.tailnet, set(scopes), set(tags), "test".into())
         .await
         .unwrap();
     (made.client_id, secret)
@@ -111,8 +110,9 @@ pub(super) async fn person(state: &AppState, name: &str, role: Role) -> (User, S
     let user = store.create_user(name).await.unwrap();
     store.set_user_role(user.id, role).await.unwrap();
     let user = store.get_user(user.id).await.unwrap().unwrap();
+    let (net, now) = (&state.tailnet, SystemTime::now());
     let made =
-        auth::create_personal_token(&**store, &user, "laptop".into(), 90, SystemTime::now()).await;
+        auth::create_personal_token(net, Actor::Admin, user.id, "laptop".into(), 90, now).await;
     (user, made.unwrap().0)
 }
 
@@ -482,7 +482,7 @@ async fn a_token_stops_working_after_an_hour_and_when_its_client_is_deleted() {
     let devices = "/api/v2/tailnet/-/devices";
 
     let made = auth::create_client(
-        &*store,
+        &state.tailnet,
         ["all".to_owned()].into(),
         ["tag:ci".to_owned()].into(),
         String::new(),
@@ -495,13 +495,13 @@ async fn a_token_stops_working_after_an_hour_and_when_its_client_is_deleted() {
     let now = SystemTime::now();
     let almost = now - auth::TOKEN_LIFETIME + Duration::from_secs(60);
     let over = now - auth::TOKEN_LIFETIME - Duration::from_secs(1);
-    let fresh = auth::issue_token(&*store, almost, made.id, scopes(), tags()).await;
+    let fresh = auth::issue_token(&state.tailnet, almost, made.id, scopes(), tags()).await;
     let fresh = fresh.unwrap();
     let (status, _) = call(&app, Some(&fresh), "GET", devices, None).await;
     assert_eq!(status, StatusCode::OK);
     // Issued an hour and a second ago. (Issuing clears tokens expired
     // by then, which this one was not yet.)
-    let old = auth::issue_token(&*store, over, made.id, scopes(), tags()).await;
+    let old = auth::issue_token(&state.tailnet, over, made.id, scopes(), tags()).await;
     let (status, _) = call(&app, Some(&old.unwrap()), "GET", devices, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
@@ -559,6 +559,14 @@ async fn a_persons_token_does_what_their_role_allows_at_the_time() {
         store.set_user_role(alice.id, role).await.unwrap();
         assert_eq!(status("GET", keys, None).await, 401, "{role}");
     }
+
+    // One a store failed to delete opens nothing either.
+    let (_, token) = person(&state, "bob", Role::Admin).await;
+    let kept = store.list_personal_tokens().await.unwrap().remove(0);
+    store.set_user_role(kept.user, Role::Auditor).await.unwrap();
+    store.create_personal_token(kept).await.unwrap();
+    let (status, _) = call(&app, Some(&token), "GET", keys, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -570,7 +578,10 @@ async fn a_persons_token_ends_with_its_days_and_with_its_user() {
     let (alice, token) = person(&state, "alice", Role::Admin).await;
     let now = SystemTime::now();
     let day = Duration::from_secs(24 * 3600);
-    let made = |at, days| auth::create_personal_token(&*store, &alice, String::new(), days, at);
+    let make = |user, description, days, at| {
+        auth::create_personal_token(&state.tailnet, Actor::Admin, user, description, days, at)
+    };
+    let made = |at, days| make(alice.id, String::new(), days, at);
 
     let fresh = made(now - day + Duration::from_secs(60), 1)
         .await
@@ -603,14 +614,11 @@ async fn a_persons_token_ends_with_its_days_and_with_its_user() {
         assert!(made(now, days).await.is_err(), "{days} days");
     }
     let long = "x".repeat(51);
-    let refused = auth::create_personal_token(&*store, &alice, long, 1, now).await;
-    assert!(refused.is_err());
+    assert!(make(alice.id, long, 1, now).await.is_err());
+    let bob = store.create_user("bob").await.unwrap().id;
     for role in [Role::Member, Role::Auditor, Role::BillingAdmin] {
-        let person = User {
-            role,
-            ..alice.clone()
-        };
-        let refused = auth::create_personal_token(&*store, &person, String::new(), 1, now).await;
+        store.set_user_role(bob, role).await.unwrap();
+        let refused = make(bob, String::new(), 1, now).await;
         assert!(refused.is_err(), "{role}");
     }
 
@@ -2368,4 +2376,28 @@ async fn dns_settings_of_the_configuration_file_are_not_changed() {
     let (status, answer) = post("configuration", all.clone()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer, all);
+}
+
+/// As on Tailscale, a pre-approved key outlives its creator's right to
+/// make one: a change of role leaves it as it is.
+#[tokio::test]
+async fn a_former_administrators_key_still_approves_devices() {
+    let state = state().await;
+    let app = router(state.clone());
+    state.tailnet.set_device_approval(true).await.unwrap();
+    let (alice, token) = person(&state, "alice", Role::NetworkAdmin).await;
+    let mut request = key_request(&[]);
+    request["capabilities"]["devices"]["create"]["preauthorized"] = json!(true);
+    let path = "/api/v2/tailnet/-/keys";
+    let (status, key) = call(&app, Some(&token), "POST", path, Some(request)).await;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    let key = key["key"].as_str().unwrap();
+
+    join(&state, 1, key).await.unwrap();
+    let set_role = |role| state.tailnet.set_user_role(alice.id, role);
+    set_role(Role::Member).await.unwrap();
+    join(&state, 2, key).await.unwrap();
+    let nodes = state.tailnet.plugins().store.list_nodes().await.unwrap();
+    let approved: Vec<bool> = nodes.iter().map(|node| node.approved).collect();
+    assert_eq!(approved, [true, true]);
 }

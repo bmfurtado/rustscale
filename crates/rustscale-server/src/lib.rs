@@ -585,6 +585,20 @@ async fn unknown_endpoint(uri: Uri) -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
+/// Store a new pre-auth key for a test, without asking whether it may
+/// exist.
+#[cfg(test)]
+pub(crate) async fn create_test_key(
+    store: &dyn rustscale_plugin_api::Store,
+    user: Option<rustscale_types::UserId>,
+    created_by: rustscale_types::Actor,
+    opts: rustscale_auth_preauth::KeyOptions,
+) -> rustscale_plugin_api::PluginResult<(String, rustscale_types::AuthKey)> {
+    let now = std::time::SystemTime::now();
+    let made = rustscale_auth_preauth::make_key(user, created_by, opts, String::new(), now)?;
+    Ok((made.0, store.create_auth_key(made.1).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -1591,14 +1605,10 @@ mod tests {
             tags: ["tag:old".to_owned()].into(),
             ..Default::default()
         };
-        let (key, _) = rustscale_auth_preauth::create_key(
-            &**store,
-            Some(user.id),
-            rustscale_types::Actor::Admin,
-            opts,
-        )
-        .await
-        .unwrap();
+        let (key, _) =
+            crate::create_test_key(&**store, Some(user.id), rustscale_types::Actor::Admin, opts)
+                .await
+                .unwrap();
         let attempt = |machine: u8| rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([machine; 32]),
@@ -1937,7 +1947,7 @@ mod tests {
         let app = admin_router(state.clone());
         let store = &state.tailnet.plugins().store;
         let user = store.create_user("alice").await.unwrap();
-        let (key, _) = rustscale_auth_preauth::create_key(
+        let (key, _) = crate::create_test_key(
             &**store,
             Some(user.id),
             rustscale_types::Actor::Admin,
@@ -2122,14 +2132,10 @@ mod tests {
             reusable: true,
             ..Default::default()
         };
-        let (key, _) = rustscale_auth_preauth::create_key(
-            &**store,
-            Some(user.id),
-            rustscale_types::Actor::Admin,
-            opts,
-        )
-        .await
-        .unwrap();
+        let (key, _) =
+            crate::create_test_key(&**store, Some(user.id), rustscale_types::Actor::Admin, opts)
+                .await
+                .unwrap();
         for (n, hostname, version) in [(1, "old", "1.90.1-t1"), (2, "new", "1.92.3-t2")] {
             let input = rustscale_core::RegisterInput {
                 machine_key: rustscale_types::MachineKey::from_bytes([n; 32]),
@@ -2170,14 +2176,10 @@ mod tests {
             reusable: true,
             ..Default::default()
         };
-        let (key, _) = rustscale_auth_preauth::create_key(
-            &**store,
-            Some(user.id),
-            rustscale_types::Actor::Admin,
-            opts,
-        )
-        .await
-        .unwrap();
+        let (key, _) =
+            crate::create_test_key(&**store, Some(user.id), rustscale_types::Actor::Admin, opts)
+                .await
+                .unwrap();
         for (n, hostname, hostinfo) in [
             (
                 1,
@@ -2259,14 +2261,10 @@ mod tests {
             reusable: true,
             ..Default::default()
         };
-        let (key, _) = rustscale_auth_preauth::create_key(
-            &**store,
-            Some(user.id),
-            rustscale_types::Actor::Admin,
-            opts,
-        )
-        .await
-        .unwrap();
+        let (key, _) =
+            crate::create_test_key(&**store, Some(user.id), rustscale_types::Actor::Admin, opts)
+                .await
+                .unwrap();
         for (machine, hostname) in [(1, "laptop"), (2, "phone")] {
             let input = rustscale_core::RegisterInput {
                 machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
@@ -2347,14 +2345,10 @@ mod tests {
             reusable: true,
             ..Default::default()
         };
-        let (key, _) = rustscale_auth_preauth::create_key(
-            &**store,
-            Some(user.id),
-            rustscale_types::Actor::Admin,
-            opts,
-        )
-        .await
-        .unwrap();
+        let (key, _) =
+            crate::create_test_key(&**store, Some(user.id), rustscale_types::Actor::Admin, opts)
+                .await
+                .unwrap();
         for (machine, hostname) in [(1, "laptop"), (2, "phone")] {
             let input = rustscale_core::RegisterInput {
                 machine_key: rustscale_types::MachineKey::from_bytes([machine; 32]),
@@ -2409,7 +2403,7 @@ mod tests {
         let app = admin_router(state.clone());
         let store = &state.tailnet.plugins().store;
         let user = store.create_user("alice").await.unwrap();
-        let (key, _) = rustscale_auth_preauth::create_key(
+        let (key, _) = crate::create_test_key(
             &**store,
             Some(user.id),
             rustscale_types::Actor::Admin,
@@ -2677,7 +2671,7 @@ mod tests {
         let app = admin_router(state.clone());
         let store = &state.tailnet.plugins().store;
         let user = store.create_user("alice").await.unwrap();
-        let (key, _) = rustscale_auth_preauth::create_key(
+        let (key, _) = crate::create_test_key(
             &**store,
             Some(user.id),
             rustscale_types::Actor::Admin,

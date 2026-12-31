@@ -106,6 +106,23 @@ its identity needs only `auth_keys`, and the nodes it makes are
 pre-approved. The maintainer chose this over asking for the right to
 approve devices as well (2026-12-31).
 
+### When the creator loses the role
+
+The key stays as it is: valid, listed as pre-approved, and a device that
+joins with it does not wait for approval, until the key expires or
+someone revokes it. Only its tags are judged again at each use
+(decision 0011). Whoever demotes an administrator and wants their keys
+gone expires them. Keys made for a deleted user go with the user.
+
+This follows Tailscale. Its documentation says what happens to the keys
+of a suspended or deleted user, and nothing about a change of role.
+Headscale's recordings of the live service show it
+(`tag-member.hujson`, 2026-12-15): an administrator makes a reusable
+pre-approved key and becomes a member, the key is still listed as valid
+and pre-approved, and devices still join with it. Device approval was
+off in that tailnet, so that such a key still spares a device the wait
+is inferred from the unchanged key, not recorded.
+
 ### For the API v2
 
 `Tailnet::set_node_approval(node, approved)` is the operation behind

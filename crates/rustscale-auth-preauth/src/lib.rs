@@ -10,9 +10,9 @@ use std::time::SystemTime;
 
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Grant, NewAuthKey, PluginError, PluginResult, RegistrationRequest,
-    StateCtx, Store, async_trait,
+    StateCtx, async_trait,
 };
-use rustscale_types::{Actor, AuthKey, UserId};
+use rustscale_types::{Actor, UserId};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -27,52 +27,40 @@ pub struct KeyOptions {
     pub tags: BTreeSet<String>,
     pub expires_at: Option<SystemTime>,
     /// A device that joins with the key is approved by it; see
-    /// [`AuthKey::preapproved`].
+    /// [`rustscale_types::AuthKey::preapproved`].
     pub preapproved: bool,
 }
 
-/// Create a key for `user` on behalf of `created_by`, whose right to the
+/// Make a key for `user` on behalf of `created_by`, whose right to the
 /// key's tags is asked again each time the key is used. A key that
 /// gives tags needs no user: its nodes belong to their tags alone.
+/// `description` is what the creator wrote about the key, and
+/// `created_at` what `opts.expires_at` was reckoned from.
+///
 /// Returns the full key text, which is shown once and never stored, and
-/// the stored record.
-pub async fn create_key(
-    store: &dyn Store,
-    user: Option<UserId>,
-    created_by: Actor,
-    opts: KeyOptions,
-) -> PluginResult<(String, AuthKey)> {
-    let now = SystemTime::now();
-    create_described_key(store, user, created_by, opts, String::new(), now).await
-}
-
-/// [`create_key`], with what the creator wrote about the key, and the
-/// time it counts as created: what `opts.expires_at` was reckoned from.
-pub async fn create_described_key(
-    store: &dyn Store,
+/// the record for the core to store: until it does, the key is not one.
+pub fn make_key(
     user: Option<UserId>,
     created_by: Actor,
     opts: KeyOptions,
     description: String,
     created_at: SystemTime,
-) -> PluginResult<(String, AuthKey)> {
+) -> PluginResult<(String, NewAuthKey)> {
     let prefix = random_hex(PREFIX_LEN / 2)?;
     let secret = random_hex(32)?;
-    let record = store
-        .create_auth_key(NewAuthKey {
-            prefix: prefix.clone(),
-            secret_hash: hash(&secret),
-            user,
-            created_by,
-            reusable: opts.reusable,
-            ephemeral: opts.ephemeral,
-            tags: opts.tags,
-            created_at,
-            expires_at: opts.expires_at,
-            preapproved: opts.preapproved,
-            description,
-        })
-        .await?;
+    let record = NewAuthKey {
+        prefix: prefix.clone(),
+        secret_hash: hash(&secret),
+        user,
+        created_by,
+        reusable: opts.reusable,
+        ephemeral: opts.ephemeral,
+        tags: opts.tags,
+        created_at,
+        expires_at: opts.expires_at,
+        preapproved: opts.preapproved,
+        description,
+    };
     Ok((format!("{KEY_PREFIX}{prefix}-{secret}"), record))
 }
 
@@ -168,11 +156,22 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, TagGiver, TailnetView};
+    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, Store, TagGiver, TailnetView};
     use rustscale_store_memory::MemoryStore;
-    use rustscale_types::{MachineKey, NodeKey};
+    use rustscale_types::{AuthKey, MachineKey, NodeKey};
 
     use super::*;
+
+    /// Make a key and store it as the core does.
+    async fn create_key(
+        store: &dyn Store,
+        user: Option<UserId>,
+        created_by: Actor,
+        opts: KeyOptions,
+    ) -> PluginResult<(String, AuthKey)> {
+        let (text, key) = make_key(user, created_by, opts, String::new(), SystemTime::now())?;
+        Ok((text, store.create_auth_key(key).await?))
+    }
 
     fn request(key: Option<&str>) -> RegistrationRequest {
         RegistrationRequest {

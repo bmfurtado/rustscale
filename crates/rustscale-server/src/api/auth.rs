@@ -23,10 +23,9 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
+use rustscale_core::{CoreResult, Tailnet};
 use rustscale_plugin_api::{NewOAuthClient, PluginError, PluginResult, Store};
-use rustscale_types::{
-    Actor, ApiToken, OAuthClient, OAuthClientId, PersonalToken, Role, User, UserId,
-};
+use rustscale_types::{Actor, ApiToken, OAuthClient, OAuthClientId, PersonalToken, Role, UserId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -189,6 +188,9 @@ impl Caller {
             Caller::User { role, .. } => match (role, action) {
                 (Role::Member, _) => false,
                 (_, action) if action.is_read() => true,
+                // The core holds whoever creates these to the same.
+                (role, Action::WriteKeys) => role.creates_auth_keys(),
+                (role, Action::WriteTokens) => role.has_personal_tokens(),
                 (Role::Owner | Role::Admin, _) => true,
                 (Role::ItAdmin, Action::WritePolicy | Action::WriteRoutes | Action::WriteDns) => {
                     false
@@ -196,11 +198,7 @@ impl Caller {
                 (Role::ItAdmin, _) => true,
                 (
                     Role::NetworkAdmin,
-                    Action::WriteKeys
-                    | Action::WriteTokens
-                    | Action::WritePolicy
-                    | Action::WriteRoutes
-                    | Action::WriteDns,
+                    Action::WritePolicy | Action::WriteRoutes | Action::WriteDns,
                 ) => true,
                 (Role::NetworkAdmin | Role::BillingAdmin | Role::Auditor, _) => false,
             },
@@ -255,16 +253,17 @@ fn parts<'a>(text: &'a str, prefix: &str, public_len: usize) -> Option<(&'a str,
 /// or one that may create keys and holds no tag, since every key a
 /// client creates has to give tags.
 pub async fn create_client(
-    store: &dyn Store,
+    tailnet: &Tailnet,
     scopes: BTreeSet<String>,
     tags: BTreeSet<String>,
     description: String,
-) -> PluginResult<(String, OAuthClient)> {
+) -> CoreResult<(String, OAuthClient)> {
     if scopes.is_empty() {
         return Err(PluginError::Invalid(format!(
             "an OAuth client needs a scope: one of {}",
             SCOPES.join(", ")
-        )));
+        ))
+        .into());
     }
     if let Some(unknown) = scopes
         .iter()
@@ -273,7 +272,8 @@ pub async fn create_client(
         return Err(PluginError::Invalid(format!(
             "unknown scope {unknown:?}: expected one of {}",
             SCOPES.join(", ")
-        )));
+        ))
+        .into());
     }
     let creates_keys = scopes.iter().any(|held| covers(held, "auth_keys"));
     if creates_keys && tags.is_empty() {
@@ -281,11 +281,12 @@ pub async fn create_client(
             "an OAuth client that may create keys needs a tag: every key it creates gives tags, \
              and only those the client holds or that these own"
                 .into(),
-        ));
+        )
+        .into());
     }
     let client_id = random_hex(CLIENT_ID_LEN / 2)?;
     let secret = random_hex(32)?;
-    let client = store
+    let client = tailnet
         .create_oauth_client(NewOAuthClient {
             client_id: client_id.clone(),
             secret_hash: hash(&secret),
@@ -318,16 +319,15 @@ pub async fn client_for_secret(
 /// handed out once and never stored. Tokens that have expired are
 /// cleared away on the way.
 pub async fn issue_token(
-    store: &dyn Store,
+    tailnet: &Tailnet,
     now: SystemTime,
     client: OAuthClientId,
     scopes: BTreeSet<String>,
     tags: BTreeSet<String>,
-) -> PluginResult<String> {
-    store.delete_api_tokens_expired_by(now).await?;
+) -> CoreResult<String> {
     let prefix = random_hex(TOKEN_PREFIX_LEN / 2)?;
     let secret = random_hex(32)?;
-    store
+    tailnet
         .create_api_token(ApiToken {
             prefix: prefix.clone(),
             secret_hash: hash(&secret),
@@ -346,50 +346,45 @@ pub const PERSONAL_TOKEN_DAYS: std::ops::RangeInclusive<u64> = 1..=90;
 /// Tailscale's limit on the description of a key of any kind.
 pub const MAX_DESCRIPTION: usize = 50;
 
-/// Create a personal access token for `user` that lasts `days` days from
-/// `now`. Returns the token, which is shown once and never stored, and
-/// the stored record.
+/// Create a personal access token for `user`, on behalf of `by`, that
+/// lasts `days` days from `now`. Returns the token, which is shown once
+/// and never stored, and the stored record.
 ///
-/// Fails with [`PluginError::Invalid`] if the user's role gives nobody a
-/// token: as on Tailscale, Owners, Admins, Network admins and IT admins
-/// can have one.
+/// Fails like [`Tailnet::create_personal_token`], and with
+/// [`PluginError::Invalid`] for a time or a description too long.
 pub async fn create_personal_token(
-    store: &dyn Store,
-    user: &User,
+    tailnet: &Tailnet,
+    by: Actor,
+    user: UserId,
     description: String,
     days: u64,
     now: SystemTime,
-) -> PluginResult<(String, PersonalToken)> {
-    if !user.role.has_personal_tokens() {
-        return Err(PluginError::Invalid(format!(
-            "a user with the role {} cannot have an API access token: it takes the role owner, \
-             admin, network-admin or it-admin",
-            user.role
-        )));
-    }
+) -> CoreResult<(String, PersonalToken)> {
     if !PERSONAL_TOKEN_DAYS.contains(&days) {
         return Err(PluginError::Invalid(format!(
             "an API access token lasts {} to {} days",
             PERSONAL_TOKEN_DAYS.start(),
             PERSONAL_TOKEN_DAYS.end()
-        )));
+        ))
+        .into());
     }
     if description.chars().count() > MAX_DESCRIPTION {
         return Err(PluginError::Invalid(format!(
             "the description must be at most {MAX_DESCRIPTION} characters"
-        )));
+        ))
+        .into());
     }
     let prefix = random_hex(TOKEN_PREFIX_LEN / 2)?;
     let secret = random_hex(32)?;
     let token = PersonalToken {
         prefix: prefix.clone(),
         secret_hash: hash(&secret),
-        user: user.id,
+        user,
         description,
         created_at: now,
         expires_at: now + Duration::from_secs(days * 24 * 3600),
     };
-    store.create_personal_token(token.clone()).await?;
+    tailnet.create_personal_token(by, token.clone()).await?;
     Ok((format!("{TOKEN_PREFIX}{prefix}-{secret}"), token))
 }
 
@@ -408,8 +403,10 @@ async fn person_for_token(
         return Ok(None);
     }
     // A store deletes a user's tokens with the user; one asked in
-    // between finds no user here.
+    // between finds no user here. It deletes them too when the user gets
+    // a role that has none; that one be left over opens nothing.
     let user = store.get_user(stored.user).await?;
+    let user = user.filter(|user| user.role.has_personal_tokens());
     Ok(user.map(|user| Caller::User {
         id: user.id,
         role: user.role,
@@ -515,6 +512,9 @@ impl FromRequestParts<AppState> for Caller {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use rustscale_core::CoreError;
     use rustscale_store_memory::MemoryStore;
 
     use super::*;
@@ -672,9 +672,10 @@ mod tests {
 
     #[tokio::test]
     async fn clients_that_could_do_nothing_are_not_created() {
-        let store = MemoryStore::new();
+        let store = Arc::new(MemoryStore::new());
+        let net = Tailnet::new(rustscale_core::Plugins::with_store(store.clone()));
         let create = async |scopes: &[&str], tags: &[&str]| {
-            create_client(&store, set(scopes), set(tags), String::new()).await
+            create_client(&net, set(scopes), set(tags), String::new()).await
         };
         for (scopes, tags) in [
             (&[][..], &["tag:ci"][..]),
@@ -685,7 +686,7 @@ mod tests {
         ] {
             let refused = create(scopes, tags).await;
             assert!(
-                matches!(refused, Err(PluginError::Invalid(_))),
+                matches!(refused, Err(CoreError::Plugin(PluginError::Invalid(_)))),
                 "{scopes:?} {tags:?}: {refused:?}"
             );
         }
@@ -698,18 +699,19 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_secret_it_was_given_names_a_client() {
-        let store = MemoryStore::new();
-        let (secret, made) = create_client(&store, set(&["all"]), set(&["tag:a"]), "ci".into())
+        let store = Arc::new(MemoryStore::new());
+        let net = Tailnet::new(rustscale_core::Plugins::with_store(store.clone()));
+        let (secret, made) = create_client(&net, set(&["all"]), set(&["tag:a"]), "ci".into())
             .await
             .unwrap();
         let (other_secret, other) =
-            create_client(&store, set(&["all:read"]), set(&[]), String::new())
+            create_client(&net, set(&["all:read"]), set(&[]), String::new())
                 .await
                 .unwrap();
         assert!(secret.starts_with(&format!("tskey-client-{}-", made.client_id)));
         // Neither the secret nor its hash's preimage is kept.
         assert_ne!(made.secret_hash, [0; 32]);
-        let found = async |text: &str| client_for_secret(&store, text).await.unwrap();
+        let found = async |text: &str| client_for_secret(&*store, text).await.unwrap();
         assert_eq!(found(&secret).await, Some(made.clone()));
         assert_eq!(found(&other_secret).await, Some(other.clone()));
 
@@ -733,16 +735,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_token_speaks_for_its_client_for_an_hour() {
-        let store = MemoryStore::new();
-        let (_, made) = create_client(&store, set(&["all"]), set(&["tag:a", "tag:b"]), "".into())
+        let store = Arc::new(MemoryStore::new());
+        let net = Tailnet::new(rustscale_core::Plugins::with_store(store.clone()));
+        let (_, made) = create_client(&net, set(&["all"]), set(&["tag:a", "tag:b"]), "".into())
             .await
             .unwrap();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let token = issue_token(&store, now, made.id, set(&["auth_keys"]), set(&["tag:a"]))
+        let token = issue_token(&net, now, made.id, set(&["auth_keys"]), set(&["tag:a"]))
             .await
             .unwrap();
         assert!(token.starts_with("tskey-api-"));
-        let caller = async |at, text: &str| caller_for_token(&store, at, text).await.unwrap();
+        let caller = async |at, text: &str| caller_for_token(&*store, at, text).await.unwrap();
         // It carries what it was issued with, not all its client holds.
         let expected = Caller::OAuthClient {
             id: made.id,
@@ -773,7 +776,7 @@ mod tests {
 
         // Issuing clears away tokens that have expired.
         let later = now + TOKEN_LIFETIME;
-        let second = issue_token(&store, later, made.id, set(&["all"]), set(&[]))
+        let second = issue_token(&net, later, made.id, set(&["all"]), set(&[]))
             .await
             .unwrap();
         assert_eq!(store.api_token_by_prefix(prefix).await.unwrap(), None);

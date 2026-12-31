@@ -64,15 +64,10 @@ impl Server {
             Some(u) => u,
             None => store.create_user(user).await.unwrap(),
         };
-        rustscale_auth_preauth::create_key(
-            &**store,
-            Some(user.id),
-            rustscale_types::Actor::Admin,
-            opts,
-        )
-        .await
-        .unwrap()
-        .0
+        crate::create_test_key(&**store, Some(user.id), rustscale_types::Actor::Admin, opts)
+            .await
+            .unwrap()
+            .0
     }
 
     async fn http1(&self, req: hyper::Request<Full<Bytes>>) -> hyper::Response<Incoming> {
