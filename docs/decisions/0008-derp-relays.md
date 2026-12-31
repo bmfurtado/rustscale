@@ -28,8 +28,9 @@ Status: accepted (2026-12-25): the maintainer chose "on by default".
   it keeps the last list it read. The list is someone else's service, and
   an outage there should not take a control server down with it.
 - **A list is taken whole or not at all.** A document that is not a DERP
-  map, has no regions, or has a region or node whose id disagrees with
-  where it is listed is refused, and the previous list stays.
+  map, has no regions, has a region or node whose id disagrees with
+  where it is listed, or names two nodes of a region alike is refused,
+  and the previous list stays.
 - **The list is fetched over https.** It decides which servers every
   node hands its traffic to, so plain http is accepted only from the
   machine itself, redirects are not followed, and a fetched list cannot
