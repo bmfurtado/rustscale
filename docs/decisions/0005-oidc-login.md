@@ -33,7 +33,8 @@ with `rustscale nodes register`.
   another machine join. A server restart drops them; the client asks for a
   new URL.
 - **A provider user is identified by issuer and subject, never by e-mail
-  or name.** `User` gains the issuer and subject, display name, e-mail
+  or name.** A local user has a provider as well, `local` (see
+  `0024-local-users.md`). `User` gains the issuer and subject, display name, e-mail
   and picture, the last three refreshed at every login. Issuer and
   subject are stored as two values, unique as a pair, each exactly as the
   provider sent it. Headscale joins them into one `<issuer>/<sub>`

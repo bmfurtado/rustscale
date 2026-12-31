@@ -771,7 +771,8 @@ mod tests {
         let app = admin_router(state().await);
         let (status, user) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
         assert_eq!(status, StatusCode::OK);
-        let alice = json!({"id": 1, "name": "alice", "login": "alice", "role": "member"});
+        let alice = json!({"id": 1, "name": "alice", "login": "alice", "role": "member",
+                           "provider": {"issuer": "local", "subject": "1"}});
         assert_eq!(user, alice);
         let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -802,6 +803,7 @@ mod tests {
                 "email": "alice@example.com",
                 "picture_url": "https://example.com/alice.png",
                 "login": "alice",
+                "provider": {"issuer": "local", "subject": "1"},
                 "role": "member",
             })
         );
@@ -819,6 +821,7 @@ mod tests {
                 "name": "bob",
                 "email": "bob@example.com",
                 "login": "bob",
+                "provider": {"issuer": "local", "subject": "2"},
                 "role": "member",
             })
         );
@@ -889,7 +892,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             user,
-            json!({"id": 1, "name": "alicia", "login": "alicia", "role": "member"})
+            json!({"id": 1, "name": "alicia", "login": "alicia", "role": "member",
+                   "provider": {"issuer": "local", "subject": "1"}})
         );
         let (status, _) = rename(1, "bob").await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -2845,7 +2849,8 @@ mod tests {
         assert_eq!(
             users,
             json!([
-                {"id": 1, "name": "local", "login": "local", "role": "member"},
+                {"id": 1, "name": "local", "login": "local", "role": "member",
+                 "provider": {"issuer": "local", "subject": "1"}},
                 {"id": 2, "name": "alice", "display_name": "Alice",
                  "login": "alice@example.com", "role": "member",
                  "email": "alice@example.com",

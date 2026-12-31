@@ -695,7 +695,7 @@ impl Tailnet {
         let Some(check) = self.pending_ssh_check(id).await? else {
             return Ok(SshCheckDecision::Gone);
         };
-        if check.user.provider.as_ref() != Some(identity) {
+        if check.user.provider != *identity {
             return Ok(SshCheckDecision::NotTheirs);
         }
         Ok(match self.inner.ssh_checks.decide(id, allow) {
