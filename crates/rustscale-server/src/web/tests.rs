@@ -18,9 +18,10 @@ use crate::login::tests::{Page, Site, StubProvider, site};
 /// A provider that gives alice the role of an admin and has no word on
 /// anyone else.
 fn provider() -> StubProvider {
-    let mut provider = StubProvider::default();
-    provider.roles = HashMap::from([("alice", Role::Admin)]);
-    provider
+    StubProvider {
+        roles: HashMap::from([("alice", Role::Admin)]),
+        ..StubProvider::default()
+    }
 }
 
 impl Site {
@@ -118,7 +119,7 @@ impl Site {
         );
         let state = start.location().rsplit('=').next().unwrap().to_owned();
         self.get(
-            &format!("/oidc/callback?state={state}&code={who}"),
+            &format!("/login/stub/callback?state={state}&code={who}"),
             &start.cookie(),
         )
         .await
@@ -507,18 +508,19 @@ async fn a_sign_in_at_the_provider_must_come_back_within_its_time_and_only_once(
     let site = site("https://rs.example", Some(provider()));
     let start = site.get("/admin/login", "").await;
     let state = start.location().rsplit('=').next().unwrap().to_owned();
-    let callback = format!("/oidc/callback?state={state}&code=alice");
+    let callback = format!("/login/stub/callback?state={state}&code=alice");
     tokio::time::advance(Duration::from_secs(15 * 60)).await;
     // The provider still answers, but the sign-in it answers is over.
     let late = site.get(&callback, &start.cookie()).await;
-    assert_eq!(late.status, StatusCode::NOT_FOUND, "{}", late.body);
+    assert_eq!(late.status, StatusCode::FORBIDDEN, "{}", late.body);
+    assert!(late.body.contains("no longer valid"), "{}", late.body);
     assert!(late.new_cookies().is_empty());
     assert_eq!(site.users().await, []);
 
     // An answer in time is taken once.
     let start = site.get("/admin/login", "").await;
     let state = start.location().rsplit('=').next().unwrap().to_owned();
-    let callback = format!("/oidc/callback?state={state}&code=alice");
+    let callback = format!("/login/stub/callback?state={state}&code=alice");
     let first = site.get(&callback, &start.cookie()).await;
     assert_eq!(first.status, StatusCode::SEE_OTHER);
     let replay = site.get(&callback, &start.cookie()).await;
@@ -654,15 +656,15 @@ fn the_origin_is_the_server_url_as_browsers_write_it() {
 }
 
 #[test]
-fn sign_ins_under_way_take_a_bounded_share_of_the_providers_logins() {
+fn sign_ins_under_way_take_a_bounded_share_of_the_logins_in_progress() {
     let sign_ins = super::SignIns::default();
     let first = sign_ins.login_id(3).unwrap();
     let second = sign_ins.login_id(3).unwrap();
     let third = sign_ins.login_id(3).unwrap();
     assert!(first != second && second != third && first != third);
-    // A fourth takes the name of one of those waiting, so the provider,
-    // which keeps one login per name, never holds more than three for
-    // the console however many are started.
+    // A fourth takes the name of one of those waiting. One login is kept
+    // per name, so there are never more than three for the console
+    // however many are started.
     let mut seen = std::collections::HashSet::from([first, second, third]);
     for _ in 0..50 {
         assert!(!seen.insert(sign_ins.login_id(3).unwrap()));
@@ -674,14 +676,6 @@ fn sign_ins_under_way_take_a_bounded_share_of_the_providers_logins() {
     }
     // With room again, a new sign-in gets a name of its own.
     assert!(seen.insert(sign_ins.login_id(3).unwrap()));
-}
-
-/// The stand-in provider these tests sign in at keeps the rule the
-/// console's bound rests on, as a real one must.
-#[tokio::test]
-async fn the_stand_in_provider_keeps_one_login_per_registration() {
-    let provider = StubProvider::default();
-    rustscale_plugin_api::testing::auth::a_registration_has_one_login_in_progress(&provider).await;
 }
 
 /// The console's page is served for every address under `/admin` that

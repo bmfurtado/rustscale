@@ -1,10 +1,10 @@
 //! The login pages, driven the way a browser would, with a stand-in for
 //! the identity provider. The OIDC plugin itself is tested in its crate,
 //! and the two together against a real provider in
-//! `tests/official_clients.rs`.
+//! `tests/interactive_login.rs`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -15,24 +15,27 @@ use rustscale_core::{
 };
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{
-    Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginPurpose, LoginStart,
-    PluginResult, RegistrationId, async_trait,
+    Ctx, Identity, InteractiveAuth, LoginAnswer, LoginOutcome, LoginPurpose, LoginRequest,
+    LoginStart, PluginResult, RegistrationId, async_trait,
 };
 use rustscale_store_memory::MemoryStore;
-use rustscale_types::{MachineKey, NodeId, NodeKey, UserProfile};
+use rustscale_types::{MachineKey, NodeId, NodeKey, ProviderIdentity, UserProfile};
 use tower::ServiceExt;
 
 use crate::{AppState, router};
 
 /// A provider that signs everyone in as alice (or as whoever the code
 /// it is answered with names, other than `c`), or refuses with `deny`.
-/// Like a real one it finishes a login once, and only for the browser
-/// that holds the secret.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct StubProvider {
-    logins: Mutex<HashMap<String, (RegistrationId, String)>>,
-    /// How many logins were started, which names the next one.
-    started: std::sync::atomic::AtomicU8,
+    pub(crate) name: &'static str,
+    /// The issuer of the users it signs in, and of those it vouches for.
+    /// They differ for a provider that oversteps.
+    pub(crate) issuer: &'static str,
+    pub(crate) vouches_for: &'static str,
+    /// The parameters that carry the state and the code.
+    pub(crate) state_parameter: &'static str,
+    pub(crate) code_parameter: &'static str,
     pub(crate) deny: Option<String>,
     /// When the provider says the login runs out.
     pub(crate) key_expiry: Option<std::time::SystemTime>,
@@ -41,61 +44,66 @@ pub(crate) struct StubProvider {
     pub(crate) roles: HashMap<&'static str, rustscale_types::Role>,
 }
 
+impl Default for StubProvider {
+    fn default() -> Self {
+        Self {
+            name: "stub",
+            issuer: "https://idp.example",
+            vouches_for: "https://idp.example",
+            state_parameter: "state",
+            code_parameter: "code",
+            deny: None,
+            key_expiry: None,
+            roles: HashMap::new(),
+        }
+    }
+}
+
 #[async_trait]
 impl InteractiveAuth for StubProvider {
     fn name(&self) -> &'static str {
-        "stub"
+        self.name
     }
 
-    async fn begin(
-        &self,
-        _: &Ctx,
-        registration: &RegistrationId,
-        purpose: LoginPurpose,
-    ) -> PluginResult<LoginStart> {
-        let mut logins = self.logins.lock().unwrap();
-        // One login per registration, as the trait asks.
-        logins.retain(|_, (started_for, _)| started_for != registration);
-        let n = self
-            .started
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        let state = format!("{n:02x}").repeat(32);
-        let browser_secret = format!("{:02x}", n + 100).repeat(32);
-        logins.insert(
-            state.clone(),
-            (registration.clone(), browser_secret.clone()),
-        );
+    fn title(&self) -> &str {
+        self.issuer
+    }
+
+    fn state_parameter(&self) -> &'static str {
+        self.state_parameter
+    }
+
+    fn vouches_for(&self, identity: &ProviderIdentity) -> bool {
+        identity.issuer == self.vouches_for
+    }
+
+    async fn begin(&self, _: &Ctx, login: &LoginRequest) -> PluginResult<LoginStart> {
         // The address says when the person is to sign in again.
-        let page = match purpose {
+        let page = match login.purpose {
             LoginPurpose::Join => "authorize",
             LoginPurpose::ProveNow => "authorize-again",
         };
         Ok(LoginStart {
-            url: format!("https://idp.example/{page}?state={state}"),
-            state,
-            browser_secret,
+            url: format!("{}/{page}?state={}", self.issuer, login.state),
+            kept: format!("kept for {} by {}", login.callback_url, self.name),
         })
     }
 
-    async fn finish(&self, _: &Ctx, callback: LoginCallback) -> PluginResult<LoginOutcome> {
+    async fn finish(&self, _: &Ctx, answer: LoginAnswer) -> PluginResult<LoginOutcome> {
         let denied = |reason: &str| {
             Ok(LoginOutcome::Denied {
                 reason: reason.to_owned(),
             })
         };
-        let Some((registration, secret)) = self.logins.lock().unwrap().remove(&callback.state)
-        else {
-            return denied("unknown login");
-        };
-        if callback.browser_secret.as_deref() != Some(&secret) {
-            return denied("wrong browser");
-        }
+        // What the server kept comes back with the login it was for.
+        let kept = format!("kept for {} by {}", answer.login.callback_url, self.name);
+        assert_eq!(answer.kept, kept);
         if let Some(reason) = &self.deny {
             return denied(reason);
         }
-        let who = match callback.code.as_deref() {
-            Some("c") | None => "alice",
+        let who = match answer.parameter(self.code_parameter) {
+            None => return denied("no code"),
+            Some("c") => "alice",
             Some(who) => who,
         };
         // Signed in at a provider that then failed to say more.
@@ -103,21 +111,18 @@ impl InteractiveAuth for StubProvider {
             Some(who) => (who, true),
             None => (who, false),
         };
-        Ok(LoginOutcome::Authenticated {
-            registration,
-            identity: Identity {
-                profile: UserProfile {
-                    identity: rustscale_types::ProviderIdentity::new("https://idp.example", who),
-                    name: who.into(),
-                    display_name: None,
-                    email: (!silent).then(|| format!("{who}@example.com")),
-                    profile_pic_url: None,
-                },
-                key_expiry: self.key_expiry,
-                role: self.roles.get(who).copied(),
-                email_unknown: silent,
+        Ok(LoginOutcome::Authenticated(Identity {
+            profile: UserProfile {
+                identity: ProviderIdentity::new(self.issuer, who),
+                name: who.into(),
+                display_name: None,
+                email: (!silent).then(|| format!("{who}@example.com")),
+                profile_pic_url: None,
             },
-        })
+            key_expiry: self.key_expiry,
+            role: self.roles.get(who).copied(),
+            email_unknown: silent,
+        }))
     }
 }
 
@@ -127,11 +132,17 @@ pub(crate) struct Site {
 }
 
 pub(crate) fn site(server_url: &str, provider: Option<StubProvider>) -> Site {
+    site_with(server_url, provider.into_iter().collect())
+}
+
+pub(crate) fn site_with(server_url: &str, providers: Vec<StubProvider>) -> Site {
     let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));
     plugins.policy = Some(Arc::new(rustscale_policy::AclPolicyEngine::with_default(
         rustscale_policy::DefaultPolicy::AllowAll,
     )));
-    plugins.interactive = provider.map(|p| Arc::new(p) as Arc<dyn InteractiveAuth>);
+    plugins.interactive = (providers.into_iter())
+        .map(|p| Arc::new(p) as Arc<dyn InteractiveAuth>)
+        .collect();
     let state = AppState::new(
         Tailnet::new(plugins),
         Arc::new(ControlKey::generate().unwrap()),
@@ -252,7 +263,7 @@ impl Site {
         let state = start.location().rsplit('=').next().unwrap().to_owned();
         let back = self
             .get(
-                &format!("/oidc/callback?state={state}&code=c"),
+                &format!("/login/stub/callback?state={state}&code=c"),
                 &start.cookie(),
             )
             .await;
@@ -293,7 +304,7 @@ async fn login_confirm_and_join() {
         "HttpOnly",
         "SameSite=Lax",
         "Secure",
-        "Path=/oidc/callback",
+        "Path=/login/stub/callback",
         "Max-Age=900",
     ] {
         assert!(
@@ -303,7 +314,7 @@ async fn login_confirm_and_join() {
     }
 
     // The provider sends it back; the server asks for confirmation.
-    let callback = format!("/oidc/callback?state={state}&code=c");
+    let callback = format!("/login/stub/callback?state={state}&code=c");
     let back = site.get(&callback, &start.cookie()).await;
     assert_eq!(back.status, StatusCode::SEE_OTHER);
     assert_eq!(back.location(), format!("/register/{id}/confirm"));
@@ -350,7 +361,7 @@ async fn login_confirm_and_join() {
         .unwrap();
     assert_eq!(
         user.provider,
-        rustscale_types::ProviderIdentity::new("https://idp.example", "alice")
+        ProviderIdentity::new("https://idp.example", "alice")
     );
     assert!(nodes[0].key_expiry.is_some());
 
@@ -423,7 +434,7 @@ async fn a_user_who_logs_in_gives_the_tags_they_own_under_the_policy() {
         ..StubProvider::default()
     };
     let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));
-    plugins.interactive = Some(Arc::new(provider));
+    plugins.interactive = vec![Arc::new(provider)];
     plugins.policy = Some(Arc::new(rustscale_policy::AclPolicyEngine::new()));
     let state = AppState::new(
         Tailnet::new(plugins),
@@ -553,7 +564,7 @@ async fn a_callback_without_the_login_cookie_is_refused() {
     let id = site.device(1, "laptop").await;
     let start = site.get(&format!("/register/{id}"), "").await;
     let state = start.location().rsplit('=').next().unwrap().to_owned();
-    let callback = format!("/oidc/callback?state={state}&code=c");
+    let callback = format!("/login/stub/callback?state={state}&code=c");
 
     // The link an attacker would send to someone else's browser.
     let res = site.get(&callback, "").await;
@@ -561,16 +572,273 @@ async fn a_callback_without_the_login_cookie_is_refused() {
     assert!(res.new_cookies().is_empty());
     assert_eq!(site.nodes().await, 0);
 
+    // That attempt spent the login, for the right browser too.
+    let res = site.get(&callback, &start.cookie()).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+
     // Malformed states are rejected before they reach the provider.
     let long = "a".repeat(65);
     for state in ["", "abc", "zz", long.as_str(), "%00"] {
         let res = site
-            .get(&format!("/oidc/callback?state={state}&code=c"), "")
+            .get(&format!("/login/stub/callback?state={state}&code=c"), "")
             .await;
         assert_eq!(res.status, StatusCode::BAD_REQUEST, "{state:?}");
     }
-    let res = site.get("/oidc/callback", "").await;
+    let res = site.get("/login/stub/callback", "").await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
+}
+
+/// The state in the address a login starts at.
+fn state_of(start: &Page) -> String {
+    start.location().rsplit('=').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn the_stand_in_provider_keeps_the_rules_of_a_real_one() {
+    rustscale_plugin_api::testing::auth::suite(&StubProvider::default()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_is_answered_once_in_time_by_its_browser_and_not_after_a_later_one() {
+    let site = site("https://ts.example.com", Some(StubProvider::default()));
+    let id = site.device(1, "laptop").await;
+    let other = site.device(2, "phone").await;
+    let begin = async |id: &RegistrationId| {
+        let start = site.get(&format!("/register/{id}"), "").await;
+        let callback = format!("/login/stub/callback?state={}&code=c", state_of(&start));
+        (callback, start.cookie())
+    };
+
+    // Opening the login URL again ends the login started before, even
+    // for the browser that started it.
+    let (first, first_cookie) = begin(&id).await;
+    let (second, second_cookie) = begin(&id).await;
+    let (others, others_cookie) = begin(&other).await;
+    let res = site.get(&first, &first_cookie).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert!(res.body.contains("no longer valid"), "{}", res.body);
+    let res = site.get(&second, &second_cookie).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let res = site.get(&second, &second_cookie).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+
+    // The secret of another login, under this one's cookie name.
+    let (third, third_cookie) = begin(&id).await;
+    let (name, _) = third_cookie.split_once('=').unwrap();
+    let (_, secret) = others_cookie.split_once('=').unwrap();
+    let res = site.get(&third, &format!("{name}={secret}")).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert!(res.body.contains("another browser"), "{}", res.body);
+    // None of this touched the login of the other device.
+    let res = site.get(&others, &others_cookie).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+
+    // An answer that comes too late. The device has stopped waiting by
+    // then too, so the console's sign-in, which nobody waits for, shows
+    // it: the login is what has run out.
+    let start = site.get("/admin/login", "").await;
+    let late = format!("/login/stub/callback?state={}&code=c", state_of(&start));
+    tokio::time::advance(std::time::Duration::from_secs(15 * 60)).await;
+    let res = site.get(&late, &start.cookie()).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert!(res.body.contains("no longer valid"), "{}", res.body);
+}
+
+/// A provider that answers as SAML does: with a form another site posts,
+/// and with field names of its own.
+#[tokio::test]
+async fn an_answer_posted_from_the_provider_is_posted_again_with_the_cookie() {
+    let provider = StubProvider {
+        name: "saml",
+        state_parameter: "RelayState",
+        code_parameter: "SAMLResponse",
+        ..StubProvider::default()
+    };
+    let site = site("https://ts.example.com", Some(provider));
+    let id = site.device(1, "laptop").await;
+    let start = site.get(&format!("/register/{id}"), "").await;
+    let cookie = start.cookie();
+    let path = "/login/saml/callback";
+    assert!(start.new_cookies()[0].contains(&format!("; Path={path};")));
+
+    // The browser sends no cookie with it, so the server's own page
+    // posts it again, unchanged down to how it was encoded.
+    let answer = format!(
+        "SAMLResponse=c&RelayState={}&x=%22+%0D%0A",
+        state_of(&start)
+    );
+    let page = site.send("POST", path, "", Some(&answer)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.headers.get(header::SET_COOKIE).is_none());
+    let (_, field) = page.body.split_once("name=\"rs_answer\" value=\"").unwrap();
+    let held = field.split('"').next().unwrap().replace("&amp;", "&");
+    assert_eq!(held, answer);
+    // The page may run the script that posts it and nothing else.
+    let (_, script) = page.body.split_once("<script>").unwrap();
+    let script = script.split("</script>").next().unwrap();
+    let digest = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        super::hash(script),
+    );
+    let csp = page.headers["content-security-policy"].to_str().unwrap();
+    assert!(
+        csp.contains(&format!("script-src 'sha256-{digest}';")),
+        "{csp}"
+    );
+    assert!(csp.contains("default-src 'none'") && !csp.contains("script-src 'unsafe"));
+
+    let encoded = answer.replace('%', "%25").replace('&', "%26");
+    let again = format!(
+        "rs_answer={}",
+        encoded.replace('=', "%3D").replace('+', "%2B")
+    );
+    let back = site.send("POST", path, &cookie, Some(&again)).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+    assert_eq!(back.location(), format!("/register/{id}/confirm"));
+
+    // A browser that does not have the cookie then either did not start
+    // the login. It is not asked to post for ever.
+    let start = site.get(&format!("/register/{id}"), "").await;
+    let answer = format!(
+        "rs_answer=SAMLResponse%3Dc%26RelayState%3D{}",
+        state_of(&start)
+    );
+    let back = site.send("POST", path, "", Some(&answer)).await;
+    assert_eq!(back.status, StatusCode::FORBIDDEN);
+    assert!(back.body.contains("another browser"), "{}", back.body);
+
+    // What no login waits for is not shown back to anyone.
+    let answer = format!("SAMLResponse=c&RelayState={}", "ab".repeat(32));
+    let page = site.send("POST", path, "", Some(&answer)).await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    assert!(!page.body.contains("rs_answer"));
+    // Two states name no login, and an endless answer is not read.
+    let answer = format!("{answer}&RelayState={}", "cd".repeat(32));
+    let page = site.send("POST", path, "", Some(&answer)).await;
+    assert_eq!(page.status, StatusCode::BAD_REQUEST);
+    let page = site
+        .send("POST", path, "", Some(&"x".repeat(300_000)))
+        .await;
+    assert_eq!(page.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+fn staff_and_partners() -> Vec<StubProvider> {
+    let named = |name, issuer| StubProvider {
+        name,
+        issuer,
+        vouches_for: issuer,
+        ..StubProvider::default()
+    };
+    vec![
+        named("oidc", "https://staff.example"),
+        named("partners", "https://partners.example"),
+    ]
+}
+
+#[tokio::test]
+async fn with_several_providers_the_user_chooses_and_each_answers_at_its_own_address() {
+    let site = site_with("https://ts.example.com", staff_and_partners());
+    let id = site.device(1, "laptop").await;
+
+    // Both places a login starts at ask, and start none before that.
+    for path in [format!("/register/{id}"), "/admin/login".to_owned()] {
+        for asked in [path.clone(), format!("{path}?provider=nobody")] {
+            let page = site.get(&asked, "").await;
+            assert_eq!(page.status, StatusCode::OK, "{asked}");
+            assert!(page.new_cookies().is_empty());
+            for link in [
+                "<a href=\"?provider=oidc\">Sign in with https://staff.example</a>",
+                "<a href=\"?provider=partners\">Sign in with https://partners.example</a>",
+            ] {
+                assert!(page.body.contains(link), "{asked}: {}", page.body);
+            }
+        }
+    }
+
+    // The provider of the `[oidc]` section keeps the address it had.
+    let start = site.get("/admin/login?provider=oidc", "").await;
+    assert!(
+        start
+            .location()
+            .starts_with("https://staff.example/authorize?")
+    );
+    assert!(start.new_cookies()[0].contains("; Path=/oidc/callback;"));
+    let query = format!("state={}&code=c", state_of(&start));
+    let res = site
+        .get(&format!("/login/oidc/callback?{query}"), &start.cookie())
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+
+    let start = site
+        .get(&format!("/register/{id}?provider=partners"), "")
+        .await;
+    assert!(
+        start
+            .location()
+            .starts_with("https://partners.example/authorize?")
+    );
+    let query = format!("state={}&code=c", state_of(&start));
+    // An answer at another provider's address reaches neither plugin and
+    // leaves the login as it was.
+    let res = site
+        .get(&format!("/oidc/callback?{query}"), &start.cookie())
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    let callback = format!("/login/partners/callback?{query}");
+    let back = site.get(&callback, &start.cookie()).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+    let page = site.get(back.location(), &back.cookie()).await;
+    let form = format!("csrf={}", page.csrf());
+    let done = site
+        .send("POST", back.location(), &back.cookie(), Some(&form))
+        .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    let users = (site.state.tailnet.plugins().store.list_users().await).unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(
+        users[0].provider,
+        ProviderIdentity::new("https://partners.example", "alice")
+    );
+}
+
+#[tokio::test]
+async fn a_provider_cannot_sign_people_in_as_the_users_of_another() {
+    let mut providers = staff_and_partners();
+    providers[1].issuer = "https://staff.example";
+    let site = site_with("https://ts.example.com", providers);
+    let id = site.device(1, "laptop").await;
+    let start = site
+        .get(&format!("/register/{id}?provider=partners"), "")
+        .await;
+    let callback = format!("/login/partners/callback?state={}&code=c", state_of(&start));
+    let back = site.get(&callback, &start.cookie()).await;
+    assert_eq!(back.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(back.new_cookies().is_empty());
+    assert!(site.state.logins.lock().is_empty());
+}
+
+#[test]
+fn providers_need_an_address_each() {
+    let check = |url: &str, names: &[&'static str]| {
+        let providers: Vec<Arc<dyn InteractiveAuth>> = (names.iter())
+            .map(|&name| {
+                Arc::new(StubProvider {
+                    name,
+                    ..StubProvider::default()
+                }) as Arc<dyn InteractiveAuth>
+            })
+            .collect();
+        super::check_providers(url, &providers).is_ok()
+    };
+    let url = "https://ts.example.com";
+    assert!(check(url, &["oidc", "saml-2"]));
+    assert!(!check(url, &["oidc", "oidc"]));
+    for name in ["", "SAML", "a/b", "a b"] {
+        assert!(!check(url, &[name]), "{name:?}");
+    }
+    assert!(!check("ts.example.com", &["oidc"]));
+    // Without a provider nobody has to come back.
+    assert!(check("ts.example.com", &[]));
 }
 
 #[tokio::test]
@@ -585,7 +853,7 @@ async fn a_refused_login_shows_the_reason_and_adds_nothing() {
     let state = start.location().rsplit('=').next().unwrap().to_owned();
     let res = site
         .get(
-            &format!("/oidc/callback?state={state}&code=c"),
+            &format!("/login/stub/callback?state={state}&code=c"),
             &start.cookie(),
         )
         .await;
@@ -618,7 +886,7 @@ async fn without_a_provider_the_page_tells_an_administrator_what_to_run() {
     // There is no provider to answer for.
     let res = site
         .get(
-            &format!("/oidc/callback?state={}&code=c", "ab".repeat(32)),
+            &format!("/login/stub/callback?state={}&code=c", "ab".repeat(32)),
             "",
         )
         .await;
@@ -687,7 +955,7 @@ async fn oversized_confirmation_forms_are_rejected() {
 fn identity(subject: &str) -> Identity {
     Identity {
         profile: UserProfile {
-            identity: rustscale_types::ProviderIdentity::new("https://idp.example", subject),
+            identity: ProviderIdentity::new("https://idp.example", subject),
             name: subject.into(),
             display_name: None,
             email: Some(format!("{subject}@example.com")),
@@ -771,7 +1039,7 @@ impl Site {
         );
         let state = start.location().rsplit('=').next().unwrap().to_owned();
         self.get(
-            &format!("/oidc/callback?state={state}&code={who}"),
+            &format!("/login/stub/callback?state={state}&code={who}"),
             &start.cookie(),
         )
         .await
@@ -865,7 +1133,7 @@ async fn signing_in_again_lets_a_held_ssh_connection_in() {
             .await
             .unwrap()
     );
-    let callback = format!("/oidc/callback?state={state}&code=c");
+    let callback = format!("/login/stub/callback?state={state}&code=c");
     let back = site.get(&callback, &start.cookie()).await;
     assert_eq!(back.status, StatusCode::NOT_FOUND, "{}", back.body);
     assert!(back.body.contains("Start again from your device"));
@@ -931,6 +1199,42 @@ async fn only_the_owner_of_the_connecting_device_can_confirm_an_ssh_check() {
         site.ask(laptop, desk, Some(&id)).await,
         SshCheckAnswer::Accept
     );
+}
+
+#[tokio::test]
+async fn an_ssh_check_goes_to_the_provider_that_knows_the_user() {
+    let site = site_with("https://ts.example.com", staff_and_partners());
+    let mut devices = Vec::new();
+    for (machine, issuer) in [
+        (1, "https://partners.example"),
+        (2, "https://partners.example"),
+        (3, "https://gone.example"),
+        (4, "https://gone.example"),
+    ] {
+        let id = site.device(machine, "desk").await;
+        let mut alice = identity("alice");
+        alice.profile.identity = ProviderIdentity::new(issuer, "alice");
+        let approval = rustscale_core::Approval::Login(alice);
+        let admitted = site.state.tailnet.complete_registration(&id, approval);
+        devices.push(admitted.await.unwrap().0.id);
+    }
+    site.state
+        .tailnet
+        .set_policy(CHECK_OWN_DEVICES)
+        .await
+        .unwrap();
+
+    let id = site.held(devices[0], (2, devices[1])).await;
+    let start = site.get(&format!("/ssh/check/{id}"), "").await;
+    assert_eq!(start.status, StatusCode::FOUND, "{}", start.body);
+    let address = "https://partners.example/authorize-again?";
+    assert!(start.location().starts_with(address));
+
+    // Nobody can vouch for a user whose provider is no longer set up.
+    let id = site.held(devices[2], (4, devices[3])).await;
+    let page = site.get(&format!("/ssh/check/{id}"), "").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("rustscale ssh-checks approve"));
 }
 
 #[tokio::test]

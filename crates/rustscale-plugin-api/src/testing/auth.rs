@@ -1,40 +1,105 @@
 //! What every [`InteractiveAuth`] must do, whatever its provider.
+//!
+//! That a login belongs to one browser and is answered once is not here:
+//! the server sees to it for every provider.
+
+use std::time::SystemTime;
+
+use rustscale_types::ProviderIdentity;
 
 use crate::{
-    Ctx, InteractiveAuth, LoginCallback, LoginOutcome, LoginPurpose, RegistrationId, RequestId,
+    Ctx, InteractiveAuth, LoginAnswer, LoginOutcome, LoginPurpose, LoginRequest, RequestId,
 };
 
-/// Starting a login again for a registration ends the one started
-/// before: its callback is denied, even from the browser that started it.
-///
-/// Front ends rely on it to bound how many logins they keep in progress
-/// at a provider: they reuse a registration to take a login's place.
-pub async fn a_registration_has_one_login_in_progress(provider: &dyn InteractiveAuth) {
-    let ctx = Ctx::start(RequestId(0));
-    let registration = RegistrationId::from_bytes([7; 32]);
-    let first = provider
-        .begin(&ctx, &registration, LoginPurpose::Join)
-        .await
-        .expect("starting a login");
-    let second = provider
-        .begin(&ctx, &registration, LoginPurpose::Join)
-        .await
-        .expect("starting the login again");
-    assert_ne!(first.state, second.state);
-    let outcome = provider
-        .finish(
-            &ctx,
-            LoginCallback {
-                state: first.state,
-                code: Some("code".into()),
-                error: None,
-                browser_secret: Some(first.browser_secret),
-            },
-        )
-        .await
-        .expect("a superseded login is denied, not an error");
+/// Every check of this module.
+pub async fn suite(provider: &dyn InteractiveAuth) {
+    its_name_fits_an_address(provider);
+    it_does_not_vouch_for_local_users(provider);
+    the_login_page_is_told_which_login_it_is_for(provider).await;
+    an_answer_that_proves_nothing_is_denied(provider).await;
+}
+
+fn login(state: &str, purpose: LoginPurpose) -> LoginRequest {
+    LoginRequest {
+        state: state.repeat(32),
+        callback_url: format!("https://ts.example.com/callback/{state}"),
+        purpose,
+        started: SystemTime::now(),
+    }
+}
+
+/// The name is part of the callback address.
+pub fn its_name_fits_an_address(provider: &dyn InteractiveAuth) {
+    let name = provider.name();
     assert!(
-        matches!(outcome, LoginOutcome::Denied { .. }),
-        "a login superseded by a newer one for its registration was finished"
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-')),
+        "{name:?} is not a name of lower-case letters, digits and `-`"
     );
+    assert!(!provider.title().trim().is_empty());
+    assert!(!provider.state_parameter().is_empty());
+}
+
+/// Users an administrator created are no provider's to sign in.
+pub fn it_does_not_vouch_for_local_users(provider: &dyn InteractiveAuth) {
+    let local = ProviderIdentity::new(ProviderIdentity::LOCAL, "1");
+    assert!(!provider.vouches_for(&local));
+}
+
+/// The state is in the address of the login page, where the provider
+/// gets it from, and what the plugin has the server keep is not.
+pub async fn the_login_page_is_told_which_login_it_is_for(provider: &dyn InteractiveAuth) {
+    let ctx = Ctx::start(RequestId(0));
+    for purpose in [LoginPurpose::Join, LoginPurpose::ProveNow] {
+        for state in ["a1", "b2"] {
+            let login = login(state, purpose);
+            let start = provider
+                .begin(&ctx, &login)
+                .await
+                .expect("starting a login");
+            assert!(
+                start.url.starts_with("https://") || start.url.starts_with("http://"),
+                "{} is not an address to send a browser to",
+                start.url
+            );
+            assert!(
+                start.url.contains(&login.state),
+                "{} does not carry the login's state",
+                start.url
+            );
+            assert!(
+                start.kept.is_empty() || !start.url.contains(&start.kept),
+                "what the server is to keep to itself is in {}",
+                start.url
+            );
+        }
+    }
+}
+
+/// Anyone can start a login and come back without having signed in.
+pub async fn an_answer_that_proves_nothing_is_denied(provider: &dyn InteractiveAuth) {
+    let ctx = Ctx::start(RequestId(0));
+    let login = login("c3", LoginPurpose::Join);
+    let state = (provider.state_parameter().to_owned(), login.state.clone());
+    for parameters in [vec![], vec![state]] {
+        let start = provider
+            .begin(&ctx, &login)
+            .await
+            .expect("starting a login");
+        let answer = LoginAnswer {
+            login: login.clone(),
+            kept: start.kept,
+            parameters,
+        };
+        let outcome = provider
+            .finish(&ctx, answer)
+            .await
+            .expect("an answer that proves nothing is denied, not an error");
+        assert!(
+            matches!(outcome, LoginOutcome::Denied { .. }),
+            "an answer without proof signed someone in: {outcome:?}"
+        );
+    }
 }

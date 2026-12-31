@@ -15,6 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ed25519_dalek::{Signer, SigningKey};
 use rustscale_types::{ProviderIdentity, Role, UserProfile};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::*;
 
@@ -57,6 +58,13 @@ fn sign(key: &SigningKey, kid: &str, payload: &Value) -> String {
     );
     let signature = key.sign(signed.as_bytes());
     format!("{signed}.{}", B64.encode(signature.to_bytes()))
+}
+
+/// A login the browser has been sent to the provider for, as the server
+/// remembers it.
+struct Started {
+    request: LoginRequest,
+    start: LoginStart,
 }
 
 /// What the provider does differently from an honest one for one login.
@@ -106,7 +114,6 @@ impl Idp {
             issuer: self.issuer(),
             client_id: CLIENT_ID.into(),
             client_secret: CLIENT_SECRET.into(),
-            redirect_url: REDIRECT.into(),
             scopes: vec!["openid".into(), "profile".into(), "email".into()],
             extra_params: BTreeMap::new(),
             allowed_domains: vec![],
@@ -127,10 +134,10 @@ impl Idp {
 
     /// Play the provider's login page: the user signs in as `sub`, and
     /// the provider hands back an authorization code.
-    fn authorize(&self, start: &LoginStart, sub: &str, tamper: Tamper) -> String {
-        let url = reqwest::Url::parse(&start.url).unwrap();
+    fn authorize(&self, login: &Started, sub: &str, tamper: Tamper) -> String {
+        let url = reqwest::Url::parse(&login.start.url).unwrap();
         let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
-        assert_eq!(query["state"], start.state);
+        assert_eq!(query["state"], login.request.state);
         assert_eq!(query["client_id"], CLIENT_ID);
         assert_eq!(query["redirect_uri"], REDIRECT);
         assert_eq!(query["response_type"], "code");
@@ -270,73 +277,61 @@ async fn userinfo(State(idp): State<Idp>, headers: HeaderMap) -> (StatusCode, Js
 }
 
 #[tokio::test]
-async fn a_registration_has_one_login_in_progress_however_often_it_starts() {
+async fn the_plugin_keeps_the_rules_of_every_login_provider() {
     let idp = Idp::start().await;
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
-    rustscale_plugin_api::testing::auth::a_registration_has_one_login_in_progress(&oidc).await;
-    let first = oidc
-        .begin(&ctx(), &registration(1), LoginPurpose::Join)
-        .await
-        .unwrap();
-    let mut latest = oidc
-        .begin(&ctx(), &registration(1), LoginPurpose::Join)
-        .await
-        .unwrap();
-    for _ in 0..10_001 {
-        latest = oidc
-            .begin(&ctx(), &registration(1), LoginPurpose::Join)
-            .await
-            .unwrap();
-    }
-
-    // Reloading the login URL did not use up the logins of others.
-    let other = oidc
-        .begin(&ctx(), &registration(2), LoginPurpose::Join)
-        .await
-        .unwrap();
-    let code = idp.authorize(&other, "bob", Tamper::default());
-    identity(oidc.finish(&ctx(), callback(&other, &code)).await.unwrap());
-
-    // Only the newest start for a registration can be finished.
-    let code = idp.authorize(&first, "alice", Tamper::default());
-    assert_denied(
-        oidc.finish(&ctx(), callback(&first, &code)).await.unwrap(),
-        "superseded login",
-    );
-    let code = idp.authorize(&latest, "alice", Tamper::default());
-    identity(oidc.finish(&ctx(), callback(&latest, &code)).await.unwrap());
+    rustscale_plugin_api::testing::auth::suite(&oidc).await;
+    assert_eq!(oidc.title(), "127.0.0.1");
+    let user = |issuer: String| ProviderIdentity::new(issuer, "alice");
+    assert!(oidc.vouches_for(&user(idp.issuer())));
+    assert!(!oidc.vouches_for(&user(format!("{}/other", idp.issuer()))));
+    assert!(!oidc.vouches_for(&user("https://evil.example".into())));
 }
 
 fn ctx() -> Ctx {
     Ctx::start(rustscale_plugin_api::RequestId(0))
 }
 
-fn registration(n: u8) -> RegistrationId {
-    RegistrationId::from_bytes([n; 32])
+async fn begin(oidc: &OidcLogin, purpose: LoginPurpose) -> Started {
+    static LOGINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = LOGINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let request = LoginRequest {
+        state: format!("{n:064x}"),
+        callback_url: REDIRECT.into(),
+        purpose,
+        started: SystemTime::now(),
+    };
+    let start = oidc.begin(&ctx(), &request).await.unwrap();
+    Started { request, start }
 }
 
-fn callback(start: &LoginStart, code: &str) -> LoginCallback {
-    LoginCallback {
-        state: start.state.clone(),
-        code: Some(code.to_owned()),
-        error: None,
-        browser_secret: Some(start.browser_secret.clone()),
+fn answer(login: &Started, parameters: &[(&str, &str)]) -> LoginAnswer {
+    let state = ("state", login.request.state.as_str());
+    LoginAnswer {
+        login: login.request.clone(),
+        kept: login.start.kept.clone(),
+        parameters: (std::iter::once(&state).chain(parameters))
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
     }
+}
+
+/// The provider sends the browser back with `code`.
+async fn finish(oidc: &OidcLogin, login: &Started, code: &str) -> LoginOutcome {
+    let answer = answer(login, &[("code", code)]);
+    oidc.finish(&ctx(), answer).await.unwrap()
 }
 
 /// A whole login as `sub`, with the provider misbehaving as `tamper` says.
 async fn login(oidc: &OidcLogin, idp: &Idp, sub: &str, tamper: Tamper) -> LoginOutcome {
-    let start = oidc
-        .begin(&ctx(), &registration(1), LoginPurpose::Join)
-        .await
-        .unwrap();
+    let start = begin(oidc, LoginPurpose::Join).await;
     let code = idp.authorize(&start, sub, tamper);
-    oidc.finish(&ctx(), callback(&start, &code)).await.unwrap()
+    finish(oidc, &start, &code).await
 }
 
 fn identity(outcome: LoginOutcome) -> Identity {
     match outcome {
-        LoginOutcome::Authenticated { identity, .. } => identity,
+        LoginOutcome::Authenticated(identity) => identity,
         LoginOutcome::Denied { reason } => panic!("login denied: {reason}"),
     }
 }
@@ -364,13 +359,11 @@ async fn login_yields_the_users_identity() {
         .insert("prompt".into(), "select_account".into());
     let oidc = OidcLogin::discover(config).await.unwrap();
 
-    let start = oidc
-        .begin(&ctx(), &registration(5), LoginPurpose::Join)
-        .await
-        .unwrap();
-    let url = reqwest::Url::parse(&start.url).unwrap();
+    let start = begin(&oidc, LoginPurpose::Join).await;
+    let url = reqwest::Url::parse(&start.start.url).unwrap();
     assert!(
         start
+            .start
             .url
             .starts_with(&format!("{}/authorize?", idp.issuer()))
     );
@@ -378,22 +371,13 @@ async fn login_yields_the_users_identity() {
     assert_eq!(query["scope"], "openid profile email");
     assert_eq!(query["prompt"], "select_account");
     assert!(query["nonce"].len() >= 16 && query["code_challenge"].len() >= 43);
-    assert_eq!(start.state.len(), 64);
-    assert_ne!(start.state, start.browser_secret);
-    // The secret stays between the server and the browser.
-    assert!(!start.url.contains(&start.browser_secret));
-    assert!(!format!("{start:?}").contains(&start.browser_secret));
+    // What proves the login stays between the server and the provider.
+    let kept: Kept = serde_json::from_str(&start.start.kept).unwrap();
+    assert!(!start.start.url.contains(kept.pkce_verifier.secret()));
+    assert!(!format!("{:?}", start.start).contains(kept.pkce_verifier.secret()));
 
     let code = idp.authorize(&start, "alice", Tamper::default());
-    let outcome = oidc.finish(&ctx(), callback(&start, &code)).await.unwrap();
-    let LoginOutcome::Authenticated {
-        registration: for_registration,
-        identity,
-    } = outcome
-    else {
-        panic!("login denied: {outcome:?}");
-    };
-    assert_eq!(for_registration, registration(5));
+    let identity = identity(finish(&oidc, &start, &code).await);
     assert_eq!(identity.key_expiry, None);
     assert_eq!(
         identity.profile,
@@ -415,19 +399,16 @@ async fn a_login_to_show_the_person_is_there_now_has_them_sign_in_again() {
         .extra_params
         .insert("prompt".into(), "select_account".into());
     let oidc = OidcLogin::discover(config).await.unwrap();
-    let finish = async |purpose: LoginPurpose, tamper: Tamper| {
-        let start = oidc.begin(&ctx(), &registration(1), purpose).await.unwrap();
+    let sign_in = async |purpose: LoginPurpose, tamper: Tamper| {
+        let start = begin(&oidc, purpose).await;
         let code = idp.authorize(&start, "alice", tamper);
-        (
-            start.url.clone(),
-            oidc.finish(&ctx(), callback(&start, &code)).await.unwrap(),
-        )
+        (start.start.url.clone(), finish(&oidc, &start, &code).await)
     };
 
     // The provider is asked not to go by a session it has, whatever
     // prompt the configuration asks for otherwise.
     let signed_in = |ago: u64| claims(json!({"auth_time": now_secs() - ago}));
-    let (url, outcome) = finish(LoginPurpose::ProveNow, signed_in(0)).await;
+    let (url, outcome) = sign_in(LoginPurpose::ProveNow, signed_in(0)).await;
     let url = reqwest::Url::parse(&url).unwrap();
     let asked: Vec<(String, String)> = url
         .query_pairs()
@@ -445,16 +426,16 @@ async fn a_login_to_show_the_person_is_there_now_has_them_sign_in_again() {
 
     // A provider that answers with a sign-in from before is refused,
     // allowing for a clock a little behind.
-    let (_, outcome) = finish(LoginPurpose::ProveNow, signed_in(3600)).await;
+    let (_, outcome) = sign_in(LoginPurpose::ProveNow, signed_in(3600)).await;
     assert_denied(outcome, "did not have you sign in again");
-    let (_, outcome) = finish(LoginPurpose::ProveNow, signed_in(30)).await;
+    let (_, outcome) = sign_in(LoginPurpose::ProveNow, signed_in(30)).await;
     identity(outcome);
     // One that does not say when the person signed in may have gone by
     // its session.
-    let (_, outcome) = finish(LoginPurpose::ProveNow, Tamper::default()).await;
+    let (_, outcome) = sign_in(LoginPurpose::ProveNow, Tamper::default()).await;
     assert_denied(outcome, "did not show that you signed in again");
     // A device joining is not held to any of this.
-    let (url, outcome) = finish(LoginPurpose::Join, signed_in(3600)).await;
+    let (url, outcome) = sign_in(LoginPurpose::Join, signed_in(3600)).await;
     assert!(url.contains("prompt=select_account") && !url.contains("max_age"));
     identity(outcome);
 
@@ -463,82 +444,36 @@ async fn a_login_to_show_the_person_is_there_now_has_them_sign_in_again() {
     let mut config = idp.config();
     config.require_auth_time = false;
     let oidc = OidcLogin::discover(config).await.unwrap();
-    let finish = async |tamper: Tamper| {
-        let start = oidc
-            .begin(&ctx(), &registration(1), LoginPurpose::ProveNow)
-            .await
-            .unwrap();
-        assert!(start.url.contains("max_age=0"));
+    let sign_in = async |tamper: Tamper| {
+        let start = begin(&oidc, LoginPurpose::ProveNow).await;
+        assert!(start.start.url.contains("max_age=0"));
         let code = idp.authorize(&start, "alice", tamper);
-        oidc.finish(&ctx(), callback(&start, &code)).await.unwrap()
+        finish(&oidc, &start, &code).await
     };
-    identity(finish(Tamper::default()).await);
-    assert_denied(finish(signed_in(3600)).await, "an earlier sign-in");
+    identity(sign_in(Tamper::default()).await);
+    assert_denied(sign_in(signed_in(3600)).await, "an earlier sign-in");
 }
 
 #[tokio::test]
-async fn each_login_can_be_finished_once_and_only_if_it_was_started() {
+async fn a_code_counts_only_once_and_for_the_login_it_was_issued_for() {
     let idp = Idp::start().await;
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
-    let start = oidc
-        .begin(&ctx(), &registration(1), LoginPurpose::Join)
-        .await
-        .unwrap();
+    let start = begin(&oidc, LoginPurpose::Join).await;
     let code = idp.authorize(&start, "alice", Tamper::default());
-    identity(oidc.finish(&ctx(), callback(&start, &code)).await.unwrap());
+    identity(finish(&oidc, &start, &code).await);
+    assert_denied(finish(&oidc, &start, &code).await, "spent code");
 
-    // Replaying the callback, even with a fresh code, does nothing.
-    let again = idp.authorize(&start, "alice", Tamper::default());
-    assert_denied(
-        oidc.finish(&ctx(), callback(&start, &again)).await.unwrap(),
-        "replayed state",
-    );
+    // A code stolen from someone else's login and brought to one's own.
+    let victim = begin(&oidc, LoginPurpose::Join).await;
+    let own = begin(&oidc, LoginPurpose::Join).await;
+    let code = idp.authorize(&victim, "alice", Tamper::default());
+    assert_denied(finish(&oidc, &own, &code).await, "another login's code");
 
-    let mut forged = callback(&start, &again);
-    forged.state = "0".repeat(64);
-    assert_denied(oidc.finish(&ctx(), forged).await.unwrap(), "unknown state");
-}
-
-#[tokio::test]
-async fn only_the_browser_that_started_a_login_can_finish_it() {
-    let idp = Idp::start().await;
-    let oidc = OidcLogin::discover(idp.config()).await.unwrap();
-
-    // An attacker completes a login as themselves and sends the victim
-    // the callback link: the victim's browser has no secret for it.
-    let start = oidc
-        .begin(&ctx(), &registration(1), LoginPurpose::Join)
-        .await
-        .unwrap();
-    let code = idp.authorize(&start, "mallory", Tamper::default());
-    let mut link = callback(&start, &code);
-    link.browser_secret = None;
-    assert_denied(
-        oidc.finish(&ctx(), link).await.unwrap(),
-        "no browser secret",
-    );
-    // The attempt spent the login: the right browser cannot finish it either.
-    assert_denied(
-        oidc.finish(&ctx(), callback(&start, &code)).await.unwrap(),
-        "spent state",
-    );
-
-    // A secret from another login of the same browser does not fit.
-    let first = oidc
-        .begin(&ctx(), &registration(1), LoginPurpose::Join)
-        .await
-        .unwrap();
-    let second = oidc
-        .begin(&ctx(), &registration(2), LoginPurpose::Join)
-        .await
-        .unwrap();
-    let code = idp.authorize(&first, "alice", Tamper::default());
-    let mut crossed = callback(&first, &code);
-    crossed.browser_secret = Some(second.browser_secret.clone());
-    assert_denied(
-        oidc.finish(&ctx(), crossed).await.unwrap(),
-        "another login's secret",
-    );
+    // Of two codes neither is taken.
+    let start = begin(&oidc, LoginPurpose::Join).await;
+    let code = idp.authorize(&start, "alice", Tamper::default());
+    let two = answer(&start, &[("code", "other"), ("code", &code)]);
+    assert_denied(oidc.finish(&ctx(), two).await.unwrap(), "two codes");
 }
 
 #[tokio::test]
@@ -591,34 +526,20 @@ async fn provider_errors_and_missing_codes_are_refused() {
     let idp = Idp::start().await;
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
 
-    let start = oidc
-        .begin(&ctx(), &registration(1), LoginPurpose::Join)
-        .await
-        .unwrap();
-    let mut refused = callback(&start, "unused");
-    refused.code = None;
-    refused.error = Some("access_denied".into());
+    let start = begin(&oidc, LoginPurpose::Join).await;
+    let refused = answer(&start, &[("error", "access_denied")]);
     assert_denied(
         oidc.finish(&ctx(), refused).await.unwrap(),
         "provider error",
     );
 
-    let start = oidc
-        .begin(&ctx(), &registration(1), LoginPurpose::Join)
-        .await
-        .unwrap();
-    let mut empty = callback(&start, "unused");
-    empty.code = None;
+    let start = begin(&oidc, LoginPurpose::Join).await;
+    let empty = answer(&start, &[]);
     assert_denied(oidc.finish(&ctx(), empty).await.unwrap(), "no code");
 
-    let start = oidc
-        .begin(&ctx(), &registration(1), LoginPurpose::Join)
-        .await
-        .unwrap();
+    let start = begin(&oidc, LoginPurpose::Join).await;
     assert_denied(
-        oidc.finish(&ctx(), callback(&start, "code-never-issued"))
-            .await
-            .unwrap(),
+        finish(&oidc, &start, "code-never-issued").await,
         "unknown code",
     );
 }
@@ -887,13 +808,6 @@ async fn bad_configuration_is_refused_at_startup() {
     let err = OidcLogin::discover(config).await.unwrap_err();
     assert!(matches!(err, OidcError::Config(_)), "{err}");
 
-    let mut config = idp.config();
-    config.redirect_url = "not a url".into();
-    assert!(matches!(
-        OidcLogin::discover(config).await.unwrap_err(),
-        OidcError::Config(_)
-    ));
-
     // A provider whose discovery document names another issuer.
     let mut config = idp.config();
     config.issuer = format!("{}/", idp.issuer().replace("127.0.0.1", "localhost"));
@@ -942,7 +856,6 @@ mod claim_rules {
             issuer: String::new(),
             client_id: String::new(),
             client_secret: String::new(),
-            redirect_url: String::new(),
             scopes: vec![],
             extra_params: BTreeMap::new(),
             allowed_domains: vec![],
