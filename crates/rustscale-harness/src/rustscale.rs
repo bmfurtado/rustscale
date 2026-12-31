@@ -285,6 +285,26 @@ impl RustscaleProcess {
         Ok((text("client_id")?, text("secret")?))
     }
 
+    /// An access token of the API for an OAuth client's id and secret.
+    pub fn api_token(&self, client_id: &str, secret: &str) -> anyhow::Result<String> {
+        let form =
+            format!("grant_type=client_credentials&client_id={client_id}&client_secret={secret}");
+        let answer = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(format!("http://127.0.0.1:{}/api/v2/oauth/token", self.port))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form)
+            .send()?
+            .error_for_status()?
+            .text()?;
+        let answer: serde_json::Value = serde_json::from_str(&answer)?;
+        answer["access_token"]
+            .as_str()
+            .map(str::to_owned)
+            .context("no access_token in the answer")
+    }
+
     /// The nodes the server knows, as the admin API reports them.
     pub fn nodes(&self) -> anyhow::Result<Vec<serde_json::Value>> {
         match self.admin(&["nodes", "list"])? {

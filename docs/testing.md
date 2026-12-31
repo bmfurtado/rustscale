@@ -29,11 +29,14 @@ equivalent. Five layers check this.
    rustscale as its control server, and reaches a Service it exposes
    from a client on the tailnet (needs `kind`, `kubectl` and `helm`).
    `crates/rustscale-server/src/api/contract.rs` holds what the key and
-   device endpoints take and give against the OpenAPI schema Tailscale
+   device endpoints, and the policy file's, take and give against the OpenAPI schema Tailscale
    publishes, downloaded when the tests run (or read from the file
    `RUSTSCALE_OPENAPI_SCHEMA` names) and read strictly: a field the
-   schema does not name fails. Not done yet (#8): the Terraform
-   provider's acceptance tests.
+   schema does not name fails. `api_v2.rs` also runs acceptance tests of
+   Tailscale's Terraform provider, as released, for reading the policy
+   file and devices and for setting a device's tags; they download Terraform and an older release of the
+   provider. The provider's other acceptance tests need parts of the API
+   that are not served, or a person's API key.
 4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
    CLI command, config key and endpoint. `cargo xtask conformance` fails if a
    feature marked `partial` or `implemented` has no test, or names one that

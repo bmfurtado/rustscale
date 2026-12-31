@@ -10,7 +10,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    ApiClient, EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, require_docker,
+    ApiClient, EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, provider_acceptance_tests,
+    require_docker,
 };
 use serde_json::{Value, json};
 
@@ -212,4 +213,56 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     assert_eq!(ids(api.ok(&["keys"]).unwrap()), before);
     let refused = api.call(&["get-key", key_id]).unwrap().unwrap_err();
     assert_eq!(refused.status, 404);
+}
+
+/// The acceptance tests of Tailscale's Terraform provider, unmodified,
+/// for its data sources of the policy file and the devices, and for its
+/// resource of a device's tags, whose tests first set a policy file
+/// that defines them. Each also compares with an older release of the
+/// provider. Its tests of the policy file as a resource write field
+/// names in other letter cases, which the policy engine refuses, and
+/// the others need more of the API than this server has.
+#[test]
+#[ignore = "needs docker and go; run in the integration CI job"]
+fn tailscales_terraform_provider_reads_the_policy_file_and_tags_devices() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &[]).unwrap();
+    let device = TailscaleNode::start(&net, "managed").unwrap();
+    join(&server, &device, &key);
+
+    let scopes = ["devices:core", "policy_file"];
+    let tags = ["tag:a", "tag:b", "tag:c"];
+    let (id, secret) = server.create_oauth_client(&scopes, &tags).unwrap();
+    let devices = ApiClient::new(server.port(), &id, &secret)
+        .unwrap()
+        .ok(&["devices"])
+        .unwrap();
+    let name = named(&devices, "managed")["name"].as_str().unwrap();
+    let token = server.api_token(&id, &secret).unwrap();
+    provider_acceptance_tests(
+        server.port(),
+        &token,
+        name,
+        &[
+            "TestAccTailscaleACL",
+            "TestAccTailscaleACL_UpgradeToPluginFramework",
+            "TestAccTailscaleDevices",
+            "TestAccTailscaleDeviceTags",
+            "TestAccTailscaleDeviceTags_UsesNodeID",
+        ],
+    )
+    .unwrap_or_else(|e| panic!("{e:#}\nServer log:\n{}", server.logs()));
+
+    // What the last of them left, as the device itself has it.
+    let status = device.status().unwrap();
+    assert_eq!(
+        status["Self"]["Tags"],
+        json!(["tag:a", "tag:b"]),
+        "{status:#}"
+    );
 }
