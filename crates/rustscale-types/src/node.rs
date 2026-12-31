@@ -264,6 +264,12 @@ pub struct Node {
     pub created_at: SystemTime,
     /// When the node key expires; `None` means it never does.
     pub key_expiry: Option<SystemTime>,
+    /// When the key was to expire before an administrator switched its
+    /// expiry off: the time it gets back when expiry is switched on
+    /// again. `None` while the key expires, and for a key that never
+    /// was to.
+    #[serde(default)]
+    pub paused_key_expiry: Option<SystemTime>,
     /// Routes this node has been approved to serve, by an administrator
     /// or by the policy's `autoApprovers`, whether or not it advertises
     /// them now. Sorted, without duplicates. An approval only has an

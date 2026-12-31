@@ -1112,6 +1112,7 @@ impl Tailnet {
                     node.hostinfo = hostinfo;
                 }
                 node.key_expiry = key_expiry;
+                node.paused_key_expiry = None;
                 node.approved = approved;
                 store.update_node(node.clone()).await?;
                 node
@@ -1191,6 +1192,7 @@ impl Tailnet {
                 tx.delete_node(node.id).await?;
             } else if (node.tags.is_empty() || node.tags_given) && !key_expired(&node, ctx.now()) {
                 node.key_expiry = Some(ctx.now());
+                node.paused_key_expiry = None;
                 tx.update_node(node.clone()).await?;
             } else {
                 return Ok(None);
@@ -1208,8 +1210,8 @@ impl Tailnet {
 
     /// Set when the key of `node` expires: a time that has passed cuts
     /// the node off until someone logs in on it again, `None` lets the
-    /// key live for good. Returns the node as it now is, or `None` if
-    /// there is no such node.
+    /// key live for good, until [`Self::resume_node_expiry`]. Returns the
+    /// node as it now is, or `None` if there is no such node.
     pub async fn set_node_expiry(
         &self,
         node: NodeId,
@@ -1219,6 +1221,10 @@ impl Tailnet {
             let tx = self.store().begin().await?;
             let Some(mut node) = tx.get_node(node).await? else {
                 return Ok(None);
+            };
+            node.paused_key_expiry = match key_expiry {
+                Some(_) => None,
+                None => node.key_expiry.or(node.paused_key_expiry),
             };
             node.key_expiry = key_expiry;
             tx.update_node(node.clone()).await?;
@@ -1231,6 +1237,54 @@ impl Tailnet {
         commit_change(tx).await?;
         tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expiry set");
         self.notify_changed();
+        Ok(Some(node))
+    }
+
+    /// Let the key of `node` expire again, at the time it was to before
+    /// that was switched off, which may have passed. A key that never
+    /// was to expire, such as that of a node that logged in with tags,
+    /// is given the configured lifetime from now. One that expires
+    /// already keeps its time. Returns the node as it now is, or `None`
+    /// if there is no such node.
+    ///
+    /// Fails with [`PluginError::Invalid`] if there is no time to give:
+    /// keys do not expire here by configuration.
+    pub async fn resume_node_expiry(&self, node: NodeId) -> CoreResult<Option<Node>> {
+        let ctx = self.ctx();
+        let found = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            let Some(mut node) = tx.get_node(node).await? else {
+                return Ok(None);
+            };
+            if node.key_expiry.is_some() {
+                return Ok(Some((None, node)));
+            }
+            let lifetime = self.inner.config.node_expiry;
+            let expiry = node
+                .paused_key_expiry
+                .take()
+                .or_else(|| lifetime.and_then(|d| ctx.now().checked_add(d)));
+            if expiry.is_none() {
+                return Err(PluginError::Invalid(
+                    "the server is configured to let node keys live for good, \
+                     so there is no time for this one to expire"
+                        .into(),
+                )
+                .into());
+            }
+            node.key_expiry = expiry;
+            tx.update_node(node.clone()).await?;
+            Ok(Some((Some(tx), node)))
+        })
+        .await?;
+        let Some((changed, node)) = found else {
+            return Ok(None);
+        };
+        if let Some(tx) = changed {
+            commit_change(tx).await?;
+            tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expires again");
+            self.notify_changed();
+        }
         Ok(Some(node))
     }
 

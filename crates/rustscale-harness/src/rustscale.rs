@@ -321,6 +321,22 @@ impl RustscaleProcess {
             .context("no access_token in the answer")
     }
 
+    /// Expire a device's key through the API, with an access token of it.
+    /// Tailscale's Go library has no call for this endpoint.
+    pub fn api_expire_device(&self, token: &str, device: &str) -> anyhow::Result<()> {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(format!(
+                "http://127.0.0.1:{}/api/v2/device/{device}/expire",
+                self.port
+            ))
+            .bearer_auth(token)
+            .send()?
+            .error_for_status()?;
+        Ok(())
+    }
+
     /// The nodes the server knows, as the admin API reports them.
     pub fn nodes(&self) -> anyhow::Result<Vec<serde_json::Value>> {
         match self.admin(&["nodes", "list"])? {
