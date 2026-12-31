@@ -847,6 +847,25 @@ mod tests {
     }
 
     #[test]
+    fn subjects_that_differ_by_local_are_two_users_to_an_ssh_rule() {
+        let engine = AclPolicyEngine::new();
+        let policy = |source: &str, destination: &str| {
+            format!(
+                r#"{{"groups": {{"group:g": ["{source}"]}},
+                    "ssh": [{{"action": "accept", "src": ["group:g"],
+                        "dst": ["{destination}"], "users": ["root"]}}]}}"#
+            )
+        };
+        let (one, other) = ("https://idp.example#sub@local", "https://idp.example#sub@");
+        for (source, destination) in [(one, other), (other, one)] {
+            let policy = policy(source, destination);
+            assert!(engine.check(&ctx(), None, &policy).is_err(), "{policy}");
+            assert!(engine.set_policy(&ctx(), Some(&policy)).is_err());
+        }
+        engine.check(&ctx(), None, &policy(one, one)).unwrap();
+    }
+
+    #[test]
     fn the_local_domain_gives_nobody_an_ssh_login() {
         let from_provider = |id: u64, name: &str, email: &str| {
             let mut user = User::local(UserId(id), name);

@@ -242,6 +242,7 @@ tests = [
     "rustscale-policy::a_local_user_is_named_with_or_without_local",
     "rustscale-policy::a_policy_names_every_local_user_by_their_domain",
     "rustscale-policy::the_local_domain_gives_nobody_an_ssh_login",
+    "rustscale-policy::subjects_that_differ_by_local_are_two_users_to_an_ssh_rule",
     "rustscale-policy::both_ways_to_name_a_local_user_are_one_user_to_a_policy_checked_alone",
     "rustscale-types::an_address_that_reads_as_a_local_login_name_names_nobody",
 ]

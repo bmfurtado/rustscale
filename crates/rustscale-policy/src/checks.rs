@@ -11,7 +11,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
-use rustscale_types::{FilterRule, PortRange, without_local};
+use rustscale_types::{FilterRule, PortRange, ProviderIdentity, without_local};
 
 use crate::compile::{PolicyNode, PolicyUser, Tailnet};
 use crate::ipset::IpSet;
@@ -387,8 +387,7 @@ impl Policy {
         // called like an address is who the address means. An identity
         // written out (`https://idp.example#subject`) is a provider's
         // user, whatever the subject ends in.
-        let is_identity =
-            |name: &str| (name.split_once('#')).is_some_and(|(issuer, _)| issuer.contains("://"));
+        let is_identity = ProviderIdentity::is_written_out;
         let mut users: BTreeMap<String, bool> = BTreeMap::new();
         for name in names {
             if is_identity(&name) {

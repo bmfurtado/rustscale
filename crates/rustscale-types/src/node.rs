@@ -214,8 +214,12 @@ impl User {
 }
 
 /// `name` as a local user's login name: what comes before its `@local`,
-/// if that is how it ends.
+/// if that is how it ends. Not for an identity at a provider, whose
+/// subject may end in anything.
 pub fn without_local(name: &str) -> Option<&str> {
+    if ProviderIdentity::is_written_out(name) {
+        return None;
+    }
     name.strip_suffix(ProviderIdentity::LOCAL)?
         .strip_suffix('@')
 }
@@ -237,6 +241,13 @@ impl ProviderIdentity {
     /// The issuer of the users an administrator created. No identity
     /// provider can have it: theirs are URLs.
     pub const LOCAL: &str = "local";
+
+    /// Whether `name` reads as an identity written out, `issuer#subject`,
+    /// as one at an identity provider is, whose issuer is a URL. No local
+    /// user is known by such a name.
+    pub fn is_written_out(name: &str) -> bool {
+        (name.split_once('#')).is_some_and(|(issuer, _)| issuer.contains("://"))
+    }
 
     /// The identity of the local user with this number.
     pub fn local(id: UserId) -> Self {
@@ -542,6 +553,8 @@ mod identity_tests {
         ] {
             assert!(!alice.is_local_user_named(name), "{name}");
         }
+        // Another subject at a provider is another user.
+        assert_eq!(without_local("https://idp.example#alice@local"), None);
         for address in ["alice@local", "alice@LOCAL"] {
             let posing = User {
                 provider: ProviderIdentity::new("https://idp.example", "sub-1"),
