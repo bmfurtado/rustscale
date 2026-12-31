@@ -658,25 +658,69 @@ impl TailscaleNode {
     /// as an exit node does, at the DNS endpoint peers serve for each
     /// other. Gives the whole HTTP answer, status line first.
     pub fn ask_exit_node_for_name(&self, exit_node: &str, name: &str) -> anyhow::Result<String> {
-        let peer = self.known_peer(exit_node)?;
+        self.ask_peer(exit_node, "GET", &format!("/dns-query?q={name}&t=A"), "")
+    }
+
+    /// Read (`GET`) or write (`PUT`, with `contents`) the file at `path`,
+    /// which starts with the share's name, in a folder the peer `sharer`
+    /// shares with Taildrive. This is the request a client's own
+    /// Taildrive makes of the sharing peer when a program opens the file.
+    /// Gives the whole HTTP answer, status line first.
+    pub fn taildrive(
+        &self,
+        sharer: &str,
+        method: &str,
+        path: &str,
+        contents: &str,
+    ) -> anyhow::Result<String> {
+        self.ask_peer(sharer, method, &format!("/v0/drive/{path}"), contents)
+    }
+
+    /// `tailscale drive share`: share the folder `path` under `name`,
+    /// with `file` in it holding `contents`.
+    pub fn share_folder(
+        &self,
+        name: &str,
+        path: &str,
+        file: &str,
+        contents: &str,
+    ) -> anyhow::Result<()> {
+        let script = format!(
+            "mkdir -p {path} && printf %s '{contents}' > {path}/{file} \
+             && tailscale drive share {name} {path}"
+        );
+        self.container.exec_ok(&["sh", "-c", &script]).map(drop)
+    }
+
+    /// One HTTP request to the endpoint the peer `hostname` serves for
+    /// its peers. Gives the whole answer, status line first.
+    fn ask_peer(
+        &self,
+        hostname: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> anyhow::Result<String> {
+        let peer = self.known_peer(hostname)?;
         let url = peer["PeerAPIURL"][0]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("{exit_node} serves nothing to peers: {peer:#}"))?;
+            .ok_or_else(|| anyhow::anyhow!("{hostname} serves nothing to peers: {peer:#}"))?;
         let (ip, port) = url
             .strip_prefix("http://")
             .and_then(|at| at.rsplit_once(':'))
             .ok_or_else(|| anyhow::anyhow!("unexpected peer URL {url}"))?;
         // Userspace networking: only tailscaled itself reaches peers.
         // The pause keeps the connection open for the answer.
+        let length = body.len();
         let script = format!(
-            "(printf 'GET /dns-query?q={name}&t=A HTTP/1.0\\r\\nHost: {ip}:{port}\\r\\n\\r\\n'; sleep 5) \
+            "(printf '{method} {path} HTTP/1.0\\r\\nHost: {ip}:{port}\\r\\nContent-Length: {length}\\r\\n\\r\\n%s' '{body}'; sleep 5) \
              | timeout 15 tailscale nc {ip} {port}"
         );
         let out = self.container.exec(&["sh", "-c", &script])?;
         let answer = String::from_utf8_lossy(&out.stdout).into_owned();
         anyhow::ensure!(
             answer.starts_with("HTTP/"),
-            "no answer from {exit_node}: {answer}{}",
+            "no answer from {hostname}: {answer}{}",
             String::from_utf8_lossy(&out.stderr)
         );
         Ok(answer)
@@ -936,6 +980,23 @@ impl TailscaleNode {
              cat /tmp/in/{name}"
         );
         self.container.exec_ok(&["sh", "-c", &script])
+    }
+
+    /// The path one `tailscale ping` to `target` was answered over, as
+    /// the client words it: `DERP(test)`, `peer-relay(ip:port:vni:1)` or
+    /// a direct address. `None` when no answer came.
+    pub fn ping_path(&self, target: &str) -> anyhow::Result<Option<String>> {
+        // The command fails when the path is not a direct one; what it
+        // printed is what is wanted.
+        let out = self
+            .container
+            .exec(&["tailscale", "ping", "-c", "1", target])?;
+        let printed = String::from_utf8_lossy(&out.stdout);
+        Ok(printed
+            .lines()
+            .find_map(|line| line.strip_prefix("pong from ")?.split_once(" via "))
+            .and_then(|(_, rest)| rest.rsplit_once(" in "))
+            .map(|(path, _)| path.to_owned()))
     }
 
     /// `tailscale ping` (disco-level ping); returns its output on success.

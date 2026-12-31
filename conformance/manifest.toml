@@ -1097,6 +1097,26 @@ tests = [
 ]
 
 [[feature]]
+id = "policy.taildrive"
+area = "policy"
+source = "headscale"
+description = "Taildrive: folders a device shares are read and written by the devices a `tailscale.com/cap/drive` grant names, with the access it gives, and only a device with the `drive:share` node attribute shares; what `drive:access` changes on the reading device is not exercised"
+status = "partial"
+tests = [
+    "rustscale-server::folders_shared_with_taildrive_are_read_and_written_as_the_policy_grants",
+]
+
+[[feature]]
+id = "policy.peer-relay"
+area = "policy"
+source = "headscale"
+description = "Peer relays: devices that cannot reach each other directly connect through a device a `tailscale.com/cap/relay` grant lets them use"
+status = "partial"
+tests = [
+    "rustscale-server::devices_connect_through_a_peer_relay_the_policy_grants_them",
+]
+
+[[feature]]
 id = "dns.exit-node-filter"
 area = "dns"
 source = "headscale"
