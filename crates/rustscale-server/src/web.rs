@@ -82,6 +82,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/admin/api/session", get(session))
         .route("/admin/api/devices/{id}/update", post(update_client))
         .route("/admin/api/tokens", post(create_token))
+        .route("/admin/api/dns", get(dns))
 }
 
 /// A sign-in link made on the admin socket, waiting to be used.
@@ -724,6 +725,55 @@ async fn create_token(
         expires: format_time(token.expires_at),
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(created)).into_response())
+}
+
+/// What the console shows next to the DNS settings of the API.
+#[derive(Debug, Serialize)]
+struct DnsSurroundings {
+    base_domain: String,
+    /// The settings the configuration file has, which cannot be changed.
+    fixed: Vec<&'static str>,
+    extra_records: Vec<ExtraRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExtraRecord {
+    name: String,
+    address: std::net::IpAddr,
+}
+
+/// `GET /admin/api/dns`: what there is to know about DNS besides the
+/// settings themselves. This is here because Tailscale's API has no
+/// place for it.
+async fn dns(State(state): State<AppState>, session: Session) -> ApiResult<Response> {
+    let caller = Caller::User {
+        id: session.user.id,
+        role: session.user.role,
+    };
+    allow(&caller, Action::ReadDns)?;
+    let config = state.tailnet.config();
+    let file = &config.dns;
+    let fixed = [
+        ("magic_dns", file.magic_dns.is_some()),
+        ("nameservers", file.nameservers.is_some()),
+        ("override_local_dns", file.override_local_dns.is_some()),
+        ("split", file.split.is_some()),
+        ("search_domains", file.search_domains.is_some()),
+    ];
+    let records = state.tailnet.extra_records().into_iter();
+    let known = DnsSurroundings {
+        base_domain: config.base_domain.clone(),
+        fixed: (fixed.into_iter())
+            .filter_map(|(name, fixed)| fixed.then_some(name))
+            .collect(),
+        extra_records: records
+            .map(|record| ExtraRecord {
+                name: record.name,
+                address: record.addr,
+            })
+            .collect(),
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(known)).into_response())
 }
 
 /// `POST /admin/logout`: end this browser's session.
