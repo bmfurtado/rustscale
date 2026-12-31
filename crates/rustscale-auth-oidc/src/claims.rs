@@ -47,7 +47,9 @@ pub(crate) struct Claims {
     pub email: Option<String>,
     pub email_verified: bool,
     pub picture: Option<String>,
-    pub groups: Vec<String>,
+    /// `None` if the provider did not say, which is not the same as
+    /// saying that the user is in none.
+    pub groups: Option<Vec<String>>,
 }
 
 fn text(value: &str) -> Option<String> {
@@ -84,11 +86,7 @@ impl Claims {
                 .picture()
                 .and_then(|p| p.get(None))
                 .and_then(|p| text(p)),
-            groups: claims
-                .additional_claims()
-                .groups
-                .clone()
-                .unwrap_or_default(),
+            groups: claims.additional_claims().groups.clone(),
         }
     }
 
@@ -116,14 +114,33 @@ impl Claims {
             self.picture = Some(picture);
         }
         if let Some(groups) = &info.additional_claims().groups {
-            self.groups = groups.clone();
+            self.groups = Some(groups.clone());
+        }
+    }
+
+    /// What these claims leave open and `config` decides on, by name.
+    /// Without the userinfo endpoint's answer such a login cannot be
+    /// judged: taking what is missing for "none" would take roles away.
+    pub fn undecided(&self, config: &OidcConfig) -> Option<&'static str> {
+        let reads_groups = !config.role_groups.is_empty() || !config.allowed_groups.is_empty();
+        let reads_email = !config.allowed_domains.is_empty() || !config.allowed_users.is_empty();
+        if reads_groups && self.groups.is_none() {
+            Some("groups")
+        } else if reads_email && self.usable_email(config).is_none() {
+            Some("a usable email")
+        } else {
+            None
         }
     }
 
     /// The email, if it can be relied on under `config`.
-    fn usable_email(&self, config: &OidcConfig) -> Option<&str> {
+    pub fn usable_email(&self, config: &OidcConfig) -> Option<&str> {
         let usable = self.email_verified || !config.require_verified_email;
         self.email.as_deref().filter(|_| usable)
+    }
+
+    fn held_groups(&self) -> &[String] {
+        self.groups.as_deref().unwrap_or_default()
     }
 
     /// Apply the allow-lists. A user must pass every list that is set,
@@ -152,7 +169,7 @@ impl Claims {
         }
         if !config.allowed_groups.is_empty()
             && !self
-                .groups
+                .held_groups()
                 .iter()
                 .any(|group| config.allowed_groups.contains(group))
         {
@@ -173,7 +190,11 @@ impl Claims {
         if config.role_groups.is_empty() {
             return None;
         }
-        let held = |groups: &Vec<String>| groups.iter().any(|group| self.groups.contains(group));
+        let held = |groups: &Vec<String>| {
+            groups
+                .iter()
+                .any(|group| self.held_groups().contains(group))
+        };
         let role = config.role_groups.iter().find(|(_, groups)| held(groups));
         Some(role.map_or(Role::Member, |(role, _)| *role))
     }

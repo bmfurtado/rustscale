@@ -268,6 +268,15 @@ pub(crate) fn failed() -> Response {
     )
 }
 
+/// The provider could not be asked for something the login needed.
+pub(crate) fn provider_silent() -> Response {
+    message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Try again later",
+        &CoreError::ProviderSilent.to_string(),
+    )
+}
+
 pub(crate) fn with_cookie(mut response: Response, cookie: &str) -> Response {
     if let Ok(value) = HeaderValue::from_str(cookie) {
         response.headers_mut().append(header::SET_COOKIE, value);
@@ -673,6 +682,7 @@ async fn confirm(
         Err(e @ (CoreError::AmbiguousMachine | CoreError::MachineTaggedByAnother)) => {
             message(StatusCode::CONFLICT, "Device not added", &e.to_string())
         }
+        Err(CoreError::ProviderSilent) => provider_silent(),
         Err(e) => {
             tracing::error!(error = %e, "completing a registration failed");
             failed()

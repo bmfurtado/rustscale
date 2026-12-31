@@ -98,6 +98,11 @@ impl InteractiveAuth for StubProvider {
             Some("c") | None => "alice",
             Some(who) => who,
         };
+        // Signed in at a provider that then failed to say more.
+        let (who, silent) = match who.strip_suffix("-unanswered") {
+            Some(who) => (who, true),
+            None => (who, false),
+        };
         Ok(LoginOutcome::Authenticated {
             registration,
             identity: Identity {
@@ -105,11 +110,12 @@ impl InteractiveAuth for StubProvider {
                     identity: rustscale_types::ProviderIdentity::new("https://idp.example", who),
                     name: who.into(),
                     display_name: None,
-                    email: Some(format!("{who}@example.com")),
+                    email: (!silent).then(|| format!("{who}@example.com")),
                     profile_pic_url: None,
                 },
                 key_expiry: self.key_expiry,
                 role: self.roles.get(who).copied(),
+                email_unknown: silent,
             },
         })
     }
@@ -689,6 +695,7 @@ fn identity(subject: &str) -> Identity {
         },
         key_expiry: None,
         role: None,
+        email_unknown: false,
     }
 }
 

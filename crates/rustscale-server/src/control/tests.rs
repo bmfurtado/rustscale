@@ -1571,6 +1571,7 @@ fn alice() -> rustscale_plugin_api::Identity {
         },
         key_expiry: None,
         role: None,
+        email_unknown: false,
     }
 }
 

@@ -68,7 +68,10 @@ struct Tamper {
     foreign_key: bool,
     /// Drop the signature and claim `alg: none`.
     unsigned: bool,
+    /// What the userinfo endpoint adds to the subject it always names.
     userinfo: Option<Value>,
+    /// Answer the userinfo request with a server error.
+    userinfo_fails: bool,
 }
 
 impl Idp {
@@ -169,7 +172,8 @@ impl Idp {
         idp.next += 1;
         let code = format!("code-{}", idp.next);
         let access_token = format!("access-{}", idp.next);
-        if let Some(info) = tamper.userinfo {
+        if !tamper.userinfo_fails {
+            let info = tamper.userinfo.unwrap_or_else(|| json!({"sub": sub}));
             idp.userinfo.insert(access_token.clone(), info);
         }
         idp.codes.insert(
@@ -261,7 +265,7 @@ async fn userinfo(State(idp): State<Idp>, headers: HeaderMap) -> (StatusCode, Js
         .unwrap_or_default();
     match idp.0.lock().unwrap().userinfo.get(token) {
         Some(info) => (StatusCode::OK, Json(info.clone())),
-        None => (StatusCode::NOT_FOUND, Json(json!({}))),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))),
     }
 }
 
@@ -712,6 +716,76 @@ async fn groups_give_roles_only_where_the_administrator_said_which() {
 }
 
 #[tokio::test]
+async fn a_failed_userinfo_request_refuses_only_logins_it_was_needed_for() {
+    let idp = Idp::start().await;
+    let failing = |claims: Value| Tamper {
+        claims,
+        userinfo_fails: true,
+        ..Tamper::default()
+    };
+    let with = |change: &dyn Fn(&mut OidcConfig)| {
+        let mut config = idp.config();
+        change(&mut config);
+        OidcLogin::discover(config)
+    };
+    let refused = |outcome: LoginOutcome, what: &str| match outcome {
+        LoginOutcome::Denied { reason } => {
+            assert!(reason.contains("Try again"), "{what}: {reason}")
+        }
+        other => panic!("{what}: expected a refusal, got {other:?}"),
+    };
+
+    // Groups give roles, and only userinfo could have named them: the
+    // user is not taken for someone in no group.
+    let roles = with(&|config| {
+        config.role_groups = BTreeMap::from([(Role::Admin, vec!["netops".into()])]);
+    })
+    .await
+    .unwrap();
+    refused(
+        login(&roles, &idp, "alice", failing(json!({}))).await,
+        "roles",
+    );
+    // The ID token names them, or says there are none: nothing is open.
+    let token_groups = |groups: Value| failing(json!({"groups": groups}));
+    let held = login(&roles, &idp, "alice", token_groups(json!(["netops"]))).await;
+    assert_eq!(identity(held).role, Some(Role::Admin));
+    let none = login(&roles, &idp, "alice", token_groups(json!([]))).await;
+    assert_eq!(identity(none).role, Some(Role::Member));
+
+    // The allow-lists refuse either way, but not as a verdict on the user.
+    let groups = with(&|config| config.allowed_groups = vec!["staff".into()])
+        .await
+        .unwrap();
+    refused(
+        login(&groups, &idp, "alice", failing(json!({}))).await,
+        "allowed_groups",
+    );
+    let domains = with(&|config| config.allowed_domains = vec!["example.com".into()])
+        .await
+        .unwrap();
+    refused(
+        login(&domains, &idp, "alice", failing(json!({"email": null}))).await,
+        "allowed_domains",
+    );
+
+    // Where nothing is decided on it, the login stands, and says when the
+    // address is unknown rather than absent.
+    let open = with(&|_| ()).await.unwrap();
+    let known = identity(login(&open, &idp, "alice", failing(json!({}))).await);
+    assert_eq!(known.profile.email.as_deref(), Some("alice@example.com"));
+    assert!(!known.email_unknown);
+    for no_address in [json!({"email": null}), json!({"email_verified": false})] {
+        let unknown = identity(login(&open, &idp, "alice", failing(no_address.clone())).await);
+        assert_eq!(unknown.profile.email, None);
+        assert!(unknown.email_unknown);
+        let absent = identity(login(&open, &idp, "alice", claims(no_address)).await);
+        assert_eq!(absent.profile.email, None);
+        assert!(!absent.email_unknown);
+    }
+}
+
+#[tokio::test]
 async fn an_unverified_email_from_userinfo_does_not_count_as_verified() {
     let idp = Idp::start().await;
     let mut config = idp.config();
@@ -859,7 +933,7 @@ mod claim_rules {
             email: Some("alice@example.com".into()),
             email_verified: true,
             picture: None,
-            groups: vec!["staff".into()],
+            groups: Some(vec!["staff".into()]),
         }
     }
 
@@ -885,7 +959,7 @@ mod claim_rules {
     fn no_lists_allow_everyone_the_provider_authenticated() {
         let mut claims = base();
         claims.email = None;
-        claims.groups.clear();
+        claims.groups = None;
         assert!(claims.check_allowed(&config()).is_ok());
     }
 
