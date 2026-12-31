@@ -240,9 +240,24 @@ async fn a_client_gets_a_token_for_its_secret_and_nothing_else() {
         with_basic.body["access_token"]
     );
 
+    // The secret names its client, whatever id comes with it: the token
+    // is for the client the secret is of, never the one the id is of.
+    for id in ["some-client-id", other_id.as_str()] {
+        let form = [grant, ("client_id", id), ("client_secret", &secret)];
+        let in_body = token_request(&app, None, &form).await;
+        let with_basic = token_request(&app, Some((id, &secret)), &[grant]).await;
+        for answer in [in_body, with_basic] {
+            assert_eq!(answer.status, StatusCode::OK, "{id}: {}", answer.body);
+            assert_eq!(answer.body["scope"], "auth_keys devices:core", "{id}");
+        }
+    }
+    let form = [grant, ("client_id", &id), ("client_secret", &other_secret)];
+    let other = token_request(&app, None, &form).await;
+    assert_eq!(other.body["scope"], "all:read", "{}", other.body);
+
     let secret_part = secret.rsplit('-').next().unwrap();
     type Pair<'a> = (&'a str, &'a str);
-    let refused: [(Option<Pair>, Vec<Pair>); 8] = [
+    let refused: [(Option<Pair>, Vec<Pair>); 5] = [
         (None, vec![grant]),
         (None, vec![grant, ("client_id", &id)]),
         (None, vec![grant, ("client_id", &id), ("client_secret", "")]),
@@ -250,15 +265,6 @@ async fn a_client_gets_a_token_for_its_secret_and_nothing_else() {
             None,
             vec![grant, ("client_id", &id), ("client_secret", secret_part)],
         ),
-        (
-            None,
-            vec![grant, ("client_id", &id), ("client_secret", &other_secret)],
-        ),
-        (
-            None,
-            vec![grant, ("client_id", &other_id), ("client_secret", &secret)],
-        ),
-        (Some((&id, &other_secret)), vec![grant]),
         // What the header says is not overruled by the body.
         (
             Some((&id, "wrong")),
@@ -283,10 +289,10 @@ async fn a_client_gets_a_token_for_its_secret_and_nothing_else() {
         assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{grant:?}");
         assert_eq!(answer.body["error"], "unsupported_grant_type");
     }
-    // Only the tokens of the accepted requests were made.
+    // Only the tokens of the seven accepted requests were made.
     let store = &state.tailnet.plugins().store;
     let far = SystemTime::now() + Duration::from_secs(7200);
-    assert_eq!(store.delete_api_tokens_expired_by(far).await.unwrap(), 2);
+    assert_eq!(store.delete_api_tokens_expired_by(far).await.unwrap(), 7);
 }
 
 #[tokio::test]

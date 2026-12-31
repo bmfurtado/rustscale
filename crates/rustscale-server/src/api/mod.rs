@@ -198,7 +198,6 @@ fn check_tailnet(state: &AppState, tailnet: &str) -> ApiResult<()> {
 #[derive(Deserialize)]
 struct TokenRequest {
     grant_type: Option<String>,
-    client_id: Option<String>,
     client_secret: Option<String>,
     /// The scopes the token is to carry, separated by spaces: all of
     /// the client's if left out.
@@ -233,6 +232,10 @@ fn words(text: &str) -> BTreeSet<String> {
 /// `POST /api/v2/oauth/token`: an OAuth client trades its secret for an
 /// access token that lasts an hour. The token carries the client's
 /// scopes and tags, or the narrower ones the request asks for.
+///
+/// The secret alone says who asks, as on Tailscale. The client id sent
+/// with it is not looked at: `tailscale up` with a client's secret as
+/// its auth key does not know the id and sends a made-up one.
 async fn token(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -245,22 +248,15 @@ async fn token(
             "grant_type must be client_credentials",
         ));
     }
-    let (client_id, secret) = match auth::basic_credentials(&headers) {
-        Some((id, secret)) => (Some(id), Some(secret)),
-        None => (request.client_id, request.client_secret),
+    let secret = match auth::basic_credentials(&headers) {
+        Some((_, secret)) => Some(secret),
+        None => request.client_secret,
     };
     let store = &state.tailnet.plugins().store;
     let client = match &secret {
         Some(secret) => auth::client_for_secret(&**store, secret).await?,
         None => None,
     };
-    // A client id that is not the secret's is a mistake worth refusing,
-    // not a second way to name the client.
-    let client = client.filter(|client| {
-        client_id
-            .as_ref()
-            .is_none_or(|id| id.is_empty() || *id == client.client_id)
-    });
     let Some(client) = client else {
         return Ok(token_error(
             StatusCode::UNAUTHORIZED,
