@@ -10,8 +10,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    ApiClient, EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, provider_acceptance_tests,
-    require_docker,
+    ApiClient, EmbeddedRelay, Nameserver, Network, RustscaleProcess, TailscaleNode,
+    provider_acceptance_tests, require_docker,
 };
 use serde_json::{Value, json};
 
@@ -544,7 +544,7 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
     let device = TailscaleNode::start(&net, "managed").unwrap();
     join(&server, &device, &key);
 
-    let scopes = ["devices:core", "devices:routes", "policy_file"];
+    let scopes = ["devices:core", "devices:routes", "dns", "policy_file"];
     let tags = ["tag:a", "tag:b", "tag:c"];
     let (id, secret) = server.create_oauth_client(&scopes, &tags).unwrap();
     let devices = ApiClient::new(server.port(), &id, &secret)
@@ -570,6 +570,12 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
             "TestAccTailscaleDeviceSubnetRoutes",
             "TestAccTailscaleDeviceTags",
             "TestAccTailscaleDeviceTags_UsesNodeID",
+            "TestAccTailscaleDNSNameservers",
+            "TestAccTailscaleDNSPreferences",
+            "TestAccTailscaleDNSPreferences_UpgradeToPluginFramework",
+            "TestAccTailscaleDNSSearchPaths",
+            "TestAccTailscaleDNSSplitNameservers",
+            "TestAccTailscaleDNSSplitNameServers_UpgradeToPluginFramework",
         ],
     )
     .unwrap_or_else(|e| panic!("{e:#}\nServer log:\n{}", server.logs()));
@@ -595,4 +601,95 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
         json!(["tag:a", "tag:b"]),
         "{status:#}"
     );
+}
+
+/// DNS settings the configuration file leaves open are set through the
+/// API: a connected official client uses them at once, and still does
+/// after the server restarted.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_connected_client_uses_dns_settings_set_through_the_api() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let everything = Nameserver::start(
+        &net,
+        &[
+            ("www.example.test", "10.1.1.1"),
+            ("db.corp.test", "10.6.6.6"),
+        ],
+    )
+    .unwrap();
+    let corp = Nameserver::start(&net, &[("db.corp.test", "10.9.8.7")]).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let config = format!(
+        "[dns]\nsearch_domains = [\"fixed.test\"]\n{}",
+        relay.rustscale_config()
+    );
+    let mut server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let (id, secret) = server.create_oauth_client(&["dns"], &[]).unwrap();
+    let api = ApiClient::new(server.port(), &id, &secret).unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    let web = TailscaleNode::start(&net, "web").unwrap();
+    join(&server, &laptop, &key);
+    join(&server, &web, &key);
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let ours = |field: &str, wanted: &Value| {
+        let status = laptop.dns_status().unwrap();
+        status[field] == *wanted
+    };
+    let resolves = |name: &str, address: &str| {
+        laptop
+            .resolve(name)
+            .is_ok_and(|found| found == [address.to_owned()])
+    };
+
+    let global = everything.ip().to_string();
+    api.ok(&["set-nameservers", &global]).unwrap();
+    let split = api
+        .ok(&["set-split-dns", "corp.test", &corp.ip().to_string()])
+        .unwrap();
+    assert_eq!(split, json!({"corp.test": [corp.ip().to_string()]}));
+    wait_until("the client has the nameserver", &server, || {
+        ours("Resolvers", &json!([{"Addr": global}]))
+    });
+    wait_until("each nameserver is asked", &server, || {
+        resolves("db.corp.test", "10.9.8.7") && resolves("www.example.test", "10.1.1.1")
+    });
+
+    // The file has the search domains.
+    let refused = api
+        .call(&["set-search-paths", "other.test"])
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.status, 400, "{refused:?}");
+    assert!(
+        refused.message.contains("dns.search_domains"),
+        "{refused:?}"
+    );
+
+    for (switch, on) in [("off", false), ("on", true)] {
+        api.ok(&["set-magic-dns", switch]).unwrap();
+        wait_until("the client is told of MagicDNS", &server, || {
+            laptop.dns_status().unwrap()["CurrentTailnet"]["MagicDNSEnabled"] == on
+        });
+    }
+    let address = web.ipv4().unwrap();
+    assert!(resolves("web.rustscale.internal", &address));
+
+    // The server kept them, and a client that connects again has them.
+    laptop.down().unwrap();
+    server.restart().unwrap();
+    laptop.reconnect(&server.login_server()).unwrap();
+    laptop
+        .wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let kept = api.ok(&["dns"]).unwrap();
+    assert_eq!(kept["nameservers"], json!([{"address": global}]), "{kept}");
+    assert_eq!(kept["searchPaths"], json!(["fixed.test"]), "{kept}");
+    wait_until("the client has the nameserver again", &server, || {
+        ours("Resolvers", &json!([{"Addr": global}]))
+    });
 }

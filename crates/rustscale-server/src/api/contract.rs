@@ -261,6 +261,11 @@ const USERS: &str = "/tailnet/{tailnet}/users";
 const USER: &str = "/users/{userId}";
 const USER_ROLE: &str = "/users/{userId}/role";
 const SETTINGS: &str = "/tailnet/{tailnet}/settings";
+const DNS_NAMESERVERS: &str = "/tailnet/{tailnet}/dns/nameservers";
+const DNS_PREFERENCES: &str = "/tailnet/{tailnet}/dns/preferences";
+const DNS_SEARCH_PATHS: &str = "/tailnet/{tailnet}/dns/searchpaths";
+const DNS_SPLIT: &str = "/tailnet/{tailnet}/dns/split-dns";
+const DNS_CONFIGURATION: &str = "/tailnet/{tailnet}/dns/configuration";
 
 /// The reading of the schema is strict enough to catch what it is for:
 /// a field Tailscale does not have, a field of the wrong type, and a
@@ -483,6 +488,55 @@ async fn settings_are_taken_and_given_as_tailscales_schema_has_them() {
         let (status, body) = call(&app, token, "PATCH", path, Some(change)).await;
         assert_eq!(status, expected, "{body}");
         check_answer(SETTINGS, "PATCH", status, &body);
+    }
+}
+
+/// DNS settings: every request that changes them, and what they are read
+/// as afterwards.
+#[tokio::test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+async fn dns_settings_are_taken_and_given_as_tailscales_schema_has_them() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["dns"], &[]).await;
+    let token = Some(token.as_str());
+    for (declared, method, change) in [
+        (
+            DNS_NAMESERVERS,
+            "POST",
+            json!({"dns": ["9.9.9.9", "2620:fe::fe"]}),
+        ),
+        (DNS_PREFERENCES, "POST", json!({"magicDNS": true})),
+        (
+            DNS_SEARCH_PATHS,
+            "POST",
+            json!({"searchPaths": ["corp.example.com"]}),
+        ),
+        (
+            DNS_SPLIT,
+            "PATCH",
+            json!({"corp.example.com": ["10.0.0.53"], "lab.example.com": null}),
+        ),
+        (DNS_SPLIT, "PUT", json!({"lab.example.com": ["10.0.0.54"]})),
+        (
+            DNS_CONFIGURATION,
+            "POST",
+            json!({
+                "nameservers": [{"address": "9.9.9.9", "useWithExitNode": false}],
+                "splitDNS": {"corp.example.com": [{"address": "10.0.0.53"}]},
+                "searchPaths": ["corp.example.com"],
+                "preferences": {"overrideLocalDNS": true, "magicDNS": true},
+            }),
+        ),
+    ] {
+        let path = format!("/api/v2{}", declared.replace("{tailnet}", "-"));
+        check_request(declared, method, &change);
+        let (status, body) = call(&app, token, method, &path, Some(change)).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+        check_answer(declared, method, status, &body);
+        let (status, body) = call(&app, token, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        check_answer(declared, "GET", status, &body);
     }
 }
 

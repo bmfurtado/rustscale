@@ -326,8 +326,13 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         capabilities.entry(attribute.clone()).or_default();
     }
     let extra_records = tailnet.extra_records();
-    let cert_domain =
-        crate::certificates::cert_domain(&node, config, tailnet.can_publish(), &extra_records);
+    let cert_domain = crate::certificates::cert_domain(
+        &node,
+        config,
+        snapshot.dns.magic_dns,
+        tailnet.can_publish(),
+        &extra_records,
+    );
     if cert_domain.is_some() {
         capabilities.insert(CAP_HTTPS.to_owned(), Vec::new());
     }
@@ -342,10 +347,9 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         })
         .collect();
     let mut dns = DnsConfig::for_node(
-        config.magic_dns,
         &config.base_domain,
         (config.ipv4_prefix, config.ipv6_prefix),
-        &config.dns,
+        &snapshot.dns,
         &extra_records,
     )
     .asked_by(&node, attributes.get(&id));

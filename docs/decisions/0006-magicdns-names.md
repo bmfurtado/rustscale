@@ -38,6 +38,9 @@ Status: proposed (2026-12-25).
 
 ## Nameservers, search domains and extra records
 
+Which of these an administrator can change while the server runs is in
+note 0026.
+
 Added with #34. The settings and their names are Headscale's
 (`[dns.nameservers] global` and `split`, `override_local_dns`,
 `search_domains`, `extra_records`), and official clients report

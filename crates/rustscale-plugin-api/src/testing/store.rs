@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
-    Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, NodeId, NodeKey, OAuthClientId,
-    PersonalToken, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
+    Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, DnsChoices, MachineKey, NodeId, NodeKey,
+    OAuthClientId, PersonalToken, ProviderIdentity, Resolver, Role, TailnetSettings, User, UserId,
+    UserProfile,
 };
 
 use crate::{
@@ -1713,6 +1714,23 @@ pub async fn tailnet_settings_are_kept(store: &dyn Store) {
     );
     let waiting = TailnetSettings {
         device_approval: true,
+        // Chosen to be off or empty is not the same as not chosen.
+        dns: DnsChoices {
+            magic_dns: Some(false),
+            nameservers: Some(vec![
+                Resolver::Ip("2620:fe::fe".parse().unwrap()),
+                Resolver::Https("https://dns.example.net/dns-query".into()),
+            ]),
+            override_local_dns: None,
+            split: Some(
+                [(
+                    "corp.example.com".to_owned(),
+                    vec![Resolver::Ip("10.0.0.53".parse().unwrap())],
+                )]
+                .into(),
+            ),
+            search_domains: Some(Vec::new()),
+        },
     };
     store.set_tailnet_settings(&waiting).await.unwrap();
     assert_eq!(store.tailnet_settings().await.unwrap(), waiting);

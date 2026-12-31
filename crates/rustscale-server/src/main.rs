@@ -262,9 +262,9 @@ enum OAuthClientsCommand {
         /// pre-auth keys), devices:core (list, delete, name, tag and
         /// approve devices), devices:routes (enable the routes a device
         /// serves), policy_file (replace the policy file, and with it
-        /// who may do what) or feature_settings (change the tailnet's
-        /// settings), or one of them followed by :read for reading only.
-        /// May be repeated.
+        /// who may do what), dns (change DNS settings) or
+        /// feature_settings (change the tailnet's settings), or one of
+        /// them followed by :read for reading only. May be repeated.
         #[arg(short, long = "scope", required = true)]
         scopes: Vec<String>,
         /// A tag the client holds. It can give the keys it creates and

@@ -42,12 +42,13 @@ pub use c2n::{
 };
 pub use certificates::{ACME_CHALLENGE_PREFIX, CertificateSettings, ChallengeError};
 pub use client_versions::NewestClients;
-pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
+pub use dns::{DOMAIN_RULES, DnsConfig, DnsRecord, DnsSettings, is_domain};
 pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
 pub use pending::PendingRegistration;
 use pending::{Pending, Wait};
 pub use ping::Ping;
+pub use rustscale_types::{DnsChoices, Resolver};
 use ssh_check::SshChecks;
 pub use ssh_check::{
     DEFAULT_CHECK_PERIOD, PendingSshCheck, SshCheckAnswer, SshCheckDecision, SshCheckRefusal,
@@ -113,10 +114,13 @@ pub struct CoreConfig {
     /// A tagged node belongs to its tags, not to a person who could log
     /// in again, and its key does not expire.
     pub node_expiry: Option<Duration>,
-    /// Whether clients are told to resolve node names themselves (MagicDNS).
-    pub magic_dns: bool,
-    /// Nameservers, search domains and records clients are sent.
-    pub dns: DnsSettings,
+    /// The DNS settings the configuration file fixes. Those it leaves
+    /// open are changed with [`Tailnet::change_dns`] and kept in the
+    /// store.
+    pub dns: DnsChoices,
+    /// The records clients answer themselves when the server starts;
+    /// [`Tailnet::set_extra_records`] replaces them while it runs.
+    pub extra_records: Vec<DnsRecord>,
     /// Whether clients may upload their logs to Tailscale's log server.
     /// Clients do so unless the control server tells them not to.
     pub client_log_upload: bool,
@@ -169,8 +173,8 @@ impl Default for CoreConfig {
             ip_allocation: IpAllocation::Sequential,
             base_domain: "rustscale.internal".into(),
             node_expiry: Some(Self::DEFAULT_NODE_EXPIRY),
-            magic_dns: true,
-            dns: DnsSettings::default(),
+            dns: DnsChoices::default(),
+            extra_records: Vec::new(),
             client_log_upload: false,
             taildrop: true,
             auto_update: false,
@@ -205,6 +209,11 @@ pub enum CoreError {
          first, or log in without asking for tags"
     )]
     MachineTaggedByAnother,
+    /// A setting of the configuration file, by its name there.
+    #[error("{0} is set in the server's configuration file and can only be changed there")]
+    FixedInConfig(&'static str),
+    #[error("{0}")]
+    UnusableDns(String),
     #[error("you cannot change your own role")]
     OwnRole,
     #[error("only an Owner can make someone an Owner or change an Owner's role")]
@@ -512,7 +521,7 @@ impl Tailnet {
 
     pub fn with_config(plugins: Plugins, config: CoreConfig) -> Self {
         let (changes, _) = watch::channel(0);
-        let extra_records = std::sync::RwLock::new(config.dns.extra_records.clone());
+        let extra_records = std::sync::RwLock::new(config.extra_records.clone());
         Self {
             plugins,
             inner: Arc::new(Inner {
@@ -2679,7 +2688,7 @@ impl Tailnet {
         Ok(true)
     }
 
-    /// The users and nodes of the tailnet's current generation.
+    /// The users, nodes and DNS settings of the tailnet's current generation.
     ///
     /// Read once per generation, in one transaction, and shared by every
     /// netmap built until the generation moves: all nodes are told about
@@ -2718,6 +2727,11 @@ impl Tailnet {
             nodes,
             waiting,
             users: tx.list_users().await?,
+            dns: DnsSettings::in_force(
+                &config.dns,
+                &tx.tailnet_settings().await?.dns,
+                &config.base_domain,
+            ),
         });
         drop(tx);
         *latest = Some(Arc::clone(&snapshot));
@@ -2731,7 +2745,7 @@ impl Tailnet {
     }
 }
 
-/// The users and nodes of the tailnet as of one generation. A node's
+/// The users, nodes and DNS settings of the tailnet as of one generation. A node's
 /// approved routes here are only those that can be served.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
@@ -2743,6 +2757,8 @@ pub(crate) struct Snapshot {
     /// out from them: each is told only about itself.
     pub(crate) waiting: Vec<Node>,
     pub(crate) users: Vec<User>,
+    /// The DNS settings in force.
+    pub(crate) dns: DnsSettings,
 }
 
 /// Keeps a node marked online; dropping it marks the stream closed.

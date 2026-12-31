@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use ipnet::{Ipv4Net, Ipv6Net};
-use rustscale_core::{DnsRecord, DnsSettings, Resolver};
+use rustscale_core::{DOMAIN_RULES, DnsChoices, DnsRecord, Resolver, is_domain};
 use rustscale_types::{DerpNode, DerpRegion};
 use serde::Deserialize;
 
@@ -644,9 +644,14 @@ impl Web {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dns {
-    /// Whether clients are told to resolve node names themselves (MagicDNS).
-    #[serde(default = "default_magic_dns")]
-    pub magic_dns: bool,
+    // `magic_dns`, `nameservers.global`, `nameservers.split`,
+    // `override_local_dns` and `search_domains` may be left out, and are
+    // then an administrator's to change while the server runs; see
+    // `docs/decisions/0026-dns-settings.md`.
+    /// Whether clients are told to resolve node names themselves
+    /// (MagicDNS). They are unless it is turned off.
+    #[serde(default)]
+    pub magic_dns: Option<bool>,
     /// Domain node names live under: `<name>.<base_domain>`.
     #[serde(default = "default_base_domain")]
     pub base_domain: String,
@@ -659,7 +664,7 @@ pub struct Dns {
     pub override_local_dns: Option<bool>,
     /// Domains clients try bare names under, after the base domain.
     #[serde(default)]
-    pub search_domains: Vec<String>,
+    pub search_domains: Option<Vec<String>>,
     /// Address records clients answer themselves.
     #[serde(default)]
     pub extra_records: Vec<ExtraRecord>,
@@ -792,10 +797,10 @@ impl Certificates {
 pub struct Nameservers {
     /// For every name no other rule covers.
     #[serde(default)]
-    pub global: Vec<String>,
+    pub global: Option<Vec<String>>,
     /// For the names under one domain (split DNS).
     #[serde(default)]
-    pub split: BTreeMap<String, Vec<String>>,
+    pub split: Option<BTreeMap<String, Vec<String>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -811,11 +816,11 @@ pub struct ExtraRecord {
 impl Default for Dns {
     fn default() -> Self {
         Self {
-            magic_dns: default_magic_dns(),
+            magic_dns: None,
             base_domain: default_base_domain(),
             nameservers: Nameservers::default(),
             override_local_dns: None,
-            search_domains: Vec::new(),
+            search_domains: None,
             extra_records: Vec::new(),
             extra_records_path: None,
             certificates: Certificates::default(),
@@ -823,26 +828,9 @@ impl Default for Dns {
     }
 }
 
-/// Whether `domain` is a domain name as this server writes them:
-/// lowercase letters, digits and hyphens in labels separated by dots,
-/// without a trailing dot.
-fn is_domain(domain: &str) -> bool {
-    let label_ok = |label: &str| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    };
-    domain.len() <= 253 && domain.split('.').all(label_ok)
-}
-
-const DOMAIN_RULES: &str = "use lowercase letters, digits and hyphens in labels separated by \
-                            dots, without a trailing dot";
-
-fn parse_resolver(setting: &str, text: &str) -> anyhow::Result<Resolver> {
+/// The resolver `text` names, or what is wrong with it. `setting` says
+/// where it was read from.
+pub(crate) fn parse_resolver(setting: &str, text: &str) -> anyhow::Result<Resolver> {
     if let Ok(ip) = text.parse::<IpAddr>() {
         return Ok(Resolver::Ip(ip));
     }
@@ -929,9 +917,10 @@ impl Dns {
             "dns.base_domain = {domain:?} is not a domain name: {DOMAIN_RULES}, at most 189 \
              characters"
         );
-        self.settings()?;
-        self.certificates.validate(self.magic_dns, domain)?;
-        if !self.magic_dns {
+        self.choices()?;
+        self.records()?;
+        self.certificates.validate(self.may_be_on(), domain)?;
+        if !self.may_be_on() {
             return Ok(());
         }
         // Clients answer every name under the base domain themselves, so
@@ -955,23 +944,30 @@ impl Dns {
         Ok(())
     }
 
-    /// The nameservers, search domains and records clients are sent, or
-    /// what is wrong with them.
-    pub fn settings(&self) -> anyhow::Result<DnsSettings> {
-        let nameservers = self
-            .nameservers
-            .global
-            .iter()
-            .map(|text| parse_resolver("dns.nameservers.global", text))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+    /// Whether MagicDNS is on or can be turned on while the server runs.
+    fn may_be_on(&self) -> bool {
+        self.magic_dns != Some(false)
+    }
+
+    /// The DNS settings the file fixes, or what is wrong with them.
+    pub fn choices(&self) -> anyhow::Result<DnsChoices> {
+        let resolvers = |setting: &str, list: &[String]| {
+            list.iter()
+                .map(|text| parse_resolver(setting, text))
+                .collect::<anyhow::Result<Vec<_>>>()
+        };
+        let global = self.nameservers.global.as_deref();
+        let nameservers = global
+            .map(|list| resolvers("dns.nameservers.global", list))
+            .transpose()?;
         anyhow::ensure!(
-            self.override_local_dns != Some(true) || !nameservers.is_empty(),
+            self.override_local_dns != Some(true) || global.is_some_and(|list| !list.is_empty()),
             "dns.override_local_dns is true but dns.nameservers.global is empty: devices \
              would be left with no resolver. List the nameservers that replace theirs"
         );
 
         let mut split = BTreeMap::new();
-        for (domain, resolvers) in &self.nameservers.split {
+        for (domain, list) in self.nameservers.split.iter().flatten() {
             let setting = format!("dns.nameservers.split.{domain:?}");
             anyhow::ensure!(
                 is_domain(domain),
@@ -980,42 +976,44 @@ impl Dns {
             // With MagicDNS on, clients answer for the base domain
             // themselves; a second answer for it would contradict that.
             anyhow::ensure!(
-                !(self.magic_dns && *domain == self.base_domain),
+                !(self.may_be_on() && *domain == self.base_domain),
                 "{setting} is dns.base_domain, which clients resolve themselves while \
                  magic_dns is on"
             );
             anyhow::ensure!(
-                !resolvers.is_empty(),
+                !list.is_empty(),
                 "{setting} lists no nameservers: give at least one"
             );
-            let resolvers = resolvers
-                .iter()
-                .map(|text| parse_resolver(&setting, text))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            split.insert(domain.clone(), resolvers);
+            split.insert(domain.clone(), resolvers(&setting, list)?);
         }
 
-        for domain in &self.search_domains {
+        for domain in self.search_domains.iter().flatten() {
             anyhow::ensure!(
                 is_domain(domain),
                 "dns.search_domains has {domain:?}, which is not a domain name: {DOMAIN_RULES}"
             );
         }
 
+        Ok(DnsChoices {
+            // A certificate is for a node's MagicDNS name, so asking for
+            // certificates asks for MagicDNS.
+            magic_dns: self.magic_dns.or(self.certificates.enabled.then_some(true)),
+            nameservers,
+            override_local_dns: self.override_local_dns,
+            split: self.nameservers.split.is_some().then_some(split),
+            search_domains: self.search_domains.clone(),
+        })
+    }
+
+    /// The records in the config that clients answer themselves, or what
+    /// is wrong with them.
+    pub fn records(&self) -> anyhow::Result<Vec<DnsRecord>> {
         anyhow::ensure!(
             self.extra_records.is_empty() || self.extra_records_path.is_none(),
             "dns.extra_records and dns.extra_records_path are both set: list the records in \
              the config or in the file, not in both"
         );
-        let extra_records = dns_records("dns.extra_records", &self.extra_records)?;
-
-        Ok(DnsSettings {
-            nameservers,
-            override_local_dns: self.override_local_dns.unwrap_or(true),
-            split,
-            search_domains: self.search_domains.clone(),
-            extra_records,
-        })
+        dns_records("dns.extra_records", &self.extra_records)
     }
 }
 
@@ -1327,10 +1325,6 @@ fn default_derp_refresh_interval() -> Duration {
     Duration::from_secs(3 * 3600)
 }
 
-fn default_magic_dns() -> bool {
-    true
-}
-
 fn default_base_domain() -> String {
     "rustscale.internal".into()
 }
@@ -1399,7 +1393,7 @@ mod tests {
         assert_eq!(cfg.metrics_listen_addr, None);
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
-        assert!(cfg.dns.magic_dns);
+        assert_eq!(cfg.dns.choices().unwrap(), DnsChoices::default());
         assert!(!cfg.logtail.enabled);
         assert!(cfg.taildrop.enabled);
         assert!(cfg.api.enabled);
@@ -1762,7 +1756,7 @@ mod tests {
         let cfg =
             Config::from_toml("server_url = \"https://ts.example.com\"\n[dns]\nmagic_dns = false")
                 .unwrap();
-        assert!(!cfg.dns.magic_dns);
+        assert_eq!(cfg.dns.choices().unwrap().magic_dns, Some(false));
         assert_eq!(cfg.dns.base_domain, "rustscale.internal");
     }
 
@@ -1791,19 +1785,26 @@ mod tests {
             addr: addr.parse().unwrap(),
         };
         assert_eq!(
-            cfg.dns.settings().unwrap(),
-            DnsSettings {
-                nameservers: vec![
+            cfg.dns.choices().unwrap(),
+            DnsChoices {
+                // Left out, so open to change while the server runs.
+                magic_dns: None,
+                override_local_dns: None,
+                nameservers: Some(vec![
                     ip("9.9.9.9"),
                     ip("2620:fe::fe"),
                     Resolver::Https("https://dns.nextdns.io/abc123".into()),
-                ],
-                // Unless told otherwise the nameservers replace the device's own.
-                override_local_dns: true,
-                split: BTreeMap::from([("corp.example.com".to_owned(), vec![ip("10.0.0.53")])]),
-                search_domains: vec!["corp.example.com".into()],
-                extra_records: vec![record("100.64.0.9"), record("fd7a:115c:a1e0::9")],
+                ]),
+                split: Some(BTreeMap::from([(
+                    "corp.example.com".to_owned(),
+                    vec![ip("10.0.0.53")]
+                )])),
+                search_domains: Some(vec!["corp.example.com".into()]),
             }
+        );
+        assert_eq!(
+            cfg.dns.records().unwrap(),
+            [record("100.64.0.9"), record("fd7a:115c:a1e0::9")]
         );
 
         let cfg = Config::from_toml(
@@ -1811,17 +1812,31 @@ mod tests {
              [dns.nameservers]\nglobal = [\"9.9.9.9\"]",
         )
         .unwrap();
-        assert!(!cfg.dns.settings().unwrap().override_local_dns);
+        let choices = cfg.dns.choices().unwrap();
+        assert_eq!(choices.override_local_dns, Some(false));
+        // The one list of nameservers says nothing about the other.
+        assert_eq!(choices.split, None);
 
-        // With nothing set, clients are sent no nameservers or records.
-        let cfg = Config::from_toml("server_url = \"https://rs.example.com\"").unwrap();
+        // Set to nothing is a choice too.
+        let cfg = Config::from_toml(
+            "server_url = \"https://rs.example.com\"\n[dns]\nsearch_domains = []\n\
+             [dns.nameservers]\nglobal = []\n[dns.nameservers.split]",
+        )
+        .unwrap();
         assert_eq!(
-            cfg.dns.settings().unwrap(),
-            DnsSettings {
-                override_local_dns: true,
-                ..DnsSettings::default()
+            cfg.dns.choices().unwrap(),
+            DnsChoices {
+                nameservers: Some(vec![]),
+                split: Some(BTreeMap::new()),
+                search_domains: Some(vec![]),
+                ..DnsChoices::default()
             }
         );
+
+        // With nothing set, everything is open and there are no records.
+        let cfg = Config::from_toml("server_url = \"https://rs.example.com\"").unwrap();
+        assert_eq!(cfg.dns.choices().unwrap(), DnsChoices::default());
+        assert_eq!(cfg.dns.records().unwrap(), []);
     }
 
     #[test]
@@ -1848,6 +1863,8 @@ mod tests {
             "base_domain = \"ts.example.com\"\n[dns.certificates]\nenabled = true\n{PROVIDER}"
         ))
         .unwrap();
+        // Certificates are for MagicDNS names, so it cannot be turned off.
+        assert_eq!(config.dns.choices().unwrap().magic_dns, Some(true));
         let certificates = &config.dns.certificates;
         assert_eq!(certificates.zone(&config.dns.base_domain), "ts.example.com");
         assert_eq!(

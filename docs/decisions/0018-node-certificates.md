@@ -68,7 +68,7 @@ against a real DNS server and Let's Encrypt's test CA.
 
 1. `[dns.certificates] enabled = true`, off by default, for the whole
    tailnet, as on Tailscale.
-2. It needs MagicDNS, a base domain, and a provider. Anything missing
+2. It needs MagicDNS (which it fixes on, note 0026), a base domain, and a provider. Anything missing
    stops the server at start.
 3. `zone` names the public zone the records go into, when the base
    domain sits below the zone's top. It defaults to the base domain.

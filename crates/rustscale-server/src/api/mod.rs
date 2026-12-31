@@ -12,6 +12,7 @@ pub mod auth;
 #[cfg(test)]
 mod contract;
 mod devices;
+mod dns;
 mod keys;
 mod policy;
 mod settings;
@@ -75,6 +76,28 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v2/tailnet/{tailnet}/settings",
             get(settings::get).patch(settings::update),
+        )
+        .route(
+            "/api/v2/tailnet/{tailnet}/dns/nameservers",
+            get(dns::nameservers).post(dns::set_nameservers),
+        )
+        .route(
+            "/api/v2/tailnet/{tailnet}/dns/preferences",
+            get(dns::preferences).post(dns::set_preferences),
+        )
+        .route(
+            "/api/v2/tailnet/{tailnet}/dns/searchpaths",
+            get(dns::search_paths).post(dns::set_search_paths),
+        )
+        .route(
+            "/api/v2/tailnet/{tailnet}/dns/split-dns",
+            get(dns::split_dns)
+                .patch(dns::update_split_dns)
+                .put(dns::set_split_dns),
+        )
+        .route(
+            "/api/v2/tailnet/{tailnet}/dns/configuration",
+            get(dns::configuration).post(dns::set_configuration),
         )
         .route(
             "/api/v2/tailnet/{tailnet}/acl",
@@ -170,6 +193,9 @@ impl From<CoreError> for ApiError {
     fn from(e: CoreError) -> Self {
         match e {
             CoreError::Plugin(e) => e.into(),
+            CoreError::FixedInConfig(_) | CoreError::UnusableDns(_) => {
+                Self::bad_request(e.to_string())
+            }
             CoreError::TimedOut => Self::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
             e => {
                 tracing::error!(error = %e, "API request failed");
