@@ -17,14 +17,15 @@ could try to connect, so an old one could fail in ways nobody had seen.
   acted on: it uses up no auth key and logs no device out. `tailscale up`
   prints the reason.
 - **What counts is the version the client opens its connection with**, so
-  one check covers every request.
+  one check covers every request. The minimum is what the first patch of
+  the oldest release speaks, since a later patch may speak a higher one.
 - **CI runs the real-client tests with the oldest supported release**, next
   to stable and unstable.
 
 ## What follows
 
 - When Tailscale releases a new minor version, the window moves by hand:
-  `OLDEST_CLIENT` in the server, the pinned release in CI and the README.
+  `OLDEST_CLIENT` and its capability version in the server, the pinned release in CI and the README.
 - A device already in the tailnet that runs an older client loses its
   connection to the server until it is updated.
 - Old clients keep their own bugs. Some tests expect less of them, and say

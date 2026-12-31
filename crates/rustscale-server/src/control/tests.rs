@@ -468,8 +468,9 @@ async fn register_over_noise_with_preauth_key() {
 async fn clients_older_than_the_oldest_supported_change_nothing() {
     let server = server().await;
     let key = server.auth_key("alice", Default::default()).await;
-    let mut supported = server.connect_as(1, super::OLDEST_CLIENT_VERSION).await;
-    let mut old = server.connect_as(1, super::OLDEST_CLIENT_VERSION - 1).await;
+    // What 1.86.0 speaks, and what every 1.84 release does.
+    let mut supported = server.connect_as(1, 122).await;
+    let mut old = server.connect_as(1, 116).await;
 
     // Told why, in the words the client shows its user.
     let res = old.register(1, "a", Some(&key)).await;

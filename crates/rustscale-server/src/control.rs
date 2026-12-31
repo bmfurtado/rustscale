@@ -54,11 +54,12 @@ struct Session {
 }
 
 /// The oldest Tailscale release served, and the capability version it
-/// speaks. The window is the latest ten minor releases, as Headscale's
-/// is; the CI runs the official-client tests with this release too, so
-/// the two move together.
+/// speaks: that of its first patch, as later ones may speak a higher one
+/// (1.86.0 speaks 122, 1.86.2 speaks 123). The window is the latest ten
+/// minor releases, as Headscale's is; the CI runs the official-client
+/// tests with this release too, so the two move together.
 const OLDEST_CLIENT: &str = "1.86";
-const OLDEST_CLIENT_VERSION: u16 = 123;
+const OLDEST_CLIENT_VERSION: u16 = 122;
 
 async fn noise_key(State(state): State<AppState>) -> Json<tailcfg::OverTlsPublicKeyResponse> {
     Json(tailcfg::OverTlsPublicKeyResponse {
