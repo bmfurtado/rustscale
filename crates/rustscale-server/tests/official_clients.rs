@@ -46,9 +46,24 @@ fn nameserver_if_needed() -> &'static str {
 }
 
 fn join(server: &RustscaleProcess, node: &TailscaleNode, key: &str) {
-    let up = node
-        .up(&server.login_server(), key, Duration::from_secs(60))
-        .unwrap();
+    join_at(&server.login_server(), server, node, key);
+}
+
+/// Like [`join`], for tests in which the client dials the server again.
+/// Returns the login server to give it from then on.
+///
+/// A client that dialled a server by name less than two minutes before
+/// redials it on port 443 only, where the test servers do not listen.
+/// Waiting is not enough: `tailscale up` may itself dial twice. Servers
+/// with a private address are exempt.
+fn join_by_address(server: &RustscaleProcess, node: &TailscaleNode, key: &str) -> String {
+    let login_server = node.with_address(&server.login_server()).unwrap();
+    join_at(&login_server, server, node, key);
+    login_server
+}
+
+fn join_at(login_server: &str, server: &RustscaleProcess, node: &TailscaleNode, key: &str) {
+    let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
     assert!(
         up.success,
         "{} failed to join: {}\nServer log:\n{}\nClient log:\n{}",
@@ -518,8 +533,8 @@ fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
         &laptop,
         &server.create_auth_key("alice", &[]).unwrap(),
     );
-    join(&server, &web, &server.create_auth_key("bob", &[]).unwrap());
-    let joined = Instant::now();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let login_server = join_by_address(&server, &web, &bob);
     let web_ip = web.ipv4().unwrap();
     web.serve_greeting(8080, "open").unwrap();
     let wait = Duration::from_secs(30);
@@ -582,12 +597,9 @@ fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
 
     // Someone logging in on the node again makes it that user's node:
     // the tags an administrator set do not outlast the login.
-    // A client that dials the server again within two minutes insists
-    // on HTTPS on port 443, which the test servers do not offer.
-    std::thread::sleep(Duration::from_secs(125).saturating_sub(joined.elapsed()));
     let key = server.create_auth_key("bob", &[]).unwrap();
     let up = web
-        .up_again(&server.login_server(), &key, Duration::from_secs(60))
+        .up_again(&login_server, &key, Duration::from_secs(60))
         .unwrap();
     assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
     let nodes = server.nodes().unwrap();
@@ -751,15 +763,11 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &ephemeral_key);
+    join_by_address(&server, &a, &key);
+    let login_server = join_by_address(&server, &b, &ephemeral_key);
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let before = listed(&server, "node-b").unwrap();
 
-    // A client that redials within two minutes of its last dial insists
-    // on HTTPS on port 443, which this plain-HTTP test server does not
-    // offer. Let that window pass so the reconnects are ordinary ones.
-    std::thread::sleep(Duration::from_secs(125));
     assert_eq!(listed(&server, "node-b").unwrap()["online"], true);
 
     // The ephemeral client drops its connection to a server that keeps
@@ -773,7 +781,7 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
     );
     let offline_since = Instant::now();
     std::thread::sleep(Duration::from_secs(15));
-    b.reconnect(&server.login_server()).unwrap();
+    b.reconnect(&login_server).unwrap();
     wait_until(
         "node-b is back online",
         Duration::from_secs(20),
@@ -841,21 +849,13 @@ fn nodes_survive_a_server_restart() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &key_a);
-    join(&server, &b, &key_b);
+    join_by_address(&server, &a, &key_a);
+    join_by_address(&server, &b, &key_b);
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let before = server.nodes().unwrap();
 
-    // A client that has to redial within two minutes of its last dial
-    // assumes port 80 is being interfered with and insists on HTTPS on
-    // port 443, which this plain-HTTP test server does not offer. Let
-    // that window pass so the reconnect is an ordinary one.
-    std::thread::sleep(Duration::from_secs(125));
-    // The same rule would catch a client that redials in the instant the
-    // server is down: the refused attempt is itself a recent dial, and
-    // so is every retry after it, so that client never comes back over
-    // plain HTTP. The clients are frozen across the restart, and find
-    // their connection broken only once the server is listening again.
+    // The clients are frozen across the restart, and find their
+    // connection broken only once the server is listening again.
     for node in [&a, &b] {
         node.container().pause().unwrap();
     }
@@ -1279,8 +1279,8 @@ fn an_ssh_check_approval_outlasts_a_server_restart() {
         .unwrap();
     let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
     let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
-    join(&server, &laptop, &alice);
-    join(&server, &web, &tagged);
+    join_by_address(&server, &laptop, &alice);
+    join_by_address(&server, &web, &tagged);
     web.add_local_user("deploy").unwrap();
     web.enable_ssh()
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
@@ -1310,9 +1310,8 @@ fn an_ssh_check_approval_outlasts_a_server_restart() {
     assert!(held.link.is_some(), "the login was not held: {held:?}");
     assert!(held.success, "{held:?}\nServer log:\n{}", server.logs());
 
-    // See `nodes_survive_a_server_restart` for why the clients wait and
-    // are frozen across the restart.
-    std::thread::sleep(Duration::from_secs(125));
+    // See `nodes_survive_a_server_restart` for why the clients are
+    // frozen across the restart.
     for node in [&laptop, &web] {
         node.container().pause().unwrap();
     }
@@ -3001,6 +3000,8 @@ fn force_a_new_login(
     logs: &dyn Fn() -> String,
 ) -> serde_json::Value {
     let a = TailscaleNode::start(net, "node-a").unwrap();
+    // By address, as in `join_by_address`: the client logs in twice.
+    let login_server = &a.with_address(login_server).unwrap();
     let login = || {
         a.start_login(login_server, Duration::from_secs(30))
             .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()))
@@ -3009,13 +3010,8 @@ fn force_a_new_login(
     approve(&first_url);
     a.wait_running(Duration::from_secs(60))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
-    let joined = Instant::now();
     let first = nodes();
     let address = a.ipv4().unwrap();
-
-    // A client that redials within two minutes of its last dial insists
-    // on HTTPS on port 443, which the test servers do not offer.
-    std::thread::sleep(Duration::from_secs(125).saturating_sub(joined.elapsed()));
 
     // Asked to log in again, the client is given a new login URL
     // rather than being let through on the strength of its old key.
@@ -3868,10 +3864,9 @@ fn two_accounts_on_one_machine(
     nodes: &dyn Fn() -> Vec<Listed>,
     logs: &dyn Fn() -> String,
 ) -> serde_json::Value {
-    // A client that redials within two minutes of its last dial insists
-    // on HTTPS on port 443, which the test servers do not offer.
-    let let_redial = || std::thread::sleep(Duration::from_secs(125));
     let a = TailscaleNode::start(net, "node-a").unwrap();
+    // By address, as in `join_by_address`: the client logs in twice.
+    let login_server = &a.with_address(login_server).unwrap();
     let running = || {
         a.wait_running(Duration::from_secs(60))
             .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
@@ -3884,7 +3879,6 @@ fn two_accounts_on_one_machine(
     let alices_address = a.ipv4().unwrap();
     let alices = nodes();
 
-    let_redial();
     let url = a
         .start_login_as_another_account(login_server, Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", logs()));
@@ -3894,7 +3888,6 @@ fn two_accounts_on_one_machine(
     let account_after_second_login = a.account().unwrap().0;
     let both = nodes();
 
-    let_redial();
     a.switch_account("alice").unwrap();
     running();
     let after_switch = nodes();
