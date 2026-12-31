@@ -121,6 +121,7 @@ tests = [
     "rustscale-server::peer_changes_name_every_peer_that_differs",
     "rustscale-server::a_patch_sets_fields_and_cannot_clear_them",
     "rustscale-server::a_device_that_reports_nonsense_cuts_no_client_off",
+    "rustscale-server::opening_a_map_stream_replaces_nothing_the_device_reported",
     "rustscale-server::a_malformed_hostinfo_is_refused_and_never_sent_to_peers",
     "rustscale-types::a_hostinfo_clients_cannot_read_is_refused_by_field",
     "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",

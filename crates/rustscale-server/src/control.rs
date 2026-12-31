@@ -689,16 +689,17 @@ async fn map(
     };
 
     req.endpoints.truncate(MAX_ENDPOINTS);
-    if let Err(e) = tailnet
-        .update_endpoints(
-            node.id,
-            disco_key,
-            std::mem::take(&mut req.endpoints),
-            req.hostinfo.take(),
-            req.version,
-        )
-        .await
-    {
+    let (endpoints, hostinfo) = (std::mem::take(&mut req.endpoints), req.hostinfo.take());
+    let recorded = if req.stream {
+        tailnet
+            .fill_in_endpoints(node.id, disco_key, endpoints, hostinfo, req.version)
+            .await
+    } else {
+        tailnet
+            .update_endpoints(node.id, disco_key, endpoints, hostinfo, req.version)
+            .await
+    };
+    if let Err(e) = recorded {
         tracing::error!(error = %e, "updating endpoints");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }

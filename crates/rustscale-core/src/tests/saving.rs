@@ -235,6 +235,13 @@ const OPERATIONS: &[(&str, Operation)] = &[
                 .await
         })
     }),
+    ("fill_in_endpoints", |net, known| {
+        Box::pin(async {
+            let endpoint = SocketAddr::from(([192, 0, 2, 1], 1));
+            net.fill_in_endpoints(known.node, None, vec![endpoint], None, 0)
+                .await
+        })
+    }),
     ("set_approved_routes", |net, known| {
         Box::pin(async {
             let routes = ["10.0.0.0/8".parse().unwrap()];
