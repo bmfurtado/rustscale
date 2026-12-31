@@ -150,9 +150,10 @@ see its changes early.
   refused, so nothing of it is written on its own.
 - **In-memory** copies the state at begin and swaps the copy in at
   commit.
-- **Postgres**, when it comes, uses a pooled connection per transaction
-  at serialisable isolation. A conflict fails the commit, so the core has
-  to be able to run an operation again.
+- **A third-party store** may run transactions side by side, for example
+  on a pooled connection each at serialisable isolation. A conflict then
+  fails the commit, so the core has to be able to run an operation again.
+  A Postgres store of our own is not planned (#76).
 
 The shared store suite has the cases every backend must pass: everything
 commits together, a dropped transaction leaves no trace (a key spent in
