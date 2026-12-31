@@ -8,6 +8,8 @@
 //! [`auth`], in one place for every endpoint.
 
 pub mod auth;
+#[cfg(test)]
+mod contract;
 mod devices;
 mod keys;
 #[cfg(test)]
@@ -16,7 +18,8 @@ mod tests;
 use std::collections::BTreeSet;
 use std::time::SystemTime;
 
-use axum::extract::State;
+use axum::body::Bytes;
+use axum::extract::{FromRequest, Request, State};
 use axum::http::header::{CACHE_CONTROL, PRAGMA};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +27,7 @@ use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use rustscale_core::CoreError;
 use rustscale_plugin_api::PluginError;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use self::auth::{Action, Caller, TOKEN_LIFETIME};
@@ -84,6 +88,31 @@ impl IntoResponse for ApiError {
             message: self.message,
         };
         (self.status, Json(body)).into_response()
+    }
+}
+
+/// A request's body, read as JSON whatever content type the request
+/// names: Tailscale's own examples post JSON with `curl --data-binary`,
+/// which calls it a form. A body that is not the JSON asked for is
+/// refused like everything else the API refuses, with a message in
+/// Tailscale's error object, and with 400, its status for a bad
+/// request.
+pub(crate) struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|e| ApiError::new(e.status(), e.body_text()))?;
+        serde_json::from_slice(&bytes)
+            .map(Self)
+            .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))
     }
 }
 

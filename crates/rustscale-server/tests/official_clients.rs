@@ -4539,6 +4539,291 @@ fn an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users() {
     );
 }
 
+/// The policy the Taildrive tests run under: alice's devices may share
+/// folders, alice reads and writes the share `docs` on them, bob only
+/// reads it, and nobody is given the share `private`.
+const DRIVE_POLICY: &str = r#"{
+    "nodeAttrs": [
+        {"target": ["alice@"], "attr": ["drive:share"]},
+        {"target": ["*"], "attr": ["drive:access"]},
+    ],
+    "grants": [
+        {"src": ["*"], "dst": ["*"], "ip": ["*"]},
+        {
+            "src": ["alice@"],
+            "dst": ["alice@"],
+            "app": {"tailscale.com/cap/drive": [{"shares": ["docs"], "access": "rw"}]},
+        },
+        {
+            "src": ["bob@"],
+            "dst": ["alice@"],
+            "app": {"tailscale.com/cap/drive": [{"shares": ["docs"], "access": "ro"}]},
+        },
+    ],
+}"#;
+
+/// Alice's `nas` shares two folders with Taildrive; her `laptop` and
+/// bob's `guest` then read and write them. Gives what each attempt came
+/// to, by what was attempted.
+fn taildrive_as_clients_see_it(
+    net: &Network,
+    login_server: &str,
+    alice: &str,
+    bob: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let nodes: Vec<TailscaleNode> = ["nas", "laptop", "guest"]
+        .iter()
+        .map(|name| TailscaleNode::start(net, name).unwrap())
+        .collect();
+    for (node, key) in nodes.iter().zip([alice, alice, bob]) {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+    }
+    for node in &nodes {
+        node.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    }
+    let (nas, laptop, guest) = (&nodes[0], &nodes[1], &nodes[2]);
+    nas.share_folder("docs", "/srv/docs", "hello.txt", "hello-from-the-nas")
+        .unwrap();
+    nas.share_folder("private", "/srv/private", "diary.txt", "dear-diary")
+        .unwrap();
+
+    // The status of an answer, and what it carried when it was a file.
+    let outcome = |answer: anyhow::Result<String>| {
+        let answer = answer.unwrap();
+        let status = answer.split_whitespace().nth(1).unwrap_or_default();
+        match answer.split_once("\r\n\r\n") {
+            Some((_, body)) if status == "200" => format!("{status} {body}"),
+            _ => status.to_owned(),
+        }
+    };
+    let mut seen = std::collections::BTreeMap::new();
+    for (who, node) in [("alice", laptop), ("bob", guest)] {
+        let mut attempt = |what: &str, method: &str, path: &str, contents: &str| {
+            let came_to = outcome(node.taildrive("nas", method, path, contents));
+            seen.insert(format!("{who} {what}"), came_to);
+        };
+        attempt("reads the shared file", "GET", "docs/hello.txt", "");
+        let file = format!("docs/from-{who}.txt");
+        attempt("writes a file", "PUT", &file, "written");
+        attempt("reads what was written", "GET", &file, "");
+        attempt("reads a share not given", "GET", "private/diary.txt", "");
+    }
+    // Bob's device has no `drive:share` attribute: its client refuses
+    // to share a folder at all.
+    let shared = guest.share_folder("mine", "/srv/mine", "note.txt", "bobs");
+    // In the client's own words, which name the missing attribute.
+    const NOT_ENABLED: &str =
+        "taildrive sharing not enabled, please add the attribute \"drive:share\"";
+    let came_to = match shared {
+        Ok(()) => "shared".to_owned(),
+        Err(e) if format!("{e:#}").contains(NOT_ENABLED) => {
+            "refused for want of drive:share".to_owned()
+        }
+        Err(e) => format!("{e:#}"),
+    };
+    seen.insert("bob shares a folder".to_owned(), came_to);
+    seen
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn folders_shared_with_taildrive_are_read_and_written_as_the_policy_grants() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    server.set_policy(DRIVE_POLICY).unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob = server.create_auth_key("bob", &[]).unwrap();
+    let ours = taildrive_as_clients_see_it(&net, &server.login_server(), &alice, &bob);
+
+    let net = Network::create().unwrap();
+    let setup = rustscale_harness::HeadscaleSetup {
+        policy: Some(DRIVE_POLICY),
+        ..Default::default()
+    };
+    let hs = Headscale::start_with(&net, &setup).unwrap();
+    let alice = hs.create_user("alice").unwrap();
+    let bob = hs.create_user("bob").unwrap();
+    let (alice, bob) = (
+        hs.create_auth_key(alice).unwrap(),
+        hs.create_auth_key(bob).unwrap(),
+    );
+    let theirs = taildrive_as_clients_see_it(&net, &hs.login_server(), &alice, &bob);
+    assert_eq!(
+        ours, theirs,
+        "rustscale (left) and Headscale (right) differ"
+    );
+    let expected = [
+        ("alice reads the shared file", "200 hello-from-the-nas"),
+        ("alice writes a file", "201"),
+        ("alice reads what was written", "200 written"),
+        ("alice reads a share not given", "404"),
+        ("bob reads the shared file", "200 hello-from-the-nas"),
+        // Bob's grant is to read: nothing of his is written.
+        ("bob writes a file", "403"),
+        ("bob reads what was written", "404"),
+        ("bob reads a share not given", "404"),
+        ("bob shares a folder", "refused for want of drive:share"),
+    ];
+    let expected = expected
+        .iter()
+        .map(|(what, came_to)| ((*what).to_owned(), (*came_to).to_owned()))
+        .collect();
+    assert_eq!(ours, expected);
+}
+
+/// The policy of the peer relay tests, with `relay_grant` among its
+/// grants or nothing in its place.
+fn relay_policy(relay_grant: &str) -> String {
+    format!(
+        r#"{{
+            "tagOwners": {{"tag:relay": ["alice@"]}},
+            "grants": [
+                {{"src": ["*"], "dst": ["*"], "ip": ["*"]}},
+                {relay_grant}
+            ],
+        }}"#
+    )
+}
+
+/// The kind of path a `tailscale ping` was answered over: `DERP` for
+/// the server's relay, `peer-relay` for a peer's.
+fn kind_of(path: &str) -> String {
+    path.split('(').next().unwrap_or_default().to_owned()
+}
+
+/// Alice's devices `a` and `b` and bob's `c` and `d` sit on two networks
+/// that do not reach each other; `between`, on both, offers to relay.
+/// Gives the kinds of path each pair talks over, first while no grant
+/// lets anyone use the relay, then once `set_policy` has been given the
+/// policy that grants it to alice alone.
+fn peer_relay_as_clients_see_it(
+    (left, right): (&Network, &Network),
+    login_server: &str,
+    (alice, bob, relay): (&str, &str, &str),
+    set_policy: &dyn Fn(&str),
+) -> Vec<(String, String)> {
+    let a = TailscaleNode::start(left, "a").unwrap();
+    let b = TailscaleNode::start(right, "b").unwrap();
+    let c = TailscaleNode::start(left, "c").unwrap();
+    let d = TailscaleNode::start(right, "d").unwrap();
+    let between = TailscaleNode::start_on_networks(&[left, right], "between").unwrap();
+    for (node, key) in [
+        (&a, alice),
+        (&b, alice),
+        (&c, bob),
+        (&d, bob),
+        (&between, relay),
+    ] {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+    }
+    for node in [&a, &b, &c, &d] {
+        node.wait_for_peers(4, Duration::from_secs(30)).unwrap();
+    }
+    let alices = || kind_of(&a.ping_path("b").unwrap().unwrap_or_default());
+    let bobs = || kind_of(&c.ping_path("d").unwrap().unwrap_or_default());
+    // Both pairs talk in every window below, so bob's has had at least
+    // as long as alice's to find the relay when their paths are
+    // compared.
+    let both_for = |time: Duration| {
+        let deadline = Instant::now() + time;
+        let mut seen = std::collections::BTreeSet::new();
+        while Instant::now() < deadline {
+            seen.insert((alices(), bobs()));
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        seen.into_iter().collect::<Vec<_>>()
+    };
+
+    // The device between them offers to relay, but no grant lets
+    // anyone use it.
+    between.set(&["--relay-server-port=40000"]).unwrap();
+    let mut seen = both_for(Duration::from_secs(20));
+
+    // With the grant alice's pair finds the peer relay and moves to it.
+    let grant =
+        r#"{"src": ["alice@"], "dst": ["tag:relay"], "app": {"tailscale.com/cap/relay": []}}"#;
+    set_policy(&relay_policy(grant));
+    let granted = Instant::now();
+    while alices() != "peer-relay" {
+        assert!(
+            granted.elapsed() < Duration::from_secs(60),
+            "alice's devices never moved to the peer relay"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let took = granted.elapsed();
+    // The path is the relay's address at the port it was told to use.
+    let relayed = a.ping_path("b").unwrap().unwrap_or_default();
+    assert!(relayed.contains(":40000:vni:"), "{relayed}");
+    // The grant is alice's alone. Bob's pair is watched for as long
+    // again as hers took to move, and then some. (One granted device is
+    // enough for a pair: it asks the relay for both.)
+    seen.extend(both_for(took + Duration::from_secs(20)));
+    seen
+}
+
+/// Two devices that cannot reach each other directly talk through a
+/// third as a peer relay, once it offers to relay and the policy grants
+/// them its use; two that are not granted it keep to the server's relay.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
+    require_docker!();
+    let (left, _relay, server) = setup();
+    let right = Network::create().unwrap();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    server.set_policy(&relay_policy("")).unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let bob = server.create_auth_key("bob", &["--reusable"]).unwrap();
+    let relay = server
+        .create_auth_key("alice", &["--tag", "tag:relay"])
+        .unwrap();
+    let ours = peer_relay_as_clients_see_it(
+        (&left, &right),
+        &server.login_server(),
+        (&alice, &bob, &relay),
+        &|policy| server.set_policy(policy).unwrap(),
+    );
+
+    let (left, right) = (Network::create().unwrap(), Network::create().unwrap());
+    let without = relay_policy("");
+    let setup = rustscale_harness::HeadscaleSetup {
+        policy: Some(&without),
+        ..Default::default()
+    };
+    let hs = Headscale::start_with(&left, &setup).unwrap();
+    hs.join_network(&right).unwrap();
+    let (alice, bob) = (
+        hs.create_user("alice").unwrap(),
+        hs.create_user("bob").unwrap(),
+    );
+    let relay = hs.create_tagged_auth_key(alice, &["tag:relay"]).unwrap();
+    let (alice, bob) = (
+        hs.create_auth_key(alice).unwrap(),
+        hs.create_auth_key(bob).unwrap(),
+    );
+    let theirs = peer_relay_as_clients_see_it(
+        (&left, &right),
+        &hs.login_server(),
+        (&alice, &bob, &relay),
+        &|policy| hs.set_policy(policy).unwrap(),
+    );
+
+    assert_eq!(
+        ours, theirs,
+        "rustscale (left) and Headscale (right) differ"
+    );
+    // Alice's pair, then bob's: both on the server's relay without the
+    // grant, and only alice's on the peer's with it.
+    let pair = |alices: &str, bobs: &str| (alices.to_owned(), bobs.to_owned());
+    assert_eq!(ours, [pair("DERP", "DERP"), pair("peer-relay", "DERP")]);
+}
+
 /// The value of one series in a scrape, written as it appears there.
 fn sample(scrape: &str, series: &str) -> Option<f64> {
     scrape
@@ -4934,287 +5219,108 @@ fn a_client_older_than_the_newest_listed_is_shown_as_out_of_date() {
     assert_eq!(node["update_available"], false);
 }
 
-/// The policy the Taildrive tests run under: alice's devices may share
-/// folders, alice reads and writes the share `docs` on them, bob only
-/// reads it, and nobody is given the share `private`.
-const DRIVE_POLICY: &str = r#"{
-    "nodeAttrs": [
-        {"target": ["alice@"], "attr": ["drive:share"]},
-        {"target": ["*"], "attr": ["drive:access"]},
-    ],
-    "grants": [
-        {"src": ["*"], "dst": ["*"], "ip": ["*"]},
-        {
-            "src": ["alice@"],
-            "dst": ["alice@"],
-            "app": {"tailscale.com/cap/drive": [{"shares": ["docs"], "access": "rw"}]},
-        },
-        {
-            "src": ["bob@"],
-            "dst": ["alice@"],
-            "app": {"tailscale.com/cap/drive": [{"shares": ["docs"], "access": "ro"}]},
-        },
-    ],
-}"#;
-
-/// Alice's `nas` shares two folders with Taildrive; her `laptop` and
-/// bob's `guest` then read and write them. Gives what each attempt came
-/// to, by what was attempted.
-fn taildrive_as_clients_see_it(
-    net: &Network,
-    login_server: &str,
-    alice: &str,
-    bob: &str,
-) -> std::collections::BTreeMap<String, String> {
-    let nodes: Vec<TailscaleNode> = ["nas", "laptop", "guest"]
-        .iter()
-        .map(|name| TailscaleNode::start(net, name).unwrap())
-        .collect();
-    for (node, key) in nodes.iter().zip([alice, alice, bob]) {
-        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
-        assert!(up.success, "{}", up.output);
-    }
-    for node in &nodes {
-        node.wait_for_peers(2, Duration::from_secs(30)).unwrap();
-    }
-    let (nas, laptop, guest) = (&nodes[0], &nodes[1], &nodes[2]);
-    nas.share_folder("docs", "/srv/docs", "hello.txt", "hello-from-the-nas")
-        .unwrap();
-    nas.share_folder("private", "/srv/private", "diary.txt", "dear-diary")
-        .unwrap();
-
-    // The status of an answer, and what it carried when it was a file.
-    let outcome = |answer: anyhow::Result<String>| {
-        let answer = answer.unwrap();
-        let status = answer.split_whitespace().nth(1).unwrap_or_default();
-        match answer.split_once("\r\n\r\n") {
-            Some((_, body)) if status == "200" => format!("{status} {body}"),
-            _ => status.to_owned(),
-        }
-    };
-    let mut seen = std::collections::BTreeMap::new();
-    for (who, node) in [("alice", laptop), ("bob", guest)] {
-        let mut attempt = |what: &str, method: &str, path: &str, contents: &str| {
-            let came_to = outcome(node.taildrive("nas", method, path, contents));
-            seen.insert(format!("{who} {what}"), came_to);
-        };
-        attempt("reads the shared file", "GET", "docs/hello.txt", "");
-        let file = format!("docs/from-{who}.txt");
-        attempt("writes a file", "PUT", &file, "written");
-        attempt("reads what was written", "GET", &file, "");
-        attempt("reads a share not given", "GET", "private/diary.txt", "");
-    }
-    // Bob's device has no `drive:share` attribute: its client refuses
-    // to share a folder at all.
-    let shared = guest.share_folder("mine", "/srv/mine", "note.txt", "bobs");
-    // In the client's own words, which name the missing attribute.
-    const NOT_ENABLED: &str =
-        "taildrive sharing not enabled, please add the attribute \"drive:share\"";
-    let came_to = match shared {
-        Ok(()) => "shared".to_owned(),
-        Err(e) if format!("{e:#}").contains(NOT_ENABLED) => {
-            "refused for want of drive:share".to_owned()
-        }
-        Err(e) => format!("{e:#}"),
-    };
-    seen.insert("bob shares a folder".to_owned(), came_to);
-    seen
-}
-
+/// A policy's `derpMap` decides the relays clients use. It takes the
+/// configured region out and announces the same relay as a region of
+/// its own: clients make that their relay and reach each other through
+/// it, and follow when the policy changes the region.
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
-fn folders_shared_with_taildrive_are_read_and_written_as_the_policy_grants() {
+fn clients_use_the_relays_the_policy_sets() {
     require_docker!();
-    let (net, _relay, server) = setup();
+    let (net, relay, server) = setup();
     server.create_user("alice").unwrap();
-    server.create_user("bob").unwrap();
-    server.set_policy(DRIVE_POLICY).unwrap();
-    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
-    let bob = server.create_auth_key("bob", &[]).unwrap();
-    let ours = taildrive_as_clients_see_it(&net, &server.login_server(), &alice, &bob);
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
 
-    let net = Network::create().unwrap();
-    let setup = rustscale_harness::HeadscaleSetup {
-        policy: Some(DRIVE_POLICY),
-        ..Default::default()
+    // The server's relay, announced by the policy under another region.
+    let url = server.login_server();
+    let (host, port) = url
+        .trim_start_matches("http://")
+        .split_once(':')
+        .expect("a host and a port");
+    let policy = |code: &str| {
+        format!(
+            r#"{{
+                "derpMap": {{"Regions": {{
+                    "{configured}": null,
+                    "900": {{
+                        "RegionID": 900, "RegionCode": "{code}", "RegionName": "Set in the policy",
+                        "Nodes": [{{"Name": "900a", "RegionID": 900, "HostName": "{host}",
+                                   "DERPPort": {port}, "STUNPort": {stun}}}],
+                    }},
+                }}}},
+            }}"#,
+            configured = EmbeddedRelay::REGION_ID,
+            stun = relay.stun_port(),
+        )
     };
-    let hs = Headscale::start_with(&net, &setup).unwrap();
-    let alice = hs.create_user("alice").unwrap();
-    let bob = hs.create_user("bob").unwrap();
-    let (alice, bob) = (
-        hs.create_auth_key(alice).unwrap(),
-        hs.create_auth_key(bob).unwrap(),
-    );
-    let theirs = taildrive_as_clients_see_it(&net, &hs.login_server(), &alice, &bob);
-    assert_eq!(
-        ours, theirs,
-        "rustscale (left) and Headscale (right) differ"
-    );
-    let expected = [
-        ("alice reads the shared file", "200 hello-from-the-nas"),
-        ("alice writes a file", "201"),
-        ("alice reads what was written", "200 written"),
-        ("alice reads a share not given", "404"),
-        ("bob reads the shared file", "200 hello-from-the-nas"),
-        // Bob's grant is to read: nothing of his is written.
-        ("bob writes a file", "403"),
-        ("bob reads what was written", "404"),
-        ("bob reads a share not given", "404"),
-        ("bob shares a folder", "refused for want of drive:share"),
-    ];
-    let expected = expected
-        .iter()
-        .map(|(what, came_to)| ((*what).to_owned(), (*came_to).to_owned()))
-        .collect();
-    assert_eq!(ours, expected);
-}
+    server.set_policy(&policy("policy")).unwrap();
 
-/// The policy of the peer relay tests, with `relay_grant` among its
-/// grants or nothing in its place.
-fn relay_policy(relay_grant: &str) -> String {
-    format!(
-        r#"{{
-            "tagOwners": {{"tag:relay": ["alice@"]}},
-            "grants": [
-                {{"src": ["*"], "dst": ["*"], "ip": ["*"]}},
-                {relay_grant}
-            ],
-        }}"#
-    )
-}
-
-/// The kind of path a `tailscale ping` was answered over: `DERP` for
-/// the server's relay, `peer-relay` for a peer's.
-fn kind_of(path: &str) -> String {
-    path.split('(').next().unwrap_or_default().to_owned()
-}
-
-/// Alice's devices `a` and `b` and bob's `c` and `d` sit on two networks
-/// that do not reach each other; `between`, on both, offers to relay.
-/// Gives the kinds of path each pair talks over, first while no grant
-/// lets anyone use the relay, then once `set_policy` has been given the
-/// policy that grants it to alice alone.
-fn peer_relay_as_clients_see_it(
-    (left, right): (&Network, &Network),
-    login_server: &str,
-    (alice, bob, relay): (&str, &str, &str),
-    set_policy: &dyn Fn(&str),
-) -> Vec<(String, String)> {
-    let a = TailscaleNode::start(left, "a").unwrap();
-    let b = TailscaleNode::start(right, "b").unwrap();
-    let c = TailscaleNode::start(left, "c").unwrap();
-    let d = TailscaleNode::start(right, "d").unwrap();
-    let between = TailscaleNode::start_on_networks(&[left, right], "between").unwrap();
-    for (node, key) in [
-        (&a, alice),
-        (&b, alice),
-        (&c, bob),
-        (&d, bob),
-        (&between, relay),
-    ] {
-        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
-        assert!(up.success, "{}", up.output);
-    }
-    for node in [&a, &b, &c, &d] {
-        node.wait_for_peers(4, Duration::from_secs(30)).unwrap();
-    }
-    let alices = || kind_of(&a.ping_path("b").unwrap().unwrap_or_default());
-    let bobs = || kind_of(&c.ping_path("d").unwrap().unwrap_or_default());
-    // Both pairs talk in every window below, so bob's has had at least
-    // as long as alice's to find the relay when their paths are
-    // compared.
-    let both_for = |time: Duration| {
-        let deadline = Instant::now() + time;
-        let mut seen = std::collections::BTreeSet::new();
-        while Instant::now() < deadline {
-            seen.insert((alices(), bobs()));
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        seen.into_iter().collect::<Vec<_>>()
-    };
-
-    // The device between them offers to relay, but no grant lets
-    // anyone use it.
-    between.set(&["--relay-server-port=40000"]).unwrap();
-    let mut seen = both_for(Duration::from_secs(20));
-
-    // With the grant alice's pair finds the peer relay and moves to it.
-    let grant =
-        r#"{"src": ["alice@"], "dst": ["tag:relay"], "app": {"tailscale.com/cap/relay": []}}"#;
-    set_policy(&relay_policy(grant));
-    let granted = Instant::now();
-    while alices() != "peer-relay" {
-        assert!(
-            granted.elapsed() < Duration::from_secs(60),
-            "alice's devices never moved to the peer relay"
+    // Clients do not finish `tailscale up` without a relay, and the
+    // configured one is not announced: the policy's is the one they use.
+    let a = TailscaleNode::start_relay_only(&net, "node-a").unwrap();
+    let b = TailscaleNode::start_relay_only(&net, "node-b").unwrap();
+    join(&server, &a, &key);
+    join(&server, &b, &key);
+    a.wait_for_peers(1, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let home_relay = |node: &TailscaleNode| node.status().unwrap()["Self"]["Relay"].clone();
+    let both_on = |code: &str| {
+        wait_until(
+            &format!("both clients make {code:?} their relay"),
+            Duration::from_secs(100),
+            &server,
+            || home_relay(&a) == code && home_relay(&b) == code,
         );
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    let took = granted.elapsed();
-    // The path is the relay's address at the port it was told to use.
-    let relayed = a.ping_path("b").unwrap().unwrap_or_default();
-    assert!(relayed.contains(":40000:vni:"), "{relayed}");
-    // The grant is alice's alone. Bob's pair is watched for as long
-    // again as hers took to move, and then some. (One granted device is
-    // enough for a pair: it asks the relay for both.)
-    seen.extend(both_for(took + Duration::from_secs(20)));
-    seen
-}
-
-/// Two devices that cannot reach each other directly talk through a
-/// third as a peer relay, once it offers to relay and the policy grants
-/// them its use; two that are not granted it keep to the server's relay.
-#[test]
-#[ignore = "needs docker; run in the integration CI job"]
-fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
-    require_docker!();
-    let (left, _relay, server) = setup();
-    let right = Network::create().unwrap();
-    server.create_user("alice").unwrap();
-    server.create_user("bob").unwrap();
-    server.set_policy(&relay_policy("")).unwrap();
-    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
-    let bob = server.create_auth_key("bob", &["--reusable"]).unwrap();
-    let relay = server
-        .create_auth_key("alice", &["--tag", "tag:relay"])
-        .unwrap();
-    let ours = peer_relay_as_clients_see_it(
-        (&left, &right),
-        &server.login_server(),
-        (&alice, &bob, &relay),
-        &|policy| server.set_policy(policy).unwrap(),
-    );
-
-    let (left, right) = (Network::create().unwrap(), Network::create().unwrap());
-    let without = relay_policy("");
-    let setup = rustscale_harness::HeadscaleSetup {
-        policy: Some(&without),
-        ..Default::default()
     };
-    let hs = Headscale::start_with(&left, &setup).unwrap();
-    hs.join_network(&right).unwrap();
-    let (alice, bob) = (
-        hs.create_user("alice").unwrap(),
-        hs.create_user("bob").unwrap(),
-    );
-    let relay = hs.create_tagged_auth_key(alice, &["tag:relay"]).unwrap();
-    let (alice, bob) = (
-        hs.create_auth_key(alice).unwrap(),
-        hs.create_auth_key(bob).unwrap(),
-    );
-    let theirs = peer_relay_as_clients_see_it(
-        (&left, &right),
-        &hs.login_server(),
-        (&alice, &bob, &relay),
-        &|policy| hs.set_policy(policy).unwrap(),
-    );
+    both_on("policy");
 
-    assert_eq!(
-        ours, theirs,
-        "rustscale (left) and Headscale (right) differ"
+    let b_ip = b.ipv4().unwrap();
+    let ping = [
+        "tailscale",
+        "ping",
+        "--until-direct=false",
+        "-c",
+        "5",
+        &b_ip,
+    ];
+    let pings_via = |code: &str| {
+        // The first relayed ping can time out while the path warms up.
+        a.container().exec(&ping).unwrap();
+        let pings = a.container().exec_ok(&ping).unwrap_or_else(|e| {
+            panic!(
+                "{e}\nServer log:\n{}\nClient log:\n{}",
+                server.logs(),
+                a.container().logs()
+            )
+        });
+        let via = format!("via DERP({code})");
+        assert_eq!(
+            pings.lines().filter(|line| line.contains(&via)).count(),
+            5,
+            "{pings}"
+        );
+    };
+    pings_via("policy");
+
+    // The policy changes its region: connected clients learn it without
+    // reconnecting.
+    server.set_policy(&policy("changed")).unwrap();
+    both_on("changed");
+    pings_via("changed");
+
+    // A section Tailscale would refuse is refused in its words and
+    // changes nothing.
+    let err = server
+        .set_policy(r#"{"derpMap": {"OmitDefaultRegions": true}}"#)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("OmitDefaultRegions specified but no custom DERP regions specified"),
+        "{err}"
     );
-    // Alice's pair, then bob's: both on the server's relay without the
-    // grant, and only alice's on the peer's with it.
-    let pair = |alices: &str, bobs: &str| (alices.to_owned(), bobs.to_owned());
-    assert_eq!(ours, [pair("DERP", "DERP"), pair("peer-relay", "DERP")]);
+    assert_eq!(
+        server.policy().unwrap().as_deref(),
+        Some(policy("changed").as_str())
+    );
+    assert_eq!(home_relay(&a), "changed");
 }
