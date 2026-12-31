@@ -160,108 +160,244 @@ pub(super) async fn join(state: &AppState, seed: u8, auth_key: &str) -> Result<(
     }
 }
 
-/// Every route of the API but the token endpoint, with a body that
-/// would be accepted.
-fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
-    vec![
-        ("GET", "/api/v2/tailnet/-/keys", None),
+/// A request to one endpoint.
+struct Call {
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+    /// The scopes that each allow it, apart from `all`.
+    scopes: &'static [&'static str],
+}
+
+/// A request to every endpoint of the API but the token endpoint, with a
+/// body that would be accepted.
+fn calls() -> Vec<Call> {
+    let calls: Vec<(&str, &str, Value, &[&str])> = vec![
         (
-            "POST",
-            "/api/v2/tailnet/-/keys",
-            Some(key_request(&["tag:ci"])),
-        ),
-        ("GET", "/api/v2/tailnet/-/keys/1", None),
-        ("DELETE", "/api/v2/tailnet/-/keys/1", None),
-        ("GET", "/api/v2/tailnet/-/devices", None),
-        ("GET", "/api/v2/device/1", None),
-        ("DELETE", "/api/v2/device/1", None),
-        (
-            "POST",
-            "/api/v2/device/1/tags",
-            Some(json!({"tags": ["tag:ci"]})),
-        ),
-        ("GET", "/api/v2/tailnet/-/acl", None),
-        (
-            "POST",
-            "/api/v2/tailnet/-/acl",
-            Some(serde_json::from_str(POLICY).unwrap()),
-        ),
-        (
-            "POST",
-            "/api/v2/tailnet/-/acl/validate",
-            Some(serde_json::from_str(POLICY).unwrap()),
+            "GET",
+            "/api/v2/tailnet/{tailnet}/keys",
+            Value::Null,
+            &[
+                "all:read",
+                "auth_keys:read",
+                "auth_keys",
+                "api_access_tokens",
+                "api_access_tokens:read",
+            ],
         ),
         (
             "POST",
-            "/api/v2/device/1/authorized",
-            Some(json!({"authorized": true})),
+            "/api/v2/tailnet/{tailnet}/keys",
+            key_request(&["tag:ci"]),
+            &["auth_keys"],
         ),
-        ("GET", "/api/v2/tailnet/-/settings", None),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/keys/{id}",
+            Value::Null,
+            &["all:read", "auth_keys:read", "auth_keys"],
+        ),
+        (
+            "DELETE",
+            "/api/v2/tailnet/{tailnet}/keys/{id}",
+            Value::Null,
+            &["auth_keys"],
+        ),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/devices",
+            Value::Null,
+            &["all:read", "devices:core:read", "devices:core"],
+        ),
+        (
+            "GET",
+            "/api/v2/device/{id}",
+            Value::Null,
+            &["all:read", "devices:core:read", "devices:core"],
+        ),
+        (
+            "DELETE",
+            "/api/v2/device/{id}",
+            Value::Null,
+            &["devices:core"],
+        ),
+        (
+            "POST",
+            "/api/v2/device/{id}/tags",
+            json!({"tags": ["tag:ci"]}),
+            &["devices:core"],
+        ),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/acl",
+            Value::Null,
+            &["all:read", "policy_file:read", "policy_file"],
+        ),
+        (
+            "POST",
+            "/api/v2/tailnet/{tailnet}/acl",
+            serde_json::from_str(POLICY).unwrap(),
+            &["policy_file"],
+        ),
+        (
+            "POST",
+            "/api/v2/tailnet/{tailnet}/acl/validate",
+            serde_json::from_str(POLICY).unwrap(),
+            &["all:read", "policy_file:read", "policy_file"],
+        ),
+        (
+            "POST",
+            "/api/v2/device/{id}/authorized",
+            json!({"authorized": true}),
+            &["devices:core"],
+        ),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/settings",
+            Value::Null,
+            &["all:read", "feature_settings", "feature_settings:read"],
+        ),
         (
             "PATCH",
-            "/api/v2/tailnet/-/settings",
-            Some(json!({"devicesApprovalOn": false})),
+            "/api/v2/tailnet/{tailnet}/settings",
+            json!({"devicesApprovalOn": false}),
+            &["feature_settings"],
         ),
         (
             "POST",
-            "/api/v2/device/1/name",
-            Some(json!({"name": "renamed"})),
-        ),
-        ("GET", "/api/v2/device/1/routes", None),
-        (
-            "POST",
-            "/api/v2/device/1/routes",
-            Some(json!({"routes": ["10.0.0.0/24"]})),
+            "/api/v2/device/{id}/name",
+            json!({"name": "renamed"}),
+            &["devices:core"],
         ),
         (
-            "POST",
-            "/api/v2/device/1/key",
-            Some(json!({"keyExpiryDisabled": true})),
+            "GET",
+            "/api/v2/device/{id}/routes",
+            Value::Null,
+            &["all:read", "devices:routes", "devices:routes:read"],
         ),
-        ("POST", "/api/v2/device/1/expire", None),
-        ("GET", "/api/v2/tailnet/-/users", None),
-        ("GET", "/api/v2/users/1", None),
         (
             "POST",
-            "/api/v2/users/1/role",
-            Some(json!({"role": "auditor"})),
+            "/api/v2/device/{id}/routes",
+            json!({"routes": ["10.0.0.0/24"]}),
+            &["devices:routes"],
         ),
-        ("GET", "/api/v2/tailnet/-/dns/nameservers", None),
         (
             "POST",
-            "/api/v2/tailnet/-/dns/nameservers",
-            Some(json!({"dns": ["9.9.9.9"]})),
+            "/api/v2/device/{id}/key",
+            json!({"keyExpiryDisabled": true}),
+            &["devices:core"],
         ),
-        ("GET", "/api/v2/tailnet/-/dns/preferences", None),
         (
             "POST",
-            "/api/v2/tailnet/-/dns/preferences",
-            Some(json!({"magicDNS": true})),
+            "/api/v2/device/{id}/expire",
+            Value::Null,
+            &["devices:core"],
         ),
-        ("GET", "/api/v2/tailnet/-/dns/searchpaths", None),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/users",
+            Value::Null,
+            &["all:read", "users", "users:read"],
+        ),
+        (
+            "GET",
+            "/api/v2/users/{id}",
+            Value::Null,
+            &["all:read", "users", "users:read"],
+        ),
         (
             "POST",
-            "/api/v2/tailnet/-/dns/searchpaths",
-            Some(json!({"searchPaths": ["corp.example.com"]})),
+            "/api/v2/users/{id}/role",
+            json!({"role": "auditor"}),
+            &["users"],
         ),
-        ("GET", "/api/v2/tailnet/-/dns/split-dns", None),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/dns/nameservers",
+            Value::Null,
+            &["all:read", "dns", "dns:read"],
+        ),
+        (
+            "POST",
+            "/api/v2/tailnet/{tailnet}/dns/nameservers",
+            json!({"dns": ["9.9.9.9"]}),
+            &["dns"],
+        ),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/dns/preferences",
+            Value::Null,
+            &["all:read", "dns", "dns:read"],
+        ),
+        (
+            "POST",
+            "/api/v2/tailnet/{tailnet}/dns/preferences",
+            json!({"magicDNS": true}),
+            &["dns"],
+        ),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/dns/searchpaths",
+            Value::Null,
+            &["all:read", "dns", "dns:read"],
+        ),
+        (
+            "POST",
+            "/api/v2/tailnet/{tailnet}/dns/searchpaths",
+            json!({"searchPaths": ["corp.example.com"]}),
+            &["dns"],
+        ),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/dns/split-dns",
+            Value::Null,
+            &["all:read", "dns", "dns:read"],
+        ),
         (
             "PATCH",
-            "/api/v2/tailnet/-/dns/split-dns",
-            Some(json!({"corp.example.com": ["10.0.0.53"]})),
+            "/api/v2/tailnet/{tailnet}/dns/split-dns",
+            json!({"corp.example.com": ["10.0.0.53"]}),
+            &["dns"],
         ),
         (
             "PUT",
-            "/api/v2/tailnet/-/dns/split-dns",
-            Some(json!({"corp.example.com": ["10.0.0.53"]})),
+            "/api/v2/tailnet/{tailnet}/dns/split-dns",
+            json!({"corp.example.com": ["10.0.0.53"]}),
+            &["dns"],
         ),
-        ("GET", "/api/v2/tailnet/-/dns/configuration", None),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/dns/configuration",
+            Value::Null,
+            &["all:read", "dns", "dns:read"],
+        ),
         (
             "POST",
-            "/api/v2/tailnet/-/dns/configuration",
-            Some(json!({"preferences": {"magicDNS": true}})),
+            "/api/v2/tailnet/{tailnet}/dns/configuration",
+            json!({"preferences": {"magicDNS": true}}),
+            &["dns"],
         ),
-    ]
+    ];
+    let mut listed: Vec<_> = calls
+        .iter()
+        .map(|(method, path, ..)| format!("{method} {path}"))
+        .collect();
+    let mut served: Vec<_> = super::endpoints()
+        .iter()
+        .map(|e| format!("{} {}", e.method, e.path))
+        .collect();
+    listed.sort();
+    served.sort();
+    assert_eq!(listed, served, "a new endpoint needs an entry here");
+    calls
+        .into_iter()
+        .map(|(method, path, body, scopes)| Call {
+            method,
+            path: path.replace("{tailnet}", "-").replace("{id}", "1"),
+            body: (!body.is_null()).then_some(body),
+            scopes,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -448,9 +584,12 @@ async fn nothing_is_served_without_a_valid_token() {
         Some(format!("{good}0")),
         Some(good.to_uppercase()),
     ];
-    for (method, path, body) in routes() {
+    for Call {
+        method, path, body, ..
+    } in calls()
+    {
         for token in &presented {
-            let (status, answer) = call(&app, token.as_deref(), method, path, body.clone()).await;
+            let (status, answer) = call(&app, token.as_deref(), method, &path, body.clone()).await;
             assert_eq!(
                 status,
                 StatusCode::UNAUTHORIZED,
@@ -879,154 +1018,42 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
         .unwrap();
     join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
 
-    // The routes in the order of `routes()`: keys list, create, get,
-    // delete; devices list, get, delete, tag; policy file read,
-    // replace, validate; device approve; settings read, change;
-    // device rename; device routes read, replace;
-    // device key expiry, expire; users list, get, give a role; DNS
-    // nameservers read, replace; preferences read, set; search paths
-    // read, replace; split DNS read, update, replace; all of it read,
-    // replace.
-    const Y: bool = true;
-    const N: bool = false;
-    let expectations: [(&[&str], [bool; 33]); 18] = [
-        (
-            &["all:read"],
-            [
-                Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N, N, N, Y, Y, N, Y, N, Y, N, Y, N,
-                Y, N, N, Y, N,
-            ],
-        ),
-        (
-            &["auth_keys:read"],
-            [
-                Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["devices:core:read"],
-            [
-                N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["auth_keys"],
-            [
-                Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["devices:core"],
-            [
-                N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y, N, N, Y, Y, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["auth_keys:read", "devices:core:read"],
-            [
-                Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["policy_file:read"],
-            [
-                N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["policy_file"],
-            [
-                N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["feature_settings"],
-            [
-                N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["feature_settings:read"],
-            [
-                N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["devices:routes"],
-            [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["devices:routes:read"],
-            [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        // The list, for the tokens in it. Key 1 is an auth key.
-        (
-            &["api_access_tokens"],
-            [
-                Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["api_access_tokens:read"],
-            [
-                Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["users"],
-            [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["users:read"],
-            [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N, N, N,
-                N, N, N, N, N,
-            ],
-        ),
-        (
-            &["dns"],
-            [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, Y, Y, Y, Y,
-                Y, Y, Y, Y, Y,
-            ],
-        ),
-        (
-            &["dns:read"],
-            [
-                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, Y, N, Y, N,
-                Y, N, N, Y, N,
-            ],
-        ),
+    let granted: [&[&str]; 18] = [
+        &["all:read"],
+        &["auth_keys:read"],
+        &["devices:core:read"],
+        &["auth_keys"],
+        &["devices:core"],
+        &["auth_keys:read", "devices:core:read"],
+        &["policy_file:read"],
+        &["policy_file"],
+        &["feature_settings"],
+        &["feature_settings:read"],
+        &["devices:routes"],
+        &["devices:routes:read"],
+        &["api_access_tokens"],
+        &["api_access_tokens:read"],
+        &["users"],
+        &["users:read"],
+        &["dns"],
+        &["dns:read"],
     ];
-    for (scopes, allowed) in expectations {
+    for scopes in granted {
         let token = token(&state, scopes, &["tag:ci"]).await;
-        for ((method, path, body), allowed) in routes().into_iter().zip(allowed) {
+        for Call {
+            method,
+            path,
+            body,
+            scopes: allowing,
+        } in calls()
+        {
+            let allowed = allowing.iter().any(|scope| scopes.contains(scope));
             // Deleting is tried last, below, so that key 1 and device 1
             // stay for the others.
-            if method == "DELETE" {
+            if method == "DELETE" && allowed {
                 continue;
             }
-            let (status, answer) = call(&app, Some(&token), method, path, body).await;
+            let (status, answer) = call(&app, Some(&token), method, &path, body).await;
             match allowed {
                 true => assert_eq!(
                     status,
@@ -1868,8 +1895,11 @@ async fn the_api_can_be_turned_off() {
     let token = token(&state, &["all"], &["tag:ci"]).await;
     state.api_enabled = false;
     let app = router(state.clone());
-    for (method, path, body) in routes() {
-        let (status, _) = call(&app, Some(&token), method, path, body).await;
+    for Call {
+        method, path, body, ..
+    } in calls()
+    {
+        let (status, _) = call(&app, Some(&token), method, &path, body).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
     }
     let form = [("grant_type", "client_credentials")];
