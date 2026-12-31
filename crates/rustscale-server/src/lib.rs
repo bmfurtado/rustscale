@@ -8,6 +8,8 @@
 
 pub mod admin;
 pub mod api;
+#[cfg(feature = "client-versions")]
+pub mod client_versions;
 pub mod config;
 mod control;
 #[cfg(feature = "derp-server")]
@@ -1704,6 +1706,54 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes, json!([]));
+    }
+
+    #[tokio::test]
+    async fn admin_nodes_list_says_which_clients_are_out_of_date() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let opts = rustscale_auth_preauth::KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let (key, _) = rustscale_auth_preauth::create_key(
+            &**store,
+            Some(user.id),
+            rustscale_types::Actor::Admin,
+            opts,
+        )
+        .await
+        .unwrap();
+        for (n, hostname, version) in [(1, "old", "1.90.1-t1"), (2, "new", "1.92.3-t2")] {
+            let input = rustscale_core::RegisterInput {
+                machine_key: rustscale_types::MachineKey::from_bytes([n; 32]),
+                node_key: rustscale_types::NodeKey::from_bytes([n; 32]),
+                hostname: hostname.into(),
+                hostinfo: Some(json!({"OS": "linux", "IPNVersion": version})),
+                auth_key: Some(key.clone()),
+                expiry: None,
+                followup: None,
+            };
+            state.tailnet.register(input).await.unwrap();
+        }
+        let out_of_date = async || {
+            let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+            [
+                nodes[0]["update_available"].clone(),
+                nodes[1]["update_available"].clone(),
+            ]
+        };
+        // Nothing is known before the list of newest clients is read.
+        assert_eq!(out_of_date().await, [json!(false), json!(false)]);
+        state
+            .tailnet
+            .set_newest_clients(rustscale_core::NewestClients {
+                tarballs: "1.92.3".to_owned(),
+                ..Default::default()
+            });
+        assert_eq!(out_of_date().await, [json!(true), json!(false)]);
     }
 
     #[tokio::test]

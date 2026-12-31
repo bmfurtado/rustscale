@@ -53,6 +53,9 @@ server_url = "http://127.0.0.1:8080"
 
 [derp]
 urls = []
+
+[auto_update]
+check_client_versions = false
 CONFIG
 systemctl start rustscale
 for _ in $(seq 1 50); do

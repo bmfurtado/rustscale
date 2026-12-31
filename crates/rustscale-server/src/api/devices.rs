@@ -120,7 +120,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         machine_key: node.machine_key.to_string(),
         node_key: node.node_key.to_string(),
         os: text("OS"),
-        update_available: false,
+        update_available: state.tailnet.update_available(&node),
         advertised_routes: all.then(|| routes(&advertised)),
         enabled_routes: all.then(|| routes(&enabled)),
         tags: node.tags.into_iter().collect(),

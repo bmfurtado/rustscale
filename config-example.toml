@@ -120,6 +120,14 @@ enabled = true
 # chosen: true makes clients that can update themselves do so. A client
 # reads this when it first connects, and a choice made on the device wins.
 enabled = false
+# To tell which devices run an outdated client (`rustscale nodes list`),
+# the server reads Tailscale's list of its newest clients when it starts
+# and every six hours. Tailscale's server sees the address of this server
+# and nothing about the tailnet. Set this to false and the server never
+# asks; no device is then shown as out of date.
+check_client_versions = true
+# Where the list is read. Only https, or http on this machine.
+# client_versions_url = "https://pkgs.tailscale.com/stable/?mode=json"
 
 [api]
 # The part of Tailscale's API v2 that rustscale serves, at
