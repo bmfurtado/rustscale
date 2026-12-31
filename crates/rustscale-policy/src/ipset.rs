@@ -112,14 +112,12 @@ impl IpSet {
     }
 
     pub fn add_addr(&mut self, addr: IpAddr) {
-        self.ranges.push(Range::of_addr(addr));
-        self.normalize();
+        self.insert(Range::of_addr(addr));
     }
 
     /// Adds every address of `net`; host bits in `net` are ignored.
     pub fn add_net(&mut self, net: IpNet) {
-        self.ranges.push(Range::of_net(net));
-        self.normalize();
+        self.insert(Range::of_net(net));
     }
 
     pub fn add_set(&mut self, other: &IpSet) {
@@ -149,6 +147,22 @@ impl IpSet {
             }
         }
         self.ranges = kept;
+    }
+
+    /// Adds one range to the sorted ones, merged with those it overlaps
+    /// or is adjacent to.
+    fn insert(&mut self, mut range: Range) {
+        // `saturating_add` as in `normalize`.
+        let first = self
+            .ranges
+            .partition_point(|r| (r.v6, r.to.saturating_add(1)) < (range.v6, range.from));
+        let touched = self.ranges[first..]
+            .partition_point(|r| r.v6 == range.v6 && r.from <= range.to.saturating_add(1));
+        for r in &self.ranges[first..first + touched] {
+            range.from = range.from.min(r.from);
+            range.to = range.to.max(r.to);
+        }
+        self.ranges.splice(first..first + touched, [range]);
     }
 
     fn normalize(&mut self) {
@@ -356,6 +370,41 @@ mod tests {
             nets(&set(&["100.64.0.1", "100.64.0.2"])),
             ["100.64.0.1/32", "100.64.0.2/32"]
         );
+    }
+
+    #[test]
+    fn entries_make_the_same_set_in_any_order() {
+        let entries = [
+            "0.0.0.0",
+            "0.0.0.1",
+            "0.0.0.2/31",
+            "0.0.0.5",
+            "0.0.0.0/29",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::2/127",
+            "::5",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ];
+        let range = |entry: &str| match entry.parse::<IpNet>() {
+            Ok(net) => Range::of_net(net),
+            Err(_) => Range::of_addr(entry.parse().unwrap()),
+        };
+        for a in entries {
+            for b in entries {
+                for c in entries {
+                    for d in entries {
+                        let mut at_once = IpSet {
+                            ranges: [a, b, c, d].map(range).to_vec(),
+                        };
+                        at_once.normalize();
+                        assert_eq!(set(&[a, b, c, d]), at_once, "{a} {b} {c} {d}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

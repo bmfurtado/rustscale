@@ -52,9 +52,9 @@ what "default regions" means has to be said.
 - **Changes reach connected nodes at once,** on their open map streams,
   like any policy change.
 - **The policy engine has the last word through its trait.**
-  `PolicyEngine::derp_map` is given the configured map and returns the
-  one to send; its default returns the map unchanged. The core does not
-  know what a `derpMap` is.
+  `TailnetPolicy::derp_map` (see `0030-one-policy-answer.md`) is given
+  the configured map and returns the one to send; its default returns
+  the map unchanged. The core does not know what a `derpMap` is.
 
 ## Trade-offs
 
