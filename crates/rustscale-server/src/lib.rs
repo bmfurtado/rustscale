@@ -100,22 +100,39 @@ impl AppState {
     }
 }
 
-/// Say so when a local user is called what another one is known by. New
+/// Say so when a local user is called what another one is known by, or
+/// is known by the same name as a user from an identity provider. New
 /// names cannot do that; users from before names were limited may.
 fn warn_of_names_that_fit_two_users(users: &[rustscale_types::User]) {
+    for (login, user, other) in names_that_fit_two_users(users) {
+        tracing::warn!(
+            "{login:?} names both user {} and user {}, so rustscale cannot tell which is meant; \
+             give user {} another name with `rustscale users rename`",
+            user.0,
+            other.0,
+            other.0,
+        );
+    }
+}
+
+/// Each name that fits two users, the user known by it, and the local
+/// one to rename.
+fn names_that_fit_two_users(
+    users: &[rustscale_types::User],
+) -> Vec<(String, rustscale_types::UserId, rustscale_types::UserId)> {
+    let mut found = Vec::new();
     for user in users {
         let login = user.login_name(users);
-        let other = (users.iter()).find(|other| other.provider.is_local() && other.name == *login);
+        let other = users.iter().find(|other| {
+            other.id != user.id
+                && other.provider.is_local()
+                && (other.name == *login || other.login_name(users) == login)
+        });
         if let Some(other) = other {
-            tracing::warn!(
-                "{login:?} is what user {} is known by and the name of user {}: a policy that \
-                 names it means neither; give user {} another name with `rustscale users rename`",
-                user.id.0,
-                other.id.0,
-                other.id.0,
-            );
+            found.push((login.into_owned(), user.id, other.id));
         }
     }
+    found
 }
 
 /// Build the tailnet from config by instantiating the selected plugins,
@@ -1609,6 +1626,32 @@ mod tests {
         );
         let (_, users) = call(&app, "GET", "/v1/users", None).await;
         assert_eq!(users[0]["role"], "network-admin");
+    }
+
+    #[test]
+    fn old_names_that_fit_two_users_are_found() {
+        use rustscale_types::UserId;
+
+        let local = |id, name: &str| rustscale_types::User::local(UserId(id), name);
+        let mut provider = local(5, "eve");
+        provider.provider =
+            rustscale_types::ProviderIdentity::new("https://idp.example", "e@local");
+        let mut users = vec![local(1, "alice"), local(2, "bob@example.com"), provider];
+        assert_eq!(names_that_fit_two_users(&users), []);
+
+        users.push(local(3, "alice@local"));
+        users.push(local(4, "https://idp.example#e"));
+        assert_eq!(
+            names_that_fit_two_users(&users),
+            [
+                ("alice@local".to_owned(), UserId(1), UserId(3)),
+                (
+                    "https://idp.example#e@local".to_owned(),
+                    UserId(5),
+                    UserId(4)
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
