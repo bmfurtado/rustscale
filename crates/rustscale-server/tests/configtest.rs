@@ -99,6 +99,9 @@ fn configtest_refuses_what_serve_could_not_run_with() {
     assert!(!noise.exists());
     std::fs::write(&noise, "damaged").unwrap();
     refused(&with_key, "loading Noise key");
+    // A key that cannot be looked for is not taken for a missing one.
+    let hidden = format!("{url}noise_private_key_path = {:?}\n", noise.join("key"));
+    refused(&hidden, "looking for");
 }
 
 #[cfg(feature = "oidc")]

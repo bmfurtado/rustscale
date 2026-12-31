@@ -155,17 +155,28 @@ struct Published {
     shown_at: Option<Instant>,
 }
 
+/// A value the provider failed to publish without saying that it changed
+/// nothing. It was taken back at once, but an update that is only late can
+/// still arrive after that, so it is taken back again later.
+#[derive(Debug)]
+struct Uncertain {
+    /// The node the value counts against.
+    owner: NodeId,
+    record: TxtRecord,
+    until: Instant,
+}
+
 #[derive(Debug, Default)]
 struct State {
     values: HashMap<Key, Published>,
+    uncertain: HashMap<Key, Uncertain>,
     /// How many requests of each node are waiting for a record to be
     /// published and to show up, so that repeated requests cannot pile
     /// up provider calls and DNS lookups.
     waiting: HashMap<NodeId, usize>,
     /// Names at which a value of this server's may still be in the zone:
-    /// the provider failed to remove it, or it is not known whether it
-    /// was written. Such a value makes its node's name exist, which must
-    /// not be taken for someone else's doing.
+    /// the provider failed to remove it. Such a value makes its node's
+    /// name exist, which must not be taken for someone else's doing.
     left: HashSet<String>,
     /// Records that a change given up at shutdown may have left in the
     /// zone, for [`Tailnet::close_challenges`] to remove.
@@ -347,7 +358,8 @@ impl Tailnet {
         // exist, which then says nothing about anyone else.
         let ours = {
             let state = challenges.state();
-            state.left.contains(&key.0) || state.values.keys().any(|k| k.0 == key.0)
+            let mut known = state.values.keys().chain(state.uncertain.keys());
+            state.left.contains(&key.0) || known.any(|k| k.0 == key.0)
         };
         self.refuse_name_in_use(&domain, ours).await?;
         let adding = tokio::spawn({
@@ -449,8 +461,14 @@ impl Tailnet {
             // A node that sends a value another node published, for a
             // name it has taken over, keeps that value alive, so the
             // value moves to its count.
-            let held = state.values.values().filter(|v| v.owner == owner).count();
-            let own = state.values.get(&key).is_some_and(|v| v.owner == owner);
+            let published = state.values.iter().map(|(key, v)| (key, v.owner));
+            let uncertain = state.uncertain.iter().map(|(key, v)| (key, v.owner));
+            let held: Vec<&Key> = published
+                .chain(uncertain)
+                .filter_map(|(key, of)| (of == owner).then_some(key))
+                .collect();
+            let own = held.contains(&&key);
+            let held = held.len();
             if !own && held >= MAX_CHALLENGES_PER_NODE {
                 return Err(ChallengeError::TooMany);
             }
@@ -479,16 +497,23 @@ impl Tailnet {
         if let Err(e) = added {
             tracing::warn!(name = %record.name, error = %e, "publishing a certificate challenge");
             if !matches!(e, PluginError::Unchanged { .. }) {
-                // The record may be there all the same. The name is
-                // remembered even if the removal succeeds: an update
-                // that is only late can still arrive after it.
-                challenges.state().left.insert(record.name.clone());
+                // The record may be there all the same.
+                let uncertain = Uncertain {
+                    owner,
+                    record: record.clone(),
+                    until: Instant::now() + CHALLENGE_LIFETIME,
+                };
+                let before = challenges.state().uncertain.insert(key.clone(), uncertain);
+                if before.is_none() {
+                    tokio::spawn(self.clone().remove_uncertain_again(key));
+                }
                 self.remove_unless_closing(&record).await;
             }
             return Err(ChallengeError::Provider(e));
         }
 
         let mut state = challenges.state();
+        state.uncertain.remove(&key);
         state.values.insert(
             key.clone(),
             Published {
@@ -556,6 +581,30 @@ impl Tailnet {
         }
     }
 
+    /// Remove `key` again, long after the provider failed to publish it,
+    /// and forget it.
+    async fn remove_uncertain_again(self, key: Key) {
+        let challenges = &self.inner.challenges;
+        loop {
+            let until = match challenges.state().uncertain.get(&key) {
+                Some(uncertain) => uncertain.until,
+                None => return,
+            };
+            tokio::time::sleep_until(until).await;
+            let _changing = challenges.provider.lock().await;
+            let record = match challenges.state().uncertain.get(&key) {
+                None => return,
+                Some(uncertain) if uncertain.until > Instant::now() => continue,
+                Some(uncertain) => uncertain.record.clone(),
+            };
+            self.remove_unless_closing(&record).await;
+            // Not before, or a request that comes in while the record is
+            // still there would find the name in use.
+            challenges.state().uncertain.remove(&key);
+            return;
+        }
+    }
+
     /// [`remove_record`](Self::remove_record), left to
     /// [`close_challenges`](Self::close_challenges) if shutdown comes in
     /// between. The caller holds the provider lock.
@@ -604,9 +653,16 @@ impl Tailnet {
         let _changing = self.inner.challenges.provider.lock().await;
         let records: Vec<TxtRecord> = {
             let mut state = self.inner.challenges.state();
-            let given_up = std::mem::take(&mut state.given_up);
+            let state = &mut *state;
             let published = state.values.drain().map(|(_, published)| published.record);
-            published.chain(given_up).collect()
+            let mut records: Vec<TxtRecord> = published.chain(state.given_up.drain(..)).collect();
+            // Last, because these were taken back once already.
+            for (_, uncertain) in state.uncertain.drain() {
+                if !records.contains(&uncertain.record) {
+                    records.push(uncertain.record);
+                }
+            }
+            records
         };
         for record in records {
             self.remove_record(&record).await;
@@ -1425,6 +1481,48 @@ mod tests {
         assert_eq!(zone.values_at(&own), [value('c')]);
         zone.losing_answers.store(false, Ordering::Relaxed);
         publish(&net, 2, &own, &value('d')).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_that_may_have_been_written_is_removed_again_and_forgotten() {
+        let Setup { net, zone } = mirrored().await;
+        join(&net, 1, "laptop").await;
+        let own = challenge("laptop");
+        let at_own = |letter| TxtRecord {
+            zone: ZONE.into(),
+            name: own.clone(),
+            value: value(letter),
+            ttl: CHALLENGE_TTL,
+        };
+        zone.losing_answers.store(true, Ordering::Relaxed);
+        for letter in ['a', 'b', 'c', 'd'] {
+            let failed = publish(&net, 1, &own, &value(letter)).await;
+            assert!(
+                matches!(failed, Err(ChallengeError::Provider(_))),
+                "{failed:?}"
+            );
+        }
+        // They count as the node's, so that a node cannot make the server
+        // keep any number of them.
+        let refused = publish(&net, 1, &own, &value('e')).await;
+        assert!(
+            matches!(refused, Err(ChallengeError::TooMany)),
+            "{refused:?}"
+        );
+        // One of the updates arrives late, and is still cleaned up.
+        zone.records.lock().unwrap().push(at_own('b'));
+        zone.losing_answers.store(false, Ordering::Relaxed);
+        tokio::time::sleep(CHALLENGE_LIFETIME + Duration::from_secs(1)).await;
+        assert!(zone.values_at(&own).is_empty());
+        // From then on, what appears under the name is somebody else's.
+        zone.records.lock().unwrap().push(at_own('z'));
+        let refused = publish(&net, 1, &own, &value('f')).await;
+        assert!(
+            matches!(refused, Err(ChallengeError::NameInUse)),
+            "{refused:?}"
+        );
+        zone.records.lock().unwrap().clear();
+        publish(&net, 1, &own, &value('f')).await.unwrap();
     }
 
     #[tokio::test]

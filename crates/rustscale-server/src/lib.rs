@@ -177,16 +177,23 @@ pub fn check_config(config: &Config) -> anyhow::Result<()> {
     }
     // The server makes these two keys itself when they are missing.
     let path = &config.noise_private_key_path;
-    if path.exists() {
+    if is_there(path)? {
         ControlKey::load_or_create(path)
             .with_context(|| format!("loading Noise key {}", path.display()))?;
     }
     #[cfg(feature = "derp-server")]
-    if config.derp.server.enabled && config.derp.server.private_key_path.exists() {
+    if config.derp.server.enabled && is_there(&config.derp.server.private_key_path)? {
         derp::load_key(&config.derp.server)?;
     }
     config.read_extra_records()?;
     Ok(())
+}
+
+/// Whether there is a file at `path`. Not being allowed to look is an
+/// error, not a no.
+fn is_there(path: &std::path::Path) -> anyhow::Result<bool> {
+    path.try_exists()
+        .with_context(|| format!("looking for {}", path.display()))
 }
 
 /// Build the tailnet from config by instantiating the selected plugins,

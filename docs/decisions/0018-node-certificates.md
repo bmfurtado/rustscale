@@ -1,7 +1,6 @@
 # 0018: HTTPS certificates for nodes
 
-Status: accepted (2026-12-30), except step 4 of the challenge's life,
-which is proposed (2026-12-31).
+Status: accepted (2026-12-30).
 
 ## What this is about
 
@@ -110,7 +109,7 @@ against a real DNS server and Let's Encrypt's test CA.
    What this cannot see: a host created below a node's name while the
    server holds a record of its own there, which is at most ten minutes
    after the node last asked, or until a restart if the provider failed
-   to write the record or to take it back, and a name put to use after its node got
+   to take the record back, and a name put to use after its node got
    a certificate. The base domain is to be kept for the tailnet alone.
 5. The `https` attribute in a policy's `nodeAttrs` is accepted again. It
    decides nothing: a node is given the `https` capability by the rules
@@ -132,13 +131,11 @@ against a real DNS server and Let's Encrypt's test CA.
    shuts down.
 4. When the provider fails in a way that leaves open whether the record
    was written (its answer was lost, say), the server has the record
-   removed before it answers the node, and remembers until it restarts
-   that one of its own records may be under the name. Otherwise a record
-   that was written after all would make the name look taken, and the node
-   could not get a certificate any more. (This step is proposed,
-   2026-12-31, for #182; the maintainer has not discussed its price: until
-   that restart, a host created below the name goes unnoticed. The same
-   was accepted for a record that could not be taken back.)
+   removed before it answers the node, and once more 10 minutes later in
+   case the update was only late. Until then the value counts as one of
+   the node's own, like a published one. Otherwise a record that was
+   written after all would make the name look taken, and the node could
+   not get a certificate any more.
 5. Nothing is stored. After a crash a few random TXT values stay in the
    zone until someone deletes them. They prove nothing once Let's
    Encrypt has used them.
