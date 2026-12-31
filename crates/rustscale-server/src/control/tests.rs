@@ -446,7 +446,7 @@ async fn register_over_noise_with_preauth_key() {
     let res = client.register(1, "Laptop One", Some(&key)).await;
     assert_eq!(res["MachineAuthorized"], true, "{res}");
     assert_eq!(res["User"]["DisplayName"], "alice");
-    assert_eq!(res["Login"]["LoginName"], "alice");
+    assert_eq!(res["Login"]["LoginName"], "alice@local");
     assert!(res.get("Error").is_none());
 
     let nodes = server
@@ -586,7 +586,7 @@ async fn map_stream_sends_self_then_peer_updates() {
     assert_eq!(zones["0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"], json!([]));
     // A map says the node asking for it is connected.
     assert_eq!(first["Node"]["Online"], true);
-    assert_eq!(first["UserProfiles"][0]["LoginName"], "alice");
+    assert_eq!(first["UserProfiles"][0]["LoginName"], "alice@local");
     // Without a policy every address may reach every address and port.
     assert_eq!(
         first["PacketFilter"],
@@ -1056,7 +1056,7 @@ async fn a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_fi
     assert_eq!(
         logins,
         [
-            (on_laptop["Node"]["User"].as_u64().unwrap(), "alice"),
+            (on_laptop["Node"]["User"].as_u64().unwrap(), "alice@local"),
             (tagged_devices, "tagged-devices")
         ]
     );
@@ -1592,7 +1592,7 @@ async fn a_login_whose_address_is_a_local_users_name_is_not_shown_under_it() {
         .await;
     let mut a = server.connect(1).await;
     let res = a.register(1, "a", Some(&key)).await;
-    assert_eq!(res["Login"]["LoginName"], "alice@example.com");
+    assert_eq!(res["Login"]["LoginName"], "alice@example.com@local");
 
     // Someone logs in whose provider gives them that address.
     let mut b = server.connect(2).await;
@@ -1616,7 +1616,10 @@ async fn a_login_whose_address_is_a_local_users_name_is_not_shown_under_it() {
         .map(|p| p["LoginName"].as_str().unwrap())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["alice@example.com", "https://idp.example#alice"]);
+    assert_eq!(
+        names,
+        ["alice@example.com@local", "https://idp.example#alice"]
+    );
 }
 
 #[tokio::test]
@@ -1752,7 +1755,7 @@ async fn a_node_whose_key_expires_while_it_is_away_is_shown_expired_to_its_peer(
 #[test]
 fn a_provider_users_chosen_name_is_never_their_login_name() {
     let local = rustscale_types::User::local(rustscale_types::UserId(1), "alice");
-    assert_eq!(local.login_name(&[]), "alice");
+    assert_eq!(local.login_name(&[]), "alice@local");
 
     let mut posing = local.clone();
     posing.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-9");

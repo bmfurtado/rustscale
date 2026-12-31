@@ -74,7 +74,7 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
         .arg(web_dir().join("e2e/console.mjs"))
         .env("CONSOLE_URL", &base)
         .env("CONSOLE_LINK", &link)
-        .env("CONSOLE_LOGIN", "erin")
+        .env("CONSOLE_LOGIN", "erin@local")
         .env("CONSOLE_ROLE", "Network admin");
     let out = script.output().expect("running node");
     let said = format!(
