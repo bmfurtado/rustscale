@@ -1,6 +1,7 @@
 # 0018: HTTPS certificates for nodes
 
-Status: accepted (2026-12-30).
+Status: accepted (2026-12-30), except step 4 of the challenge's life,
+which is proposed (2026-12-31).
 
 ## What this is about
 
@@ -134,7 +135,10 @@ against a real DNS server and Let's Encrypt's test CA.
    removed before it answers the node, and remembers until it restarts
    that one of its own records may be under the name. Otherwise a record
    that was written after all would make the name look taken, and the node
-   could not get a certificate any more.
+   could not get a certificate any more. (This step is proposed,
+   2026-12-31, for #182; the maintainer has not discussed its price: until
+   that restart, a host created below the name goes unnoticed. The same
+   was accepted for a record that could not be taken back.)
 5. Nothing is stored. After a crash a few random TXT values stay in the
    zone until someone deletes them. They prove nothing once Let's
    Encrypt has used them.
