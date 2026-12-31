@@ -3040,6 +3040,7 @@ mod tests {
             },
             key_expiry: None,
             role: None,
+            email_unknown: false,
         };
         let login = rustscale_core::Approval::Login(identity);
         let tailnet = &state.tailnet;

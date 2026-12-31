@@ -157,4 +157,6 @@ missing; CI sets `RUSTSCALE_REQUIRE_CONSOLE`, which makes that a
 failure.
 
 Integration tests are `#[ignore]`d so `cargo test` stays fast and
-Docker-free; CI runs them with `--ignored`.
+Docker-free; CI runs them with `--ignored`. Where Docker is not
+reachable they are skipped with a message, which cargo reports as passed;
+CI sets `RUSTSCALE_REQUIRE_DOCKER`, which makes that a failure.

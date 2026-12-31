@@ -141,6 +141,10 @@ pub struct Identity {
     /// roles. `None` leaves the user's role as it is: `member` for a
     /// user seen for the first time.
     pub role: Option<Role>,
+    /// `profile` has no email because the provider could not be asked,
+    /// not because the user has none. The core refuses such a login of
+    /// a user it knows an email of, rather than forget the email.
+    pub email_unknown: bool,
 }
 
 /// Where to send the user's browser to log in.

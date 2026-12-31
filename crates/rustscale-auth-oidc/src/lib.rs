@@ -27,7 +27,7 @@ use openidconnect::{
     AuthorizationCode, Client, ClientId, ClientSecret, CsrfToken, EmptyExtraTokenFields,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields, IssuerUrl, Nonce,
     OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
-    StandardErrorResponse, StandardTokenResponse, UserInfoClaims,
+    StandardErrorResponse, StandardTokenResponse, UserInfoClaims, UserInfoError,
 };
 use rustscale_plugin_api::{
     Ctx, Identity, InteractiveAuth, LoginCallback, LoginOutcome, LoginPurpose, LoginStart,
@@ -87,7 +87,8 @@ pub struct OidcConfig {
     /// Which groups give which role. If not empty, every login sets the
     /// user's role: the first role here, Owner first as in `Role::ALL`,
     /// that has one of the user's groups, and `member` for a user in
-    /// none of them. If empty, logins leave roles alone.
+    /// none of them. If empty, logins leave roles alone. A login is
+    /// refused while the provider cannot say which groups the user has.
     pub role_groups: BTreeMap<rustscale_types::Role, Vec<String>>,
     /// Treat an email as present only if the provider says it is
     /// verified. Turn off only for providers that do not send
@@ -165,6 +166,17 @@ struct Provider {
 const FRESH_LOGIN: [(&str, &str); 2] = [("prompt", "login"), ("max_age", "0")];
 /// How far a provider's clock may be behind this server's.
 const CLOCK_LEEWAY: Duration = Duration::from_secs(60);
+
+/// What a verified login says about the user.
+struct Verified {
+    claims: Claims,
+    token_expiry: SystemTime,
+    /// When the user signed in, if the provider says.
+    signed_in: Option<SystemTime>,
+    /// The userinfo endpoint was asked and gave no answer, so what is
+    /// missing from `claims` may only be unknown.
+    userinfo_failed: bool,
+}
 
 /// A login the browser has been sent to the provider for.
 struct InProgress {
@@ -297,11 +309,7 @@ impl OidcLogin {
     }
 
     /// Exchange the code and return the verified claims of the user.
-    async fn verified_claims(
-        &self,
-        code: String,
-        login: &InProgress,
-    ) -> Result<(Claims, SystemTime, Option<SystemTime>), String> {
+    async fn verified_claims(&self, code: String, login: &InProgress) -> Result<Verified, String> {
         let provider = self.provider.read().await.clone();
         let verifier = PkceCodeVerifier::new(login.pkce_verifier.secret().clone());
         let tokens = provider
@@ -338,7 +346,10 @@ impl OidcLogin {
 
         // The userinfo endpoint may know more (groups, a verified email).
         // Its answer is used only if it is about the same subject, which
-        // the library checks; without it the ID token's claims stand.
+        // the library checks. An answer about somebody else says nothing
+        // about this user, and the ID token's claims stand. No answer at
+        // all leaves open what the ID token does not say.
+        let mut userinfo_failed = false;
         if let Ok(request) = provider.client.user_info(
             tokens.access_token().to_owned(),
             Some(token_claims.subject().clone()),
@@ -347,12 +358,21 @@ impl OidcLogin {
                 request.request_async(&self.http).await;
             match userinfo {
                 Ok(info) => claims.merge_userinfo(&info),
+                Err(UserInfoError::ClaimsVerification(e)) => {
+                    tracing::warn!(error = %e, "userinfo answer not used; using ID token claims only");
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "userinfo request failed; using ID token claims only");
+                    tracing::warn!(error = %describe(&e), "userinfo request failed");
+                    userinfo_failed = true;
                 }
             }
         }
-        Ok((claims, expiry, signed_in))
+        Ok(Verified {
+            claims,
+            token_expiry: expiry,
+            signed_in,
+            userinfo_failed,
+        })
     }
 }
 
@@ -487,7 +507,12 @@ impl InteractiveAuth for OidcLogin {
             return denied("The identity provider sent no authorization code.");
         };
 
-        let (claims, token_expiry, signed_in) = match self.verified_claims(code, &login).await {
+        let Verified {
+            claims,
+            token_expiry,
+            signed_in,
+            userinfo_failed,
+        } = match self.verified_claims(code, &login).await {
             Ok(verified) => verified,
             Err(reason) => {
                 tracing::warn!(registration = ?login.registration, %reason, "OIDC login failed");
@@ -515,6 +540,18 @@ impl InteractiveAuth for OidcLogin {
                 "The identity provider did not show that you signed in again. Start again from your device, or ask an administrator to approve the connection.",
             );
         }
+        if userinfo_failed && let Some(missing) = claims.undecided(&self.config) {
+            tracing::warn!(
+                registration = ?login.registration,
+                subject = %claims.subject,
+                missing,
+                "OIDC login refused: the ID token does not say what the configuration decides on, \
+                 and the userinfo request failed"
+            );
+            return denied(
+                "The identity provider did not answer when asked about your account. Try again in a few minutes.",
+            );
+        }
         if let Err(reason) = claims.check_allowed(&self.config) {
             tracing::info!(
                 registration = ?login.registration,
@@ -528,6 +565,7 @@ impl InteractiveAuth for OidcLogin {
             registration: login.registration,
             identity: Identity {
                 role: claims.role(&self.config),
+                email_unknown: userinfo_failed && claims.usable_email(&self.config).is_none(),
                 profile: claims.into_profile(&self.config),
                 key_expiry: self.config.use_expiry_from_token.then_some(token_expiry),
             },

@@ -20,6 +20,8 @@
 //! - `RUSTSCALE_PEBBLE_IMAGE`: the Pebble image, Let's Encrypt's test
 //!   certificate authority.
 //! - `RUSTSCALE_NGINX_IMAGE`: the nginx image for the proxy in front of it.
+//! - `RUSTSCALE_REQUIRE_DOCKER`: when set, tests that need Docker fail
+//!   rather than skip where it is not reachable.
 //! - `RUSTSCALE_SHOW_NETMAP_DIFFERENCES`: when set, the netmap comparison
 //!   in `rustscale-server` prints every difference it finds.
 
@@ -45,7 +47,7 @@ pub use browser::{Browser, Page};
 pub use certs::{IssuedCert, TestCa};
 pub use derp::{DerpMapServer, DerpRelay, EmbeddedRelay};
 pub use dex::Dex;
-pub use docker::{Container, Network, docker_available, unique_name};
+pub use docker::{Container, Network, docker_missing, unique_name};
 pub use headscale::{Headscale, HeadscaleSetup};
 pub use kind::KindCluster;
 pub use logsink::LogSink;
@@ -57,14 +59,18 @@ pub use tailscale::{
 };
 pub use terraform::provider_acceptance_tests;
 
-/// Skip a test with a message when Docker is not reachable. Integration tests
-/// are `#[ignore]`d by default and run explicitly in CI, but this keeps a
-/// local `--ignored` run from failing confusingly.
+/// Skip a test with a message when Docker is not reachable, or fail it
+/// where `RUSTSCALE_REQUIRE_DOCKER` is set, as it is in CI: a skipped test
+/// counts as passed. Integration tests are `#[ignore]`d by default; the skip
+/// keeps a local `--ignored` run from failing confusingly.
 #[macro_export]
 macro_rules! require_docker {
     () => {
-        if !$crate::docker_available() {
-            eprintln!("skipping: docker is not available");
+        if let Some(why) = $crate::docker_missing() {
+            if std::env::var_os("RUSTSCALE_REQUIRE_DOCKER").is_some() {
+                panic!("this test needs Docker: {why}");
+            }
+            eprintln!("skipping: {why}");
             return;
         }
     };
