@@ -56,13 +56,21 @@ by that key and checks it is on the machine the Noise session proved. A
 node key belongs to one node. It cannot be claimed for a node on another
 machine, or for another user's node on the same machine.
 
-A client may send an auth key along with its current node key. The
-official container and `tsnet` programs do so at every start, long after
-a single-use key is spent. If the key is not accepted (spent, expired,
-deleted, unknown, or its tags no longer allowed), the client reconnects as if
-it had sent none. This gives nothing a request without a key does not
-already give. It needs a node key that has not expired: a new or expired
-one takes a key that is accepted.
+As on Tailscale's own service, an auth key sent along with a node key
+that is still valid is ignored: it is not checked, not used up, and
+changes nothing about the device (decided 2026-12-31). The official
+container and `tsnet` programs send their auth key at every start, long
+after a single-use key is spent, and a restart must neither lock a
+device out nor undo the tags and expiry an administrator set.
+
+To apply a new auth key to a device that has joined, run
+`tailscale up --force-reauth`. The device then comes with a new node key,
+and the rules above decide which node it renews. A device whose node key
+has expired also needs an auth key that is accepted.
+
+Tailscale's documentation does not say this. Headscale's repository holds
+recordings of the service doing it
+(`hscontrol/servertest/testdata/steps/reauth-wake.hujson`).
 
 ### Storage
 

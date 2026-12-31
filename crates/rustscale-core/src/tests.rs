@@ -337,65 +337,59 @@ async fn known_machine_reattaches_without_credentials_but_others_cannot() {
     assert_eq!(nodes, vec![again]);
 }
 
-/// A device that sends its auth key at every start comes back under the
-/// node key it has once the key is no longer accepted, and as it was.
+/// A device that sends an auth key at every start comes back as it was
+/// under the node key it has, whatever that auth key is worth by now.
 #[tokio::test]
-async fn a_known_machine_comes_back_whatever_became_of_its_auth_key() {
+async fn a_known_machine_comes_back_whatever_auth_key_it_sends() {
     for store in both_stores() {
         let net = tailnet_with_single_use_key(store, None).await;
         let store = &net.plugins().store;
         net.set_policy("open").await.unwrap();
-        let first = authorized(net.register(input(1, 1, Some("k"))).await.unwrap());
-        // What an administrator changed since stays.
+        let alice = store.list_users().await.unwrap()[0].id;
+        let id = pending(net.register(input(1, 1, None)).await.unwrap());
+        let (node, _) = net
+            .complete_registration(&id, Approval::Admin(alice))
+            .await
+            .unwrap();
+        // What an administrator set stays.
         let expiry = SystemTime::now() + Duration::from_secs(3600);
-        net.set_node_expiry(first.id, Some(expiry)).await.unwrap();
-        let before = store.get_node(first.id).await.unwrap().unwrap();
+        net.set_node_expiry(node.id, Some(expiry)).await.unwrap();
+        let node = store.get_node(node.id).await.unwrap().unwrap();
 
-        // Spent, and unknown to every provider.
+        // A key that is still good, for other tags, is neither applied
+        // nor used up, and an unknown one is no reason to refuse.
         for key in ["k", "unknown"] {
             let again = authorized(net.register(input(1, 1, Some(key))).await.unwrap());
-            assert_eq!(again, before, "{key}");
+            assert_eq!(again, node, "{key}");
         }
-        assert_eq!(store.list_nodes().await.unwrap(), [before]);
+        assert!(!key_is_used(&net).await);
 
-        // Another machine, or a new node key, needs a credential that is
-        // accepted, and so does the device itself once its key expired.
+        // `--force-reauth` comes with a new node key, and applies it.
+        let again = authorized(net.register(input(1, 2, Some("k"))).await.unwrap());
+        assert_eq!(again.id, node.id);
+        assert_eq!(again.tags, BTreeSet::from(["tag:ci".to_owned()]));
+        assert!(key_is_used(&net).await);
+
+        // Spent, it still lets nobody down who is known by a node key.
+        let back = authorized(net.register(input(1, 2, Some("k"))).await.unwrap());
+        assert_eq!(back, again);
+
+        // Another machine, a new node key, and the device itself once
+        // its node key expired need an auth key that is accepted.
         let spent = RegisterOutcome::Denied {
             reason: "already used".into(),
         };
-        for (machine, node_key) in [(2, 2), (1, 3)] {
+        for (machine, node_key) in [(2, 3), (1, 3)] {
             let outcome = net.register(input(machine, node_key, Some("k"))).await;
             assert_eq!(outcome.unwrap(), spent, "{machine} {node_key}");
         }
-        assert!(matches!(
-            net.register(input(2, 1, Some("k"))).await.unwrap(),
-            RegisterOutcome::Denied { .. }
-        ));
+        let outcome = net.register(input(2, 2, Some("k"))).await.unwrap();
+        assert!(matches!(outcome, RegisterOutcome::Denied { .. }));
         let now = SystemTime::now();
-        net.set_node_expiry(first.id, Some(now)).await.unwrap();
-        let outcome = net.register(input(1, 1, Some("k"))).await.unwrap();
+        net.set_node_expiry(node.id, Some(now)).await.unwrap();
+        let outcome = net.register(input(1, 2, Some("k"))).await.unwrap();
         assert_eq!(outcome, spent);
         assert_eq!(store.list_nodes().await.unwrap().len(), 1);
-    }
-}
-
-/// Coming back without its credential keeps nothing the provider wrote
-/// before the credential was refused.
-#[tokio::test]
-async fn a_machine_that_comes_back_does_not_use_up_a_refused_key() {
-    for store in both_stores() {
-        let net = tailnet_with_single_use_key(store, None).await;
-        let store = &net.plugins().store;
-        let alice = store.list_users().await.unwrap()[0].id;
-        let id = pending(net.register(input(1, 1, None)).await.unwrap());
-        let approval = Approval::Admin(alice);
-        let (node, _) = net.complete_registration(&id, approval).await.unwrap();
-        net.set_policy("closed").await.unwrap();
-
-        // The provider spends the key, and the policy refuses its tags.
-        let again = authorized(net.register(input(1, 1, Some("k"))).await.unwrap());
-        assert_eq!(again, node);
-        assert!(!key_is_used(&net).await);
     }
 }
 
@@ -1513,11 +1507,23 @@ fn named(machine: u8, hostname: &str) -> RegisterInput {
     }
 }
 
+/// [`named`] for a machine that is already registered and logs in again,
+/// which it does under a new node key.
+fn named_again(machine: u8, hostname: &str) -> RegisterInput {
+    RegisterInput {
+        node_key: NodeKey::from_bytes([machine + 100; 32]),
+        ..named(machine, hostname)
+    }
+}
+
 #[tokio::test]
 async fn nodes_sharing_a_hostname_get_distinct_names() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let register = async |machine: u8, hostname: &str| {
         authorized(net.register(named(machine, hostname)).await.unwrap())
+    };
+    let log_in_again = async |machine: u8, hostname: &str| {
+        authorized(net.register(named_again(machine, hostname)).await.unwrap())
     };
     let first = register(1, "laptop").await;
     let second = register(2, "Laptop").await;
@@ -1535,7 +1541,7 @@ async fn nodes_sharing_a_hostname_get_distinct_names() {
 
     // Logging in again does not move a node to another name, even though
     // `laptop` is taken by someone else.
-    assert_eq!(register(2, "laptop").await.given_name, "laptop-1");
+    assert_eq!(log_in_again(2, "laptop").await.given_name, "laptop-1");
 
     // A deleted node's name goes to the next node that asks for it.
     assert!(net.delete_node(second.id).await.unwrap());
@@ -1544,7 +1550,7 @@ async fn nodes_sharing_a_hostname_get_distinct_names() {
     assert_eq!(register(6, "laptop").await.given_name, "laptop");
 
     // Logging in under another hostname renames the node.
-    assert_eq!(register(3, "desktop").await.given_name, "desktop");
+    assert_eq!(log_in_again(3, "desktop").await.given_name, "desktop");
     assert_eq!(register(7, "laptop").await.given_name, "laptop-2");
 }
 
@@ -4906,7 +4912,7 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         assert!(!woken.has_changed().unwrap());
 
         // The name stays when the device is renamed, and when it
-        // registers again; only the hostname follows the device.
+        // logs in again; only the hostname follows the device.
         let hostinfo = serde_json::json!({"Hostname": "Work Laptop"});
         net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo), 0)
             .await
@@ -4916,7 +4922,7 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
             (reported.given_name.as_str(), reported.hostname.as_str()),
             ("db", "work-laptop")
         );
-        let again = authorized(net.register(named(1, "tablet")).await.unwrap());
+        let again = authorized(net.register(named_again(1, "tablet")).await.unwrap());
         assert_eq!(
             (again.id, again.given_name.as_str(), again.hostname.as_str()),
             (a.id, "db", "tablet")
@@ -5060,19 +5066,17 @@ async fn tags_an_administrator_set_last_until_the_next_login() {
     net.set_node_tags(a.id, web.clone()).await.unwrap();
 
     // The device coming back under the key it has is no login: it is
-    // the tagged node it was.
-    let back = authorized(net.register(input(1, 1, None)).await.unwrap());
-    assert_eq!((back.id, &back.tags), (a.id, &web));
-
-    // A login as a user makes it that user's node again, under the node
-    // key it has as much as under a new one.
-    for node_key in [1, 2] {
-        net.set_node_tags(a.id, web.clone()).await.unwrap();
-        let login = input(1, node_key, Some("good"));
-        let again = authorized(net.register(login).await.unwrap());
-        assert_eq!((again.id, again.user), (a.id, Some(user)));
-        assert!(again.tags.is_empty(), "{:?}", again.tags);
+    // the tagged node it was, whether or not it sends its auth key.
+    for key in [None, Some("good")] {
+        let back = authorized(net.register(input(1, 1, key)).await.unwrap());
+        assert_eq!((back.id, &back.tags), (a.id, &web), "{key:?}");
     }
+
+    // A login as a user makes it that user's node again.
+    let login = input(1, 2, Some("good"));
+    let again = authorized(net.register(login).await.unwrap());
+    assert_eq!((again.id, again.user), (a.id, Some(user)));
+    assert!(again.tags.is_empty(), "{:?}", again.tags);
 }
 
 #[tokio::test]
