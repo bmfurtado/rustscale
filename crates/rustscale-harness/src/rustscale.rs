@@ -98,6 +98,7 @@ impl RustscaleProcess {
             );
             ca_file = Some(path("ca.pem"));
         }
+        let extra_config = without_client_version_lookup(extra_config);
         std::fs::write(
             &config_path,
             format!(
@@ -391,4 +392,56 @@ pub fn http_get(port: u16, path: &str) -> anyhow::Result<(u16, String)> {
         .and_then(|code| code.parse().ok())
         .with_context(|| format!("no status code in {head:?}"))?;
     Ok((status, body.to_owned()))
+}
+
+/// `extra_config` with `[auto_update] check_client_versions = false`, unless
+/// it sets that key itself: no test server asks Tailscale which clients are
+/// newest, and only a test that says where to ask has its server ask at all.
+fn without_client_version_lookup(extra_config: &str) -> String {
+    const OFF: &str = "check_client_versions = false";
+    if extra_config.contains("check_client_versions") {
+        return extra_config.to_owned();
+    }
+    if !extra_config.lines().any(|l| l.trim() == "[auto_update]") {
+        return format!("{extra_config}\n[auto_update]\n{OFF}\n");
+    }
+    // The key goes into the table the test wrote: a second table of the
+    // same name is not valid TOML.
+    extra_config
+        .lines()
+        .map(|line| match line.trim() == "[auto_update]" {
+            true => format!("{line}\n{OFF}\n"),
+            false => format!("{line}\n"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod client_version_lookup_tests {
+    use super::without_client_version_lookup as off;
+
+    #[test]
+    fn a_test_server_asks_for_newer_clients_only_when_its_config_says_so() {
+        let lookup = |config: &str| {
+            let table: toml::Table = off(config).parse().expect("valid TOML");
+            table["auto_update"]["check_client_versions"].as_bool()
+        };
+        assert_eq!(lookup(""), Some(false));
+        assert_eq!(lookup("[derp]\nregion_id = 900"), Some(false));
+        // A table written for another setting keeps it and gains the key.
+        let other = "[auto_update]\nenabled = true\n[derp]\nregion_id = 900";
+        assert_eq!(lookup(other), Some(false));
+        let table: toml::Table = off(other).parse().unwrap();
+        assert_eq!(table["auto_update"]["enabled"].as_bool(), Some(true));
+        assert_eq!(table["derp"]["region_id"].as_integer(), Some(900));
+        // Only naming the key leaves the choice to the test.
+        assert_eq!(
+            lookup("[auto_update]\ncheck_client_versions = true"),
+            Some(true)
+        );
+        assert_eq!(
+            lookup("[auto_update]\ncheck_client_versions = false"),
+            Some(false)
+        );
+    }
 }

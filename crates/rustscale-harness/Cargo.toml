@@ -17,5 +17,9 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 serde_json.workspace = true
 tempfile = "3"
 
+[dev-dependencies]
+# Reads back the configuration the harness writes for a test server.
+toml.workspace = true
+
 [lints]
 workspace = true

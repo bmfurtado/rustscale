@@ -504,12 +504,51 @@ pub struct Logtail {
     pub enabled: bool,
 }
 
-/// Whether clients update themselves, where their user has not chosen.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// Client updates: whether clients update themselves where their user
+/// has not chosen, and whether the server learns which client is newest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoUpdate {
     #[serde(default)]
     pub enabled: bool,
+    /// Whether the server reads the list of newest Tailscale clients, to
+    /// tell which devices could be updated. Off, the server never calls
+    /// `client_versions_url` and no device is shown as out of date.
+    #[serde(default = "default_true")]
+    pub check_client_versions: bool,
+    /// Where that list is read: Tailscale's package server, or a copy
+    /// of its list kept elsewhere.
+    #[serde(default = "default_client_versions_url")]
+    pub client_versions_url: String,
+}
+
+/// Tailscale's list of its newest stable clients. Written here too, so
+/// that the configuration reads the same in a build that cannot fetch.
+pub const DEFAULT_CLIENT_VERSIONS_URL: &str = "https://pkgs.tailscale.com/stable/?mode=json";
+
+fn default_client_versions_url() -> String {
+    DEFAULT_CLIENT_VERSIONS_URL.to_owned()
+}
+
+impl Default for AutoUpdate {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            check_client_versions: true,
+            client_versions_url: default_client_versions_url(),
+        }
+    }
+}
+
+impl AutoUpdate {
+    fn validate(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "client-versions")]
+        if self.check_client_versions {
+            crate::client_versions::check_url(&self.client_versions_url)
+                .context("auto_update.client_versions_url")?;
+        }
+        Ok(())
+    }
 }
 
 /// Taildrop: nodes send files to the other nodes of their user.
@@ -1120,6 +1159,7 @@ impl Config {
         config.prefixes.validate()?;
         config.dns.validate(&config.server_url)?;
         config.derp.validate(&config.server_url)?;
+        config.auto_update.validate()?;
         anyhow::ensure!(
             config.tls_cert_path.is_some() == config.tls_key_path.is_some(),
             "tls_cert_path and tls_key_path must be set together"
@@ -1508,6 +1548,22 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.auto_update.enabled);
+        // The newest clients are looked up unless the config says not to.
+        assert!(cfg.auto_update.check_client_versions);
+        assert_eq!(
+            cfg.auto_update.client_versions_url,
+            "https://pkgs.tailscale.com/stable/?mode=json"
+        );
+        let cfg = Config::from_toml(
+            "server_url = \"https://ts.example.com\"\n[auto_update]\n\
+             check_client_versions = false\nclient_versions_url = \"http://127.0.0.1:9/list\"",
+        )
+        .unwrap();
+        assert!(!cfg.auto_update.check_client_versions);
+        assert_eq!(
+            cfg.auto_update.client_versions_url,
+            "http://127.0.0.1:9/list"
+        );
     }
 
     #[test]

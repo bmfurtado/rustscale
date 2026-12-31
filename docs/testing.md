@@ -87,7 +87,10 @@ that is not rustscale's (`DerpRelay`, the embedded relay of a Headscale
 container that no client registers with) stands in for other people's
 relays. Tests never use Tailscale's public relays or fetch their list:
 test configs set `[derp] urls = []`, and fetching is tested against a
-map the test serves itself (`DerpRelay::serve_map`). Relays in tests
+map the test serves itself (`DerpRelay::serve_map`). The same holds for
+Tailscale's list of its newest clients: the harness turns
+`auto_update.check_client_versions` off, and the test of it reads a
+list it serves itself. Relays in tests
 speak plain HTTP, which clients accept with `TS_DEBUG_USE_DERP_HTTP`;
 `clients_use_the_embedded_relay_over_the_servers_own_tls` runs clients
 without it against a server that serves HTTPS itself.

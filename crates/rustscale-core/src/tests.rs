@@ -5263,6 +5263,72 @@ async fn a_node_is_asked_once_however_many_ask_at_the_same_time() {
     );
 }
 
+#[tokio::test]
+async fn a_newer_client_is_known_only_for_devices_the_list_covers() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let register = async |n: u8, hostinfo: serde_json::Value| {
+        let mut input = input(n, n, Some("good"));
+        input.hostinfo = Some(hostinfo);
+        authorized(net.register(input).await.unwrap())
+    };
+    let json = |os: &str, version: &str| serde_json::json!({"OS": os, "IPNVersion": version});
+    let old_linux = register(1, json("linux", "1.90.4-t1a2b3c")).await;
+    let current_linux = register(2, json("linux", "1.92.3-t1a2b3c")).await;
+    let ahead_linux = register(3, json("linux", "1.93.12-pre")).await;
+    let windows = register(4, json("windows", "1.92.1")).await;
+    let mac = register(5, json("macOS", "1.92.1")).await;
+    let phone = register(6, json("iOS", "1.2.3")).await;
+    let synology = register(
+        7,
+        serde_json::json!({"OS": "linux", "Distro": "synology", "IPNVersion": "1.80.0"}),
+    )
+    .await;
+    let silent = register(8, serde_json::json!({"OS": "linux"})).await;
+    let forged = register(9, json("linux", "1.0\u{1b}[2K")).await;
+    let all = [
+        &old_linux,
+        &current_linux,
+        &ahead_linux,
+        &windows,
+        &mac,
+        &phone,
+        &synology,
+        &silent,
+        &forged,
+    ];
+
+    // Until the tailnet is told which clients are newest, none is known
+    // to be out of date.
+    assert!(all.iter().all(|node| !net.update_available(node)));
+
+    net.set_newest_clients(NewestClients {
+        tarballs: "1.92.3".to_owned(),
+        msis: "1.92.2".to_owned(),
+        mac_zips: "1.92.1".to_owned(),
+        ..NewestClients::default()
+    });
+    let out_of_date: Vec<_> = all
+        .iter()
+        .filter(|node| net.update_available(node))
+        .collect();
+    // Linux behind the tarball, Windows behind its installer. Not: a
+    // client at or ahead of the newest, a phone, a kind of device the
+    // list names no client for, a device that reports no version or
+    // something that is not one.
+    assert_eq!(
+        out_of_date.iter().map(|node| node.id).collect::<Vec<_>>(),
+        [old_linux.id, windows.id]
+    );
+
+    // A later list replaces the earlier one.
+    net.set_newest_clients(NewestClients {
+        spks: "1.92.0".to_owned(),
+        ..NewestClients::default()
+    });
+    assert!(net.update_available(&synology));
+    assert!(!net.update_available(&old_linux));
+}
+
 /// A policy engine that takes one relay region out of the configured
 /// ones.
 #[derive(Debug)]
