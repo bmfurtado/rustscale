@@ -82,7 +82,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   the point above: JSON parsers keep the last one and say nothing, so
   access could stay open that the author closed. What Tailscale does
   with such a file is not documented. A stored policy with one keeps
-  loading with the last one counting, and a warning.
+  loading with the meaning it had, and a warning: the last one counts,
+  or for a route in two spellings the one that sorts last as text.
 - **Node attributes go to the client as written, except those that
   cannot work here.** (Accepted by the maintainer, 2026-12-30.) An
   attribute in `nodeAttrs` is a name the client interprets, such as

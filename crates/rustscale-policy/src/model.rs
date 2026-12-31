@@ -1013,6 +1013,8 @@ fn parse_auto_approvers(
                         )?;
                     }
                     // `fd00::/8` and `fd00:0::/8` are one prefix.
+                    // The object is walked in sorted order, so in a stored
+                    // policy the spelling that sorts last counts.
                     if let Some(earlier) = written.insert(net.trunc(), route) {
                         refuse(
                             tolerated,
