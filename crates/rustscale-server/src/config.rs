@@ -609,6 +609,122 @@ pub struct Dns {
     /// Used instead of `extra_records`, not together with it.
     #[serde(default)]
     pub extra_records_path: Option<PathBuf>,
+    /// HTTPS certificates for nodes (`tailscale cert`).
+    #[serde(default)]
+    pub certificates: Certificates,
+}
+
+/// Lets nodes get certificates for their names from Let's Encrypt. A
+/// node does that itself; the server publishes the DNS record that
+/// proves the node holds its name. See
+/// `docs/decisions/0018-node-certificates.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Certificates {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The public DNS zone the records are written into, when the base
+    /// domain is not a zone of its own but lies inside one. Left out,
+    /// the base domain.
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// How long a node waits for its record to show on every nameserver
+    /// of the zone. `0s` answers as soon as the provider took the record.
+    #[serde(default = "default_propagation_timeout", deserialize_with = "duration")]
+    pub propagation_timeout: Duration,
+    /// The resolvers the zone's nameservers are found through: IP
+    /// addresses, with a port unless it is 53. Left out, the ones of the
+    /// machine the server runs on.
+    #[serde(default)]
+    pub resolvers: Vec<String>,
+    /// Who writes the records.
+    #[serde(default)]
+    pub provider: Option<DnsProviderConfig>,
+}
+
+impl Default for Certificates {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            zone: None,
+            propagation_timeout: default_propagation_timeout(),
+            resolvers: Vec::new(),
+            provider: None,
+        }
+    }
+}
+
+fn default_propagation_timeout() -> Duration {
+    Duration::from_secs(120)
+}
+
+/// A DNS provider, chosen by `name`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "name", rename_all = "lowercase", deny_unknown_fields)]
+pub enum DnsProviderConfig {
+    /// Dynamic updates (RFC 2136) signed with a TSIG key.
+    Rfc2136 {
+        /// The zone's primary nameserver: a host name or an address,
+        /// with a port unless it is 53.
+        server: String,
+        /// The key's name, as the nameserver knows it.
+        key_name: String,
+        /// `hmac-sha256`, `hmac-sha384` or `hmac-sha512`.
+        #[serde(default = "default_key_algorithm")]
+        key_algorithm: String,
+        /// A file holding the key in base64, as in the nameserver's
+        /// own configuration.
+        key_path: PathBuf,
+    },
+}
+
+fn default_key_algorithm() -> String {
+    "hmac-sha256".to_owned()
+}
+
+impl Certificates {
+    /// The zone records are written into, given the base domain.
+    pub fn zone<'a>(&'a self, base_domain: &'a str) -> &'a str {
+        self.zone.as_deref().unwrap_or(base_domain)
+    }
+
+    fn validate(&self, magic_dns: bool, base_domain: &str) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            magic_dns,
+            "dns.certificates is enabled but dns.magic_dns is off: a certificate is for a \
+             node's MagicDNS name"
+        );
+        anyhow::ensure!(
+            self.provider.is_some(),
+            "dns.certificates is enabled without a [dns.certificates.provider]: the server \
+             needs one to publish the DNS records that prove a node holds its name"
+        );
+        let zone = self.zone(base_domain);
+        anyhow::ensure!(
+            is_domain(zone),
+            "dns.certificates.zone = {zone:?} is not a domain name: {DOMAIN_RULES}"
+        );
+        let inside = base_domain
+            .strip_suffix(zone)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+        anyhow::ensure!(
+            inside,
+            "dns.certificates.zone = {zone:?} does not contain dns.base_domain = \
+             {base_domain:?}: records for node names could not be written into it"
+        );
+        for resolver in &self.resolvers {
+            let ok = resolver.parse::<IpAddr>().is_ok() || resolver.parse::<SocketAddr>().is_ok();
+            anyhow::ensure!(
+                ok,
+                "dns.certificates.resolvers has {resolver:?}, which is not an IP address \
+                 with an optional port"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Resolvers clients are told to use: IP addresses for plain DNS, or
@@ -644,6 +760,7 @@ impl Default for Dns {
             search_domains: Vec::new(),
             extra_records: Vec::new(),
             extra_records_path: None,
+            certificates: Certificates::default(),
         }
     }
 }
@@ -755,6 +872,7 @@ impl Dns {
              characters"
         );
         self.settings()?;
+        self.certificates.validate(self.magic_dns, domain)?;
         if !self.magic_dns {
             return Ok(());
         }
@@ -1638,6 +1756,96 @@ mod tests {
                 override_local_dns: true,
                 ..DnsSettings::default()
             }
+        );
+    }
+
+    #[test]
+    fn certificates_need_magic_dns_a_provider_and_a_zone_holding_the_base_domain() {
+        const PROVIDER: &str = "[dns.certificates.provider]\nname = \"rfc2136\"\n\
+             server = \"ns1.example.com\"\nkey_name = \"rustscale\"\n\
+             key_path = \"/etc/rustscale/tsig.key\"\n";
+        let parse = |dns: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://rs.example.com\"\n[dns]\n{dns}"
+            ))
+        };
+        // Off unless asked for, and then nothing else is looked at.
+        let config = parse("").unwrap();
+        assert!(!config.dns.certificates.enabled);
+        assert_eq!(
+            config.dns.certificates.propagation_timeout,
+            Duration::from_secs(120)
+        );
+        parse("magic_dns = false\n[dns.certificates]\nzone = \"elsewhere.example\"").unwrap();
+
+        // Left out, the zone is the base domain and the key is SHA-256.
+        let config = parse(&format!(
+            "base_domain = \"ts.example.com\"\n[dns.certificates]\nenabled = true\n{PROVIDER}"
+        ))
+        .unwrap();
+        let certificates = &config.dns.certificates;
+        assert_eq!(certificates.zone(&config.dns.base_domain), "ts.example.com");
+        assert_eq!(
+            certificates.provider,
+            Some(DnsProviderConfig::Rfc2136 {
+                server: "ns1.example.com".into(),
+                key_name: "rustscale".into(),
+                key_algorithm: "hmac-sha256".into(),
+                key_path: "/etc/rustscale/tsig.key".into(),
+            })
+        );
+        // A zone the base domain lies in, and other settings.
+        let config = parse(&format!(
+            "base_domain = \"ts.example.com\"\n[dns.certificates]\nenabled = true\n\
+             zone = \"example.com\"\npropagation_timeout = \"0s\"\n\
+             resolvers = [\"9.9.9.9\", \"[2620:fe::fe]:5353\", \"10.0.0.53:5353\"]\n{PROVIDER}"
+        ))
+        .unwrap();
+        let certificates = &config.dns.certificates;
+        assert_eq!(certificates.zone(&config.dns.base_domain), "example.com");
+        assert_eq!(certificates.propagation_timeout, Duration::ZERO);
+
+        let refused = |dns: &str, why: &str| {
+            let err = parse(dns).unwrap_err().to_string();
+            assert!(err.contains(why), "{dns}: {err}");
+        };
+        refused(
+            &format!("magic_dns = false\n[dns.certificates]\nenabled = true\n{PROVIDER}"),
+            "dns.magic_dns is off",
+        );
+        refused(
+            "[dns.certificates]\nenabled = true",
+            "without a [dns.certificates.provider]",
+        );
+        // A zone that only ends like the base domain does not hold it.
+        for zone in ["other.example", "s.example.com", "a.ts.example.com"] {
+            refused(
+                &format!(
+                    "base_domain = \"ts.example.com\"\n[dns.certificates]\nenabled = true\n\
+                     zone = \"{zone}\"\n{PROVIDER}"
+                ),
+                "does not contain dns.base_domain",
+            );
+        }
+        refused(
+            &format!("[dns.certificates]\nenabled = true\nzone = \"Example.com.\"\n{PROVIDER}"),
+            "is not a domain name",
+        );
+        refused(
+            &format!(
+                "[dns.certificates]\nenabled = true\nresolvers = [\"dns.example.com\"]\n{PROVIDER}"
+            ),
+            "not an IP address",
+        );
+        // Only providers this build has, and only their own settings.
+        refused(
+            "[dns.certificates]\nenabled = true\n[dns.certificates.provider]\n\
+             name = \"cloudflare\"\napi_token = \"t\"",
+            "unknown variant",
+        );
+        refused(
+            &format!("[dns.certificates]\nenabled = true\n{PROVIDER}key = \"c2VjcmV0\""),
+            "unknown field",
         );
     }
 

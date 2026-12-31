@@ -80,6 +80,22 @@ pub struct Login {
     pub display_name: String,
 }
 
+/// `tailcfg.SetDNSRequest`: a node asks for a DNS record to be published,
+/// to prove to a certificate authority that it holds its name.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct SetDnsRequest {
+    pub version: u32,
+    pub node_key: String,
+    /// The record's name: `_acme-challenge.` and one of the names in
+    /// `DnsConfig::cert_domains`.
+    pub name: String,
+    /// The record's type, `TXT`.
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct MapRequest {
@@ -379,6 +395,10 @@ pub struct DnsConfig {
     /// Records the client answers itself.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_records: Vec<DnsRecord>,
+    /// The names the node may get a certificate for, without trailing
+    /// dots; see `SetDnsRequest`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cert_domains: Vec<String>,
     /// Suffixes of names an exit node refuses to look up for others.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exit_node_filtered_set: Vec<String>,

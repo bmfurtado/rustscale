@@ -4887,6 +4887,7 @@ impl PolicyEngine for Attributor {
     ) -> PluginResult<BTreeMap<NodeId, BTreeSet<String>>> {
         let attributes: BTreeSet<String> = [
             "drive:share",
+            "https",
             "https://tailscale.com/cap/file-sharing",
             "https://tailscale.com/cap/is-admin",
         ]
@@ -4917,9 +4918,12 @@ async fn no_policy_engine_can_give_a_node_the_servers_own_capabilities() {
     let tagged = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
 
     // The attribute arrives; file sharing, which the core keeps from a
-    // tagged node, and the administrator capability do not.
+    // tagged node, and the administrator capability do not. Nor does
+    // `https` on a server where no node can get a certificate.
     let map = net.netmap(tagged.id).await.unwrap().unwrap();
     assert!(map.capabilities.contains_key("drive:share"));
+    assert!(!map.capabilities.contains_key(crate::netmap::CAP_HTTPS));
+    assert!(map.dns.cert_domains.is_empty());
     assert!(
         !map.capabilities
             .contains_key(crate::netmap::CAP_FILE_SHARING)

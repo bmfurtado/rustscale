@@ -142,6 +142,22 @@ impl RustscaleProcess {
         self.wait_healthy()
     }
 
+    /// Ask the server to stop, as `systemctl stop` does, and wait until
+    /// it has. [`restart`](Self::restart) starts it again.
+    pub fn stop(&mut self) -> anyhow::Result<()> {
+        let pid = self.child.id().to_string();
+        let status = Command::new("kill").args(["-TERM", &pid]).status()?;
+        anyhow::ensure!(status.success(), "could not signal the server");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.child.try_wait()?.is_none() {
+            if Instant::now() > deadline {
+                bail!("rustscale did not stop:\n{}", self.logs());
+            }
+            sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
     fn wait_healthy(&self) -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
