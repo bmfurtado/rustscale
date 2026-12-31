@@ -388,7 +388,7 @@ async fn ssh_check(State(state): State<AppState>, Path(id): Path<String>) -> Res
         .plugins()
         .interactive
         .as_ref()
-        .filter(|_| check.user.provider.is_some());
+        .filter(|_| check.user.signs_in());
     let Some(provider) = provider else {
         let body = format!(
             "<p>An SSH connection is waiting for an administrator to confirm who is behind \
@@ -500,7 +500,7 @@ async fn callback(
             // Someone else's sign-in is turned away here, before it is
             // kept: kept, it would take the place of the owner's own
             // and leave them unable to answer.
-            Ok(check) if check.user.provider.as_ref() != Some(&identity.profile.identity) => {
+            Ok(check) if check.user.provider != identity.profile.identity => {
                 return with_cookie(not_their_connection(&account_of(&identity)), &spent_cookie);
             }
             Ok(_) => format!("/ssh/check/{id}/confirm"),
@@ -723,7 +723,7 @@ async fn ssh_check_confirm_page(
             _ => return ssh_check_gone(),
         }
     };
-    if check.user.provider.as_ref() != Some(&identity.profile.identity) {
+    if check.user.provider != identity.profile.identity {
         return not_their_connection(&account_of(&identity));
     }
     let body = format!(

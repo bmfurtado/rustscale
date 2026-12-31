@@ -1,8 +1,8 @@
 # 0023: The admin console and signing in to it
 
-Status: partly accepted (2026-12-30). The maintainer chose how the
-console is built ("React app inside the binary"). The sign-in rules
-below are proposed and wait for the maintainer.
+Status: accepted. The maintainer chose how the console is built
+("React app inside the binary", 2026-12-30) and accepted the sign-in
+rules, with the console on by default (2026-12-31).
 
 ## Decided: how the console is built
 
@@ -30,7 +30,7 @@ an API client, and the policy editor needs a JavaScript component
 anyway) and a Rust app compiled to WebAssembly (young frameworks, few
 ready components).
 
-## Proposed: who may sign in, and for how long
+## Decided: who may sign in, and for how long
 
 1. **Every role but `member` opens the console**, as on Tailscale. A
    member is told the console is for administrators.
@@ -58,6 +58,8 @@ ready components).
    comes from the socket or from `role_groups`.
 8. **`rustscale web sessions list` and `revoke`** show and end
    sessions.
+9. **The console is on by default**, also on a server that is upgraded.
+   `[web] enabled = false` turns it off.
 
 ## How a session is protected
 

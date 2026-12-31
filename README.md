@@ -57,6 +57,11 @@ rustscale -c config.toml nodes approve-routes --identifier 1 --routes 10.0.0.0/2
 # Kubernetes operator: point the program at <server_url>
 rustscale -c config.toml oauth-clients create \
     --scope auth_keys --scope devices:core --tag tag:k8s-operator
+
+# with the scope auth_keys, its secret also joins devices, each with a key
+# of its own. Without baseURL the secret is sent to Tailscale's servers.
+tailscale up --login-server <server_url> --advertise-tags tag:k8s-operator \
+    --auth-key 'tskey-client-...?baseURL=<server_url>'
 ```
 
 Programs written for [Tailscale's API](https://tailscale.com/api) call

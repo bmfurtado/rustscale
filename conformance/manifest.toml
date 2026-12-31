@@ -1248,6 +1248,17 @@ tests = [
 ]
 
 [[feature]]
+id = "api.keys.oauth-secret"
+area = "api-v2"
+source = "tailscale-api"
+description = "An OAuth client's secret as an auth key (`tailscale up --auth-key 'tskey-client-...?baseURL=<server_url>' --advertise-tags ...`), with the client's `ephemeral` attribute"
+status = "implemented"
+tests = [
+    "rustscale-server::a_device_joins_with_an_oauth_clients_secret_as_its_auth_key",
+    "rustscale-server::a_client_gets_a_token_for_its_secret_and_nothing_else",
+]
+
+[[feature]]
 id = "api.devices.list"
 area = "api-v2"
 source = "tailscale-api"

@@ -278,7 +278,33 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // to expire. It is not known for a node it was switched off for
     // before.
     "ALTER TABLE nodes ADD COLUMN paused_key_expiry INTEGER;",
-    // 17: the browsers signed in to the admin console. Only the hash of
+    // 17: every user comes from a provider. Those an administrator
+    // created, who had none, come from `local`, which knows them by
+    // their id. SQLite cannot make a column NOT NULL in place: the table
+    // is rebuilt, keeping every id and the AUTOINCREMENT counter.
+    "CREATE TABLE users_new (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        name            TEXT NOT NULL,
+        issuer          TEXT NOT NULL,
+        subject         TEXT NOT NULL,
+        display_name    TEXT,
+        email           TEXT,
+        profile_pic_url TEXT,
+        role            TEXT NOT NULL DEFAULT 'member',
+        UNIQUE (issuer, subject)
+    ) STRICT;
+    INSERT INTO users_new (id, name, issuer, subject, display_name, email, profile_pic_url,
+                           role)
+        SELECT id, name, coalesce(issuer, 'local'), coalesce(subject, CAST(id AS TEXT)),
+               display_name, email, profile_pic_url, role
+        FROM users;
+    DELETE FROM sqlite_sequence WHERE name = 'users_new';
+    INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'users_new', seq FROM sqlite_sequence WHERE name = 'users';
+    DROP TABLE users;
+    ALTER TABLE users_new RENAME TO users;
+    CREATE UNIQUE INDEX users_local_name ON users(name) WHERE issuer = 'local';",
+    // 18: the browsers signed in to the admin console. Only the hash of
     // a session's token is kept. Never reusing an id keeps a revoked
     // session's id from naming a later one.
     "CREATE TABLE web_sessions (
@@ -966,8 +992,11 @@ mod tests {
                 "web_sessions"
             ]
         );
-        conn.execute("INSERT INTO users (name) VALUES ('dave')", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO users (name, issuer, subject) VALUES ('dave', 'local', '4')",
+            [],
+        )
+        .unwrap();
         assert_eq!(conn.last_insert_rowid(), 4);
 
         // Foreign keys are enforced again and point at the rebuilt table.
@@ -985,8 +1014,11 @@ mod tests {
 
         // Local names stay unique; provider users may share one.
         assert!(
-            conn.execute("INSERT INTO users (name) VALUES ('alice')", [])
-                .is_err()
+            conn.execute(
+                "INSERT INTO users (name, issuer, subject) VALUES ('alice', 'local', '5')",
+                []
+            )
+            .is_err()
         );
         conn.execute_batch(
             "INSERT INTO users (name, issuer, subject) VALUES ('alice', 'idp', '1');
@@ -1004,12 +1036,69 @@ mod tests {
     }
 
     #[test]
+    fn users_from_before_every_user_had_a_provider_become_local() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..16]).unwrap();
+        // An id was given out and taken back, so ids and positions differ.
+        conn.execute_batch(
+            "INSERT INTO users (name) VALUES ('gone');
+             DELETE FROM users;
+             INSERT INTO users (name, display_name, email, profile_pic_url, role)
+                 VALUES ('alice', 'Alice', 'alice@example.com', 'https://pic', 'admin');
+             INSERT INTO users (name, issuer, subject, email, role)
+                 VALUES ('alice', 'https://idp.example', 's', 'al@example.com', 'owner');
+             INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used,
+                                    tags, created_at, created_by)
+                 VALUES ('p', zeroblob(32), 2, 0, 0, 0, '[]', 0, 3);
+             INSERT INTO users (name) VALUES ('last');
+             DELETE FROM users WHERE name = 'last';",
+        )
+        .unwrap();
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+
+        let users: Vec<String> = conn
+            .prepare(
+                "SELECT concat_ws('|', id, name, issuer, subject, display_name, email,
+                                  profile_pic_url, role) FROM users ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            users,
+            [
+                "2|alice|local|2|Alice|alice@example.com|https://pic|admin",
+                "3|alice|https://idp.example|s|al@example.com|owner",
+            ]
+        );
+        // Ids given out before stay retired, and nobody is without a
+        // provider any more.
+        let next: i64 = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'users'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(next, 4);
+        assert!(
+            conn.execute("INSERT INTO users (name) VALUES ('bob')", [])
+                .is_err()
+        );
+        assert!(conn.execute("DELETE FROM users WHERE id = 3", []).is_err());
+    }
+
+    #[test]
     fn migration_leaving_dangling_references_is_rolled_back() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
         migrate(&mut conn, MIGRATIONS).unwrap();
         conn.execute_batch(
-            "INSERT INTO users (name) VALUES ('alice');
+            "INSERT INTO users (name, issuer, subject) VALUES ('alice', 'local', '1');
              INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used,
                                     tags, created_at) VALUES ('p', zeroblob(32), 1, 0, 0, 0, '[]', 0);",
         )

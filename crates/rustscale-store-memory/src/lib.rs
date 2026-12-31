@@ -42,6 +42,7 @@ struct State {
 type Gate = tokio::sync::Mutex<()>;
 
 const PROVIDER_PROFILES: &str = "a user from an identity provider is described by the provider";
+const LOCAL_LOGIN: &str = "nobody logs in as a local user";
 const PROVIDER_NAMES: &str = "a user from an identity provider is named by the provider";
 
 #[derive(Debug, Default)]
@@ -132,7 +133,7 @@ impl Store for MemoryStore {
         let mut s = self.lock().await;
         if s.users
             .values()
-            .any(|u| u.provider.is_none() && u.name == name)
+            .any(|u| u.provider.is_local() && u.name == name)
         {
             return Err(PluginError::Conflict(format!("user {name:?} exists")));
         }
@@ -149,7 +150,7 @@ impl Store for MemoryStore {
     async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>> {
         let s = self.lock().await;
         let mut named = s.users.values().filter(|u| u.name == name);
-        if let Some(local) = named.clone().find(|u| u.provider.is_none()) {
+        if let Some(local) = named.clone().find(|u| u.provider.is_local()) {
             return Ok(Some(local.clone()));
         }
         match (named.next(), named.next()) {
@@ -165,19 +166,19 @@ impl Store for MemoryStore {
         identity: &ProviderIdentity,
     ) -> PluginResult<Option<User>> {
         let s = self.lock().await;
-        let found = s
-            .users
-            .values()
-            .find(|u| u.provider.as_ref() == Some(identity));
+        let found = s.users.values().find(|u| u.provider == *identity);
         Ok(found.cloned())
     }
 
     async fn upsert_provider_user(&self, profile: UserProfile) -> PluginResult<User> {
+        if profile.identity.is_local() {
+            return Err(PluginError::Invalid(LOCAL_LOGIN.into()));
+        }
         let mut s = self.lock().await;
         let existing = s
             .users
             .values()
-            .find(|u| u.provider.as_ref() == Some(&profile.identity))
+            .find(|u| u.provider == profile.identity)
             .map(|u| u.id);
         let role = existing.map_or(Role::Member, |id| s.users[&id].role);
         let id = existing.unwrap_or_else(|| {
@@ -187,7 +188,7 @@ impl Store for MemoryStore {
         let user = User {
             id,
             name: profile.name,
-            provider: Some(profile.identity),
+            provider: profile.identity,
             display_name: profile.display_name,
             email: profile.email,
             profile_pic_url: profile.profile_pic_url,
@@ -218,12 +219,12 @@ impl Store for MemoryStore {
         let taken = s
             .users
             .values()
-            .any(|u| u.id != id && u.provider.is_none() && u.name == name);
+            .any(|u| u.id != id && u.provider.is_local() && u.name == name);
         let user = s
             .users
             .get_mut(&id)
             .ok_or_else(|| PluginError::NotFound(format!("user {}", id.0)))?;
-        if user.provider.is_some() {
+        if !user.described_by_administrator() {
             return Err(PluginError::Invalid(PROVIDER_NAMES.into()));
         }
         if taken {
@@ -239,7 +240,7 @@ impl Store for MemoryStore {
             .users
             .get_mut(&id)
             .ok_or_else(|| PluginError::NotFound(format!("user {}", id.0)))?;
-        if user.provider.is_some() {
+        if !user.described_by_administrator() {
             return Err(PluginError::Invalid(PROVIDER_PROFILES.into()));
         }
         user.display_name = profile.display_name;

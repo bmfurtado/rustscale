@@ -357,10 +357,9 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
     Ok(User {
         id: UserId(row.get::<_, i64>(0)? as u64),
         name: row.get(1)?,
-        // The schema keeps the two together: both set or both null.
-        provider: match (row.get(2)?, row.get(3)?) {
-            (Some(issuer), Some(subject)) => Some(ProviderIdentity { issuer, subject }),
-            _ => None,
+        provider: ProviderIdentity {
+            issuer: row.get(2)?,
+            subject: row.get(3)?,
         },
         display_name: row.get(4)?,
         email: row.get(5)?,
@@ -712,15 +711,27 @@ impl Store for SqliteStore {
 
     async fn create_user(&self, name: &str) -> PluginResult<User> {
         let name = name.to_owned();
-        self.with(
-            move |conn| match conn.execute("INSERT INTO users (name) VALUES (?1)", [&name]) {
-                Ok(_) => Ok(User::local(UserId(conn.last_insert_rowid() as u64), name)),
+        self.with(move |conn| {
+            // The user's number is part of their identity, so it is taken
+            // here rather than by AUTOINCREMENT, which would pick the same.
+            let created = conn.query_row(
+                &format!(
+                    "INSERT INTO users (id, name, issuer, subject) \
+                     SELECT next, ?1, ?2, CAST(next AS TEXT) FROM (SELECT 1 + coalesce( \
+                         (SELECT seq FROM sqlite_sequence WHERE name = 'users'), 0) AS next) \
+                     RETURNING {USER_COLUMNS}"
+                ),
+                [&name, ProviderIdentity::LOCAL],
+                user_from,
+            );
+            match created {
+                Ok(user) => Ok(user),
                 Err(e) if is_unique_violation(&e) => {
                     Err(PluginError::Conflict(format!("user {name:?} exists")))
                 }
                 Err(e) => Err(backend(e)),
-            },
-        )
+            }
+        })
         .await
     }
 
@@ -744,7 +755,7 @@ impl Store for SqliteStore {
             let mut stmt = conn
                 .prepare_cached(&format!(
                     "SELECT {USER_COLUMNS} FROM users WHERE name = ?1 \
-                     ORDER BY issuer IS NOT NULL, id LIMIT 2"
+                     ORDER BY issuer <> 'local', id LIMIT 2"
                 ))
                 .map_err(backend)?;
             let mut found = stmt
@@ -753,7 +764,7 @@ impl Store for SqliteStore {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(backend)?;
             match found.as_slice() {
-                [first, _] if first.provider.is_some() => Err(PluginError::Conflict(format!(
+                [first, _] if !first.provider.is_local() => Err(PluginError::Conflict(format!(
                     "several users are named {name:?}"
                 ))),
                 _ => Ok((!found.is_empty()).then(|| found.swap_remove(0))),
@@ -780,6 +791,11 @@ impl Store for SqliteStore {
     }
 
     async fn upsert_provider_user(&self, profile: UserProfile) -> PluginResult<User> {
+        if profile.identity.is_local() {
+            return Err(PluginError::Invalid(
+                "nobody logs in as a local user".into(),
+            ));
+        }
         self.with(move |conn| {
             conn.query_row(
                 &format!(
@@ -846,7 +862,7 @@ impl Store for SqliteStore {
         self.with(move |conn| {
             let renamed = conn.query_row(
                 &format!(
-                    "UPDATE users SET name = ?2 WHERE id = ?1 AND issuer IS NULL \
+                    "UPDATE users SET name = ?2 WHERE id = ?1 AND issuer = 'local' \
                      RETURNING {USER_COLUMNS}"
                 ),
                 params![id.0 as i64, name],
@@ -872,7 +888,7 @@ impl Store for SqliteStore {
             let updated = conn.query_row(
                 &format!(
                     "UPDATE users SET display_name = ?2, email = ?3, profile_pic_url = ?4 \
-                     WHERE id = ?1 AND issuer IS NULL RETURNING {USER_COLUMNS}"
+                     WHERE id = ?1 AND issuer = 'local' RETURNING {USER_COLUMNS}"
                 ),
                 params![
                     id.0 as i64,

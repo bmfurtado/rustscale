@@ -186,7 +186,7 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     });
 
     // A token asked for with less than the client's scopes does less,
-    // and another client's secret gets no token at all.
+    // and what is not a client's secret gets no token at all.
     let reading = api.clone().with_scopes(&["devices:core:read"]);
     assert_eq!(
         reading.ok(&["devices"]).unwrap().as_array().unwrap().len(),
@@ -204,9 +204,6 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     }
     let more = api.clone().with_scopes(&["all"]);
     assert!(more.call(&["devices"]).is_err());
-    let (other_id, _) = server.create_oauth_client(&["all:read"], &[]).unwrap();
-    let wrong = ApiClient::new(server.port(), &other_id, &secret).unwrap();
-    assert!(wrong.call(&["devices"]).is_err());
     let none = ApiClient::new(server.port(), &id, "tskey-client-nonsense").unwrap();
     assert!(none.call(&["devices"]).is_err());
 
@@ -291,6 +288,57 @@ fn tailscales_api_client_switches_device_approval_and_approves_a_waiting_device(
     newcomer
         .wait_for_state("NeedsMachineAuth", Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+}
+
+/// `tailscale up` takes an OAuth client's secret for an auth key: the
+/// client asks the API for a key with it and joins with that, for one
+/// device, of the tags it asked for. Ephemeral unless told otherwise.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_device_joins_with_an_oauth_clients_secret_as_its_auth_key() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.set_policy(POLICY).unwrap();
+    let (_, secret) = server
+        .create_oauth_client(&["auth_keys"], &["tag:k8s-operator"])
+        .unwrap();
+    let login_server = server.login_server();
+    let up = |node: &TailscaleNode, key: &str, tag: &str| {
+        node.up_asking_for_tags(&login_server, key, &[tag], Duration::from_secs(60))
+            .unwrap()
+    };
+
+    let runner = TailscaleNode::start(&net, "runner").unwrap();
+    let key = format!("{secret}?baseURL={login_server}");
+    let refused = up(&runner, &key, "tag:other");
+    assert!(!refused.success, "{}", refused.output);
+    assert_eq!(server.nodes().unwrap(), Vec::<Value>::new());
+    let joined = up(&runner, &key, "tag:k8s");
+    assert!(
+        joined.success,
+        "{}\nServer log:\n{}",
+        joined.output,
+        server.logs()
+    );
+    let status = runner.status().unwrap();
+    assert_eq!(status["Self"]["Tags"], json!(["tag:k8s"]), "{status:#}");
+
+    // Kept when it disconnects if the secret says so.
+    let kept = TailscaleNode::start(&net, "kept").unwrap();
+    let joined = up(&kept, &format!("{key}&ephemeral=false"), "tag:k8s");
+    assert!(joined.success, "{}", joined.output);
+    let nodes = server.nodes().unwrap();
+    let ephemeral = |name: &str| {
+        let node = nodes.iter().find(|node| node["hostname"] == name);
+        node.unwrap_or_else(|| panic!("{nodes:#?}"))["ephemeral"].clone()
+    };
+    assert_eq!(
+        (ephemeral("runner"), ephemeral("kept")),
+        (json!(true), json!(false))
+    );
 }
 
 /// A subnet router's routes reach its peers once they are enabled with

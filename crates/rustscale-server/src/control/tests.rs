@@ -1710,10 +1710,7 @@ fn a_provider_users_chosen_name_is_never_their_login_name() {
     assert_eq!(local.login_name(&[]), "alice");
 
     let mut posing = local.clone();
-    posing.provider = Some(rustscale_types::ProviderIdentity::new(
-        "https://idp.example",
-        "sub-9",
-    ));
+    posing.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-9");
     assert_eq!(posing.login_name(&[]), "https://idp.example#sub-9");
     assert_eq!(super::display_name(&posing), "alice");
 

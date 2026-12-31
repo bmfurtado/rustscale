@@ -2038,7 +2038,7 @@ async fn registration_without_credentials_waits_for_a_login() {
     assert_eq!(user.name, "bob");
     assert_eq!(
         user.provider,
-        Some(ProviderIdentity::new("https://idp.example", "sub-1"))
+        ProviderIdentity::new("https://idp.example", "sub-1")
     );
     assert_eq!(node.hostname, "host-1");
     assert_eq!(authorized(waiter.await.unwrap()), node);

@@ -35,10 +35,11 @@ pub struct User {
     /// local users; users from an identity provider may share a name and
     /// are told apart by `provider`.
     pub name: String,
-    /// Identity at an external provider. `None` for a user created
-    /// locally. This, never the name or email, decides which user a login
-    /// belongs to.
-    pub provider: Option<ProviderIdentity>,
+    /// The provider the user comes from and who they are there: an
+    /// identity provider they log in at, or [`ProviderIdentity::LOCAL`]
+    /// for a user an administrator created. This, never the name or
+    /// email, decides which user a login belongs to.
+    pub provider: ProviderIdentity,
     pub display_name: Option<String>,
     /// Email as last reported by the provider, kept only if verified
     /// (or if the provider is configured not to require that).
@@ -148,12 +149,34 @@ impl User {
         Self {
             id,
             name: name.into(),
-            provider: None,
+            provider: ProviderIdentity::local(id),
             display_name: None,
             email: None,
             profile_pic_url: None,
             role: Role::Member,
         }
+    }
+
+    /// Whether the user can prove who they are by signing in. A local
+    /// user has nowhere to: an administrator speaks for them.
+    pub fn signs_in(&self) -> bool {
+        !self.provider.is_local()
+    }
+
+    /// The email that says who the user is: one their provider gave. An
+    /// address an administrator noted on a local user is for people to
+    /// read, and names nobody.
+    pub fn vouched_email(&self) -> Option<&str> {
+        match self.provider.is_local() {
+            true => None,
+            false => self.email.as_deref(),
+        }
+    }
+
+    /// Whether an administrator sets the user's name, email and picture.
+    /// Otherwise the provider does, again at every login.
+    pub fn described_by_administrator(&self) -> bool {
+        self.provider.is_local()
     }
 
     /// The account this user is known by among `everyone`, the users of
@@ -167,27 +190,29 @@ impl User {
     /// an email, by their identity at the provider written out. Never by
     /// [`name`](Self::name), which they chose at the provider.
     pub fn login_name(&self, everyone: &[User]) -> Cow<'_, str> {
-        let Some(identity) = &self.provider else {
+        if self.provider.is_local() {
             return Cow::Borrowed(&self.name);
-        };
+        }
         let taken = |email: &str| {
             everyone.iter().any(|other| {
                 other.id != self.id
-                    && match &other.provider {
-                        None => other.name == email,
-                        Some(_) => other.email.as_deref() == Some(email),
+                    && match other.provider.is_local() {
+                        true => other.name == email,
+                        false => other.vouched_email() == Some(email),
                     }
             })
         };
-        match &self.email {
+        match self.vouched_email() {
             Some(email) if !taken(email) => Cow::Borrowed(email),
-            _ => Cow::Owned(identity.to_string()),
+            _ => Cow::Owned(self.provider.to_string()),
         }
     }
 }
 
-/// Who a user is at an identity provider: the provider (for OIDC, the
-/// issuer URL) and the provider's own id for the user (the `sub` claim).
+/// Who a user is at their provider: the provider (for OIDC, the issuer
+/// URL) and the provider's own id for the user (the `sub` claim). For a
+/// user an administrator created these are [`ProviderIdentity::LOCAL`]
+/// and the user's number, which is never given to another user.
 /// The two are kept apart and compared as a pair, exactly as the provider
 /// sent them: joined into one string, two different pairs could read the
 /// same.
@@ -198,6 +223,19 @@ pub struct ProviderIdentity {
 }
 
 impl ProviderIdentity {
+    /// The issuer of the users an administrator created. No identity
+    /// provider can have it: theirs are URLs.
+    pub const LOCAL: &str = "local";
+
+    /// The identity of the local user with this number.
+    pub fn local(id: UserId) -> Self {
+        Self::new(Self::LOCAL, id.0.to_string())
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.issuer == Self::LOCAL
+    }
+
     pub fn new(issuer: impl Into<String>, subject: impl Into<String>) -> Self {
         Self {
             issuer: issuer.into(),
@@ -456,7 +494,7 @@ mod identity_tests {
     fn the_login_name_is_the_email_else_the_identity_else_the_local_name() {
         let mut user = User::local(UserId(1), "alice");
         assert_eq!(user.login_name(&[]), "alice");
-        user.provider = Some(ProviderIdentity::new("https://idp.example", "sub-1"));
+        user.provider = ProviderIdentity::new("https://idp.example", "sub-1");
         assert_eq!(user.login_name(&[]), "https://idp.example#sub-1");
         user.email = Some("alice@example.com".into());
         assert_eq!(user.login_name(&[]), "alice@example.com");
@@ -464,9 +502,24 @@ mod identity_tests {
     }
 
     #[test]
+    fn what_a_provider_does_for_a_user_an_administrator_does_for_a_local_one() {
+        let mut user = User::local(UserId(7), "alice");
+        user.email = Some("alice@example.com".into());
+        assert_eq!(user.provider, ProviderIdentity::new("local", "7"));
+        assert!(!user.signs_in());
+        assert!(user.described_by_administrator());
+        assert_eq!(user.vouched_email(), None);
+
+        user.provider = ProviderIdentity::new("https://idp.example", "7");
+        assert!(user.signs_in());
+        assert!(!user.described_by_administrator());
+        assert_eq!(user.vouched_email(), Some("alice@example.com"));
+    }
+
+    #[test]
     fn no_two_users_share_a_login_name() {
         let provider = |id, sub: &str, email: &str| User {
-            provider: Some(ProviderIdentity::new("https://idp.example", sub)),
+            provider: ProviderIdentity::new("https://idp.example", sub),
             email: Some(email.into()),
             ..User::local(UserId(id), "chosen")
         };

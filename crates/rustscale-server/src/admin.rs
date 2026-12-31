@@ -38,10 +38,9 @@ pub struct User {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture_url: Option<String>,
-    /// Set for users who log in through an identity provider: the
-    /// provider's issuer and its subject for the user.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<rustscale_types::ProviderIdentity>,
+    /// The provider's issuer and its subject for the user. For a user
+    /// created here they are `local` and the user's id.
+    pub provider: rustscale_types::ProviderIdentity,
     /// What the user is known by to peers, in the policy and in the
     /// commands that name a user. Two users share one only when a local
     /// user is named as a provider user's identity is written out; such
@@ -771,7 +770,7 @@ async fn local_user(state: &AppState, name: &str) -> Result<rustscale_types::Use
     store
         .user_by_name(name)
         .await?
-        .filter(|user| user.provider.is_none())
+        .filter(|user| user.provider.is_local())
         .ok_or_else(|| {
             ApiError(
                 StatusCode::NOT_FOUND,
