@@ -937,6 +937,16 @@ mod tests {
     }
 
     #[test]
+    fn an_address_in_another_case_of_local_is_no_local_user_to_a_policy_checked_alone() {
+        let policy = r#"{"acls": [{"action": "accept",
+                "src": ["user:*@local"], "dst": ["10.1.0.1:22"]}],
+            "tests": [{"src": "alice@LOCAL", "deny": ["10.1.0.1:22"]},
+                {"src": "alice@local", "accept": ["10.1.0.1:22"]}]}"#;
+        let engine = AclPolicyEngine::new();
+        engine.check(&ctx(), None, policy).unwrap();
+    }
+
+    #[test]
     fn a_provider_identity_is_no_local_user_to_a_policy_checked_alone() {
         let engine = AclPolicyEngine::new();
         for identity in [

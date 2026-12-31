@@ -388,6 +388,12 @@ impl Policy {
         // written out (`https://idp.example#subject`) is a provider's
         // user, whatever the subject ends in.
         let is_identity = ProviderIdentity::is_written_out;
+        // No provider's address in `@LOCAL` counts either, as in
+        // `User::vouched_email`.
+        let in_local = |name: &str| {
+            (name.rsplit_once('@'))
+                .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(ProviderIdentity::LOCAL))
+        };
         let mut users: BTreeMap<String, bool> = BTreeMap::new();
         for name in names {
             if is_identity(&name) {
@@ -402,7 +408,7 @@ impl Policy {
             .zip(users)
             .map(|(id, (name, local))| PolicyUser {
                 id,
-                email: (!local && !is_identity(&name)).then(|| name.clone()),
+                email: (!local && !is_identity(&name) && !in_local(&name)).then(|| name.clone()),
                 name,
                 local,
                 // Users the policy only names hold no role.
