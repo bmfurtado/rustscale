@@ -80,7 +80,10 @@ fn two_nodes_register_with_preauth_key_and_ping() {
         .collect();
     assert_eq!(names, ["node-a", "node-b"]);
     assert!(nodes.iter().all(|n| n["online"] == true), "{nodes:?}");
-    assert!(nodes.iter().all(|n| n["user"] == "alice"), "{nodes:?}");
+    assert!(
+        nodes.iter().all(|n| n["user"] == "alice@local"),
+        "{nodes:?}"
+    );
 }
 
 #[test]
@@ -362,15 +365,21 @@ fn clients_show_the_profile_a_user_was_created_with() {
     // given, to the user's own client and to a peer's.
     assert_eq!(
         a.account().unwrap(),
-        ("alice".to_owned(), "Alice Example".to_owned())
+        ("alice@local".to_owned(), "Alice Example".to_owned())
     );
     let status = b.status().unwrap();
     let users = status["User"].as_object().unwrap();
-    let alice = users.values().find(|u| u["LoginName"] == "alice").unwrap();
+    let alice = users
+        .values()
+        .find(|u| u["LoginName"] == "alice@local")
+        .unwrap();
     assert_eq!(alice["DisplayName"], "Alice Example");
     assert_eq!(alice["ProfilePicURL"], picture);
     // A user created with a name only is shown by it.
-    assert_eq!(b.account().unwrap(), ("bob".to_owned(), "bob".to_owned()));
+    assert_eq!(
+        b.account().unwrap(),
+        ("bob@local".to_owned(), "bob".to_owned())
+    );
 
     let named = |filter: &[&str]| {
         let mut args = vec!["users", "list"];
@@ -510,7 +519,7 @@ fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
         .set_policy(
             r#"{
                 "tagOwners": {"tag:web": ["alice@"], "tag:prod": ["alice@"]},
-                "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:8080"]}],
+                "acls": [{"action": "accept", "src": ["alice@local"], "dst": ["tag:web:8080"]}],
             }"#,
         )
         .unwrap();
@@ -572,7 +581,7 @@ fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
     let nodes = server.nodes().unwrap();
     let node = nodes.iter().find(|n| n["hostname"] == "web").unwrap();
     assert_eq!(node["tags"], serde_json::json!([]), "{nodes:?}");
-    assert_eq!(node["user"], "bob");
+    assert_eq!(node["user"], "bob@local");
     let deadline = Instant::now() + wait;
     while !own_tags().is_null() {
         assert!(Instant::now() < deadline, "web reports tags {}", own_tags());
@@ -593,8 +602,8 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
     join(&server, &b, &server.create_auth_key("bob", &[]).unwrap());
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
-    assert_eq!(a.account().unwrap().0, "alice");
-    assert_eq!(login_names(&b), ["alice", "bob"]);
+    assert_eq!(a.account().unwrap().0, "alice@local");
+    assert_eq!(login_names(&b), ["alice@local", "bob@local"]);
 
     // Connected clients learn the new name, the user's own and its peers.
     let renamed = server
@@ -602,7 +611,9 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
         .unwrap();
     assert_eq!(renamed["name"], "alicia");
     let deadline = Instant::now() + Duration::from_secs(30);
-    while a.account().unwrap().0 != "alicia" || login_names(&b) != ["alicia", "bob"] {
+    while a.account().unwrap().0 != "alicia@local"
+        || login_names(&b) != ["alicia@local", "bob@local"]
+    {
         assert!(
             Instant::now() < deadline,
             "clients still show the old name: {:?} and {:?}",
@@ -613,7 +624,7 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
     }
     let nodes = server.nodes().unwrap();
     let owners: Vec<_> = nodes.iter().map(|n| n["user"].clone()).collect();
-    assert_eq!(owners, ["alicia", "bob"], "{nodes:?}");
+    assert_eq!(owners, ["alicia@local", "bob@local"], "{nodes:?}");
     let out = a.ping(&b.ipv4().unwrap()).unwrap();
     assert!(out.contains("pong"), "{out}");
 
@@ -631,7 +642,7 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
         .unwrap_err();
     assert!(refused.to_string().contains("1 node"), "{refused}");
     assert_eq!(server.users().unwrap().len(), 2);
-    assert_eq!(login_names(&a), ["alicia", "bob"]);
+    assert_eq!(login_names(&a), ["alicia@local", "bob@local"]);
 
     let node_b = nodes.iter().find(|n| n["hostname"] == "node-b").unwrap();
     server
@@ -651,12 +662,12 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
         .iter()
         .map(|k| &k["user"])
         .collect();
-    assert_eq!(key_owners, ["alicia"], "{keys}");
+    assert_eq!(key_owners, ["alicia@local"], "{keys}");
 
     // The node left over stays connected, alone.
     a.wait_for_peer_names(&[], Duration::from_secs(30)).unwrap();
     assert_eq!(a.backend_state().unwrap(), "Running");
-    assert_eq!(a.account().unwrap().0, "alicia");
+    assert_eq!(a.account().unwrap().0, "alicia@local");
 }
 
 #[test]
@@ -1163,7 +1174,7 @@ fn a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it() {
             assert_eq!(
                 (&check["user"], &check["source"], &check["destination"]),
                 (
-                    &serde_json::json!("alice"),
+                    &serde_json::json!("alice@local"),
                     &serde_json::json!("laptop"),
                     &serde_json::json!("web")
                 ),
@@ -2498,8 +2509,8 @@ fn a_key_carries_a_tag_only_while_its_creator_may_apply_it() {
     let flags = ["--as", "alice", "--tag", "tag:web", "--reusable"];
     let key = server.create_auth_key("bob", &flags).unwrap();
     let keys = server.admin(&["preauthkeys", "list"]).unwrap();
-    assert_eq!(keys[0]["user"], "bob");
-    assert_eq!(keys[0]["created_by"], "alice");
+    assert_eq!(keys[0]["user"], "bob@local");
+    assert_eq!(keys[0]["created_by"], "alice@local");
 
     let first = TailscaleNode::start(&net, "first").unwrap();
     join(&server, &first, &key);
@@ -3765,6 +3776,7 @@ fn nodes_joined_with_a_key_expire_unless_tagged_as_on_headscale() {
 fn two_accounts_on_one_machine(
     net: &Network,
     login_server: &str,
+    alices_login: &str,
     approve: &dyn Fn(&str, &str),
     nodes: &dyn Fn() -> Vec<Listed>,
     logs: &dyn Fn() -> String,
@@ -3796,7 +3808,7 @@ fn two_accounts_on_one_machine(
     let both = nodes();
 
     let_redial();
-    a.switch_account("alice").unwrap();
+    a.switch_account(alices_login).unwrap();
     running();
     let after_switch = nodes();
     let ids = |listed: &[Listed]| listed.iter().map(|node| node.id).collect::<Vec<_>>();
@@ -3836,6 +3848,7 @@ fn another_user_on_the_same_machine_gets_a_second_node_as_on_headscale() {
         two_accounts_on_one_machine(
             &net,
             &server.login_server(),
+            "alice@local",
             &|user, url| {
                 server.register_node(user, url).unwrap();
             },
@@ -3851,11 +3864,20 @@ fn another_user_on_the_same_machine_gets_a_second_node_as_on_headscale() {
     let theirs = two_accounts_on_one_machine(
         &net,
         &hs.login_server(),
+        "alice",
         &|user, url| hs.register_node(user, url).unwrap(),
         &|| headscale_nodes(&hs),
         &|| hs.logs(),
     );
-    let ours = ours.join().unwrap();
+    let mut ours = ours.join().unwrap();
+    // Headscale shows a user it created by the bare name.
+    for account in [
+        "account after the second login",
+        "account after switching back",
+    ] {
+        let login = ours[account].as_str().unwrap();
+        ours[account] = login.strip_suffix("@local").unwrap().into();
+    }
     assert_eq!(ours, theirs);
     assert_eq!(
         ours,
@@ -4285,7 +4307,7 @@ fn a_tagged_key_without_a_user_joins_a_tagged_device_as_on_headscale() {
     let (web, as_laptop_sees) = ours;
     assert_eq!(web.0, "tagged-devices");
     assert_eq!(as_laptop_sees["web"], "tagged-devices");
-    assert_eq!(owners["laptop"], "alice");
+    assert_eq!(owners["laptop"], "alice@local");
     // The administrator is shown that it has no user at all.
     assert_eq!(owners["web"], serde_json::Value::Null);
 }

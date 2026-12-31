@@ -16,7 +16,7 @@ pub use ipnet::IpNet;
 pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey};
 pub use node::{
     Actor, ApiToken, AuthKey, AuthKeyId, Node, NodeId, OAuthClient, OAuthClientId,
-    ProviderIdentity, Role, UnknownRole, User, UserId, UserProfile, is_exit_route,
+    ProviderIdentity, Role, UnknownRole, User, UserId, UserProfile, is_exit_route, without_local,
 };
 pub use policy::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange, SshAction, SshRule};
 pub use settings::TailnetSettings;

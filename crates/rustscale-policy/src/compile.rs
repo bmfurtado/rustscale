@@ -14,7 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ipnet::IpNet;
-use rustscale_types::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange, Role, SshRule};
+use rustscale_types::{
+    CapGrant, CapMap, FilterRule, NetPortRange, PortRange, Role, SshRule, without_local,
+};
 
 use crate::ipset::{IpSet, net_string};
 use crate::model::{Acl, Alias, AutoGroup, Grant, Owner, Policy, role_autogroup};
@@ -27,6 +29,8 @@ pub struct PolicyUser {
     /// elsewhere. A policy refers to it as `name@`, or as `name` itself
     /// when it already contains an `@`.
     pub name: String,
+    /// A local user, whom a policy may also name `<name>@local`.
+    pub local: bool,
     /// A policy may also name the user by this address, unless it is
     /// another user's `name`.
     pub email: Option<String>,
@@ -288,16 +292,22 @@ impl Policy {
         // Names are given out by the administrator and come first: someone
         // whose address at an identity provider equals another user's name
         // must not make that name ambiguous by logging in.
-        only(tailnet.users.iter().filter(|user| user.name == name))
-            .or_else(|| {
-                only(
-                    tailnet
-                        .users
-                        .iter()
-                        .filter(|user| user.email.as_deref() == Some(name)),
-                )
-            })
-            .flatten()
+        // A local user's name and their login name count alike: a name that
+        // is one user's name and another's login name fits both.
+        let bare = without_local(name);
+        only(
+            (tailnet.users.iter())
+                .filter(|user| user.name == name || user.local && bare == Some(&*user.name)),
+        )
+        .or_else(|| {
+            only(
+                tailnet
+                    .users
+                    .iter()
+                    .filter(|user| user.email.as_deref() == Some(name)),
+            )
+        })
+        .flatten()
     }
 
     fn user_devices(&self, tailnet: Tailnet<'_>, name: &str, into: &mut IpSet) {
@@ -1868,6 +1878,7 @@ mod tests {
         PolicyUser {
             id,
             name: name.to_owned(),
+            local: true,
             email: None,
             role: Role::Member,
         }
@@ -1978,6 +1989,7 @@ mod tests {
             PolicyUser {
                 id: 2,
                 name: "bob".to_owned(),
+                local: false,
                 email: Some("bob@example.com".to_owned()),
                 role: Role::Member,
             },
@@ -2044,6 +2056,7 @@ mod tests {
         let with_email = |id, name: &str| PolicyUser {
             id,
             name: name.to_owned(),
+            local: false,
             email: Some("sam".to_owned()),
             role: Role::Member,
         };
@@ -2063,6 +2076,7 @@ mod tests {
             PolicyUser {
                 id: 2,
                 name: "other".to_owned(),
+                local: false,
                 email: Some("sam".to_owned()),
                 role: Role::Member,
             },
@@ -2398,6 +2412,7 @@ mod tests {
             user(1, "alice"),
             user(2, "bob"),
             PolicyUser {
+                local: false,
                 email: Some("carol@example.com".into()),
                 ..user(3, "https://idp.example#carol")
             },

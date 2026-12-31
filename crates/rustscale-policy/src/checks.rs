@@ -11,7 +11,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
-use rustscale_types::{FilterRule, PortRange};
+use rustscale_types::{FilterRule, PortRange, without_local};
 
 use crate::compile::{PolicyNode, PolicyUser, Tailnet};
 use crate::ipset::IpSet;
@@ -382,12 +382,24 @@ impl Policy {
             written.add_net(*net);
         }
 
+        // `alice@` and `alice@local` are one user, not two.
+        let names: BTreeSet<(String, bool)> = names
+            .into_iter()
+            .map(|name| match without_local(&name) {
+                Some(bare) => (bare.to_owned(), true),
+                None => {
+                    let local = !name.contains('@');
+                    (name, local)
+                }
+            })
+            .collect();
         let users: Vec<PolicyUser> = (1..)
             .zip(names)
-            .map(|(id, name)| PolicyUser {
+            .map(|(id, (name, local))| PolicyUser {
                 id,
-                email: name.contains('@').then(|| name.clone()),
+                email: (!local).then(|| name.clone()),
                 name,
+                local,
                 // Users the policy only names hold no role.
                 role: rustscale_types::Role::Member,
             })
@@ -458,6 +470,7 @@ mod tests {
         PolicyUser {
             id,
             name: name.to_owned(),
+            local: true,
             email: None,
             role: rustscale_types::Role::Member,
         }

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
-use rustscale_types::{SshAction, SshRule};
+use rustscale_types::{SshAction, SshRule, without_local};
 use serde_json::Value;
 
 use crate::compile::{PolicyNode, Tailnet};
@@ -191,6 +191,8 @@ impl Policy {
         // Who the rule lets in: the users it names, one by one or
         // through a group, whether it takes in every user, and the tags
         // it names.
+        // `alice@` and `alice@local` are the same user.
+        let bare = |name| without_local(name).unwrap_or(name);
         let mut from_users: BTreeSet<&str> = BTreeSet::new();
         let mut from_every_user = false;
         let mut from_tag = None;
@@ -198,11 +200,11 @@ impl Policy {
         for source in &rule.sources {
             match source {
                 Alias::User(user) => {
-                    from_users.insert(user.as_str());
+                    from_users.insert(bare(user));
                 }
                 Alias::Group(group) => match self.groups.get(group) {
                     Some(members) => {
-                        from_users.extend(members.iter().map(|m| m.trim_end_matches('@')));
+                        from_users.extend(members.iter().map(|m| bare(m.trim_end_matches('@'))));
                     }
                     None => return invalid(format!("group not found: {group:?}")),
                 },
@@ -264,7 +266,7 @@ impl Policy {
         for destination in &rule.destinations {
             match destination {
                 Alias::User(user) => {
-                    let only_them = from_users.len() == 1 && from_users.contains(user.as_str());
+                    let only_them = from_users.len() == 1 && from_users.contains(bare(user));
                     if !only_them || from_every_user || from_tag.is_some() {
                         return invalid("users in dst are only allowed from the same user");
                     }
@@ -768,6 +770,7 @@ mod tests {
         PolicyUser {
             id,
             name: name.to_owned(),
+            local: false,
             email: email.map(str::to_owned),
             role: rustscale_types::Role::Member,
         }

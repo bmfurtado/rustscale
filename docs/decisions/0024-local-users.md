@@ -30,6 +30,22 @@ fitted neither side.
 
   The answers are fixed in the code. They are not settings, and there is
   no plugin for the local provider: it does nothing a plugin could do.
+- **A local user is known as `<name>@local`**, to peers (`tailscale
+  whois`, the `Tailscale-User-Login` header behind `tailscale serve`),
+  in listings, in the API and in the policy. That is how Tailscale's
+  service writes users who come from somewhere without an address of
+  their own: `alice@github`, `alice@passkey`. One name everywhere means
+  that what a listing shows can be written in a policy. Headscale shows
+  the bare name instead, and the comparisons with it allow for that.
+- **The bare name goes on working where a user is named**: `alice@` in a
+  policy, and `alice` in commands.
+- **A name has only letters, digits, `-`, `_` and `.`**, when a user is
+  created or renamed. With an `@` it could read as an address or as
+  another local user's login name. This is stricter than Headscale,
+  which allows one `@`.
+- **An address in `@local` from an identity provider names nobody.** The
+  user is known by issuer and subject instead, as when the provider
+  gives no address, so that no login can pass for a local user.
 - **Nobody is linked automatically.** A local user and a provider user
   with the same name or e-mail stay two users. Whoever got hold of that
   address at the provider would otherwise take over the account.
@@ -38,7 +54,19 @@ fitted neither side.
 
 A migration gives the users who had no provider the `local` one. Ids,
 nodes, keys and roles stay as they are. The JSON of `users list` and the
-other user commands has a `provider` for local users too.
+other user commands has a `provider` for local users too, and their
+`login` ends in `@local`. An application behind `tailscale serve` that
+compares the login name with a bare one has to be told the new name.
+
+No policy has to change. Users whose names have an `@` keep them, and a
+policy goes on naming them as before: a local user called
+`bob@example.com` is still who `bob@example.com` means, ahead of a
+provider user with that address. Peers see them as
+`bob@example.com@local` until they are renamed.
+
+One case needs the administrator: local users called both `alice` and
+`alice@local`. `alice@local` then fits two users, and like any such name
+it means neither. The server says at startup which user to rename.
 
 ## What this leaves open
 

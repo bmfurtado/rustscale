@@ -182,6 +182,26 @@ impl Side {
     }
 }
 
+/// `map`, held under rustscale, with every local user under the name
+/// Headscale shows: `alice` for `alice@local`. That the name is given
+/// in full is the one thing about users the two differ in (see
+/// docs/decisions/0024-local-users.md).
+fn named_as_on_headscale(map: Value) -> Value {
+    let bare = |text: String| match text.strip_suffix("@local") {
+        Some(bare) => bare.to_owned(),
+        None => text,
+    };
+    match map {
+        Value::String(text) => bare(text).into(),
+        Value::Array(items) => items.into_iter().map(named_as_on_headscale).collect(),
+        Value::Object(fields) => fields
+            .into_iter()
+            .map(|(key, value)| (bare(key), named_as_on_headscale(value)))
+            .collect(),
+        other => other,
+    }
+}
+
 /// Wait until `arrived` holds for the maps on both sides, which shows
 /// that the change of this step reached the clients, then until the
 /// maps of `viewers` differ only where [`KNOWN`] says, and return the
@@ -200,13 +220,16 @@ fn compare_once_settled(
         let found: Vec<Seen> = viewers
             .iter()
             .flat_map(|viewer| {
-                differences(&ours.map(viewer), &theirs.map(viewer))
-                    .into_iter()
-                    .map(move |difference| Seen {
-                        step: step.to_owned(),
-                        viewer: (*viewer).to_owned(),
-                        difference,
-                    })
+                differences(
+                    &named_as_on_headscale(ours.map(viewer)),
+                    &theirs.map(viewer),
+                )
+                .into_iter()
+                .map(move |difference| Seen {
+                    step: step.to_owned(),
+                    viewer: (*viewer).to_owned(),
+                    difference,
+                })
             })
             .collect();
         let unexplained: Vec<String> = found

@@ -263,6 +263,47 @@ fn may_be_ephemeral(node: NodeId, read: PluginResult<Option<Node>>) -> bool {
     }
 }
 
+/// Whether a local user may take `name`, and be known as `<name>@local`:
+/// the one called `renamed`, or a new one.
+///
+/// An `@` would let the name read as an address or as another user's
+/// login name. Users from before names were limited may have one; a name
+/// is refused while such a user is called what its holder would be known
+/// by, because a policy could then not tell the two apart.
+async fn check_new_local_name(
+    tx: &dyn Transaction,
+    name: &str,
+    renamed: Option<UserId>,
+) -> CoreResult<()> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        let hint = match name.contains('@') {
+            true => "; an email address goes in `users create --email`",
+            false => "",
+        };
+        return Err(PluginError::Invalid(format!(
+            "user name {name:?} may only have letters, digits, \"-\", \"_\" and \".\"{hint}"
+        ))
+        .into());
+    }
+    let login = User::local(UserId(0), name).login_name(&[]).into_owned();
+    let users = tx.list_users().await?;
+    let taken = users
+        .iter()
+        .any(|user| Some(user.id) != renamed && user.provider.is_local() && user.name == login);
+    if taken {
+        return Err(PluginError::Conflict(format!(
+            "{name:?} would be known as {login:?}, which is another user's name; \
+             rename that one with `users rename`"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Commit a transaction that changed something clients can see, having
 /// moved the tailnet to its next generation in it.
 async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
@@ -1375,12 +1416,14 @@ impl Tailnet {
         Ok(changed)
     }
 
-    /// Create a local user, described by `profile`. A new user can change
+    /// Create a local user, described by `profile`. The name is letters,
+    /// digits, `-`, `_` and `.`; users from before that keep theirs. A new user can change
     /// what others are known by (see [`User::login_name`]), so nodes are
     /// told.
     pub async fn create_user(&self, name: &str, profile: LocalProfile) -> CoreResult<User> {
         let (tx, user) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            check_new_local_name(&*tx, name, None).await?;
             let mut user = tx.create_user(name).await?;
             if profile != LocalProfile::default() {
                 user = tx.set_user_profile(user.id, profile).await?;
@@ -1422,6 +1465,7 @@ impl Tailnet {
     pub async fn rename_user(&self, id: UserId, name: &str) -> CoreResult<User> {
         let (tx, user) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            check_new_local_name(&*tx, name, Some(id)).await?;
             let user = tx.rename_user(id, name).await?;
             Ok((tx, user))
         })

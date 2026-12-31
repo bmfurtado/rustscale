@@ -72,8 +72,9 @@ policy file. See
 may call what.
 
 The policy file is in [Tailscale's format](https://tailscale.com/kb/1337/policy-syntax).
-A user is written with an `@`: `alice@example.com`, or `alice@` for the
-user `alice`.
+A user is written with an `@`: `alice@example.com` for someone who logs in
+through an identity provider, `alice@local` (or just `alice@`) for the
+user `alice` made with `users create`.
 
 To log in through a browser instead of a key, fill in the `[oidc]` section
 of the config and run `tailscale up --login-server <server_url>`. The

@@ -3223,7 +3223,7 @@ async fn renaming_a_user_renames_them_to_their_peers() {
                 map.login_names[&alice].clone(),
             )
         };
-        assert_eq!(known_as().await, ("alice".into(), "alice".into()));
+        assert_eq!(known_as().await, ("alice".into(), "alice@local".into()));
         let mut woken = net.subscribe();
         woken.mark_unchanged();
         let before = store.generation().await.unwrap();
@@ -3232,7 +3232,7 @@ async fn renaming_a_user_renames_them_to_their_peers() {
         assert_eq!(renamed.name, "alicia");
         assert!(store.generation().await.unwrap() > before);
         assert!(woken.has_changed().unwrap());
-        assert_eq!(known_as().await, ("alicia".into(), "alicia".into()));
+        assert_eq!(known_as().await, ("alicia".into(), "alicia@local".into()));
 
         // Refusals change nothing and wake nobody.
         net.create_user("bob", LocalProfile::default())
@@ -3265,6 +3265,22 @@ async fn renaming_a_user_renames_them_to_their_peers() {
         assert_eq!(store.generation().await.unwrap(), before);
         assert!(!woken.has_changed().unwrap());
         assert_eq!(known_as().await.0, "alicia");
+
+        // A user from before names were limited is called what a user
+        // "dave" would be known by: that name waits until they give it up.
+        let old = store.create_user("dave@local").await.unwrap();
+        for refused in [
+            net.create_user("dave", LocalProfile::default()).await,
+            net.rename_user(alice, "dave").await,
+        ] {
+            assert!(matches!(
+                refused,
+                Err(CoreError::Plugin(PluginError::Conflict(_)))
+            ));
+        }
+        // They may take it themselves.
+        let renamed = net.rename_user(old.id, "dave").await.unwrap();
+        assert_eq!(renamed.name, "dave");
     }
 }
 

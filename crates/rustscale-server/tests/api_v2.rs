@@ -153,7 +153,7 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     );
     let version = device["clientVersion"].as_str().unwrap();
     assert!(!version.is_empty(), "{device}");
-    assert_eq!(named(&devices, "laptop")["user"], "alice");
+    assert_eq!(named(&devices, "laptop")["user"], "alice@local");
     assert_eq!(named(&devices, "laptop")["tags"], Value::Null);
     assert_eq!(&api.ok(&["device", &device_id]).unwrap(), device);
 

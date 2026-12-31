@@ -45,9 +45,9 @@ impl Snapshot {
     }
 }
 
-/// A policy names a local user by name and a user from an identity
-/// provider by email, or by issuer and subject written out; never by a
-/// name they picked there.
+/// A policy names a local user as `<name>@local` or `<name>@`, and a
+/// user from an identity provider by email, or by issuer and subject
+/// written out; never by a name they picked there.
 fn policy_users(users: &[User]) -> Vec<PolicyUser> {
     users
         .iter()
@@ -60,6 +60,7 @@ fn policy_users(users: &[User]) -> Vec<PolicyUser> {
             // Only an address an identity provider vouched for names a
             // user. One an administrator noted on a local user is for
             // people to read.
+            local: user.provider.is_local(),
             email: user.vouched_email().map(str::to_owned),
             role: user.role,
         })
@@ -757,6 +758,77 @@ mod tests {
         // The local user keeps the rule; the login gains nothing from it.
         assert_eq!(peers(&engine, view, 3), [1]);
         assert!(peers(&engine, view, 2).is_empty());
+    }
+
+    #[test]
+    fn a_local_user_is_named_with_or_without_local() {
+        let from = |source: &str| {
+            let engine = AclPolicyEngine::new();
+            let policy = format!(
+                r#"{{"groups": {{"group:g": ["{source}"]}},
+                    "tagOwners": {{"tag:web": ["{source}"]}},
+                    "acls": [{{"action": "accept", "src": ["group:g"], "dst": ["tag:web:*"]}}]}}"#
+            );
+            engine.set_policy(&ctx(), Some(&policy)).unwrap();
+            engine
+        };
+        let seen_by_web = |source: &str, users: &[User]| {
+            let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
+            let nodes: &[Node] = &nodes;
+            let engine = from(source);
+            for user in users {
+                let owns = engine.check_tags(
+                    &ctx(),
+                    users,
+                    TagGiver::User(user.id),
+                    &BTreeSet::from(["tag:web".to_owned()]),
+                );
+                let reaches = peers(&engine, TailnetView { users, nodes }, 3);
+                assert_eq!(owns.is_ok(), reaches.contains(&user.id.0), "{source}");
+            }
+            peers(&engine, TailnetView { users, nodes }, 3)
+        };
+        let alice = User::local(UserId(1), "alice");
+        let mut posing = User::local(UserId(2), "alice");
+        posing.provider = rustscale_types::ProviderIdentity::new("https://idp.example", "sub-2");
+        posing.email = Some("alice@local".into());
+
+        // The same user either way, and never whoever a provider says has
+        // that address.
+        let users = [alice.clone(), posing.clone()];
+        assert_eq!(seen_by_web("alice@", &users), [1]);
+        assert_eq!(seen_by_web("alice@local", &users), [1]);
+        let users = [User::local(UserId(1), "bob"), posing];
+        assert!(seen_by_web("alice@local", &users).is_empty());
+        assert!(seen_by_web("user:*@local@", &users).is_empty());
+
+        // From before names were limited: a user called what alice is
+        // known by. Alone, the policy that names them still does. With
+        // alice there, the name fits two users and means neither.
+        let old = User::local(UserId(2), "alice@local");
+        let users = [User::local(UserId(1), "bob"), old.clone()];
+        assert_eq!(seen_by_web("alice@local", &users), [2]);
+        let users = [alice, old];
+        assert!(seen_by_web("alice@local", &users).is_empty());
+        assert_eq!(seen_by_web("alice@", &users), [1]);
+    }
+
+    #[test]
+    fn both_ways_to_name_a_local_user_are_one_user_to_a_policy_checked_alone() {
+        // Checked without a tailnet, against users made up from the
+        // names in the file.
+        let policy = |ssh_destination: &str| {
+            format!(
+                r#"{{"acls": [{{"action": "accept", "src": ["alice@"], "dst": ["10.1.0.1:22"]}}],
+                    "tests": [{{"src": "alice@local", "accept": ["10.1.0.1:22"]}}],
+                    "ssh": [{{"action": "accept", "src": ["alice@"],
+                        "dst": ["{ssh_destination}"], "users": ["root"]}}]}}"#
+            )
+        };
+        let engine = AclPolicyEngine::new();
+        engine.check(&ctx(), None, &policy("alice@local")).unwrap();
+        // Someone else's devices are still no SSH destination.
+        assert!(engine.check(&ctx(), None, &policy("bob@local")).is_err());
     }
 
     #[test]

@@ -410,7 +410,7 @@ fn without_a_provider_an_administrator_approves_the_login() {
     assert_eq!(node["hostname"], "node-a");
     a.wait_running(Duration::from_secs(60))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
-    assert_eq!(a.account().unwrap().0, "alice");
+    assert_eq!(a.account().unwrap().0, "alice@local");
     assert_eq!(a.ipv4().unwrap(), "100.64.0.1");
     // The key worked once.
     assert!(server.register_node("alice", &url).is_err());
@@ -460,7 +460,7 @@ fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_login
     assert_eq!(node["hostname"], "node-a");
     a.wait_running(Duration::from_secs(60))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
-    assert_eq!(a.account().unwrap().0, "alice");
+    assert_eq!(a.account().unwrap().0, "alice@local");
 }
 
 /// A login held under a check rule goes through once the owner of the
