@@ -275,7 +275,7 @@ pub enum LoginOutcome {
 /// itself. Because it calls another service it gets no access to tailnet
 /// state: nothing may wait on a provider while a transaction is open.
 ///
-/// `rustscale_plugin_api::testing::auth` checks what can be checked of
+/// `rustscale_plugin_api::interactive_auth_tests!` checks what can be checked of
 /// this without knowing the provider. See
 /// `docs/decisions/0033-login-providers.md`.
 #[async_trait]

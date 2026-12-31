@@ -77,6 +77,7 @@ mod tests {
     #[test]
     fn every_case_is_in_the_list_of_its_suite() {
         for (suite, source) in [
+            ("auth", include_str!("auth.rs")),
             ("auth_provider", include_str!("auth_provider.rs")),
             ("derp_source", include_str!("derp_source.rs")),
             ("dns_propagation", include_str!("dns_propagation.rs")),

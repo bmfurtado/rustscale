@@ -572,7 +572,9 @@ tests = [
     "rustscale-server::with_several_providers_the_user_chooses_and_each_answers_at_its_own_address",
     "rustscale-server::a_provider_cannot_sign_people_in_as_the_users_of_another",
     "rustscale-server::an_ssh_check_goes_to_the_provider_that_knows_the_user",
-    "rustscale-auth-oidc::the_plugin_keeps_the_rules_of_every_login_provider",
+    "rustscale-auth-oidc::the_login_page_is_told_which_login_it_is_for",
+    "rustscale-auth-oidc::an_answer_that_proves_nothing_is_denied",
+    "rustscale-auth-oidc::a_provider_is_called_by_its_name_and_vouches_for_its_own_users",
 ]
 
 [[feature]]
