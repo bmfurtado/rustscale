@@ -847,6 +847,54 @@ mod tests {
     }
 
     #[test]
+    fn the_local_domain_gives_nobody_an_ssh_login() {
+        let from_provider = |id: u64, name: &str, email: &str| {
+            let mut user = User::local(UserId(id), name);
+            let subject = format!("sub-{id}");
+            user.provider = rustscale_types::ProviderIdentity::new("https://idp.example", subject);
+            user.email = Some(email.into());
+            user
+        };
+        let mut noted = User::local(UserId(2), "bob");
+        noted.email = Some("bob@local".into());
+        let users = [
+            User::local(UserId(1), "alice"),
+            noted,
+            from_provider(3, "carol", "carol@local"),
+            from_provider(4, "dave", "dave@example.com"),
+        ];
+        let nodes = [
+            node(1, 1, &[]),
+            node(2, 2, &[]),
+            node(3, 3, &[]),
+            node(4, 4, &[]),
+            node(5, 1, &["tag:web"]),
+        ];
+        let logins = |domain: &str| -> Vec<String> {
+            let engine = AclPolicyEngine::new();
+            let policy = format!(
+                r#"{{"tagOwners": {{"tag:web": []}},
+                    "ssh": [{{"action": "accept", "src": ["autogroup:member"],
+                        "dst": ["tag:web"], "users": ["localpart:*@{domain}"]}}]}}"#
+            );
+            engine.set_policy(&ctx(), Some(&policy)).unwrap();
+            let view = TailnetView {
+                users: &users,
+                nodes: &nodes,
+            };
+            let rules = engine.ssh_rules_for(&ctx(), view, NodeId(5)).unwrap();
+            (rules.iter())
+                .flat_map(|rule| rule.ssh_users.values())
+                .filter(|login| !login.is_empty())
+                .cloned()
+                .collect()
+        };
+        assert_eq!(logins("example.com"), ["dave"]);
+        assert!(logins("local").is_empty());
+        assert!(logins("LOCAL").is_empty());
+    }
+
+    #[test]
     fn both_ways_to_name_a_local_user_are_one_user_to_a_policy_checked_alone() {
         // Checked without a tailnet, against users made up from the
         // names in the file.

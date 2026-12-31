@@ -563,6 +563,16 @@ async fn list_users(
     Ok(Json(views.collect()))
 }
 
+/// Whether `user`, one of `everyone`, is listed under `login`, which for
+/// a local user may be given without its `@local`.
+fn is_known_by(
+    user: &rustscale_types::User,
+    everyone: &[rustscale_types::User],
+    login: &str,
+) -> bool {
+    user.login_name(everyone) == login || user.is_local_user_named(login)
+}
+
 /// The user known by `login`: what they are listed under, which for a
 /// local user may be given without its `@local`. Never the name a user
 /// from an identity provider chose there, which must not decide who is
@@ -570,9 +580,7 @@ async fn list_users(
 async fn user_by_login(state: &AppState, login: &str) -> Result<rustscale_types::User, ApiError> {
     let users = state.tailnet.plugins().store.list_users().await?;
     only_user(
-        users
-            .iter()
-            .filter(|user| user.login_name(&users) == login || user.is_local_user_named(login)),
+        users.iter().filter(|user| is_known_by(user, &users, login)),
         login,
     )?
     .ok_or_else(|| {
@@ -937,6 +945,19 @@ async fn list_nodes(
 ) -> ApiResult<Vec<Node>> {
     let name_of = user_names(&state).await?;
     let nodes = state.tailnet.plugins().store.list_nodes().await?;
+    // The users the filter fits.
+    let owners: Option<BTreeSet<_>> = match &filter.user {
+        Some(login) => {
+            let users = state.tailnet.plugins().store.list_users().await?;
+            Some(
+                (users.iter())
+                    .filter(|user| is_known_by(user, &users, login))
+                    .map(|user| user.id)
+                    .collect(),
+            )
+        }
+        None => None,
+    };
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
     let without_ipv4 = state
         .tailnet
@@ -946,15 +967,12 @@ async fn list_nodes(
     Ok(Json(
         nodes
             .into_iter()
+            .filter(|n| {
+                (owners.as_ref()).is_none_or(|owners| n.user.is_some_and(|id| owners.contains(&id)))
+            })
             .map(|n| {
                 let user = name_of(n.user);
                 node_view(&state, &serving, &without_ipv4, n, user)
-            })
-            .filter(|n| {
-                filter.user.as_ref().is_none_or(|wanted| {
-                    let bare = n.user.as_deref().and_then(rustscale_types::without_local);
-                    n.user.as_ref() == Some(wanted) || bare == Some(wanted)
-                })
             })
             .filter(|n| {
                 filter

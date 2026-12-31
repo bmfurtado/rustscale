@@ -47,8 +47,9 @@ fitted neither side.
 - **A name has only letters, digits, `-`, `_` and `.`**, when a user is
   created or renamed. With an `@` it could read as an address or as
   another local user's login name. This is stricter than Headscale,
-  which allows one `@`. As there, letters of any script will do, so
-  that people can be called what they are called. Only administrators
+  which allows one `@`. As there, a letter may be of
+  any script (`zoë`), but a combining mark is no letter, so names in
+  scripts that need them go in `--display-name`. Only administrators
   give these names, so it is up to them not to make two that look alike.
 - **An address in `@local` from an identity provider names nobody.** The
   user is known by issuer and subject instead, as when the provider

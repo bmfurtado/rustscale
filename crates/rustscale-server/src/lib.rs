@@ -924,6 +924,8 @@ mod tests {
         );
         assert_eq!(rename(1, "alicia").await.0, StatusCode::OK);
         for bad in [
+            // `zoë` with the dots as a character of their own.
+            "zoe\u{308}",
             "alicia@local",
             "alicia@example.com",
             "a b",
@@ -2941,6 +2943,25 @@ mod tests {
             let (_, found) = call(&app, "GET", &format!("/v1/users?name={query}"), None).await;
             let users = usize::from(!name.ends_with('@'));
             assert_eq!(found.as_array().unwrap().len(), users, "{name}");
+        }
+
+        // Only a local user's login name has a shorter form.
+        let store = &state.tailnet.plugins().store;
+        let carol = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "c@local"),
+            name: "carol".into(),
+            display_name: None,
+            email: None,
+            profile_pic_url: None,
+        };
+        let carol = store.upsert_provider_user(carol).await.unwrap();
+        let mut node = store.list_nodes().await.unwrap().remove(0);
+        node.user = Some(carol.id);
+        store.update_node(node).await.unwrap();
+        for (login, nodes) in [("c%40local", 1), ("c", 0)] {
+            let path = format!("/v1/nodes?user=https://idp.example%23{login}");
+            let (_, found) = call(&app, "GET", &path, None).await;
+            assert_eq!(found.as_array().unwrap().len(), nodes, "{login}: {found}");
         }
 
         // From before names were limited: a user called what alice is
