@@ -172,6 +172,13 @@ install chromium` in `web/`) and is skipped where a piece is missing.
 `RUSTSCALE_TS_VERSION` picks the `tailscale/tailscale` image tag for
 integration tests (default `stable`).
 
+### Supported Tailscale clients
+
+The latest ten minor releases, today 1.86 to 1.104. An older client is
+refused and told to update. The tests run with the newest stable release,
+the newest unstable one and the oldest supported one. See
+[the decision](docs/decisions/0025-client-versions.md).
+
 See [docs/testing.md](docs/testing.md) for how conformance is checked.
 
 ## License

@@ -105,6 +105,14 @@ pub fn comparable(netmap: &Value) -> Value {
     if let Some(top) = map.as_object_mut() {
         top.remove("PacketFilterRules");
     }
+    // Older clients print these two as well: the node's own capabilities
+    // as a set, in no order, and when its key expires.
+    if let Some(caps) = map.get_mut("AllCaps").and_then(Value::as_array_mut) {
+        caps.sort_by_key(ToString::to_string);
+    }
+    if map.get("Expiry").is_some_and(|expiry| !expiry.is_null()) {
+        map["Expiry"] = json!("<time>");
+    }
     let regions = map["DERPMap"]["Regions"].as_object_mut();
     for region in regions.into_iter().flat_map(|regions| regions.values_mut()) {
         for relay in region["Nodes"].as_array_mut().into_iter().flatten() {

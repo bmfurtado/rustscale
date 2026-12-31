@@ -51,7 +51,10 @@ pub use kind::KindCluster;
 pub use logsink::LogSink;
 pub use nameserver::Nameserver;
 pub use rustscale::{RustscaleProcess, free_port, http_get};
-pub use tailscale::{GreetingHost, HeldSsh, SshLogin, TailscaleNode, UpOutcome, tailscale_version};
+pub use tailscale::{
+    GreetingHost, HeldSsh, SshLogin, TailscaleNode, UpOutcome, tailscale_is_at_least,
+    tailscale_version,
+};
 pub use terraform::provider_acceptance_tests;
 
 /// Skip a test with a message when Docker is not reachable. Integration tests

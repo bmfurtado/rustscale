@@ -19,10 +19,11 @@ use rustscale_harness::{
 };
 
 struct Setup {
-    net: Network,
     _relay: EmbeddedRelay,
     dex: Dex,
     server: RustscaleProcess,
+    // Last, because Docker keeps a network that a container is still on.
+    net: Network,
 }
 
 /// Dex, and a rustscale server with its own relay that logs users in
@@ -56,8 +57,13 @@ fn browser() -> Browser {
 
 impl Setup {
     fn start_login(&self, node: &TailscaleNode) -> String {
+        // By address, so that the client can log in again right away: it
+        // redials a server with a name on port 443 only, if it dialled it
+        // less than two minutes before, and the test server does not
+        // listen there.
+        let login_server = node.with_address(&self.server.login_server()).unwrap();
         let url = node
-            .start_login(&self.server.login_server(), Duration::from_secs(30))
+            .start_login(&login_server, Duration::from_secs(30))
             .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", self.server.logs()));
         let prefix = format!("{}/register/", self.server.login_server());
         assert!(url.starts_with(&prefix), "{url}");
@@ -312,11 +318,8 @@ fn signing_in_is_not_enough_without_being_allowed_and_confirming() {
 #[ignore = "needs docker; run in the integration CI job"]
 fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
     require_docker!();
-    // A client that redials within two minutes of its last dial insists
-    // on HTTPS on port 443, which this plain-HTTP test server does not
-    // offer, and logging in again is a redial. So the key outlives that
-    // window.
-    let s = setup("[node]\nexpiry = \"135s\"", "");
+    // Long enough to log in and to be seen by the other node.
+    let s = setup("[node]\nexpiry = \"30s\"", "");
     s.server.create_user("ops").unwrap();
     // The other node is tagged, so that its key does not run out too.
     s.server
@@ -346,7 +349,7 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
     // The key runs out: the client notices by itself and asks to log in,
     // and its peer lists it as expired and offline. The tagged node
     // stays up.
-    b.wait_for_state("NeedsLogin", Duration::from_secs(170))
+    b.wait_for_state("NeedsLogin", Duration::from_secs(65))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

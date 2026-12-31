@@ -51,7 +51,10 @@ local user, and the device's own SSH server applies them.
   Only that exact name is covered, as on Tailscale: under
   `autogroup:nonroot` every other name is passed to the device as
   written, and the device decides. Tailscale's Linux client turns away
-  `00`, `000` and `+0` itself, which a test with real clients checks.
+  `00`, `000` and `+0` itself since 1.104, which a test with real clients
+  checks. **An older one lets such a login in as root**, under any server.
+  Until every device with an SSH server runs 1.104 or later, name the
+  logins you want instead of using `autogroup:nonroot`.
   What a name such as `toor` on a BSD or `Root` on macOS comes to under
   `autogroup:nonroot` is likewise the device's answer, there as on
   Tailscale: the user map has no way to refuse a kind of name, only

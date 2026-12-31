@@ -14,6 +14,21 @@ pub fn tailscale_version() -> String {
     std::env::var("RUSTSCALE_TS_VERSION").unwrap_or_else(|_| "stable".into())
 }
 
+/// Whether the client under test is release `1.<minor>` or later, going
+/// by its image tag. A tag that names no release (`stable`, `unstable`)
+/// is a later one.
+pub fn tailscale_is_at_least(minor: u32) -> bool {
+    release_is_at_least(&tailscale_version(), minor)
+}
+
+fn release_is_at_least(tag: &str, minor: u32) -> bool {
+    tag.trim_start_matches('v')
+        .strip_prefix("1.")
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|own| own.parse::<u32>().ok())
+        .is_none_or(|own| own >= minor)
+}
+
 /// An official `tailscaled` in a container, using userspace networking so it
 /// needs no extra privileges.
 #[derive(Debug)]
@@ -123,6 +138,13 @@ impl TailscaleNode {
     /// through.
     pub fn start_relay_only(net: &Network, hostname: &str) -> anyhow::Result<Self> {
         Self::start_with_env(net, hostname, &["TS_DEBUG_ALWAYS_USE_DERP=true"])
+    }
+
+    /// Like [`start`](Self::start), for the release `version` (an image
+    /// tag such as `v1.84`) whatever version the tests run with.
+    pub fn start_version(net: &Network, hostname: &str, version: &str) -> anyhow::Result<Self> {
+        let image = format!("tailscale/tailscale:{version}");
+        Self::start_image(&[net], hostname, &image, &[], &[], true)
     }
 
     /// Like [`start`](Self::start), with extra `NAME=value` environment
@@ -378,6 +400,18 @@ impl TailscaleNode {
         })
     }
 
+    /// `url` with its host replaced by the address this node finds for it.
+    pub fn with_address(&self, url: &str) -> anyhow::Result<String> {
+        let rest = url.strip_prefix("http://").context("not an http URL")?;
+        let host = rest.split([':', '/']).next().unwrap_or_default();
+        let found = self.container.exec_ok(&["getent", "hosts", host])?;
+        let address = found
+            .split_whitespace()
+            .next()
+            .with_context(|| format!("{} finds no address for {host}", self.hostname))?;
+        Ok(url.replacen(host, address, 1))
+    }
+
     /// Keep the client from reaching `host`: the name resolves to the
     /// container itself, where nothing answers.
     pub fn block_host(&self, host: &str) -> anyhow::Result<()> {
@@ -541,25 +575,44 @@ impl TailscaleNode {
         timeout: Duration,
     ) -> anyhow::Result<String> {
         // Any URL from an earlier login must not be mistaken for the new one.
-        let before = self.status()?["AuthURL"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let before = self.login_url()?;
         let mut args = vec!["exec", "-d", self.container.name(), "tailscale"];
         args.extend_from_slice(command);
         args.extend_from_slice(&["--login-server", login_server, "--hostname", &self.hostname]);
         crate::docker::docker(args)?;
         let deadline = Instant::now() + timeout;
         loop {
-            let status = self.status()?;
-            match status["AuthURL"].as_str() {
-                Some(url) if !url.is_empty() && url != before => return Ok(url.to_owned()),
+            match self.login_url()? {
+                Some(url) if Some(&url) != before.as_ref() => return Ok(url),
                 _ if Instant::now() >= deadline => {
-                    bail!("{} showed no login URL: {status:#}", self.hostname)
+                    bail!(
+                        "{} showed no login URL: {:#}",
+                        self.hostname,
+                        self.status()?
+                    )
                 }
                 _ => sleep(Duration::from_millis(250)),
             }
         }
+    }
+
+    /// The login URL the client shows its user now, if any.
+    ///
+    /// Before 1.90 a client that was connected forgets the URL right
+    /// after it is given one, whatever the server, and shows none. For
+    /// such a client it is the last one in its log.
+    fn login_url(&self) -> anyhow::Result<Option<String>> {
+        let url = if tailscale_is_at_least(90) {
+            self.status()?["AuthURL"].as_str().map(str::to_owned)
+        } else {
+            self.container
+                .logs()
+                .lines()
+                .rev()
+                .find_map(|line| line.split_once("control: AuthURL is "))
+                .map(|(_, url)| url.trim().to_owned())
+        };
+        Ok(url.filter(|url| !url.is_empty()))
     }
 
     /// The client's `BackendState`: `NeedsLogin`, `Running`, ...
@@ -687,11 +740,63 @@ impl TailscaleNode {
 
     /// `tailscale dns status --json`: the DNS settings the client took
     /// from the control server.
+    ///
+    /// The flag came with 1.96. The command prints parts of what the
+    /// client's status, network map and preferences say, so for an older
+    /// client the same parts are taken from there. How the machine's own
+    /// DNS is set up (`SystemDNS`) is then left out.
     pub fn dns_status(&self) -> anyhow::Result<serde_json::Value> {
+        if !tailscale_is_at_least(96) {
+            return self.dns_status_from_its_parts();
+        }
         let text = self
             .container
             .exec_ok(&["tailscale", "dns", "status", "--json"])?;
         serde_json::from_str(&text).context("parsing tailscale dns status --json")
+    }
+
+    fn dns_status_from_its_parts(&self) -> anyhow::Result<serde_json::Value> {
+        let prefs = self.container.exec_ok(&["tailscale", "debug", "prefs"])?;
+        let prefs: serde_json::Value =
+            serde_json::from_str(&prefs).context("parsing tailscale debug prefs")?;
+        let status = self.status()?;
+        let mut dns = self.netmap()?["DNS"].take();
+        let mut out = serde_json::json!({
+            "TailscaleDNS": prefs["CorpDNS"],
+            "CurrentTailnet": {
+                "MagicDNSEnabled": status["CurrentTailnet"]["MagicDNSEnabled"],
+                "MagicDNSSuffix": status["CurrentTailnet"]["MagicDNSSuffix"],
+                "SelfDNSName": status["Self"]["DNSName"],
+            },
+        });
+        // Routes the client answers itself have no resolvers, and the
+        // command leaves them out.
+        let mut routes = dns["Routes"].take();
+        if let Some(routes) = routes.as_object_mut() {
+            routes.retain(|_, to| to.as_array().is_some_and(|to| !to.is_empty()));
+        }
+        out["SplitDNSRoutes"] = match routes {
+            serde_json::Value::Null => serde_json::json!({}),
+            routes => routes,
+        };
+        if let Some(domains) = dns["Domains"].as_array_mut() {
+            domains.sort_by_key(ToString::to_string);
+        }
+        for (field, printed_as) in [
+            ("Resolvers", "Resolvers"),
+            ("FallbackResolvers", "FallbackResolvers"),
+            ("Domains", "SearchDomains"),
+            ("Nameservers", "Nameservers"),
+            ("CertDomains", "CertDomains"),
+            ("ExtraRecords", "ExtraRecords"),
+            ("ExitNodeFilteredSet", "ExitNodeFilteredSet"),
+        ] {
+            let value = dns[field].take();
+            if !value.is_null() {
+                out[printed_as] = value;
+            }
+        }
+        Ok(out)
     }
 
     /// Ask this node's own resolver (the one behind 100.100.100.100) for
@@ -1116,5 +1221,21 @@ impl GreetingHost {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::release_is_at_least;
+
+    #[test]
+    fn image_tags_are_read_as_releases() {
+        assert!(!release_is_at_least("v1.86", 96));
+        assert!(!release_is_at_least("1.95.9", 96));
+        assert!(release_is_at_least("v1.96", 96));
+        assert!(release_is_at_least("v1.104.7", 96));
+        // Tags that move with the newest releases.
+        assert!(release_is_at_least("stable", 96));
+        assert!(release_is_at_least("unstable", 96));
     }
 }

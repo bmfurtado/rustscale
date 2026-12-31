@@ -363,6 +363,15 @@ impl Headscale {
     /// Create a reusable pre-auth key for `user_id` whose nodes get
     /// `tags`, e.g. `tag:server`.
     pub fn create_tagged_auth_key(&self, user_id: u64, tags: &[&str]) -> anyhow::Result<String> {
+        self.create_key(user_id, &["--reusable"], tags)
+    }
+
+    /// Create a pre-auth key for `user_id` that one node can use, once.
+    pub fn create_single_use_auth_key(&self, user_id: u64) -> anyhow::Result<String> {
+        self.create_key(user_id, &[], &[])
+    }
+
+    fn create_key(&self, user_id: u64, options: &[&str], tags: &[&str]) -> anyhow::Result<String> {
         let user = user_id.to_string();
         let tags = tags.join(",");
         let mut args = vec![
@@ -371,10 +380,10 @@ impl Headscale {
             "create",
             "--user",
             &user,
-            "--reusable",
             "--expiration",
             "1h",
         ];
+        args.extend_from_slice(options);
         if !tags.is_empty() {
             args.extend_from_slice(&["--tags", &tags]);
         }
