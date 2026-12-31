@@ -968,10 +968,21 @@ mod tests {
         engine.check(&ctx(), None, &policy("alice@local")).unwrap();
         // Someone else's devices are still no SSH destination.
         assert!(engine.check(&ctx(), None, &policy("bob@local")).is_err());
-        // So are the two ways to name one who is called like an address.
-        let policy = r#"{"acls": [{"action": "accept",
-                "src": ["bob@example.com@local"], "dst": ["10.1.0.1:22"]}],
-            "tests": [{"src": "bob@example.com", "accept": ["10.1.0.1:22"]}]}"#;
+    }
+
+    #[test]
+    fn an_address_and_a_local_user_called_like_it_are_two_users_to_a_policy_checked_alone() {
+        let policy = r#"{"groups": {"group:g": ["bob@example.com@local"]},
+            "acls": [
+                {"action": "accept", "src": ["user:*@example.com"], "dst": ["10.1.0.1:22"]},
+                {"action": "accept", "src": ["group:g"], "dst": ["10.1.0.2:22"]},
+                {"action": "accept", "src": ["user:*@local"], "dst": ["10.1.0.3:22"]}],
+            "tests": [
+                {"src": "bob@example.com", "accept": ["10.1.0.1:22"],
+                    "deny": ["10.1.0.2:22", "10.1.0.3:22"]},
+                {"src": "bob@example.com@local", "accept": ["10.1.0.2:22", "10.1.0.3:22"],
+                    "deny": ["10.1.0.1:22"]}]}"#;
+        let engine = AclPolicyEngine::new();
         engine.check(&ctx(), None, policy).unwrap();
     }
 
