@@ -186,6 +186,20 @@ impl IpSet {
         self.ranges.iter().any(|range| range.overlaps(&probe))
     }
 
+    /// The lowest address of `net`, after its network address, that is
+    /// not in the set.
+    pub fn first_free_in(&self, net: IpNet) -> Option<IpAddr> {
+        let within = Range::of_net(net);
+        let mut free = within.from.checked_add(1)?;
+        // Sorted, so one pass passes over every range in the way.
+        for range in self.ranges.iter().filter(|range| range.v6 == within.v6) {
+            if range.from <= free && free <= range.to {
+                free = range.to.checked_add(1)?;
+            }
+        }
+        (free <= within.to).then(|| value_addr(within.v6, free))
+    }
+
     /// Whether any address of `net` is in the set.
     pub fn overlaps_net(&self, net: IpNet) -> bool {
         let probe = Range::of_net(net);

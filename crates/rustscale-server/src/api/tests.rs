@@ -7,6 +7,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use rustscale_noise::ControlKey;
+use rustscale_plugin_api::Store;
+use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::{MachineKey, NodeId, NodeKey, Role, User};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -2174,6 +2176,10 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     assert_eq!(validate(COMMENTED).await, "{}");
     assert!(!message(validate("{").await).is_empty());
     assert!(!message(validate(r#"{"acl": []}"#).await).is_empty());
+    assert_eq!(
+        message(validate(r#"{"acls": [], "acls": []}"#).await),
+        r#"the policy gives "acls" more than once"#
+    );
     assert!(!message(validate("3").await).is_empty());
     assert_eq!(state.tailnet.policy().await.unwrap(), None);
 
@@ -2189,6 +2195,12 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     assert_eq!(validate(open).await, "");
     let closed = r#"[{"src": "tag:ci", "deny": ["100.64.0.9:80"]}]"#;
     assert!(message(validate(closed).await).contains("100.64.0.9:80"));
+    // An expectation that would be dropped is not said to hold.
+    let twice = r#"[{"src": "tag:ci", "accept": ["100.64.0.9:443"], "accept": ["100.64.0.9:80"]}]"#;
+    assert_eq!(
+        message(validate(twice).await),
+        r#"tests[0] gives "accept" more than once"#
+    );
     // They take the place of the file's own, however it spells the name.
     const OWN_TESTS: &str = r#"{"TagOwners": {"tag:ci": []},
         "Tests": [{"src": "tag:ci", "accept": ["100.64.0.9:443"]}]}"#;
@@ -2199,6 +2211,56 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
         state.tailnet.policy().await.unwrap().as_deref(),
         Some(COMMENTED)
     );
+}
+
+/// A file stored by an earlier version may have a form that is refused
+/// in a new one. Tests sent alone are judged by what is in force, and
+/// where that cannot be done they are not blamed for it.
+#[tokio::test]
+async fn tests_sent_alone_are_not_blamed_for_the_file_in_force() {
+    // The answer to tests sent alone while `file` is in force.
+    async fn answer(file: &str, tests: &'static str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        // Written past the server, which would refuse it today.
+        let store = SqliteStore::open(&path).unwrap();
+        store.set_policy(Some(file)).await.unwrap();
+        drop(store);
+        let cfg = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[derp]\nurls = []\n\
+             [store]\nbackend = \"sqlite\"\npath = {path:?}\n\
+             [dns]\nbase_domain = \"ts.example.com\""
+        ))
+        .unwrap();
+        let state = AppState::new(
+            build_tailnet(&cfg).await.unwrap(),
+            Arc::new(ControlKey::generate().unwrap()),
+            &cfg.server_url,
+        );
+        let token = token(&state, &["policy_file:read"], &[]).await;
+        let app = router(state);
+        let (status, _, body) = policy_call(&app, &token, "POST", "acl/validate", &[], tests).await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    }
+
+    let denied = r#"[{"src": "100.64.0.1", "deny": ["100.64.0.9:80"]}]"#;
+    let routes = r#"{"acls": [], "autoApprovers": {"routes": {"fd00:0::/8": [], "fd00::/8": []}}}"#;
+    let refused: Value = serde_json::from_str(&answer(routes, denied).await).unwrap();
+    assert_eq!(
+        refused["message"],
+        "the tests were not run, because the policy file in force has to be corrected first: \
+         autoApprovers.routes gives the same route twice, as \"fd00:0::/8\" and \"fd00::/8\""
+    );
+
+    // Of a section given twice the last one is in force, and the tests
+    // are judged by it.
+    let all = r#"[{"action": "accept", "src": ["*"], "dst": ["*:*"]}]"#;
+    let closed_last = format!(r#"{{"acls": {all}, "acls": []}}"#);
+    assert_eq!(answer(&closed_last, denied).await, "");
+    let open_last = format!(r#"{{"acls": [], "acls": {all}}}"#);
+    let failed = answer(&open_last, denied).await;
+    assert!(failed.contains("want: Drop, got: Accept"), "{failed}");
 }
 
 const DNS: &str = "/api/v2/tailnet/-/dns/configuration";
