@@ -556,9 +556,11 @@ tests = [
 id = "auth.login-providers"
 area = "auth"
 source = "rustscale"
-description = "Login plugins for any provider that answers through the browser, with a query or a posted form, and several side by side with a page to choose; the configuration file describes one"
-status = "partial"
+description = "Login plugins for any provider that answers through the browser, with a query or a posted form, and several side by side with a page to choose"
+status = "implemented"
 tests = [
+    "rustscale-server::with_two_providers_people_choose_and_each_signs_in_its_own_users",
+    "rustscale-server::login_providers_beside_oidc_have_names_and_issuers_of_their_own",
     "rustscale-server::a_person_signs_in_through_a_provider_that_posts_its_answer",
     "rustscale-server::an_answer_posted_from_the_provider_is_posted_again_with_the_cookie",
     "rustscale-server::a_login_is_answered_once_in_time_by_its_browser_and_not_after_a_later_one",

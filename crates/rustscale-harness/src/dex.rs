@@ -135,8 +135,19 @@ staticPasswords:
     /// The `[oidc]` section that points rustscale at this Dex. `extra`
     /// is appended to it, e.g. `allowed_users = [...]`.
     pub fn rustscale_config(&self, extra: &str) -> String {
+        self.config_section("[oidc]", extra)
+    }
+
+    /// As [`rustscale_config`](Self::rustscale_config), as one of
+    /// several providers, called `name`. Its redirect URI is
+    /// `<server_url>/login/<name>/callback`.
+    pub fn rustscale_named_config(&self, name: &str, extra: &str) -> String {
+        self.config_section(&format!("[[oidc_providers]]\nname = {name:?}"), extra)
+    }
+
+    fn config_section(&self, heading: &str, extra: &str) -> String {
         format!(
-            "[oidc]\n\
+            "{heading}\n\
              issuer = \"{}\"\n\
              client_id = \"{}\"\n\
              client_secret = \"{}\"\n\

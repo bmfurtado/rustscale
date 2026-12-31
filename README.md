@@ -84,7 +84,9 @@ To log in through a browser instead of a key, fill in the `[oidc]` section
 of the config and run `tailscale up --login-server <server_url>`. The
 client prints a login URL; after signing in at the provider you confirm
 the device and it joins. Without `[oidc]`, the page behind that URL shows
-a `rustscale nodes register` command for an administrator to run.
+a `rustscale nodes register` command for an administrator to run. With
+more providers under `[[oidc_providers]]`, a page asks which one to sign in
+with.
 
 After `rustscale settings set --device-approval true`, a new device
 registers and then waits: it reaches no other device until an
