@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { type Dispatch, type SetStateAction, useCallback, useEffect, useRef, useState } from "react";
 import { type Session, describe, fetchSession, signOut } from "./api";
 import { Dns } from "./dns";
 import { Keys } from "./keys";
@@ -19,15 +19,84 @@ type State =
 
 export function App() {
   const [state, setState] = useState<State>({ at: "loading" });
+  // Kept here and not with the policy page, so that neither a look at
+  // another page nor the end of the session loses what was typed.
+  const [draft, setDraft] = useState<PolicyDraft | null>(null);
+  const owner = useRef<number | null>(null);
+  // Only the newest look at the session counts, and none that was on its
+  // way when the person signed out.
+  const newest = useRef(0);
+
+  /** Look who is signed in now, and say whether anybody is. */
+  const look = useCallback(async (): Promise<boolean> => {
+    newest.current += 1;
+    const mine = newest.current;
+    const session = await fetchSession();
+    if (mine !== newest.current) {
+      return session !== null;
+    }
+    if (!session) {
+      setDraft((now) => (isEdited(now) ? now : null));
+      setState({ at: "signed-out" });
+      return false;
+    }
+    // What one person typed is not for the next.
+    if (owner.current !== session.user.id) {
+      owner.current = session.user.id;
+      setDraft(null);
+    }
+    setState((now) =>
+      // The same session is left alone, or every page would load again.
+      now.at === "signed-in" && JSON.stringify(now.session) === JSON.stringify(session)
+        ? now
+        : { at: "signed-in", session },
+    );
+    return true;
+  }, []);
+
+  /** No answer: what is shown stays, and the next request says why. */
+  const failed = useCallback((error: unknown) => {
+    setState((now) => (now.at === "loading" ? { at: "failed", why: describe(error) } : now));
+  }, []);
 
   const load = useCallback(() => {
     setState({ at: "loading" });
-    fetchSession().then(
-      (session) => setState(session ? { at: "signed-in", session } : { at: "signed-out" }),
-      (error: unknown) => setState({ at: "failed", why: describe(error) }),
-    );
-  }, []);
+    look().catch(failed);
+  }, [look, failed]);
   useEffect(load, [load]);
+
+  // The person may have signed in again in another tab, which gives the
+  // whole browser a new session.
+  useEffect(() => {
+    const back = () => {
+      look().catch(failed);
+    };
+    window.addEventListener("focus", back);
+    return () => window.removeEventListener("focus", back);
+  }, [look, failed]);
+
+  const edited = isEdited(draft);
+  useEffect(() => {
+    if (!edited) {
+      return;
+    }
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [edited]);
+
+  /** The server says that the session has ended. */
+  const ended = useCallback(() => {
+    newest.current += 1;
+    setDraft((now) => (isEdited(now) ? now : null));
+    setState({ at: "signed-out" });
+  }, []);
+  /** The person has ended it. */
+  const left = useCallback(() => {
+    newest.current += 1;
+    setDraft(null);
+    setState({ at: "signed-out" });
+  }, []);
 
   switch (state.at) {
     case "loading":
@@ -37,7 +106,7 @@ export function App() {
         </main>
       );
     case "signed-out":
-      return <SignIn />;
+      return edited ? <SignInAgain look={look} /> : <SignIn />;
     case "failed":
       return (
         <main className="center">
@@ -51,8 +120,56 @@ export function App() {
         </main>
       );
     case "signed-in":
-      return <Console session={state.session} onSignedOut={() => setState({ at: "signed-out" })} />;
+      return (
+        <Console
+          key={state.session.user.id}
+          session={state.session}
+          draft={draft}
+          setDraft={setDraft}
+          onEnded={ended}
+          onLeft={left}
+        />
+      );
   }
+}
+
+/**
+ * Shown when the session ended under changes that are not saved. They
+ * are in this tab alone, so signing in happens in another.
+ */
+function SignInAgain({ look }: { look: () => Promise<boolean> }) {
+  const [problem, setProblem] = useState<string | null>(null);
+  const goOn = () => {
+    look().then(
+      (signedIn) => setProblem(signedIn ? null : "Nobody is signed in with this browser yet."),
+      (error: unknown) => setProblem(describe(error)),
+    );
+  };
+  return (
+    <main className="center">
+      <section className="card">
+        <p className="brand">rustscale</p>
+        <h1>Your session has ended</h1>
+        <p>
+          Your changes to the access policy are not saved. They are kept in this tab as long as it
+          is open: sign in again in a new tab, with the same account, and come back to this one.
+        </p>
+        {problem && (
+          <p className="problem inset" role="alert">
+            {problem}
+          </p>
+        )}
+        <div className="buttons start">
+          <a className="button primary" href="/admin/login" target="_blank" rel="noopener">
+            Sign in in a new tab
+          </a>
+          <button type="button" onClick={goOn}>
+            Continue
+          </button>
+        </div>
+      </section>
+    </main>
+  );
 }
 
 function SignIn() {
@@ -87,15 +204,20 @@ function SignIn() {
 
 interface ConsoleProps {
   session: Session;
-  onSignedOut: () => void;
+  draft: PolicyDraft | null;
+  setDraft: Dispatch<SetStateAction<PolicyDraft | null>>;
+  /** The session has ended by itself, or was ended by someone else. */
+  onEnded: () => void;
+  /** The person has signed out. */
+  onLeft: () => void;
 }
 
-function Console({ session, onSignedOut }: ConsoleProps) {
+function Console({ session, draft, setDraft, onEnded, onLeft }: ConsoleProps) {
   const path = usePath();
   const [problem, setProblem] = useState<string | null>(null);
   const leave = useCallback(() => {
-    signOut(session).then(onSignedOut, (error: unknown) => setProblem(describe(error)));
-  }, [session, onSignedOut]);
+    signOut(session).then(onLeft, (error: unknown) => setProblem(describe(error)));
+  }, [session, onLeft]);
   const { user } = session;
 
   return (
@@ -143,25 +265,19 @@ function Console({ session, onSignedOut }: ConsoleProps) {
         </p>
       )}
       <main className="page">
-        <ServerProvider session={session} onSignedOut={onSignedOut}>
-          <Page path={path} session={session} />
+        <ServerProvider session={session} onSignedOut={onEnded}>
+          <Page path={path} session={session} draft={draft} setDraft={setDraft} />
         </ServerProvider>
       </main>
     </div>
   );
 }
 
-function Page({ path, session }: { path: string; session: Session }) {
-  const [draft, setDraft] = useState<PolicyDraft | null>(null);
-  const edited = isEdited(draft);
-  useEffect(() => {
-    if (!edited) {
-      return;
-    }
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [edited]);
+interface PageProps extends Pick<ConsoleProps, "session" | "draft" | "setDraft"> {
+  path: string;
+}
+
+function Page({ path, session, draft, setDraft }: PageProps) {
   if (path === "/") {
     return <Overview session={session} />;
   }
