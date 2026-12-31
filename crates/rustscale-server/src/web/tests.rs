@@ -953,3 +953,41 @@ async fn a_person_makes_an_access_token_of_their_own_in_the_console() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(store.list_personal_tokens().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn the_console_is_told_which_dns_settings_the_file_has() {
+    let mut site = site("https://rs.example", None);
+    let file = crate::config::Config::from_toml(
+        "server_url = \"https://rs.example\"\n[dns]\nbase_domain = \"ts.example.com\"\n\
+         search_domains = []\n\
+         extra_records = [{ name = \"wiki.example.com\", value = \"100.64.0.9\" }]\n\
+         [dns.nameservers]\nglobal = [\"9.9.9.9\"]",
+    )
+    .unwrap();
+    site.state.tailnet = rustscale_core::Tailnet::with_config(
+        site.state.tailnet.plugins().clone(),
+        rustscale_core::CoreConfig {
+            base_domain: file.dns.base_domain.clone(),
+            dns: file.dns.choices().unwrap(),
+            extra_records: file.dns.records().unwrap(),
+            ..Default::default()
+        },
+    );
+    site.app = crate::router(site.state.clone());
+    assert_eq!(
+        site.get("/admin/api/dns", "").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    site.local_user("ann", Role::Auditor).await;
+    let (cookie, _) = site.console_of("ann").await;
+    let page = site.get("/admin/api/dns", &cookie).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&page.body).unwrap(),
+        json!({
+            "base_domain": "ts.example.com",
+            "fixed": ["nameservers", "search_domains"],
+            "extra_records": [{"name": "wiki.example.com", "address": "100.64.0.9"}],
+        })
+    );
+}

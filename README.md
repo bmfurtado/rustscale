@@ -116,13 +116,13 @@ Administrators sign in to the admin console at `<server_url>/admin`,
 through the identity provider of `[oidc]`: every role but `member` may.
 Without a provider, `rustscale web login --user LOGIN` prints a link
 that signs a browser in once, and `rustscale web sessions list` and
-`revoke` show and end sessions. So far the console has the tailnet's
+`revoke` show and end sessions. The console has the tailnet's
 machines, to approve, rename, tag, expire, update and remove, and to
 enable the routes of, its users, to change the roles of, the policy file,
 to edit, check and save, auth keys and API access tokens, to create and
-revoke, and the setting that new devices wait for approval;
-[`docs/decisions/0023-admin-console.md`](docs/decisions/0023-admin-console.md)
-says what more it will have.
+revoke, the DNS settings that the configuration file leaves out, and the
+setting that new devices wait for approval. See
+[`docs/decisions/0023-admin-console.md`](docs/decisions/0023-admin-console.md).
 
 With `metrics_listen_addr` set, the server serves Prometheus metrics at
 `/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists

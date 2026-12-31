@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { type Session, describe, fetchSession, signOut } from "./api";
+import { Dns } from "./dns";
 import { Keys } from "./keys";
 import { MachinePage } from "./machine";
 import { Machines } from "./machines";
@@ -116,6 +117,9 @@ function Console({ session, onSignedOut }: ConsoleProps) {
           <Link to="/policy" current={path === "/policy"}>
             Access policy
           </Link>
+          <Link to="/dns" current={path === "/dns"}>
+            DNS
+          </Link>
           <Link to="/keys" current={path === "/keys"}>
             Keys
           </Link>
@@ -169,6 +173,9 @@ function Page({ path, session }: { path: string; session: Session }) {
   }
   if (path === "/settings") {
     return <Settings />;
+  }
+  if (path === "/dns") {
+    return <Dns />;
   }
   if (path === "/keys") {
     return <Keys user={session.user} />;
