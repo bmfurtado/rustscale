@@ -180,12 +180,19 @@ pub(super) async fn validate(
     let given = text(&body)?;
     let failed = |message: String| axum::Json(json!({ "message": message })).into_response();
     let passed;
-    let parsed = hujson::to_json(given)
-        .map_err(|e| e.to_string())
-        .and_then(|json| serde_json::from_str::<Value>(&json).map_err(|e| e.to_string()));
-    let candidate = match parsed {
+    // The file in force, when it is judged with other tests than its own.
+    let mut in_force = None;
+    let parsed = match hujson::parse(given) {
         Err(why) => return Ok(failed(format!("the body is not HuJSON: {why}"))),
-        Ok(Value::Array(tests)) => {
+        Ok(parsed) => parsed,
+    };
+    let candidate = match parsed.value {
+        Value::Array(tests) => {
+            // The engine is given the tests without the repeats it would
+            // refuse in a file.
+            if let Some(repeated) = parsed.repeated.first() {
+                return Ok(failed(format!("tests{repeated}")));
+            }
             // The file in force, with these tests in place of its own.
             let current = state.tailnet.policy().await?;
             let json = hujson::to_json(current.as_deref().unwrap_or(default_file(&state)))
@@ -197,26 +204,42 @@ pub(super) async fn validate(
                 tracing::error!(error = %e, "the stored policy file is not JSON");
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
             })?;
+            // Of a key the file has twice this kept the last value, which
+            // is the one in force.
             // Field names count in any letter case.
             if let Some(fields) = file.as_object_mut() {
                 fields.retain(|name, _| !name.eq_ignore_ascii_case("tests"));
             }
+            file["tests"] = Value::Array(Vec::new());
+            in_force = Some(file.to_string());
             file["tests"] = Value::Array(tests);
             passed = StatusCode::OK.into_response();
             file.to_string()
         }
-        Ok(Value::Object(_)) => {
+        Value::Object(_) => {
             passed = axum::Json(json!({})).into_response();
             given.to_owned()
         }
-        Ok(_) => {
+        _ => {
             return Ok(failed(
                 "the body is neither a policy file nor a list of tests".into(),
             ));
         }
     };
-    match state.tailnet.check_policy(&candidate).await {
-        Ok(()) => Ok(passed),
-        Err(e) => Ok(failed(refusal(e)?)),
+    let Err(e) = state.tailnet.check_policy(&candidate).await else {
+        return Ok(passed);
+    };
+    let why = refusal(e)?;
+    // A file set long ago may have a form that is refused in a new one.
+    // The tests are not at fault then, and the answer must not read so.
+    if let Some(file) = in_force
+        && let Err(e) = state.tailnet.check_policy(&file).await
+    {
+        let why = refusal(e)?;
+        return Ok(failed(format!(
+            "the tests were not run, because the policy file in force has to be corrected \
+             first: {why}"
+        )));
     }
+    Ok(failed(why))
 }

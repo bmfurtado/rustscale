@@ -47,6 +47,10 @@ fn policy_check_accepts_and_refuses_files_without_a_server() {
             "\"postures\" is not supported yet",
         ),
         (r#"{"acls": ["#, "policy syntax"),
+        (
+            r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}], "acls": []}"#,
+            "the policy gives \"acls\" more than once",
+        ),
         // Without a server the policy's tests run with one device for
         // every user and tag it names.
         (
@@ -79,6 +83,17 @@ fn policy_check_accepts_and_refuses_files_without_a_server() {
         );
         assert!(stderr.contains(reason), "{stderr}");
     }
+
+    // Every address a made-up device could have is one the policy names.
+    let whole_range = check(
+        dir.path(),
+        "whole-range.hujson",
+        r#"{
+            "tagOwners": {"tag:a": []},
+            "acls": [{"action": "accept", "src": ["*"], "dst": ["fd7a:115c:a1e0::/48:*"]}],
+        }"#,
+    );
+    assert!(whole_range.status.success(), "{whole_range:?}");
 
     let missing = Command::new(env!("CARGO_BIN_EXE_rustscale"))
         .args(["policy", "check", "--file"])

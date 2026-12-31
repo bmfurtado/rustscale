@@ -12,6 +12,8 @@ use rustscale_core::{DOMAIN_RULES, DnsChoices, DnsRecord, Resolver, is_domain};
 use rustscale_types::{DerpNode, DerpRegion};
 use serde::Deserialize;
 
+use crate::login::{OIDC, is_provider_name};
+
 /// Where the admin socket lives unless the config says otherwise.
 pub const DEFAULT_ADMIN_SOCKET: &str = "/var/run/rustscale/rustscale.sock";
 
@@ -63,6 +65,10 @@ pub struct Config {
     /// to run `rustscale nodes register`.
     #[serde(default)]
     pub oidc: Option<OidcConfig>,
+    /// More providers to log in through, beside `[oidc]` or without it.
+    /// With several, people choose one.
+    #[serde(default)]
+    pub oidc_providers: Vec<OidcConfig>,
     #[serde(default)]
     pub policy: PolicyConfig,
     #[serde(default)]
@@ -261,10 +267,17 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// The `[oidc]` section. Keys follow Headscale's.
+/// The `[oidc]` section, or one of `[[oidc_providers]]`. Keys follow
+/// Headscale's, but for `name` and `title`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
+    /// Names one of `[[oidc_providers]]` in its callback address,
+    /// `<server_url>/login/<name>/callback`. `[oidc]` has none.
+    pub name: Option<String>,
+    /// What the page that has people choose calls the provider. The
+    /// issuer's host if left out.
+    pub title: Option<String>,
     /// The provider's issuer URL; `/.well-known/openid-configuration`
     /// under it must be reachable when the server starts.
     pub issuer: String,
@@ -316,7 +329,80 @@ pub struct OidcConfig {
     pub only_start_if_oidc_is_available: bool,
 }
 
+impl Config {
+    /// Every provider people can log in through, in the order they are
+    /// offered in.
+    pub fn login_providers(&self) -> impl Iterator<Item = &OidcConfig> {
+        self.oidc.iter().chain(&self.oidc_providers)
+    }
+
+    fn validate_login_providers(&self) -> anyhow::Result<()> {
+        if let Some(oidc) = &self.oidc {
+            anyhow::ensure!(
+                oidc.name.is_none(),
+                "[oidc] takes no name; a provider with a name goes in [[oidc_providers]]"
+            );
+        }
+        for provider in &self.oidc_providers {
+            let issuer = &provider.issuer;
+            let Some(name) = provider.name.as_deref() else {
+                anyhow::bail!("the provider {issuer} in [[oidc_providers]] needs a name");
+            };
+            anyhow::ensure!(
+                is_provider_name(name),
+                "{}: a name has only lower-case letters, digits and `-`",
+                provider.section()
+            );
+            anyhow::ensure!(
+                name != OIDC,
+                "{}: that is what the provider of the [oidc] section is called",
+                provider.section()
+            );
+        }
+        let providers: Vec<_> = self.login_providers().collect();
+        for (n, provider) in providers.iter().enumerate() {
+            for other in &providers[..n] {
+                anyhow::ensure!(
+                    provider.name != other.name,
+                    "there are two {}",
+                    provider.section()
+                );
+                // A user belongs to an issuer: with two providers for one
+                // it could not be said which of them a user signs in at,
+                // nor which one's rules on who may join hold.
+                anyhow::ensure!(
+                    provider.issuer_id() != other.issuer_id(),
+                    "{} and {} have the same issuer",
+                    other.section(),
+                    provider.section()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 impl OidcConfig {
+    /// The section of the config file this is, for messages.
+    pub fn section(&self) -> String {
+        match &self.name {
+            None => "[oidc]".into(),
+            Some(name) => format!("[[oidc_providers]] {name:?}"),
+        }
+    }
+
+    /// The issuer, written the same however the file writes it.
+    fn issuer_id(&self) -> String {
+        let issuer = self.issuer.trim_end_matches('/');
+        match issuer.split_once("://") {
+            Some((scheme, rest)) => {
+                let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+                format!("{scheme}://{host}").to_ascii_lowercase() + "/" + path
+            }
+            None => issuer.to_owned(),
+        }
+    }
+
     /// The client secret, from the config or from its file.
     pub fn read_client_secret(&self) -> anyhow::Result<String> {
         match (&self.client_secret, &self.client_secret_path) {
@@ -329,10 +415,16 @@ impl OidcConfig {
                 Ok(secret.to_owned())
             }
             (Some(_), Some(_)) => {
-                anyhow::bail!("set only one of oidc.client_secret and oidc.client_secret_path")
+                anyhow::bail!(
+                    "set only one of client_secret and client_secret_path in {}",
+                    self.section()
+                )
             }
             (None, None) => {
-                anyhow::bail!("set oidc.client_secret_path or oidc.client_secret")
+                anyhow::bail!(
+                    "set client_secret_path or client_secret in {}",
+                    self.section()
+                )
             }
         }
     }
@@ -1336,6 +1428,7 @@ impl Config {
         let config: Self = toml::from_str(text)?;
         config.prefixes.validate()?;
         config.dns.validate(&config.server_url)?;
+        config.validate_login_providers()?;
         config.derp.validate(&config.server_url)?;
         config.auto_update.validate()?;
         config.web.validate()?;
@@ -1591,6 +1684,67 @@ mod tests {
         let typo =
             "server_url = \"x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\nalowed_users = []";
         assert!(Config::from_toml(typo).is_err());
+    }
+
+    #[test]
+    fn login_providers_beside_oidc_have_names_and_issuers_of_their_own() {
+        let provider = |name: &str, issuer: &str| {
+            format!("[[oidc_providers]]\n{name}\nissuer = \"{issuer}\"\nclient_id = \"c\"\n")
+        };
+        let config = |sections: &[String]| {
+            Config::from_toml(&format!("server_url = \"x\"\n{}", sections.concat()))
+        };
+        let oidc = "[oidc]\nissuer = \"https://sso.example.com\"\nclient_id = \"c\"\n".to_owned();
+        let partners = provider(
+            "name = \"partners\"\ntitle = \"Partner Ltd\"",
+            "https://p.example",
+        );
+        let lab = provider("name = \"lab-2\"", "https://sso.example.com/realms/lab");
+
+        let all = config(&[oidc.clone(), partners.clone(), lab.clone()]).unwrap();
+        let sections: Vec<_> = all.login_providers().map(OidcConfig::section).collect();
+        assert_eq!(
+            sections,
+            [
+                "[oidc]",
+                "[[oidc_providers]] \"partners\"",
+                "[[oidc_providers]] \"lab-2\""
+            ]
+        );
+        assert_eq!(all.oidc_providers[0].title.as_deref(), Some("Partner Ltd"));
+        // They need no `[oidc]` beside them, and take no key it does not.
+        assert!(config(&[partners.clone(), lab]).is_ok());
+        assert!(config(&[partners.clone() + "alowed_users = []\n"]).is_err());
+
+        for (sections, why) in [
+            (vec![provider("", "https://p.example")], "needs a name"),
+            (
+                vec![provider("name = \"oidc\"", "https://p.example")],
+                "[oidc]",
+            ),
+            (
+                vec![provider("name = \"P Ltd\"", "https://p.example")],
+                "lower-case",
+            ),
+            (vec![oidc.clone() + "name = \"staff\"\n"], "takes no name"),
+            (
+                vec![
+                    partners.clone(),
+                    provider("name = \"partners\"", "https://q.example"),
+                ],
+                "two",
+            ),
+            (
+                vec![
+                    oidc,
+                    provider("name = \"again\"", "https://SSO.example.com/"),
+                ],
+                "same issuer",
+            ),
+        ] {
+            let error = config(&sections).unwrap_err();
+            assert!(format!("{error:#}").contains(why), "{why}: {error:#}");
+        }
     }
 
     #[test]

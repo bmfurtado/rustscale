@@ -120,6 +120,10 @@ tests = [
     "rustscale-server::a_change_that_leaves_a_clients_map_as_it_is_sends_nothing",
     "rustscale-server::peer_changes_name_every_peer_that_differs",
     "rustscale-server::a_patch_sets_fields_and_cannot_clear_them",
+    "rustscale-server::a_device_that_reports_nonsense_cuts_no_client_off",
+    "rustscale-server::opening_a_map_stream_replaces_nothing_the_device_reported",
+    "rustscale-server::a_malformed_hostinfo_is_refused_and_never_sent_to_peers",
+    "rustscale-types::a_hostinfo_clients_cannot_read_is_refused_by_field",
     "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
@@ -548,9 +552,11 @@ tests = [
 id = "auth.login-providers"
 area = "auth"
 source = "rustscale"
-description = "Login plugins for any provider that answers through the browser, with a query or a posted form, and several side by side with a page to choose; the configuration file describes one"
-status = "partial"
+description = "Login plugins for any provider that answers through the browser, with a query or a posted form, and several side by side with a page to choose"
+status = "implemented"
 tests = [
+    "rustscale-server::with_two_providers_people_choose_and_each_signs_in_its_own_users",
+    "rustscale-server::login_providers_beside_oidc_have_names_and_issuers_of_their_own",
     "rustscale-server::a_person_signs_in_through_a_provider_that_posts_its_answer",
     "rustscale-server::an_answer_posted_from_the_provider_is_posted_again_with_the_cookie",
     "rustscale-server::a_login_is_answered_once_in_time_by_its_browser_and_not_after_a_later_one",
@@ -640,9 +646,11 @@ tests = [
 id = "policy.field-names"
 area = "policy"
 source = "tailscale-api"
-description = "Policy fields are taken in any letter case (`ACLs`, `TagOwners`), and `users`, `ports`, `user` and `allow` as the older names of `src`, `dst` and `accept`; a field given under two names is refused"
+description = "Policy fields are taken in any letter case (`ACLs`, `TagOwners`), and `users`, `ports`, `user` and `allow` as the older names of `src`, `dst` and `accept`; a field given twice, under one name or two, is refused"
 status = "implemented"
 tests = [
+    "rustscale-policy::a_key_given_twice_is_refused_and_still_loads_from_the_store",
+    "rustscale-policy::a_key_given_twice_in_one_object_is_noted_at_any_depth",
     "rustscale-policy::field_names_are_taken_in_any_letter_case",
     "rustscale-policy::the_older_field_names_of_acls_and_tests_are_taken",
     "rustscale-policy::a_field_given_under_two_names_is_refused",
@@ -693,6 +701,8 @@ description = "Policy file `tests` section: a policy that fails its own tests is
 status = "implemented"
 tests = [
     "rustscale-policy::policy_tests_pass_and_fail_as_on_tailscale",
+    "rustscale-policy::made_up_devices_stay_in_the_tailnet_whatever_ranges_the_policy_names",
+    "rustscale-policy::tests_checked_alone_hold_when_the_policy_names_the_tailnets_ranges",
     "rustscale-server::a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing",
     "rustscale-server::policy_check_accepts_and_refuses_files_without_a_server",
 ]
@@ -1465,6 +1475,7 @@ tests = [
     "rustscale-server::the_policy_file_is_read_and_replaced_by_version",
     "rustscale-server::a_policy_file_set_through_the_api_is_in_force",
     "rustscale-server::a_policy_file_or_its_tests_are_validated_without_being_stored",
+    "rustscale-server::tests_sent_alone_are_not_blamed_for_the_file_in_force",
     "rustscale-server::the_policy_file_is_served_as_tailscales_schema_has_it",
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
 ]

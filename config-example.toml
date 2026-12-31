@@ -231,6 +231,9 @@ inactivity_timeout = "30m"
 # this section, such a node waits for `rustscale nodes register`.
 #
 # [oidc]
+# # What the page that has people choose between several providers calls
+# # this one. Left out, it is the issuer's host.
+# title = "Example staff"
 # issuer = "https://sso.example.com"
 # client_id = "rustscale"
 # client_secret_path = "/etc/rustscale/oidc_client_secret"
@@ -268,6 +271,21 @@ inactivity_timeout = "30m"
 # # answer with a posted form (response_mode = "form_post").
 # [oidc.extra_params]
 # domain_hint = "example.com"
+#
+# More providers, beside [oidc] or without it; people then choose one on a
+# page. Each takes the keys of [oidc] and needs a name: register
+# <server_url>/login/<name>/callback as the redirect URI at the provider.
+# Someone with an account at two of them is two users, also under one
+# email. Every provider is believed about the emails it reports, so a
+# policy that lets in *@example.com lets in whoever any of them says is.
+#
+# [[oidc_providers]]
+# name = "partners"
+# title = "Partner Ltd"
+# issuer = "https://login.partner.example"
+# client_id = "rustscale"
+# client_secret_path = "/etc/rustscale/partners_client_secret"
+# allowed_domains = ["partner.example"]
 
 # The policy (ACLs) is kept in the database: load it with
 # `rustscale policy set --file policy.hujson`. `default` is what applies

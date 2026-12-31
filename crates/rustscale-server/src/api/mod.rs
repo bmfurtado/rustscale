@@ -25,10 +25,11 @@ use std::time::SystemTime;
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request, State};
+use axum::handler::Handler;
 use axum::http::header::{CACHE_CONTROL, PRAGMA};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodFilter, MethodRouter, on, post};
 use axum::{Form, Json, Router};
 use rustscale_core::CoreError;
 use rustscale_plugin_api::PluginError;
@@ -43,70 +44,148 @@ pub fn token_routes() -> Router<AppState> {
     Router::new().route("/api/v2/oauth/token", post(token))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/api/v2/tailnet/{tailnet}/keys",
-            get(keys::list).post(keys::create),
-        )
-        .route(
+/// One method of one path, and what answers it.
+struct Endpoint {
+    /// For the tests; `handler` already answers this method only.
+    #[cfg_attr(not(test), expect(dead_code))]
+    method: Method,
+    path: &'static str,
+    handler: MethodRouter<AppState>,
+}
+
+fn endpoint<H, T>(method: Method, path: &'static str, handler: H) -> Endpoint
+where
+    H: Handler<T, AppState>,
+    T: 'static,
+{
+    let filter = MethodFilter::try_from(method.clone()).expect("a method axum routes");
+    Endpoint {
+        method,
+        path,
+        handler: on(filter, handler),
+    }
+}
+
+/// Every endpoint but the token endpoint. A list, because a router cannot
+/// be asked for its routes and the tests check each one's permissions.
+fn endpoints() -> Vec<Endpoint> {
+    vec![
+        endpoint(Method::GET, "/api/v2/tailnet/{tailnet}/keys", keys::list),
+        endpoint(Method::POST, "/api/v2/tailnet/{tailnet}/keys", keys::create),
+        endpoint(
+            Method::GET,
             "/api/v2/tailnet/{tailnet}/keys/{id}",
-            get(keys::get).delete(keys::delete),
-        )
-        .route("/api/v2/tailnet/{tailnet}/users", get(users::list))
-        .route("/api/v2/users/{id}", get(users::get))
-        .route("/api/v2/users/{id}/role", post(users::set_role))
-        .route("/api/v2/tailnet/{tailnet}/devices", get(devices::list))
-        .route(
-            "/api/v2/device/{id}",
-            get(devices::get).delete(devices::delete),
-        )
-        .route("/api/v2/device/{id}/tags", post(devices::set_tags))
-        .route("/api/v2/device/{id}/name", post(devices::set_name))
-        .route("/api/v2/device/{id}/key", post(devices::set_key))
-        .route("/api/v2/device/{id}/expire", post(devices::expire))
-        .route(
+            keys::get,
+        ),
+        endpoint(
+            Method::DELETE,
+            "/api/v2/tailnet/{tailnet}/keys/{id}",
+            keys::delete,
+        ),
+        endpoint(Method::GET, "/api/v2/tailnet/{tailnet}/users", users::list),
+        endpoint(Method::GET, "/api/v2/users/{id}", users::get),
+        endpoint(Method::POST, "/api/v2/users/{id}/role", users::set_role),
+        endpoint(
+            Method::GET,
+            "/api/v2/tailnet/{tailnet}/devices",
+            devices::list,
+        ),
+        endpoint(Method::GET, "/api/v2/device/{id}", devices::get),
+        endpoint(Method::DELETE, "/api/v2/device/{id}", devices::delete),
+        endpoint(Method::POST, "/api/v2/device/{id}/tags", devices::set_tags),
+        endpoint(Method::POST, "/api/v2/device/{id}/name", devices::set_name),
+        endpoint(Method::POST, "/api/v2/device/{id}/key", devices::set_key),
+        endpoint(Method::POST, "/api/v2/device/{id}/expire", devices::expire),
+        endpoint(Method::GET, "/api/v2/device/{id}/routes", devices::routes),
+        endpoint(
+            Method::POST,
             "/api/v2/device/{id}/routes",
-            get(devices::routes).post(devices::set_routes),
-        )
-        .route(
+            devices::set_routes,
+        ),
+        endpoint(
+            Method::POST,
             "/api/v2/device/{id}/authorized",
-            post(devices::set_authorized),
-        )
-        .route(
+            devices::set_authorized,
+        ),
+        endpoint(
+            Method::GET,
             "/api/v2/tailnet/{tailnet}/settings",
-            get(settings::get).patch(settings::update),
-        )
-        .route(
+            settings::get,
+        ),
+        endpoint(
+            Method::PATCH,
+            "/api/v2/tailnet/{tailnet}/settings",
+            settings::update,
+        ),
+        endpoint(
+            Method::GET,
             "/api/v2/tailnet/{tailnet}/dns/nameservers",
-            get(dns::nameservers).post(dns::set_nameservers),
-        )
-        .route(
+            dns::nameservers,
+        ),
+        endpoint(
+            Method::POST,
+            "/api/v2/tailnet/{tailnet}/dns/nameservers",
+            dns::set_nameservers,
+        ),
+        endpoint(
+            Method::GET,
             "/api/v2/tailnet/{tailnet}/dns/preferences",
-            get(dns::preferences).post(dns::set_preferences),
-        )
-        .route(
+            dns::preferences,
+        ),
+        endpoint(
+            Method::POST,
+            "/api/v2/tailnet/{tailnet}/dns/preferences",
+            dns::set_preferences,
+        ),
+        endpoint(
+            Method::GET,
             "/api/v2/tailnet/{tailnet}/dns/searchpaths",
-            get(dns::search_paths).post(dns::set_search_paths),
-        )
-        .route(
+            dns::search_paths,
+        ),
+        endpoint(
+            Method::POST,
+            "/api/v2/tailnet/{tailnet}/dns/searchpaths",
+            dns::set_search_paths,
+        ),
+        endpoint(
+            Method::GET,
             "/api/v2/tailnet/{tailnet}/dns/split-dns",
-            get(dns::split_dns)
-                .patch(dns::update_split_dns)
-                .put(dns::set_split_dns),
-        )
-        .route(
+            dns::split_dns,
+        ),
+        endpoint(
+            Method::PATCH,
+            "/api/v2/tailnet/{tailnet}/dns/split-dns",
+            dns::update_split_dns,
+        ),
+        endpoint(
+            Method::PUT,
+            "/api/v2/tailnet/{tailnet}/dns/split-dns",
+            dns::set_split_dns,
+        ),
+        endpoint(
+            Method::GET,
             "/api/v2/tailnet/{tailnet}/dns/configuration",
-            get(dns::configuration).post(dns::set_configuration),
-        )
-        .route(
-            "/api/v2/tailnet/{tailnet}/acl",
-            get(policy::get).post(policy::set),
-        )
-        .route(
+            dns::configuration,
+        ),
+        endpoint(
+            Method::POST,
+            "/api/v2/tailnet/{tailnet}/dns/configuration",
+            dns::set_configuration,
+        ),
+        endpoint(Method::GET, "/api/v2/tailnet/{tailnet}/acl", policy::get),
+        endpoint(Method::POST, "/api/v2/tailnet/{tailnet}/acl", policy::set),
+        endpoint(
+            Method::POST,
             "/api/v2/tailnet/{tailnet}/acl/validate",
-            post(policy::validate),
-        )
+            policy::validate,
+        ),
+    ]
+}
+
+pub fn routes() -> Router<AppState> {
+    endpoints()
+        .into_iter()
+        .fold(Router::new(), |router, e| router.route(e.path, e.handler))
 }
 
 /// An error as Tailscale's API reports one: a status and

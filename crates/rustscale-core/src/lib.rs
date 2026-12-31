@@ -33,6 +33,7 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
+    check_hostinfo,
 };
 use tokio::sync::watch;
 
@@ -1759,6 +1760,39 @@ impl Tailnet {
         hostinfo: Option<serde_json::Value>,
         cap_version: u32,
     ) -> CoreResult<()> {
+        self.record_report(node, disco_key, endpoints, hostinfo, cap_version, false)
+            .await
+    }
+
+    /// Record what a client said beside its request to open a map
+    /// stream, where nothing was known of the node yet.
+    ///
+    /// Clients report changes in requests of their own, which overlap
+    /// with this one. It may have been written before such a report and
+    /// be handled after it, and the client does not repeat a report that
+    /// was accepted, so nothing it says replaces what is stored.
+    pub async fn fill_in_endpoints(
+        &self,
+        node: NodeId,
+        disco_key: Option<DiscoKey>,
+        endpoints: Vec<SocketAddr>,
+        hostinfo: Option<serde_json::Value>,
+        cap_version: u32,
+    ) -> CoreResult<()> {
+        self.record_report(node, disco_key, endpoints, hostinfo, cap_version, true)
+            .await
+    }
+
+    /// `only_missing`: leave what is stored as it is.
+    async fn record_report(
+        &self,
+        node: NodeId,
+        disco_key: Option<DiscoKey>,
+        endpoints: Vec<SocketAddr>,
+        hostinfo: Option<serde_json::Value>,
+        cap_version: u32,
+        only_missing: bool,
+    ) -> CoreResult<()> {
         // One transaction from reading the node to writing it back:
         // clients send map requests that overlap, and one working from an
         // older copy would otherwise undo a rename made by the other.
@@ -1771,16 +1805,20 @@ impl Tailnet {
                 return Ok(None);
             };
             let before = current.clone();
-            if disco_key.is_some() {
+            // A client that reported its disco key reported its endpoints
+            // with it, and having none is a report too.
+            if !only_missing || before.disco_key.is_none() {
+                current.endpoints = endpoints;
+            }
+            if disco_key.is_some() && (!only_missing || before.disco_key.is_none()) {
                 current.disco_key = disco_key;
             }
-            current.endpoints = endpoints;
-            if hostinfo.is_some() {
+            if hostinfo.is_some() && (!only_missing || before.hostinfo.is_none()) {
                 current.hostinfo = hostinfo;
             }
             // A request that gives no version says nothing about the
             // client, and leaves what an earlier one said.
-            if cap_version != 0 {
+            if cap_version != 0 && (!only_missing || before.cap_version.is_none()) {
                 current.cap_version = Some(cap_version);
             }
             let reported = current
@@ -2815,6 +2853,19 @@ impl Tailnet {
         // node's.
         let config = &self.inner.config;
         for node in &mut nodes {
+            // Clients refuse a whole map over one `Hostinfo` they cannot
+            // read. The server takes none in; this is for one a store
+            // still holds from before it checked.
+            if let Some(hostinfo) = &mut node.hostinfo
+                && let Err(e) = check_hostinfo(hostinfo)
+            {
+                tracing::warn!(
+                    node = node.id.0,
+                    reason = %e,
+                    "leaving out what a node reported of itself until it reports again"
+                );
+                node.hostinfo = None;
+            }
             node.approved_routes
                 .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
         }
