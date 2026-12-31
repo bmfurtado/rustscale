@@ -122,6 +122,21 @@ func run(ctx context.Context, client *tailscale.Client, command string, args []s
 			return nil, err
 		}
 		return "tagged", client.Devices().SetTags(ctx, id, args[1:])
+	case "authorize", "deauthorize":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return command, client.Devices().SetAuthorized(ctx, id, command == "authorize")
+	case "settings":
+		return client.TailnetSettings().Get(ctx)
+	case "set-device-approval":
+		value, err := one()
+		if err != nil {
+			return nil, err
+		}
+		on := value == "true"
+		return "set", client.TailnetSettings().Update(ctx, tailscale.UpdateTailnetSettingsRequest{DevicesApprovalOn: &on})
 	default:
 		return nil, fmt.Errorf("unknown command %q", command)
 	}

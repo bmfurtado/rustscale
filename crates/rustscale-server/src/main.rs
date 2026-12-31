@@ -217,9 +217,10 @@ enum OAuthClientsCommand {
     /// this once.
     Create {
         /// What the client may do: all, auth_keys (create and delete
-        /// pre-auth keys), devices:core (list, delete and tag devices)
-        /// or policy_file (replace the policy file, and with it who may
-        /// do what), or one of them followed by :read for reading only.
+        /// pre-auth keys), devices:core (list, delete, tag and approve
+        /// devices), policy_file (replace the policy file, and with it
+        /// who may do what) or feature_settings (change the tailnet's
+        /// settings), or one of them followed by :read for reading only.
         /// May be repeated.
         #[arg(short, long = "scope", required = true)]
         scopes: Vec<String>,

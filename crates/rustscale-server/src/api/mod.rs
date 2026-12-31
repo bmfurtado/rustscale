@@ -13,6 +13,7 @@ mod contract;
 mod devices;
 mod keys;
 mod policy;
+mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -51,6 +52,14 @@ pub fn routes() -> Router<AppState> {
             get(devices::get).delete(devices::delete),
         )
         .route("/api/v2/device/{id}/tags", post(devices::set_tags))
+        .route(
+            "/api/v2/device/{id}/authorized",
+            post(devices::set_authorized),
+        )
+        .route(
+            "/api/v2/tailnet/{tailnet}/settings",
+            get(settings::get).patch(settings::update),
+        )
         .route(
             "/api/v2/tailnet/{tailnet}/acl",
             get(policy::get).post(policy::set),

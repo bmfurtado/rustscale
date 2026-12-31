@@ -185,6 +185,32 @@ pub(super) async fn delete(
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct SetAuthorized {
+    authorized: bool,
+}
+
+/// `POST /api/v2/device/{id}/authorized`: approve the device, or take
+/// its approval back. Works whether or not new devices wait for
+/// approval.
+pub(super) async fn set_authorized(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<SetAuthorized>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDevices)?;
+    let id = device_id(&id)?;
+    let approved = request.authorized;
+    match state.tailnet.set_node_approval(id, approved).await? {
+        Some(_) => {
+            tracing::info!(node = id.0, approved, by = ?caller.actor(), "device approval set through the API");
+            Ok(())
+        }
+        None => Err(ApiError::not_found("device")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct SetTags {
     tags: Vec<String>,
 }

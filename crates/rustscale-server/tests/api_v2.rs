@@ -215,10 +215,69 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     assert_eq!(refused.status, 404);
 }
 
+/// Device approval, managed as a program using Tailscale's library does:
+/// switched on, it makes a new device wait, which then joins without a
+/// new login once approved and is out again when that is taken back.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn tailscales_api_client_switches_device_approval_and_approves_a_waiting_device() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let scopes = ["devices:core", "feature_settings"];
+    let (id, secret) = server.create_oauth_client(&scopes, &[]).unwrap();
+    let api = ApiClient::new(server.port(), &id, &secret).unwrap();
+
+    let member = TailscaleNode::start(&net, "member").unwrap();
+    join(&server, &member, &key);
+    assert_eq!(
+        api.ok(&["settings"]).unwrap()["devicesApprovalOn"],
+        json!(false)
+    );
+    api.ok(&["set-device-approval", "true"]).unwrap();
+    assert_eq!(
+        api.ok(&["settings"]).unwrap()["devicesApprovalOn"],
+        json!(true)
+    );
+
+    let newcomer = TailscaleNode::start(&net, "newcomer").unwrap();
+    let up = newcomer
+        .up(&server.login_server(), &key, Duration::from_secs(15))
+        .unwrap();
+    assert!(!up.success, "{}", up.output);
+    assert_eq!(newcomer.backend_state().unwrap(), "NeedsMachineAuth");
+    let devices = api.ok(&["devices"]).unwrap();
+    // The member was there before and is not asked to wait.
+    assert_eq!(named(&devices, "member")["authorized"], true);
+    let waiting = named(&devices, "newcomer");
+    assert_eq!(waiting["authorized"], false, "{waiting}");
+    let waiting = waiting["id"].as_str().unwrap();
+
+    api.ok(&["authorize", waiting]).unwrap();
+    newcomer
+        .wait_running(Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    newcomer.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let out = newcomer
+        .ping(&member.ipv4().unwrap())
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert!(out.contains("pong"), "{out}");
+
+    api.ok(&["deauthorize", waiting]).unwrap();
+    newcomer
+        .wait_for_state("NeedsMachineAuth", Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+}
+
 /// The acceptance tests of Tailscale's Terraform provider, unmodified,
 /// for the policy file as a resource and as a data source, for its data
-/// source of the devices, and for its resource of a device's tags, whose
-/// tests first set a policy file that defines them. Most also compare
+/// source of the devices, and for its resources of a device's approval
+/// and tags; those of the tags first set a policy file that defines
+/// them. Most also compare
 /// with an older release of the provider. The others need more of the
 /// API than this server has.
 #[test]
@@ -253,6 +312,8 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
             "TestAccTailscaleACL",
             "TestAccTailscaleACL_UpgradeToPluginFramework",
             "TestAccTailscaleDevices",
+            "TestAccTailscaleDeviceAuthorization",
+            "TestAccTailscaleDeviceAuthorization_UsesNodeID",
             "TestAccTailscaleDeviceTags",
             "TestAccTailscaleDeviceTags_UsesNodeID",
         ],

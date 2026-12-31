@@ -180,6 +180,17 @@ fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
             "/api/v2/tailnet/-/acl/validate",
             Some(serde_json::from_str(POLICY).unwrap()),
         ),
+        (
+            "POST",
+            "/api/v2/device/1/authorized",
+            Some(json!({"authorized": true})),
+        ),
+        ("GET", "/api/v2/tailnet/-/settings", None),
+        (
+            "PATCH",
+            "/api/v2/tailnet/-/settings",
+            Some(json!({"devicesApprovalOn": false})),
+        ),
     ]
 }
 
@@ -456,21 +467,41 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
 
     // The routes in the order of `routes()`: keys list, create, get,
     // delete; devices list, get, delete, tag; policy file read,
-    // replace, validate.
+    // replace, validate; device approve; settings read, change.
     const Y: bool = true;
     const N: bool = false;
-    let expectations: [(&[&str], [bool; 11]); 8] = [
-        (&["all:read"], [Y, N, Y, N, Y, Y, N, N, Y, N, Y]),
-        (&["auth_keys:read"], [Y, N, Y, N, N, N, N, N, N, N, N]),
-        (&["devices:core:read"], [N, N, N, N, Y, Y, N, N, N, N, N]),
-        (&["auth_keys"], [Y, Y, Y, N, N, N, N, N, N, N, N]),
-        (&["devices:core"], [N, N, N, N, Y, Y, N, Y, N, N, N]),
+    let expectations: [(&[&str], [bool; 14]); 10] = [
+        (&["all:read"], [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N]),
+        (
+            &["auth_keys:read"],
+            [Y, N, Y, N, N, N, N, N, N, N, N, N, N, N],
+        ),
+        (
+            &["devices:core:read"],
+            [N, N, N, N, Y, Y, N, N, N, N, N, N, N, N],
+        ),
+        (&["auth_keys"], [Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N]),
+        (
+            &["devices:core"],
+            [N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N],
+        ),
         (
             &["auth_keys:read", "devices:core:read"],
-            [Y, N, Y, N, Y, Y, N, N, N, N, N],
+            [Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N],
         ),
-        (&["policy_file:read"], [N, N, N, N, N, N, N, N, Y, N, Y]),
-        (&["policy_file"], [N, N, N, N, N, N, N, N, Y, Y, Y]),
+        (
+            &["policy_file:read"],
+            [N, N, N, N, N, N, N, N, Y, N, Y, N, N, N],
+        ),
+        (&["policy_file"], [N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N]),
+        (
+            &["feature_settings"],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, Y],
+        ),
+        (
+            &["feature_settings:read"],
+            [N, N, N, N, N, N, N, N, N, N, N, N, Y, N],
+        ),
     ];
     for (scopes, allowed) in expectations {
         let token = token(&state, scopes, &["tag:ci"]).await;
@@ -925,6 +956,128 @@ async fn a_key_and_a_device_say_whether_the_device_is_approved() {
             (json!("device-2"), json!(true))
         ]
     );
+}
+
+/// Device approval is switched and given through the API: a new device
+/// waits once the setting is on, is approved, and loses the approval
+/// again. The setting changes only new devices.
+#[tokio::test]
+async fn device_approval_is_switched_and_given() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(
+        &state,
+        &["auth_keys", "devices:core", "feature_settings"],
+        &["tag:ci"],
+    )
+    .await;
+    let token = Some(token.as_str());
+    let settings = "/api/v2/tailnet/-/settings";
+    let authorized = "/api/v2/device/1/authorized";
+
+    let (status, shown) = call(&app, token, "GET", settings, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        shown,
+        json!({"devicesApprovalOn": false, "devicesAutoUpdatesOn": false})
+    );
+    let on = Some(json!({"devicesApprovalOn": true}));
+    let (status, shown) = call(&app, token, "PATCH", settings, on).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["devicesApprovalOn"], true);
+    assert!(state.tailnet.device_approval().await.unwrap());
+
+    let request = Some(key_request(&["tag:ci"]));
+    let (_, key) = call(&app, token, "POST", "/api/v2/tailnet/-/keys", request).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let is_authorized = async || {
+        let (_, device) = call(&app, token, "GET", "/api/v2/device/1", None).await;
+        device["authorized"].clone()
+    };
+    assert_eq!(is_authorized().await, false);
+    for wanted in [true, true, false, true] {
+        let body = Some(json!({"authorized": wanted}));
+        let (status, answer) = call(&app, token, "POST", authorized, body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(is_authorized().await, wanted);
+    }
+
+    // Refused, and nothing changes: no device, and no answer to whether.
+    let body = Some(json!({"authorized": false}));
+    let (status, _) = call(&app, token, "POST", "/api/v2/device/9/authorized", body).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for wrong in [json!({}), json!({"authorized": "no"})] {
+        let (status, _) = call(&app, token, "POST", authorized, Some(wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(is_authorized().await, true);
+}
+
+/// A change of settings that cannot be made in full is not made at all.
+/// One that this server does not have can be asked for as off, which
+/// it is, and not as anything else.
+#[tokio::test]
+async fn a_setting_that_cannot_be_set_is_refused() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["feature_settings"], &[]).await;
+    let change = async |body: Value| {
+        let path = "/api/v2/tailnet/-/settings";
+        call(&app, Some(&token), "PATCH", path, Some(body)).await
+    };
+    for refused in [
+        json!({"devicesApprovalOn": true, "usersApprovalOn": true}),
+        json!({"devicesApprovalOn": true, "devicesKeyDurationDays": 90}),
+        json!({"devicesApprovalOn": true, "nonsense": false}),
+        json!({"devicesApprovalOn": "yes"}),
+        json!([true]),
+    ] {
+        let (status, answer) = change(refused.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(answer["message"].is_string(), "{answer}");
+        assert!(!state.tailnet.device_approval().await.unwrap(), "{refused}");
+    }
+    let (status, shown) =
+        change(json!({"devicesApprovalOn": true, "usersApprovalOn": false})).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    // Nothing named, or named as null, is left as it is.
+    for nothing in [json!({}), json!({"devicesApprovalOn": null})] {
+        let (status, shown) = change(nothing).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(shown["devicesApprovalOn"], true);
+    }
+}
+
+/// Automatic updates are switched in the configuration file. The API
+/// shows how, and refuses to say that it changed them, either way.
+#[tokio::test]
+async fn automatic_updates_are_shown_and_not_changed() {
+    for enabled in [true, false] {
+        let cfg = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\n\
+             backend = \"memory\"\n[dns]\nbase_domain = \"ts.example.com\"\n\
+             [auto_update]\nenabled = {enabled}"
+        ))
+        .unwrap();
+        let state = AppState::new(
+            build_tailnet(&cfg).await.unwrap(),
+            Arc::new(ControlKey::generate().unwrap()),
+            &cfg.server_url,
+        );
+        let app = router(state.clone());
+        let token = token(&state, &["feature_settings"], &[]).await;
+        for (asked, expected) in [
+            (enabled, StatusCode::OK),
+            (!enabled, StatusCode::BAD_REQUEST),
+        ] {
+            let path = "/api/v2/tailnet/-/settings";
+            let change = Some(json!({"devicesAutoUpdatesOn": asked}));
+            let (status, answer) = call(&app, Some(&token), "PATCH", path, change).await;
+            assert_eq!(status, expected, "{enabled} {asked}: {answer}");
+            let (_, shown) = call(&app, Some(&token), "GET", path, None).await;
+            assert_eq!(shown["devicesAutoUpdatesOn"], enabled);
+        }
+    }
 }
 
 /// As on Tailscale, the right to create keys is enough to create
