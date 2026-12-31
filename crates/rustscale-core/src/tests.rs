@@ -10,6 +10,8 @@ use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId,
 
 use super::*;
 
+mod saving;
+
 /// Authorizes requests carrying a specific key for a user.
 #[derive(Debug)]
 struct KeyAuth {

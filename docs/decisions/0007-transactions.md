@@ -23,6 +23,8 @@ which hold only while there is one process.
   transaction: begin, run the steps, commit, then do the work that lives
   in memory only (waking map streams, swapping the engine's compiled
   policy). That work never runs for an operation that did not commit.
+  From the commit on it runs in a task of its own, so that a caller who
+  goes away cannot leave a change stored that nobody was told about.
   Registering a node, completing a login, a node's own updates, removing
   a node and setting the policy each run this way, so a registration
   refused or failed at any step leaves nothing behind, a spent
