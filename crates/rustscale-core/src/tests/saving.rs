@@ -19,8 +19,8 @@ struct Known {
     waiting: RegistrationId,
 }
 
-/// A tailnet with a user, a tagged node that advertises exit routes and
-/// a client waiting to be let in. The store is one that really suspends.
+/// A tailnet with a user who is logged in on a node, a tagged node that
+/// advertises exit routes and a client waiting to be let in. The store is one that really suspends.
 async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<RouteApprover>) {
     let store: Arc<dyn Store> = Arc::new(SqliteStore::in_memory().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
@@ -41,6 +41,12 @@ async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<RouteApprover>) {
         ..input(1, 1, Some("good"))
     };
     let node = authorized(ready.register(router).await.unwrap()).id;
+    // A node that holds its user's login, to log out.
+    let login = ready.inner.pending.insert(&input(4, 4, None)).unwrap();
+    ready
+        .complete_registration(&login.unwrap(), Approval::Admin(user))
+        .await
+        .unwrap();
     let config = CoreConfig {
         operation_timeout: timeout,
         ..CoreConfig::default()
@@ -209,11 +215,6 @@ async fn a_stored_change_is_announced_when_the_caller_goes_away() {
         loop {
             polls += 1;
             let (net, known, _) = tailnet(Duration::from_secs(60)).await;
-            // `logout` needs a node that holds a user's login.
-            let own = net.inner.pending.insert(&input(4, 4, None)).unwrap();
-            net.complete_registration(&own.unwrap(), Approval::Admin(known.user))
-                .await
-                .unwrap();
             let before = net.store().generation().await.unwrap();
             let mut changes = net.subscribe();
             changes.borrow_and_update();
@@ -290,8 +291,12 @@ async fn an_operation_that_timed_out_stored_nothing() {
         }),
     ];
     for (name, operation) in OPERATIONS.iter().chain(unseen) {
-        let mut timed_out = 0;
-        for polls in 1.. {
+        // As above, a round may miss the points that matter.
+        let mut missed_rounds = 0;
+        let mut timed_out = false;
+        let mut polls = 0;
+        loop {
+            polls += 1;
             let (net, known, _) = tailnet(TIMEOUT).await;
             net.store()
                 .set_user_role(known.user, Role::Admin)
@@ -303,16 +308,20 @@ async fn an_operation_that_timed_out_stored_nothing() {
             settled(&net).await;
             match done {
                 Err(CoreError::TimedOut) => {
-                    timed_out += 1;
+                    timed_out = true;
                     assert_eq!(state(&net).await, before, "{name}, after {polls} polls");
                 }
                 done => done.unwrap_or_else(|e| panic!("{name}: {e}")),
             }
             if !stalled {
-                break;
+                if timed_out {
+                    break;
+                }
+                missed_rounds += 1;
+                assert!(missed_rounds < 100, "{name} never ran out of time");
+                polls = 0;
             }
         }
-        assert!(timed_out > 0, "{name} never ran out of time");
     }
 }
 
