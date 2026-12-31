@@ -132,9 +132,12 @@ transaction counts, so no operation waits longer than the limit either.
 
 ## How the stores implement transactions
 
-A transaction is the same operations on a different target, so
-`Transaction` extends `Store` and each backend implements both on one
-type. That keeps one implementation of every operation.
+A transaction is the same operations on a different target. The
+operations are one trait, `StoreOps`; `Store` adds `begin` to it and
+`Transaction` adds `commit`, so a transaction that begins another does
+not compile ([0029](0029-store-traits.md)). Each backend writes the
+operations once, on a type that takes what tells the two apart as a
+parameter.
 
 Both backends run transactions one at a time, behind a gate that every
 other call also passes. While one is open, other calls wait; they never
@@ -165,7 +168,7 @@ It can be allowed later without breaking a store written to this rule.
 
 The shared store suite has the cases every backend must pass: everything
 commits together, a dropped transaction leaves no trace (a key spent in
-it is still unspent), a failed call does not spoil the rest, no nesting,
+it is still unspent), a failed call does not spoil the rest,
 concurrent transactions run one at a time, and calls abandoned halfway
 leave neither an open transaction nor a stray write.
 

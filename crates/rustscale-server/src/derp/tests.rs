@@ -109,7 +109,8 @@ impl Server {
     /// Register a node that holds `key`, with a fresh pre-auth key.
     async fn register(&self, machine: u8, key: &RelayKey) -> Node {
         let store = &self.tailnet.plugins().store;
-        let user = match store.user_by_name("alice").await.unwrap() {
+        let users = store.list_users().await.unwrap();
+        let user = match users.into_iter().find(|u| u.name == "alice") {
             Some(user) => user,
             None => self
                 .tailnet

@@ -660,6 +660,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use rustscale_noise::ControlKey;
+    use rustscale_plugin_api::StoreOps as _;
     use serde_json::{Value, json};
     use tower::ServiceExt;
 

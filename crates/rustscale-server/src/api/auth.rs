@@ -515,6 +515,7 @@ mod tests {
     use std::sync::Arc;
 
     use rustscale_core::CoreError;
+    use rustscale_plugin_api::StoreOps as _;
     use rustscale_store_memory::MemoryStore;
 
     use super::*;

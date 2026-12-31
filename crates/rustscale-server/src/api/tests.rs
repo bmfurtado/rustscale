@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use rustscale_noise::ControlKey;
-use rustscale_plugin_api::Store;
+use rustscale_plugin_api::StoreOps as _;
 use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::{Actor, MachineKey, NodeId, NodeKey, Role, User};
 use serde_json::{Value, json};

@@ -156,7 +156,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, Store, TagGiver, TailnetView};
+    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, StoreOps, TagGiver, TailnetView};
     use rustscale_store_memory::MemoryStore;
     use rustscale_types::{AuthKey, MachineKey, NodeKey};
 
@@ -164,7 +164,7 @@ mod tests {
 
     /// Make a key and store it as the core does.
     async fn create_key(
-        store: &dyn Store,
+        store: &dyn StoreOps,
         user: Option<UserId>,
         created_by: Actor,
         opts: KeyOptions,
@@ -185,7 +185,7 @@ mod tests {
     /// Asks the provider the way the core does: with a context that
     /// carries the store and, if there is one, the policy engine.
     struct Asker {
-        store: Arc<dyn Store>,
+        store: Arc<dyn StoreOps>,
         policy: Option<Arc<dyn PolicyEngine>>,
         now: SystemTime,
     }
@@ -198,8 +198,8 @@ mod tests {
         }
     }
 
-    async fn setup() -> (Arc<dyn Store>, Asker, UserId) {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    async fn setup() -> (Arc<dyn StoreOps>, Asker, UserId) {
+        let store: Arc<dyn StoreOps> = Arc::new(MemoryStore::new());
         let user = store.create_user("alice").await.unwrap().id;
         let auth = Asker {
             store: store.clone(),

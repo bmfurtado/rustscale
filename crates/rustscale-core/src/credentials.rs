@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use rustscale_plugin_api::{
-    NewAuthKey, NewOAuthClient, PluginError, StateCtx, Store, TagGiver, tags_not_permitted,
+    NewAuthKey, NewOAuthClient, PluginError, StateCtx, StoreOps, TagGiver, tags_not_permitted,
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, OAuthClient, OAuthClientId, PersonalToken, Role,
@@ -24,7 +24,7 @@ use crate::{CoreError, CoreResult, Ctx, Tailnet, check_tag_names, within};
 ///
 /// An OAuth client is held to its scopes by the front end, which knows
 /// them; here it only has to exist still.
-async fn still_may(store: &dyn Store, by: Actor, suffices: fn(Role) -> bool) -> CoreResult<()> {
+async fn still_may(store: &dyn StoreOps, by: Actor, suffices: fn(Role) -> bool) -> CoreResult<()> {
     let may = match by {
         Actor::Admin => true,
         Actor::User(id) => store
@@ -265,7 +265,7 @@ impl Tailnet {
     async fn tags_held(
         &self,
         ctx: &Ctx,
-        store: &dyn Store,
+        store: &dyn StoreOps,
         held: &BTreeSet<String>,
         tags: &BTreeSet<String>,
     ) -> CoreResult<()> {

@@ -677,7 +677,7 @@ mod tests {
 
     use rustscale_plugin_api::{
         AuthDecision, AuthProvider, DnsPropagation, Grant, PluginResult, RegistrationRequest,
-        StateCtx, Store, async_trait,
+        StateCtx, StoreOps, async_trait,
     };
     use rustscale_store_memory::MemoryStore;
 
