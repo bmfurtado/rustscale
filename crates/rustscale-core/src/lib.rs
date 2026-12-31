@@ -2722,11 +2722,16 @@ impl Tailnet {
         }
         // A device that waits for approval is not part of the tailnet.
         let (nodes, waiting) = nodes.into_iter().partition(|node| node.approved);
+        let users = tx.list_users().await?;
         let snapshot = Arc::new(Snapshot {
             generation: tx.generation().await?,
             nodes,
             waiting,
-            users: tx.list_users().await?,
+            login_names: users
+                .iter()
+                .map(|user| (user.id, user.login_name(&users).into_owned()))
+                .collect(),
+            users,
             dns: DnsSettings::in_force(
                 &config.dns,
                 &tx.tailnet_settings().await?.dns,
@@ -2757,6 +2762,9 @@ pub(crate) struct Snapshot {
     /// out from them: each is told only about itself.
     pub(crate) waiting: Vec<Node>,
     pub(crate) users: Vec<User>,
+    /// What each user is known by to peers; see [`User::login_name`].
+    /// Worked out once, because each name is compared with every user.
+    pub(crate) login_names: BTreeMap<UserId, String>,
     /// The DNS settings in force.
     pub(crate) dns: DnsSettings,
 }
