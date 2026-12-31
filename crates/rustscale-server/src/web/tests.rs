@@ -526,6 +526,23 @@ async fn a_sign_in_at_the_provider_must_come_back_within_its_time_and_only_once(
     assert!(replay.new_cookies().is_empty());
 }
 
+/// The provider signs alice in and then does not answer about her: she
+/// is asked to try again, and keeps what she had.
+#[tokio::test]
+async fn a_provider_that_does_not_answer_costs_nobody_their_session_or_email() {
+    let site = site("https://rs.example", Some(provider()));
+    let cookie = site.signed_in("alice").await;
+    let before = site.users().await;
+
+    let refused = site.provider_sign_in("alice-unanswered").await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refused.body.contains("try again"), "{}", refused.body);
+    assert!(refused.new_cookies().is_empty());
+
+    assert_eq!(site.users().await, before);
+    assert_eq!(site.session(&cookie).await.status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn an_administrator_lists_and_revokes_sessions_on_the_socket() {
     let site = site("https://rs.example", Some(provider()));

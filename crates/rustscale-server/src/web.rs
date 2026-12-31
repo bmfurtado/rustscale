@@ -29,7 +29,7 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rustscale_core::ConsoleSignIn;
+use rustscale_core::{ConsoleSignIn, CoreError};
 use rustscale_plugin_api::{Identity, LoginPurpose, RegistrationId, WebSession};
 use rustscale_types::{NodeId, Role, User, UserId};
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ use crate::api::auth::{Action, Caller, create_personal_token};
 use crate::api::{ApiError, ApiJson, ApiResult, allow};
 use crate::login::{
     HOW_TO_APPROVE_A_DEVICE, account_of, begin_login, cookie, escape, failed, hash, is_token,
-    message, page, random_token, redirect, same, with_cookie,
+    message, page, provider_silent, random_token, redirect, same, with_cookie,
 };
 use crate::tailcfg::format_time;
 
@@ -426,6 +426,7 @@ pub(crate) async fn signed_in(state: &AppState, identity: Identity) -> Response 
             tracing::info!("console sign-in refused: not an administrator");
             not_for_members(&account)
         }
+        Err(CoreError::ProviderSilent) => provider_silent(),
         Err(e) => {
             tracing::error!(error = %e, "a console sign-in failed");
             failed()

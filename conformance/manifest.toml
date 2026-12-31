@@ -257,6 +257,7 @@ status = "implemented"
 tests = [
     "rustscale-server::groups_at_the_provider_give_roles_the_policy_follows",
     "rustscale-auth-oidc::groups_give_roles_only_where_the_administrator_said_which",
+    "rustscale-auth-oidc::a_failed_userinfo_request_refuses_only_logins_it_was_needed_for",
     "rustscale-core::a_login_sets_the_role_the_provider_gives_and_otherwise_keeps_it",
     "rustscale-server::oidc_section_parses_with_defaults_and_hides_its_secret",
 ]
