@@ -7,6 +7,7 @@ import { Policy, type PolicyDraft, isEdited } from "./policy";
 import { ROLES } from "./roles";
 import { Link, usePath } from "./router";
 import { ServerProvider } from "./server";
+import { Users } from "./users";
 
 type State =
   | { at: "loading" }
@@ -108,6 +109,9 @@ function Console({ session, onSignedOut }: ConsoleProps) {
           <Link to="/machines" current={path.startsWith("/machines")}>
             Machines
           </Link>
+          <Link to="/users" current={path === "/users"}>
+            Users
+          </Link>
           <Link to="/policy" current={path === "/policy"}>
             Access policy
           </Link>
@@ -155,6 +159,9 @@ function Page({ path, session }: { path: string; session: Session }) {
   }
   if (path === "/machines") {
     return <Machines />;
+  }
+  if (path === "/users") {
+    return <Users user={session.user} />;
   }
   if (path === "/keys") {
     return <Keys user={session.user} />;

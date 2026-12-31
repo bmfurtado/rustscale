@@ -345,3 +345,41 @@ fn an_administrator_makes_and_revokes_keys_in_a_browser() {
     assert!(!refused.success, "{}", refused.output);
     assert_eq!(server.nodes().unwrap().len(), 1);
 }
+
+/// Roles changed in the browser are the server's, and people are offered
+/// only the changes their own role lets them make.
+#[test]
+#[ignore = "needs node and a browser; run in the integration CI job"]
+fn roles_are_changed_in_a_browser_by_those_who_may() {
+    require!(missing());
+    let _turn = alone();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start_with_tls(bin, "[derp]\nurls = []\n").unwrap();
+    for (name, role) in [
+        ("olga", "owner"),
+        ("erin", "admin"),
+        ("ann", "auditor"),
+        ("ivan", "member"),
+    ] {
+        server.create_user(name).unwrap();
+        server.admin(&["users", "set-role", name, role]).unwrap();
+    }
+    let role_of = |name: &str| {
+        let users = server.admin(&["users", "list"]).unwrap();
+        let users = users.as_array().unwrap();
+        let user = users.iter().find(|user| user["name"] == name).unwrap();
+        user["role"].as_str().unwrap().to_owned()
+    };
+    let run = |step: &str, name: &str| {
+        let link = link(&server, name);
+        let step = [("CONSOLE_STEP", step)];
+        drive(&server, "users.mjs", &format!("{name}@local"), &link, &step)
+    };
+    require!(run("look", "ann"));
+    require!(run("admin", "erin"));
+    assert_eq!(role_of("ivan"), "it-admin");
+    require!(run("owner", "olga"));
+    assert_eq!(role_of("erin"), "owner");
+    assert_eq!(role_of("olga"), "owner");
+    assert_eq!(role_of("ann"), "auditor");
+}
