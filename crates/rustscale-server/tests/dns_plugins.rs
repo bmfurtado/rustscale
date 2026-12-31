@@ -1,6 +1,8 @@
 //! The DNS plugins against a real nameserver, held to what the plugin API
 //! asks of every plugin of their kind.
 
+#![cfg(feature = "certificates")]
+
 use std::net::IpAddr;
 use std::sync::Arc;
 
