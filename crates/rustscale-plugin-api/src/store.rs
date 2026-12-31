@@ -125,8 +125,8 @@ pub struct WebSession {
     pub last_seen: SystemTime,
 }
 
-/// Persistent tailnet state. Implementations: in-memory (tests), SQLite,
-/// Postgres. The core is the only caller; front ends go through the core.
+/// Persistent tailnet state. Implementations: in-memory (tests) and SQLite.
+/// The core is the only caller; front ends go through the core.
 ///
 /// Each method takes effect on its own. To make several take effect
 /// together or not at all, run them on a [`Transaction`] from

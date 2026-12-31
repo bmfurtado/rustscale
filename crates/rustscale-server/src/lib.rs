@@ -50,6 +50,8 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     /// Whether the public listener serves the API under `/api/v2`.
     pub api_enabled: bool,
+    /// What devices may do while no policy is set.
+    pub default_policy: config::DefaultPolicy,
     logins: Arc<login::Confirmations>,
     /// Sign-ins to the admin console that are under way.
     console: Arc<web::SignIns>,
@@ -77,6 +79,7 @@ impl AppState {
             server_url: server_url.trim_end_matches('/').into(),
             metrics,
             api_enabled: true,
+            default_policy: config::DefaultPolicy::default(),
             logins: Arc::default(),
             console: Arc::default(),
             web: true,
@@ -105,6 +108,7 @@ impl AppState {
         let tailnet = tailnet_from(config, Some(&metrics)).await?;
         let mut state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
         state.api_enabled = config.api.enabled;
+        state.default_policy = config.policy.default;
         Ok(state.with_web(config.web.enabled))
     }
 }
