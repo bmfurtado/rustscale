@@ -101,6 +101,15 @@ impl Role {
         !matches!(self, Role::Member)
     }
 
+    /// Whether a user with this role can have personal access tokens of
+    /// the API, as on Tailscale.
+    pub fn has_personal_tokens(self) -> bool {
+        matches!(
+            self,
+            Role::Owner | Role::Admin | Role::NetworkAdmin | Role::ItAdmin
+        )
+    }
+
     /// Whether holders may apply any tag the policy defines, without
     /// being one of its owners.
     pub const fn applies_any_tag(self) -> bool {
@@ -447,6 +456,23 @@ pub struct ApiToken {
     pub scopes: BTreeSet<String>,
     /// The tags the token carries: the client's, or fewer.
     pub tags: BTreeSet<String>,
+    pub created_at: SystemTime,
+    pub expires_at: SystemTime,
+}
+
+/// A personal access token of the API: whoever presents it calls the
+/// API as its user, and may do what the user's role allows at that
+/// moment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalToken {
+    /// Public, unique lookup part of the token (not secret), by which
+    /// it is also named.
+    pub prefix: String,
+    /// SHA-256 of the secret part.
+    pub secret_hash: [u8; 32],
+    pub user: UserId,
+    /// What it is for, as whoever created it put it.
+    pub description: String,
     pub created_at: SystemTime,
     pub expires_at: SystemTime,
 }

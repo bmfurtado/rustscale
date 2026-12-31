@@ -51,7 +51,8 @@ pub struct Refusal {
     pub message: String,
 }
 
-/// Tailscale's Go API client, authenticating as one OAuth client.
+/// Tailscale's Go API client, authenticating as one OAuth client or with
+/// one person's access token.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
     bin: PathBuf,
@@ -59,6 +60,7 @@ pub struct ApiClient {
     client_id: String,
     client_secret: String,
     scopes: Vec<String>,
+    access_token: String,
 }
 
 impl ApiClient {
@@ -71,6 +73,16 @@ impl ApiClient {
             client_id: client_id.to_owned(),
             client_secret: client_secret.to_owned(),
             scopes: Vec::new(),
+            access_token: String::new(),
+        })
+    }
+
+    /// A client that calls the server on `port` of this machine with a
+    /// person's access token.
+    pub fn with_token(port: u16, access_token: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            access_token: access_token.to_owned(),
+            ..Self::new(port, "", "")?
         })
     }
 
@@ -91,6 +103,7 @@ impl ApiClient {
             .env("OAUTH_CLIENT_ID", &self.client_id)
             .env("OAUTH_CLIENT_SECRET", &self.client_secret)
             .env("OAUTH_SCOPES", self.scopes.join(","))
+            .env("API_KEY", &self.access_token)
             // The server is on this machine, whatever proxy the
             // environment names for the rest.
             .env("NO_PROXY", "127.0.0.1")

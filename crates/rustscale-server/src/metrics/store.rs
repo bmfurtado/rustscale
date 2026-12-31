@@ -12,7 +12,7 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{
     ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient, OAuthClientId,
-    ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
+    PersonalToken, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
 };
 
 /// Upper bounds, in seconds, of the duration buckets: from a lookup in
@@ -169,6 +169,10 @@ timed_store! {
     create_api_token(token: ApiToken) -> ();
     api_token_by_prefix(prefix: &str) -> Option<ApiToken>;
     delete_api_tokens_expired_by(at: SystemTime) -> u64;
+    create_personal_token(token: PersonalToken) -> ();
+    personal_token_by_prefix(prefix: &str) -> Option<PersonalToken>;
+    list_personal_tokens() -> Vec<PersonalToken>;
+    delete_personal_token(prefix: &str) -> bool;
     put_ssh_check_proof(proof: SshCheckProof) -> ();
     ssh_check_proofs(source: NodeId) -> Vec<SshCheckProof>;
     delete_ssh_check_proofs_before(at: SystemTime) -> u64;
@@ -255,6 +259,7 @@ mod tests {
         suite::node_creation_validates_user_and_name(&*store().0).await;
         suite::a_machine_can_hold_several_nodes(&*store().0).await;
         suite::tagged_nodes_and_keys_need_no_user(&*store().0).await;
+        suite::personal_tokens_are_found_by_prefix_and_go_with_their_user(&*store().0).await;
         suite::oauth_clients_take_their_tokens_and_keys_with_them(&*store().0).await;
         suite::addresses_are_unique(&*store().0).await;
         suite::given_names_are_unique(&*store().0).await;
