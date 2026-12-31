@@ -65,7 +65,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   `dst`, `src` and `accept`, are taken too, as on Tailscale; Headscale
   refuses them. Names of groups, tags, hosts and capabilities are the
   policy's own and stay as written.
-- **A field given under two names is refused.** (Proposed.) A file with
+- **A field given under two names is refused.** (Proposed: the default
+  until the maintainer says otherwise, 2026-12-31.) A file with
   both `ACLs` and `acls`, or an ACL with both `src` and `users`, is an
   error, as on Headscale 0.29.8. The other choice is to let the last one
   count, as Go's JSON decoder does. Tailscale's own behaviour was not
