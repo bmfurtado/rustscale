@@ -34,9 +34,11 @@ use crate::tailcfg::{self, parse_key};
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(50);
 /// How often a client is asked whether it is still there (an HTTP/2 ping),
 /// and how long it has to answer. A client that is frozen or lost its
-/// network goes offline within the two together. The rhythm is that of the
-/// keep-alives, so that a sleeping phone is not woken more often.
-const PING_INTERVAL: Duration = KEEPALIVE_INTERVAL;
+/// network goes offline within the two together. hyper counts from the last
+/// frame it read, so pings are not in step with the keep-alives and cost an
+/// idle client traffic of their own: a shorter interval finds dead clients
+/// sooner and uses more of a phone's battery.
+const PING_INTERVAL: Duration = Duration::from_secs(50);
 const PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// Largest request body accepted inside the Noise channel. Requests carry
 /// a `Hostinfo` that is stored and sent on to every peer, so it is kept
