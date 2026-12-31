@@ -68,7 +68,9 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     ));
     assert_eq!(store.get_user(alice.id).await.unwrap(), Some(alice.clone()));
     assert_eq!(store.get_user(UserId(99)).await.unwrap(), None);
-    assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
+    // Names that differ only in case are different names.
+    let upper = store.create_user("Bob").await.unwrap();
+    assert_eq!(store.list_users().await.unwrap(), vec![alice, bob, upper]);
 }
 
 pub async fn local_users_are_given_a_profile(store: &dyn Store) {
@@ -160,6 +162,9 @@ pub async fn users_are_renamed_and_deleted(store: &dyn Store) {
         store.get_user(alice.id).await.unwrap(),
         Some(renamed.clone())
     );
+    // The old name is free again.
+    let next = store.create_user("alice").await.unwrap();
+    assert!(store.delete_user(next.id).await.unwrap());
     // To its own name, to a provider user's name: fine. To another local
     // user's: not.
     assert_eq!(
