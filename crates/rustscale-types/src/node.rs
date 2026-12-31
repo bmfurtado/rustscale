@@ -451,6 +451,23 @@ pub struct ApiToken {
     pub expires_at: SystemTime,
 }
 
+/// A personal access token of the API: whoever presents it calls the
+/// API as its user, and may do what the user's role allows at that
+/// moment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalToken {
+    /// Public, unique lookup part of the token (not secret), by which
+    /// it is also named.
+    pub prefix: String,
+    /// SHA-256 of the secret part.
+    pub secret_hash: [u8; 32],
+    pub user: UserId,
+    /// What it is for, as whoever created it put it.
+    pub description: String,
+    pub created_at: SystemTime,
+    pub expires_at: SystemTime,
+}
+
 #[cfg(test)]
 mod identity_tests {
     use super::*;

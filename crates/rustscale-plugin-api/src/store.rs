@@ -4,7 +4,8 @@ use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
-    OAuthClientId, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
+    OAuthClientId, PersonalToken, ProviderIdentity, Role, TailnetSettings, User, UserId,
+    UserProfile,
 };
 
 use crate::{PluginResult, async_trait};
@@ -176,9 +177,10 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// [`crate::PluginError::NotFound`] if there is no such user.
     ///
     /// A role that does not open the admin console
-    /// ([`Role::opens_console`]) ends the user's console sessions with
-    /// the same change, so that a role given back later does not bring
-    /// an old browser back.
+    /// ([`Role::opens_console`]) ends the user's console sessions and
+    /// deletes their personal access tokens with the same change, so
+    /// that a role given back later does not bring an old browser or
+    /// token back.
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()>;
     /// Give a local user another name. Fails with
     /// [`crate::PluginError::NotFound`] if there is no such user, with
@@ -260,6 +262,18 @@ pub trait Store: Send + Sync + std::fmt::Debug {
     /// Delete the access tokens that expired at or before `at`, and say
     /// how many went.
     async fn delete_api_tokens_expired_by(&self, at: SystemTime) -> PluginResult<u64>;
+
+    /// Keep a user's personal access token, until it is deleted or its
+    /// user is. Fails with [`crate::PluginError::NotFound`] if the user
+    /// does not exist and with [`crate::PluginError::Conflict`] if the
+    /// prefix is taken.
+    async fn create_personal_token(&self, token: PersonalToken) -> PluginResult<()>;
+    async fn personal_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<PersonalToken>>;
+    /// Every personal access token, also the expired ones, the oldest
+    /// first.
+    async fn list_personal_tokens(&self) -> PluginResult<Vec<PersonalToken>>;
+    /// Returns whether a token was deleted.
+    async fn delete_personal_token(&self, prefix: &str) -> PluginResult<bool>;
 
     /// The tailnet policy file as it was submitted, if one has been set.
     /// The store keeps the text verbatim, comments included, and does not

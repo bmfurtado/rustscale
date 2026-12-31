@@ -33,7 +33,8 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
-    OAuthClientId, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
+    OAuthClientId, PersonalToken, ProviderIdentity, Role, TailnetSettings, User, UserId,
+    UserProfile,
 };
 
 const PLUGIN: &str = "sqlite";
@@ -282,6 +283,47 @@ fn count_up(conn: &Connection, name: &str) -> PluginResult<u64> {
         )
         .map_err(backend)?;
     Ok(value as u64)
+}
+
+/// The personal access tokens `filter` picks.
+fn personal_tokens<P: rusqlite::Params>(
+    conn: &Connection,
+    filter: &str,
+    args: P,
+) -> PluginResult<Vec<PersonalToken>> {
+    type Raw = (String, Vec<u8>, i64, String, i64, i64);
+    let mut stmt = conn
+        .prepare_cached(&format!(
+            "SELECT prefix, secret_hash, user_id, description, created_at, expires_at \
+             FROM personal_tokens {filter}"
+        ))
+        .map_err(backend)?;
+    let rows = stmt
+        .query_map(args, |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .map_err(backend)?;
+    let mut tokens = Vec::new();
+    for row in rows {
+        let (prefix, secret_hash, user, description, created_at, expires_at): Raw =
+            row.map_err(backend)?;
+        tokens.push(PersonalToken {
+            prefix,
+            secret_hash: key32("token hash", secret_hash)?,
+            user: UserId(user as u64),
+            description,
+            created_at: from_nanos(created_at),
+            expires_at: from_nanos(expires_at),
+        });
+    }
+    Ok(tokens)
 }
 
 /// The console sessions `filter` selects.
@@ -834,14 +876,16 @@ impl Store for SqliteStore {
 
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()> {
         self.with(move |conn| {
-            // First, so that whatever happens next no session outlives
-            // the role it was opened under.
+            // First, so that whatever happens next no session or token
+            // outlives the role it was made under.
             if !role.opens_console() {
-                conn.execute(
-                    "DELETE FROM web_sessions WHERE user_id = ?1",
-                    params![id.0 as i64],
-                )
-                .map_err(backend)?;
+                for table in ["web_sessions", "personal_tokens"] {
+                    conn.execute(
+                        &format!("DELETE FROM {table} WHERE user_id = ?1"),
+                        params![id.0 as i64],
+                    )
+                    .map_err(backend)?;
+                }
             }
             let changed = conn
                 .execute(
@@ -1373,6 +1417,58 @@ impl Store for SqliteStore {
             )
             .map(|deleted| deleted as u64)
             .map_err(backend)
+        })
+        .await
+    }
+
+    async fn create_personal_token(&self, token: PersonalToken) -> PluginResult<()> {
+        self.with(move |conn| {
+            let inserted = conn.execute(
+                "INSERT INTO personal_tokens (prefix, secret_hash, user_id, description, \
+                 created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    token.prefix,
+                    token.secret_hash,
+                    token.user.0 as i64,
+                    token.description,
+                    to_nanos(token.created_at)?,
+                    to_nanos(token.expires_at)?
+                ],
+            );
+            match inserted {
+                Ok(_) => Ok(()),
+                Err(e) if is_foreign_key_violation(&e) => {
+                    Err(PluginError::NotFound(format!("user {}", token.user.0)))
+                }
+                Err(e) if is_unique_violation(&e) => {
+                    Err(PluginError::Conflict("access token prefix exists".into()))
+                }
+                Err(e) => Err(backend(e)),
+            }
+        })
+        .await
+    }
+
+    async fn personal_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<PersonalToken>> {
+        let prefix = prefix.to_owned();
+        self.with(move |conn| {
+            let mut found = personal_tokens(conn, "WHERE prefix = ?1", [&prefix])?;
+            Ok(found.pop())
+        })
+        .await
+    }
+
+    async fn list_personal_tokens(&self) -> PluginResult<Vec<PersonalToken>> {
+        self.with(|conn| personal_tokens(conn, "ORDER BY created_at, prefix", []))
+            .await
+    }
+
+    async fn delete_personal_token(&self, prefix: &str) -> PluginResult<bool> {
+        let prefix = prefix.to_owned();
+        self.with(move |conn| {
+            conn.execute("DELETE FROM personal_tokens WHERE prefix = ?1", [&prefix])
+                .map(|deleted| deleted > 0)
+                .map_err(backend)
         })
         .await
     }

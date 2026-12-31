@@ -1,14 +1,15 @@
 // Command apiclient calls a control server's API v2 through Tailscale's
 // own Go client, the library Tailscale's Kubernetes operator and
 // Terraform provider are built on, so that the harness tests the API as
-// those programs use it. It authenticates as an OAuth client and prints
-// what the API answered as JSON.
+// those programs use it. It authenticates as an OAuth client, or with a
+// person's access token, and prints what the API answered as JSON.
 //
 //	API_URL, OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET   who to call, and as whom
+//	API_KEY                                         an access token, instead of the OAuth client
 //	OAUTH_SCOPES                                    optional, comma-separated
 //
 //	apiclient create-key <tag>...
-//	apiclient keys | get-key <id> | delete-key <id>
+//	apiclient keys | own-keys | get-key <id> | delete-key <id>
 //	apiclient devices | device <id> | delete-device <id>
 //	apiclient set-tags <id> <tag>...
 //	apiclient routes <id> | set-routes <id> <route>...
@@ -49,6 +50,9 @@ func main() {
 		auth.Scopes = strings.Split(scopes, ",")
 	}
 	client := &tailscale.Client{BaseURL: base, Auth: auth}
+	if token := os.Getenv("API_KEY"); token != "" {
+		client = &tailscale.Client{BaseURL: base, APIKey: token}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -92,6 +96,8 @@ func run(ctx context.Context, client *tailscale.Client, command string, args []s
 		return client.Keys().CreateAuthKey(ctx, request)
 	case "keys":
 		return client.Keys().List(ctx, true)
+	case "own-keys":
+		return client.Keys().List(ctx, false)
 	case "get-key":
 		id, err := one()
 		if err != nil {

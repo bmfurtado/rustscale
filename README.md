@@ -62,6 +62,10 @@ rustscale -c config.toml oauth-clients create \
 # of its own. Without baseURL the secret is sent to Tailscale's servers.
 tailscale up --login-server <server_url> --advertise-tags tag:k8s-operator \
     --auth-key 'tskey-client-...?baseURL=<server_url>'
+
+# a token with which a person calls the API as themselves
+rustscale -c config.toml users set-role alice admin
+rustscale -c config.toml api-tokens create --user alice --days 30
 ```
 
 Programs written for [Tailscale's API](https://tailscale.com/api) call

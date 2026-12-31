@@ -1234,6 +1234,22 @@ tests = [
 ]
 
 [[feature]]
+id = "api.personal-tokens"
+area = "api-v2"
+source = "tailscale-api"
+description = "Personal API access tokens, made with `rustscale api-tokens create`: 1 to 90 days, with the rights of the user's current role; listed, read and revoked among the keys (docs/decisions/0017)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_persons_token_does_what_their_role_allows_at_the_time",
+    "rustscale-server::a_persons_token_ends_with_its_days_and_with_its_user",
+    "rustscale-server::a_person_lists_their_own_keys_or_all_and_revokes_tokens",
+    "rustscale-server::admin_api_tokens_create_list_and_delete",
+    "rustscale-store-memory::personal_tokens_are_found_by_prefix_and_go_with_their_user",
+    "rustscale-store-sqlite::personal_tokens_are_found_by_prefix_and_go_with_their_user",
+    "rustscale-server::a_person_calls_the_api_with_their_own_access_token",
+]
+
+[[feature]]
 id = "api.keys.create"
 area = "api-v2"
 source = "tailscale-api"
@@ -1375,7 +1391,7 @@ tests = [
 id = "api.terraform-provider"
 area = "api-v2"
 source = "tailscale-api"
-description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes` and `tailscale_device_tags` resources; the rest need endpoints not served or a person's API key"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes`, `tailscale_device_tags` and `tailscale_tailnet_key` resources; the rest need endpoints not served"
 status = "partial"
 tests = [
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",

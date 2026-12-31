@@ -1096,6 +1096,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_api_tokens_create_list_and_delete() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let path = "/v1/api-tokens";
+        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+
+        // A user with no role to use it, and one who does not exist.
+        for (user, refused) in [
+            ("alice", StatusCode::BAD_REQUEST),
+            ("nobody", StatusCode::NOT_FOUND),
+        ] {
+            let req = json!({"user": user, "days": 30});
+            let (status, body) = call(&app, "POST", path, Some(req)).await;
+            assert_eq!(status, refused, "{user}: {body}");
+        }
+        let store = &state.tailnet.plugins().store;
+        let alice = store.list_users().await.unwrap()[0].id;
+        store
+            .set_user_role(alice, rustscale_types::Role::Admin)
+            .await
+            .unwrap();
+        let req = json!({"user": "alice", "days": 91});
+        let (status, _) = call(&app, "POST", path, Some(req)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let req = json!({"user": "alice", "days": 30, "description": "scripts"});
+        let (status, made) = call(&app, "POST", path, Some(req)).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        let id = made["id"].as_str().unwrap();
+        let token = made["token"].as_str().unwrap();
+        assert!(token.starts_with(&format!("tskey-api-{id}-")), "{token}");
+        let now = std::time::SystemTime::now();
+        let caller = api::auth::caller_for_token(&**store, now, token).await;
+        assert_eq!(
+            caller.unwrap(),
+            Some(api::auth::Caller::User {
+                id: alice,
+                role: rustscale_types::Role::Admin
+            })
+        );
+
+        let (_, listed) = call(&app, "GET", path, None).await;
+        let mut expected = made.clone();
+        expected.as_object_mut().unwrap().remove("token");
+        assert_eq!(listed, json!([expected]), "the token is shown once");
+
+        let one = format!("{path}/{id}");
+        let (status, _) = call(&app, "DELETE", &one, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let caller = api::auth::caller_for_token(&**store, now, token).await;
+        assert_eq!(caller.unwrap(), None);
+        let (status, _) = call(&app, "DELETE", &one, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn admin_preauthkeys_create_and_list() {
         let app = admin_router(state().await);
         call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;

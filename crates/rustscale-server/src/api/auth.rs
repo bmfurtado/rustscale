@@ -1,5 +1,8 @@
 //! Who is calling the API, and what they may do.
 //!
+//! A person calls the API with a personal access token, which does what
+//! the person's role allows at that moment.
+//!
 //! A program calls the API as an OAuth client: it trades its client
 //! secret for an access token that lasts an hour, and sends the token
 //! with each request. A client secret looks like
@@ -19,7 +22,9 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use rustscale_plugin_api::{NewOAuthClient, PluginError, PluginResult, Store};
-use rustscale_types::{Actor, ApiToken, OAuthClient, OAuthClientId, Role, UserId};
+use rustscale_types::{
+    Actor, ApiToken, OAuthClient, OAuthClientId, PersonalToken, Role, User, UserId,
+};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -37,9 +42,11 @@ const TOKEN_PREFIX_LEN: usize = 16;
 
 /// The scopes a client can hold, by Tailscale's names: each names a
 /// part of the API, with `:read` for reading it only.
-pub const SCOPES: [&str; 12] = [
+pub const SCOPES: [&str; 14] = [
     "all",
     "all:read",
+    "api_access_tokens",
+    "api_access_tokens:read",
     "auth_keys",
     "auth_keys:read",
     "devices:core",
@@ -57,6 +64,10 @@ pub const SCOPES: [&str; 12] = [
 pub enum Action {
     ReadKeys,
     WriteKeys,
+    /// See the personal access tokens, without the tokens themselves.
+    ReadTokens,
+    /// Revoke personal access tokens and, for a person, have some.
+    WriteTokens,
     ReadDevices,
     WriteDevices,
     ReadRoutes,
@@ -72,6 +83,7 @@ impl Action {
         matches!(
             self,
             Action::ReadKeys
+                | Action::ReadTokens
                 | Action::ReadDevices
                 | Action::ReadRoutes
                 | Action::ReadPolicy
@@ -84,6 +96,8 @@ impl Action {
         match self {
             Action::ReadKeys => "auth_keys:read",
             Action::WriteKeys => "auth_keys",
+            Action::ReadTokens => "api_access_tokens:read",
+            Action::WriteTokens => "api_access_tokens",
             Action::ReadDevices => "devices:core:read",
             Action::WriteDevices => "devices:core",
             Action::ReadRoutes => "devices:routes:read",
@@ -121,8 +135,8 @@ pub enum Caller {
 
 impl Caller {
     /// Whether the caller may do `action`: by its scopes for a client,
-    /// and for a person by their role, as on Tailscale. Keys are
-    /// managed by Owners, Admins, Network admins and IT admins, devices
+    /// and for a person by their role, as on Tailscale. Keys and
+    /// personal access tokens are managed by Owners, Admins, Network admins and IT admins, devices
     /// and the tailnet's settings by Owners, Admins and IT admins, and
     /// the policy file and the routes devices serve by Owners, Admins
     /// and Network admins. Those and Billing admins and Auditors read
@@ -140,7 +154,10 @@ impl Caller {
                 (Role::ItAdmin, _) => true,
                 (
                     Role::NetworkAdmin,
-                    Action::WriteKeys | Action::WritePolicy | Action::WriteRoutes,
+                    Action::WriteKeys
+                    | Action::WriteTokens
+                    | Action::WritePolicy
+                    | Action::WriteRoutes,
                 ) => true,
                 (Role::NetworkAdmin | Role::BillingAdmin | Role::Auditor, _) => false,
             },
@@ -281,8 +298,88 @@ pub async fn issue_token(
     Ok(format!("{TOKEN_PREFIX}{prefix}-{secret}"))
 }
 
-/// Who `token` speaks for at `now`: nobody if it is not a token, has
-/// expired, or its client is gone.
+/// How long a personal access token can last, in days, as on Tailscale.
+pub const PERSONAL_TOKEN_DAYS: std::ops::RangeInclusive<u64> = 1..=90;
+/// Tailscale's limit on the description of a key of any kind.
+pub const MAX_DESCRIPTION: usize = 50;
+
+/// Create a personal access token for `user` that lasts `days` days from
+/// `now`. Returns the token, which is shown once and never stored, and
+/// the stored record.
+///
+/// Fails with [`PluginError::Invalid`] if the user's role gives nobody a
+/// token: as on Tailscale, Owners, Admins, Network admins and IT admins
+/// can have one.
+pub async fn create_personal_token(
+    store: &dyn Store,
+    user: &User,
+    description: String,
+    days: u64,
+    now: SystemTime,
+) -> PluginResult<(String, PersonalToken)> {
+    let person = Caller::User {
+        id: user.id,
+        role: user.role,
+    };
+    if !person.may(Action::WriteTokens) {
+        return Err(PluginError::Invalid(format!(
+            "a user with the role {} cannot have an API access token: it takes the role owner, \
+             admin, network-admin or it-admin",
+            user.role
+        )));
+    }
+    if !PERSONAL_TOKEN_DAYS.contains(&days) {
+        return Err(PluginError::Invalid(format!(
+            "an API access token lasts {} to {} days",
+            PERSONAL_TOKEN_DAYS.start(),
+            PERSONAL_TOKEN_DAYS.end()
+        )));
+    }
+    if description.chars().count() > MAX_DESCRIPTION {
+        return Err(PluginError::Invalid(format!(
+            "the description must be at most {MAX_DESCRIPTION} characters"
+        )));
+    }
+    let prefix = random_hex(TOKEN_PREFIX_LEN / 2)?;
+    let secret = random_hex(32)?;
+    let token = PersonalToken {
+        prefix: prefix.clone(),
+        secret_hash: hash(&secret),
+        user: user.id,
+        description,
+        created_at: now,
+        expires_at: now + Duration::from_secs(days * 24 * 3600),
+    };
+    store.create_personal_token(token.clone()).await?;
+    Ok((format!("{TOKEN_PREFIX}{prefix}-{secret}"), token))
+}
+
+/// The person a personal access token speaks for at `now`, with the role
+/// they have now.
+async fn person_for_token(
+    store: &dyn Store,
+    now: SystemTime,
+    prefix: &str,
+    secret: &str,
+) -> PluginResult<Option<Caller>> {
+    let Some(stored) = store.personal_token_by_prefix(prefix).await? else {
+        return Ok(None);
+    };
+    if !bool::from(hash(secret).ct_eq(&stored.secret_hash)) || stored.expires_at <= now {
+        return Ok(None);
+    }
+    // A store deletes a user's tokens with the user; one asked in
+    // between finds no user here.
+    let user = store.get_user(stored.user).await?;
+    Ok(user.map(|user| Caller::User {
+        id: user.id,
+        role: user.role,
+    }))
+}
+
+/// Who `token` speaks for at `now`: an OAuth client or, for a personal
+/// token, its user. Nobody if it is not a token, has expired, or its
+/// client or user is gone.
 pub async fn caller_for_token(
     store: &dyn Store,
     now: SystemTime,
@@ -292,7 +389,7 @@ pub async fn caller_for_token(
         return Ok(None);
     };
     let Some(stored) = store.api_token_by_prefix(prefix).await? else {
-        return Ok(None);
+        return person_for_token(store, now, prefix, secret).await;
     };
     if !bool::from(hash(secret).ct_eq(&stored.secret_hash)) || stored.expires_at <= now {
         return Ok(None);
@@ -369,9 +466,11 @@ mod tests {
         }
     }
 
-    const ACTIONS: [Action; 10] = [
+    const ACTIONS: [Action; 12] = [
         Action::ReadKeys,
         Action::WriteKeys,
+        Action::ReadTokens,
+        Action::WriteTokens,
         Action::ReadDevices,
         Action::WriteDevices,
         Action::ReadRoutes,
@@ -393,13 +492,25 @@ mod tests {
         assert_eq!(allowed(&client(&["all"])), ACTIONS);
         assert_eq!(
             allowed(&client(&["all:read"])),
-            [ReadKeys, ReadDevices, ReadRoutes, ReadPolicy, ReadSettings]
+            [
+                ReadKeys,
+                ReadTokens,
+                ReadDevices,
+                ReadRoutes,
+                ReadPolicy,
+                ReadSettings
+            ]
         );
         assert_eq!(
             allowed(&client(&["devices:routes"])),
             [ReadRoutes, WriteRoutes]
         );
         assert_eq!(allowed(&client(&["devices:routes:read"])), [ReadRoutes]);
+        assert_eq!(
+            allowed(&client(&["api_access_tokens"])),
+            [ReadTokens, WriteTokens]
+        );
+        assert_eq!(allowed(&client(&["api_access_tokens:read"])), [ReadTokens]);
         assert_eq!(
             allowed(&client(&["feature_settings"])),
             [ReadSettings, WriteSettings]
@@ -441,6 +552,8 @@ mod tests {
             [
                 ReadKeys,
                 WriteKeys,
+                ReadTokens,
+                WriteTokens,
                 ReadDevices,
                 WriteDevices,
                 ReadRoutes,
@@ -454,6 +567,8 @@ mod tests {
             [
                 ReadKeys,
                 WriteKeys,
+                ReadTokens,
+                WriteTokens,
                 ReadDevices,
                 ReadRoutes,
                 WriteRoutes,
@@ -464,11 +579,25 @@ mod tests {
         );
         assert_eq!(
             may(Role::BillingAdmin),
-            [ReadKeys, ReadDevices, ReadRoutes, ReadPolicy, ReadSettings]
+            [
+                ReadKeys,
+                ReadTokens,
+                ReadDevices,
+                ReadRoutes,
+                ReadPolicy,
+                ReadSettings
+            ]
         );
         assert_eq!(
             may(Role::Auditor),
-            [ReadKeys, ReadDevices, ReadRoutes, ReadPolicy, ReadSettings]
+            [
+                ReadKeys,
+                ReadTokens,
+                ReadDevices,
+                ReadRoutes,
+                ReadPolicy,
+                ReadSettings
+            ]
         );
         assert_eq!(may(Role::Member), []);
     }
