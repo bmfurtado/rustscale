@@ -1100,6 +1100,52 @@ async fn a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_fi
     );
 }
 
+/// Clients report changes in requests that overlap with the one that
+/// opens their map stream, which may be older and handled later.
+#[tokio::test]
+async fn opening_a_map_stream_replaces_nothing_the_device_reported() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let store = &server.state.tailnet.plugins().store;
+    let stored = async || store.get_node(NodeId(1)).await.unwrap().unwrap();
+    let request = |stream: bool, disco: u8, endpoints: Value, version: u32, hostname: &str| {
+        json!({
+            "Version": version, "NodeKey": node_key(1), "Stream": stream, "OmitPeers": !stream,
+            "DiscoKey": format!("discokey:{}", format!("{disco:02x}").repeat(32)),
+            "Endpoints": endpoints,
+            "Hostinfo": {"Hostname": hostname, "RoutableIPs": [format!("10.{disco}.0.0/16")]},
+        })
+    };
+
+    // Nothing was reported yet but at registration, so the stream's
+    // request fills in the rest.
+    let old = request(true, 1, json!(["192.0.2.1:1"]), 130, "old");
+    let first = a.post("/machine/map", old.clone()).await;
+    assert_eq!(first.status(), 200);
+    let node = stored().await;
+    assert_eq!(node.endpoints, ["192.0.2.1:1".parse().unwrap()]);
+    assert!(node.disco_key.is_some());
+    assert_eq!(node.cap_version, Some(130));
+    assert_eq!(node.hostname, "node-a");
+
+    // An update, and then a stream request written before it.
+    for endpoints in [json!(["192.0.2.2:2"]), json!([])] {
+        let new = request(false, 2, endpoints.clone(), 131, "new");
+        assert_eq!(a.post("/machine/map", new).await.status(), 200);
+        let updated = stored().await;
+        assert_eq!(json!(updated.endpoints), endpoints);
+        assert_eq!(
+            (updated.hostname.as_str(), updated.cap_version),
+            ("new", Some(131))
+        );
+        let late = a.post("/machine/map", old.clone()).await;
+        assert_eq!(late.status(), 200);
+        assert_eq!(stored().await, updated);
+    }
+}
+
 /// One `Hostinfo` that clients cannot read costs everyone who is sent it
 /// the whole map, so none gets in.
 #[tokio::test]
