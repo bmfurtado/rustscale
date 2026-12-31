@@ -10,6 +10,7 @@
 //
 //	apiclient create-key <tag>...
 //	apiclient keys | own-keys | get-key <id> | delete-key <id>
+//	apiclient users [<role>] | user <id> | set-role <id> <role>
 //	apiclient devices | device <id> | delete-device <id>
 //	apiclient set-tags <id> <tag>...
 //	apiclient routes <id> | set-routes <id> <route>...
@@ -110,6 +111,24 @@ func run(ctx context.Context, client *tailscale.Client, command string, args []s
 			return nil, err
 		}
 		return "deleted", client.Keys().Delete(ctx, id)
+	case "users":
+		var role *tailscale.UserRole
+		if len(args) > 0 {
+			only := tailscale.UserRole(args[0])
+			role = &only
+		}
+		return client.Users().List(ctx, nil, role)
+	case "user":
+		id, err := one()
+		if err != nil {
+			return nil, err
+		}
+		return client.Users().Get(ctx, id)
+	case "set-role":
+		if len(args) != 2 {
+			return nil, fmt.Errorf("set-role takes an id and a role")
+		}
+		return "changed", client.Users().SetRole(ctx, args[0], tailscale.UserRole(args[1]))
 	case "devices":
 		return client.Devices().List(ctx)
 	case "device":

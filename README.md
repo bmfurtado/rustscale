@@ -70,8 +70,8 @@ rustscale -c config.toml api-tokens create --user alice --days 30
 
 Programs written for [Tailscale's API](https://tailscale.com/api) call
 rustscale at `<server_url>/api/v2`. The first endpoints are there: OAuth
-tokens, pre-auth keys, listing, tagging and deleting devices, and the
-policy file. See
+tokens, pre-auth keys, devices, users and their roles, and the policy
+file. See
 [docs/decisions/0017-api-v2.md](docs/decisions/0017-api-v2.md) for who
 may call what.
 

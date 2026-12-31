@@ -58,6 +58,9 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
     assert_eq!((alice.id, bob.id), (UserId(1), UserId(2)));
+    let age = alice.created_at.unwrap().elapsed().unwrap();
+    assert!(age < Duration::from_secs(60), "{age:?}");
+    assert!(alice.created_at <= bob.created_at);
     assert!(matches!(
         store.create_user("alice").await,
         Err(PluginError::Conflict(_))
@@ -229,7 +232,11 @@ pub async fn users_are_renamed_and_deleted(store: &dyn Store) {
     // The name is free again, the id is not.
     let again = store.create_user("bob").await.unwrap();
     assert!(again.id > carol.id);
-    assert_eq!(again, User::local(again.id, "bob"));
+    let expected = User {
+        created_at: again.created_at,
+        ..User::local(again.id, "bob")
+    };
+    assert_eq!(again, expected);
 }
 
 /// Subject `sub` at the test provider.
@@ -250,7 +257,11 @@ pub fn profile(sub: &str, name: &str) -> UserProfile {
 
 pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn Store) {
     let local = store.create_user("alice").await.unwrap();
-    assert_eq!(local, User::local(UserId(1), "alice"));
+    let expected = User {
+        created_at: local.created_at,
+        ..User::local(UserId(1), "alice")
+    };
+    assert_eq!(local, expected);
 
     // Same name and email as the local user: still a separate user.
     let first = store
@@ -258,6 +269,10 @@ pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn S
         .await
         .unwrap();
     assert_ne!(first.id, local.id);
+    // The first login is when they were created, a later one is not.
+    assert!(first.created_at >= local.created_at);
+    let later = store.upsert_provider_user(profile("sub-1", "alice"));
+    assert_eq!(later.await.unwrap(), first);
     assert_eq!(first.provider, identity("sub-1"));
     assert_eq!(first.email.as_deref(), Some("alice@example.com"));
     assert_eq!(store.get_user(local.id).await.unwrap(), Some(local.clone()));

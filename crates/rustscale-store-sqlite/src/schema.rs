@@ -327,6 +327,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         expires_at  INTEGER NOT NULL
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX personal_tokens_by_user ON personal_tokens(user_id);",
+    // 20: when a user was created. Not known of those already there.
+    "ALTER TABLE users ADD COLUMN created_at INTEGER;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -1048,6 +1050,21 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn users_from_before_their_creation_was_noted_have_no_time() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..19]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name, issuer, subject) VALUES ('alice', 'local', '1');",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let created: Option<i64> = conn
+            .query_row("SELECT created_at FROM users", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(created, None);
     }
 
     #[test]

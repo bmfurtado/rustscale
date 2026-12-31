@@ -42,7 +42,7 @@ const TOKEN_PREFIX_LEN: usize = 16;
 
 /// The scopes a client can hold, by Tailscale's names: each names a
 /// part of the API, with `:read` for reading it only.
-pub const SCOPES: [&str; 14] = [
+pub const SCOPES: [&str; 16] = [
     "all",
     "all:read",
     "api_access_tokens",
@@ -57,6 +57,8 @@ pub const SCOPES: [&str; 14] = [
     "feature_settings:read",
     "policy_file",
     "policy_file:read",
+    "users",
+    "users:read",
 ];
 
 /// What a caller asks to do.
@@ -76,6 +78,9 @@ pub enum Action {
     WritePolicy,
     ReadSettings,
     WriteSettings,
+    ReadUsers,
+    /// Change the roles of others.
+    WriteUsers,
 }
 
 impl Action {
@@ -84,6 +89,7 @@ impl Action {
             self,
             Action::ReadKeys
                 | Action::ReadTokens
+                | Action::ReadUsers
                 | Action::ReadDevices
                 | Action::ReadRoutes
                 | Action::ReadPolicy
@@ -98,6 +104,8 @@ impl Action {
             Action::WriteKeys => "auth_keys",
             Action::ReadTokens => "api_access_tokens:read",
             Action::WriteTokens => "api_access_tokens",
+            Action::ReadUsers => "users:read",
+            Action::WriteUsers => "users",
             Action::ReadDevices => "devices:core:read",
             Action::WriteDevices => "devices:core",
             Action::ReadRoutes => "devices:routes:read",
@@ -462,7 +470,7 @@ mod tests {
         }
     }
 
-    const ACTIONS: [Action; 12] = [
+    const ACTIONS: [Action; 14] = [
         Action::ReadKeys,
         Action::WriteKeys,
         Action::ReadTokens,
@@ -475,6 +483,8 @@ mod tests {
         Action::WritePolicy,
         Action::ReadSettings,
         Action::WriteSettings,
+        Action::ReadUsers,
+        Action::WriteUsers,
     ];
 
     fn allowed(caller: &Caller) -> Vec<Action> {
@@ -494,7 +504,8 @@ mod tests {
                 ReadDevices,
                 ReadRoutes,
                 ReadPolicy,
-                ReadSettings
+                ReadSettings,
+                ReadUsers
             ]
         );
         assert_eq!(
@@ -512,6 +523,8 @@ mod tests {
             [ReadSettings, WriteSettings]
         );
         assert_eq!(allowed(&client(&["feature_settings:read"])), [ReadSettings]);
+        assert_eq!(allowed(&client(&["users"])), [ReadUsers, WriteUsers]);
+        assert_eq!(allowed(&client(&["users:read"])), [ReadUsers]);
         assert_eq!(
             allowed(&client(&["policy_file"])),
             [ReadPolicy, WritePolicy]
@@ -555,7 +568,9 @@ mod tests {
                 ReadRoutes,
                 ReadPolicy,
                 ReadSettings,
-                WriteSettings
+                WriteSettings,
+                ReadUsers,
+                WriteUsers
             ]
         );
         assert_eq!(
@@ -570,7 +585,8 @@ mod tests {
                 WriteRoutes,
                 ReadPolicy,
                 WritePolicy,
-                ReadSettings
+                ReadSettings,
+                ReadUsers
             ]
         );
         assert_eq!(
@@ -581,7 +597,8 @@ mod tests {
                 ReadDevices,
                 ReadRoutes,
                 ReadPolicy,
-                ReadSettings
+                ReadSettings,
+                ReadUsers
             ]
         );
         assert_eq!(
@@ -592,7 +609,8 @@ mod tests {
                 ReadDevices,
                 ReadRoutes,
                 ReadPolicy,
-                ReadSettings
+                ReadSettings,
+                ReadUsers
             ]
         );
         assert_eq!(may(Role::Member), []);

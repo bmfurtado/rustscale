@@ -140,7 +140,10 @@ impl Store for MemoryStore {
             return Err(PluginError::Conflict(format!("user {name:?} exists")));
         }
         s.next_user += 1;
-        let user = User::local(UserId(s.next_user), name);
+        let user = User {
+            created_at: Some(SystemTime::now()),
+            ..User::local(UserId(s.next_user), name)
+        };
         s.users.insert(user.id, user.clone());
         Ok(user)
     }
@@ -182,7 +185,10 @@ impl Store for MemoryStore {
             .values()
             .find(|u| u.provider == profile.identity)
             .map(|u| u.id);
-        let role = existing.map_or(Role::Member, |id| s.users[&id].role);
+        let (role, created_at) = existing.map_or_else(
+            || (Role::Member, Some(SystemTime::now())),
+            |id| (s.users[&id].role, s.users[&id].created_at),
+        );
         let id = existing.unwrap_or_else(|| {
             s.next_user += 1;
             UserId(s.next_user)
@@ -195,6 +201,7 @@ impl Store for MemoryStore {
             email: profile.email,
             profile_pic_url: profile.profile_pic_url,
             role,
+            created_at,
         };
         s.users.insert(id, user.clone());
         Ok(user)

@@ -457,8 +457,8 @@ fn a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api() {
 
 /// A person calls the API through Tailscale's own client with an access
 /// token made on the command line: a key they create joins a device as
-/// theirs, they find both among their keys, and the token ends when it
-/// is revoked.
+/// theirs, they see the users and give one a role, they find both among
+/// their keys, and the token ends when it is revoked.
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn a_person_calls_the_api_with_their_own_access_token() {
@@ -484,6 +484,28 @@ fn a_person_calls_the_api_with_their_own_access_token() {
     join(&server, &laptop, key["key"].as_str().unwrap());
     let devices = api.ok(&["devices"]).unwrap();
     assert_eq!(named(&devices, "laptop")["user"], "alice@local");
+
+    // They see who has devices, and give bob a role but not themselves.
+    let users = api.ok(&["users"]).unwrap();
+    let user = |login: &str| {
+        let users = users.as_array().unwrap();
+        users.iter().find(|u| u["loginName"] == login).unwrap()
+    };
+    let (alice, bob) = (user("alice@local"), user("bob@local"));
+    assert_eq!(alice["role"], "it-admin");
+    assert_eq!(alice["deviceCount"], 1);
+    assert_eq!(alice["currentlyConnected"], true);
+    assert_eq!(alice["status"], "active");
+    assert_eq!(bob["deviceCount"], 0);
+    assert_eq!(bob["currentlyConnected"], false);
+    let id = |user: &Value| user["id"].as_str().unwrap().to_owned();
+    api.ok(&["set-role", &id(bob), "auditor"]).unwrap();
+    let changed = api.ok(&["user", &id(bob)]).unwrap();
+    assert_eq!(changed["role"], "auditor", "{changed}");
+    let auditors = api.ok(&["users", "auditor"]).unwrap();
+    assert_eq!(auditors, json!([changed]));
+    let refused = api.call(&["set-role", &id(alice), "owner"]).unwrap();
+    assert_eq!(refused.unwrap_err().status, 403);
 
     let own = api.ok(&["own-keys"]).unwrap();
     let kinds: Vec<_> = own.as_array().unwrap().iter().collect();

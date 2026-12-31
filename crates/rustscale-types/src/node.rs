@@ -52,6 +52,10 @@ pub struct User {
     /// configured which groups give which role.
     #[serde(default)]
     pub role: Role,
+    /// When the user was created, by an administrator or by their first
+    /// login. Not known of a user from before this was kept.
+    #[serde(default)]
+    pub created_at: Option<SystemTime>,
 }
 
 /// A user's role, with Tailscale's names and meanings.
@@ -164,6 +168,7 @@ impl User {
             email: None,
             profile_pic_url: None,
             role: Role::Member,
+            created_at: None,
         }
     }
 
