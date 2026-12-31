@@ -455,11 +455,59 @@ fn a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api() {
     assert_eq!(laptop.backend_state().unwrap(), "Running");
 }
 
+/// A person calls the API through Tailscale's own client with an access
+/// token made on the command line: a key they create joins a device as
+/// theirs, they find both among their keys, and the token ends when it
+/// is revoked.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_person_calls_the_api_with_their_own_access_token() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    server.create_auth_key("bob", &[]).unwrap();
+    let create = ["api-tokens", "create", "--user", "alice", "--days", "7"];
+    assert!(server.admin(&create).is_err(), "a member has no token");
+    server
+        .admin(&["users", "set-role", "alice", "it-admin"])
+        .unwrap();
+    let made = server.admin(&create).unwrap();
+    let token_id = made["id"].as_str().unwrap();
+    let api = ApiClient::with_token(server.port(), made["token"].as_str().unwrap()).unwrap();
+
+    let key = api.ok(&["create-key"]).unwrap();
+    let laptop = TailscaleNode::start(&net, "laptop").unwrap();
+    join(&server, &laptop, key["key"].as_str().unwrap());
+    let devices = api.ok(&["devices"]).unwrap();
+    assert_eq!(named(&devices, "laptop")["user"], "alice@local");
+
+    let own = api.ok(&["own-keys"]).unwrap();
+    let kinds: Vec<_> = own.as_array().unwrap().iter().collect();
+    assert_eq!(kinds.len(), 2, "{own}");
+    assert_eq!(kinds[0]["id"], key["id"]);
+    assert_eq!(kinds[1]["id"], token_id);
+    assert_eq!(kinds[1]["keyType"], "api");
+    let all = api.ok(&["keys"]).unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 3, "bob's too: {all}");
+
+    server
+        .admin(&["api-tokens", "delete", "--id", token_id])
+        .unwrap();
+    let refused = api.call(&["devices"]).unwrap().unwrap_err();
+    assert_eq!(refused.status, 401, "{refused:?}");
+    assert_eq!(laptop.backend_state().unwrap(), "Running");
+}
+
 /// The acceptance tests of Tailscale's Terraform provider, unmodified,
 /// for the policy file as a resource and as a data source, for its data
 /// source of the devices, and for its resources of a device's approval,
 /// key expiry, routes and tags; those of the tags first set a policy file that
-/// defines them. Most also compare with an older release of the
+/// defines them. The one for pre-auth keys creates one without tags, so
+/// it runs with a person's access token. Most also compare with an older release of the
 /// provider. The others need more of the API than this server has.
 #[test]
 #[ignore = "needs docker and go; run in the integration CI job"]
@@ -504,7 +552,21 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
     )
     .unwrap_or_else(|e| panic!("{e:#}\nServer log:\n{}", server.logs()));
 
-    // What the last of them left, as the device itself has it.
+    server
+        .admin(&["users", "set-role", "alice", "admin"])
+        .unwrap();
+    let made = server
+        .admin(&["api-tokens", "create", "--user", "alice"])
+        .unwrap();
+    provider_acceptance_tests(
+        server.port(),
+        made["token"].as_str().unwrap(),
+        name,
+        &["TestAccTailscaleTailnetKey"],
+    )
+    .unwrap_or_else(|e| panic!("{e:#}\nServer log:\n{}", server.logs()));
+
+    // What the last of the device's tests left, as the device itself has it.
     let status = device.status().unwrap();
     assert_eq!(
         status["Self"]["Tags"],
