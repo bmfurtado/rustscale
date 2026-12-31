@@ -762,16 +762,22 @@ impl Tailnet {
             return refused(CoreError::NodeKeyInUse.to_string());
         }
 
-        // A known machine presenting its current node key without new
-        // credentials is re-attaching, not registering. Once its key has
-        // expired it has to authenticate again, and so it does under a
-        // new node key, whether or not it names the one it had: that is
-        // how `tailscale up --force-reauth` arrives, and what it asks
-        // for is a new login.
+        // A known machine presenting its current node key is
+        // re-attaching, not registering. Once its key has expired it has
+        // to authenticate again, and so it does under a new node key,
+        // whether or not it names the one it had: that is how `tailscale
+        // up --force-reauth` arrives, and what it asks for is a new
+        // login.
+        //
+        // An auth key vouches for a new node key. As on Tailscale, one
+        // sent along with a node key that still stands is not judged,
+        // used up or applied: programs that are given an auth key, such
+        // as the official container, send it at every start, long after
+        // a single-use one is spent.
+        //
         // A machine may hold a node for each user who logged in on it;
         // the node key says which of them is coming back.
-        if input.auth_key.is_none()
-            && let Some(mut node) = state.node_by_node_key(&input.node_key).await?
+        if let Some(mut node) = state.node_by_node_key(&input.node_key).await?
             && node.machine_key == input.machine_key
             && !key_expired(&node, ctx.now())
         {

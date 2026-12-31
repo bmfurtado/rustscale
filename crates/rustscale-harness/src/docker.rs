@@ -168,6 +168,12 @@ impl Container {
         docker(["pause", &self.name]).map(drop)
     }
 
+    /// `docker restart`: the container's main process starts again, with
+    /// the files, environment and arguments it had.
+    pub fn restart(&self) -> anyhow::Result<()> {
+        docker(["restart", &self.name]).map(drop)
+    }
+
     pub fn unpause(&self) -> anyhow::Result<()> {
         docker(["unpause", &self.name]).map(drop)
     }
