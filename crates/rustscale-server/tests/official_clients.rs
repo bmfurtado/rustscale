@@ -2841,7 +2841,7 @@ fn clients_older_than_the_oldest_supported_are_refused_as_on_headscale() {
         assert!(joined.success, "{}\n{}", joined.output, server.logs());
     }
 
-    let key = headscale.create_auth_key(hs_user).unwrap();
+    let key = headscale.create_single_use_auth_key(hs_user).unwrap();
     let (refused, nodes, joined) =
         join_after_a_client_of("v1.78", &net, &headscale.login_server(), &key, &|| {
             headscale_nodes(&headscale)
