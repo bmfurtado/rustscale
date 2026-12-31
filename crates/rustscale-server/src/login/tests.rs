@@ -61,7 +61,7 @@ impl Default for StubProvider {
 
 #[async_trait]
 impl InteractiveAuth for StubProvider {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         self.name
     }
 

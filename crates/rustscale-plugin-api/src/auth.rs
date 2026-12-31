@@ -271,7 +271,7 @@ pub trait InteractiveAuth: Send + Sync + fmt::Debug {
     /// Short identifier used in config, logs and the callback address,
     /// e.g. `"oidc"`: lower-case letters, digits and `-`, and different
     /// for each provider of a server.
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
 
     /// What people know the provider by, for the page that has them
     /// choose between several: "Sign in with ...".
