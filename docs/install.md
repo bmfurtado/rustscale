@@ -204,12 +204,18 @@ gh attestation verify rustscale-<version>-linux-amd64.tar.gz --repo bmfurtado/ru
 ## From source
 
 With the Rust toolchain named in `rust-toolchain.toml` (rustup installs
-it on its own) and a C compiler, for the bundled SQLite:
+it on its own), a C compiler for the bundled SQLite, and Node 22 or
+newer for the admin console:
 
 ```sh
+(cd web && npm ci && npm run build)
 cargo build --release --locked
 ./target/release/rustscale --version
 ```
+
+The server embeds the console's files as they are when cargo builds
+it. Built without that first line it works all the same, and says at
+`/admin` that it has no console.
 
 The result links against the system's C library. For the same static
 binary the releases carry, build it in Docker:

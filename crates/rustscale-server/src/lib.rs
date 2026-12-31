@@ -739,8 +739,10 @@ mod tests {
         call(&app, "POST", "/health", None).await;
         // Paths and methods of a client's own making.
         call(&app, "GET", "/wp-login.php", None).await;
-        call(&app, "GET", "/admin/secret-token-123", None).await;
+        call(&app, "GET", "/users/secret-token-123", None).await;
         call(&app, "BREW", "/coffee", None).await;
+        // A path under the console is counted by its route, whatever it is.
+        call(&app, "GET", "/admin/secret-token-456", None).await;
 
         let scrape = metrics::scrape(&state).await;
         let requests = |labels: &str| {
@@ -767,6 +769,11 @@ mod tests {
         assert_eq!(
             requests(r#"method="GET",path="unmatched",code="404""#),
             Some(2.0)
+        );
+        assert_eq!(
+            requests(r#"method="GET",path="/admin/{*path}",code="200""#),
+            Some(1.0),
+            "{scrape}"
         );
         assert_eq!(
             requests(r#"method="other",path="unmatched",code="404""#),

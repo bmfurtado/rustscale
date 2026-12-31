@@ -2972,6 +2972,7 @@ dependencies = [
  "rustscale-store-memory",
  "rustscale-store-sqlite",
  "rustscale-types",
+ "rustscale-web-ui",
  "ruzstd",
  "serde",
  "serde_json",
@@ -3021,6 +3022,10 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "rustscale-web-ui"
+version = "0.0.1"
 
 [[package]]
 name = "rustversion"

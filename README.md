@@ -112,9 +112,10 @@ Administrators sign in to the admin console at `<server_url>/admin`,
 through the identity provider of `[oidc]`: every role but `member` may.
 Without a provider, `rustscale web login --user LOGIN` prints a link
 that signs a browser in once, and `rustscale web sessions list` and
-`revoke` show and end sessions. The console's pages are not built yet;
+`revoke` show and end sessions. So far the console shows who is signed
+in and what their role may do;
 [`docs/decisions/0023-admin-console.md`](docs/decisions/0023-admin-console.md)
-says what they will be.
+says what its pages will be.
 
 With `metrics_listen_addr` set, the server serves Prometheus metrics at
 `/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists
@@ -138,6 +139,8 @@ them.
 | `crates/rustscale-dns-propagation` | `DnsPropagation` plugin: waits until a record shows on every nameserver of its zone |
 | `crates/rustscale-policy` | Policy file parser and packet-filter compiler, and the `PolicyEngine` plugin built on them |
 | `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
+| `crates/rustscale-web-ui` | The admin console's built files, embedded for the server to serve |
+| `web` | The admin console: a TypeScript and React app, built with Vite |
 | `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a relay that is not rustscale's, a Dex identity provider, a BIND nameserver and Let's Encrypt's test certificate authority in Docker |
 | `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
 | `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
@@ -149,10 +152,18 @@ them.
 ## Development
 
 ```sh
+(cd web && npm ci && npm run build)    # the admin console, which the server embeds
 cargo test --workspace                 # unit tests
 cargo xtask conformance                # coverage manifest summary
 cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker, Go, kind, kubectl, helm
 ```
+
+Building the console needs Node 22 or newer, and is optional: without
+it the server builds and runs, and says at `/admin` that it has no
+console. `npm run dev` in `web/` serves the console with live reload
+against a server on `localhost:8080`. The console's browser test is one
+of the ignored tests; it needs Playwright's Chromium (`npx playwright
+install chromium` in `web/`) and is skipped where a piece is missing.
 
 `RUSTSCALE_TS_VERSION` picks the `tailscale/tailscale` image tag for
 integration tests (default `stable`).

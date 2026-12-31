@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>rustscale console</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <!-- Tailscale clients send people here whose device waits for
+         approval. The console says the same once its script runs. -->
+    <noscript>
+      <h1>Device approval</h1>
+      <p>
+        A device that shows this address has joined, and waits for an administrator to approve it.
+        An administrator approves it on the server:
+      </p>
+      <p>
+        <code>rustscale nodes list --approved false</code><br />
+        <code>rustscale nodes approve --identifier ID</code>
+      </p>
+      <p>The admin console itself needs JavaScript.</p>
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
