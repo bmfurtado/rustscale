@@ -1,6 +1,6 @@
 //! What one node is told: itself, its peers, the filter and the DERP map.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use ipnet::IpNet;
 use rustscale_plugin_api::{Ctx, TailnetView};
@@ -8,7 +8,7 @@ use rustscale_types::{
     DerpMap, FilterRule, Node, NodeId, Role, SshRule, User, UserId, is_exit_route,
 };
 
-use crate::{CoreResult, DnsConfig, Tailnet, dns};
+use crate::{CoreResult, DnsConfig, Snapshot, Tailnet, dns};
 
 /// The prefix of the capabilities the server decides itself, such as
 /// file sharing. A policy's node attributes never name one.
@@ -92,6 +92,15 @@ impl NetMap {
     }
 }
 
+/// What each of `users` is known by to peers.
+fn login_names(snapshot: &Snapshot, users: &[User]) -> BTreeMap<UserId, String> {
+    let names = &snapshot.login_names;
+    users
+        .iter()
+        .filter_map(|user| Some((user.id, names.get(&user.id)?.clone())))
+        .collect()
+}
+
 /// What a node is told while its device waits for approval: who it is,
 /// that it waits, and the relays, which a client needs to stay
 /// connected. It is not part of the tailnet, so it learns nothing of
@@ -100,10 +109,10 @@ async fn waiting(
     tailnet: &Tailnet,
     ctx: &Ctx,
     node: &Node,
-    all_users: &[User],
+    snapshot: &Snapshot,
 ) -> CoreResult<Option<NetMap>> {
     let user = match node.user {
-        Some(id) => match all_users.iter().find(|u| u.id == id) {
+        Some(id) => match snapshot.users.iter().find(|u| u.id == id) {
             Some(user) => Some(user.clone()),
             None => return Ok(None),
         },
@@ -112,10 +121,7 @@ async fn waiting(
     let config = tailnet.config();
     Ok(Some(NetMap {
         node: node.clone(),
-        login_names: user
-            .iter()
-            .map(|u| (u.id, u.login_name(all_users).into_owned()))
-            .collect(),
+        login_names: login_names(snapshot, user.as_slice()),
         users: user.iter().cloned().collect(),
         user,
         peers: Vec::new(),
@@ -177,7 +183,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     let snapshot = tailnet.snapshot().await?;
     let (nodes, all_users) = (&snapshot.nodes, &snapshot.users);
     if let Some(node) = snapshot.waiting.iter().find(|n| n.id == id) {
-        return waiting(tailnet, &ctx, node, all_users).await;
+        return waiting(tailnet, &ctx, node, &snapshot).await;
     }
     let Some(node) = nodes.iter().find(|n| n.id == id).cloned() else {
         return Ok(None);
@@ -239,6 +245,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
             )
         }
     };
+    let visible: HashSet<NodeId> = visible.into_iter().collect();
     serving.extend(own);
     // A node with the `disable-ipv4` attribute is known by its IPv6
     // address alone, to itself and to its peers.
@@ -266,19 +273,19 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .collect();
 
     serving.retain(|served_by, routes| {
-        !routes.is_empty() && (*served_by == id || peers.iter().any(|(n, _)| n.id == *served_by))
+        // A node whose key expired has no peers, whoever the policy
+        // lets it see.
+        !routes.is_empty() && (*served_by == id || (!self_expired && visible.contains(served_by)))
     });
 
     let config = tailnet.config();
     let own_routes = node.routes();
 
-    let mut user_ids: Vec<_> = peers
+    let user_ids: HashSet<UserId> = peers
         .iter()
         .filter_map(|(n, _)| n.user)
         .chain(node.user)
         .collect();
-    user_ids.sort();
-    user_ids.dedup();
     let users: Vec<User> = all_users
         .iter()
         .filter(|u| user_ids.contains(&u.id))
@@ -291,10 +298,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         },
         None => None,
     };
-    let login_names = users
-        .iter()
-        .map(|u| (u.id, u.login_name(all_users).into_owned()))
-        .collect();
+    let login_names = login_names(&snapshot, &users);
 
     let mut capabilities = BTreeMap::new();
     capabilities.insert(CAP_SSH.to_owned(), Vec::new());

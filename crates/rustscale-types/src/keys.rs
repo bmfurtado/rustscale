@@ -38,6 +38,18 @@ fn hex_val(c: u8) -> Result<u8, KeyParseError> {
     }
 }
 
+/// `key` in lower-case hex. Written in one go: every key of every peer is
+/// written out for each network map.
+fn hex32(key: &[u8; 32]) -> [u8; 64] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0; 64];
+    for (pair, byte) in out.chunks_exact_mut(2).zip(key) {
+        pair[0] = DIGITS[usize::from(byte >> 4)];
+        pair[1] = DIGITS[usize::from(byte & 15)];
+    }
+    out
+}
+
 macro_rules! public_key {
     ($(#[$doc:meta])* $name:ident, $prefix:literal) => {
         $(#[$doc])*
@@ -66,10 +78,8 @@ macro_rules! public_key {
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(Self::PREFIX)?;
-                for b in self.0 {
-                    write!(f, "{b:02x}")?;
-                }
-                Ok(())
+                let digits = hex32(&self.0);
+                f.write_str(std::str::from_utf8(&digits).expect("hex digits are ASCII"))
             }
         }
 
