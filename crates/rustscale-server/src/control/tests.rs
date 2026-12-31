@@ -60,7 +60,8 @@ async fn server_from(config: Config) -> Server {
 impl Server {
     async fn auth_key(&self, user: &str, opts: rustscale_auth_preauth::KeyOptions) -> String {
         let store = &self.state.tailnet.plugins().store;
-        let user = match store.user_by_name(user).await.unwrap() {
+        let users = store.list_users().await.unwrap();
+        let user = match users.into_iter().find(|u| u.name == user) {
             Some(u) => u,
             None => store.create_user(user).await.unwrap(),
         };

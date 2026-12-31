@@ -66,8 +66,6 @@ pub async fn users_get_sequential_ids_and_unique_names(store: &dyn Store) {
         store.create_user("alice").await,
         Err(PluginError::Conflict(_))
     ));
-    assert_eq!(store.user_by_name("bob").await.unwrap(), Some(bob.clone()));
-    assert_eq!(store.user_by_name("Bob").await.unwrap(), None);
     assert_eq!(store.get_user(alice.id).await.unwrap(), Some(alice.clone()));
     assert_eq!(store.get_user(UserId(99)).await.unwrap(), None);
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
@@ -160,11 +158,6 @@ pub async fn users_are_renamed_and_deleted(store: &dyn Store) {
     );
     assert_eq!(
         store.get_user(alice.id).await.unwrap(),
-        Some(renamed.clone())
-    );
-    assert_eq!(store.user_by_name("alice").await.unwrap(), None);
-    assert_eq!(
-        store.user_by_name("alicia").await.unwrap(),
         Some(renamed.clone())
     );
     // To its own name, to a provider user's name: fine. To another local
@@ -326,8 +319,8 @@ pub async fn provider_users_are_matched_only_by_issuer_and_subject(store: &dyn S
         ));
     }
 
-    // By name, the local user wins over provider users.
-    assert_eq!(store.user_by_name("alice").await.unwrap(), Some(local));
+    // The local user is as it was.
+    assert_eq!(store.get_user(local.id).await.unwrap(), Some(local));
     assert_eq!(store.list_users().await.unwrap().len(), 6);
 }
 
@@ -454,23 +447,20 @@ pub async fn auth_keys_record_who_created_them(store: &dyn Store) {
     );
 }
 
-pub async fn names_shared_by_provider_users_are_ambiguous(store: &dyn Store) {
-    let only = store
-        .upsert_provider_user(profile("sub-1", "bob"))
-        .await
-        .unwrap();
-    assert_eq!(store.user_by_name("bob").await.unwrap(), Some(only));
-    store
-        .upsert_provider_user(profile("sub-2", "bob"))
-        .await
-        .unwrap();
-    assert!(matches!(
-        store.user_by_name("bob").await,
-        Err(PluginError::Conflict(_))
-    ));
-    // A local user can still be created with that name, and then wins.
-    let local = store.create_user("bob").await.unwrap();
-    assert_eq!(store.user_by_name("bob").await.unwrap(), Some(local));
+/// Only local users have names of their own: any number of provider users
+/// may share one, with each other and with a local user.
+pub async fn provider_users_may_share_a_name(store: &dyn Store) {
+    let mut users = Vec::new();
+    for sub in ["sub-1", "sub-2"] {
+        users.push(
+            store
+                .upsert_provider_user(profile(sub, "bob"))
+                .await
+                .unwrap(),
+        );
+    }
+    users.push(store.create_user("bob").await.unwrap());
+    assert_eq!(store.list_users().await.unwrap(), users);
 }
 
 pub async fn concurrent_first_logins_share_one_user(store: Arc<dyn Store>) {
@@ -1563,11 +1553,10 @@ pub async fn dropped_transaction_changes_nothing(store: &dyn Store) {
 
     // The next transaction starts from the committed state.
     let tx = store.begin().await.unwrap();
-    assert_eq!(tx.list_users().await.unwrap(), vec![alice]);
-    tx.create_user("carol").await.unwrap();
+    assert_eq!(tx.list_users().await.unwrap(), vec![alice.clone()]);
+    let carol = tx.create_user("carol").await.unwrap();
     tx.commit().await.unwrap();
-    assert!(store.user_by_name("carol").await.unwrap().is_some());
-    assert!(store.user_by_name("bob").await.unwrap().is_none());
+    assert_eq!(store.list_users().await.unwrap(), vec![alice, carol]);
 }
 
 /// A call that fails inside a transaction does not spoil it: what came
@@ -1593,16 +1582,6 @@ pub async fn failed_call_leaves_the_transaction_usable(store: &dyn Store) {
 
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob]);
     assert_eq!(store.list_nodes().await.unwrap().len(), 1);
-}
-
-/// Transactions do not nest.
-pub async fn transactions_do_not_nest(store: &dyn Store) {
-    let tx = store.begin().await.unwrap();
-    assert!(matches!(tx.begin().await, Err(PluginError::Invalid(_))));
-    // The refusal did not end the outer one.
-    tx.create_user("alice").await.unwrap();
-    tx.commit().await.unwrap();
-    assert!(store.user_by_name("alice").await.unwrap().is_some());
 }
 
 /// Two transactions that each read a single-use key and spend it cannot

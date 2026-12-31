@@ -515,6 +515,7 @@ impl FromRequestParts<AppState> for Caller {
 
 #[cfg(test)]
 mod tests {
+    use rustscale_plugin_api::StoreOps as _;
     use rustscale_store_memory::MemoryStore;
 
     use super::*;

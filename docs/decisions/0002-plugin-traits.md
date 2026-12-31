@@ -6,8 +6,10 @@ Status: proposed (2026-12-21)
 
 Everything that varies between deployments is a trait in
 `rustscale-plugin-api`: `AuthProvider`, `InteractiveAuth`, `Store`,
-`PolicyEngine`, `ExitNodeProvider`, `PostureProvider`, `DerpSource`. The core holds plugins
-as `Arc<dyn Trait>` in a `Plugins` set built from config at startup.
+`PolicyEngine`, `DerpSource`, `DnsProvider`, `DnsPropagation`. The core
+holds plugins as `Arc<dyn Trait>` in a `Plugins` set built from config at
+startup. A trait is added together with what calls it, not before
+([0029](0029-store-traits.md)).
 
 - All traits share **one crate**, so a plugin author depends on one small,
   versioned surface rather than tracking several.

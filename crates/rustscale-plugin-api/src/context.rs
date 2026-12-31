@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime};
 
 use rustscale_types::Actor;
 
-use crate::{PluginResult, PolicyEngine, Store, TagGiver, tags_not_permitted};
+use crate::{PluginResult, PolicyEngine, StoreOps, TagGiver, tags_not_permitted};
 
 /// Names one operation of the core in logs, across every plugin it calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,12 +80,16 @@ impl Ctx {
 #[derive(Clone, Copy)]
 pub struct StateCtx<'a> {
     base: &'a Ctx,
-    store: &'a dyn Store,
+    store: &'a dyn StoreOps,
     policy: Option<&'a dyn PolicyEngine>,
 }
 
 impl<'a> StateCtx<'a> {
-    pub fn new(base: &'a Ctx, store: &'a dyn Store, policy: Option<&'a dyn PolicyEngine>) -> Self {
+    pub fn new(
+        base: &'a Ctx,
+        store: &'a dyn StoreOps,
+        policy: Option<&'a dyn PolicyEngine>,
+    ) -> Self {
         Self {
             base,
             store,
@@ -98,7 +102,7 @@ impl<'a> StateCtx<'a> {
     }
 
     /// The store to use for this call.
-    pub fn store(&self) -> &'a dyn Store {
+    pub fn store(&self) -> &'a dyn StoreOps {
         self.store
     }
 

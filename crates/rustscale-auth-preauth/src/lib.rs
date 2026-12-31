@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Grant, NewAuthKey, PluginError, PluginResult, RegistrationRequest,
-    StateCtx, Store, async_trait,
+    StateCtx, StoreOps, async_trait,
 };
 use rustscale_types::{Actor, AuthKey, UserId};
 use sha2::{Digest, Sha256};
@@ -37,7 +37,7 @@ pub struct KeyOptions {
 /// Returns the full key text, which is shown once and never stored, and
 /// the stored record.
 pub async fn create_key(
-    store: &dyn Store,
+    store: &dyn StoreOps,
     user: Option<UserId>,
     created_by: Actor,
     opts: KeyOptions,
@@ -49,7 +49,7 @@ pub async fn create_key(
 /// [`create_key`], with what the creator wrote about the key, and the
 /// time it counts as created: what `opts.expires_at` was reckoned from.
 pub async fn create_described_key(
-    store: &dyn Store,
+    store: &dyn StoreOps,
     user: Option<UserId>,
     created_by: Actor,
     opts: KeyOptions,
@@ -186,7 +186,7 @@ mod tests {
     /// Asks the provider the way the core does: with a context that
     /// carries the store and, if there is one, the policy engine.
     struct Asker {
-        store: Arc<dyn Store>,
+        store: Arc<dyn StoreOps>,
         policy: Option<Arc<dyn PolicyEngine>>,
         now: SystemTime,
     }
@@ -199,8 +199,8 @@ mod tests {
         }
     }
 
-    async fn setup() -> (Arc<dyn Store>, Asker, UserId) {
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    async fn setup() -> (Arc<dyn StoreOps>, Asker, UserId) {
+        let store: Arc<dyn StoreOps> = Arc::new(MemoryStore::new());
         let user = store.create_user("alice").await.unwrap().id;
         let auth = Asker {
             store: store.clone(),

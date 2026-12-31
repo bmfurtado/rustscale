@@ -12,7 +12,7 @@ use std::time::SystemTime;
 
 use rustscale_plugin_api::{
     LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, PluginError, PluginResult,
-    SshCheckProof, Store, Transaction, WebSession, WebSessionId, async_trait,
+    SshCheckProof, Store, StoreOps, Transaction, WebSession, WebSessionId, async_trait,
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient,
@@ -47,23 +47,47 @@ const PROVIDER_PROFILES: &str = "a user from an identity provider is described b
 const LOCAL_LOGIN: &str = "nobody logs in as a local user";
 const PROVIDER_NAMES: &str = "a user from an identity provider is named by the provider";
 
+/// The store or one of its transactions. Every operation is written once,
+/// for both; `A` is what tells them apart.
 #[derive(Debug, Default)]
-pub struct MemoryStore {
+pub struct Memory<A> {
     /// The committed state, or for a transaction its working copy.
     // A std Mutex is fine: it is never held across an await point.
     state: Arc<Mutex<State>>,
-    /// Held by the open transaction for its lifetime, and by every other
-    /// call for its duration.
-    gate: Arc<Gate>,
-    /// Set when this value is a transaction.
-    tx: Option<OpenTransaction>,
+    access: A,
 }
 
+pub type MemoryStore = Memory<Shared>;
+
+/// How the operations of a [`Memory`] get at its state.
+pub trait Access: Send + Sync + std::fmt::Debug {
+    /// What a call has to hold while it runs, if anything.
+    fn gate(&self) -> Option<&Gate>;
+}
+
+/// The store itself: a call holds the gate for its duration, and so waits
+/// for an open transaction to end.
+#[derive(Debug, Default)]
+pub struct Shared(Arc<Gate>);
+
+impl Access for Shared {
+    fn gate(&self) -> Option<&Gate> {
+        Some(&self.0)
+    }
+}
+
+/// An open transaction, which holds the gate for its lifetime.
 #[derive(Debug)]
-struct OpenTransaction {
+pub struct Open {
     /// Where the working copy goes on commit.
     committed: Arc<Mutex<State>>,
     _gate: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Access for Open {
+    fn gate(&self) -> Option<&Gate> {
+        None
+    }
 }
 
 /// The state, locked, with the gate held if the caller is not the open
@@ -96,11 +120,13 @@ impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
+impl<A: Access> Memory<A> {
     async fn lock(&self) -> Locked<'_> {
-        let gate = match self.tx {
-            Some(_) => None,
-            None => Some(self.gate.lock().await),
+        let gate = match self.access.gate() {
+            Some(gate) => Some(gate.lock().await),
+            None => None,
         };
         Locked {
             state: lock_state(&self.state),
@@ -110,25 +136,9 @@ impl MemoryStore {
 }
 
 #[async_trait]
-impl Store for MemoryStore {
+impl<A: Access> StoreOps for Memory<A> {
     fn name(&self) -> &'static str {
         "memory"
-    }
-
-    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
-        if self.tx.is_some() {
-            return Err(PluginError::Invalid("transactions do not nest".into()));
-        }
-        let gate = Arc::clone(&self.gate).lock_owned().await;
-        let copy = lock_state(&self.state).clone();
-        Ok(Box::new(MemoryStore {
-            state: Arc::new(Mutex::new(copy)),
-            gate: Arc::clone(&self.gate),
-            tx: Some(OpenTransaction {
-                committed: Arc::clone(&self.state),
-                _gate: gate,
-            }),
-        }))
     }
 
     async fn create_user(&self, name: &str) -> PluginResult<User> {
@@ -150,20 +160,6 @@ impl Store for MemoryStore {
 
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>> {
         Ok(self.lock().await.users.get(&id).cloned())
-    }
-
-    async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>> {
-        let s = self.lock().await;
-        let mut named = s.users.values().filter(|u| u.name == name);
-        if let Some(local) = named.clone().find(|u| u.provider.is_local()) {
-            return Ok(Some(local.clone()));
-        }
-        match (named.next(), named.next()) {
-            (first, None) => Ok(first.cloned()),
-            _ => Err(PluginError::Conflict(format!(
-                "several users are named {name:?}"
-            ))),
-        }
     }
 
     async fn user_by_provider_identity(
@@ -670,13 +666,25 @@ impl Store for MemoryStore {
 }
 
 #[async_trait]
-impl Transaction for MemoryStore {
-    async fn commit(mut self: Box<Self>) -> PluginResult<()> {
-        let Some(tx) = self.tx.take() else {
-            return Err(PluginError::Invalid("not a transaction".into()));
-        };
+impl Store for MemoryStore {
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
+        let gate = Arc::clone(&self.access.0).lock_owned().await;
+        let copy = lock_state(&self.state).clone();
+        Ok(Box::new(Memory {
+            state: Arc::new(Mutex::new(copy)),
+            access: Open {
+                committed: Arc::clone(&self.state),
+                _gate: gate,
+            },
+        }))
+    }
+}
+
+#[async_trait]
+impl Transaction for Memory<Open> {
+    async fn commit(self: Box<Self>) -> PluginResult<()> {
         let changed = std::mem::take(&mut *lock_state(&self.state));
-        *lock_state(&tx.committed) = changed;
+        *lock_state(&self.access.committed) = changed;
         Ok(())
     }
 }
@@ -781,8 +789,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn names_shared_by_provider_users_are_ambiguous() {
-        suite::names_shared_by_provider_users_are_ambiguous(&MemoryStore::new()).await;
+    async fn provider_users_may_share_a_name() {
+        suite::provider_users_may_share_a_name(&MemoryStore::new()).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -885,11 +893,6 @@ mod tests {
     #[tokio::test]
     async fn failed_call_leaves_the_transaction_usable() {
         suite::failed_call_leaves_the_transaction_usable(&MemoryStore::new()).await;
-    }
-
-    #[tokio::test]
-    async fn transactions_do_not_nest() {
-        suite::transactions_do_not_nest(&MemoryStore::new()).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

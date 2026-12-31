@@ -29,7 +29,7 @@ use std::time::{Duration, SystemTime};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rustscale_plugin_api::{
     LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, PluginError, PluginResult,
-    SshCheckProof, Store, Transaction, WebSession, WebSessionId, async_trait,
+    SshCheckProof, Store, StoreOps, Transaction, WebSession, WebSessionId, async_trait,
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
@@ -70,15 +70,70 @@ fn serve(mut conn: Connection, jobs: mpsc::Receiver<Job>) {
     }
 }
 
+/// The store or one of its transactions. Every operation is written once,
+/// for both; `A` is what tells them apart.
 #[derive(Debug)]
-pub struct SqliteStore {
+pub struct Sqlite<A> {
     /// Feeds the thread that owns the connection.
     jobs: mpsc::Sender<Job>,
-    /// Held by the open transaction for its lifetime, and by every other
-    /// call for its duration.
-    gate: Arc<Gate>,
-    /// Set when this value is an open transaction.
-    tx: Option<tokio::sync::OwnedMutexGuard<()>>,
+    access: A,
+}
+
+pub type SqliteStore = Sqlite<Shared>;
+
+/// How the operations of a [`Sqlite`] get at the connection.
+pub trait Access: Send + Sync + std::fmt::Debug {
+    /// What a call has to hold while it runs. `None` in a transaction,
+    /// which holds the gate already.
+    fn gate(&self) -> Option<&Gate>;
+}
+
+/// The store itself: a call holds the gate for its duration, and so waits
+/// for an open transaction to end.
+#[derive(Debug, Default)]
+pub struct Shared(Arc<Gate>);
+
+impl Access for Shared {
+    fn gate(&self) -> Option<&Gate> {
+        Some(&self.0)
+    }
+}
+
+/// An open transaction, which holds the gate for its lifetime.
+#[derive(Debug)]
+pub struct Open {
+    jobs: mpsc::Sender<Job>,
+    /// `None` once the transaction is committed.
+    gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Access for Open {
+    fn gate(&self) -> Option<&Gate> {
+        None
+    }
+}
+
+impl Drop for Open {
+    /// An open transaction that was not committed is rolled back, after
+    /// any statement of it that is still on its way. The gate is released
+    /// only afterwards, so no other call can run inside the abandoned
+    /// transaction.
+    fn drop(&mut self) {
+        let Some(gate) = self.gate.take() else {
+            return;
+        };
+        // If the thread is gone so is the connection, and the transaction
+        // with it.
+        let _ = self.jobs.send(Box::new(move |conn| {
+            // After a failed BEGIN there is nothing to roll back.
+            if !conn.is_autocommit()
+                && let Err(e) = conn.execute_batch("ROLLBACK")
+            {
+                tracing::error!(error = %e, "rolling back an abandoned transaction");
+            }
+            drop(gate);
+        }));
+    }
 }
 
 impl SqliteStore {
@@ -111,11 +166,12 @@ impl SqliteStore {
             .map_err(backend)?;
         Ok(Self {
             jobs,
-            gate: Arc::new(Gate::default()),
-            tx: None,
+            access: Shared::default(),
         })
     }
+}
 
+impl<A: Access> Sqlite<A> {
     /// Run `op` on the connection's thread, after everything sent before.
     async fn with<T, F>(&self, op: F) -> PluginResult<T>
     where
@@ -124,14 +180,14 @@ impl SqliteStore {
     {
         // The open transaction already holds the gate; anything else
         // waits for it to end.
-        let _gate = match self.tx {
-            Some(_) => None,
-            None => Some(self.gate.lock().await),
+        let gate = match self.access.gate() {
+            Some(gate) => Some(gate.lock().await),
+            None => None,
         };
         // SQLite ends a transaction by itself after some errors (disk
         // full, I/O error, out of memory). A statement sent after that
         // would take effect on its own, so it is refused instead.
-        let in_transaction = self.tx.is_some();
+        let in_transaction = gate.is_none();
         self.run(move |conn| {
             if in_transaction && conn.is_autocommit() {
                 return Err(PluginError::Backend {
@@ -729,28 +785,9 @@ fn query_auth_keys(
 }
 
 #[async_trait]
-impl Store for SqliteStore {
+impl<A: Access> StoreOps for Sqlite<A> {
     fn name(&self) -> &'static str {
         PLUGIN
-    }
-
-    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
-        if self.tx.is_some() {
-            return Err(PluginError::Invalid("transactions do not nest".into()));
-        }
-        let gate = Arc::clone(&self.gate).lock_owned().await;
-        let tx = SqliteStore {
-            jobs: self.jobs.clone(),
-            gate: Arc::clone(&self.gate),
-            tx: Some(gate),
-        };
-        // IMMEDIATE takes the write lock now, so a later statement cannot
-        // fail on it halfway through the transaction. If this fails or
-        // is abandoned, dropping `tx` rolls back whatever was begun and
-        // releases the gate.
-        tx.run(|conn| conn.execute_batch("BEGIN IMMEDIATE").map_err(backend))
-            .await?;
-        Ok(Box::new(tx))
     }
 
     async fn create_user(&self, name: &str) -> PluginResult<User> {
@@ -789,31 +826,6 @@ impl Store for SqliteStore {
             )
             .optional()
             .map_err(backend)
-        })
-        .await
-    }
-
-    async fn user_by_name(&self, name: &str) -> PluginResult<Option<User>> {
-        let name = name.to_owned();
-        self.with(move |conn| {
-            // Local users first; at most one of them has the name.
-            let mut stmt = conn
-                .prepare_cached(&format!(
-                    "SELECT {USER_COLUMNS} FROM users WHERE name = ?1 \
-                     ORDER BY issuer <> 'local', id LIMIT 2"
-                ))
-                .map_err(backend)?;
-            let mut found = stmt
-                .query_map([&name], user_from)
-                .map_err(backend)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(backend)?;
-            match found.as_slice() {
-                [first, _] if !first.provider.is_local() => Err(PluginError::Conflict(format!(
-                    "several users are named {name:?}"
-                ))),
-                _ => Ok((!found.is_empty()).then(|| found.swap_remove(0))),
-            }
         })
         .await
     }
@@ -1735,39 +1747,35 @@ impl Store for SqliteStore {
 }
 
 #[async_trait]
-impl Transaction for SqliteStore {
-    async fn commit(mut self: Box<Self>) -> PluginResult<()> {
-        if self.tx.is_none() {
-            return Err(PluginError::Invalid("not a transaction".into()));
-        }
-        // On failure the transaction is still open and Drop rolls it back.
-        self.with(|conn| conn.execute_batch("COMMIT").map_err(backend))
+impl Store for SqliteStore {
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
+        let gate = Arc::clone(&self.access.0).lock_owned().await;
+        let tx = Sqlite {
+            jobs: self.jobs.clone(),
+            access: Open {
+                jobs: self.jobs.clone(),
+                gate: Some(gate),
+            },
+        };
+        // IMMEDIATE takes the write lock now, so a later statement cannot
+        // fail on it halfway through the transaction. If this fails or
+        // is abandoned, dropping `tx` rolls back whatever was begun and
+        // releases the gate.
+        tx.run(|conn| conn.execute_batch("BEGIN IMMEDIATE").map_err(backend))
             .await?;
-        self.tx = None;
-        Ok(())
+        Ok(Box::new(tx))
     }
 }
 
-impl Drop for SqliteStore {
-    /// An open transaction that was not committed is rolled back, after
-    /// any statement of it that is still on its way. The gate is released
-    /// only afterwards, so no other call can run inside the abandoned
-    /// transaction.
-    fn drop(&mut self) {
-        let Some(gate) = self.tx.take() else {
-            return;
-        };
-        // If the thread is gone so is the connection, and the transaction
-        // with it.
-        let _ = self.send(Box::new(move |conn| {
-            // After a failed BEGIN there is nothing to roll back.
-            if !conn.is_autocommit()
-                && let Err(e) = conn.execute_batch("ROLLBACK")
-            {
-                tracing::error!(error = %e, "rolling back an abandoned transaction");
-            }
-            drop(gate);
-        }));
+#[async_trait]
+impl Transaction for Sqlite<Open> {
+    async fn commit(mut self: Box<Self>) -> PluginResult<()> {
+        // On failure the transaction is still open and dropping it rolls
+        // it back.
+        self.with(|conn| conn.execute_batch("COMMIT").map_err(backend))
+            .await?;
+        self.access.gate = None;
+        Ok(())
     }
 }
 

@@ -8,7 +8,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
 use rustscale_plugin_api::{
     LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, PluginResult, SshCheckProof,
-    Store, Transaction, WebSession, WebSessionId, async_trait,
+    Store, StoreOps, Transaction, WebSession, WebSessionId, async_trait,
 };
 use rustscale_types::{
     ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient, OAuthClientId,
@@ -24,7 +24,7 @@ const BUCKETS: [f64; 16] = [
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
 pub(super) struct OperationLabels {
-    /// The name of the [`Store`] or [`Transaction`] method.
+    /// The name of the [`StoreOps`], [`Store`] or [`Transaction`] method.
     operation: &'static str,
 }
 
@@ -89,47 +89,37 @@ impl<S> Timed<S> {
     }
 }
 
-/// What is wrapped: a store, or a transaction seen as one.
+/// What is wrapped: a store or a transaction.
 trait Inner: Send + Sync + std::fmt::Debug {
-    fn store(&self) -> &dyn Store;
+    fn ops(&self) -> &dyn StoreOps;
 }
 
 impl Inner for Arc<dyn Store> {
-    fn store(&self) -> &dyn Store {
+    fn ops(&self) -> &dyn StoreOps {
         &**self
     }
 }
 
 impl Inner for Box<dyn Transaction> {
-    fn store(&self) -> &dyn Store {
+    fn ops(&self) -> &dyn StoreOps {
         &**self
     }
 }
 
-/// Implements [`Store`] for [`Timed`]: each listed method is passed on
-/// to the wrapped store and timed under its own name. A method added to
+/// Implements [`StoreOps`] for [`Timed`]: each listed method is passed on
+/// to what is wrapped and timed under its own name. A method added to
 /// the trait is added here with its signature.
 macro_rules! timed_store {
     ($( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
         #[async_trait]
-        impl<S: Inner> Store for Timed<S> {
+        impl<S: Inner> StoreOps for Timed<S> {
             fn name(&self) -> &'static str {
-                self.inner.store().name()
-            }
-
-            /// Timed from the request to the transaction being open,
-            /// which includes the wait for another one to end.
-            async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
-                let tx = self.time("begin", self.inner.store().begin()).await?;
-                Ok(Box::new(Timed {
-                    inner: tx,
-                    timings: self.timings.clone(),
-                }))
+                self.inner.ops().name()
             }
 
             $(
                 async fn $name(&self, $( $arg: $ty ),*) -> PluginResult<$ret> {
-                    self.time(stringify!($name), self.inner.store().$name($( $arg ),*))
+                    self.time(stringify!($name), self.inner.ops().$name($( $arg ),*))
                         .await
                 }
             )*
@@ -140,7 +130,6 @@ macro_rules! timed_store {
 timed_store! {
     create_user(name: &str) -> User;
     get_user(id: UserId) -> Option<User>;
-    user_by_name(name: &str) -> Option<User>;
     user_by_provider_identity(identity: &ProviderIdentity) -> Option<User>;
     upsert_provider_user(profile: UserProfile) -> User;
     list_users() -> Vec<User>;
@@ -189,6 +178,19 @@ timed_store! {
     set_tailnet_settings(settings: &TailnetSettings) -> ();
     generation() -> u64;
     bump_generation() -> u64;
+}
+
+#[async_trait]
+impl Store for Timed<Arc<dyn Store>> {
+    /// Timed from the request to the transaction being open, which
+    /// includes the wait for another one to end.
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
+        let tx = self.time("begin", self.inner.begin()).await?;
+        Ok(Box::new(Timed {
+            inner: tx,
+            timings: self.timings.clone(),
+        }))
+    }
 }
 
 #[async_trait]
@@ -253,7 +255,7 @@ mod tests {
         suite::local_users_are_given_a_profile(&*store().0).await;
         suite::provider_users_are_matched_only_by_issuer_and_subject(&*store().0).await;
         suite::provider_user_profile_is_refreshed_on_login(&*store().0).await;
-        suite::names_shared_by_provider_users_are_ambiguous(&*store().0).await;
+        suite::provider_users_may_share_a_name(&*store().0).await;
         suite::node_lifecycle(&*store().0).await;
         suite::node_fields_round_trip(&*store().0).await;
         suite::node_creation_validates_user_and_name(&*store().0).await;
@@ -272,7 +274,6 @@ mod tests {
         suite::transaction_commits_everything_together(store().0).await;
         suite::dropped_transaction_changes_nothing(&*store().0).await;
         suite::failed_call_leaves_the_transaction_usable(&*store().0).await;
-        suite::transactions_do_not_nest(&*store().0).await;
         suite::abandoned_calls_leave_no_trace(&*store().0).await;
     }
 
@@ -298,10 +299,8 @@ mod tests {
         let tx = store.begin().await.unwrap();
         tx.create_user("bob").await.unwrap();
         assert_eq!(tx.list_users().await.unwrap().len(), 2);
-        // A transaction opens no transaction, but the attempt is a call.
-        tx.begin().await.unwrap_err();
         tx.commit().await.unwrap();
-        assert_eq!(count(&timings, "begin"), 2);
+        assert_eq!(count(&timings, "begin"), 1);
         assert_eq!(count(&timings, "commit"), 1);
         assert_eq!(count(&timings, "create_user"), 3);
         assert_eq!(count(&timings, "list_users"), 1);
@@ -312,13 +311,13 @@ mod tests {
         let held = store.begin().await.unwrap();
         let waited = Duration::from_millis(50);
         assert!(tokio::time::timeout(waited, store.begin()).await.is_err());
-        assert_eq!(count(&timings, "begin"), 4);
+        assert_eq!(count(&timings, "begin"), 3);
         assert!(sum(&timings, "begin") >= waited.as_secs_f64());
         drop(held);
 
         // A dropped transaction is not a commit.
         drop(store.begin().await.unwrap());
-        assert_eq!(count(&timings, "begin"), 5);
+        assert_eq!(count(&timings, "begin"), 4);
         assert_eq!(count(&timings, "commit"), 1);
     }
 }

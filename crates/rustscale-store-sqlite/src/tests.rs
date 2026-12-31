@@ -44,8 +44,8 @@ async fn auth_keys_record_who_created_them() {
 }
 
 #[tokio::test]
-async fn names_shared_by_provider_users_are_ambiguous() {
-    suite::names_shared_by_provider_users_are_ambiguous(&store()).await;
+async fn provider_users_may_share_a_name() {
+    suite::provider_users_may_share_a_name(&store()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -287,11 +287,6 @@ async fn dropped_transaction_changes_nothing() {
 #[tokio::test]
 async fn failed_call_leaves_the_transaction_usable() {
     suite::failed_call_leaves_the_transaction_usable(&store()).await;
-}
-
-#[tokio::test]
-async fn transactions_do_not_nest() {
-    suite::transactions_do_not_nest(&store()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
