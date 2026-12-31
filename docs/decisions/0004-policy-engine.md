@@ -58,6 +58,22 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   operator with rules that silently do nothing. `autoApprovers` is the
   exception: it is validated and stored but approves nothing until nodes
   can advertise routes (#19), which cannot widen access.
+- **Field names are taken in any letter case.** `ACLs` and `TagOwners`
+  mean `acls` and `tagOwners`, as on Tailscale, whose Terraform provider
+  is tested with such files, and on Headscale. An ACL's `users` and
+  `ports` and a test's `user` and `allow`, the older names of `src`,
+  `dst`, `src` and `accept`, are taken too, as on Tailscale; Headscale
+  refuses them. Names of groups, tags, hosts and capabilities are the
+  policy's own and stay as written.
+- **A field given under two names is refused.** (Proposed: the default
+  until the maintainer says otherwise, 2026-12-31.) A file with
+  both `ACLs` and `acls`, or an ACL with both `src` and `users`, is an
+  error, as on Headscale 0.29.8. The other choice is to let the last one
+  count, as Go's JSON decoder does. Tailscale's own behaviour was not
+  verified. Refusing costs the author one edit; picking one could give
+  access that the author thinks the other rule set replaced. A stored
+  `derpMap` with such a field, which was accepted before, keeps loading
+  with the last one counting, and a warning.
 - **Node attributes go to the client as written, except those that
   cannot work here.** (Accepted by the maintainer, 2026-12-30.) An
   attribute in `nodeAttrs` is a name the client interprets, such as

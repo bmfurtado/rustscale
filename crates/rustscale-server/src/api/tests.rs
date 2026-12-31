@@ -1299,6 +1299,12 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     assert_eq!(validate(open).await, "");
     let closed = r#"[{"src": "tag:ci", "deny": ["100.64.0.9:80"]}]"#;
     assert!(message(validate(closed).await).contains("100.64.0.9:80"));
+    // They take the place of the file's own, however it spells the name.
+    const OWN_TESTS: &str = r#"{"TagOwners": {"tag:ci": []},
+        "Tests": [{"src": "tag:ci", "accept": ["100.64.0.9:443"]}]}"#;
+    state.tailnet.set_policy(OWN_TESTS).await.unwrap();
+    assert_eq!(validate(open).await, "");
+    state.tailnet.set_policy(COMMENTED).await.unwrap();
     assert_eq!(
         state.tailnet.policy().await.unwrap().as_deref(),
         Some(COMMENTED)
