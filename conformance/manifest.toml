@@ -576,6 +576,8 @@ tests = [
     "rustscale-auth-oidc::the_login_page_is_told_which_login_it_is_for",
     "rustscale-auth-oidc::an_answer_that_proves_nothing_is_denied",
     "rustscale-auth-oidc::a_provider_is_called_by_its_name_and_vouches_for_its_own_users",
+    "rustscale-auth-oidc::its_name_fits_an_address",
+    "rustscale-auth-oidc::it_does_not_vouch_for_local_users",
 ]
 
 [[feature]]
