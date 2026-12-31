@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use ipnet::IpNet;
-use rustscale_plugin_api::{Ctx, TailnetView};
+use rustscale_plugin_api::{Ctx, TailnetPolicy};
 use rustscale_types::{
     DerpMap, FilterRule, Node, NodeId, Role, SshRule, User, UserId, is_exit_route,
 };
@@ -110,6 +110,7 @@ async fn waiting(
     ctx: &Ctx,
     node: &Node,
     snapshot: &Snapshot,
+    policy: &dyn TailnetPolicy,
 ) -> CoreResult<Option<NetMap>> {
     let user = match node.user {
         Some(id) => match snapshot.users.iter().find(|u| u.id == id) {
@@ -129,7 +130,7 @@ async fn waiting(
         ssh: Vec::new(),
         routes: BTreeMap::new(),
         own_routes: Vec::new(),
-        derp: tailnet.derp_map_in(ctx).await?,
+        derp: tailnet.derp_map_in(ctx, policy).await?,
         dns: DnsConfig::default(),
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,
@@ -151,19 +152,12 @@ fn ipv4_switched_off(node: &Node, attributes: Option<&BTreeSet<String>>) -> bool
 /// The nodes that go without their IPv4 address now, by the policy's
 /// `disable-ipv4` attribute.
 pub(crate) async fn without_ipv4(tailnet: &Tailnet) -> CoreResult<BTreeSet<NodeId>> {
-    let Some(policy) = &tailnet.plugins.policy else {
-        return Ok(BTreeSet::new());
-    };
     let snapshot = tailnet.snapshot().await?;
-    let view = TailnetView {
-        users: &snapshot.users,
-        nodes: &snapshot.nodes,
-    };
-    let attributes = policy.node_attributes(&tailnet.ctx(), view)?;
+    let policy = tailnet.policy_for(&tailnet.ctx(), &snapshot).await?;
     Ok(snapshot
         .nodes
         .iter()
-        .filter(|node| ipv4_switched_off(node, attributes.get(&node.id)))
+        .filter(|node| ipv4_switched_off(node, policy.attributes(node.id)))
         .map(|node| node.id)
         .collect())
 }
@@ -182,8 +176,10 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     let ctx = tailnet.ctx();
     let snapshot = tailnet.snapshot().await?;
     let (nodes, all_users) = (&snapshot.nodes, &snapshot.users);
+    // One answer for the whole map, so that no map mixes two policies.
+    let policy = tailnet.policy_for(&ctx, &snapshot).await?;
     if let Some(node) = snapshot.waiting.iter().find(|n| n.id == id) {
-        return waiting(tailnet, &ctx, node, &snapshot).await;
+        return waiting(tailnet, &ctx, node, &snapshot, &*policy).await;
     }
     let Some(node) = nodes.iter().find(|n| n.id == id).cloned() else {
         return Ok(None);
@@ -197,61 +193,29 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .iter()
         .find(|router| router.node == id && !router.serving.is_empty())
         .map(|router| (id, router.serving.clone()));
-    let mut serving: BTreeMap<NodeId, Vec<IpNet>>;
-    let (visible, filter, ssh, attributes) = match &tailnet.plugins.policy {
-        Some(policy) => {
-            let view = TailnetView {
-                users: all_users,
-                nodes,
-            };
-            serving = if routers.iter().any(|router| router.node != id) {
-                policy.peer_routes(&ctx, view, id, &routers)?
-            } else {
-                BTreeMap::new()
-            };
-            // Whatever an engine answers, a node is told of a route only
-            // on a router able to carry it now.
-            for (peer, routes) in &mut serving {
-                let router = routers.iter().find(|router| router.node == *peer);
-                routes.retain(|route| {
-                    router.is_some_and(|router| {
-                        router.serving.contains(route) || router.standby.contains(route)
-                    })
-                });
-            }
-            serving.remove(&id);
-            (
-                policy.visible_peers(&ctx, view, id)?,
-                policy.filter_for(&ctx, view, id)?,
-                policy.ssh_rules_for(&ctx, view, id)?,
-                policy.node_attributes(&ctx, view)?,
-            )
-        }
-        None => {
-            serving = routers
-                .iter()
-                .filter(|router| router.node != id && !router.serving.is_empty())
-                .map(|router| (router.node, router.serving.clone()))
-                .collect();
-            (
-                nodes.iter().map(|n| n.id).filter(|p| *p != id).collect(),
-                // With no policy engine configured every node may reach every
-                // other, matching Headscale's behaviour without a policy file.
-                vec![FilterRule::allow_all()],
-                // SSH sessions are let in by rules only, and nothing here
-                // makes any.
-                Vec::new(),
-                BTreeMap::new(),
-            )
-        }
+    let mut serving = if routers.iter().any(|router| router.node != id) {
+        policy.peer_routes(id, &routers)
+    } else {
+        BTreeMap::new()
     };
-    let visible: HashSet<NodeId> = visible.into_iter().collect();
+    // Whatever an engine answers, a node is told of a route only on a
+    // router able to carry it now.
+    for (peer, routes) in &mut serving {
+        let router = routers.iter().find(|router| router.node == *peer);
+        routes.retain(|route| {
+            router.is_some_and(|router| {
+                router.serving.contains(route) || router.standby.contains(route)
+            })
+        });
+    }
+    serving.remove(&id);
+    let visible: HashSet<NodeId> = policy.visible_peers(id).into_iter().collect();
     serving.extend(own);
     // A node with the `disable-ipv4` attribute is known by its IPv6
     // address alone, to itself and to its peers.
     let as_told = |node: &Node| {
         let mut node = node.clone();
-        if ipv4_switched_off(&node, attributes.get(&node.id)) {
+        if ipv4_switched_off(&node, policy.attributes(node.id)) {
             node.ipv4 = None;
         }
         node
@@ -323,7 +287,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     // give, as above. Whatever an engine answers, a policy attribute
     // never adds one. Nor does it add `https`, which tells a client it
     // can get a certificate: only the check below knows whether it can.
-    let from_policy = attributes.get(&id).into_iter().flatten();
+    let from_policy = policy.attributes(id).into_iter().flatten();
     let servers_own =
         |name: &&String| name.starts_with(SERVER_CAPABILITIES) || name.as_str() == CAP_HTTPS;
     for attribute in from_policy.filter(|name| !servers_own(name)) {
@@ -356,7 +320,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         &snapshot.dns,
         &extra_records,
     )
-    .asked_by(&node, attributes.get(&id));
+    .asked_by(&node, policy.attributes(id));
     dns.cert_domains = cert_domain.into_iter().collect();
     Ok(Some(NetMap {
         node,
@@ -364,12 +328,16 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         peers,
         users,
         login_names,
-        filter,
+        filter: policy.filter_for(id),
         // A node whose key expired is cut off from SSH as from the rest.
-        ssh: if self_expired { Vec::new() } else { ssh },
+        ssh: if self_expired {
+            Vec::new()
+        } else {
+            policy.ssh_rules_for(id)
+        },
         routes: serving,
         own_routes,
-        derp: tailnet.derp_map_in(&ctx).await?,
+        derp: tailnet.derp_map_in(&ctx, &*policy).await?,
         dns,
         base_domain: config.base_domain.clone(),
         client_log_upload: config.client_log_upload,

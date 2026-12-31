@@ -288,29 +288,12 @@ mod tests {
                 _ => Ok(()),
             }
         }
-        fn filter_for(
+        fn evaluate(
             &self,
             _: &Ctx,
-            _: rustscale_plugin_api::TailnetView<'_>,
-            _: rustscale_types::NodeId,
-        ) -> PluginResult<Vec<rustscale_types::FilterRule>> {
-            Ok(Vec::new())
-        }
-        fn ssh_rules_for(
-            &self,
-            _: &Ctx,
-            _: rustscale_plugin_api::TailnetView<'_>,
-            _: rustscale_types::NodeId,
-        ) -> PluginResult<Vec<rustscale_types::SshRule>> {
-            Ok(Vec::new())
-        }
-        fn visible_peers(
-            &self,
-            _: &Ctx,
-            _: rustscale_plugin_api::TailnetView<'_>,
-            _: rustscale_types::NodeId,
-        ) -> PluginResult<Vec<rustscale_types::NodeId>> {
-            Ok(Vec::new())
+            view: rustscale_plugin_api::TailnetView<'_>,
+        ) -> PluginResult<Arc<dyn rustscale_plugin_api::TailnetPolicy>> {
+            Ok(Arc::new(rustscale_plugin_api::AllowAll::new(view)))
         }
     }
 

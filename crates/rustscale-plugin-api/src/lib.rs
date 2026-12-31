@@ -44,7 +44,9 @@ pub use derp::{DerpSource, StaticDerpSource};
 pub use dns::{DnsPropagation, DnsProvider, PublicRecord, TxtRecord};
 pub use error::{PluginError, PluginResult};
 pub use exit_node::{ExitNodeProvider, ExternalExitNode};
-pub use policy::{PolicyEngine, RouterRoutes, TagGiver, TailnetView, tags_not_permitted};
+pub use policy::{
+    AllowAll, PolicyEngine, RouterRoutes, TagGiver, TailnetPolicy, TailnetView, tags_not_permitted,
+};
 pub use posture::{PostureProvider, PostureValue};
 pub use store::{
     LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, SshCheckProof, Store,
