@@ -600,8 +600,7 @@ impl Tailnet {
             Ok(tx)
         })
         .await?;
-        // Nothing clients are sent changes: the generation stays.
-        Ok(tx.commit().await?)
+        self.save_unseen(tx, async {}).await
     }
 
     /// Whether the source of `connection` is no longer the node that

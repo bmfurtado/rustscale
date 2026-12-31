@@ -274,6 +274,21 @@ async fn within<T>(ctx: &Ctx, work: impl Future<Output = CoreResult<T>>) -> Core
     }
 }
 
+/// Run `work` in a task of its own and wait for it. If the caller goes
+/// away meanwhile, as when a request is dropped, `work` still runs to
+/// its end.
+async fn to_the_end<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
+    match tokio::spawn(work).await {
+        Ok(done) => done,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Nothing aborts the task, so the runtime is shutting down,
+            // and this task is about to be dropped too.
+            Err(_) => std::future::pending().await,
+        },
+    }
+}
+
 /// Whether a node that has lost its last map stream needs an inactivity
 /// timeout, going by what the store said of it. A node that could not
 /// be read might be ephemeral, so it gets one.
@@ -333,7 +348,8 @@ async fn check_new_local_name(
 }
 
 /// Commit a transaction that changed something clients can see, having
-/// moved the tailnet to its next generation in it.
+/// moved the tailnet to its next generation in it. An operation uses
+/// [`Tailnet::save`] instead, which has the clients told as well.
 async fn commit_change(tx: Box<dyn Transaction>) -> CoreResult<()> {
     tx.bump_generation().await?;
     tx.commit().await?;
@@ -397,6 +413,10 @@ fn node_for_grant<'a>(
         (None, [only]) => Ok(Some(only)),
         (None, _) => own.map(Some).ok_or(CoreError::AmbiguousMachine),
     }
+}
+
+fn log_registered(node: &Node) {
+    tracing::info!(node = node.id.0, name = %node.given_name, "node registered");
 }
 
 /// How the steps of a registration ended.
@@ -600,6 +620,45 @@ impl Tailnet {
         true
     }
 
+    /// Commit `tx`, in which an operation changed something clients can
+    /// see, then run `then`, what else follows from the change, and wake
+    /// every map stream.
+    ///
+    /// Every operation that changes what clients see ends here. Once it
+    /// starts, nothing the caller does stops it halfway: a change that
+    /// is stored is also announced. Call it outside [`within`], or the
+    /// deadline could report a stored change as undone.
+    ///
+    /// If the commit fails, `then` is dropped without having run.
+    pub(crate) async fn save<T: Send + 'static>(
+        &self,
+        tx: Box<dyn Transaction>,
+        then: impl Future<Output = T> + Send + 'static,
+    ) -> CoreResult<T> {
+        let tailnet = self.clone();
+        to_the_end(async move {
+            commit_change(tx).await?;
+            let followed = then.await;
+            tailnet.notify_changed();
+            Ok(followed)
+        })
+        .await
+    }
+
+    /// [`Self::save`] for a change that no client can see: the generation
+    /// stays and nobody is woken.
+    pub(crate) async fn save_unseen<T: Send + 'static>(
+        &self,
+        tx: Box<dyn Transaction>,
+        then: impl Future<Output = T> + Send + 'static,
+    ) -> CoreResult<T> {
+        to_the_end(async move {
+            tx.commit().await?;
+            Ok(then.await)
+        })
+        .await
+    }
+
     /// Wake every map stream so it recomputes its netmap.
     pub fn notify_changed(&self) {
         self.inner.changes.send_modify(|g| *g += 1);
@@ -632,7 +691,7 @@ impl Tailnet {
             reason: "no authentication method accepted this request".into(),
         });
         if matches!(decision, AuthDecision::Authorized(_)) {
-            tx.commit().await?;
+            self.save_unseen(tx, async {}).await?;
         }
         Ok(decision)
     }
@@ -697,22 +756,23 @@ impl Tailnet {
                 user,
                 reattached,
             } => {
-                commit_change(tx).await?;
-                if node.ephemeral {
-                    // Counted from now, for a node that never opens a
-                    // map stream.
-                    let timeout = self.inner.config.ephemeral_inactivity_timeout;
-                    self.start_inactivity_timeout(
-                        node.id,
-                        timeout.max(CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE),
-                    );
-                }
-                if reattached {
-                    self.notify_changed();
-                } else {
-                    self.announce(&node);
-                }
-                Ok(RegisterOutcome::Authorized { node, user })
+                let tailnet = self.clone();
+                self.save(tx, async move {
+                    if node.ephemeral {
+                        // Counted from now, for a node that never opens
+                        // a map stream.
+                        let timeout = tailnet.inner.config.ephemeral_inactivity_timeout;
+                        tailnet.start_inactivity_timeout(
+                            node.id,
+                            timeout.max(CoreConfig::EPHEMERAL_FIRST_CONNECTION_GRACE),
+                        );
+                    }
+                    if !reattached {
+                        log_registered(&node);
+                    }
+                    RegisterOutcome::Authorized { node, user }
+                })
+                .await
             }
             Registered::Refused(outcome) => Ok(outcome),
             Registered::NeedsLogin => {
@@ -988,21 +1048,21 @@ impl Tailnet {
                 return Err(e);
             }
         };
-        commit_change(tx).await?;
-        if role_changed {
-            // The user's other nodes may now have routes approved for
-            // them. The login stands either way; a failure here leaves
-            // those routes to be approved when the nodes next report them.
-            if let Err(e) = self.approve_all_by_policy().await {
-                tracing::warn!(error = %e, "approving routes under the new role");
+        let tailnet = self.clone();
+        self.save(tx, async move {
+            if role_changed {
+                // The user's other nodes may now have routes approved
+                // for them.
+                tailnet.approve_under_new_role().await;
             }
-        }
-        self.announce(&node);
-        let _ = done.send(Some(RegisterOutcome::Authorized {
-            node: Box::new(node.clone()),
-            user: Some(user.clone()),
-        }));
-        Ok((node, user))
+            log_registered(&node);
+            let _ = done.send(Some(RegisterOutcome::Authorized {
+                node: Box::new(node.clone()),
+                user: Some(user.clone()),
+            }));
+            (node, user)
+        })
+        .await
     }
 
     /// The tags a node gets because its client asked for them and `user`,
@@ -1084,12 +1144,6 @@ impl Tailnet {
             }
             None => Err(beyond().into()),
         }
-    }
-
-    /// Tell everyone about a node just admitted.
-    fn announce(&self, node: &Node) {
-        tracing::info!(node = node.id.0, name = %node.given_name, "node registered");
-        self.notify_changed();
     }
 
     /// Create a node for a machine, or renew the node the machine
@@ -1270,9 +1324,10 @@ impl Tailnet {
         })
         .await?;
         if let Some((tx, node)) = changed {
-            commit_change(tx).await?;
-            tracing::info!(node = node.0, "node logged out");
-            self.notify_changed();
+            self.save(tx, async move {
+                tracing::info!(node = node.0, "node logged out");
+            })
+            .await?;
         }
         Ok(RegisterOutcome::LoggedOut)
     }
@@ -1303,10 +1358,11 @@ impl Tailnet {
         let Some((tx, node)) = found else {
             return Ok(None);
         };
-        commit_change(tx).await?;
-        tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expiry set");
-        self.notify_changed();
-        Ok(Some(node))
+        self.save(tx, async move {
+            tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expiry set");
+            Some(node)
+        })
+        .await
     }
 
     /// Let the key of `node` expire again, at the time it was to before
@@ -1349,12 +1405,14 @@ impl Tailnet {
         let Some((changed, node)) = found else {
             return Ok(None);
         };
-        if let Some(tx) = changed {
-            commit_change(tx).await?;
+        let Some(tx) = changed else {
+            return Ok(Some(node));
+        };
+        self.save(tx, async move {
             tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expires again");
-            self.notify_changed();
-        }
-        Ok(Some(node))
+            Some(node)
+        })
+        .await
     }
 
     /// Approve the device `node` runs on, or take its approval back.
@@ -1403,10 +1461,11 @@ impl Tailnet {
         if changed.is_empty() {
             return Ok(Some(node));
         }
-        commit_change(tx).await?;
-        tracing::info!(node = node.id.0, nodes = ?changed, approved, "device approval changed");
-        self.notify_changed();
-        Ok(Some(node))
+        self.save(tx, async move {
+            tracing::info!(node = node.id.0, nodes = ?changed, approved, "device approval changed");
+            Some(node)
+        })
+        .await
     }
 
     /// Whether a device that registers for the first time waits for an
@@ -1429,19 +1488,21 @@ impl Tailnet {
             let tx = self.store().begin().await?;
             let mut settings = tx.tailnet_settings().await?;
             if settings.device_approval == waits {
-                return Ok(false);
+                return Ok(None);
             }
             settings.device_approval = waits;
             tx.set_tailnet_settings(&settings).await?;
-            // Nothing a client is told changes, so the generation stays.
-            tx.commit().await?;
-            Ok(true)
+            Ok(Some(tx))
         })
         .await?;
-        if changed {
+        let Some(tx) = changed else {
+            return Ok(false);
+        };
+        self.save_unseen(tx, async move {
             tracing::info!(waits, "device approval setting changed");
-        }
-        Ok(changed)
+            true
+        })
+        .await
     }
 
     /// Create a local user, described by `profile`. The name is letters,
@@ -1459,9 +1520,7 @@ impl Tailnet {
             Ok((tx, user))
         })
         .await?;
-        commit_change(tx).await?;
-        self.notify_changed();
-        Ok(user)
+        self.save(tx, async move { user }).await
     }
 
     /// Give a user a role. Roles decide who is in the policy's role
@@ -1500,14 +1559,9 @@ impl Tailnet {
             Ok(tx)
         })
         .await?;
-        commit_change(tx).await?;
-        // The role is set either way; a failure here leaves routes to be
-        // approved when their nodes next report them.
-        if let Err(e) = self.approve_all_by_policy().await {
-            tracing::warn!(error = %e, "approving routes under the new role");
-        }
-        self.notify_changed();
-        Ok(())
+        let tailnet = self.clone();
+        self.save(tx, async move { tailnet.approve_under_new_role().await })
+            .await
     }
 
     /// Give a local user another name. Nodes are told: the name is what
@@ -1523,10 +1577,11 @@ impl Tailnet {
             Ok((tx, user))
         })
         .await?;
-        commit_change(tx).await?;
-        tracing::info!(user = id.0, name = %user.name, "user renamed");
-        self.notify_changed();
-        Ok(user)
+        self.save(tx, async move {
+            tracing::info!(user = id.0, name = %user.name, "user renamed");
+            user
+        })
+        .await
     }
 
     /// Remove a user, their pre-auth keys and the keys they created
@@ -1566,10 +1621,11 @@ impl Tailnet {
         };
         // Other users can be known by another name once this one is gone
         // (see [`User::login_name`]), so nodes are told.
-        commit_change(tx).await?;
-        tracing::info!(user = id.0, keys, "user deleted with their pre-auth keys");
-        self.notify_changed();
-        Ok(true)
+        self.save(tx, async move {
+            tracing::info!(user = id.0, keys, "user deleted with their pre-auth keys");
+            true
+        })
+        .await
     }
 
     /// Stop a pre-auth key from registering nodes, from now on. The key
@@ -1594,9 +1650,10 @@ impl Tailnet {
             return Ok(false);
         };
         if let Some(tx) = expired {
-            // Nothing a client can see: the generation stays.
-            tx.commit().await?;
-            tracing::info!(key = id.0, "pre-auth key expired by an administrator");
+            self.save_unseen(tx, async move {
+                tracing::info!(key = id.0, "pre-auth key expired by an administrator");
+            })
+            .await?;
         }
         Ok(true)
     }
@@ -1612,9 +1669,11 @@ impl Tailnet {
         let Some(tx) = deleted else {
             return Ok(false);
         };
-        tx.commit().await?;
-        tracing::info!(key = id.0, "pre-auth key deleted");
-        Ok(true)
+        self.save_unseen(tx, async move {
+            tracing::info!(key = id.0, "pre-auth key deleted");
+            true
+        })
+        .await
     }
 
     /// Remove an OAuth client of the API, with its access tokens and
@@ -1632,12 +1691,14 @@ impl Tailnet {
         let Some(tx) = deleted else {
             return Ok(false);
         };
-        tx.commit().await?;
-        tracing::info!(
-            client = id.0,
-            "OAuth client deleted with its tokens and keys"
-        );
-        Ok(true)
+        self.save_unseen(tx, async move {
+            tracing::info!(
+                client = id.0,
+                "OAuth client deleted with its tokens and keys"
+            );
+            true
+        })
+        .await
     }
 
     /// What `user` is known by to peers and in listings; see
@@ -1724,8 +1785,7 @@ impl Tailnet {
         })
         .await?;
         if let Some(tx) = changed {
-            commit_change(tx).await?;
-            self.notify_changed();
+            self.save(tx, async {}).await?;
         }
         Ok(())
     }
@@ -1751,12 +1811,14 @@ impl Tailnet {
             Ok((Some(tx), current))
         })
         .await?;
-        if let Some(tx) = changed {
-            commit_change(tx).await?;
+        let Some(tx) = changed else {
+            return Ok(stored);
+        };
+        self.save(tx, async move {
             tracing::info!(node = node.0, routes = ?stored.approved_routes, "approved routes set");
-            self.notify_changed();
-        }
-        Ok(stored)
+            stored
+        })
+        .await
     }
 
     /// Add to `node`'s approved routes those it advertises that the
@@ -1814,7 +1876,8 @@ impl Tailnet {
     /// Have the policy approve what it approves of the routes every node
     /// advertises. Run after the policy changes: routes advertised
     /// before the policy approved them would otherwise wait for their
-    /// node to advertise them again.
+    /// node to advertise them again. Part of what follows a change in
+    /// [`Self::save`], which wakes the map streams afterwards.
     async fn approve_all_by_policy(&self) -> CoreResult<()> {
         let ctx = self.ctx();
         let changed = within(&ctx, async {
@@ -1834,6 +1897,15 @@ impl Tailnet {
             commit_change(tx).await?;
         }
         Ok(())
+    }
+
+    /// [`Self::approve_all_by_policy`] after a user's role changed. The
+    /// role is set either way; a failure here leaves routes to be
+    /// approved when their nodes next report them.
+    pub(crate) async fn approve_under_new_role(&self) {
+        if let Err(e) = self.approve_all_by_policy().await {
+            tracing::warn!(error = %e, "approving routes under the new role");
+        }
     }
 
     /// The nodes whose IPv4 address is switched off by the policy's
@@ -1915,10 +1987,11 @@ impl Tailnet {
         let Some(tx) = deleted else {
             return Ok(false);
         };
-        commit_change(tx).await?;
-        tracing::info!(node = node.0, "node deleted");
-        self.notify_changed();
-        Ok(true)
+        self.save(tx, async move {
+            tracing::info!(node = node.0, "node deleted");
+            true
+        })
+        .await
     }
 
     /// Give a node the name an administrator chose, or with `None` let
@@ -1980,17 +2053,19 @@ impl Tailnet {
         let Some((tx, node)) = renamed else {
             return Ok(None);
         };
-        if let Some(tx) = tx {
-            commit_change(tx).await?;
+        let Some(tx) = tx else {
+            return Ok(Some(node));
+        };
+        self.save(tx, async move {
             tracing::info!(
                 node = id.0,
                 name = %node.given_name,
                 chosen = node.name_chosen,
                 "node renamed by an administrator"
             );
-            self.notify_changed();
-        }
-        Ok(Some(node))
+            Some(node)
+        })
+        .await
     }
 
     /// Replace a node's tags with `tags`, which makes it a tagged node:
@@ -2080,12 +2155,14 @@ impl Tailnet {
         let Some((tx, node)) = tagged else {
             return Ok(None);
         };
-        if let Some(tx) = tx {
-            commit_change(tx).await?;
+        let Some(tx) = tx else {
+            return Ok(Some(node));
+        };
+        self.save(tx, async move {
             tracing::info!(node = id.0, tags = ?node.tags, ?by, "node tags set");
-            self.notify_changed();
-        }
-        Ok(Some(node))
+            Some(node)
+        })
+        .await
     }
 
     /// Give every node that lacks an IPv4 or an IPv6 address the next
@@ -2123,12 +2200,14 @@ impl Tailnet {
             Ok((tx, changes))
         })
         .await?;
-        if !changes.is_empty() {
-            commit_change(tx).await?;
-            tracing::info!(addresses = changes.len(), "addresses backfilled");
-            self.notify_changed();
+        if changes.is_empty() {
+            return Ok(changes);
         }
-        Ok(changes)
+        self.save(tx, async move {
+            tracing::info!(addresses = changes.len(), "addresses backfilled");
+            changes
+        })
+        .await
     }
 
     /// Mark a node connected for as long as the returned guard lives.
@@ -2388,12 +2467,7 @@ impl Tailnet {
                         tracing::warn!(node = node.0, error = %e, "removing ephemeral node");
                         break;
                     }
-                    Ok(removed) => {
-                        if removed {
-                            tailnet.notify_changed();
-                        }
-                        break;
-                    }
+                    Ok(()) => break,
                 }
             }
         });
@@ -2435,9 +2509,8 @@ impl Tailnet {
         }
     }
 
-    /// Remove `node` if it is ephemeral and has no map stream. Returns
-    /// whether it was removed.
-    async fn remove_if_ephemeral(&self, node: NodeId) -> CoreResult<bool> {
+    /// Remove `node` if it is ephemeral and has no map stream.
+    async fn remove_if_ephemeral(&self, node: NodeId) -> CoreResult<()> {
         let removed = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             if let Some(n) = tx.get_node(node).await?
@@ -2451,14 +2524,15 @@ impl Tailnet {
         })
         .await?;
         let Some(tx) = removed else {
-            return Ok(false);
+            return Ok(());
         };
-        commit_change(tx).await?;
-        tracing::info!(
-            node = node.0,
-            "ephemeral node removed after its inactivity timeout"
-        );
-        Ok(true)
+        self.save(tx, async move {
+            tracing::info!(
+                node = node.0,
+                "ephemeral node removed after its inactivity timeout"
+            );
+        })
+        .await
     }
 
     /// The DERP map sent to clients: the configured sources merged, as
@@ -2672,20 +2746,24 @@ impl Tailnet {
         let Some((tx, version)) = changed else {
             return Ok(false);
         };
-        commit_change(tx).await?;
-        self.give_engine(&ctx, engine, version, new)?;
-        // The policy is in force either way; a failure here leaves routes
-        // to be approved when their nodes next report them.
-        if let Err(e) = self.approve_all_by_policy().await {
-            tracing::warn!(error = %e, "approving routes under the new policy");
-        }
-        self.warn_if_policy_leaves_no_relays().await;
-        self.notify_changed();
-        match new {
-            Some(text) => tracing::info!(bytes = text.len(), version, "policy replaced"),
-            None => tracing::info!(version, "policy removed; the default applies"),
-        }
-        Ok(true)
+        let tailnet = self.clone();
+        let new = new.map(str::to_owned);
+        self.save(tx, async move {
+            match &new {
+                Some(text) => tracing::info!(bytes = text.len(), version, "policy replaced"),
+                None => tracing::info!(version, "policy removed; the default applies"),
+            }
+            let engine = tailnet.policy_engine()?;
+            tailnet.give_engine(&ctx, engine, version, new.as_deref())?;
+            // The policy is in force either way; a failure here leaves
+            // routes to be approved when their nodes next report them.
+            if let Err(e) = tailnet.approve_all_by_policy().await {
+                tracing::warn!(error = %e, "approving routes under the new policy");
+            }
+            tailnet.warn_if_policy_leaves_no_relays().await;
+            Ok(true)
+        })
+        .await?
     }
 
     /// The users, nodes and DNS settings of the tailnet's current generation.

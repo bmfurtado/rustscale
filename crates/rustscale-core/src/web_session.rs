@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use rustscale_plugin_api::{Identity, NewWebSession, PluginError, WebSession, WebSessionId};
 use rustscale_types::{User, UserId};
 
-use crate::{CoreResult, Tailnet, commit_change, within};
+use crate::{CoreResult, Tailnet, within};
 
 /// How often, at most, the use of a session is written down. An idle
 /// timeout is exact to within this.
@@ -68,16 +68,17 @@ impl Tailnet {
             return Ok(ConsoleSignIn::NotAdministrator);
         };
         if before.as_ref() == Some(&user) {
-            tx.commit().await?;
+            self.save_unseen(tx, async {}).await?;
         } else {
             // A name or a role is something nodes are told.
-            commit_change(tx).await?;
-            if before.as_ref().map(|before| before.role) != Some(user.role)
-                && let Err(e) = self.approve_all_by_policy().await
-            {
-                tracing::warn!(error = %e, "approving routes under the new role");
-            }
-            self.notify_changed();
+            let role_changed = before.map(|before| before.role) != Some(user.role);
+            let tailnet = self.clone();
+            self.save(tx, async move {
+                if role_changed {
+                    tailnet.approve_under_new_role().await;
+                }
+            })
+            .await?;
         }
         Ok(match user.role.opens_console() {
             true => ConsoleSignIn::Administrator(user),
@@ -104,7 +105,7 @@ impl Tailnet {
             .ok_or_else(|| {
                 PluginError::Invalid("the console session lifetime is too long".into())
             })?;
-        within(&ctx, async {
+        let opened = within(&ctx, async {
             let tx = self.store().begin().await?;
             let Some(user) = tx.get_user(user).await?.filter(may_open) else {
                 return Ok(None);
@@ -125,13 +126,19 @@ impl Tailnet {
                     expires_at,
                 })
                 .await?;
-            tx.commit().await?;
+            Ok(Some((tx, session, user)))
+        })
+        .await?;
+        let Some((tx, session, user)) = opened else {
+            return Ok(None);
+        };
+        self.save_unseen(tx, async move {
             tracing::info!(
                 session = session.id.0,
                 user = user.id.0,
                 "console session opened"
             );
-            Ok(Some((session, user)))
+            Some((session, user))
         })
         .await
     }
