@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_types::{DnsChoices, Node, NodeId, Resolver};
 
-use crate::{CoreError, CoreResult, Tailnet, commit_change, within};
+use crate::{CoreError, CoreResult, Tailnet, within};
 
 /// The longest DNS label.
 const MAX_LABEL: usize = 63;
@@ -171,7 +171,7 @@ impl Tailnet {
     ) -> CoreResult<(DnsSettings, bool)> {
         let config = self.config();
         let fixed = &config.dns;
-        let (now, changed) = within(&self.ctx(), async {
+        let (tx, now, changed) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             let mut settings = tx.tailnet_settings().await?;
             let before = DnsSettings::in_force(fixed, &settings.dns, &config.base_domain);
@@ -222,22 +222,21 @@ impl Tailnet {
             };
             check(&asked, &config.base_domain).map_err(CoreError::UnusableDns)?;
             if settings.dns == stored_before {
-                return Ok((before, false));
+                return Ok((None, before, false));
             }
             tx.set_tailnet_settings(&settings).await?;
             let changed = asked != before;
-            if changed {
-                commit_change(tx).await?;
-            } else {
-                // A default was chosen by name; clients are told the same.
-                tx.commit().await?;
-            }
-            Ok((asked, changed))
+            Ok((Some(tx), asked, changed))
         })
         .await?;
-        if changed {
-            tracing::info!("DNS settings changed");
-            self.notify_changed();
+        match tx {
+            None => {}
+            Some(tx) if changed => {
+                self.save(tx, async { tracing::info!("DNS settings changed") })
+                    .await?;
+            }
+            // A default was chosen by name; clients are told the same.
+            Some(tx) => self.save_unseen(tx, async {}).await?,
         }
         Ok((now, changed))
     }
