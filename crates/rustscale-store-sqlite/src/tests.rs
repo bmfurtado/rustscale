@@ -69,6 +69,11 @@ async fn node_creation_validates_user_and_name() {
 }
 
 #[tokio::test]
+async fn a_node_is_only_given_to_a_user_who_exists() {
+    suite::a_node_is_only_given_to_a_user_who_exists(&store()).await;
+}
+
+#[tokio::test]
 async fn tagged_nodes_and_keys_need_no_user() {
     suite::tagged_nodes_and_keys_need_no_user(&store()).await;
 }

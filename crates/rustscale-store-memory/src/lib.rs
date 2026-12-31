@@ -287,29 +287,7 @@ impl<A: Access> StoreOps for Memory<A> {
             return Err(address_taken());
         }
         s.next_node += 1;
-        let node = Node {
-            id: NodeId(s.next_node),
-            user: new.user,
-            hostname: new.hostname,
-            given_name: new.given_name,
-            machine_key: new.machine_key,
-            node_key: new.node_key,
-            disco_key: new.disco_key,
-            ipv4: new.ipv4,
-            ipv6: new.ipv6,
-            tags: new.tags,
-            endpoints: new.endpoints,
-            hostinfo: new.hostinfo,
-            ephemeral: new.ephemeral,
-            created_at: new.created_at,
-            key_expiry: new.key_expiry,
-            paused_key_expiry: None,
-            approved_routes: new.approved_routes,
-            approved: new.approved,
-            name_chosen: false,
-            tags_given: false,
-            cap_version: None,
-        };
+        let node = new.into_node(NodeId(s.next_node));
         s.nodes.insert(node.id, node.clone());
         Ok(node)
     }
@@ -390,21 +368,7 @@ impl<A: Access> StoreOps for Memory<A> {
             return Err(PluginError::Conflict("auth key prefix exists".into()));
         }
         s.next_key += 1;
-        let key = AuthKey {
-            id: AuthKeyId(s.next_key),
-            prefix: new.prefix,
-            secret_hash: new.secret_hash,
-            user: new.user,
-            created_by: new.created_by,
-            preapproved: new.preapproved,
-            reusable: new.reusable,
-            ephemeral: new.ephemeral,
-            used: false,
-            tags: new.tags,
-            created_at: new.created_at,
-            expires_at: new.expires_at,
-            description: new.description,
-        };
+        let key = new.into_auth_key(AuthKeyId(s.next_key));
         s.auth_keys.insert(key.id, key.clone());
         Ok(key)
     }
@@ -455,15 +419,7 @@ impl<A: Access> StoreOps for Memory<A> {
             return Err(PluginError::Conflict("OAuth client id exists".into()));
         }
         s.next_client += 1;
-        let client = OAuthClient {
-            id: OAuthClientId(s.next_client),
-            client_id: new.client_id,
-            secret_hash: new.secret_hash,
-            scopes: new.scopes,
-            tags: new.tags,
-            description: new.description,
-            created_at: new.created_at,
-        };
+        let client = new.into_oauth_client(OAuthClientId(s.next_client));
         s.oauth_clients.insert(client.id, client.clone());
         Ok(client)
     }
@@ -586,14 +542,7 @@ impl<A: Access> StoreOps for Memory<A> {
             return Err(PluginError::Conflict("session token in use".into()));
         }
         s.next_web_session += 1;
-        let session = WebSession {
-            id: WebSessionId(s.next_web_session),
-            user: new.user,
-            token_hash: new.token_hash,
-            created_at: new.created_at,
-            expires_at: new.expires_at,
-            last_seen: new.created_at,
-        };
+        let session = new.into_web_session(WebSessionId(s.next_web_session));
         s.web_sessions.insert(session.id, session.clone());
         Ok(session)
     }
@@ -811,6 +760,11 @@ mod tests {
     #[tokio::test]
     async fn node_creation_validates_user_and_name() {
         suite::node_creation_validates_user_and_name(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn a_node_is_only_given_to_a_user_who_exists() {
+        suite::a_node_is_only_given_to_a_user_who_exists(&MemoryStore::new()).await;
     }
 
     #[tokio::test]
