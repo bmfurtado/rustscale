@@ -18,13 +18,18 @@ pub enum HujsonError {
     Json(String),
 }
 
+/// How many repeated keys [`parse`] tells of. Its text may come from
+/// anyone who may ask whether a policy is valid, so noting them must not
+/// cost more time or memory than reading the text does.
+pub const REPEATS_NOTED: usize = 20;
+
 /// A HuJSON text as read by [`parse`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parsed {
     /// Of a key an object has more than once, the last value.
     pub value: Value,
     /// The keys an object has more than once, which `value` cannot show,
-    /// in the order of the text.
+    /// in the order of the text: the first [`REPEATS_NOTED`] of them.
     pub repeated: Vec<RepeatedKey>,
 }
 
@@ -154,16 +159,20 @@ impl<'de> Visitor<'de> for ReadValue<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut fields = Map::new();
+        // The repeated keys of this object that were noted.
+        let mut noted: Vec<String> = Vec::new();
         while let Some(key) = map.next_key::<String>()? {
-            if fields.contains_key(&key) {
-                let repeat = RepeatedKey {
+            // Once is enough for a key given three times. The path is
+            // made last, since it can be long.
+            if self.repeated.len() < REPEATS_NOTED
+                && fields.contains_key(&key)
+                && !noted.contains(&key)
+            {
+                noted.push(key.clone());
+                self.repeated.push(RepeatedKey {
                     object: path(self.at),
                     key: key.clone(),
-                };
-                // Once is enough for a key given three times.
-                if !self.repeated.contains(&repeat) {
-                    self.repeated.push(repeat);
-                }
+                });
             }
             self.at.push(Step::Key(key.clone()));
             let value = map.next_value_seed(ReadValue {
@@ -350,6 +359,28 @@ mod tests {
                 ("tagOwners[\"tag:web\"]", "x")
             ]
         );
+    }
+
+    #[test]
+    fn a_text_full_of_repeated_keys_costs_little_more_than_any_other() {
+        let distinct: String = (0..60_000)
+            .map(|i| format!(r#""{i}":0,"{i}":0,"#))
+            .collect();
+        // Every repeat is in an object with a long way to it.
+        let long = "k".repeat(500_000);
+        let one_key = r#""a":0,"#.repeat(80_000);
+        let started = std::time::Instant::now();
+        for (text, noted) in [
+            (format!("{{{distinct}}}"), REPEATS_NOTED),
+            (format!(r#"{{"{long}": {{{distinct}}}}}"#), REPEATS_NOTED),
+            (format!(r#"{{"{long}": {{{one_key}}}}}"#), 1),
+        ] {
+            assert_eq!(super::parse(&text).unwrap().repeated.len(), noted);
+        }
+        // Well under a second. Comparing every repeat with every other,
+        // or writing out every path, takes minutes.
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
     }
 
     #[test]
