@@ -180,6 +180,8 @@ pub(super) async fn validate(
     let given = text(&body)?;
     let failed = |message: String| axum::Json(json!({ "message": message })).into_response();
     let passed;
+    // The file in force, when it is judged with other tests than its own.
+    let mut in_force = None;
     let parsed = match hujson::parse(given) {
         Err(why) => return Ok(failed(format!("the body is not HuJSON: {why}"))),
         Ok(parsed) => parsed,
@@ -206,6 +208,8 @@ pub(super) async fn validate(
             if let Some(fields) = file.as_object_mut() {
                 fields.retain(|name, _| !name.eq_ignore_ascii_case("tests"));
             }
+            file["tests"] = Value::Array(Vec::new());
+            in_force = Some(file.to_string());
             file["tests"] = Value::Array(tests);
             passed = StatusCode::OK.into_response();
             file.to_string()
@@ -220,8 +224,20 @@ pub(super) async fn validate(
             ));
         }
     };
-    match state.tailnet.check_policy(&candidate).await {
-        Ok(()) => Ok(passed),
-        Err(e) => Ok(failed(refusal(e)?)),
+    let Err(e) = state.tailnet.check_policy(&candidate).await else {
+        return Ok(passed);
+    };
+    let why = refusal(e)?;
+    // A file set long ago may have a form that is refused in a new one.
+    // The tests are not at fault then, and the answer must not read so.
+    if let Some(file) = in_force
+        && let Err(e) = state.tailnet.check_policy(&file).await
+    {
+        let why = refusal(e)?;
+        return Ok(failed(format!(
+            "the tests were not run, because the policy file in force has to be corrected \
+             first: {why}"
+        )));
     }
+    Ok(failed(why))
 }

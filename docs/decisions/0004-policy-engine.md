@@ -81,7 +81,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   in two spellings (`fd00::/8` and `fd00:0::/8`). The reason is that of
   the point above: JSON parsers keep the last one and say nothing, so
   access could stay open that the author closed. What Tailscale does
-  with such a file is not documented. A stored policy with one keeps
+  with such a file is not documented; Headscale's development branch
+  refuses a repeated key. A stored policy with one keeps
   loading with the meaning it had, and a warning: the last one counts,
   or for a route in two spellings the one that sorts last as text.
 - **Node attributes go to the client as written, except those that

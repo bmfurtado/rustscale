@@ -7,6 +7,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use rustscale_noise::ControlKey;
+use rustscale_plugin_api::Store;
+use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::{MachineKey, NodeId, NodeKey, Role, User};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -2178,6 +2180,44 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     assert_eq!(
         state.tailnet.policy().await.unwrap().as_deref(),
         Some(COMMENTED)
+    );
+}
+
+/// A file stored by an earlier version may have a form that is refused
+/// in a new one. Tests sent alone are not blamed for it.
+#[tokio::test]
+async fn tests_sent_alone_are_not_blamed_for_the_file_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    // Written past the server, which would refuse it today.
+    SqliteStore::open(&path)
+        .unwrap()
+        .set_policy(Some(
+            r#"{"tagOwners": {"tag:ci": []}, "acls": [],
+                "autoApprovers": {"routes": {"fd00:0::/8": [], "fd00::/8": []}}}"#,
+        ))
+        .await
+        .unwrap();
+    let cfg = Config::from_toml(&format!(
+        "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\nbackend = \"sqlite\"\npath = {path:?}\n\
+         [dns]\nbase_domain = \"ts.example.com\""
+    ))
+    .unwrap();
+    let state = AppState::new(
+        build_tailnet(&cfg).await.unwrap(),
+        Arc::new(ControlKey::generate().unwrap()),
+        &cfg.server_url,
+    );
+    let token = token(&state, &["policy_file:read"], &[]).await;
+    let tests = r#"[{"src": "tag:ci", "deny": ["100.64.0.9:80"]}]"#;
+    let app = router(state);
+    let (status, _, body) = policy_call(&app, &token, "POST", "acl/validate", &[], tests).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        answer["message"],
+        "the tests were not run, because the policy file in force has to be corrected first: \
+         autoApprovers.routes gives the same route twice, as \"fd00:0::/8\" and \"fd00::/8\""
     );
 }
 
