@@ -52,7 +52,7 @@ with `rustscale nodes register`.
   address, so whoever logs in first with an address is shown under it
   until a second user claims it. The access policy names a provider
   user by that e-mail too, or by issuer and subject written out, so
-  `alice@` in a policy is the local user `alice` and never a provider
+  `alice@local` or `alice@` in a policy is the local user `alice` and never a provider
   user who chose that name. A local user's name wins over a provider
   user's e-mail: logging in with an address that equals a local name
   neither gains that user's rules nor makes the name ambiguous. Matching on e-mail would hand an account to whoever controls

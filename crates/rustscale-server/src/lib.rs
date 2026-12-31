@@ -114,6 +114,41 @@ impl AppState {
     }
 }
 
+/// Say so when a local user is called what another one is known by, or
+/// is known by the same name as a user from an identity provider. New
+/// names cannot do that; users from before names were limited may.
+fn warn_of_names_that_fit_two_users(users: &[rustscale_types::User]) {
+    for (login, user, other) in names_that_fit_two_users(users) {
+        tracing::warn!(
+            "{login:?} names both user {} and user {}, so rustscale cannot tell which is meant; \
+             give user {} another name with `rustscale users rename`",
+            user.0,
+            other.0,
+            other.0,
+        );
+    }
+}
+
+/// Each name that fits two users, the user known by it, and the local
+/// one to rename.
+fn names_that_fit_two_users(
+    users: &[rustscale_types::User],
+) -> Vec<(String, rustscale_types::UserId, rustscale_types::UserId)> {
+    let mut found = Vec::new();
+    for user in users {
+        let login = user.login_name(users);
+        let other = users.iter().find(|other| {
+            other.id != user.id
+                && other.provider.is_local()
+                && (other.name == *login || other.login_name(users) == login)
+        });
+        if let Some(other) = other {
+            found.push((login.into_owned(), user.id, other.id));
+        }
+    }
+    found
+}
+
 /// Build the tailnet from config by instantiating the selected plugins,
 /// and put the stored policy in force. With OIDC configured this contacts
 /// the provider, and fails if it cannot be reached.
@@ -250,6 +285,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         "loading the stored policy (replace it with `rustscale policy set` \
          using a version of rustscale that accepts it)",
     )?;
+    warn_of_names_that_fit_two_users(&tailnet.plugins().store.list_users().await?);
     // Like any other setting, records that cannot be read at start stop
     // the server; a file that goes bad later does not.
     if let (Some(path), Some((text, records))) =
@@ -802,7 +838,7 @@ mod tests {
         let app = admin_router(state().await);
         let (status, user) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
         assert_eq!(status, StatusCode::OK);
-        let alice = json!({"id": 1, "name": "alice", "login": "alice", "role": "member",
+        let alice = json!({"id": 1, "name": "alice", "login": "alice@local", "role": "member",
                            "provider": {"issuer": "local", "subject": "1"}});
         assert_eq!(user, alice);
         let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
@@ -833,7 +869,7 @@ mod tests {
                 "display_name": "Alice Example",
                 "email": "alice@example.com",
                 "picture_url": "https://example.com/alice.png",
-                "login": "alice",
+                "login": "alice@local",
                 "provider": {"issuer": "local", "subject": "1"},
                 "role": "member",
             })
@@ -851,7 +887,7 @@ mod tests {
                 "id": 2,
                 "name": "bob",
                 "email": "bob@example.com",
-                "login": "bob",
+                "login": "bob@local",
                 "provider": {"issuer": "local", "subject": "2"},
                 "role": "member",
             })
@@ -923,11 +959,33 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             user,
-            json!({"id": 1, "name": "alicia", "login": "alicia", "role": "member",
+            json!({"id": 1, "name": "alicia", "login": "alicia@local", "role": "member",
                    "provider": {"issuer": "local", "subject": "1"}})
         );
         let (status, _) = rename(1, "bob").await;
         assert_eq!(status, StatusCode::CONFLICT);
+        // Letters are not only the ones English uses.
+        let (status, user) = rename(1, "zoë").await;
+        assert_eq!(
+            (status, &user["login"]),
+            (StatusCode::OK, &json!("zoë@local"))
+        );
+        assert_eq!(rename(1, "alicia").await.0, StatusCode::OK);
+        for bad in [
+            // `zoë` with the dots as a character of their own.
+            "zoe\u{308}",
+            "alicia@local",
+            "alicia@example.com",
+            "a b",
+            "a#b",
+            "a:b",
+            "a/b",
+        ] {
+            let (status, body) = rename(1, bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            let (status, body) = call(&app, "POST", "/v1/users", Some(json!({"name": bad}))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        }
         let (status, _) = rename(1, "  ").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = rename(9, "nobody").await;
@@ -992,7 +1050,7 @@ mod tests {
         // Only bob's key is left, and the name is free again.
         let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
         assert_eq!(keys.as_array().unwrap().len(), 1);
-        assert_eq!(keys[0]["user"], "bob");
+        assert_eq!(keys[0]["user"], "bob@local");
         let (status, user) = call(&app, "POST", "/v1/users", Some(json!({"name": "alicia"}))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(user["id"], carol.id.0 + 1);
@@ -1174,7 +1232,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let text = key["key"].as_str().unwrap();
         assert!(text.starts_with("rskey-auth-"), "{text}");
-        assert_eq!(key["user"], "alice");
+        assert_eq!(key["user"], "alice@local");
         assert_eq!(key["tags"], json!(["tag:ci"]));
         assert!(key["expires_at"].is_string());
 
@@ -1641,7 +1699,8 @@ mod tests {
         };
         store.upsert_provider_user(profile).await.unwrap();
         let shared = "https://idp.example#sub-2";
-        call(&app, "POST", "/v1/users", Some(json!({"name": shared}))).await;
+        // From before names were limited.
+        store.create_user(shared).await.unwrap();
         let (status, body) = set(shared, "owner").await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         let as_shared = json!({"user": "alice", "created_by": shared});
@@ -1654,6 +1713,32 @@ mod tests {
         );
         let (_, users) = call(&app, "GET", "/v1/users", None).await;
         assert_eq!(users[0]["role"], "network-admin");
+    }
+
+    #[test]
+    fn old_names_that_fit_two_users_are_found() {
+        use rustscale_types::UserId;
+
+        let local = |id, name: &str| rustscale_types::User::local(UserId(id), name);
+        let mut provider = local(5, "eve");
+        provider.provider =
+            rustscale_types::ProviderIdentity::new("https://idp.example", "e@local");
+        let mut users = vec![local(1, "alice"), local(2, "bob@example.com"), provider];
+        assert_eq!(names_that_fit_two_users(&users), []);
+
+        users.push(local(3, "alice@local"));
+        users.push(local(4, "https://idp.example#e"));
+        assert_eq!(
+            names_that_fit_two_users(&users),
+            [
+                ("alice@local".to_owned(), UserId(1), UserId(3)),
+                (
+                    "https://idp.example#e@local".to_owned(),
+                    UserId(5),
+                    UserId(4)
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1685,7 +1770,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             (&made["user"], &made["created_by"]),
-            (&json!("bob"), &json!("alice"))
+            (&json!("bob@local"), &json!("alice@local"))
         );
         let (status, body) = key(Some("alice"), "tag:db").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1709,7 +1794,10 @@ mod tests {
             .iter()
             .map(|k| k.get("created_by").cloned())
             .collect();
-        assert_eq!(creators, [None, Some(json!("alice")), Some(json!("bob"))]);
+        assert_eq!(
+            creators,
+            [None, Some(json!("alice@local")), Some(json!("bob@local"))]
+        );
     }
 
     #[tokio::test]
@@ -1875,7 +1963,7 @@ mod tests {
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes[0]["hostname"], "laptop");
         assert_eq!(nodes[0]["name"], "laptop");
-        assert_eq!(nodes[0]["user"], "alice");
+        assert_eq!(nodes[0]["user"], "alice@local");
         assert_eq!(nodes[0]["ipv4"], "100.64.0.1");
         assert_eq!(nodes[0]["online"], false);
 
@@ -2206,7 +2294,7 @@ mod tests {
             (&node["name"], &node["name_chosen"], &node["hostname"]),
             (&json!("db"), &json!(true), &json!("laptop"))
         );
-        assert_eq!(node["user"], "alice");
+        assert_eq!(node["user"], "alice@local");
         let (status, body) = post("/v1/nodes/1/rename", json!({"new_name": "phone"})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         for bad in ["My DB", ""] {
@@ -2722,7 +2810,7 @@ mod tests {
             json!([{
                 "id": id.to_string(),
                 "approval_covers": "this connection only",
-                "user": "alice",
+                "user": "alice@local",
                 "source": "laptop",
                 "destination": "desk",
                 "ssh_user": "ops",
@@ -2815,7 +2903,7 @@ mod tests {
         let (status, node) = call(&app, "POST", "/v1/nodes/register", Some(req.clone())).await;
         assert_eq!(status, StatusCode::OK, "{node}");
         assert_eq!(node["hostname"], "laptop");
-        assert_eq!(node["user"], "alice");
+        assert_eq!(node["user"], "alice@local");
         // Approved nodes expire like logged-in ones.
         assert!(node["key_expiry"].is_string());
         let (status, _) = call(&app, "POST", "/v1/nodes/register", Some(req)).await;
@@ -2941,7 +3029,7 @@ mod tests {
         assert_eq!(
             users,
             json!([
-                {"id": 1, "name": "local", "login": "local", "role": "member",
+                {"id": 1, "name": "local", "login": "local@local", "role": "member",
                  "provider": {"issuer": "local", "subject": "1"}},
                 {"id": 2, "name": "alice", "display_name": "Alice",
                  "login": "alice@example.com", "role": "member",
@@ -2949,6 +3037,81 @@ mod tests {
                  "provider": {"issuer": "https://idp.example", "subject": "alice"}},
             ])
         );
+    }
+
+    /// A local user is named with and without the `@local` they are
+    /// known by, wherever a request names a user.
+    #[tokio::test]
+    async fn admin_requests_name_a_local_user_with_or_without_local() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        for name in ["alice", "bob"] {
+            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+        }
+        for name in ["alice", "alice@local"] {
+            let req = json!({"user": name, "created_by": name, "reusable": true});
+            let (status, key) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+            assert_eq!(status, StatusCode::OK, "{key}");
+            assert_eq!(key["user"], "alice@local");
+            assert_eq!(key["created_by"], "alice@local");
+            let req = json!({"user": name, "role": "auditor"});
+            let (status, user) = call(&app, "POST", "/v1/users/role", Some(req)).await;
+            assert_eq!(status, StatusCode::OK, "{user}");
+            assert_eq!(user["id"], 1);
+        }
+        let key = json!({"user": "alice", "reusable": true});
+        let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
+            hostname: "laptop".into(),
+            hostinfo: None,
+            auth_key: Some(key["key"].as_str().unwrap().to_owned()),
+            expiry: None,
+            followup: None,
+        };
+        state.tailnet.register(input).await.unwrap();
+        for (name, nodes) in [("alice", 1), ("alice@local", 1), ("bob", 0), ("alice@", 0)] {
+            let query = name.replace('@', "%40");
+            let (_, found) = call(&app, "GET", &format!("/v1/nodes?user={query}"), None).await;
+            assert_eq!(found.as_array().unwrap().len(), nodes, "{name}");
+            let (_, found) = call(&app, "GET", &format!("/v1/users?name={query}"), None).await;
+            let users = usize::from(!name.ends_with('@'));
+            assert_eq!(found.as_array().unwrap().len(), users, "{name}");
+        }
+
+        // Only a local user's login name has a shorter form.
+        let store = &state.tailnet.plugins().store;
+        let carol = rustscale_types::UserProfile {
+            identity: rustscale_types::ProviderIdentity::new("https://idp.example", "c@local"),
+            name: "carol".into(),
+            display_name: None,
+            email: None,
+            profile_pic_url: None,
+        };
+        let carol = store.upsert_provider_user(carol).await.unwrap();
+        let mut node = store.list_nodes().await.unwrap().remove(0);
+        node.user = Some(carol.id);
+        store.update_node(node).await.unwrap();
+        for (login, nodes) in [("c%40local", 1), ("c", 0)] {
+            let path = format!("/v1/nodes?user=https://idp.example%23{login}");
+            let (_, found) = call(&app, "GET", &path, None).await;
+            assert_eq!(found.as_array().unwrap().len(), nodes, "{login}: {found}");
+        }
+
+        // From before names were limited: a user called what alice is
+        // known by. The name then fits both, and gives neither anything.
+        let store = &state.tailnet.plugins().store;
+        store.create_user("alice@local").await.unwrap();
+        let req = json!({"user": "alice@local"});
+        let (status, body) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let req = json!({"user": "alice@local", "role": "owner"});
+        let (status, body) = call(&app, "POST", "/v1/users/role", Some(req)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let req = json!({"user": "alice"});
+        let (status, body) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     /// A provider nobody listens at: the server refuses to start, unless

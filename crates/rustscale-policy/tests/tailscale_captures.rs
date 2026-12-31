@@ -237,6 +237,7 @@ fn tailnet<D>(capture: &Capture<D>) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeM
         .map(|user| PolicyUser {
             id: user.id,
             name: user.name.clone(),
+            local: false,
             email: Some(user.email.clone()),
             role: rustscale_types::Role::Member,
         })
@@ -252,6 +253,7 @@ fn tailnet<D>(capture: &Capture<D>) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeM
             users.push(PolicyUser {
                 id: 100 + id,
                 name: name.to_owned(),
+                local: false,
                 email: Some(email.to_owned()),
                 role: rustscale_types::Role::Member,
             });

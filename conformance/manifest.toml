@@ -230,6 +230,25 @@ tests = [
 ]
 
 [[feature]]
+id = "ext.local-users"
+area = "users"
+source = "rustscale"
+description = "Users an administrator created are known as `<name>@local` to clients, in listings and in the policy, as Tailscale writes `alice@github`; `<name>@` still names them in a policy"
+status = "implemented"
+tests = [
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
+    "rustscale-server::admin_requests_name_a_local_user_with_or_without_local",
+    "rustscale-policy::a_local_user_is_named_with_or_without_local",
+    "rustscale-policy::a_policy_names_every_local_user_by_their_domain",
+    "rustscale-policy::the_local_domain_gives_nobody_an_ssh_login",
+    "rustscale-policy::subjects_that_differ_by_local_are_two_users_to_an_ssh_rule",
+    "rustscale-policy::an_ssh_rule_never_opens_the_devices_of_another_user_with_a_similar_name",
+    "rustscale-policy::both_ways_to_name_a_local_user_are_one_user_to_a_policy_checked_alone",
+    "rustscale-types::an_address_that_reads_as_a_local_login_name_names_nobody",
+]
+
+[[feature]]
 id = "auth.oidc.role-groups"
 area = "auth"
 source = "rustscale"

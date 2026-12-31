@@ -131,7 +131,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   machine has one tagged node at most, so a second node of the same
   machine is not tagged.
 - **Users are named as in Headscale.** An alias containing `@` is a user:
-  `alice@example.com` matches a user with that name, and `alice@` matches
+  `alice@example.com` matches a user with that name, and `alice@local`,
+  or `alice@` for short (see `0024-local-users.md`), matches
   the user `alice`. A name that fits no user, or more than one, matches no
   devices. An e-mail address is looked at only when no user has the alias
   as their name, and only an address an identity provider gave: one an

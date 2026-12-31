@@ -6,12 +6,12 @@
 //! the Headscale authors). What a failure says follows Tailscale's hosted
 //! control plane, as recorded in the captures under `testdata/tailscale/`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
-use rustscale_types::{FilterRule, PortRange};
+use rustscale_types::{FilterRule, PortRange, ProviderIdentity, without_local};
 
 use crate::compile::{PolicyNode, PolicyUser, Tailnet};
 use crate::ipset::IpSet;
@@ -382,12 +382,36 @@ impl Policy {
             written.add_net(*net);
         }
 
+        // `alice@` and `alice@local` are one user, not two. An address
+        // is a user at a provider, and with `@local` after it a local one
+        // from before names were limited: two users. An identity written
+        // out (`https://idp.example#subject`) is a provider's user,
+        // whatever the subject ends in.
+        let is_identity = ProviderIdentity::is_written_out;
+        // No provider's address in `@LOCAL` counts either, as in
+        // `User::vouched_email`.
+        let in_local = |name: &str| {
+            (name.rsplit_once('@'))
+                .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(ProviderIdentity::LOCAL))
+        };
+        let users: BTreeMap<String, bool> = names
+            .into_iter()
+            .map(|name| match without_local(&name) {
+                Some(bare) if !bare.contains('@') => (bare.to_owned(), true),
+                Some(_) => (name, true),
+                None => {
+                    let local = !name.contains('@') && !is_identity(&name);
+                    (name, local)
+                }
+            })
+            .collect();
         let users: Vec<PolicyUser> = (1..)
-            .zip(names)
-            .map(|(id, name)| PolicyUser {
+            .zip(users)
+            .map(|(id, (name, local))| PolicyUser {
                 id,
-                email: name.contains('@').then(|| name.clone()),
+                email: (!local && !is_identity(&name) && !in_local(&name)).then(|| name.clone()),
                 name,
+                local,
                 // Users the policy only names hold no role.
                 role: rustscale_types::Role::Member,
             })
@@ -458,6 +482,7 @@ mod tests {
         PolicyUser {
             id,
             name: name.to_owned(),
+            local: true,
             email: None,
             role: rustscale_types::Role::Member,
         }

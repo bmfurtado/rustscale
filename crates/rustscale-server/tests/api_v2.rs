@@ -153,7 +153,7 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     );
     let version = device["clientVersion"].as_str().unwrap();
     assert!(!version.is_empty(), "{device}");
-    assert_eq!(named(&devices, "laptop")["user"], "alice");
+    assert_eq!(named(&devices, "laptop")["user"], "alice@local");
     assert_eq!(named(&devices, "laptop")["tags"], Value::Null);
     assert_eq!(&api.ok(&["device", &device_id]).unwrap(), device);
 
@@ -483,7 +483,7 @@ fn a_person_calls_the_api_with_their_own_access_token() {
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     join(&server, &laptop, key["key"].as_str().unwrap());
     let devices = api.ok(&["devices"]).unwrap();
-    assert_eq!(named(&devices, "laptop")["user"], "alice");
+    assert_eq!(named(&devices, "laptop")["user"], "alice@local");
 
     let own = api.ok(&["own-keys"]).unwrap();
     let kinds: Vec<_> = own.as_array().unwrap().iter().collect();

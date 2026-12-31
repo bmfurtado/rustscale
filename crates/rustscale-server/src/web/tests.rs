@@ -437,7 +437,7 @@ async fn a_link_from_the_admin_socket_signs_in_once() {
         let shown = site.get(&path, "").await;
         assert_eq!(shown.status, StatusCode::OK);
         assert!(
-            shown.body.contains("<strong>erin</strong>"),
+            shown.body.contains("<strong>erin@local</strong>"),
             "{}",
             shown.body
         );
@@ -450,7 +450,7 @@ async fn a_link_from_the_admin_socket_signs_in_once() {
     let info = site.session_info(&done.cookie()).await;
     assert_eq!(
         (info.user.login.as_str(), info.user.role),
-        ("erin", Role::NetworkAdmin)
+        ("erin@local", Role::NetworkAdmin)
     );
 
     // Spent: neither the page nor the button works again.

@@ -42,9 +42,7 @@ pub struct User {
     /// created here they are `local` and the user's id.
     pub provider: rustscale_types::ProviderIdentity,
     /// What the user is known by to peers, in the policy and in the
-    /// commands that name a user. Two users share one only when a local
-    /// user is named as a provider user's identity is written out; such
-    /// a login is refused where it would decide who gets authority.
+    /// commands that name a user.
     pub login: String,
     pub role: Role,
 }
@@ -678,7 +676,10 @@ async fn list_users(
     let users = state.tailnet.plugins().store.list_users().await?;
     let wanted = |u: &rustscale_types::User| {
         filter.id.is_none_or(|id| u.id.0 == id)
-            && filter.name.as_ref().is_none_or(|name| &u.name == name)
+            && filter
+                .name
+                .as_ref()
+                .is_none_or(|name| &u.name == name || u.is_local_user_named(name))
             && filter
                 .email
                 .as_ref()
@@ -692,17 +693,42 @@ async fn list_users(
     Ok(Json(views.collect()))
 }
 
-/// The user known by `login`: a local user's name, or what a user from
-/// an identity provider is listed under. Never the name such a user
-/// chose at the provider, which must not decide who is given a role or
-/// whose rights a key carries.
+/// Whether `user`, one of `everyone`, is listed under `login`, which for
+/// a local user may be given without its `@local`.
+fn is_known_by(
+    user: &rustscale_types::User,
+    everyone: &[rustscale_types::User],
+    login: &str,
+) -> bool {
+    user.login_name(everyone) == login || user.is_local_user_named(login)
+}
+
+/// The user known by `login`: what they are listed under, which for a
+/// local user may be given without its `@local`. Never the name a user
+/// from an identity provider chose there, which must not decide who is
+/// given a role or whose rights a key carries.
 async fn user_by_login(state: &AppState, login: &str) -> Result<rustscale_types::User, ApiError> {
     let users = state.tailnet.plugins().store.list_users().await?;
-    let mut known = users.iter().filter(|user| user.login_name(&users) == login);
+    only_user(
+        users.iter().filter(|user| is_known_by(user, &users, login)),
+        login,
+    )?
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no user is known as {login:?}; see the LOGIN column of `users list`"),
+        )
+    })
+}
+
+/// The one user in `known`, those `login` fits, if there is any.
+fn only_user<'a>(
+    mut known: impl Iterator<Item = &'a rustscale_types::User>,
+    login: &str,
+) -> Result<Option<rustscale_types::User>, ApiError> {
     match (known.next(), known.next()) {
-        (Some(user), None) => Ok(user.clone()),
-        // A local user can be named exactly as a provider user's
-        // identity is written out. A login that fits two users names
+        // A local user from before names were limited can be called
+        // what another one is known by. A login that fits two users names
         // neither, as in the policy: authority is not handed to whoever
         // happens to be listed first.
         (Some(_), Some(_)) => Err(ApiError(
@@ -711,10 +737,7 @@ async fn user_by_login(state: &AppState, login: &str) -> Result<rustscale_types:
                 "several users are known as {login:?}; rename the local one with `users rename`"
             ),
         )),
-        (None, _) => Err(ApiError(
-            StatusCode::NOT_FOUND,
-            format!("no user is known as {login:?}; see the LOGIN column of `users list`"),
-        )),
+        (user, _) => Ok(user.cloned()),
     }
 }
 
@@ -794,17 +817,14 @@ fn key_view(
 /// here count: a name that came from an identity provider was chosen by
 /// its user, and must not decide who is handed a key or a node.
 async fn local_user(state: &AppState, name: &str) -> Result<rustscale_types::User, ApiError> {
-    let store = &state.tailnet.plugins().store;
-    store
-        .user_by_name(name)
-        .await?
-        .filter(|user| user.provider.is_local())
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::NOT_FOUND,
-                format!("no local user named {name:?}; create one with `users create`"),
-            )
-        })
+    let users = state.tailnet.plugins().store.list_users().await?;
+    let named = users.iter().filter(|user| user.is_local_user_named(name));
+    only_user(named, name)?.ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no local user named {name:?}; create one with `users create`"),
+        )
+    })
 }
 
 async fn create_key(
@@ -996,13 +1016,14 @@ async fn create_personal_token(
     Json(req): Json<CreatePersonalToken>,
 ) -> ApiResult<PersonalToken> {
     let user = user_by_login(&state, &req.user).await?;
+    let login = state.tailnet.login_name(&user).await.map_err(core_error)?;
     let store = &state.tailnet.plugins().store;
     let now = SystemTime::now();
     let (token, record) =
         crate::api::auth::create_personal_token(&**store, &user, req.description, req.days, now)
             .await?;
     tracing::info!(token = %record.prefix, user = user.id.0, "API access token created by an administrator");
-    Ok(Json(personal_token_view(record, req.user, Some(token))))
+    Ok(Json(personal_token_view(record, login, Some(token))))
 }
 
 async fn list_personal_tokens(State(state): State<AppState>) -> ApiResult<Vec<PersonalToken>> {
@@ -1120,6 +1141,19 @@ async fn list_nodes(
 ) -> ApiResult<Vec<Node>> {
     let name_of = user_names(&state).await?;
     let nodes = state.tailnet.plugins().store.list_nodes().await?;
+    // The users the filter fits.
+    let owners: Option<BTreeSet<_>> = match &filter.user {
+        Some(login) => {
+            let users = state.tailnet.plugins().store.list_users().await?;
+            Some(
+                (users.iter())
+                    .filter(|user| is_known_by(user, &users, login))
+                    .map(|user| user.id)
+                    .collect(),
+            )
+        }
+        None => None,
+    };
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
     let without_ipv4 = state
         .tailnet
@@ -1129,11 +1163,13 @@ async fn list_nodes(
     Ok(Json(
         nodes
             .into_iter()
+            .filter(|n| {
+                (owners.as_ref()).is_none_or(|owners| n.user.is_some_and(|id| owners.contains(&id)))
+            })
             .map(|n| {
                 let user = name_of(n.user);
                 node_view(&state, &serving, &without_ipv4, n, user)
             })
-            .filter(|n| filter.user.is_none() || n.user == filter.user)
             .filter(|n| {
                 filter
                     .approved

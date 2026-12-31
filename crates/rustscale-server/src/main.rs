@@ -148,12 +148,14 @@ enum SshChecksCommand {
 #[derive(Debug, Subcommand)]
 enum UsersCommand {
     Create {
+        /// Letters, digits, `-`, `_` and `.`. The user is known to others
+        /// as `<name>@local`.
         name: String,
         /// How the user is shown to people, in place of the name.
         #[arg(short, long)]
         display_name: Option<String>,
         /// The user's address, for people to read. A policy names a user
-        /// created here by name, not by this.
+        /// created here as `<name>@local`, not by this.
         #[arg(short, long)]
         email: Option<String>,
         /// Where clients fetch the user's picture.
@@ -174,7 +176,8 @@ enum UsersCommand {
     /// set, a user of the identity provider gets their role from their
     /// groups again at their next login.
     SetRole {
-        /// The user, as the LOGIN column of `users list` shows them.
+        /// The user, as the LOGIN column of `users list` shows them. The
+        /// `@local` may be left out.
         user: String,
         role: String,
     },
@@ -217,7 +220,11 @@ impl WhichUser {
             .into_iter()
             .filter(|u| match (&self.identifier, &self.name) {
                 (Some(id), _) => u.id == *id,
-                (None, name) => Some(&u.name) == name.as_ref(),
+                (None, name) => name.as_deref().is_some_and(|name| {
+                    u.name == name
+                        || u.provider.is_local()
+                            && rustscale_types::without_local(name) == Some(u.name.as_str())
+                }),
             });
         match (found.next(), found.next(), self.identifier, self.name) {
             (Some(user), None, ..) => Ok(user),

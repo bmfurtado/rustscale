@@ -112,7 +112,7 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
     assert!(sessions().is_empty());
 
     let role = ("CONSOLE_ROLE", "Network admin");
-    require!(drive(&server, "console.mjs", "erin", &first, role));
+    require!(drive(&server, "console.mjs", "erin@local", &first, role));
     // The browser signed out: the server holds no session of erin's, so
     // the click reached it and was let through.
     assert!(sessions().is_empty(), "{:?}", sessions());
@@ -162,12 +162,12 @@ fn an_administrator_manages_machines_in_a_browser() {
     // Someone who may only look is offered nothing that changes.
     let look = ("CONSOLE_STEP", "look");
     let ann = link(&server, "ann");
-    require!(drive(&server, "machines.mjs", "ann", &ann, look));
+    require!(drive(&server, "machines.mjs", "ann@local", &ann, look));
     assert_eq!(newcomer.backend_state().unwrap(), "NeedsMachineAuth");
 
     let manage = ("CONSOLE_STEP", "manage");
     let erin = link(&server, "erin");
-    require!(drive(&server, "machines.mjs", "erin", &erin, manage));
+    require!(drive(&server, "machines.mjs", "erin@local", &erin, manage));
     newcomer
         .wait_running(Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
@@ -194,7 +194,7 @@ fn an_administrator_manages_machines_in_a_browser() {
 
     let remove = ("CONSOLE_STEP", "remove");
     let erin = link(&server, "erin");
-    require!(drive(&server, "machines.mjs", "erin", &erin, remove));
+    require!(drive(&server, "machines.mjs", "erin@local", &erin, remove));
     newcomer
         .wait_for_peer_names(&[], Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
@@ -208,7 +208,7 @@ fn an_administrator_manages_machines_in_a_browser() {
     newcomer.set(&["--auto-update"]).unwrap();
     let cut_off = ("CONSOLE_STEP", "cut-off");
     let erin = link(&server, "erin");
-    require!(drive(&server, "machines.mjs", "erin", &erin, cut_off));
+    require!(drive(&server, "machines.mjs", "erin@local", &erin, cut_off));
     let log = newcomer.container().logs();
     assert!(log.contains("c2n: POST /update"), "{log}");
     newcomer
@@ -218,7 +218,7 @@ fn an_administrator_manages_machines_in_a_browser() {
 
     let expire = ("CONSOLE_STEP", "expire");
     let erin = link(&server, "erin");
-    require!(drive(&server, "machines.mjs", "erin", &erin, expire));
+    require!(drive(&server, "machines.mjs", "erin@local", &erin, expire));
     newcomer
         .wait_for_state("NeedsLogin", Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
