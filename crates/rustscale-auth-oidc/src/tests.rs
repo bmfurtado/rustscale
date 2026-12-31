@@ -269,6 +269,7 @@ async fn userinfo(State(idp): State<Idp>, headers: HeaderMap) -> (StatusCode, Js
 async fn a_registration_has_one_login_in_progress_however_often_it_starts() {
     let idp = Idp::start().await;
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
+    rustscale_plugin_api::testing::auth::a_registration_has_one_login_in_progress(&oidc).await;
     let first = oidc
         .begin(&ctx(), &registration(1), LoginPurpose::Join)
         .await

@@ -18,6 +18,7 @@ mod login;
 pub mod metrics;
 pub mod tailcfg;
 pub mod tls;
+mod web;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +53,10 @@ pub struct AppState {
     /// What devices may do while no policy is set.
     pub default_policy: config::DefaultPolicy,
     logins: Arc<login::Confirmations>,
+    /// Sign-ins to the admin console that are under way.
+    console: Arc<web::SignIns>,
+    /// Whether the admin console and its sign-in are served.
+    web: bool,
     /// The relay this server runs itself, if any.
     #[cfg(feature = "derp-server")]
     relay: Option<Arc<rustscale_derp_server::Relay>>,
@@ -76,6 +81,8 @@ impl AppState {
             api_enabled: true,
             default_policy: config::DefaultPolicy::default(),
             logins: Arc::default(),
+            console: Arc::default(),
+            web: true,
             #[cfg(feature = "derp-server")]
             relay: None,
         }
@@ -88,6 +95,12 @@ impl AppState {
         self
     }
 
+    /// Serve the admin console and its sign-in, or do not.
+    pub fn with_web(mut self, enabled: bool) -> Self {
+        self.web = enabled;
+        self
+    }
+
     /// The state of a server run from `config`: [`build_tailnet`], with
     /// the store's calls timed in the state's metrics.
     pub async fn build(config: &Config, control_key: Arc<ControlKey>) -> anyhow::Result<Self> {
@@ -96,7 +109,7 @@ impl AppState {
         let mut state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
         state.api_enabled = config.api.enabled;
         state.default_policy = config.policy.default;
-        Ok(state)
+        Ok(state.with_web(config.web.enabled))
     }
 }
 
@@ -261,6 +274,8 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
                 zone: certificates.zone(&config.dns.base_domain).to_owned(),
                 propagation_timeout: certificates.propagation_timeout,
             }),
+        web_session_lifetime: config.web.session_lifetime,
+        web_session_idle_timeout: config.web.session_idle_timeout,
     };
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
@@ -538,6 +553,10 @@ pub fn router(state: AppState) -> Router {
     };
     #[cfg(feature = "derp-server")]
     let router = router.merge(derp::routes());
+    let router = match state.web {
+        true => router.merge(web::routes()),
+        false => router.merge(login::device_approval_routes()),
+    };
     router
         .fallback(unknown_endpoint)
         .layer(axum::middleware::from_fn_with_state(
@@ -2014,7 +2033,12 @@ mod tests {
     /// page is there either way.
     #[tokio::test]
     async fn the_page_clients_link_to_says_how_to_approve_a_device() {
-        for state in [state_with_device_approval().await, state().await] {
+        // Nor does it matter whether the admin console has that address.
+        for state in [
+            state_with_device_approval().await,
+            state().await,
+            state().await.with_web(false),
+        ] {
             let req = Request::builder().uri("/admin").body(Body::empty());
             let res = router(state).oneshot(req.unwrap()).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK);

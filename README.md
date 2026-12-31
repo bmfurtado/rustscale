@@ -108,6 +108,14 @@ know which is out of date, the server reads Tailscale's public list of
 its newest clients; `check_client_versions = false` under `[auto_update]`
 turns that off.
 
+Administrators sign in to the admin console at `<server_url>/admin`,
+through the identity provider of `[oidc]`: every role but `member` may.
+Without a provider, `rustscale web login --user LOGIN` prints a link
+that signs a browser in once, and `rustscale web sessions list` and
+`revoke` show and end sessions. The console's pages are not built yet;
+[`docs/decisions/0023-admin-console.md`](docs/decisions/0023-admin-console.md)
+says what they will be.
+
 With `metrics_listen_addr` set, the server serves Prometheus metrics at
 `/metrics` on that address; [`docs/metrics.md`](docs/metrics.md) lists
 them.

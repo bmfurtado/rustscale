@@ -7,8 +7,8 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, PluginResult, SshCheckProof, Store,
-    Transaction, async_trait,
+    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, PluginResult, SshCheckProof,
+    Store, Transaction, WebSession, WebSessionId, async_trait,
 };
 use rustscale_types::{
     ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient, OAuthClientId,
@@ -172,6 +172,12 @@ timed_store! {
     put_ssh_check_proof(proof: SshCheckProof) -> ();
     ssh_check_proofs(source: NodeId) -> Vec<SshCheckProof>;
     delete_ssh_check_proofs_before(at: SystemTime) -> u64;
+    create_web_session(session: NewWebSession) -> WebSession;
+    web_session_by_token_hash(token_hash: &[u8; 32]) -> Option<WebSession>;
+    list_web_sessions() -> Vec<WebSession>;
+    touch_web_session(id: WebSessionId, at: SystemTime) -> bool;
+    delete_web_session(id: WebSessionId) -> bool;
+    delete_web_sessions_expiring_by(at: SystemTime) -> u64;
     policy() -> Option<String>;
     set_policy(text: Option<&str>) -> ();
     policy_version() -> u64;
@@ -256,6 +262,7 @@ mod tests {
         suite::auth_key_lifecycle(&*store().0).await;
         suite::auth_keys_are_expired_and_deleted(&*store().0).await;
         suite::ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes(&*store().0).await;
+        suite::web_sessions_are_found_by_token_and_go_with_their_user(&*store().0).await;
         suite::auth_key_can_be_marked_used_only_once(&*store().0).await;
         suite::transaction_commits_everything_together(store().0).await;
         suite::dropped_transaction_changes_nothing(&*store().0).await;

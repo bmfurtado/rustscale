@@ -1426,10 +1426,27 @@ tests = [
 ]
 
 [[feature]]
+id = "ext.web-ui.sign-in"
+area = "web-ui"
+source = "rustscale"
+description = "Sign-in to the admin console through the identity provider or a one-time link, for every role but member, with sessions that follow the user's role"
+status = "implemented"
+tests = [
+    "rustscale-server::an_administrator_signs_in_to_the_console_through_the_provider",
+    "rustscale-server::an_administrator_signs_in_at_the_provider_and_gets_a_session",
+    "rustscale-server::a_member_and_a_stranger_get_no_session",
+    "rustscale-server::a_request_that_changes_something_must_come_from_the_console",
+    "rustscale-server::a_link_from_the_admin_socket_signs_in_once",
+    "rustscale-core::a_console_sign_in_admits_administrators_and_leaves_no_trace_of_strangers",
+    "rustscale-core::a_console_session_ends_with_its_time_its_use_and_its_users_role",
+    "rustscale-store-sqlite::web_sessions_are_found_by_token_and_go_with_their_user",
+]
+
+[[feature]]
 id = "ext.web-ui"
 area = "web-ui"
 source = "rustscale"
-description = "Web admin UI"
+description = "Web admin UI: machines, users, keys, access controls, DNS and settings pages"
 status = "planned"
 
 [[feature]]

@@ -78,7 +78,8 @@ The client shows "Machine is not yet approved by tailnet admin" and
 prints a link to `<server_url>/admin`. That page says which command
 approves a device. It is there whether the setting is on or off,
 because `nodes unapprove` works either way, and it says nothing about
-any device.
+any device. The admin console has the same address (note 0023) and says
+it there too.
 
 ### Taking approval back
 

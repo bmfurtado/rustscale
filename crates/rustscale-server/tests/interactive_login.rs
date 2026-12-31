@@ -798,3 +798,111 @@ fn oidc_login_looks_the_same_to_a_client_as_on_headscale() {
     assert_eq!(our_users[0]["name"], their_users[0]["name"]);
     assert_eq!(our_users[0]["display_name"], their_users[0]["display_name"]);
 }
+
+/// The admin console's sign-in against a real provider: an administrator
+/// by the provider's groups gets a session without owning a device, a
+/// member gets none, and the command line ends a session and signs a
+/// local user in.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_administrator_signs_in_to_the_console_through_the_provider() {
+    require_docker!();
+    let oidc = format!(
+        "scope = [\"openid\", \"profile\", \"email\", \"groups\"]\n\
+         role_groups = {{ admin = [\"{}\"] }}",
+        Dex::ALICE_GROUP
+    );
+    let s = setup("", &oidc);
+    let base = s.server.login_server();
+    let context = || format!("Server log:\n{}", s.server.logs());
+    let session = |browser: &Browser| {
+        let page = browser.get(&format!("{base}/admin/api/session")).unwrap();
+        let body = serde_json::from_str::<serde_json::Value>(&page.body);
+        (page.status, body.unwrap_or_default())
+    };
+
+    // Nobody is signed in, and nobody is a user yet.
+    let alice = browser();
+    assert_eq!(session(&alice).0, 401);
+    assert!(s.server.users().unwrap().is_empty());
+
+    // Alice is in the group that makes an admin. Signing in takes her
+    // to the console and makes her a user, though she owns no device.
+    let page = s.sign_in(&alice, &format!("{base}/admin/login"), "alice@example.com");
+    assert_eq!(page.status, 200, "{}\n{}", page.body, context());
+    assert_eq!(page.url, format!("{base}/admin"));
+    let (status, who) = session(&alice);
+    assert_eq!(status, 200, "{who}\n{}", context());
+    assert_eq!(who["user"]["login"], "alice@example.com");
+    assert_eq!(who["user"]["role"], "admin");
+    let users = s.server.users().unwrap();
+    assert_eq!(users.len(), 1, "{users:?}");
+    assert_eq!(users[0]["role"], "admin");
+    assert!(s.server.nodes().unwrap().is_empty());
+
+    // Bob is in no such group: no console, and no user either.
+    let bob = browser();
+    let page = s.sign_in(&bob, &format!("{base}/admin/login"), "bob@example.com");
+    assert_eq!(page.status, 403, "{}", page.body);
+    assert!(page.body.contains("bob@example.com"), "{}", page.body);
+    assert!(page.body.contains("for administrators"), "{}", page.body);
+    assert_eq!(session(&bob).0, 401);
+    assert_eq!(s.server.users().unwrap().len(), 1);
+
+    // A request that changes something needs the console's token.
+    let logout = format!("{base}/admin/logout");
+    let refused = alice.post_with_headers(&logout, &[]).unwrap();
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert_eq!(session(&alice).0, 200);
+
+    // The command line shows her session and ends it.
+    let sessions = s.server.admin(&["web", "sessions", "list"]).unwrap();
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0]["user"], "alice@example.com");
+    let id = sessions[0]["id"].to_string();
+    s.server.admin(&["web", "sessions", "revoke", &id]).unwrap();
+    assert_eq!(session(&alice).0, 401);
+
+    // A local user has nowhere to sign in. A member among them gets no
+    // link; with a role, the link signs a browser in, once.
+    s.server.create_user("ops").unwrap();
+    let no_link = s.server.admin(&["web", "login", "--user", "ops"]);
+    let why = no_link.unwrap_err().to_string();
+    assert!(why.contains("is a member"), "{why}");
+    s.server
+        .admin(&["users", "set-role", "ops", "auditor"])
+        .unwrap();
+    let link = s.server.admin(&["web", "login", "--user", "ops"]).unwrap();
+    let url = link["url"].as_str().unwrap();
+    assert!(
+        url.starts_with(&format!("{base}/admin/login/link/")),
+        "{url}"
+    );
+    let ops = browser();
+    let shown = ops.get(url).unwrap();
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert!(shown.body.contains("ops@local"), "{}", shown.body);
+    assert_eq!(session(&ops).0, 401);
+    let done = ops.post_form(url, &[]).unwrap();
+    assert_eq!(
+        (done.status, done.url.as_str()),
+        (200, &*format!("{base}/admin"))
+    );
+    let (status, who) = session(&ops);
+    assert_eq!(status, 200, "{who}");
+    assert_eq!(
+        (&who["user"]["login"], &who["user"]["role"]),
+        (&"ops@local".into(), &"auditor".into())
+    );
+    let spent = browser().post_form(url, &[]).unwrap();
+    assert_eq!(spent.status, 404, "{}", spent.body);
+
+    // Signing out with the console's token ends the session.
+    let csrf = who["csrf"].as_str().unwrap();
+    let out = ops
+        .post_with_headers(&logout, &[("x-rustscale-csrf", csrf)])
+        .unwrap();
+    assert_eq!(out.status, 204, "{}", out.body);
+    assert_eq!(session(&ops).0, 401);
+}
