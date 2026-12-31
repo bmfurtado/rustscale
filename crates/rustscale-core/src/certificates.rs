@@ -7,7 +7,7 @@
 //! it asks the control server to publish that record. See
 //! `docs/decisions/0018-node-certificates.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -154,6 +154,10 @@ struct State {
     /// published and to show up, so that repeated requests cannot pile
     /// up provider calls and DNS lookups.
     waiting: HashMap<NodeId, usize>,
+    /// Names at which the provider failed to remove a value of this
+    /// server's. The value is still in the zone, where it makes its
+    /// node's name exist; it must not be taken for someone else's.
+    left: HashSet<String>,
     /// Set at shutdown. Clients' connections outlive the listener, so
     /// requests still come in.
     closed: bool,
@@ -309,7 +313,10 @@ impl Tailnet {
         let _waiting = Waiting::new(challenges, node.id)?;
         // A value of this server's own below the name makes the name
         // exist, which then says nothing about anyone else.
-        let ours = challenges.state().values.keys().any(|k| k.0 == key.0);
+        let ours = {
+            let state = challenges.state();
+            state.left.contains(&key.0) || state.values.keys().any(|k| k.0 == key.0)
+        };
         self.refuse_name_in_use(&domain, ours).await?;
         let adding = tokio::spawn({
             let tailnet = self.clone();
@@ -517,7 +524,11 @@ impl Tailnet {
             .await
             .unwrap_or_else(|_| Err(PluginError::Invalid("timed out".into())));
         if let Err(e) = removed {
-            tracing::warn!(name = %record.name, error = %e, "removing a certificate challenge");
+            tracing::warn!(name = %record.name, error = %e,
+                "a certificate challenge could not be removed and stays in the DNS zone; \
+                 it is of no use to anyone and can be deleted there");
+            let mut state = self.inner.challenges.state();
+            state.left.insert(record.name.clone());
         }
     }
 
@@ -577,6 +588,8 @@ mod tests {
         records: Mutex<Vec<TxtRecord>>,
         changes: Mutex<Vec<String>>,
         failing: AtomicBool,
+        /// Refuses to remove records.
+        keeping: AtomicBool,
         /// Takes ten seconds over every record it adds.
         slow: AtomicBool,
     }
@@ -620,6 +633,9 @@ mod tests {
         }
 
         async fn remove_txt(&self, _: &Ctx, record: &TxtRecord) -> PluginResult<()> {
+            if self.keeping.load(Ordering::Relaxed) {
+                return Err(PluginError::Invalid("ns1.example.com is down".into()));
+            }
             self.changes
                 .lock()
                 .unwrap()
@@ -983,6 +999,18 @@ mod tests {
         );
         public.1.lock().unwrap().clear();
 
+        // A value the provider would not take back stays in the zone.
+        // It is still this server's, and the node is not locked out.
+        zone.keeping.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        assert_eq!(zone.values_at(&own), [value('a'), value('b')]);
+        publish(&net, 1, &own, &value('d')).await.unwrap();
+        zone.keeping.store(false, Ordering::Relaxed);
+        zone.records.lock().unwrap().clear();
+        join(&net, 2, "phone").await;
+        let own = challenge("phone");
+        publish(&net, 2, &own, &value('e')).await.unwrap();
+
         // A record nobody here knows of, such as one a killed server
         // left behind, is somebody else's.
         tokio::time::sleep(Duration::from_secs(30 * 60)).await;
@@ -993,7 +1021,7 @@ mod tests {
             value: value('z'),
             ttl: Duration::from_secs(60),
         });
-        let refused = publish(&net, 1, &own, &value('c')).await;
+        let refused = publish(&net, 2, &own, &value('f')).await;
         assert!(
             matches!(refused, Err(ChallengeError::NameInUse)),
             "{refused:?}"

@@ -309,10 +309,12 @@ What to expect:
   itself a device of this tailnet, whose own resolver answers for the
   base domain.
 - A record is removed ten minutes after a node last asked for it, and
-  when the server stops. Should the server be killed, a few
+  when the server stops. Should the server be killed, or the
+  nameserver refuse the removal (the log says so), a few
   `_acme-challenge` TXT records stay in the zone. Delete them: they
   are of no use to anyone, and a node whose name holds one that this
-  server did not publish is taken for a name in use and refused.
+  server does not know of, as after a restart, is taken for a name in
+  use and refused.
 
 The decisions behind this are in
 [`decisions/0018-node-certificates.md`](decisions/0018-node-certificates.md).

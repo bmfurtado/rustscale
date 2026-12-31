@@ -106,7 +106,8 @@ against a real DNS server and Let's Encrypt's test CA.
    name that holds records hides whether there are names below it.
    What this cannot see: a host created below a node's name while the
    server holds a record of its own there, which is at most ten minutes
-   after the node last asked, and a name put to use after its node got
+   after the node last asked, or until a restart if the provider failed
+   to take the record back, and a name put to use after its node got
    a certificate. The base domain is to be kept for the tailnet alone.
 5. The `https` attribute in a policy's `nodeAttrs` is accepted again. It
    decides nothing: a node is given the `https` capability by the rules
