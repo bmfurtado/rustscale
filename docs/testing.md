@@ -70,7 +70,9 @@ maps comparable by replacing what differs between any two tailnets
 Every difference left has to be listed in the test's `KNOWN` with its
 reason, an issue or a decision note; an unlisted difference fails the
 test, and so does a listed one that no longer shows, so the list only
-shrinks. A change to what clients are sent that Headscale does not make
+shrinks. The one difference that list cannot express, the `@local` in a
+local user's login name, is taken off those fields alone and has to be
+there. A change to what clients are sent that Headscale does not make
 shows up here first. It is also the check on how maps are sent: an open
 stream is only sent what changed, so the map a client holds at each step
 is the first map with every change applied, and has to come out the same

@@ -309,6 +309,7 @@ mod tests {
         PolicyUser {
             id,
             name: name.to_owned(),
+            local: true,
             email: None,
             role: rustscale_types::Role::Member,
         }

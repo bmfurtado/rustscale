@@ -31,9 +31,10 @@ pub struct OAuthClientId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: UserId,
-    /// Login name, e.g. `alice` or `alice@example.com`. Unique among
+    /// The user's name at their provider, e.g. `alice`. Unique among
     /// local users; users from an identity provider may share a name and
-    /// are told apart by `provider`.
+    /// are told apart by `provider`. What others know the user by is
+    /// [`login_name`](Self::login_name).
     pub name: String,
     /// The provider the user comes from and who they are there: an
     /// identity provider they log in at, or [`ProviderIdentity::LOCAL`]
@@ -174,12 +175,21 @@ impl User {
 
     /// The email that says who the user is: one their provider gave. An
     /// address an administrator noted on a local user is for people to
-    /// read, and names nobody.
+    /// read, and names nobody. Neither does one in `@local` from an
+    /// identity provider: it would read as a local user's login name.
     pub fn vouched_email(&self) -> Option<&str> {
-        match self.provider.is_local() {
-            true => None,
-            false => self.email.as_deref(),
-        }
+        let email = self.email.as_deref()?;
+        let claims_local = email
+            .rsplit_once('@')
+            .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(ProviderIdentity::LOCAL));
+        (!self.provider.is_local() && !claims_local).then_some(email)
+    }
+
+    /// Whether `name` is this user, a local one: their name with or
+    /// without the `@local` of their login name.
+    pub fn is_local_user_named(&self, name: &str) -> bool {
+        self.provider.is_local()
+            && (self.name == name || without_local(name) == Some(self.name.as_str()))
     }
 
     /// Whether an administrator sets the user's name, email and picture.
@@ -193,14 +203,15 @@ impl User {
     /// and in listings, which decide things on it, so no two users share
     /// one.
     ///
-    /// A local user is known by their name. A user from an identity
+    /// A local user is known as `<name>@local`. A user from an identity
     /// provider is known by the email the provider gave, unless that is a
-    /// local user's name or another user's email too; then, and without
+    /// local user's name, which a policy may give without the `@local`,
+    /// or another user's email too; then, and without
     /// an email, by their identity at the provider written out. Never by
     /// [`name`](Self::name), which they chose at the provider.
     pub fn login_name(&self, everyone: &[User]) -> Cow<'_, str> {
         if self.provider.is_local() {
-            return Cow::Borrowed(&self.name);
+            return Cow::Owned(format!("{}@{}", self.name, ProviderIdentity::LOCAL));
         }
         let taken = |email: &str| {
             everyone.iter().any(|other| {
@@ -216,6 +227,17 @@ impl User {
             _ => Cow::Owned(self.provider.to_string()),
         }
     }
+}
+
+/// `name` as a local user's login name: what comes before its `@local`,
+/// if that is how it ends. Not for an identity at a provider, whose
+/// subject may end in anything.
+pub fn without_local(name: &str) -> Option<&str> {
+    if ProviderIdentity::is_written_out(name) {
+        return None;
+    }
+    name.strip_suffix(ProviderIdentity::LOCAL)?
+        .strip_suffix('@')
 }
 
 /// Who a user is at their provider: the provider (for OIDC, the issuer
@@ -235,6 +257,13 @@ impl ProviderIdentity {
     /// The issuer of the users an administrator created. No identity
     /// provider can have it: theirs are URLs.
     pub const LOCAL: &str = "local";
+
+    /// Whether `name` reads as an identity written out, `issuer#subject`,
+    /// as one at an identity provider is, whose issuer is a URL. No local
+    /// user is known by such a name.
+    pub fn is_written_out(name: &str) -> bool {
+        (name.split_once('#')).is_some_and(|(issuer, _)| issuer.contains("://"))
+    }
 
     /// The identity of the local user with this number.
     pub fn local(id: UserId) -> Self {
@@ -519,7 +548,7 @@ mod identity_tests {
     #[test]
     fn the_login_name_is_the_email_else_the_identity_else_the_local_name() {
         let mut user = User::local(UserId(1), "alice");
-        assert_eq!(user.login_name(&[]), "alice");
+        assert_eq!(user.login_name(&[]), "alice@local");
         user.provider = ProviderIdentity::new("https://idp.example", "sub-1");
         assert_eq!(user.login_name(&[]), "https://idp.example#sub-1");
         user.email = Some("alice@example.com".into());
@@ -543,6 +572,45 @@ mod identity_tests {
     }
 
     #[test]
+    fn an_address_that_reads_as_a_local_login_name_names_nobody() {
+        let alice = User::local(UserId(1), "alice");
+        assert!(alice.is_local_user_named("alice"));
+        assert!(alice.is_local_user_named("alice@local"));
+        for name in [
+            "",
+            "@local",
+            "alice@",
+            "alice@LOCAL",
+            "alice@local@local",
+            "bob",
+        ] {
+            assert!(!alice.is_local_user_named(name), "{name}");
+        }
+        // Another subject at a provider is another user.
+        assert_eq!(without_local("https://idp.example#alice@local"), None);
+        for address in ["alice@local", "alice@LOCAL"] {
+            let posing = User {
+                provider: ProviderIdentity::new("https://idp.example", "sub-1"),
+                email: Some(address.into()),
+                ..User::local(UserId(2), "alice")
+            };
+            assert_eq!(posing.vouched_email(), None);
+            assert!(!posing.is_local_user_named("alice"));
+            assert_eq!(
+                posing.login_name(&[alice.clone(), posing.clone()]),
+                "https://idp.example#sub-1"
+            );
+        }
+        // A domain that only ends in the word is any other domain.
+        let bob = User {
+            provider: ProviderIdentity::new("https://idp.example", "sub-2"),
+            email: Some("bob@corp.local".into()),
+            ..User::local(UserId(3), "bob")
+        };
+        assert_eq!(bob.login_name(&[alice, bob.clone()]), "bob@corp.local");
+    }
+
+    #[test]
     fn no_two_users_share_a_login_name() {
         let provider = |id, sub: &str, email: &str| User {
             provider: ProviderIdentity::new("https://idp.example", sub),
@@ -563,7 +631,7 @@ mod identity_tests {
         assert_eq!(
             names,
             [
-                "alice@example.com",
+                "alice@example.com@local",
                 "https://idp.example#sub-2",
                 "https://idp.example#sub-3",
                 "https://idp.example#sub-4",
