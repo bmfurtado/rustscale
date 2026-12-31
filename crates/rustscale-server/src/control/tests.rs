@@ -2554,6 +2554,132 @@ async fn a_policy_change_reaches_open_map_streams() {
 }
 
 #[tokio::test]
+async fn relays_set_in_the_policy_reach_open_map_streams() {
+    let server = server_with(
+        r#"
+        [derp]
+        urls = []
+        [[derp.regions]]
+        id = 1
+        code = "one"
+        name = "Configured one"
+        [[derp.regions.nodes]]
+        name = "1a"
+        host_name = "one.example.com"
+        derp_port = 443
+        [[derp.regions]]
+        id = 2
+        code = "two"
+        name = "Configured two"
+        [[derp.regions.nodes]]
+        name = "2a"
+        host_name = "two.example.com"
+        derp_port = 443
+        "#,
+    )
+    .await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut client = server.connect(1).await;
+    client.register(1, "node-a", Some(&key)).await;
+    let mut stream = client.map_stream(1, "").await;
+    let regions = |map: &serde_json::Value| -> Vec<String> {
+        let regions = map["DERPMap"]["Regions"].as_object();
+        regions
+            .into_iter()
+            .flatten()
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let first = stream.next().await.unwrap();
+    assert_eq!(regions(&first), ["1", "2"]);
+
+    // The policy takes one configured region out and adds one of its
+    // own. The node on the open stream is sent the new map.
+    let tailnet = &server.state.tailnet;
+    tailnet
+        .set_policy(
+            r#"{"derpMap": {"Regions": {
+                "2": null,
+                "900": {"RegionID": 900, "RegionCode": "own", "RegionName": "From the policy",
+                        "Nodes": [{"Name": "900a", "RegionID": 900,
+                                   "HostName": "relay.example.com", "IPv4": "192.0.2.1",
+                                   "STUNPort": -1, "DERPPort": 8443}]},
+            }}}"#,
+        )
+        .await
+        .unwrap();
+    let update = stream
+        .until("the policy's relay", |m| {
+            m["DERPMap"]["Regions"]["900"].is_object()
+        })
+        .await;
+    assert_eq!(regions(&update), ["1", "900"]);
+    assert_eq!(
+        update["DERPMap"]["Regions"]["900"],
+        json!({
+            "RegionID": 900, "RegionCode": "own", "RegionName": "From the policy",
+            "Nodes": [{
+                "Name": "900a", "RegionID": 900, "HostName": "relay.example.com",
+                "IPv4": "192.0.2.1", "STUNPort": -1, "DERPPort": 8443,
+            }],
+        })
+    );
+
+    // A section Tailscale would refuse is refused, in its words, and
+    // the relays stay as they were.
+    let refused = tailnet
+        .set_policy(
+            r#"{"derpMap": {"Regions": {"1": {"RegionID": 1, "Nodes": [
+                {"Name": "1a", "RegionID": 1, "HostName": "mine.example.com"}]}}}}"#,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("invalid region ID 1; must be in range [900,999]"),
+        "{refused}"
+    );
+    assert_eq!(
+        regions(&json!({"DERPMap": derp_map_of(&server).await})),
+        ["1", "900"]
+    );
+
+    // Only the policy's relays: every configured region goes.
+    tailnet
+        .set_policy(
+            r#"{"derpMap": {"OmitDefaultRegions": true, "Regions": {
+                "901": {"RegionID": 901, "RegionCode": "only",
+                        "Nodes": [{"Name": "901a", "RegionID": 901,
+                                   "HostName": "only.example.com"}]},
+            }}}"#,
+        )
+        .await
+        .unwrap();
+    let update = stream
+        .until("only the policy's relay", |m| {
+            m["DERPMap"]["Regions"]["901"].is_object()
+        })
+        .await;
+    assert_eq!(regions(&update), ["901"]);
+
+    // Without the section the configured relays are back.
+    tailnet.set_policy(r#"{"acls": []}"#).await.unwrap();
+    let update = stream
+        .until("the configured relays", |m| {
+            m["DERPMap"]["Regions"]["2"].is_object()
+        })
+        .await;
+    assert_eq!(regions(&update), ["1", "2"]);
+}
+
+/// The relay map the server sends now, as clients read it.
+async fn derp_map_of(server: &Server) -> serde_json::Value {
+    let map = server.state.tailnet.derp_map().await.unwrap();
+    serde_json::to_value(super::derp_map(&map)).unwrap()
+}
+
+#[tokio::test]
 #[cfg(feature = "derp-url")]
 async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
     // A map in the form Tailscale serves, with ports left to their defaults.

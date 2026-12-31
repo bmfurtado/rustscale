@@ -911,6 +911,24 @@ tests = [
 ]
 
 [[feature]]
+id = "policy.derp-map"
+area = "policy"
+source = "headscale"
+description = "Relays added and removed by the policy (`derpMap`), without Tailscale's refusal of its own relays' addresses"
+status = "partial"
+tests = [
+    "rustscale-policy::relay_sections_are_accepted_and_refused_as_by_tailscale",
+    "rustscale-policy::relays_a_policy_sets_are_sent_as_by_tailscale",
+    "rustscale-server::clients_use_the_relays_the_policy_sets",
+    "rustscale-server::relays_set_in_the_policy_reach_open_map_streams",
+    "rustscale-core::the_policy_engine_has_the_last_word_on_the_relays_nodes_are_sent",
+    "rustscale-policy::a_policy_adds_removes_and_replaces_relay_regions",
+    "rustscale-policy::an_added_relay_is_read_with_tailscales_defaults",
+    "rustscale-policy::a_relay_section_tailscale_would_refuse_is_refused",
+    "rustscale-policy::a_relay_this_server_cannot_announce_is_refused",
+]
+
+[[feature]]
 id = "derp.urls"
 area = "derp"
 source = "headscale"

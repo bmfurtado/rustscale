@@ -34,7 +34,7 @@ cargo xtask import-captures <headscale>/hscontrol/policy/v2/testdata
 | --- | --- | --- |
 | `acl.jsonl.zst` | `acl_results/` | 231 policies using `acls`: 207 accepted, 24 rejected with an error message |
 | `grant.jsonl.zst` | `grant_results/` | 340 policies using `grants`, 94 of them with `via`: 291 accepted, 49 rejected with an error message |
-| `nodeattrs.jsonl.zst` | `nodeattrs_results/` | 101 policies: 66 using `nodeAttrs` or `randomizeClientPort` (62 accepted, 4 rejected) and 35 about the `derpMap` section, which the tests leave out |
+| `nodeattrs.jsonl.zst` | `nodeattrs_results/` | 101 policies: 66 using `nodeAttrs` or `randomizeClientPort` (62 accepted, 4 rejected) and 35 using `derpMap` (19 accepted, 16 rejected) |
 | `policytest.jsonl.zst` | `policytest_results/` | 72 policies with a `tests` section: 13 accepted, 59 refused over their tests |
 | `routes.jsonl.zst` | `routes_results/` | 153 policies on tailnets with subnet routers and exit nodes, most with `autoApprovers` |
 | `sshtest.jsonl.zst` | `sshtest_results/` | 53 policies with an `sshTests` section: 23 accepted, 18 refused over their tests, 12 refused as written |
@@ -71,3 +71,14 @@ leave the filter and peers out:
   Tailscale gives every device or derives from the tailnet's settings.
 - `devices.<name>.addresses`: the device's own addresses, which lack the
   IPv4 one under the `disable-ipv4` attribute.
+
+The `derpMap` captures, filed with the `nodeAttrs` ones, also record the
+relays each device was sent, for the five whose netmaps were captured:
+
+- `devices.<name>.relays.region_ids`: the ids of the relay regions sent.
+- `devices.<name>.relays.added`: the regions among them with an id from
+  900 to 999, the range a policy can add in, as Tailscale sent them.
+  Tailscale's own regions are left out: they are its servers and change
+  over time.
+- `devices.<name>.relays.home_params`: whether the map came with
+  `HomeParams`.
