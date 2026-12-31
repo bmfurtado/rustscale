@@ -483,6 +483,12 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         state.with_relay(relay)
     };
 
+    #[cfg(feature = "client-versions")]
+    if config.auto_update.check_client_versions {
+        let url = config.auto_update.client_versions_url.clone();
+        rustscale_server::client_versions::follow(state.tailnet.clone(), url)?;
+    }
+
     if state.tailnet.derp_map().await?.regions.is_empty() {
         if config.derp.urls.is_empty() {
             tracing::warn!(
@@ -1274,6 +1280,9 @@ async fn nodes(client: &admin::Client, output: Output, cmd: NodesCommand) -> any
                         },
                         match (n.client_version, n.client_updating) {
                             (Some(version), true) => format!("{version} (updating)"),
+                            (Some(version), false) if n.update_available => {
+                                format!("{version} (update available)")
+                            }
                             (Some(version), false) => version,
                             (None, true) => "(updating)".into(),
                             (None, false) => String::new(),

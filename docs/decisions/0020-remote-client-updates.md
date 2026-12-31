@@ -1,7 +1,8 @@
 # 0020: Remote client updates
 
-Status: proposed. The first section follows Tailscale's own service and
-is built. The second is a choice for the maintainer and is not built.
+Status: accepted (2026-12-30). Asking a device to update follows
+Tailscale's own service. For "update available" the maintainer chose
+"fetch by default, with an off switch".
 
 ## What Tailscale's own service does
 
@@ -56,21 +57,39 @@ can offer it too.
   Tailscale's package server. rustscale only passes the request on, and
   cannot make a device install a client of the server's choosing.
 
-## "Update available": the maintainer's choice
+## "Update available": fetch the list by default
 
 Tailscale's service knows which client is newest because it publishes
-them. A server of our own has to ask. The list is public, at
-`https://pkgs.tailscale.com/stable/?mode=json`.
+them. A server of our own has to ask. The maintainer chose, of three
+options: fetch the list by default, with a switch to turn it off.
 
-1. **Fetch the list by default, with a switch to turn it off.**
-   Recommended. This is what Headscale does (at start and every six
-   hours). `nodes list` then says for each node whether a newer client
-   exists. The server calls Tailscale's package server, which learns
-   the server's address and nothing about the tailnet. rustscale
-   already fetches Tailscale's relay list by default
-   (`0008-derp-relays.md`).
-2. **The same, but off until the operator turns it on.** The server
-   calls nobody unless told to. Out of the box nothing says a client is
-   out of date.
-3. **Do not build it.** `nodes list` shows versions; the operator
-   compares them with Tailscale's releases by hand.
+1. The server reads Tailscale's public list of its newest stable
+   clients, `https://pkgs.tailscale.com/stable/?mode=json`, when it
+   starts and every six hours. Headscale does the same.
+2. `nodes list` marks a device whose client is older than the newest
+   for its kind: Linux, Windows, macOS, Synology. Phones are updated by
+   their app stores and are never marked.
+3. A device is marked only when the server knows. It does not know when
+   the list could not be read yet, when the device reports no version,
+   or when the list names no client for that kind of device.
+4. `[auto_update] check_client_versions = false` turns the reading off.
+   The server then never calls the package server, and no device is
+   marked.
+5. `client_versions_url` names another place to read the list from, for
+   a copy kept on one's own network. Only `https`, or `http` on the
+   same machine.
+6. The server starts whether or not the list can be read. A read that
+   fails keeps the last list that was read.
+
+### Trade-offs
+
+- Tailscale's package server sees the address of the rustscale server
+  four times a day. Nothing about the tailnet or its devices is sent.
+  rustscale already fetches Tailscale's relay list by default
+  (`0008-derp-relays.md`).
+- The other options were to fetch only when the operator turns it on,
+  which shows nothing out of the box, and not to build it.
+- The list says which client is newest, not which fixes a security
+  problem. Tailscale's console tells the two apart; rustscale cannot.
+- The list is kept in memory. After a restart no device is marked until
+  the first read, a moment later.

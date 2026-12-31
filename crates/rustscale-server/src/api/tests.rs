@@ -925,6 +925,48 @@ async fn a_key_and_a_device_say_whether_the_device_is_approved() {
 }
 
 #[tokio::test]
+async fn a_device_says_whether_a_newer_client_exists_for_it() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["all"], &["tag:k8s-operator"]).await;
+    let (_, key) = call(
+        &app,
+        Some(&token),
+        "POST",
+        "/api/v2/tailnet/-/keys",
+        Some(key_request(&["tag:k8s"])),
+    )
+    .await;
+    // The device runs 1.90.0.
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let id = state.tailnet.plugins().store.list_nodes().await.unwrap()[0].id;
+    // What the list of devices and the device itself say.
+    let update_available = async || {
+        let (_, listed) = call(&app, Some(&token), "GET", "/api/v2/tailnet/-/devices", None).await;
+        let path = format!("/api/v2/device/{}", id.0);
+        let (_, one) = call(&app, Some(&token), "GET", &path, None).await;
+        [
+            listed["devices"][0]["updateAvailable"].clone(),
+            one["updateAvailable"].clone(),
+        ]
+    };
+    let newest = |tarballs: &str| {
+        state
+            .tailnet
+            .set_newest_clients(rustscale_core::NewestClients {
+                tarballs: tarballs.to_owned(),
+                ..Default::default()
+            });
+    };
+    // Nothing is known before the list of newest clients is read.
+    assert_eq!(update_available().await, [json!(false), json!(false)]);
+    newest("1.90.0");
+    assert_eq!(update_available().await, [json!(false), json!(false)]);
+    newest("1.92.3");
+    assert_eq!(update_available().await, [json!(true), json!(true)]);
+}
+
+#[tokio::test]
 async fn the_api_can_be_turned_off() {
     let mut state = state().await;
     let token = token(&state, &["all"], &["tag:ci"]).await;

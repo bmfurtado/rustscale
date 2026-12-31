@@ -6,6 +6,7 @@
 //! a generation counter that map streams subscribe to.
 
 mod c2n;
+mod client_versions;
 pub mod dns;
 mod health;
 mod ipalloc;
@@ -37,6 +38,7 @@ pub use c2n::{
     ANSWER_PATH as C2N_ANSWER_PATH, ClientUpdate, MAX_ANSWER_BYTES as MAX_C2N_ANSWER_BYTES,
     UPDATE_WINDOW as CLIENT_UPDATE_WINDOW, clean_client_text, client_version,
 };
+pub use client_versions::NewestClients;
 pub use dns::{DnsConfig, DnsRecord, DnsSettings, Resolver};
 pub use ipalloc::IpAllocation;
 pub use netmap::NetMap;
@@ -396,6 +398,8 @@ struct Inner {
     pings: ping::Streams,
     /// Requests to clients that wait for an answer; see [`c2n`].
     c2n: c2n::Requests,
+    /// The newest Tailscale clients, once the server has been told.
+    newest_clients: std::sync::RwLock<Option<NewestClients>>,
     /// Which node serves each subnet route; see [`routes::elect`]. Kept
     /// so that a route stays with the node serving it for as long as
     /// that node can.
@@ -444,6 +448,7 @@ impl Tailnet {
                 connections: Mutex::new(HashMap::new()),
                 pings: ping::Streams::default(),
                 c2n: c2n::Requests::default(),
+                newest_clients: std::sync::RwLock::new(None),
                 primaries: Mutex::new(BTreeMap::new()),
                 health: Mutex::new(health::Health::default()),
                 inactive: Mutex::new(Inactive::default()),
@@ -1976,6 +1981,25 @@ impl Tailnet {
             node,
             pings,
         }
+    }
+
+    /// Tell the tailnet which Tailscale clients are the newest, for
+    /// [`update_available`](Self::update_available). Kept in memory.
+    pub fn set_newest_clients(&self, newest: NewestClients) {
+        let slot = self.inner.newest_clients.write();
+        *slot.unwrap_or_else(|e| e.into_inner()) = Some(newest);
+    }
+
+    /// Whether a newer Tailscale client exists than the one `node`
+    /// reports. False whenever that is not known: the tailnet was not
+    /// told which clients are newest, the node reports no version, or
+    /// nobody lists a client for its kind of device, as for phones.
+    pub fn update_available(&self, node: &Node) -> bool {
+        let newest = self.inner.newest_clients.read();
+        let newest = newest.unwrap_or_else(|e| e.into_inner());
+        newest
+            .as_ref()
+            .is_some_and(|newest| newest.newer_than(node))
     }
 
     /// Send a connected node a request to call the server back. It goes
