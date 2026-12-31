@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
-    Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, DnsChoices, MachineKey, NodeId, NodeKey,
+    Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, DnsChoices, MachineKey, Node, NodeId, NodeKey,
     OAuthClientId, PersonalToken, ProviderIdentity, Resolver, Role, TailnetSettings, User, UserId,
     UserProfile,
 };
@@ -662,6 +662,39 @@ pub async fn node_creation_validates_user_and_name(store: &dyn Store) {
 /// A tagged node and a key that gives tags may belong to no user. One
 /// with neither a user nor tags is refused, also when a stored node is
 /// changed into one.
+/// A node cannot be given to a user who does not exist, for example one
+/// deleted while a login of theirs was under way. The failure is the one
+/// creating such a node has, and the node stays as it was.
+pub async fn a_node_is_only_given_to_a_user_who_exists(store: &dyn Store) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let mut node = store.create_node(new_node(alice.id, 1)).await.unwrap();
+    assert!(store.delete_user(bob.id).await.unwrap());
+    let given = Node {
+        user: Some(bob.id),
+        ..node.clone()
+    };
+    assert!(matches!(
+        store.update_node(given.clone()).await,
+        Err(PluginError::NotFound(_))
+    ));
+    // Tags do not make up for it.
+    let tagged = Node {
+        tags: ["tag:ci".to_owned()].into(),
+        ..given
+    };
+    assert!(matches!(
+        store.update_node(tagged).await,
+        Err(PluginError::NotFound(_))
+    ));
+    assert_eq!(store.get_node(node.id).await.unwrap(), Some(node.clone()));
+
+    let carol = store.create_user("carol").await.unwrap();
+    node.user = Some(carol.id);
+    store.update_node(node.clone()).await.unwrap();
+    assert_eq!(store.get_node(node.id).await.unwrap(), Some(node));
+}
+
 pub async fn tagged_nodes_and_keys_need_no_user(store: &dyn Store) {
     let alice = store.create_user("alice").await.unwrap();
     let tags: BTreeSet<String> = ["tag:ci".to_owned()].into();

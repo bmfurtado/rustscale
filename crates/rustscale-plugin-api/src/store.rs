@@ -33,6 +33,36 @@ pub struct NewNode {
     pub approved: bool,
 }
 
+impl NewNode {
+    /// The node as it is stored under `id`. What a new node starts with
+    /// beyond these fields is decided here, for every store.
+    pub fn into_node(self, id: NodeId) -> Node {
+        Node {
+            id,
+            user: self.user,
+            hostname: self.hostname,
+            given_name: self.given_name,
+            name_chosen: false,
+            tags_given: false,
+            machine_key: self.machine_key,
+            node_key: self.node_key,
+            disco_key: self.disco_key,
+            ipv4: self.ipv4,
+            ipv6: self.ipv6,
+            tags: self.tags,
+            endpoints: self.endpoints,
+            hostinfo: self.hostinfo,
+            ephemeral: self.ephemeral,
+            created_at: self.created_at,
+            key_expiry: self.key_expiry,
+            paused_key_expiry: None,
+            approved_routes: self.approved_routes,
+            cap_version: None,
+            approved: self.approved,
+        }
+    }
+}
+
 /// Fields needed to create a pre-auth key; the store assigns the id.
 #[derive(Debug, Clone)]
 pub struct NewAuthKey {
@@ -52,6 +82,27 @@ pub struct NewAuthKey {
     pub description: String,
 }
 
+impl NewAuthKey {
+    /// The key as it is stored under `id`: not used yet.
+    pub fn into_auth_key(self, id: AuthKeyId) -> AuthKey {
+        AuthKey {
+            id,
+            prefix: self.prefix,
+            secret_hash: self.secret_hash,
+            user: self.user,
+            created_by: self.created_by,
+            reusable: self.reusable,
+            ephemeral: self.ephemeral,
+            used: false,
+            tags: self.tags,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            preapproved: self.preapproved,
+            description: self.description,
+        }
+    }
+}
+
 /// Fields needed to create an OAuth client; the store assigns the id.
 #[derive(Debug, Clone)]
 pub struct NewOAuthClient {
@@ -61,6 +112,21 @@ pub struct NewOAuthClient {
     pub tags: BTreeSet<String>,
     pub description: String,
     pub created_at: SystemTime,
+}
+
+impl NewOAuthClient {
+    /// The client as it is stored under `id`.
+    pub fn into_oauth_client(self, id: OAuthClientId) -> OAuthClient {
+        OAuthClient {
+            id,
+            client_id: self.client_id,
+            secret_hash: self.secret_hash,
+            scopes: self.scopes,
+            tags: self.tags,
+            description: self.description,
+            created_at: self.created_at,
+        }
+    }
 }
 
 /// What an administrator says about a local user besides the name.
@@ -109,6 +175,21 @@ pub struct NewWebSession {
     pub token_hash: [u8; 32],
     pub created_at: SystemTime,
     pub expires_at: SystemTime,
+}
+
+impl NewWebSession {
+    /// The session as it is stored under `id`: last seen when it was
+    /// created.
+    pub fn into_web_session(self, id: WebSessionId) -> WebSession {
+        WebSession {
+            id,
+            user: self.user,
+            token_hash: self.token_hash,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            last_seen: self.created_at,
+        }
+    }
 }
 
 /// That a person signed in to the admin console in a browser, and until
@@ -186,17 +267,19 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     async fn delete_user(&self, id: UserId) -> PluginResult<bool>;
 
     /// Fails with [`crate::PluginError::Conflict`] if another node has
-    /// the given name or one of the addresses, and with
-    /// [`crate::PluginError::Invalid`] for a node with neither a user
-    /// nor tags. A machine may hold several
+    /// the given name or one of the addresses, with
+    /// [`crate::PluginError::NotFound`] if its user does not exist, and
+    /// with [`crate::PluginError::Invalid`] for a node with neither a
+    /// user nor tags. The node stored is [`NewNode::into_node`]. A
+    /// machine may hold several
     /// nodes, one for each user who logged in on it, so its key is not
     /// unique among nodes; which of them a registration is for is the
     /// core's to decide.
     async fn create_node(&self, node: NewNode) -> PluginResult<Node>;
-    /// Fails with [`crate::PluginError::Conflict`] if another node has the
-    /// given name or one of the addresses, and with
-    /// [`crate::PluginError::Invalid`] for a node with neither a user
-    /// nor tags.
+    /// Replace the node with this id. Fails with
+    /// [`crate::PluginError::NotFound`] if there is no such node, and for
+    /// the rest like [`StoreOps::create_node`]: a user who does not exist
+    /// is not found here either.
     async fn update_node(&self, node: Node) -> PluginResult<()>;
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>>;
     /// Every node of the machine with this key, oldest first.
