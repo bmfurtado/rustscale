@@ -32,6 +32,12 @@ fn headscale_two_nodes_register_and_ping() {
     }
 
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    // The later node goes first: under Headscale, a v1.86 client is not
+    // told the address of a node that joined after it, and only finds a
+    // direct path once that node has made contact.
+    let out = b.ping(&a.ipv4().unwrap()).unwrap();
+    assert!(out.contains("pong"), "{out}");
     let out = a.ping(&b.ipv4().unwrap()).unwrap();
     assert!(out.contains("pong"), "{out}");
 }
