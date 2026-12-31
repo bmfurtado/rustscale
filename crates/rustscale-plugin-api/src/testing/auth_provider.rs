@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use rustscale_types::{MachineKey, NodeKey, UserId};
 
+use super::policy_engine::Permissive;
 use crate::{
     AuthDecision, AuthProvider, Ctx, RegistrationRequest, RequestId, StateCtx, Store, StoreOps,
     async_trait,
@@ -46,7 +47,7 @@ async fn ask(
     credential: Option<&str>,
 ) -> AuthDecision {
     let base = Ctx::start(RequestId(0));
-    let ctx = StateCtx::new(&base, state, None);
+    let ctx = StateCtx::new(&base, state, Some(&Permissive));
     let request = RegistrationRequest {
         machine_key: MachineKey::from_bytes([1; 32]),
         node_key: NodeKey::from_bytes([2; 32]),

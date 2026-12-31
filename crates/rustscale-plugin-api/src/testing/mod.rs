@@ -13,6 +13,7 @@ pub mod auth_provider;
 pub mod derp_source;
 pub mod dns_propagation;
 pub mod dns_provider;
+pub mod policy_engine;
 pub mod store;
 
 /// One test for each named case of a suite, for the macros of the suites.
@@ -80,6 +81,7 @@ mod tests {
             ("derp_source", include_str!("derp_source.rs")),
             ("dns_propagation", include_str!("dns_propagation.rs")),
             ("dns_provider", include_str!("dns_provider.rs")),
+            ("policy_engine", include_str!("policy_engine.rs")),
             ("store", include_str!("store.rs")),
         ] {
             let [defined, listed] = cases(source);

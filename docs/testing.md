@@ -88,7 +88,7 @@ trait with one line in its tests, such as
 makes one test per case under the case's own name. A case added to a
 suite reaches every plugin that way, also those kept elsewhere. Add new
 store behaviour there, not to one backend's tests.
-Besides stores there are suites for DNS providers, for looking at the
+Besides stores there are suites for policy engines, for DNS providers, for looking at the
 public DNS, for sources of relays and for logins with a credential; where
 the trait does not say how to look at the outcome, the module of the suite
 has a small trait for the plugin's tests to implement. The DNS plugins of

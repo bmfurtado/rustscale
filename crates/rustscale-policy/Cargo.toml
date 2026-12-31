@@ -17,6 +17,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rustscale-plugin-api = { workspace = true, features = ["testing"] }
 ruzstd.workspace = true
 
 [lints]
