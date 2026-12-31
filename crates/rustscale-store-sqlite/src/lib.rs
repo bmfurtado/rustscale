@@ -374,7 +374,8 @@ fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
     .map_err(backend)
 }
 
-const USER_COLUMNS: &str = "id, name, issuer, subject, display_name, email, profile_pic_url, role";
+const USER_COLUMNS: &str =
+    "id, name, issuer, subject, display_name, email, profile_pic_url, role, created_at";
 
 /// What is wrong with whom a node or a pre-auth key is to belong to:
 /// a user who does not exist, or neither a user nor tags.
@@ -416,6 +417,7 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
                 )
             })?
         },
+        created_at: row.get::<_, Option<i64>>(8)?.map(from_nanos),
     })
 }
 
@@ -754,16 +756,17 @@ impl Store for SqliteStore {
     async fn create_user(&self, name: &str) -> PluginResult<User> {
         let name = name.to_owned();
         self.with(move |conn| {
+            let now = to_nanos(SystemTime::now())?;
             // The user's number is part of their identity, so it is taken
             // here rather than by AUTOINCREMENT, which would pick the same.
             let created = conn.query_row(
                 &format!(
-                    "INSERT INTO users (id, name, issuer, subject) \
-                     SELECT next, ?1, ?2, CAST(next AS TEXT) FROM (SELECT 1 + coalesce( \
+                    "INSERT INTO users (id, name, issuer, subject, created_at) \
+                     SELECT next, ?1, ?2, CAST(next AS TEXT), ?3 FROM (SELECT 1 + coalesce( \
                          (SELECT seq FROM sqlite_sequence WHERE name = 'users'), 0) AS next) \
                      RETURNING {USER_COLUMNS}"
                 ),
-                [&name, ProviderIdentity::LOCAL],
+                params![name, ProviderIdentity::LOCAL, now],
                 user_from,
             );
             match created {
@@ -842,7 +845,7 @@ impl Store for SqliteStore {
             conn.query_row(
                 &format!(
                     "INSERT INTO users (name, issuer, subject, display_name, email, \
-                     profile_pic_url) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                     profile_pic_url, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
                      ON CONFLICT (issuer, subject) DO UPDATE SET name = excluded.name, \
                      display_name = excluded.display_name, email = excluded.email, \
                      profile_pic_url = excluded.profile_pic_url \
@@ -854,7 +857,8 @@ impl Store for SqliteStore {
                     profile.identity.subject,
                     profile.display_name,
                     profile.email,
-                    profile.profile_pic_url
+                    profile.profile_pic_url,
+                    to_nanos(SystemTime::now())?
                 ],
                 user_from,
             )

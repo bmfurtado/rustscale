@@ -205,6 +205,10 @@ pub enum CoreError {
          first, or log in without asking for tags"
     )]
     MachineTaggedByAnother,
+    #[error("you cannot change your own role")]
+    OwnRole,
+    #[error("only an Owner can make someone an Owner or change an Owner's role")]
+    NotAnOwner,
     /// Nothing the operation wrote to the store is kept. A login that
     /// was waiting on it is over, as after any failed completion: the
     /// client asks again and is handed a new login URL.
@@ -1456,8 +1460,33 @@ impl Tailnet {
     /// the holders of a role are approved for the user's nodes. As with
     /// any approval by the policy, losing the role withdraws none.
     pub async fn set_user_role(&self, user: UserId, role: Role) -> CoreResult<()> {
+        self.set_user_role_by(Actor::Admin, user, role).await
+    }
+
+    /// [`set_user_role`](Self::set_user_role) as `by`, who has the right
+    /// to change roles. As on Tailscale nobody changes their own, and
+    /// only an Owner makes an Owner or changes an Owner's role; an
+    /// administrator at the socket may do both.
+    pub async fn set_user_role_by(&self, by: Actor, user: UserId, role: Role) -> CoreResult<()> {
+        if by == Actor::User(user) {
+            return Err(CoreError::OwnRole);
+        }
         let tx = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            // Who is an Owner is asked in the transaction that changes
+            // it, so that nobody becomes or stops being one in between.
+            let is_owner = async |id| -> CoreResult<bool> {
+                let user = tx.get_user(id).await?;
+                Ok(user.is_some_and(|user| user.role == Role::Owner))
+            };
+            let by_owner = match by {
+                Actor::Admin => true,
+                Actor::User(id) => is_owner(id).await?,
+                Actor::OAuthClient(_) => false,
+            };
+            if !by_owner && (role == Role::Owner || is_owner(user).await?) {
+                return Err(CoreError::NotAnOwner);
+            }
             tx.set_user_role(user, role).await?;
             Ok(tx)
         })

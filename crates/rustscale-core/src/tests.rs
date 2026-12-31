@@ -3579,6 +3579,49 @@ async fn changing_a_role_moves_the_generation_and_wakes_map_streams() {
 }
 
 #[tokio::test]
+async fn only_an_owner_changes_who_is_one_and_nobody_changes_themselves() {
+    let store = Arc::new(MemoryStore::new());
+    let net = Tailnet::new(Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>));
+    let user = async |name, role| {
+        let user = net.create_user(name, LocalProfile::default()).await;
+        let id = user.unwrap().id;
+        net.set_user_role(id, role).await.unwrap();
+        id
+    };
+    let olga = user("olga", Role::Owner).await;
+    let adam = user("adam", Role::Admin).await;
+    let bob = user("bob", Role::Member).await;
+    let set = async |by, user, role| net.set_user_role_by(by, user, role).await;
+
+    let client = Actor::OAuthClient(rustscale_types::OAuthClientId(1));
+    for by in [Actor::User(adam), client] {
+        set(by, bob, Role::Auditor).await.unwrap();
+        for (user, role) in [(bob, Role::Owner), (olga, Role::Member)] {
+            let refused = set(by, user, role).await;
+            assert!(matches!(refused, Err(CoreError::NotAnOwner)), "{by:?}");
+        }
+    }
+    for own in [olga, adam] {
+        let refused = set(Actor::User(own), own, Role::Member).await;
+        assert!(matches!(refused, Err(CoreError::OwnRole)));
+    }
+    let missing = set(Actor::User(adam), UserId(99), Role::Admin).await;
+    assert!(matches!(
+        missing,
+        Err(CoreError::Plugin(PluginError::NotFound(_)))
+    ));
+
+    // It is who is an Owner now that counts, not who was when the
+    // request came in.
+    set(Actor::User(olga), adam, Role::Owner).await.unwrap();
+    set(Actor::User(adam), olga, Role::Admin).await.unwrap();
+    let refused = set(Actor::User(olga), adam, Role::Member).await;
+    assert!(matches!(refused, Err(CoreError::NotAnOwner)));
+    let adam = store.get_user(adam).await.unwrap().unwrap();
+    assert_eq!(adam.role, Role::Owner);
+}
+
+#[tokio::test]
 async fn nodes_missing_an_address_are_given_the_next_free_one() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;

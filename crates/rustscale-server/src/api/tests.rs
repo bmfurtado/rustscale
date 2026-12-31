@@ -219,6 +219,13 @@ fn routes() -> Vec<(&'static str, &'static str, Option<Value>)> {
             Some(json!({"keyExpiryDisabled": true})),
         ),
         ("POST", "/api/v2/device/1/expire", None),
+        ("GET", "/api/v2/tailnet/-/users", None),
+        ("GET", "/api/v2/users/1", None),
+        (
+            "POST",
+            "/api/v2/users/1/role",
+            Some(json!({"role": "auditor"})),
+        ),
     ]
 }
 
@@ -664,10 +671,160 @@ async fn a_person_lists_their_own_keys_or_all_and_revokes_tokens() {
 }
 
 #[tokio::test]
+async fn users_are_listed_and_read() {
+    let state = state().await;
+    let app = router(state.clone());
+    let store = &state.tailnet.plugins().store;
+    let (alice, alices) = person(&state, "alice", Role::NetworkAdmin).await;
+    let profile = rustscale_types::UserProfile {
+        identity: rustscale_types::ProviderIdentity {
+            issuer: "https://idp.example".into(),
+            subject: "s1".into(),
+        },
+        name: "bob".into(),
+        display_name: Some("Bob Example".into()),
+        email: Some("bob@example.com".into()),
+        profile_pic_url: Some("https://idp.example/bob.png".into()),
+    };
+    let bob = store.upsert_provider_user(profile).await.unwrap();
+    let keys = "/api/v2/tailnet/-/keys";
+    let (_, key) = call(&app, Some(&alices), "POST", keys, Some(key_request(&[]))).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+
+    let list = async |query: &str| {
+        let path = format!("/api/v2/tailnet/ts.example.com/users{query}");
+        call(&app, Some(&alices), "GET", &path, None).await
+    };
+    let (status, body) = list("").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expected = json!([
+        {
+            "id": alice.id.0.to_string(),
+            "displayName": "alice",
+            "loginName": "alice@local",
+            "profilePicUrl": "",
+            "tailnetId": "ts.example.com",
+            "created": crate::tailcfg::format_time(alice.created_at.unwrap()),
+            "type": "member",
+            "role": "network-admin",
+            "deviceCount": 1,
+            "currentlyConnected": false,
+        },
+        {
+            "id": bob.id.0.to_string(),
+            "displayName": "Bob Example",
+            "loginName": "bob@example.com",
+            "profilePicUrl": "https://idp.example/bob.png",
+            "tailnetId": "ts.example.com",
+            "created": crate::tailcfg::format_time(bob.created_at.unwrap()),
+            "type": "member",
+            "role": "member",
+            "deviceCount": 0,
+            "currentlyConnected": false,
+        },
+    ]);
+    assert_eq!(body["users"], expected);
+    let one = format!("/api/v2/users/{}", bob.id.0);
+    let (status, body) = call(&app, Some(&alices), "GET", &one, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, expected[1]);
+    for nobody in ["99", "bob", "-1"] {
+        let path = format!("/api/v2/users/{nobody}");
+        let (status, _) = call(&app, Some(&alices), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{nobody}");
+    }
+
+    for (query, found) in [
+        ("?type=member&role=all", 2),
+        ("?type=all", 2),
+        ("?type=shared", 0),
+        ("?role=member", 1),
+        ("?role=owner", 0),
+    ] {
+        let (status, body) = list(query).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["users"].as_array().unwrap().len(), found, "{query}");
+    }
+    for wrong in ["?type=robot", "?role=root"] {
+        assert_eq!(list(wrong).await.0, StatusCode::BAD_REQUEST, "{wrong}");
+    }
+
+    // Whoever used the console within 28 days is active.
+    for (days, status) in [(29, Value::Null), (27, json!("active"))] {
+        let at = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+        let session = rustscale_plugin_api::NewWebSession {
+            user: bob.id,
+            token_hash: [days as u8; 32],
+            created_at: at,
+            expires_at: at + Duration::from_secs(30 * 24 * 3600),
+        };
+        store.create_web_session(session).await.unwrap();
+        let (_, body) = call(&app, Some(&alices), "GET", &one, None).await;
+        assert_eq!(body["status"], status, "{days} days ago");
+    }
+}
+
+#[tokio::test]
+async fn roles_are_given_as_tailscale_lets_them_be() {
+    let state = state().await;
+    let app = router(state.clone());
+    let store = &state.tailnet.plugins().store;
+    let (owner, owners) = person(&state, "olga", Role::Owner).await;
+    let (admin, admins) = person(&state, "adam", Role::Admin).await;
+    let (it, its) = person(&state, "ivan", Role::ItAdmin).await;
+    let (_, networks) = person(&state, "nora", Role::NetworkAdmin).await;
+    let bob = store.create_user("bob").await.unwrap();
+    let client = token(&state, &["users"], &[]).await;
+    let set = async |token: &str, user: &User, role: &str| {
+        let path = format!("/api/v2/users/{}/role", user.id.0);
+        let body = Some(json!({"role": role}));
+        call(&app, Some(token), "POST", &path, body)
+            .await
+            .0
+            .as_u16()
+    };
+    let role = async |user: &User| store.get_user(user.id).await.unwrap().unwrap().role;
+
+    // An IT admin gives any role but Owner, also one above their own.
+    for (token, given) in [
+        (&owners, "auditor"),
+        (&admins, "network-admin"),
+        (&its, "admin"),
+        (&client, "it-admin"),
+    ] {
+        assert_eq!(set(token, &bob, given).await, 200, "{given}");
+        assert_eq!(role(&bob).await.to_string(), given);
+    }
+    assert_eq!(set(&networks, &bob, "member").await, 403);
+    // Nobody changes their own, not even to give rights up.
+    for (token, user) in [(&owners, &owner), (&admins, &admin), (&its, &it)] {
+        assert_eq!(set(token, user, "member").await, 403);
+        assert_eq!(role(user).await, user.role);
+    }
+    // Only an Owner makes an Owner, or touches one.
+    for token in [&admins, &its, &client] {
+        assert_eq!(set(token, &bob, "owner").await, 403);
+        assert_eq!(set(token, &owner, "member").await, 403);
+    }
+    assert_eq!(role(&bob).await, Role::ItAdmin);
+    assert_eq!(role(&owner).await, Role::Owner);
+    assert_eq!(set(&owners, &bob, "owner").await, 200);
+    assert_eq!(role(&bob).await, Role::Owner);
+    assert_eq!(set(&owners, &bob, "member").await, 200);
+    assert_eq!(role(&bob).await, Role::Member);
+
+    for wrong in ["root", "", "Admin"] {
+        assert_eq!(set(&owners, &bob, wrong).await, 400, "{wrong}");
+    }
+    let nobody = User::local(rustscale_types::UserId(99), "nobody");
+    assert_eq!(set(&owners, &nobody, "admin").await, 404);
+}
+
+#[tokio::test]
 async fn each_scope_opens_its_part_of_the_api_and_no_other() {
     let state = state().await;
     let app = router(state.clone());
-    // Something to read, delete and tag: key 1 and device 1.
+    // Something to read, delete and tag: key 1, device 1 and user 1.
     let all = token(&state, &["all"], &["tag:ci"]).await;
     let keys = "/api/v2/tailnet/-/keys";
     let (_, key) = call(
@@ -678,72 +835,119 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
         Some(key_request(&["tag:ci"])),
     )
     .await;
+    state
+        .tailnet
+        .plugins()
+        .store
+        .create_user("alice")
+        .await
+        .unwrap();
     join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
 
     // The routes in the order of `routes()`: keys list, create, get,
     // delete; devices list, get, delete, tag; policy file read,
     // replace, validate; device approve; settings read, change;
     // device rename; device routes read, replace;
-    // device key expiry, expire.
+    // device key expiry, expire; users list, get, give a role.
     const Y: bool = true;
     const N: bool = false;
-    let expectations: [(&[&str], [bool; 19]); 14] = [
+    let expectations: [(&[&str], [bool; 22]); 16] = [
         (
             &["all:read"],
-            [Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N, N, N],
+            [
+                Y, N, Y, N, Y, Y, N, N, Y, N, Y, N, Y, N, N, Y, N, N, N, Y, Y, N,
+            ],
         ),
         (
             &["auth_keys:read"],
-            [Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+            [
+                Y, N, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+            ],
         ),
         (
             &["devices:core:read"],
-            [N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N],
+            [
+                N, N, N, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+            ],
         ),
         (
             &["auth_keys"],
-            [Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+            [
+                Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+            ],
         ),
         (
             &["devices:core"],
-            [N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y, N, N, Y, Y],
+            [
+                N, N, N, N, Y, Y, N, Y, N, N, N, Y, N, N, Y, N, N, Y, Y, N, N, N,
+            ],
         ),
         (
             &["auth_keys:read", "devices:core:read"],
-            [Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N],
+            [
+                Y, N, Y, N, Y, Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+            ],
         ),
         (
             &["policy_file:read"],
-            [N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N, N, N, N, N],
+            [
+                N, N, N, N, N, N, N, N, Y, N, Y, N, N, N, N, N, N, N, N, N, N, N,
+            ],
         ),
         (
             &["policy_file"],
-            [N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N, N, N],
+            [
+                N, N, N, N, N, N, N, N, Y, Y, Y, N, N, N, N, N, N, N, N, N, N, N,
+            ],
         ),
         (
             &["feature_settings"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N],
+            [
+                N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N, N, N, N,
+            ],
         ),
         (
             &["feature_settings:read"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N],
+            [
+                N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N, N, N, N,
+            ],
         ),
         (
             &["devices:routes"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N],
+            [
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N, N, N, N, N,
+            ],
         ),
         (
             &["devices:routes:read"],
-            [N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N],
+            [
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, N, N, N, N, N, N,
+            ],
         ),
         // The list, for the tokens in it. Key 1 is an auth key.
         (
             &["api_access_tokens"],
-            [Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+            [
+                Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+            ],
         ),
         (
             &["api_access_tokens:read"],
-            [Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N],
+            [
+                Y, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+            ],
+        ),
+        (
+            &["users"],
+            [
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, Y,
+            ],
+        ),
+        (
+            &["users:read"],
+            [
+                N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, Y, Y, N,
+            ],
         ),
     ];
     for (scopes, allowed) in expectations {

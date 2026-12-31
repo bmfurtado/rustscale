@@ -32,7 +32,9 @@ export type Action =
   | "read-policy"
   | "write-policy"
   | "read-settings"
-  | "write-settings";
+  | "write-settings"
+  | "read-users"
+  | "write-users";
 
 export interface Session {
   user: SessionUser;

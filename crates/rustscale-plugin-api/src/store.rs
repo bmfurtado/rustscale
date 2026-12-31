@@ -152,7 +152,8 @@ pub trait Store: Send + Sync + std::fmt::Debug {
 
     /// Create a local user, whose identity is
     /// [`ProviderIdentity::local`] of the id they are given. Fails with [`crate::PluginError::Conflict`]
-    /// if another local user has the name.
+    /// if another local user has the name. The store notes the time on
+    /// every user it creates ([`User::created_at`]).
     async fn create_user(&self, name: &str) -> PluginResult<User>;
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>>;
     /// The local user with this name. If there is none, the user from an

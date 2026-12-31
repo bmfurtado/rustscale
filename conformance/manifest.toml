@@ -1305,6 +1305,19 @@ tests = [
 ]
 
 [[feature]]
+id = "api.users"
+area = "api-v2"
+source = "tailscale-api"
+description = "List and read users and give them roles (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`); without `lastSeen`, and without a `status` unless it is known to be `active`; a role given lasts until the next login where `[oidc] role_groups` is set; approving, suspending, restoring and deleting users are not served"
+status = "partial"
+tests = [
+    "rustscale-server::users_are_listed_and_read",
+    "rustscale-server::roles_are_given_as_tailscale_lets_them_be",
+    "rustscale-server::users_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::a_person_calls_the_api_with_their_own_access_token",
+]
+
+[[feature]]
 id = "api.devices.list"
 area = "api-v2"
 source = "tailscale-api"
@@ -1421,7 +1434,7 @@ tests = [
 id = "api.terraform-provider"
 area = "api-v2"
 source = "tailscale-api"
-description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes`, `tailscale_device_tags` and `tailscale_tailnet_key` resources; the rest need endpoints not served"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes`, `tailscale_device_tags` and `tailscale_tailnet_key` resources; the rest need endpoints not served, but for the one of the users, which names Terraform resources by user id and so takes no id that starts with a digit"
 status = "partial"
 tests = [
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
@@ -1431,12 +1444,13 @@ tests = [
 id = "api.openapi-schema"
 area = "api-v2"
 source = "tailscale-api"
-description = "Requests taken and answers given by the key, device, settings and policy file endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for some refusals (400, 403, 409) that it leaves out, each listed in the test by its request; every refusal is its error object, also for a body that is not the JSON asked for"
+description = "Requests taken and answers given by the key, user, device, settings and policy file endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for some refusals (400, 403, 409) that it leaves out, each listed in the test by its request; every refusal is its error object, also for a body that is not the JSON asked for"
 status = "implemented"
 tests = [
     "rustscale-server::the_schema_is_read_strictly",
     "rustscale-server::keys_are_taken_and_given_as_tailscales_schema_has_them",
     "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::users_are_given_as_tailscales_schema_has_them",
     "rustscale-server::settings_are_taken_and_given_as_tailscales_schema_has_them",
     "rustscale-server::the_policy_file_is_served_as_tailscales_schema_has_it",
     "rustscale-server::a_body_is_read_as_json_and_a_wrong_one_is_refused_with_a_message",

@@ -257,6 +257,9 @@ const DEVICE_ROUTES: &str = "/device/{deviceId}/routes";
 const DEVICE_KEY: &str = "/device/{deviceId}/key";
 const DEVICE_EXPIRE: &str = "/device/{deviceId}/expire";
 const DEVICE_AUTHORIZED: &str = "/device/{deviceId}/authorized";
+const USERS: &str = "/tailnet/{tailnet}/users";
+const USER: &str = "/users/{userId}";
+const USER_ROLE: &str = "/users/{userId}/role";
 const SETTINGS: &str = "/tailnet/{tailnet}/settings";
 
 /// The reading of the schema is strict enough to catch what it is for:
@@ -526,4 +529,43 @@ async fn the_policy_file_is_served_as_tailscales_schema_has_it() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.get("message").is_none(), "{body}");
     check_answer(POLICY_VALIDATE, "POST", status, &body);
+}
+
+/// Users: every answer about them, and the request for a role.
+#[tokio::test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+async fn users_are_given_as_tailscales_schema_has_them() {
+    let state = state().await;
+    let app = router(state.clone());
+    let (_, admins) = super::tests::person(&state, "alice", Role::Admin).await;
+    let (bob, _) = super::tests::person(&state, "bob", Role::ItAdmin).await;
+    let admins = Some(admins.as_str());
+
+    let list = "/api/v2/tailnet/-/users";
+    let (status, body) = call(&app, admins, "GET", list, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(USERS, "GET", status, &body);
+    let one = format!("/api/v2/users/{}", bob.id.0);
+    let (status, body) = call(&app, admins, "GET", &one, None).await;
+    assert_eq!(status, StatusCode::OK);
+    check_answer(USER, "GET", status, &body);
+
+    let path = format!("{one}/role");
+    for (role, expected) in [
+        ("auditor", StatusCode::OK),
+        ("owner", StatusCode::FORBIDDEN),
+    ] {
+        let request = json!({"role": role});
+        check_request(USER_ROLE, "POST", &request);
+        let (status, body) = call(&app, admins, "POST", &path, Some(request)).await;
+        assert_eq!(status, expected, "{body}");
+        check_answer(USER_ROLE, "POST", status, &body);
+    }
+    let bad = Some(json!({"role": "root"}));
+    let (status, body) = call(&app, admins, "POST", &path, bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    check_answer(USER_ROLE, "POST", status, &body);
+    let (status, body) = call(&app, admins, "GET", "/api/v2/users/99", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    check_answer(USER, "GET", status, &body);
 }

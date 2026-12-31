@@ -17,6 +17,7 @@ mod policy;
 mod settings;
 #[cfg(test)]
 pub(crate) mod tests;
+mod users;
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;
@@ -51,6 +52,9 @@ pub fn routes() -> Router<AppState> {
             "/api/v2/tailnet/{tailnet}/keys/{id}",
             get(keys::get).delete(keys::delete),
         )
+        .route("/api/v2/tailnet/{tailnet}/users", get(users::list))
+        .route("/api/v2/users/{id}", get(users::get))
+        .route("/api/v2/users/{id}/role", post(users::set_role))
         .route("/api/v2/tailnet/{tailnet}/devices", get(devices::list))
         .route(
             "/api/v2/device/{id}",
