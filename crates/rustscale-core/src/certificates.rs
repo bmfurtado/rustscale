@@ -102,7 +102,9 @@ pub(crate) fn cert_domain(
     has_provider: bool,
     extra_records: &[DnsRecord],
 ) -> Option<String> {
-    if !has_provider || !config.magic_dns {
+    // A device that waits for an administrator's approval is not part of
+    // the tailnet yet, and picked its own name.
+    if !has_provider || !config.magic_dns || !node.approved {
         return None;
     }
     config.certificates.as_ref()?;
@@ -1040,6 +1042,27 @@ mod tests {
             "{refused:?}"
         );
         assert!(zone.changes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_device_waiting_for_approval_publishes_nothing() {
+        let Setup { net, zone } = setup().await;
+        let laptop = join(&net, 1, "laptop").await;
+        net.set_node_approval(laptop.id, false).await.unwrap();
+        let own = challenge("laptop");
+        let refused = publish(&net, 1, &own, &value('a')).await;
+        assert!(
+            matches!(refused, Err(ChallengeError::NoCertificateName)),
+            "{refused:?}"
+        );
+        assert!(zone.changes().is_empty());
+        let map = net.netmap(laptop.id).await.unwrap().unwrap();
+        assert!(map.dns.cert_domains.is_empty());
+        assert!(!map.capabilities.contains_key(crate::netmap::CAP_HTTPS));
+
+        net.set_node_approval(laptop.id, true).await.unwrap();
+        publish(&net, 1, &own, &value('a')).await.unwrap();
+        assert_eq!(zone.values_at(&own), [value('a')]);
     }
 
     #[tokio::test]

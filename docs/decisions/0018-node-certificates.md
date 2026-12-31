@@ -83,7 +83,9 @@ against a real DNS server and Let's Encrypt's test CA.
    offer HTTPS.
 2. A request to publish a record is refused unless it is a TXT record,
    at exactly `_acme-challenge.<that node's name>`, with a value shaped
-   like an ACME challenge, from a node whose key has not expired.
+   like an ACME challenge, from a node whose key has not expired. A
+   device that waits for approval (0019) has no certificate name and is
+   refused.
 3. A node whose name is also an extra DNS record, or has extra records
    below it, gets no certificate. A device picks its own hostname, so it
    could otherwise take a certificate for a name the administrator gave
