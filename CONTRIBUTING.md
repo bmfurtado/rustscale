@@ -5,7 +5,9 @@
 - Every change goes through a pull request; `main` is never pushed to
   directly. PRs are squash-merged, so each lands as one commit.
 - CI must be green: fmt, clippy, unit tests, the conformance manifest,
-  `cargo-deny`, and the Docker integration tests.
+  `cargo-deny`, and the Docker integration tests. The check `CI passed`
+  sums them up and is required to merge; the jobs with Tailscale's
+  unstable client may fail without failing it.
 - See [AGENTS.md](AGENTS.md) for the rules that keep AI-assisted changes
   honest; they apply to human contributors too.
 
@@ -30,7 +32,8 @@ as a **Signing key**.
 
 Branch protection for `main` is kept as code in
 [.github/ruleset-main.json](.github/ruleset-main.json) and is active:
-signed commits, PRs only, squash merges only, no force pushes or deletion.
+signed commits, PRs only, the check `CI passed`, squash merges only, no
+force pushes or deletion.
 GitHub does not sync this file: after changing it, re-import it under
 Settings → Rules → Rulesets (or edit the ruleset there and update the
 file to match).
@@ -42,9 +45,10 @@ A release is a tag. Set `version` under `[workspace.package]` in
 `[workspace.dependencies]`) in a pull request, merge it, then tag that
 commit `v<version>` and push the tag. The
 [Package workflow](.github/workflows/package.yml) refuses a tag that does
-not match the version, builds and checks the image, the archives and the
-Debian packages for both architectures, pushes the image to the repository's container
-registry, and creates the GitHub release with the archives, the
+not match the version, runs CI on the tagged commit, builds and checks
+the image, the archives and the Debian packages for both architectures,
+and only if all of that passes pushes the image to the repository's
+container registry and creates the GitHub release with the archives, the
 packages, their checksums and generated notes. A version with a suffix, such as
 `v0.2.0-rc.1`, is published as a pre-release and leaves the `latest`
 image tag alone, as does a release older than the newest one.

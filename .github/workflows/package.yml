@@ -2,8 +2,9 @@ name: Package
 
 # Builds the container image, the release archives and the Debian packages,
 # and checks that the image and the package work. A version tag (`v1.2.3`)
-# also publishes them: the archives and packages as a GitHub release, the
-# image to this repository's container registry.
+# also publishes them, once the CI workflow has passed on that commit: the
+# archives and packages as a GitHub release, the image to this repository's
+# container registry.
 # Nothing here names the repository or its owner, so a renamed or moved
 # repository publishes under its new name without changes.
 
@@ -100,10 +101,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # CI does not run for tags by itself.
+  ci:
+    name: CI
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
+
   push-image:
     name: push the image (linux/${{ matrix.arch }})
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, ci]
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
