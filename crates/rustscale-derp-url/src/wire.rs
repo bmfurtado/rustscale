@@ -1,7 +1,7 @@
 //! The JSON form of a DERP map, as Tailscale's control plane serves it at
 //! `/derpmap/default` and as `tailcfg.DERPMap` encodes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use rustscale_types::{DerpMap, DerpNode, DerpRegion};
@@ -20,6 +20,8 @@ pub enum ParseError {
     RegionId { key: u32, id: i64 },
     #[error("region {0} has no nodes")]
     NoNodes(u32),
+    #[error("two nodes of region {region} are named {node:?}")]
+    NodeName { region: u32, node: String },
     #[error("node {node:?} of region {region} says its RegionID is {id}")]
     NodeRegion { region: u32, node: String, id: i64 },
     #[error("node {node:?} of region {region} has no HostName")]
@@ -114,6 +116,13 @@ pub fn parse(json: &[u8]) -> Result<DerpMap, ParseError> {
         }
         if region.nodes.is_empty() {
             return Err(ParseError::NoNodes(id));
+        }
+        let mut names = BTreeSet::new();
+        if let Some(node) = region.nodes.iter().find(|node| !names.insert(&node.name)) {
+            return Err(ParseError::NodeName {
+                region: id,
+                node: node.name.clone(),
+            });
         }
         let nodes = region
             .nodes
@@ -277,6 +286,10 @@ mod tests {
         }
         assert_eq!(err(region("2", 1, node)), "region 2 says its RegionID is 1");
         assert_eq!(err(region("1", 1, "")), "region 1 has no nodes");
+        assert_eq!(
+            err(region("1", 1, &format!("{node}, {node}"))),
+            "two nodes of region 1 are named \"a\""
+        );
         assert_eq!(
             err(region("2", 2, node)),
             "node \"a\" of region 2 says its RegionID is 1"

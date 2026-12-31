@@ -150,6 +150,7 @@ status = "partial"
 tests = [
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-core::derp_sources_are_merged_in_order",
+    "rustscale-server::relays_nodes_could_not_tell_apart_are_refused",
     "rustscale-server::fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams",
 ]
 
