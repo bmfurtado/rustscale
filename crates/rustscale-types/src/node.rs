@@ -353,7 +353,8 @@ pub struct Node {
     pub tags: BTreeSet<String>,
     /// Addresses where the client may be reachable, as it reported them.
     pub endpoints: Vec<SocketAddr>,
-    /// The client's `Hostinfo`, kept verbatim and passed to peers.
+    /// The client's `Hostinfo`, kept as it came and passed to peers;
+    /// see [`check_hostinfo`](crate::check_hostinfo).
     pub hostinfo: Option<serde_json::Value>,
     /// Deleted when it goes offline, instead of being kept.
     pub ephemeral: bool,

@@ -52,7 +52,7 @@ pub(crate) use self::progress::LoginsInProgress;
 /// The provider set up in the `[oidc]` section. Its callback address is
 /// the one Headscale uses, so that a provider set up for Headscale needs
 /// no change.
-const OIDC: &str = "oidc";
+pub(crate) const OIDC: &str = "oidc";
 const OIDC_CALLBACK_PATH: &str = "/oidc/callback";
 /// The largest answer of a provider that is read. A SAML response with
 /// its certificates and many groups takes some tens of kilobytes.
@@ -116,6 +116,13 @@ fn callback_path(name: &str) -> String {
     }
 }
 
+/// Whether a login provider can be called `name`, which is part of its
+/// callback address.
+pub(crate) fn is_provider_name(name: &str) -> bool {
+    let plain = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-');
+    !name.is_empty() && name.bytes().all(plain)
+}
+
 /// Whether these login providers can be served side by side: each needs a
 /// callback address, and so a name, of its own.
 pub(crate) fn check_providers(
@@ -137,9 +144,8 @@ pub(crate) fn check_providers(
     let mut names = std::collections::HashSet::new();
     for provider in providers {
         let name = provider.name();
-        let plain = |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-');
         anyhow::ensure!(
-            !name.is_empty() && name.bytes().all(plain),
+            is_provider_name(name),
             "a login provider is called {name:?}; a name has only lower-case letters, digits \
              and `-`"
         );

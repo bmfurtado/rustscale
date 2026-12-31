@@ -7,6 +7,7 @@
 
 mod derp;
 mod dns;
+mod hostinfo;
 mod keys;
 mod node;
 mod policy;
@@ -14,6 +15,7 @@ mod settings;
 
 pub use derp::{DerpMap, DerpNode, DerpRegion};
 pub use dns::{DnsChoices, Resolver};
+pub use hostinfo::{MalformedHostinfo, check_hostinfo};
 pub use ipnet::IpNet;
 pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey};
 pub use node::{

@@ -1,5 +1,7 @@
 //! Record layer: framing and encryption after the handshake.
 
+use std::time::Duration;
+
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
@@ -25,6 +27,8 @@ pub enum TransportError {
     Decrypt,
     #[error("nonce space exhausted")]
     NonceExhausted,
+    #[error("the peer stopped taking data")]
+    Stalled,
 }
 
 /// One direction's cipher and message counter.
@@ -124,52 +128,98 @@ async fn read_frame<R: AsyncRead + Unpin>(
     Ok(true)
 }
 
+/// How long the peer may take to accept one record. A peer that is only
+/// slow takes some data in that time; one that stopped reading, or is
+/// gone, takes none.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the peer has to close its side once this side is done. What it
+/// sends meanwhile is discarded: closing a socket with unread data on it
+/// resets the connection, and a peer that sees the reset may throw away the
+/// last records it was sent.
+const LINGER: Duration = Duration::from_secs(1);
+
 /// Run the record layer over `io` and return the plaintext side as an
 /// in-memory stream. Bytes written to the returned stream are encrypted to
-/// the peer; bytes the peer sends can be read from it. Two tasks are
-/// spawned; they end when either side closes or a record fails to decrypt.
-pub fn spawn_transport<S>(io: S, mut tx: CipherState, mut rx: CipherState) -> DuplexStream
+/// the peer; bytes the peer sends can be read from it.
+///
+/// Both directions run in one task and end together, which closes `io`:
+/// when the returned stream is dropped, a record fails to decrypt, or the
+/// peer closes or takes no data for [`WRITE_TIMEOUT`]. After the peer
+/// closed its side, what was already written may still go out. After the
+/// stream was dropped, the peer has [`LINGER`] to take the end of it.
+pub fn spawn_transport<S>(io: S, mut tx: CipherState, rx: CipherState) -> DuplexStream
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (plain_app, plain_net) = tokio::io::duplex(64 * 1024);
     let (mut net_r, mut net_w) = tokio::io::split(io);
-    let (mut plain_r, mut plain_w) = tokio::io::split(plain_net);
+    let (mut plain_r, plain_w) = tokio::io::split(plain_net);
 
-    tokio::spawn(async move {
-        let mut frame = Vec::with_capacity(MAX_MESSAGE);
-        let result: Result<(), TransportError> = async {
-            while read_frame(&mut net_r, &mut frame).await? {
-                let plaintext = rx.open_record(&frame)?;
-                plain_w.write_all(&plaintext).await?;
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = result {
-            tracing::debug!(error = %e, "noise read side closed");
-        }
-        let _ = plain_w.shutdown().await;
-    });
-
-    tokio::spawn(async move {
+    // Whether everything was sent, the end of the stream included.
+    let writing = async move {
         let mut buf = vec![0u8; MAX_PLAINTEXT];
         let result: Result<(), TransportError> = async {
             loop {
                 let n = plain_r.read(&mut buf).await?;
                 if n == 0 {
-                    break;
+                    return Ok(());
                 }
-                net_w.write_all(&tx.seal_record(&buf[..n])).await?;
-                net_w.flush().await?;
+                let record = tx.seal_record(&buf[..n]);
+                let sending = async {
+                    net_w.write_all(&record).await?;
+                    net_w.flush().await
+                };
+                tokio::time::timeout(WRITE_TIMEOUT, sending)
+                    .await
+                    .map_err(|_| TransportError::Stalled)??;
             }
-            Ok(())
         }
         .await;
-        if let Err(e) = result {
-            tracing::debug!(error = %e, "noise write side closed");
+        match result {
+            Ok(()) => matches!(
+                tokio::time::timeout(WRITE_TIMEOUT, net_w.shutdown()).await,
+                Ok(Ok(()))
+            ),
+            Err(e) => {
+                tracing::debug!(error = %e, "noise write side closed");
+                false
+            }
         }
-        let _ = net_w.shutdown().await;
+    };
+
+    tokio::spawn(async move {
+        let sent_all = {
+            let reading = async {
+                // Taken along, so that the stream ends when this does.
+                let (mut plain_w, mut rx) = (plain_w, rx);
+                let mut frame = Vec::with_capacity(MAX_MESSAGE);
+                let result: Result<(), TransportError> = async {
+                    while read_frame(&mut net_r, &mut frame).await? {
+                        let plaintext = rx.open_record(&frame)?;
+                        plain_w.write_all(&plaintext).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    tracing::debug!(error = %e, "noise read side closed");
+                }
+                let _ = plain_w.shutdown().await;
+            };
+            tokio::pin!(reading, writing);
+            tokio::select! {
+                sent_all = &mut writing => sent_all,
+                () = &mut reading => tokio::time::timeout(WRITE_TIMEOUT, &mut writing)
+                    .await
+                    .unwrap_or(false),
+            }
+        };
+        if sent_all {
+            let mut discard = tokio::io::sink();
+            let rest = tokio::io::copy(&mut net_r, &mut discard);
+            let _ = tokio::time::timeout(LINGER, rest).await;
+        }
     });
 
     plain_app
@@ -243,6 +293,78 @@ mod tests {
             received.extend(crx.open_record(&frame).unwrap());
         }
         assert_eq!(received, data);
+    }
+
+    /// Whether the transport has let go of its end of `io`: reading what
+    /// is left there comes to an end.
+    async fn is_closed(mut io: DuplexStream) -> bool {
+        let mut rest = Vec::new();
+        let reading = io.read_to_end(&mut rest);
+        tokio::time::timeout(Duration::from_secs(1), reading)
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_reading_is_disconnected() {
+        let ((stx, srx), _) = pair();
+        // Room for less than one record.
+        let (server_io, client_io) = tokio::io::duplex(1024);
+        let mut app = spawn_transport(server_io, stx, srx);
+        app.write_all(&[0; 10_000]).await.unwrap();
+        // The peer keeps its side open and sends nothing: the half that
+        // waits for it ends with the half that could not write.
+        let mut end = [0u8; 1];
+        let ended = tokio::time::timeout(2 * WRITE_TIMEOUT, app.read(&mut end)).await;
+        assert_eq!(ended.expect("still open").unwrap(), 0);
+        assert!(is_closed(client_io).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_connection_closes_with_the_session_on_it() {
+        let ((stx, srx), _) = pair();
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        drop(spawn_transport(server_io, stx, srx));
+        assert!(is_closed(client_io).await);
+    }
+
+    /// A socket closed with unread data on it is reset, and the peer may
+    /// then lose the last records.
+    #[tokio::test(start_paused = true)]
+    async fn what_the_peer_still_sends_is_taken_for_a_moment_after_the_end() {
+        let ((stx, srx), (mut ctx, mut crx)) = pair();
+        let (server_io, mut client_io) = tokio::io::duplex(1 << 20);
+        let mut app = spawn_transport(server_io, stx, srx);
+        app.write_all(b"goodbye").await.unwrap();
+        drop(app);
+        let mut frame = Vec::new();
+        assert!(read_frame(&mut client_io, &mut frame).await.unwrap());
+        assert_eq!(crx.open_record(&frame).unwrap(), b"goodbye");
+        assert!(!read_frame(&mut client_io, &mut frame).await.unwrap());
+        for _ in 0..3 {
+            let crossed = ctx.seal_record(b"crossed");
+            client_io.write_all(&crossed).await.expect("reset");
+            tokio::time::sleep(LINGER / 10).await;
+        }
+        tokio::time::sleep(LINGER).await;
+        let late = ctx.seal_record(b"late");
+        assert!(client_io.write_all(&late).await.is_err(), "still open");
+    }
+
+    #[tokio::test]
+    async fn what_was_written_reaches_a_peer_that_closed_its_side() {
+        let ((stx, srx), (_, mut crx)) = pair();
+        let (server_io, mut client_io) = tokio::io::duplex(1 << 20);
+        let mut app = spawn_transport(server_io, stx, srx);
+        client_io.shutdown().await.unwrap();
+        let mut end = [0u8; 1];
+        assert_eq!(app.read(&mut end).await.unwrap(), 0);
+        app.write_all(b"goodbye").await.unwrap();
+        drop(app);
+        let mut frame = Vec::new();
+        assert!(read_frame(&mut client_io, &mut frame).await.unwrap());
+        assert_eq!(crx.open_record(&frame).unwrap(), b"goodbye");
+        assert!(is_closed(client_io).await);
     }
 
     #[test]

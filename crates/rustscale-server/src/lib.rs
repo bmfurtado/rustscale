@@ -17,6 +17,7 @@ pub mod derp;
 mod login;
 pub mod metrics;
 pub mod tailcfg;
+pub mod tcp;
 pub mod tls;
 mod web;
 
@@ -152,6 +153,49 @@ fn names_that_fit_two_users(
     found
 }
 
+/// Everything `serve` would refuse to start with that can be seen without
+/// starting: no network, no database, and nothing is written. The files
+/// the config names are read, so the caller needs the server's access to
+/// them.
+///
+/// Not part of [`Config::load`]: commands that only talk to a running
+/// server read the config too, and must work without that access.
+pub fn check_config(config: &Config) -> anyhow::Result<()> {
+    if let Some(files) = config.tls() {
+        files.check()?;
+    }
+    for oidc in config.login_providers() {
+        let settings = oidc_settings(oidc).with_context(|| oidc.section())?;
+        settings.check().with_context(|| oidc.section())?;
+    }
+    if config.dns.certificates.enabled {
+        dns_plugins(&config.dns.certificates)?;
+    }
+    #[cfg(feature = "derp-url")]
+    if !config.derp.urls.is_empty() {
+        rustscale_derp_url::UrlDerpSource::new(&config.derp.urls)?;
+    }
+    // The server makes these two keys itself when they are missing.
+    let path = &config.noise_private_key_path;
+    if is_there(path)? {
+        ControlKey::load_or_create(path)
+            .with_context(|| format!("loading Noise key {}", path.display()))?;
+    }
+    #[cfg(feature = "derp-server")]
+    if config.derp.server.enabled && is_there(&config.derp.server.private_key_path)? {
+        derp::load_key(&config.derp.server)?;
+    }
+    config.read_extra_records()?;
+    Ok(())
+}
+
+/// Whether there is a file at `path`. Not being allowed to look is an
+/// error, not a no.
+fn is_there(path: &std::path::Path) -> anyhow::Result<bool> {
+    path.try_exists()
+        .with_context(|| format!("looking for {}", path.display()))
+}
+
 /// Build the tailnet from config by instantiating the selected plugins,
 /// and put the stored policy in force. With OIDC configured this contacts
 /// the provider, and fails if it cannot be reached.
@@ -175,28 +219,31 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         None => store,
     };
     let mut plugins = Plugins::with_store(store.clone());
-    if let Some(oidc) = &config.oidc {
+    for oidc in config.login_providers() {
         // Settings that can never work stop startup whatever the option
         // says. A provider that cannot be reached, or does not answer as
         // the issuer the config names, may be started without: a provider
         // that is down behind its proxy answers wrongly too, so the two
         // cannot be told apart.
+        let section = oidc.section();
         let settings = oidc_settings(oidc)?;
         match oidc_discover(settings).await {
             Ok(login) => {
-                tracing::info!(issuer = %oidc.issuer, "OIDC login enabled");
+                tracing::info!(%section, issuer = %oidc.issuer, "OIDC login enabled");
                 plugins.interactive.push(login);
             }
             Err(error) if !oidc.only_start_if_oidc_is_available && provider_unreachable(&error) => {
                 tracing::warn!(
+                    %section,
                     issuer = %oidc.issuer,
                     error = format!("{error:#}"),
                     "OIDC login is not available and stays off until the server is restarted \
                  (check the issuer if the provider is up); \
+                     without another provider, \
                      nodes without a pre-auth key wait for `rustscale nodes register`"
                 )
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.context(section)),
         }
     }
     login::check_providers(&config.server_url, &plugins.interactive)?;
@@ -461,6 +508,8 @@ fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: St
 #[cfg(feature = "oidc")]
 fn oidc_settings(oidc: &config::OidcConfig) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
     Ok(rustscale_auth_oidc::OidcConfig {
+        name: oidc.name.as_deref().unwrap_or(login::OIDC).to_owned(),
+        title: oidc.title.clone(),
         issuer: oidc.issuer.clone(),
         client_id: oidc.client_id.clone(),
         client_secret: oidc.read_client_secret()?,
@@ -508,8 +557,15 @@ fn provider_unreachable(_: &anyhow::Error) -> bool {
 enum NoOidc {}
 
 #[cfg(not(feature = "oidc"))]
+impl NoOidc {
+    fn check(&self) -> anyhow::Result<()> {
+        match *self {}
+    }
+}
+
+#[cfg(not(feature = "oidc"))]
 fn oidc_settings(_: &config::OidcConfig) -> anyhow::Result<NoOidc> {
-    anyhow::bail!("the config has an [oidc] section, but this rustscale was built without OIDC")
+    anyhow::bail!("the config has an OIDC provider, but this rustscale was built without OIDC")
 }
 
 #[cfg(not(feature = "oidc"))]
@@ -3164,6 +3220,27 @@ mod tests {
         // It runs as a server without OIDC: a node without a key waits
         // for an administrator.
         assert!(tailnet.plugins().interactive.is_empty());
+
+        // Each provider is asked, and says for itself whether the server
+        // may start without it.
+        let two = |second: &str| {
+            let first = config("only_start_if_oidc_is_available = false\n");
+            let more = Config::from_toml(&format!(
+                "{NO_FETCHING}[[oidc_providers]]\nname = \"partners\"\n\
+                 issuer = \"http://127.0.0.1:9/partners\"\nclient_id = \"rustscale\"\n\
+                 client_secret = \"s\"\n{second}"
+            ))
+            .unwrap();
+            Config {
+                oidc_providers: more.oidc_providers,
+                ..first
+            }
+        };
+        let error = build_tailnet(&two("")).await.unwrap_err();
+        assert!(format!("{error:#}").contains("partners"), "{error:#}");
+        let without = two("only_start_if_oidc_is_available = false\n");
+        let tailnet = build_tailnet(&without).await.unwrap();
+        assert!(tailnet.plugins().interactive.is_empty());
     }
 
     #[tokio::test]
@@ -3179,12 +3256,35 @@ mod tests {
             |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         // The mode is the configured one, whatever the process's umask.
         let other = dir.path().join("other.sock");
-        let _owner_only = admin::bind(&other, config::SocketMode(0o600)).unwrap();
+        let owner_only = admin::bind(&other, config::SocketMode(0o600))
+            .await
+            .unwrap();
         assert_eq!(mode_of(&other), 0o600);
-        let _group_too = admin::bind(&other, config::SocketMode(0o770)).unwrap();
+        // A socket somebody listens on is another server's.
+        let error = admin::bind(&other, config::SocketMode(0o770))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already running"),
+            "{error:#}"
+        );
+        assert_eq!(mode_of(&other), 0o600);
+        // Once that server is gone, its socket is replaced. What it had
+        // left to clean up does not take the new one with it.
+        let left_behind = admin::SocketFile::new(&other).unwrap();
+        drop(owner_only);
+        let _group_too = admin::bind(&other, config::SocketMode(0o770))
+            .await
+            .unwrap();
         assert_eq!(mode_of(&other), 0o770);
+        drop(left_behind);
+        assert_eq!(mode_of(&other), 0o770);
+        drop(admin::SocketFile::new(&other).unwrap());
+        assert!(!other.exists());
 
-        let listener = admin::bind(&path, config::SocketMode::default()).unwrap();
+        let listener = admin::bind(&path, config::SocketMode::default())
+            .await
+            .unwrap();
         // Nothing is left next to the socket.
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -3199,7 +3299,9 @@ mod tests {
         std::fs::create_dir(&theirs).unwrap();
         std::fs::write(theirs.join("kept"), "x").unwrap();
         let other = beside.join("other.sock");
-        let _other = admin::bind(&other, config::SocketMode::default()).unwrap();
+        let _other = admin::bind(&other, config::SocketMode::default())
+            .await
+            .unwrap();
         assert!(theirs.join("kept").exists());
         let mut left: Vec<_> = std::fs::read_dir(beside)
             .unwrap()
@@ -3212,7 +3314,9 @@ mod tests {
         // path is no longer than its final one.
         let room = 107 - dir.path().as_os_str().len() - "/".len();
         let longest = dir.path().join("s".repeat(room));
-        let _at_the_limit = admin::bind(&longest, config::SocketMode::default()).unwrap();
+        let _at_the_limit = admin::bind(&longest, config::SocketMode::default())
+            .await
+            .unwrap();
         assert_eq!(mode_of(&longest), 0o660);
         // So does one with a short file name.
         for name in ["a.s", "ab.s", "abc.s", "abcd.s"] {
@@ -3221,7 +3325,9 @@ mod tests {
             std::fs::create_dir_all(&deep).unwrap();
             let short = deep.join(name);
             assert_eq!(short.as_os_str().len(), 107);
-            let _short = admin::bind(&short, config::SocketMode::default()).unwrap();
+            let _short = admin::bind(&short, config::SocketMode::default())
+                .await
+                .unwrap();
             assert_eq!(mode_of(&short), 0o660);
             assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 1);
         }

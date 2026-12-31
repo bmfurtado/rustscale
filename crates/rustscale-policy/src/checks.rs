@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_types::{FilterRule, PortRange, ProviderIdentity, without_local};
 
 use crate::compile::{PolicyNode, PolicyUser, Tailnet};
@@ -324,20 +324,21 @@ impl Policy {
 impl Policy {
     /// A tailnet made up from the policy alone, to run its tests in when
     /// the real one is out of reach: every user the policy names, with one
-    /// device each, and one device for every tag. Their addresses are none
-    /// the policy writes out.
+    /// device each, and one device for every tag. Their addresses are in
+    /// no range the policy writes out, unless that range takes in the
+    /// whole tailnet or the policy leaves too few others.
     ///
     /// Tests that pass here can still fail on a real tailnet, where a user
     /// may have no device or a tag several.
     pub fn stand_in_tailnet(&self) -> (Vec<PolicyUser>, Vec<PolicyNode>) {
         let mut names = BTreeSet::new();
-        let mut written = IpSet::new();
+        let mut written: Vec<IpNet> = Vec::new();
         {
             let mut see = |alias: &Alias| match alias {
                 Alias::User(name) => {
                     names.insert(name.clone());
                 }
-                Alias::Prefix(net) => written.add_net(*net),
+                Alias::Prefix(net) => written.push(*net),
                 _ => {}
             };
             for acl in &self.acls {
@@ -378,9 +379,7 @@ impl Policy {
                 names.insert(name.clone());
             }
         }
-        for net in self.hosts.values() {
-            written.add_net(*net);
-        }
+        written.extend(self.hosts.values());
 
         // `alice@` and `alice@local` are one user, not two. An address
         // is a user at a provider, and with `@local` after it a local one
@@ -416,19 +415,14 @@ impl Policy {
                 role: rustscale_types::Role::Member,
             })
             .collect();
-        // Counted up from the start of Tailscale's ranges, past whatever
-        // the policy names.
-        let mut next: u32 = 0;
-        let mut addresses = || loop {
-            next += 1;
-            let [a, b] = [(next >> 16) as u16, next as u16];
-            let v4 = IpAddr::from(Ipv4Addr::from(
-                u32::from(Ipv4Addr::new(100, 64, 0, 0)) + next,
-            ));
-            let v6 = IpAddr::from(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, a, b));
-            if !written.contains(v4) && !written.contains(v6) {
-                return vec![v4, v6];
-            }
+        // From the start of Tailscale's ranges, past whatever the policy
+        // names.
+        let mut ranges = TAILNET_RANGES.map(|range| StandInRange::new(range, &written));
+        let mut addresses = || -> Vec<IpAddr> {
+            ranges
+                .iter_mut()
+                .filter_map(StandInRange::next_address)
+                .collect()
         };
         let mut nodes = Vec::new();
         for user in &users {
@@ -450,6 +444,55 @@ impl Policy {
             });
         }
         (users, nodes)
+    }
+}
+
+/// The ranges tailnet addresses come from, one for each address family.
+const TAILNET_RANGES: [IpNet; 2] = [
+    IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10)),
+    IpNet::V6(Ipv6Net::new_assert(
+        Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0),
+        48,
+    )),
+];
+
+/// Hands out the addresses of one family to the devices of
+/// [`Policy::stand_in_tailnet`].
+struct StandInRange {
+    range: IpNet,
+    /// What the policy names and what was handed out.
+    avoided: IpSet,
+    /// The same without the ranges the policy names, for when those leave
+    /// no address over.
+    taken: IpSet,
+}
+
+impl StandInRange {
+    fn new(range: IpNet, written: &[IpNet]) -> Self {
+        let mut avoided = IpSet::new();
+        let mut taken = IpSet::new();
+        // A range that takes in the whole tailnet is meant to have every
+        // device in it.
+        for net in written.iter().filter(|net| !net.contains(&range)) {
+            avoided.add_net(*net);
+            if net.prefix_len() == net.max_prefix_len() {
+                taken.add_net(*net);
+            }
+        }
+        Self {
+            range,
+            avoided,
+            taken,
+        }
+    }
+
+    /// `None` when the policy names every single address of the range.
+    fn next_address(&mut self) -> Option<IpAddr> {
+        let address = (self.avoided.first_free_in(self.range))
+            .or_else(|| self.taken.first_free_in(self.range))?;
+        self.avoided.add_addr(address);
+        self.taken.add_addr(address);
+        Some(address)
     }
 }
 
@@ -807,7 +850,91 @@ mod tests {
         assert!(nodes[6].tags.contains("tag:web") && nodes[6].user.is_none());
         // Addresses the policy writes out are left alone.
         assert_eq!(nodes[0].ips[0].to_string(), "100.64.0.3");
-        assert_eq!(nodes[0].ips[1].to_string(), "fd7a:115c:a1e0::3");
+        assert_eq!(nodes[0].ips[1].to_string(), "fd7a:115c:a1e0::1");
         assert_eq!(nodes[6].ips[0].to_string(), "100.64.0.9");
+    }
+
+    /// The addresses of the made-up devices of a policy with these hosts
+    /// and three tags.
+    fn stand_in_addresses(hosts: &str) -> Vec<Vec<String>> {
+        let policy = Policy::parse(&format!(
+            r#"{{"hosts": {{{hosts}}}, "tagOwners": {{"tag:a": [], "tag:b": [], "tag:c": []}}}}"#
+        ))
+        .unwrap();
+        let (_, nodes) = policy.stand_in_tailnet();
+        (nodes.iter())
+            .map(|node| node.ips.iter().map(IpAddr::to_string).collect())
+            .collect()
+    }
+
+    #[test]
+    fn made_up_devices_stay_in_the_tailnet_whatever_ranges_the_policy_names() {
+        let from_the_start = [
+            ["100.64.0.1", "fd7a:115c:a1e0::1"],
+            ["100.64.0.2", "fd7a:115c:a1e0::2"],
+            ["100.64.0.3", "fd7a:115c:a1e0::3"],
+        ];
+        // Ranges that take in the whole tailnet have every device in them.
+        for hosts in [
+            "",
+            r#""v4": "100.64.0.0/10""#,
+            r#""v6": "fd7a:115c:a1e0::/48""#,
+            r#""v4": "0.0.0.0/0", "v6": "::/0""#,
+            // Together they leave nothing else.
+            r#""low": "100.64.0.0/11", "high": "100.96.0.0/11""#,
+        ] {
+            assert_eq!(stand_in_addresses(hosts), from_the_start, "{hosts}");
+        }
+        // Any other range is left alone, in one family without the other.
+        assert_eq!(
+            stand_in_addresses(r#""v4": "100.64.0.0/11", "v6": "fd7a:115c:a1e0::/49""#)[0],
+            ["100.96.0.0", "fd7a:115c:a1e0:8000::"]
+        );
+        assert_eq!(
+            stand_in_addresses(r#""v4": "100.64.0.0/24""#)[2],
+            ["100.64.1.2", "fd7a:115c:a1e0::3"]
+        );
+        // Together with the one address these leave none free. The devices
+        // are put in the ranges, but not on the address.
+        let nearly_all: Vec<String> = (11..=31)
+            .map(|len| {
+                let net = format!("100.64.0.0/{len}").parse::<Ipv4Net>().unwrap();
+                let upper = u32::from(net.network()) + (1 << (32 - len));
+                format!(r#""n{len}": "{}/{len}""#, Ipv4Addr::from(upper))
+            })
+            .chain([r#""one": "100.64.0.1""#.to_owned()])
+            .collect();
+        assert_eq!(
+            (stand_in_addresses(&nearly_all.join(",")).iter())
+                .map(|ips| ips[0].as_str())
+                .collect::<Vec<_>>(),
+            ["100.64.0.2", "100.64.0.3", "100.64.0.4"]
+        );
+    }
+
+    #[test]
+    fn tests_checked_alone_hold_when_the_policy_names_the_tailnets_ranges() {
+        for (whole, inside) in [
+            ("100.64.0.0/10", "100.64.9.9"),
+            ("fd7a:115c:a1e0::/48", "[fd7a:115c:a1e0::9:9]"),
+        ] {
+            // The second rule is for sources in the tailnet's own ranges.
+            let policy = Policy::parse(&format!(
+                r#"{{
+                    "tagOwners": {{"tag:a": []}},
+                    "acls": [{{"action": "accept", "src": ["alice@"], "dst": ["{whole}:22"]}},
+                             {{"action": "accept", "src": ["*"], "dst": ["tag:a:443"]}}],
+                    "tests": [{{"src": "alice@", "accept": ["{inside}:22", "tag:a:443"],
+                                "deny": ["tag:a:80"]}}],
+                }}"#
+            ))
+            .unwrap();
+            let (users, nodes) = policy.stand_in_tailnet();
+            let tailnet = Tailnet {
+                users: &users,
+                nodes: &nodes,
+            };
+            assert_eq!(policy.run_tests(tailnet), Ok(()), "{whole}");
+        }
     }
 }

@@ -25,6 +25,8 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
+use crate::tcp::keep_alive;
+
 /// How often the certificate files are checked for changes.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -42,6 +44,11 @@ pub struct CertFiles {
 type Fingerprint = [u8; 32];
 
 impl CertFiles {
+    /// Whether a server could serve HTTPS with these files.
+    pub fn check(&self) -> anyhow::Result<()> {
+        self.load(&provider()).map(drop)
+    }
+
     /// Read both files. The key must belong to the first certificate.
     fn load(&self, provider: &CryptoProvider) -> anyhow::Result<(CertifiedKey, Fingerprint)> {
         let cert = read(&self.cert, "tls_cert_path")?;
@@ -215,6 +222,7 @@ async fn accept(
                 continue;
             }
         };
+        keep_alive(&stream);
         let acceptor = acceptor.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -360,6 +368,24 @@ mod tests {
     fn assert_ok(answer: &str) {
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.ends_with("ok"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn connections_over_tls_are_kept_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = CertFiles {
+            cert: dir.path().join("cert.pem"),
+            key: dir.path().join("key.pem"),
+        };
+        let ca = TestCa::new().unwrap();
+        write(&files, &ca.issue(&[NAME]).unwrap());
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut listener = TlsListener::new(tcp, files, RELOAD).unwrap();
+        let addr = axum::serve::Listener::local_addr(&listener).unwrap();
+        tokio::spawn(async move { get_health(addr, &ca).await });
+        let (stream, _) = axum::serve::Listener::accept(&mut listener).await;
+        let socket = socket2::SockRef::from(stream.get_ref().0);
+        assert!(socket.keepalive().unwrap());
     }
 
     #[tokio::test]

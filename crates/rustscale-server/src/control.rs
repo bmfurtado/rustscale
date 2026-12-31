@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustscale_core::{
     ChallengeError, NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer, SshCheckRefusal,
@@ -21,7 +21,9 @@ use rustscale_core::{
 };
 use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
 use rustscale_plugin_api::RegistrationId;
-use rustscale_types::{DiscoKey, IpNet, MachineKey, NodeId, NodeKey, UserId, is_exit_route};
+use rustscale_types::{
+    DiscoKey, IpNet, MachineKey, NodeId, NodeKey, UserId, check_hostinfo, is_exit_route,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -32,6 +34,14 @@ use crate::tailcfg::{self, parse_key};
 /// How often an idle map stream gets a keep-alive. Clients treat a stream
 /// silent for two minutes as dead.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(50);
+/// How often a client is asked whether it is still there (an HTTP/2 ping),
+/// and how long it has to answer. A client that is frozen or lost its
+/// network goes offline within the two together. hyper counts from the last
+/// frame it read, so pings are not in step with the keep-alives and cost an
+/// idle client traffic of their own: a shorter interval finds dead clients
+/// sooner and uses more of a phone's battery.
+const PING_INTERVAL: Duration = Duration::from_secs(50);
+const PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// Largest request body accepted inside the Noise channel. Requests carry
 /// a `Hostinfo` that is stored and sent on to every peer, so it is kept
 /// small; real clients send a few kilobytes.
@@ -172,6 +182,9 @@ where
         .with_state(state)
         .layer(Extension(session));
     hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .keep_alive_interval(PING_INTERVAL)
+        .keep_alive_timeout(PING_TIMEOUT)
         .serve_connection(TokioIo::new(app), TowerToHyperService::new(router))
         .await?;
     Ok(())
@@ -486,15 +499,30 @@ fn bad_request(msg: impl Into<String>) -> Response {
     (StatusCode::BAD_REQUEST, msg.into()).into_response()
 }
 
+/// Refuse a request whose `Hostinfo` Tailscale's clients could not read:
+/// it is stored and sent to every peer of the device, and each of them
+/// would refuse the map it is in.
+fn refuse_unreadable(
+    session: &Session,
+    hostinfo: &mut Option<serde_json::Value>,
+) -> Option<Response> {
+    let e = check_hostinfo(hostinfo.as_mut()?).err()?;
+    tracing::info!(machine_key = %session.machine_key, reason = %e, "malformed Hostinfo refused");
+    Some(bad_request(format!("malformed request: {e}")))
+}
+
 async fn register(
     State(state): State<AppState>,
     Extension(session): Extension<Session>,
     body: Bytes,
 ) -> Response {
-    let req: tailcfg::RegisterRequest = match serde_json::from_slice(&body) {
+    let mut req: tailcfg::RegisterRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid register request: {e}")),
     };
+    if let Some(refusal) = refuse_unreadable(&session, &mut req.hostinfo) {
+        return refusal;
+    }
     let Ok(Some(node_key)) = parse_key::<NodeKey>(&req.node_key) else {
         return bad_request("invalid NodeKey");
     };
@@ -633,6 +661,9 @@ async fn map(
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid map request: {e}")),
     };
+    if let Some(refusal) = refuse_unreadable(&session, &mut req.hostinfo) {
+        return refusal;
+    }
     let Ok(Some(node_key)) = parse_key::<NodeKey>(&req.node_key) else {
         return bad_request("invalid NodeKey");
     };
@@ -669,16 +700,17 @@ async fn map(
     };
 
     req.endpoints.truncate(MAX_ENDPOINTS);
-    if let Err(e) = tailnet
-        .update_endpoints(
-            node.id,
-            disco_key,
-            std::mem::take(&mut req.endpoints),
-            req.hostinfo.take(),
-            req.version,
-        )
-        .await
-    {
+    let (endpoints, hostinfo) = (std::mem::take(&mut req.endpoints), req.hostinfo.take());
+    let recorded = if req.stream {
+        tailnet
+            .fill_in_endpoints(node.id, disco_key, endpoints, hostinfo, req.version)
+            .await
+    } else {
+        tailnet
+            .update_endpoints(node.id, disco_key, endpoints, hostinfo, req.version)
+            .await
+    };
+    if let Err(e) = recorded {
         tracing::error!(error = %e, "updating endpoints");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }

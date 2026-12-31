@@ -33,7 +33,10 @@ the systemd unit:
 | Admin socket | `/var/run/rustscale/rustscale.sock` |
 | Listens on | `0.0.0.0:8080`, plain HTTP |
 
-`rustscale configtest` checks a config file without starting anything.
+`rustscale configtest` checks a config file without starting anything. It
+also reads the files the config names, such as certificates and secrets,
+so run it as root or as the server's user. It contacts nobody: whether an
+identity provider answers shows when the server starts.
 
 Back up `/var/lib/rustscale`. It holds the database and the server's
 Noise key; without the key every node has to log in again.

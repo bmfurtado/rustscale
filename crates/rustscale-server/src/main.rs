@@ -1,15 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
+use axum::serve::ListenerExt;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
 use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET, Log, LogFormat, parse_duration_secs};
+use rustscale_server::tcp::keep_alive;
 use rustscale_server::tls::{RELOAD_INTERVAL, TlsListener};
 use rustscale_server::{AppState, VersionInfo, admin};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_CONFIG: &str = "/etc/rustscale/config.toml";
@@ -172,9 +176,9 @@ enum UsersCommand {
         email: Option<String>,
     },
     /// Give a user a role: owner, admin, network-admin, it-admin,
-    /// billing-admin, auditor or member. Where `[oidc] role_groups` is
-    /// set, a user of the identity provider gets their role from their
-    /// groups again at their next login.
+    /// billing-admin, auditor or member. Where a login provider has
+    /// `role_groups`, its users get their role from their groups again at
+    /// their next login.
     SetRole {
         /// The user, as the LOGIN column of `users list` shows them. The
         /// `@local` may be left out.
@@ -496,14 +500,23 @@ enum PolicyCommand {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    let result = runtime.block_on(run(cli));
+    // Dropping the runtime instead would wait for blocking calls such as
+    // a DNS lookup that gets no answer.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Configtest => {
-            // Everything `serve` would refuse to start with that can be
-            // seen without starting.
-            Config::load(&cli.config)?.read_extra_records()?;
+            rustscale_server::check_config(&Config::load(&cli.config)?)?;
             println!("config ok");
             Ok(())
         }
@@ -548,6 +561,29 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         );
     }
 
+    // Before anything is written or looked up: a second server started by
+    // mistake must find out here, without touching the database or the
+    // admin socket of the one that runs. Clients that connect from now on
+    // are answered once the server is up.
+    let listener = tokio::net::TcpListener::bind(config.listen_addr)
+        .await
+        .with_context(|| format!("binding {}", config.listen_addr))?;
+    let addr = listener.local_addr()?;
+    let listener = match config.tls() {
+        Some(files) => Public::Tls(TlsListener::new(listener, files, RELOAD_INTERVAL)?),
+        None => Public::Plain(listener),
+    };
+    let metrics_listener = match config.metrics_listen_addr {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding metrics_listen_addr {addr}"))?,
+        ),
+        None => None,
+    };
+    let admin_listener = admin::bind(&config.admin_socket, config.admin_socket_permission).await?;
+    let _admin_socket = admin::SocketFile::new(&config.admin_socket)?;
+
     let key_path = &config.noise_private_key_path;
     let control_key = ControlKey::load_or_create(key_path)
         .with_context(|| format!("loading Noise key {}", key_path.display()))?;
@@ -587,26 +623,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         }
     }
 
-    let admin_listener = admin::bind(&config.admin_socket, config.admin_socket_permission)?;
-    let listener = tokio::net::TcpListener::bind(config.listen_addr)
-        .await
-        .with_context(|| format!("binding {}", config.listen_addr))?;
-    let addr = listener.local_addr()?;
-    // Before anything says the server is up: certificate files that cannot
-    // be used stop it here.
-    let listener = match config.tls() {
-        Some(files) => Public::Tls(TlsListener::new(listener, files, RELOAD_INTERVAL)?),
-        None => Public::Plain(listener),
-    };
-    // Likewise a metrics address that cannot be bound.
-    let metrics_listener = match config.metrics_listen_addr {
-        Some(addr) => Some(
-            tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("binding metrics_listen_addr {addr}"))?,
-        ),
-        None => None,
-    };
     let metrics_addr = match &metrics_listener {
         Some(listener) => listener.local_addr()?.to_string(),
         None => "off".to_owned(),
@@ -621,9 +637,15 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut signals = StopSignals::new().context("listening for signals")?;
+    let on_signal = shutdown_tx.clone();
     tokio::spawn(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
+        signals.next().await;
+        tracing::info!("stopping");
+        let _ = on_signal.send(true);
+        signals.next().await;
+        tracing::warn!("asked to stop again: exiting without cleaning up");
+        std::process::exit(1);
     });
     let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|stop| *stop).await;
@@ -635,12 +657,13 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(stopped(shutdown_rx.clone()));
     let metrics = metrics_listener.map(|listener| {
+        let listener = listener.tap_io(|stream| keep_alive(stream));
         axum::serve(listener, rustscale_server::metrics_router(state.clone()))
             .with_graceful_shutdown(stopped(shutdown_rx.clone()))
     });
     let tailnet = state.tailnet.clone();
     let router = rustscale_server::router(state);
-    let stop_public = stopped(shutdown_rx);
+    let stop_public = stopped(shutdown_rx.clone());
     let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match listener {
         Public::Tls(listener) => Box::pin(async {
             axum::serve(listener, router)
@@ -648,31 +671,59 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 .await
         }),
         Public::Plain(listener) => Box::pin(async {
+            let listener = listener.tap_io(|stream| keep_alive(stream));
             axum::serve(listener, router)
                 .with_graceful_shutdown(stop_public)
                 .await
         }),
     };
-    let result = tokio::try_join!(async { admin.await }, public, async {
-        match metrics {
-            Some(metrics) => metrics.await,
-            None => Ok(()),
+    let serving = async {
+        tokio::try_join!(async { admin.await }, public, async {
+            match metrics {
+                Some(metrics) => metrics.await,
+                None => Ok(()),
+            }
+        })
+    };
+    let too_long = async {
+        stopped(shutdown_rx.clone()).await;
+        tokio::time::sleep(FINISH_REQUESTS).await;
+    };
+    let serving = async {
+        let result = tokio::select! {
+            result = serving => result.map(drop),
+            () = too_long => {
+                tracing::warn!("closing connections with a request still in progress");
+                Ok(())
+            }
+        };
+        // Also when serving ended by itself, with an error.
+        let _ = shutdown_tx.send(true);
+        result
+    };
+    // Records published for certificates go with the server. A provider
+    // that hangs must not keep the process from stopping, and connections
+    // that take their time must not take it from the provider.
+    let cleanup = async {
+        stopped(shutdown_rx.clone()).await;
+        let closing = tokio::time::timeout(CHALLENGE_CLEANUP, tailnet.close_challenges());
+        if closing.await.is_err() {
+            tracing::warn!("some certificate challenge records were left in the DNS zone");
         }
-    });
-    // Records published for certificates go with the server. A
-    // provider that hangs must not keep the process from stopping.
-    let cleanup = tokio::time::timeout(CHALLENGE_CLEANUP, tailnet.close_challenges());
-    if cleanup.await.is_err() {
-        tracing::warn!("some certificate challenge records were left in the DNS zone");
-    }
-    let _ = std::fs::remove_file(&config.admin_socket);
+    };
+    let (result, ()) = tokio::join!(serving, cleanup);
     result?;
     Ok(())
 }
 
-/// How long shutdown waits for the DNS provider to take back the
-/// records published for certificates.
-const CHALLENGE_CLEANUP: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long shutdown waits for requests in progress.
+const FINISH_REQUESTS: Duration = Duration::from_secs(5);
+
+/// How long shutdown waits for the DNS provider to take back the records
+/// published for certificates. It runs beside [`FINISH_REQUESTS`], and
+/// both leave room in the 10 seconds after which Docker kills a container
+/// it was asked to stop.
+const CHALLENGE_CLEANUP: Duration = Duration::from_secs(8);
 
 /// The listener clients reach: plain HTTP, or HTTPS.
 #[derive(Debug)]
@@ -681,19 +732,26 @@ enum Public {
     Tls(TlsListener),
 }
 
-/// Waits until the server is asked to stop: Ctrl-C in a terminal, or the
-/// SIGTERM that `docker stop` and systemd send. The server runs as the first
-/// process of its container, where a SIGTERM nobody listens for does nothing.
-async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let interrupt = tokio::signal::ctrl_c();
-    match signal(SignalKind::terminate()) {
-        Ok(mut terminate) => tokio::select! {
-            _ = interrupt => {}
-            _ = terminate.recv() => {}
-        },
-        Err(_) => {
-            let _ = interrupt.await;
+/// Requests to stop the server: Ctrl-C in a terminal, or the SIGTERM that
+/// `docker stop` and systemd send. The server runs as the first process of
+/// its container, where a SIGTERM nobody listens for does nothing.
+struct StopSignals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl StopSignals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
         }
     }
 }

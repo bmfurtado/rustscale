@@ -3,7 +3,10 @@
 //! clients is covered by `tests/official_clients.rs`.
 
 use std::io::Read;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
@@ -14,12 +17,25 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustscale_noise::{ControlKey, EARLY_PAYLOAD_MAGIC, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
 use rustscale_types::NodeId;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use x25519_dalek::StaticSecret;
 
 use crate::config::Config;
 use crate::{AppState, build_tailnet, router};
+
+/// Put the clock in the test's hands. It then jumps to the next timer
+/// whenever nobody has work to do, without waiting for what is on its way
+/// through a socket. Here it moves in small steps, so that a client has
+/// answered a ping long before its time is up.
+fn pause_clock() {
+    tokio::time::pause();
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+}
 
 struct Server {
     addr: std::net::SocketAddr,
@@ -53,6 +69,11 @@ async fn server_from(config: Config) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state.clone());
+    // What is written arrives at once, or a paused clock (`pause_clock`)
+    // would run ahead of what the kernel holds back.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+        stream.set_nodelay(true).unwrap();
+    });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server { addr, state }
 }
@@ -72,6 +93,7 @@ impl Server {
 
     async fn http1(&self, req: hyper::Request<Full<Bytes>>) -> hyper::Response<Incoming> {
         let stream = TcpStream::connect(self.addr).await.unwrap();
+        stream.set_nodelay(true).unwrap();
         let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
         tokio::spawn(conn.with_upgrades());
         sender.send_request(req).await.unwrap()
@@ -85,6 +107,18 @@ impl Server {
     /// [`connect`](Self::connect) for a client of capability version
     /// `version`.
     async fn connect_as(&self, machine: u8, version: u16) -> NoiseClient {
+        self.connect_freezable(machine, version, Arc::default())
+            .await
+    }
+
+    /// [`connect_as`](Self::connect_as) for a client that reads nothing
+    /// more from its connection, and so answers nothing, while `frozen`.
+    async fn connect_freezable(
+        &self,
+        machine: u8,
+        version: u16,
+        frozen: Arc<AtomicBool>,
+    ) -> NoiseClient {
         let secret = StaticSecret::from([machine; 32]);
         let (init, handshake) =
             rustscale_noise::client_initiate(&secret, &self.state.control_key.public(), version);
@@ -103,6 +137,7 @@ impl Server {
         let mut response = [0u8; 51];
         io.read_exact(&mut response).await.unwrap();
         let (tx, rx) = handshake.finish(&response).unwrap();
+        let io = Freezable { io, frozen };
         let mut app = rustscale_noise::spawn_transport(io, tx, rx);
 
         let mut header = [0u8; 9];
@@ -124,6 +159,44 @@ impl Server {
             .unwrap();
         tokio::spawn(conn);
         NoiseClient { sender }
+    }
+}
+
+/// A connection whose reader stops while it is frozen. The socket stays
+/// open, as that of a suspended process does.
+struct Freezable<S> {
+    io: S,
+    frozen: Arc<AtomicBool>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Freezable<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.frozen.load(Ordering::Relaxed) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Freezable<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -1092,6 +1165,114 @@ async fn a_tagged_node_is_shown_under_the_tagged_devices_account_and_sends_no_fi
             (on_laptop["Node"]["User"].as_u64().unwrap(), "alice@local"),
             (tagged_devices, "tagged-devices")
         ]
+    );
+}
+
+/// Clients report changes in requests that overlap with the one that
+/// opens their map stream, which may be older and handled later.
+#[tokio::test]
+async fn opening_a_map_stream_replaces_nothing_the_device_reported() {
+    let server = server().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let store = &server.state.tailnet.plugins().store;
+    let stored = async || store.get_node(NodeId(1)).await.unwrap().unwrap();
+    let request = |stream: bool, disco: u8, endpoints: Value, version: u32, hostname: &str| {
+        json!({
+            "Version": version, "NodeKey": node_key(1), "Stream": stream, "OmitPeers": !stream,
+            "DiscoKey": format!("discokey:{}", format!("{disco:02x}").repeat(32)),
+            "Endpoints": endpoints,
+            "Hostinfo": {"Hostname": hostname, "RoutableIPs": [format!("10.{disco}.0.0/16")]},
+        })
+    };
+
+    // Nothing was reported yet but at registration, so the stream's
+    // request fills in the rest.
+    let old = request(true, 1, json!(["192.0.2.1:1"]), 130, "old");
+    let first = a.post("/machine/map", old.clone()).await;
+    assert_eq!(first.status(), 200);
+    let node = stored().await;
+    assert_eq!(node.endpoints, ["192.0.2.1:1".parse().unwrap()]);
+    assert!(node.disco_key.is_some());
+    assert_eq!(node.cap_version, Some(130));
+    assert_eq!(node.hostname, "node-a");
+
+    // An update, and then a stream request written before it.
+    for endpoints in [json!(["192.0.2.2:2"]), json!([])] {
+        let new = request(false, 2, endpoints.clone(), 131, "new");
+        assert_eq!(a.post("/machine/map", new).await.status(), 200);
+        let updated = stored().await;
+        assert_eq!(json!(updated.endpoints), endpoints);
+        assert_eq!(
+            (updated.hostname.as_str(), updated.cap_version),
+            ("new", Some(131))
+        );
+        let late = a.post("/machine/map", old.clone()).await;
+        assert_eq!(late.status(), 200);
+        assert_eq!(stored().await, updated);
+    }
+}
+
+/// One `Hostinfo` that clients cannot read costs everyone who is sent it
+/// the whole map, so none gets in.
+#[tokio::test]
+async fn a_malformed_hostinfo_is_refused_and_never_sent_to_peers() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut b = server.connect(2).await;
+
+    let malformed = json!({"Hostname": "node-b", "OS": 5});
+    let refusal = async |res: hyper::Response<Incoming>| {
+        assert_eq!(res.status(), 400);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "malformed request: Hostinfo.OS is not a string");
+    };
+    let register = json!({
+        "NodeKey": node_key(2), "Auth": {"AuthKey": key}, "Hostinfo": malformed,
+    });
+    refusal(b.post("/machine/register", register).await).await;
+    let store = &server.state.tailnet.plugins().store;
+    assert_eq!(store.list_nodes().await.unwrap().len(), 1);
+
+    // A device that is registered already is held to the same.
+    b.register(2, "node-b", Some(&key)).await;
+    let registered = store.get_node(NodeId(2)).await.unwrap().unwrap();
+    for stream in [false, true] {
+        let map = json!({
+            "NodeKey": node_key(2), "OmitPeers": true, "Stream": stream, "Hostinfo": malformed,
+        });
+        refusal(b.post("/machine/map", map).await).await;
+    }
+    let after = store.get_node(NodeId(2)).await.unwrap().unwrap();
+    assert_eq!(after, registered);
+
+    // One stored before there was a check is left out, and the peer is
+    // otherwise shown as it is.
+    let mut stored = after;
+    stored.hostinfo = Some(malformed);
+    store.update_node(stored).await.unwrap();
+    store.bump_generation().await.unwrap();
+    let map = a.map_stream(1, "").await.raw().await.unwrap();
+    assert_eq!(map["Peers"][0]["Name"], "node-b.rustscale.internal.");
+    assert_eq!(map["Peers"][0].get("Hostinfo"), None, "{map}");
+
+    // Until the device reports again, with what a newer client may add.
+    let map = json!({
+        "NodeKey": node_key(2), "OmitPeers": true,
+        "Hostinfo": {"Hostname": "node-b", "OS": "linux", "Orbit": [1]},
+    });
+    assert_eq!(b.post("/machine/map", map).await.status(), 200);
+    let map = a.map_stream(1, "").await.raw().await.unwrap();
+    assert_eq!(
+        map["Peers"][0]["Hostinfo"],
+        json!({"Hostname": "node-b", "OS": "linux", "Orbit": [1]})
     );
 }
 
@@ -2398,8 +2579,9 @@ async fn one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server() {
     assert!(action["holdAndDelegate"].is_string(), "{action}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() {
+    pause_clock();
     let server = server().await;
     let key = server.auth_key("alice", Default::default()).await;
     let mut laptop = server.connect(1).await;
@@ -2480,6 +2662,8 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
             store.put_ssh_check_proof(proof).await.unwrap();
         }
         tokio::time::advance(time).await;
+        // The client answers the ping that was due meanwhile.
+        tokio::time::sleep(Duration::from_millis(200)).await;
     };
     pass(Duration::from_secs(3601)).await;
     assert!(desk.get(ask).await.1["holdAndDelegate"].is_string());
@@ -3237,6 +3421,58 @@ async fn metrics_count_registrations_map_responses_and_connected_nodes() {
 }
 
 #[tokio::test]
+async fn a_client_that_answers_nothing_goes_offline_and_is_disconnected() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    let mut nodes = Vec::new();
+    let mut clients = Vec::new();
+    let mut streams = Vec::new();
+    let frozen = Arc::new(AtomicBool::new(false));
+    for (n, freezes) in [(1, Arc::clone(&frozen)), (2, Arc::default())] {
+        let mut client = server.connect_freezable(n, 130, freezes).await;
+        client.register(n, &format!("node-{n}"), Some(&key)).await;
+        let mut stream = client.map_stream(n, "").await;
+        nodes.push(stream.next().await.unwrap()["Node"]["ID"].as_u64().unwrap());
+        clients.push(client);
+        streams.push(stream);
+    }
+    // A session with no request on it.
+    let idle = server.connect_freezable(3, 130, Arc::clone(&frozen)).await;
+    let online = |n: usize| server.state.tailnet.is_online(NodeId(nodes[n]));
+    assert!(online(0) && online(1));
+
+    frozen.store(true, Ordering::Relaxed);
+    // The clock is the test's from here, so the wait takes no time.
+    pause_clock();
+    let deadline = tokio::time::Instant::now() + super::PING_INTERVAL + super::PING_TIMEOUT;
+    while online(0) {
+        let late = deadline + Duration::from_secs(5);
+        assert!(tokio::time::Instant::now() < late, "still online");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // One that answers stays, however long nothing else is said.
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(online(1));
+    tokio::time::resume();
+
+    // Both frozen clients find their connection closed when they wake.
+    frozen.store(false, Ordering::Relaxed);
+    for mut client in [clients.remove(0), idle] {
+        let req = hyper::Request::get("http://localhost/machine/none")
+            .body(Full::default())
+            .unwrap();
+        // Writing wakes the connection, which then reads again.
+        let answer = client.sender.send_request(req);
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
+    }
+}
+
+#[tokio::test]
 async fn metrics_count_logouts_failed_registrations_and_keep_alives() {
     let server = server_with("operation_timeout = \"1s\"").await;
     let key = server.auth_key("alice", Default::default()).await;
@@ -3250,7 +3486,7 @@ async fn metrics_count_logouts_failed_registrations_and_keep_alives() {
     // the wait for one takes no time.
     let mut stream = a.map_stream(1, "").await;
     stream.next().await.unwrap();
-    tokio::time::pause();
+    pause_clock();
     for _ in 0..2 {
         loop {
             let frame = stream.body.frame().await.unwrap().unwrap();

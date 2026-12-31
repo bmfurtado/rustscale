@@ -111,6 +111,8 @@ impl Idp {
 
     fn config(&self) -> OidcConfig {
         OidcConfig {
+            name: "oidc".into(),
+            title: None,
             issuer: self.issuer(),
             client_id: CLIENT_ID.into(),
             client_secret: CLIENT_SECRET.into(),
@@ -282,6 +284,11 @@ async fn the_plugin_keeps_the_rules_of_every_login_provider() {
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
     rustscale_plugin_api::testing::auth::suite(&oidc).await;
     assert_eq!(oidc.title(), "127.0.0.1");
+    let mut named = idp.config();
+    named.name = "partners".into();
+    named.title = Some("Partner Ltd".into());
+    let named = OidcLogin::discover(named).await.unwrap();
+    assert_eq!((named.name(), named.title()), ("partners", "Partner Ltd"));
     let user = |issuer: String| ProviderIdentity::new(issuer, "alice");
     assert!(oidc.vouches_for(&user(idp.issuer())));
     assert!(!oidc.vouches_for(&user(format!("{}/other", idp.issuer()))));
@@ -853,6 +860,8 @@ mod claim_rules {
 
     fn config() -> OidcConfig {
         OidcConfig {
+            name: "oidc".into(),
+            title: None,
             issuer: String::new(),
             client_id: String::new(),
             client_secret: String::new(),

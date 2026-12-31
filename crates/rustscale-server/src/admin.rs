@@ -1510,19 +1510,72 @@ async fn expire_node(
     Ok(Json(node_view(&state, &serving, &without_ipv4, node, user)))
 }
 
-/// Bind the admin socket, replacing a stale one, with file mode `mode`:
-/// who may open it administers the server.
+/// Fail if a server is listening at `path`. A socket whose server is gone
+/// refuses connections.
+async fn ensure_not_in_use(path: &Path) -> anyhow::Result<()> {
+    use std::io::ErrorKind;
+    match tokio::net::UnixStream::connect(path).await {
+        Ok(_) => anyhow::bail!(
+            "another server is already running with the admin socket {}",
+            path.display()
+        ),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "checking whether a server uses the admin socket {}",
+                path.display()
+            )
+        }),
+    }
+}
+
+/// The admin socket's file, removed when this is dropped unless another
+/// server has put its own socket there since.
+#[derive(Debug)]
+pub struct SocketFile {
+    path: std::path::PathBuf,
+    /// Device and inode.
+    id: (u64, u64),
+}
+
+impl SocketFile {
+    /// The file that is at `path` now.
+    pub fn new(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            id: Self::id(path)?,
+        })
+    }
+
+    fn id(path: &Path) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).map(|file| (file.dev(), file.ino()))
+    }
+}
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        if Self::id(&self.path).is_ok_and(|id| id == self.id) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Bind the admin socket with file mode `mode`: who may open it
+/// administers the server. A stale socket is replaced, one that another
+/// server listens on is not.
 ///
 /// A socket is created with whatever mode the process's umask leaves, and
 /// a connection made before its mode is set stays open afterwards. So the
 /// socket is made inside a directory only this user can enter, given its
 /// mode there, and then moved into place.
-pub fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixListener> {
+pub async fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::DirBuilderExt;
 
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
     let dir = dir.unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    ensure_not_in_use(path).await?;
 
     // Socket paths are limited to about a hundred bytes, so the socket's
     // first path is no longer than its final one, for any file name of

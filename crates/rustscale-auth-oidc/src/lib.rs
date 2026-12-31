@@ -64,6 +64,11 @@ const RESERVED_PARAMS: &[&str] = &[
 /// Settings for one OpenID Connect provider.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OidcConfig {
+    /// What the server calls the provider: `oidc`, or a name of its own
+    /// where there are several.
+    pub name: String,
+    /// What people know the provider by. The issuer's host if left out.
+    pub title: Option<String>,
     /// The provider's issuer URL. Discovery reads
     /// `<issuer>/.well-known/openid-configuration`.
     pub issuer: String,
@@ -102,6 +107,7 @@ pub struct OidcConfig {
 impl fmt::Debug for OidcConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OidcConfig")
+            .field("name", &self.name)
             .field("issuer", &self.issuer)
             .field("client_id", &self.client_id)
             .field("scopes", &self.scopes)
@@ -185,7 +191,7 @@ pub struct OidcLogin {
     config: OidcConfig,
     http: reqwest::Client,
     provider: RwLock<Arc<Provider>>,
-    /// The issuer's host, which people know the provider by.
+    /// What people know the provider by.
     title: String,
 }
 
@@ -215,15 +221,15 @@ fn redirect_url(login: &LoginRequest) -> PluginResult<RedirectUrl> {
         .map_err(|e| PluginError::Invalid(format!("callback address {}: {e}", login.callback_url)))
 }
 
-impl OidcLogin {
-    /// Check the configuration and read the provider's discovery
-    /// document and signing keys. Fails if the provider is unreachable,
-    /// so a typo in the issuer is found at startup, not at first login.
-    pub async fn discover(config: OidcConfig) -> Result<Self, OidcError> {
-        if config.client_id.is_empty() {
+impl OidcConfig {
+    /// Find the mistakes that can be seen without asking the provider.
+    pub fn check(&self) -> Result<(), OidcError> {
+        if self.client_id.is_empty() {
             return Err(OidcError::Config("client_id is empty".into()));
         }
-        if let Some(name) = config
+        IssuerUrl::new(self.issuer.clone())
+            .map_err(|e| OidcError::Config(format!("issuer URL: {e}")))?;
+        if let Some(name) = self
             .extra_params
             .keys()
             .find(|k| RESERVED_PARAMS.contains(&k.as_str()))
@@ -232,6 +238,16 @@ impl OidcLogin {
                 "extra_params may not set {name:?}"
             )));
         }
+        Ok(())
+    }
+}
+
+impl OidcLogin {
+    /// Check the configuration and read the provider's discovery
+    /// document and signing keys. Fails if the provider is unreachable,
+    /// so a typo in the issuer is found at startup, not at first login.
+    pub async fn discover(config: OidcConfig) -> Result<Self, OidcError> {
+        config.check()?;
         let http = reqwest::Client::builder()
             // The provider's endpoints come from its discovery document;
             // following redirects from them would let it point the
@@ -241,10 +257,11 @@ impl OidcLogin {
             .build()
             .map_err(|e| OidcError::Config(format!("HTTP client: {e}")))?;
         let client = fetch_provider(&config, &http).await?;
-        let title = IssuerUrl::new(config.issuer.clone())
-            .ok()
-            .and_then(|issuer| issuer.url().host_str().map(str::to_owned))
-            .unwrap_or_else(|| config.issuer.clone());
+        let title = config.title.clone().or_else(|| {
+            let issuer = IssuerUrl::new(config.issuer.clone()).ok()?;
+            issuer.url().host_str().map(str::to_owned)
+        });
+        let title = title.unwrap_or_else(|| config.issuer.clone());
         Ok(Self {
             config,
             title,
@@ -397,8 +414,8 @@ fn describe(e: &dyn std::error::Error) -> String {
 
 #[async_trait]
 impl InteractiveAuth for OidcLogin {
-    fn name(&self) -> &'static str {
-        PLUGIN
+    fn name(&self) -> &str {
+        &self.config.name
     }
 
     fn title(&self) -> &str {

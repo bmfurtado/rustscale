@@ -115,7 +115,6 @@ pub struct MapRequest {
     #[serde(deserialize_with = "null_as_default")]
     pub endpoints: Vec<SocketAddr>,
     pub omit_peers: bool,
-    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
