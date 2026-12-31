@@ -155,7 +155,8 @@ ready components).
 - What the console does to a machine is checked where it counts, on
   official Tailscale clients: one approved in the browser starts
   running, and sees its peer renamed, with the route that was enabled,
-  and gone once it is removed.
+  and gone once it is removed. A policy file saved in the browser takes
+  their peers away.
 
 Headscale has no console, so there is nothing to compare against
 there.

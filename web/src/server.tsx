@@ -11,9 +11,19 @@ import {
   useRef,
   useState,
 } from "react";
-import { type Action, ApiError, type Session, callServer, describe } from "./api";
+import {
+  type Action,
+  ApiError,
+  type Method,
+  type Sent,
+  type Session,
+  callServer,
+  describe,
+} from "./api";
 
 interface Server {
+  /** A call whose answer is not JSON, or whose headers matter. */
+  send: (method: Method, path: string, sent?: Sent) => Promise<Response>;
   get: (path: string) => Promise<unknown>;
   post: (path: string, body?: unknown) => Promise<unknown>;
   remove: (path: string) => Promise<unknown>;
@@ -31,9 +41,9 @@ interface ServerProviderProps {
 
 export function ServerProvider({ session, onSignedOut, children }: ServerProviderProps) {
   const server = useMemo<Server>(() => {
-    const call = async (method: "GET" | "POST" | "DELETE", path: string, body?: unknown) => {
+    const send = async (method: Method, path: string, sent?: Sent) => {
       try {
-        return await callServer(session, method, path, body);
+        return await callServer(session, method, path, sent);
       } catch (error) {
         // The session has ended, or was ended by someone else.
         if (error instanceof ApiError && error.status === 401) {
@@ -42,7 +52,15 @@ export function ServerProvider({ session, onSignedOut, children }: ServerProvide
         throw error;
       }
     };
+    /** What the server answers, or `null` where it answers nothing. */
+    const call = async (method: Method, path: string, body?: unknown): Promise<unknown> => {
+      const json = { headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+      const response = await send(method, path, body === undefined ? undefined : json);
+      const text = await response.text();
+      return text ? (JSON.parse(text) as unknown) : null;
+    };
     return {
+      send,
       get: (path) => call("GET", path),
       post: (path, body) => call("POST", path, body),
       remove: (path) => call("DELETE", path),

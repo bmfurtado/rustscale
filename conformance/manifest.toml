@@ -1509,10 +1509,20 @@ tests = [
 ]
 
 [[feature]]
+id = "ext.web-ui.policy"
+area = "web-ui"
+source = "rustscale"
+description = "The policy file in the admin console: read, edit, check and save it, with a save refused when someone else changed the file meanwhile"
+status = "implemented"
+tests = [
+    "rustscale-server::an_administrator_edits_the_policy_in_a_browser",
+]
+
+[[feature]]
 id = "ext.web-ui"
 area = "web-ui"
 source = "rustscale"
-description = "Web admin UI: users, keys, access controls, DNS and settings pages"
+description = "Web admin UI: users, keys, DNS and settings pages"
 status = "planned"
 
 [[feature]]

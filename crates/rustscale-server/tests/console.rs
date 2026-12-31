@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, require_docker};
@@ -47,6 +48,15 @@ macro_rules! require {
             return;
         }
     };
+}
+
+/// Has the tests of this file take turns. Chromium drops the requests
+/// under way when the machine's network changes, as it does when another
+/// test starts or removes a container.
+fn alone() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    // A test that failed has had its turn as well.
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A new one-time link that signs `user` in.
@@ -94,6 +104,7 @@ fn drive(
 #[ignore = "needs node and a browser; run in the integration CI job"]
 fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
     require!(missing());
+    let _turn = alone();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // No clients here, so no relays to fetch.
     let server = RustscaleProcess::start_with_tls(bin, "[derp]\nurls = []\n").unwrap();
@@ -129,6 +140,7 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
 #[ignore = "needs docker, node and a browser; run in the integration CI job"]
 fn an_administrator_manages_machines_in_a_browser() {
     require!(missing());
+    let _turn = alone();
     require_docker!();
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
@@ -221,5 +233,58 @@ fn an_administrator_manages_machines_in_a_browser() {
     require!(drive(&server, "machines.mjs", "erin@local", &erin, expire));
     newcomer
         .wait_for_state("NeedsLogin", Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+}
+
+/// The policy file written in the browser is the one official clients
+/// live by, and a file that is wrong or was changed meanwhile is not
+/// saved.
+#[test]
+#[ignore = "needs docker, node and a browser; run in the integration CI job"]
+fn an_administrator_edits_the_policy_in_a_browser() {
+    require!(missing());
+    let _turn = alone();
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    for (name, role) in [
+        ("alice", "member"),
+        ("bob", "member"),
+        ("nora", "network-admin"),
+        ("ivan", "it-admin"),
+    ] {
+        server.create_user(name).unwrap();
+        server.admin(&["users", "set-role", name, role]).unwrap();
+    }
+    let ca = server.ca_file().unwrap();
+    // Of two users: the devices of one are shown to each other whatever
+    // the policy says.
+    let laptop = TailscaleNode::start_trusting(&net, "laptop", ca).unwrap();
+    let desktop = TailscaleNode::start_trusting(&net, "desktop", ca).unwrap();
+    for (node, user) in [(&laptop, "alice"), (&desktop, "bob")] {
+        let key = server.create_auth_key(user, &[]).unwrap();
+        let joined = node.up(&server.login_server(), &key, Duration::from_secs(60));
+        let joined = joined.unwrap();
+        assert!(joined.success, "{}\n{}", joined.output, server.logs());
+    }
+    laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+
+    // Nobody has set a file yet, and an IT admin can only read it.
+    let read = ("CONSOLE_STEP", "read");
+    let ivan = link(&server, "ivan");
+    require!(drive(&server, "policy.mjs", "ivan@local", &ivan, read));
+    assert_eq!(server.policy().unwrap(), None);
+
+    // Under the file saved here no machine reaches another, so the
+    // clients are told of no peers.
+    let write = ("CONSOLE_STEP", "write");
+    let nora = link(&server, "nora");
+    require!(drive(&server, "policy.mjs", "nora@local", &nora, write));
+    let saved = server.policy().unwrap().unwrap();
+    assert!(saved.contains("// Written in the console."), "{saved}");
+    laptop
+        .wait_for_peer_names(&[], Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { type Session, describe, fetchSession, signOut } from "./api";
 import { MachinePage } from "./machine";
 import { Machines } from "./machines";
+import { Policy, type PolicyDraft, isEdited } from "./policy";
 import { ROLES } from "./roles";
 import { Link, usePath } from "./router";
 import { ServerProvider } from "./server";
@@ -106,6 +107,9 @@ function Console({ session, onSignedOut }: ConsoleProps) {
           <Link to="/machines" current={path.startsWith("/machines")}>
             Machines
           </Link>
+          <Link to="/policy" current={path === "/policy"}>
+            Access policy
+          </Link>
         </nav>
         <div className="who">
           <span className="account" title={user.login}>
@@ -132,11 +136,24 @@ function Console({ session, onSignedOut }: ConsoleProps) {
 }
 
 function Page({ path, session }: { path: string; session: Session }) {
+  const [draft, setDraft] = useState<PolicyDraft | null>(null);
+  const edited = isEdited(draft);
+  useEffect(() => {
+    if (!edited) {
+      return;
+    }
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [edited]);
   if (path === "/") {
     return <Overview session={session} />;
   }
   if (path === "/machines") {
     return <Machines />;
+  }
+  if (path === "/policy") {
+    return <Policy draft={draft} setDraft={setDraft} />;
   }
   const machine = /^\/machines\/(\d+)$/.exec(path)?.[1];
   return machine ? <MachinePage key={machine} id={machine} /> : <NotFound />;
