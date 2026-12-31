@@ -34,6 +34,7 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{
     Actor, AuthKeyId, DerpMap, DiscoKey, MachineKey, Node, NodeId, NodeKey, Role, User, UserId,
+    check_hostinfo,
 };
 use tokio::sync::watch;
 
@@ -2820,6 +2821,19 @@ impl Tailnet {
         // node's.
         let config = &self.inner.config;
         for node in &mut nodes {
+            // Clients refuse a whole map over one `Hostinfo` they cannot
+            // read. The server takes none in; this is for one a store
+            // still holds from before it checked.
+            if let Some(hostinfo) = &mut node.hostinfo
+                && let Err(e) = check_hostinfo(hostinfo)
+            {
+                tracing::warn!(
+                    node = node.id.0,
+                    reason = %e,
+                    "leaving out what a node reported of itself until it reports again"
+                );
+                node.hostinfo = None;
+            }
             node.approved_routes
                 .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
         }
