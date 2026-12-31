@@ -1565,11 +1565,15 @@ status = "implemented"
 tests = ["rustscale-server::an_administrator_switches_device_approval_in_a_browser"]
 
 [[feature]]
-id = "ext.web-ui"
+id = "ext.web-ui.dns"
 area = "web-ui"
 source = "rustscale"
-description = "Web admin UI: DNS page"
-status = "planned"
+description = "DNS in the admin console: switch MagicDNS, edit nameservers, split DNS and search domains; what the configuration file has is shown as fixed (docs/decisions/0026)"
+status = "implemented"
+tests = [
+    "rustscale-server::a_network_admin_changes_dns_settings_in_a_browser",
+    "rustscale-server::the_console_is_told_which_dns_settings_the_file_has",
+]
 
 [[feature]]
 id = "ext.mullvad-exit-nodes"
