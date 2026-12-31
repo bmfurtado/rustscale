@@ -15,8 +15,12 @@ use anyhow::{Context, bail};
 const PROVIDER: &str = "github.com/tailscale/terraform-provider-tailscale@v0.30.0";
 const TERRAFORM_VERSION: &str = "1.17.3";
 
+/// Runs `go` in the version the provider asks for: an older one that is
+/// installed fetches it, also where `GOTOOLCHAIN` says not to, as
+/// `actions/setup-go` has it.
 fn go(command: &mut Command) -> anyhow::Result<Output> {
     let out = command
+        .env("GOTOOLCHAIN", "auto")
         .output()
         .context("running `go` (is Go installed?)")?;
     if !out.status.success() {

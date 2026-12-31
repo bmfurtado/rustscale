@@ -1151,9 +1151,33 @@ async fn a_policy_file_set_through_the_api_is_in_force() {
     assert_eq!(create("tag:web").await.0, StatusCode::BAD_REQUEST);
 }
 
-/// Validation answers 200 with nothing when a file or a list of tests
-/// passes and with a message when it does not, as on Tailscale, and
-/// changes nothing.
+/// Saving the file shown while none is set puts a policy without tag
+/// owners in force, which the file warns of: tags given freely until then
+/// no longer can be.
+#[tokio::test]
+async fn saving_the_default_file_ends_giving_tags_freely_as_it_says() {
+    let state = state_without_a_policy().await;
+    let app = router(state.clone());
+    let token = token(&state, &["policy_file"], &[]).await;
+    let give = || async {
+        let tags = std::collections::BTreeSet::from(["tag:ci".to_owned()]);
+        state
+            .tailnet
+            .check_tags(rustscale_types::Actor::Admin, &tags)
+            .await
+    };
+
+    assert!(give().await.is_ok());
+    let hujson = [("accept", "application/hujson")];
+    let (_, _, body) = policy_call(&app, &token, "GET", "acl", &hujson, "").await;
+    assert!(body.contains("only tags listed in \"tagOwners\""), "{body}");
+    let (status, _, _) = policy_call(&app, &token, "POST", "acl", &[], &body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(give().await.is_err());
+}
+
+/// Validation answers 200, with a message only when a file or a list of
+/// tests does not pass, as on Tailscale, and changes nothing.
 #[tokio::test]
 async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     let state = state_without_a_policy().await;
@@ -1175,7 +1199,8 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
         answer["message"].as_str().unwrap().to_owned()
     };
 
-    assert_eq!(validate(COMMENTED).await, "");
+    // Older Tailscale clients read the answer about a file as JSON.
+    assert_eq!(validate(COMMENTED).await, "{}");
     assert!(!message(validate("{").await).is_empty());
     assert!(!message(validate(r#"{"acl": []}"#).await).is_empty());
     assert!(!message(validate("3").await).is_empty());

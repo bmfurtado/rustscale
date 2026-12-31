@@ -415,14 +415,14 @@ async fn the_policy_file_is_served_as_tailscales_schema_has_it() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     check_answer(POLICY_FILE, "POST", status, &body);
 
-    // A file that fails is a 200 with a message. One that passes has an
-    // empty body, which the schema puts in the description of its 200
-    // and not in its shape.
+    // A file that fails is a 200 with a message, and one that passes a
+    // 200 without.
     let (status, body) = call(&app, token, "POST", validate, Some(wrong)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["message"].is_string(), "{body}");
     check_answer(POLICY_VALIDATE, "POST", status, &body);
     let (status, body) = call(&app, token, "POST", validate, Some(new)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.0.is_none(), "{body}");
+    assert!(body.get("message").is_none(), "{body}");
+    check_answer(POLICY_VALIDATE, "POST", status, &body);
 }

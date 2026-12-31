@@ -28,12 +28,17 @@ const UNSET_ETAG: &str = "ts-default";
 
 /// The file as it reads while none is set: one that allows what the
 /// server's `[policy] default` allows, so that saving it unchanged
-/// keeps devices reaching what they reached.
+/// keeps devices reaching what they reached. Saving it does change who
+/// may give tags: while no file is set the administrator and users may
+/// give any, and under a file only those in its `tagOwners`. The file
+/// says so to whoever reads it.
 fn default_file(state: &AppState) -> &'static str {
     match state.default_policy {
         DefaultPolicy::AllowAll => {
             r#"{
 	// No policy file is set. By default every device reaches every other.
+	// Once a file is set, only tags listed in "tagOwners" can be given to
+	// devices and keys, and auth keys with other tags stop working.
 	"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
 }
 "#
@@ -41,6 +46,8 @@ fn default_file(state: &AppState) -> &'static str {
         DefaultPolicy::DenyAll => {
             r#"{
 	// No policy file is set. By default no device reaches another.
+	// Once a file is set, only tags listed in "tagOwners" can be given to
+	// devices and keys, and auth keys with other tags stop working.
 	"acls": [],
 }
 "#
@@ -157,8 +164,11 @@ pub(super) async fn set(
 ///
 /// A body that is an object is a whole policy file. A body that is an
 /// array is a list of tests, run against the policy file in force.
-/// As on Tailscale the answer is 200 either way: an empty body when
-/// all is well, and otherwise a message saying what is not.
+/// As on Tailscale the answer is 200 either way, with a message when
+/// something is wrong. Without one, tests that pass get the empty body
+/// Tailscale documents. A file that passes gets `{}`: Tailscale's Go
+/// client, which Terraform uses, read the answer as JSON whatever it was
+/// before it could send tests, and newer ones take either.
 pub(super) async fn validate(
     State(state): State<AppState>,
     caller: Caller,
@@ -169,6 +179,7 @@ pub(super) async fn validate(
     allow(&caller, Action::ReadPolicy)?;
     let given = text(&body)?;
     let failed = |message: String| axum::Json(json!({ "message": message })).into_response();
+    let passed;
     let parsed = hujson::to_json(given)
         .map_err(|e| e.to_string())
         .and_then(|json| serde_json::from_str::<Value>(&json).map_err(|e| e.to_string()));
@@ -187,9 +198,13 @@ pub(super) async fn validate(
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
             })?;
             file["tests"] = Value::Array(tests);
+            passed = StatusCode::OK.into_response();
             file.to_string()
         }
-        Ok(Value::Object(_)) => given.to_owned(),
+        Ok(Value::Object(_)) => {
+            passed = axum::Json(json!({})).into_response();
+            given.to_owned()
+        }
         Ok(_) => {
             return Ok(failed(
                 "the body is neither a policy file nor a list of tests".into(),
@@ -197,7 +212,7 @@ pub(super) async fn validate(
         }
     };
     match state.tailnet.check_policy(&candidate).await {
-        Ok(()) => Ok(StatusCode::OK.into_response()),
+        Ok(()) => Ok(passed),
         Err(e) => Ok(failed(refusal(e)?)),
     }
 }
