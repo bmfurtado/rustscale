@@ -204,6 +204,8 @@ pub(super) async fn validate(
                 tracing::error!(error = %e, "the stored policy file is not JSON");
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
             })?;
+            // Of a key the file has twice this kept the last value, which
+            // is the one in force.
             // Field names count in any letter case.
             if let Some(fields) = file.as_object_mut() {
                 fields.retain(|name, _| !name.eq_ignore_ascii_case("tests"));

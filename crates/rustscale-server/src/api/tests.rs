@@ -2184,41 +2184,53 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
 }
 
 /// A file stored by an earlier version may have a form that is refused
-/// in a new one. Tests sent alone are not blamed for it.
+/// in a new one. Tests sent alone are judged by what is in force, and
+/// where that cannot be done they are not blamed for it.
 #[tokio::test]
 async fn tests_sent_alone_are_not_blamed_for_the_file_in_force() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.sqlite");
-    // Written past the server, which would refuse it today.
-    SqliteStore::open(&path)
-        .unwrap()
-        .set_policy(Some(
-            r#"{"tagOwners": {"tag:ci": []}, "acls": [],
-                "autoApprovers": {"routes": {"fd00:0::/8": [], "fd00::/8": []}}}"#,
+    // The answer to tests sent alone while `file` is in force.
+    async fn answer(file: &str, tests: &'static str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        // Written past the server, which would refuse it today.
+        let store = SqliteStore::open(&path).unwrap();
+        store.set_policy(Some(file)).await.unwrap();
+        drop(store);
+        let cfg = Config::from_toml(&format!(
+            "server_url = \"http://localhost\"\n[derp]\nurls = []\n\
+             [store]\nbackend = \"sqlite\"\npath = {path:?}\n\
+             [dns]\nbase_domain = \"ts.example.com\""
         ))
-        .await
         .unwrap();
-    let cfg = Config::from_toml(&format!(
-        "server_url = \"http://localhost\"\n[derp]\nurls = []\n[store]\nbackend = \"sqlite\"\npath = {path:?}\n\
-         [dns]\nbase_domain = \"ts.example.com\""
-    ))
-    .unwrap();
-    let state = AppState::new(
-        build_tailnet(&cfg).await.unwrap(),
-        Arc::new(ControlKey::generate().unwrap()),
-        &cfg.server_url,
-    );
-    let token = token(&state, &["policy_file:read"], &[]).await;
-    let tests = r#"[{"src": "tag:ci", "deny": ["100.64.0.9:80"]}]"#;
-    let app = router(state);
-    let (status, _, body) = policy_call(&app, &token, "POST", "acl/validate", &[], tests).await;
-    assert_eq!(status, StatusCode::OK);
-    let answer: Value = serde_json::from_str(&body).unwrap();
+        let state = AppState::new(
+            build_tailnet(&cfg).await.unwrap(),
+            Arc::new(ControlKey::generate().unwrap()),
+            &cfg.server_url,
+        );
+        let token = token(&state, &["policy_file:read"], &[]).await;
+        let app = router(state);
+        let (status, _, body) = policy_call(&app, &token, "POST", "acl/validate", &[], tests).await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    }
+
+    let denied = r#"[{"src": "100.64.0.1", "deny": ["100.64.0.9:80"]}]"#;
+    let routes = r#"{"acls": [], "autoApprovers": {"routes": {"fd00:0::/8": [], "fd00::/8": []}}}"#;
+    let refused: Value = serde_json::from_str(&answer(routes, denied).await).unwrap();
     assert_eq!(
-        answer["message"],
+        refused["message"],
         "the tests were not run, because the policy file in force has to be corrected first: \
          autoApprovers.routes gives the same route twice, as \"fd00:0::/8\" and \"fd00::/8\""
     );
+
+    // Of a section given twice the last one is in force, and the tests
+    // are judged by it.
+    let all = r#"[{"action": "accept", "src": ["*"], "dst": ["*:*"]}]"#;
+    let closed_last = format!(r#"{{"acls": {all}, "acls": []}}"#);
+    assert_eq!(answer(&closed_last, denied).await, "");
+    let open_last = format!(r#"{{"acls": [], "acls": {all}}}"#);
+    let failed = answer(&open_last, denied).await;
+    assert!(failed.contains("want: Drop, got: Accept"), "{failed}");
 }
 
 const DNS: &str = "/api/v2/tailnet/-/dns/configuration";
