@@ -14,6 +14,7 @@ use anyhow::bail;
 
 use crate::docker::{Container, Network, unique_name};
 use crate::headscale::{DEFAULT_IMAGE, config, wait_ready};
+use crate::rustscale::free_port;
 
 /// Region id the relay is announced under.
 pub const REGION_ID: u32 = 900;
@@ -36,7 +37,7 @@ impl EmbeddedRelay {
 
     /// Pick a free UDP port for STUN and a place for the relay's key.
     pub fn new() -> anyhow::Result<Self> {
-        let stun_port = std::net::UdpSocket::bind("0.0.0.0:0")?.local_addr()?.port();
+        let stun_port = free_port()?;
         Ok(Self {
             stun_port,
             key_dir: tempfile::tempdir()?,

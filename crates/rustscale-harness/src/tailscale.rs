@@ -1212,10 +1212,33 @@ impl TailscaleNode {
             .map(|(path, _)| path.to_owned()))
     }
 
-    /// `tailscale ping` (disco-level ping); returns its output on success.
+    /// `tailscale ping` (disco-level ping); returns its output on success,
+    /// which is once `target` answered over a direct path.
+    ///
+    /// A target that answers through the relay can be reached, and gets
+    /// longer to be reached directly: a client tells its address only
+    /// when it has finished looking for it, and when that finds nothing it
+    /// looks again no sooner than 20 seconds later. One that does not
+    /// answer at all is given up on after five tries.
     pub fn ping(&self, target: &str) -> anyhow::Result<String> {
-        self.container
-            .exec_ok(&["tailscale", "ping", "-c", "5", target])
+        let ping = |times| {
+            self.container
+                .exec(&["tailscale", "ping", "-c", times, target])
+        };
+        let mut out = ping("5")?;
+        if !out.status.success() && String::from_utf8_lossy(&out.stdout).contains("pong from") {
+            out = ping("40")?;
+        }
+        let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !out.status.success() {
+            bail!(
+                "no direct answer from {target} to {}: {printed}{}\nClient log:\n{}",
+                self.hostname(),
+                String::from_utf8_lossy(&out.stderr),
+                self.container.logs()
+            );
+        }
+        Ok(printed)
     }
 }
 
