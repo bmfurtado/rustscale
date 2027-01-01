@@ -957,7 +957,7 @@ async fn the_console_is_told_what_its_person_may_do() {
     ]);
     assert_eq!(may("ann", Role::Auditor).await, reads);
     let owner = may("olga", Role::Owner).await;
-    assert_eq!(owner.as_array().unwrap().len(), 16, "{owner}");
+    assert_eq!(owner.as_array().unwrap().len(), 17, "{owner}");
 }
 
 #[tokio::test]

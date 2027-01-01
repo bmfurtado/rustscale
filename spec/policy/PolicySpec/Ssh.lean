@@ -86,28 +86,39 @@ def isVoid (r : SshRule) : Bool :=
   (r.destinations.any fun | .user _ | .self => true | _ => false)
 
 /-- Whether the rule opens the device `to` to the device `from_`. A
-person's device is opened only to that same person. -/
+person's device is opened only to that same person, also if the rule
+names its DNS zone. -/
 def reaches (p : Policy) (t : Tailnet) (r : SshRule) (from_ to : Device) : Bool :=
   r.destinations.any fun
     | .self => sameOwner from_ to
     | .user n => names p t (.user n) to && sameOwner from_ to
     | .tag n => to.tags.contains n
     | .tagged => to.isTagged
+    | .zone z => to.zone == some z && (to.isTagged || sameOwner from_ to)
     | _ => false
 where
   sameOwner (a b : Device) : Bool := a.owner.isSome && a.owner == b.owner
+
+/-- Whether the device is among the rule's sources. A check asks the
+person behind the source, and a tagged device has none: a check rule from
+a DNS zone passes over the tagged devices there. Named by their tags they
+cannot be the source of one. -/
+def isFrom (p : Policy) (t : Tailnet) (r : SshRule) (d : Device) : Bool :=
+  r.sources.any fun s => names p t s d && match s with
+    | .zone _ => !(r.action == .check && d.isTagged)
+    | _ => true
 
 /-- With a `localpart:` entry, Tailscale also opens the source devices
 themselves: each to the devices of the same user, a tagged one to
 itself. A rule to `autogroup:self` alone does not do this. -/
 def reachesBack (p : Policy) (t : Tailnet) (r : SshRule) (from_ to : Device) : Bool :=
   r.hasLocalpart && r.destinations.any (· != .self) &&
-  r.sources.any (names p t · to) &&
+  r.isFrom p t to &&
   if to.isTagged then from_.id == to.id
   else to.owner.isSome && from_.owner == to.owner
 
 def opens (p : Policy) (t : Tailnet) (r : SshRule) (from_ to : Device) (login : String) : Bool :=
-  !r.isVoid && r.sources.any (names p t · from_) &&
+  !r.isVoid && r.isFrom p t from_ &&
   (r.reaches p t from_ to || r.reachesBack p t from_ to) &&
   r.allowsLogin t from_ login
 

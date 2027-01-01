@@ -114,6 +114,8 @@ fn ctx() -> Ctx {
     Ctx::start(RequestId(0))
 }
 
+static NO_ZONES: BTreeSet<String> = BTreeSet::new();
+
 /// Two users, one with two nodes and one with one.
 struct Tailnet {
     users: Vec<User>,
@@ -140,6 +142,7 @@ impl Tailnet {
         TailnetView {
             users: &self.users,
             nodes: &self.nodes,
+            zones: &NO_ZONES,
         }
     }
 

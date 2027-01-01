@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use rustscale_plugin_api::{Ctx, PluginError, PluginResult, PolicyEngine, StateCtx, StoreOps};
+use rustscale_plugin_api::{
+    Ctx, PluginError, PluginResult, PolicyEngine, StateCtx, StoreOps, TailnetView,
+};
 use rustscale_types::Actor;
 
 use crate::{CoreResult, Tailnet, within};
@@ -136,6 +138,18 @@ impl Tailnet {
             let tx = self.store().begin().await?;
             if !expected(tx.policy().await?.as_deref()) {
                 return Ok(None);
+            }
+            // A zone may have been deleted since, before the policy that
+            // names it was there to keep it.
+            let zones = tx.tailnet_settings().await?.zones;
+            if let Some(text) = new
+                && zones != snapshot.zones
+            {
+                let view = TailnetView {
+                    zones: &zones,
+                    ..snapshot.view()
+                };
+                engine.check(&ctx, Some(view), text)?;
             }
             tx.set_policy(new).await?;
             let version = tx.policy_version().await?;

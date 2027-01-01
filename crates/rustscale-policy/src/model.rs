@@ -122,6 +122,9 @@ pub enum Alias {
     Group(String),
     /// `tag:name`.
     Tag(String),
+    /// `zone:name`: the devices in a DNS zone. Holds the zone's name.
+    /// Not Tailscale's, which has no zones.
+    Zone(String),
     /// A name from the `hosts` section.
     Host(String),
     /// A literal address or CIDR prefix.
@@ -144,6 +147,10 @@ impl Alias {
             Ok(Self::Group(text.to_owned()))
         } else if text.starts_with("tag:") {
             Ok(Self::Tag(text.to_owned()))
+        } else if let Some(zone) = text.strip_prefix("zone:")
+            && !zone.is_empty()
+        {
+            Ok(Self::Zone(zone.to_owned()))
         } else if text.starts_with("autogroup:") {
             AutoGroup::parse(text).map(Self::AutoGroup)
         } else if !text.is_empty() && !text.contains(':') {

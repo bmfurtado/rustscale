@@ -10,6 +10,8 @@ use crate::{Ctx, PluginResult};
 pub struct TailnetView<'a> {
     pub users: &'a [User],
     pub nodes: &'a [Node],
+    /// The DNS zones that are defined, whether or not a node is in them.
+    pub zones: &'a BTreeSet<String>,
 }
 
 /// What a router can hand to its peers now.

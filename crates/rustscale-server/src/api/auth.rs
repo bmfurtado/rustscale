@@ -43,8 +43,9 @@ const TOKEN_PREFIX: &str = "tskey-api-";
 const ID_BYTES: usize = 8;
 
 /// The scopes a client can hold, by Tailscale's names: each names a
-/// part of the API, with `:read` for reading it only.
-pub const SCOPES: [&str; 18] = [
+/// part of the API, with `:read` for reading it only. `devices:zones` is
+/// ours, as DNS zones are. A device's zone is read with the device.
+pub const SCOPES: [&str; 19] = [
     "all",
     "all:read",
     "api_access_tokens",
@@ -55,6 +56,7 @@ pub const SCOPES: [&str; 18] = [
     "devices:core:read",
     "devices:routes",
     "devices:routes:read",
+    "devices:zones",
     "feature_settings",
     "feature_settings:read",
     "policy_file",
@@ -86,13 +88,16 @@ pub enum Action {
     WriteSettings,
     ReadDns,
     WriteDns,
+    /// Place devices in DNS zones, now or when they join with a key. Not
+    /// a part of `WriteDns`: the policy can give a zone access.
+    PlaceDevices,
     ReadUsers,
     /// Change the roles of others.
     WriteUsers,
 }
 
 impl Action {
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 17] = [
         Action::ReadKeys,
         Action::WriteKeys,
         Action::ReadTokens,
@@ -107,6 +112,7 @@ impl Action {
         Action::WriteSettings,
         Action::ReadDns,
         Action::WriteDns,
+        Action::PlaceDevices,
         Action::ReadUsers,
         Action::WriteUsers,
     ];
@@ -144,6 +150,7 @@ impl Action {
             Action::WriteSettings => "feature_settings",
             Action::ReadDns => "dns:read",
             Action::WriteDns => "dns",
+            Action::PlaceDevices => "devices:zones",
         }
     }
 }
@@ -190,6 +197,7 @@ impl Caller {
                 // The core holds whoever creates these to the same.
                 (role, Action::WriteKeys) => role.creates_auth_keys(),
                 (role, Action::WriteTokens) => role.has_personal_tokens(),
+                (role, Action::PlaceDevices) => role.places_devices(),
                 (Role::Owner | Role::Admin, _) => true,
                 (Role::ItAdmin, Action::WritePolicy | Action::WriteRoutes | Action::WriteDns) => {
                     false
@@ -512,7 +520,7 @@ mod tests {
         }
     }
 
-    const ACTIONS: [Action; 16] = Action::ALL;
+    const ACTIONS: [Action; 17] = Action::ALL;
 
     fn allowed(caller: &Caller) -> Vec<Action> {
         ACTIONS.into_iter().filter(|a| caller.may(*a)).collect()
@@ -553,6 +561,7 @@ mod tests {
         assert_eq!(allowed(&client(&["feature_settings:read"])), [ReadSettings]);
         assert_eq!(allowed(&client(&["dns"])), [ReadDns, WriteDns]);
         assert_eq!(allowed(&client(&["dns:read"])), [ReadDns]);
+        assert_eq!(allowed(&client(&["devices:zones"])), [PlaceDevices]);
         assert_eq!(allowed(&client(&["users"])), [ReadUsers, WriteUsers]);
         assert_eq!(allowed(&client(&["users:read"])), [ReadUsers]);
         assert_eq!(
@@ -619,6 +628,7 @@ mod tests {
                 ReadSettings,
                 ReadDns,
                 WriteDns,
+                PlaceDevices,
                 ReadUsers
             ]
         );

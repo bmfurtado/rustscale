@@ -19,6 +19,8 @@ structure Device where
   /-- Who logged the device in. Means nothing on a tagged device. -/
   user : Option Nat
   tags : List String
+  /-- The DNS zone it was placed in, if any. -/
+  zone : Option String := none
   ips : List Addr
   /-- Routes it advertises that were approved. -/
   routes : List Prefix
@@ -36,6 +38,8 @@ inductive Selector where
   | domain (name : String)
   | group (name : String)
   | tag (name : String)
+  /-- The devices in a DNS zone. Ours: Tailscale has no zones. -/
+  | zone (name : String)
   | host (name : String)
   | range (p : Prefix)
   | member

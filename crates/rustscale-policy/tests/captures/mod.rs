@@ -127,6 +127,7 @@ pub fn tailnet<D>(
         nodes.push(PolicyNode {
             id,
             user,
+            zone: None,
             tags: node.tags.clone(),
             ips: vec![node.ipv4, node.ipv6],
             // A route counts once it is both advertised and approved.

@@ -128,6 +128,7 @@ impl Spec {
             .map(|node| {
                 json!({
                     "id": node.id, "user": node.user, "tags": node.tags,
+                    "zone": node.zone,
                     "ips": node.ips, "routes": node.approved_routes,
                 })
             })
@@ -651,6 +652,7 @@ fn half_a_pair_of_capabilities_leads_to_a_route() {
         tags: [tag.to_owned()].into(),
         ips: vec![format!("100.64.0.{id}").parse().unwrap()],
         approved_routes,
+        zone: None,
     };
     let nodes = [node(1, "tag:b", vec![]), node(2, "tag:c", vec![office])];
     let routers = vec![Router {

@@ -91,6 +91,7 @@ def selector (s : String) : Result Selector :=
     .ok (.user (if s.endsWith "@" then (s.dropEnd 1).toString else s))
   else if s.startsWith "group:" then .ok (.group s)
   else if s.startsWith "tag:" then .ok (.tag s)
+  else if s.startsWith "zone:" then .ok (.zone (after 5))
   else if s.startsWith "autogroup:" then
     match after 10 with
       | "member" => .ok .member
@@ -277,6 +278,7 @@ def device (j : Json) : Result Device := do
     id := ← j.getObjValAs? Nat "id"
     user := (j.getObjValAs? Nat "user").toOption
     tags := ← j.getObjValAs? (List String) "tags"
+    zone := (j.getObjValAs? String "zone").toOption
     ips := ← (← j.getObjValAs? (List String) "ips").mapM fun s => orFail s (addr? s)
     routes := ← prefixes j "routes" }
 

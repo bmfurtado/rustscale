@@ -197,6 +197,7 @@ impl Policy {
         let mut from_every_user = false;
         let mut from_tag = None;
         let mut from_tagged = false;
+        let mut from_zone = None;
         for source in &rule.sources {
             match source {
                 Alias::User(user) => {
@@ -222,6 +223,13 @@ impl Policy {
                 Alias::AutoGroup(group) => {
                     return invalid(format!("[ssh] {:?} is not allowed in src", group.as_str()));
                 }
+                // Ours, not Tailscale's. Anyone's device can be in a zone.
+                // Its tagged devices take no part in a check, rather
+                // than refuse the rule: see `CompiledSsh::new`.
+                Alias::Zone(zone) => {
+                    from_zone.get_or_insert(zone);
+                    from_every_user = true;
+                }
                 Alias::Wildcard => return invalid("[ssh] \"*\" is not allowed"),
                 Alias::Host(name) => {
                     return invalid(format!("[ssh] {name:?}: hosts are not allowed"));
@@ -246,7 +254,7 @@ impl Policy {
                 Alias::Tag(tag) if !self.tag_owners.contains_key(tag) => {
                     return invalid(format!("tag not found: {tag:?}"));
                 }
-                Alias::Tag(_) => {}
+                Alias::Tag(_) | Alias::Zone(_) => {}
                 Alias::Group(_) => return invalid("groups are not allowed dst"),
                 Alias::AutoGroup(group) => {
                     return invalid(format!("invalid dst {:?}", group.as_str()));
@@ -275,6 +283,12 @@ impl Policy {
                     if let Some(tag) = from_tag {
                         return invalid(format!(
                             "{tag:?} is not allowed in src for autogroup:self"
+                        ));
+                    }
+                    // As in `acls`.
+                    if let Some(zone) = from_zone {
+                        return invalid(format!(
+                            "\"zone:{zone}\" is not allowed in src for autogroup:self"
                         ));
                     }
                 }
@@ -327,6 +341,12 @@ struct CompiledSsh<'p> {
     /// `None` when the rule has no such entry.
     localparts: Option<BTreeMap<u64, String>>,
     to_self: bool,
+    /// The DNS zones among the destinations. A rule opens their tagged
+    /// devices, which are in `destinations`, to all its sources, and a
+    /// person's device there to that person alone: no rule can open a
+    /// person's device to someone else, and naming its zone is no way
+    /// around that.
+    to_zones: BTreeSet<&'p str>,
     /// Destinations other than `autogroup:self`; `None` if there are none.
     destinations: Option<IpSet>,
 }
@@ -355,7 +375,17 @@ impl<'p> CompiledSsh<'p> {
 
         let mut sources = IpSet::new();
         for alias in &rule.sources {
-            sources.add_set(&policy.resolve(tailnet, alias).set);
+            match alias {
+                // A check asks the person behind the source, and a
+                // tagged device has nobody behind it.
+                Alias::Zone(zone) if rule.action == SshAction::Check => {
+                    let people = |node: &&PolicyNode| node.tags.is_empty();
+                    for node in tailnet.in_zone(zone).filter(people) {
+                        node.add_ips_to(&mut sources);
+                    }
+                }
+                _ => sources.add_set(&policy.resolve(tailnet, alias).set),
+            }
         }
         if sources.is_empty() {
             return None;
@@ -439,9 +469,17 @@ impl<'p> CompiledSsh<'p> {
 
         let mut destinations = None;
         let mut to_self = false;
+        let mut to_zones = BTreeSet::new();
         for alias in &rule.destinations {
             if *alias == Alias::AutoGroup(AutoGroup::SelfDevices) {
                 to_self = true;
+            } else if let Alias::Zone(zone) = alias {
+                to_zones.insert(zone.as_str());
+                let tagged = destinations.get_or_insert_with(IpSet::new);
+                let servers = |node: &&PolicyNode| !node.tags.is_empty();
+                for node in tailnet.in_zone(zone).filter(servers) {
+                    node.add_ips_to(tagged);
+                }
             } else {
                 // `validate_ssh` made sure that the two are written as one
                 // user. An address and the same with `@local` can still
@@ -468,6 +506,7 @@ impl<'p> CompiledSsh<'p> {
             ssh_users,
             localparts,
             to_self,
+            to_zones,
             destinations,
         })
     }
@@ -506,12 +545,18 @@ impl<'p> CompiledSsh<'p> {
         };
 
         // autogroup:self: the owner's own devices among the sources. A
-        // tagged device belongs to nobody.
-        if self.to_self
+        // tagged device belongs to nobody. In a zone the rule opens, the
+        // owner gets as much and nobody gets more.
+        let in_zone = |zone: &str| self.to_zones.contains(zone);
+        let by_zone = owner.is_some() && node.zone.as_deref().is_some_and(in_zone);
+        if (self.to_self || by_zone)
             && let Some(owner) = owner
             && let Some(principals) = self.by_user.get(&owner)
         {
             self.emit_for(principals, Some(owner), into);
+        }
+        if by_zone {
+            return;
         }
 
         let Some(destinations) = &self.destinations else {
@@ -774,6 +819,7 @@ mod tests {
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             ips: vec![format!("100.64.0.{id}").parse().unwrap()],
             approved_routes: Vec::new(),
+            zone: None,
         }
     }
 
@@ -1061,6 +1107,148 @@ mod tests {
         );
         // Named outright, `0` is a login like any other.
         assert_eq!(users_of(r#"["0"]"#), map(&[("0", "0"), ("root", "")]));
+    }
+
+    /// Alice and bob each have a device and a server in Lisbon; alice has
+    /// another device in Porto.
+    fn two_sites() -> ([PolicyUser; 2], [PolicyNode; 5]) {
+        let in_zone = |node: PolicyNode, zone: &str| PolicyNode {
+            zone: Some(zone.to_owned()),
+            ..node
+        };
+        (
+            [
+                user(1, "alice", Some("alice@example.com")),
+                user(2, "bob", Some("bob@example.com")),
+            ],
+            [
+                in_zone(node(1, 1, &[]), "lisbon"),
+                in_zone(node(2, 2, &[]), "lisbon"),
+                in_zone(node(3, 1, &["tag:web"]), "lisbon"),
+                in_zone(node(4, 1, &[]), "porto"),
+                node(5, 2, &["tag:web"]),
+            ],
+        )
+    }
+
+    /// Whom each device of [`two_sites`] lets in, by the last number of
+    /// their address.
+    fn let_in(rule: &str) -> [Vec<u8>; 5] {
+        let (users, nodes) = two_sites();
+        let evaluation = parse(rule).unwrap().evaluate(Tailnet {
+            users: &users,
+            nodes: &nodes,
+        });
+        [1, 2, 3, 4, 5].map(|id| {
+            let rules = evaluation.ssh(id).iter();
+            let mut sources: Vec<u8> = rules
+                .flat_map(|rule| &rule.principals)
+                .map(|ip| match ip {
+                    IpAddr::V4(ip) => ip.octets()[3],
+                    IpAddr::V6(_) => panic!("{ip}"),
+                })
+                .collect();
+            sources.sort_unstable();
+            sources.dedup();
+            sources
+        })
+    }
+
+    #[test]
+    fn a_zones_tagged_devices_open_to_all_and_a_persons_to_them_alone() {
+        // From a zone: people's devices and tagged ones.
+        let none = Vec::new;
+        assert_eq!(
+            let_in(&rule(r#""zone:lisbon""#, r#""tag:web""#)),
+            [none(), none(), vec![1, 2, 3], none(), vec![1, 2, 3]]
+        );
+        // To a zone. Bob's device is not opened to alice, nor hers to
+        // bob, and a tagged device gets into neither.
+        assert_eq!(
+            let_in(&rule(r#""autogroup:member""#, r#""zone:lisbon""#)),
+            [vec![1, 4], vec![2], vec![1, 2, 4], none(), none()]
+        );
+        assert_eq!(
+            let_in(&rule(r#""zone:lisbon""#, r#""zone:lisbon""#)),
+            [vec![1], vec![2], vec![1, 2, 3], none(), none()]
+        );
+        assert_eq!(
+            let_in(&rule(r#""tag:web""#, r#""zone:lisbon""#)),
+            [none(), none(), vec![3, 5], none(), none()]
+        );
+        assert_eq!(
+            let_in(&rule(r#""zone:lisbon""#, r#""zone:porto""#)),
+            [none(), none(), none(), vec![1], none()]
+        );
+
+        // The same when everyone logs in under a name of their own.
+        let own_names = r#"{"action": "accept", "src": ["autogroup:member"],
+            "dst": ["zone:lisbon"], "users": ["localpart:*@example.com"]}"#;
+        let of_sites = [vec![1, 4], vec![2], vec![1, 2, 4]];
+        assert_eq!(let_in(own_names)[..3], of_sites);
+    }
+
+    #[test]
+    fn a_check_from_a_zone_is_for_its_people_alone() {
+        let check = r#"{"action": "check", "src": ["zone:lisbon"], "dst": ["tag:web"],
+            "users": ["root"]}"#;
+        assert_eq!(
+            let_in(check),
+            [vec![], vec![], vec![1, 2], vec![], vec![1, 2]]
+        );
+        let own_names = check.replace("root", "localpart:*@example.com");
+        assert_eq!(let_in(&own_names)[2], [1, 2]);
+    }
+
+    #[test]
+    fn a_zone_is_no_source_for_one_users_devices() {
+        for (dst, refusal) in [
+            (
+                "alice@example.com",
+                "users in dst are only allowed from the same user",
+            ),
+            (
+                "autogroup:self",
+                r#""zone:lisbon" is not allowed in src for autogroup:self"#,
+            ),
+        ] {
+            let sources = r#""alice@example.com", "zone:lisbon""#;
+            assert_eq!(rejected(&rule(sources, &format!("{dst:?}"))), refusal);
+        }
+    }
+
+    #[test]
+    fn ssh_tests_name_zones() {
+        let (users, nodes) = two_sites();
+        let tailnet = Tailnet {
+            users: &users,
+            nodes: &nodes,
+        };
+        let failures = |tests: &str| {
+            let text = format!(
+                r#"{{"tagOwners": {{"tag:web": []}},
+                    "ssh": [{{"action": "accept", "src": ["autogroup:member"],
+                              "dst": ["zone:lisbon"], "users": ["root"]}}],
+                    "sshTests": [{tests}]}}"#
+            );
+            let policy = Policy::parse(&text).unwrap();
+            policy.run_ssh_tests(tailnet).len()
+        };
+        for holds in [
+            r#"{"src": "alice@example.com", "dst": ["zone:lisbon"], "accept": ["root"]}"#,
+            r#"{"src": "alice@example.com", "dst": ["zone:porto"], "deny": ["root"]}"#,
+            r#"{"src": "tag:web", "dst": ["zone:lisbon"], "deny": ["root"]}"#,
+            r#"{"src": "zone:porto", "dst": ["zone:lisbon"], "accept": ["root"]}"#,
+        ] {
+            assert_eq!(failures(holds), 0, "{holds}");
+        }
+        for fails in [
+            r#"{"src": "alice@example.com", "dst": ["zone:lisbon"], "deny": ["root"]}"#,
+            r#"{"src": "zone:lisbon", "dst": ["tag:web"], "accept": ["root"]}"#,
+            r#"{"src": "zone:porto", "dst": ["zone:porto"], "accept": ["root"]}"#,
+        ] {
+            assert_eq!(failures(fails), 1, "{fails}");
+        }
     }
 }
 
