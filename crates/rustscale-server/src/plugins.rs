@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Context;
+use rustscale_plugin_api::types::ProviderIdentity;
 use rustscale_plugin_api::{
     AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, Plugin,
 };
@@ -103,22 +104,45 @@ impl Extensions {
                 "a plugin's login provider is called {name:?}, as is one of the \
                  configuration's own"
             );
+            // It could sign people in as users that are not its own.
+            if let Some(issuer) = claimed_issuer(config, &**provider) {
+                anyhow::bail!(
+                    "a plugin's login provider, {name:?}, vouches for the users of {issuer:?}, \
+                     which are not its own"
+                );
+            }
         }
         Ok(all)
     }
 }
 
+/// An issuer that `provider`, a plugin's, vouches for although its users
+/// belong to rustscale itself or to a provider of the configuration.
+fn claimed_issuer<'a>(config: &'a Config, provider: &dyn InteractiveAuth) -> Option<&'a str> {
+    let vouches = |issuer: &str| provider.vouches_for(&ProviderIdentity::new(issuer, ""));
+    std::iter::once(ProviderIdentity::LOCAL)
+        .chain(config.login_providers().map(|oidc| oidc.issuer.as_str()))
+        .find(|issuer| {
+            // With and without the slash it is the same provider.
+            let bare = issuer.trim_end_matches('/');
+            vouches(issuer) || vouches(bare) || vouches(&format!("{bare}/"))
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    use rustscale_core::{RegisterInput, RegisterOutcome};
     use rustscale_noise::ControlKey;
-    use rustscale_plugin_api::types::{MachineKey, NodeKey, ProviderIdentity};
+    use rustscale_plugin_api::types::{MachineKey, NodeKey};
     use rustscale_plugin_api::{
-        AuthDecision, Ctx, LoginAnswer, LoginOutcome, LoginRequest, LoginStart, PluginResult,
-        RegistrationRequest, Settings, StateCtx, StaticDerpSource, TxtRecord, async_trait,
+        AuthDecision, Ctx, Grant, LoginAnswer, LoginOutcome, LoginRequest, LoginStart,
+        PluginResult, RegistrationRequest, Settings, StateCtx, StaticDerpSource, TxtRecord,
+        async_trait,
     };
 
     use super::*;
-    use crate::{AppState, check_config};
+    use crate::login::tests::{Site, StubProvider};
+    use crate::{AppState, check_config, router};
 
     /// Adds `adds` and takes any settings.
     #[derive(Debug)]
@@ -197,6 +221,43 @@ mod tests {
         Extension::Login(Arc::new(Provider(name)))
     }
 
+    /// A login that works, of the users of `issuer`.
+    fn stub(issuer: &'static str) -> Extension {
+        Extension::Login(Arc::new(StubProvider {
+            issuer,
+            vouches_for: issuer,
+            ..StubProvider::default()
+        }))
+    }
+
+    /// Lets devices in as the first user, and with a tag for a
+    /// `badge-tagged`.
+    #[derive(Debug)]
+    struct Badges;
+
+    #[async_trait]
+    impl AuthProvider for Badges {
+        fn name(&self) -> &'static str {
+            "badges"
+        }
+        async fn authenticate(
+            &self,
+            ctx: &StateCtx<'_>,
+            request: &RegistrationRequest,
+        ) -> PluginResult<AuthDecision> {
+            let tags = match request.auth_key.as_deref() {
+                Some("badge") => BTreeSet::new(),
+                Some("badge-tagged") => BTreeSet::from(["tag:server".to_owned()]),
+                _ => return Ok(AuthDecision::NotHandled),
+            };
+            let user = ctx.store().list_users().await?[0].id;
+            Ok(AuthDecision::Authorized(Grant {
+                tags,
+                ..Grant::user(user)
+            }))
+        }
+    }
+
     fn dns() -> Extension {
         Extension::Dns(Arc::new(Provider("dns")))
     }
@@ -262,6 +323,55 @@ mod tests {
         assert_eq!(reason(&own).await, "invalid auth key");
     }
 
+    #[tokio::test]
+    async fn devices_join_through_a_plugins_login_and_with_its_credential() {
+        let adds = vec![
+            stub("https://idp.example"),
+            Extension::Registration(Arc::new(Badges)),
+        ];
+        let state = start(&config("[plugins.acme]"), &[fake("acme", adds)])
+            .await
+            .unwrap();
+        let site = Site {
+            app: router(state.clone()),
+            state,
+        };
+
+        // Without a credential: through the plugin's login in a browser.
+        let id = site.device(1, "laptop").await;
+        let (path, cookie, page) = site.log_in(&id).await;
+        assert!(page.body.contains("alice@example.com"), "{}", page.body);
+        let form = format!("csrf={}", page.csrf());
+        let done = site.send("POST", &path, &cookie, Some(&form)).await;
+        assert!(done.status.is_success(), "{}", done.body);
+        assert_eq!(site.nodes().await, 1);
+
+        let join = async |machine: u8, key: &str| {
+            let input = RegisterInput {
+                machine_key: MachineKey::from_bytes([machine; 32]),
+                node_key: NodeKey::from_bytes([machine; 32]),
+                hostname: "printer".into(),
+                hostinfo: None,
+                auth_key: Some(key.into()),
+                expiry: None,
+                followup: None,
+            };
+            site.state.tailnet.register(input).await.unwrap()
+        };
+        match join(2, "badge").await {
+            RegisterOutcome::Authorized { user, .. } => assert_eq!(user.unwrap().name, "alice"),
+            other => panic!("{other:?}"),
+        }
+        // A plugin's word gives no tag that the policy does not.
+        let policy = r#"{"tagOwners": {"tag:server": []}, "acls": []}"#;
+        site.state.tailnet.set_policy(policy).await.unwrap();
+        match join(3, "badge-tagged").await {
+            RegisterOutcome::Denied { reason } => assert!(reason.contains("tag:server")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(site.nodes().await, 2);
+    }
+
     #[cfg(feature = "certificates")]
     #[tokio::test]
     async fn a_plugin_can_write_the_dns_records_of_certificates() {
@@ -314,6 +424,16 @@ mod tests {
                 &format!("{oidc}{a}"),
                 vec![fake("a", vec![login("oidc")])],
                 "as is one of the configuration's own",
+            ),
+            (
+                &format!("{oidc}{a}"),
+                vec![fake("a", vec![stub("https://idp.example.com/")])],
+                "vouches for the users of \"https://idp.example.com\"",
+            ),
+            (
+                a,
+                vec![fake("a", vec![stub(ProviderIdentity::LOCAL)])],
+                "vouches for the users of \"local\"",
             ),
         ] {
             let config = config(extra);

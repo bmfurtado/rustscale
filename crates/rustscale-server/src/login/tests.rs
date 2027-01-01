@@ -182,7 +182,7 @@ impl Page {
         cookies[0].split(';').next().unwrap().to_owned()
     }
 
-    fn csrf(&self) -> &str {
+    pub(crate) fn csrf(&self) -> &str {
         let (_, rest) = self.body.split_once("name=\"csrf\" value=\"").unwrap();
         rest.split('"').next().unwrap()
     }
@@ -229,7 +229,7 @@ impl Site {
     }
 
     /// A device asks to join; returns its registration id.
-    async fn device(&self, machine: u8, hostname: &str) -> RegistrationId {
+    pub(crate) async fn device(&self, machine: u8, hostname: &str) -> RegistrationId {
         self.device_asking_for(machine, hostname, &[]).await
     }
 
@@ -257,7 +257,7 @@ impl Site {
 
     /// Follow the login from the device's URL to the confirmation page.
     /// Returns the confirmation path, its cookie and the page.
-    async fn log_in(&self, id: &RegistrationId) -> (String, String, Page) {
+    pub(crate) async fn log_in(&self, id: &RegistrationId) -> (String, String, Page) {
         let start = self.get(&format!("/register/{id}"), "").await;
         assert_eq!(start.status, StatusCode::FOUND);
         let state = start.location().rsplit('=').next().unwrap().to_owned();
@@ -275,7 +275,7 @@ impl Site {
         (path, cookie, page)
     }
 
-    async fn nodes(&self) -> usize {
+    pub(crate) async fn nodes(&self) -> usize {
         let store = &self.state.tailnet.plugins().store;
         store.list_nodes().await.unwrap().len()
     }

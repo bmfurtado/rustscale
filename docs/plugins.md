@@ -122,6 +122,9 @@ Things to know:
   crate's `testing` feature; see [testing.md](testing.md).
 - `AuthProvider::authenticate` runs while the database waits for it, so
   it must not call another service.
+- A login provider vouches only for users of its own. The server does not
+  start with one that claims the users of a configured OpenID Connect
+  provider or the ones an administrator created.
 - A change in a plugin's relays reaches connected devices with their next
   update, not at once.
 - Until version 1.0 any version of rustscale may change these traits. You
