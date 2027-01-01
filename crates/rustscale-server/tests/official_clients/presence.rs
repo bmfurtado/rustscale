@@ -110,7 +110,13 @@ fn clients_show_when_a_peer_was_last_seen() {
         seen.unwrap()
     };
 
-    let (before, text) = (SystemTime::now(), "offline, last seen");
+    // Older clients get the time, but leave it out of this text.
+    let text = if tailscale_is_at_least(90) {
+        "offline, last seen"
+    } else {
+        "offline"
+    };
+    let before = SystemTime::now();
     drop(leaver);
     let left = wait_for_last_seen(&server, "leaver");
     assert!(left >= before && left <= SystemTime::now(), "{left:?}");
