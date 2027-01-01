@@ -50,7 +50,10 @@ impl Plugin for RelayFile {
         let map = parse(&path, &text).map_err(PluginError::Invalid)?;
         let source = FileRelays {
             path,
-            last: Mutex::new(Last { text, map }),
+            last: Mutex::new(Last {
+                read: Ok(text),
+                map,
+            }),
         };
         Ok(vec![Extension::Relays(Arc::new(source))])
     }
@@ -65,8 +68,9 @@ struct FileRelays {
 
 #[derive(Debug)]
 struct Last {
-    /// What the file held when it was last read.
-    text: String,
+    /// What the file held when it was last read, or why it could not be.
+    /// Kept so that each problem is logged once.
+    read: Result<String, String>,
     /// The relays of the last text that could be used.
     map: DerpMap,
 }
@@ -81,20 +85,18 @@ impl DerpSource for FileRelays {
         // Asked for with every update of the devices' network maps, so it
         // must not block, and parses only what has changed.
         let now = tokio::fs::read_to_string(&self.path).await;
+        let now = now.map_err(|e| format!("{}: {e}", self.path.display()));
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        let changed = match now {
-            Ok(text) if text == last.text => Ok(()),
-            Ok(text) => {
-                let map = parse(&self.path, &text);
-                last.text = text;
-                map.map(|map| last.map = map)
-            }
-            Err(e) => Err(format!("{}: {e}", self.path.display())),
-        };
+        if now == last.read {
+            return Ok(last.map.clone());
+        }
+        last.read = now.clone();
+        let changed = now.and_then(|text| parse(&self.path, &text));
         // Returned, the error would keep every device from getting its
         // network map.
-        if let Err(error) = changed {
-            tracing::warn!("keeping the relays read before: {error}");
+        match changed {
+            Ok(map) => last.map = map,
+            Err(error) => tracing::warn!("keeping the relays read before: {error}"),
         }
         Ok(last.map.clone())
     }
@@ -134,7 +136,7 @@ mod tests {
     });
 
     #[tokio::test]
-    async fn a_changed_file_is_read_and_a_broken_one_is_not_used() {
+    async fn a_changed_file_is_read_and_a_broken_or_missing_one_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(dir.path(), RELAY).unwrap();
         let ctx = Ctx::start(RequestId(0));
@@ -144,6 +146,10 @@ mod tests {
         assert_eq!(source.derp_map(&ctx).await.unwrap().regions[0].id, 901);
         std::fs::write(&path, "{").unwrap();
         assert_eq!(source.derp_map(&ctx).await.unwrap().regions[0].id, 901);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(source.derp_map(&ctx).await.unwrap().regions[0].id, 901);
+        std::fs::write(&path, RELAY).unwrap();
+        assert_eq!(source.derp_map(&ctx).await.unwrap().regions[0].id, 900);
     }
 
     #[test]
