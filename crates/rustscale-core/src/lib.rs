@@ -2403,7 +2403,15 @@ impl Tailnet {
             offline
         };
         if now_offline {
-            self.health().disconnected(node);
+            {
+                // Checked under the lock `connect` starts the session
+                // under, so a node that connected in the meantime keeps
+                // the session it has or is about to get.
+                let mut health = self.health();
+                if !self.is_online(node) {
+                    health.disconnected(node);
+                }
+            }
             self.start_inactivity_timeout(node, self.inner.config.ephemeral_inactivity_timeout);
         }
         self.notify_changed();

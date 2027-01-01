@@ -4591,6 +4591,33 @@ async fn a_probe_is_answered_only_by_the_machine_it_was_sent_to() {
     assert!(!net.probe_answered(&late[0], &first.machine_key));
 }
 
+/// A router without a session is not probed, so its subnets would stay
+/// with it when it stops answering.
+#[tokio::test]
+async fn a_node_that_reconnects_while_its_old_stream_closes_keeps_its_session() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let runtime = tokio::runtime::Handle::current();
+    let node = NodeId(1);
+    // The two overlap in a different way each time.
+    for round in 0..20_000 {
+        let old = net.connect(node);
+        let start = std::sync::Barrier::new(2);
+        let new = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let _runtime = runtime.enter();
+                start.wait();
+                drop(old);
+            });
+            start.wait();
+            net.connect(node)
+        });
+        assert!(net.is_online(node));
+        assert!(net.health().session(node).is_some(), "round {round}");
+        drop(new);
+        assert!(net.health().session(node).is_none());
+    }
+}
+
 #[tokio::test]
 async fn every_stream_is_woken_when_a_subnet_moves_to_another_router() {
     let (net, _) = tailnet_with_user(Grant::user).await;
