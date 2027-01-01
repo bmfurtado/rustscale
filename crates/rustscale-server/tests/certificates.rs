@@ -61,7 +61,7 @@ fn setup(key_file: Option<&Path>, records: &str) -> Setup {
     );
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Over HTTPS, as a server that hands out certificates would run.
-    let server = RustscaleProcess::start_with_tls(bin, &config).unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, &config).unwrap();
     let mut roots = tempfile::NamedTempFile::new().unwrap();
     for file in [server.ca_file().unwrap(), acme.ca_file()] {
         roots.write_all(&std::fs::read(file).unwrap()).unwrap();

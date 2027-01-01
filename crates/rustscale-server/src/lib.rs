@@ -4,7 +4,7 @@
 //! which upgrades to the Noise channel carrying registration and map
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
 //! on a Unix socket. [`metrics_router`] serves Prometheus metrics, on a
-//! listener of its own. [`tls`] serves the public router over HTTPS.
+//! listener of its own.
 //! [`App`] is the whole program, for people who build their own with more
 //! plugins (`docs/plugins.md`).
 
@@ -23,7 +23,6 @@ pub mod metrics;
 mod plugins;
 pub mod tailcfg;
 pub mod tcp;
-pub mod tls;
 mod web;
 
 use std::sync::Arc;
@@ -57,6 +56,7 @@ pub struct AppState {
     /// trailing slash. Login URLs handed to clients are built on it.
     pub server_url: Arc<str>,
     pub metrics: Arc<Metrics>,
+    written_peers: Arc<control::peers::WrittenPeers>,
     /// Whether programs may call the API under `/api/v2`. The admin
     /// console calls it either way.
     pub api_enabled: bool,
@@ -90,6 +90,7 @@ impl AppState {
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
             metrics,
+            written_peers: Arc::default(),
             api_enabled: true,
             default_policy: config::DefaultPolicy::default(),
             logins: Arc::default(),
@@ -175,9 +176,6 @@ fn names_that_fit_two_users(
 /// server read the config too, and must work without that access.
 pub fn check_config(config: &Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()> {
     let extensions = Extensions::build(config, plugins)?;
-    if let Some(files) = config.tls() {
-        files.check()?;
-    }
     for oidc in config.login_providers() {
         let settings = oidc_settings(oidc).with_context(|| oidc.section())?;
         settings.check().with_context(|| oidc.section())?;

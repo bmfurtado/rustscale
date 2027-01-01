@@ -1,14 +1,12 @@
 //! The `rustscale` program: its command line, and the server it runs.
 
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::{Config, Log, LogFormat};
 use crate::tcp::keep_alive;
-use crate::tls::{RELOAD_INTERVAL, TlsListener};
 use crate::{AppState, VersionInfo, admin};
 use anyhow::Context;
 use axum::serve::ListenerExt;
@@ -233,10 +231,6 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
         .await
         .with_context(|| format!("binding {}", config.listen_addr))?;
     let addr = listener.local_addr()?;
-    let listener = match config.tls() {
-        Some(files) => Public::Tls(TlsListener::new(listener, files, RELOAD_INTERVAL)?),
-        None => Public::Plain(listener),
-    };
     let metrics_listener = match config.metrics_listen_addr {
         Some(addr) => Some(
             tokio::net::TcpListener::bind(addr)
@@ -295,7 +289,6 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
         %addr,
         server_url = %config.server_url,
         admin_socket = %config.admin_socket.display(),
-        tls = config.tls().is_some(),
         metrics = %metrics_addr,
         "listening"
     );
@@ -325,21 +318,10 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
     let tailnet = state.tailnet.clone();
     let router = crate::router(state);
     let stop_public = stopped(shutdown_rx.clone());
-    let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match listener {
-        Public::Tls(listener) => Box::pin(async {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(stop_public)
-                .await
-        }),
-        Public::Plain(listener) => Box::pin(async {
-            let listener = listener.tap_io(|stream| keep_alive(stream));
-            axum::serve(listener, router)
-                .with_graceful_shutdown(stop_public)
-                .await
-        }),
-    };
+    let public = axum::serve(listener.tap_io(|stream| keep_alive(stream)), router)
+        .with_graceful_shutdown(stop_public);
     let serving = async {
-        tokio::try_join!(async { admin.await }, public, async {
+        tokio::try_join!(async { admin.await }, async { public.await }, async {
             match metrics {
                 Some(metrics) => metrics.await,
                 None => Ok(()),
@@ -385,13 +367,6 @@ const FINISH_REQUESTS: Duration = Duration::from_secs(5);
 /// both leave room in the 10 seconds after which Docker kills a container
 /// it was asked to stop.
 const CHALLENGE_CLEANUP: Duration = Duration::from_secs(8);
-
-/// The listener clients reach: plain HTTP, or HTTPS.
-#[derive(Debug)]
-enum Public {
-    Plain(tokio::net::TcpListener),
-    Tls(TlsListener),
-}
 
 /// Requests to stop the server: Ctrl-C in a terminal, or the SIGTERM that
 /// `docker stop` and systemd send. The server runs as the first process of

@@ -46,8 +46,9 @@ force or stored yet.
   Whatever a policy is to go by has to be part of the stored tailnet.
 - **A failure is told in one place.** `evaluate` can fail; reading from
   its answer cannot.
-- **Streams can share more later** (#103): there is now one value for all
-  of them to read.
+- **Streams share more than the policy.** There is one value for all of
+  them to read, and the nodes as they are told to others are kept with it
+  (see `0036-when-map-updates-are-sent.md`).
 
 ## Alternatives
 
