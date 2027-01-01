@@ -7,61 +7,18 @@
 //! publishes; the README next to them describes the format.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Read;
 use std::net::IpAddr;
-use std::path::Path;
 
 use ipnet::IpNet;
-use rustscale_policy::{Policy, PolicyNode, PolicyUser, Router, Tailnet};
+use rustscale_policy::{Policy, Router, Tailnet};
 use rustscale_types::{SshAction, SshRule};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+mod captures;
 mod wire;
-use wire::{Normal, WireRule, null_as_default};
-
-/// A capture whose devices each recorded a `D`.
-#[derive(Debug, Deserialize)]
-struct Capture<D = CapturedDevice> {
-    test_id: String,
-    policy: String,
-    accepted: bool,
-    error: Option<String>,
-    users: Vec<CapturedUser>,
-    nodes: BTreeMap<String, CapturedNode>,
-    devices: BTreeMap<String, D>,
-    /// The `tests` entries Tailscale found failing.
-    #[serde(default)]
-    failures: Vec<CapturedFailure>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CapturedFailure {
-    user: String,
-    errors: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CapturedUser {
-    id: u64,
-    name: String,
-    email: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct CapturedNode {
-    #[serde(default, deserialize_with = "null_as_default")]
-    tags: BTreeSet<String>,
-    ipv4: IpAddr,
-    ipv6: IpAddr,
-    #[serde(default)]
-    user: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    routable_ips: Vec<IpNet>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    approved_routes: Vec<IpNet>,
-}
+use captures::{Capture, load, tailnet};
+use wire::{Normal, WireRule};
 
 #[derive(Debug, Deserialize)]
 struct CapturedDevice {
@@ -102,88 +59,6 @@ struct CapturedRoutes {
     allowed: BTreeSet<IpNet>,
     /// The subnet routes the peer was serving at all.
     primary: BTreeSet<IpNet>,
-}
-
-fn load<D: DeserializeOwned>(category: &str) -> Vec<Capture<D>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/tailscale")
-        .join(format!("{category}.jsonl.zst"));
-    let packed = fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
-    let mut lines = String::new();
-    ruzstd::decoding::StreamingDecoder::new(packed.as_slice())
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-        .read_to_string(&mut lines)
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    lines
-        .lines()
-        .enumerate()
-        .map(|(index, line)| {
-            serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("{} line {}: {e}", path.display(), index + 1))
-        })
-        .collect()
-}
-
-/// The capture's tailnet, and each device's id by name.
-fn tailnet<D>(capture: &Capture<D>) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeMap<String, u64>) {
-    let mut users: Vec<PolicyUser> = capture
-        .users
-        .iter()
-        .filter(|user| !user.email.is_empty())
-        .map(|user| PolicyUser {
-            id: user.id,
-            name: user.name.clone(),
-            local: false,
-            email: Some(user.email.clone()),
-            role: rustscale_types::Role::Member,
-        })
-        .collect();
-    // Every capture was taken in the same tailnet of three users. Some
-    // record only the ones with devices, or none of their addresses.
-    for (id, name, email) in [
-        (1, "odin", "odin@example.com"),
-        (2, "thor", "thor@example.org"),
-        (3, "freya", "freya@example.com"),
-    ] {
-        if !users.iter().any(|user| user.name == name) {
-            users.push(PolicyUser {
-                id: 100 + id,
-                name: name.to_owned(),
-                local: false,
-                email: Some(email.to_owned()),
-                role: rustscale_types::Role::Member,
-            });
-        }
-    }
-
-    let mut ids = BTreeMap::new();
-    let mut nodes = Vec::new();
-    for (index, (name, node)) in capture.nodes.iter().enumerate() {
-        let id = index as u64 + 1;
-        ids.insert(name.clone(), id);
-        let user = node.user.as_ref().map(|name| {
-            users
-                .iter()
-                .find(|u| &u.name == name)
-                .unwrap_or_else(|| panic!("{}: unknown user {name}", capture.test_id))
-                .id
-        });
-        nodes.push(PolicyNode {
-            id,
-            user,
-            tags: node.tags.clone(),
-            ips: vec![node.ipv4, node.ipv6],
-            // A route counts once it is both advertised and approved.
-            approved_routes: node
-                .approved_routes
-                .iter()
-                .filter(|route| node.routable_ips.contains(route))
-                .copied()
-                .collect(),
-            zone: None,
-        });
-    }
-    (users, nodes, ids)
 }
 
 /// Captures of accepted policies the engine is known to answer
@@ -760,18 +635,18 @@ const FUNNEL: &str = "Funnel needs Tailscale's ingress relays; the attribute is 
 const IP_POOL: &str = "addresses are not handed out from pools; ipPool is refused";
 /// Captures filed with the `nodeAttrs` ones that are about the policy's
 /// `derpMap` section instead, and say nothing about node attributes.
-fn about_node_attrs(capture: &&Capture) -> bool {
+fn about_node_attrs(capture: &&Capture<CapturedDevice>) -> bool {
     !about_relays(capture)
 }
 
-fn about_relays(capture: &&Capture) -> bool {
+fn about_relays(capture: &&Capture<CapturedDevice>) -> bool {
     capture.test_id.starts_with("nodeattrs-derpmap-")
 }
 
 #[test]
 fn relay_sections_are_accepted_and_refused_as_by_tailscale() {
     let captures = load("nodeattrs");
-    let captures: Vec<&Capture> = captures.iter().filter(about_relays).collect();
+    let captures: Vec<&Capture<CapturedDevice>> = captures.iter().filter(about_relays).collect();
     assert!(captures.len() >= 35, "only {} captures", captures.len());
     let refused = captures.iter().filter(|c| !c.accepted).count();
     assert!(refused >= 15, "only {refused} rejections");
@@ -810,7 +685,7 @@ fn relay_sections_are_accepted_and_refused_as_by_tailscale() {
 
 /// The relay regions Tailscale sends a tailnet whose policy changes
 /// none, by the capture of a policy that only scores regions.
-fn tailscales_regions(captures: &[&Capture]) -> rustscale_types::DerpMap {
+fn tailscales_regions(captures: &[&Capture<CapturedDevice>]) -> rustscale_types::DerpMap {
     let unchanged = captures
         .iter()
         .find(|c| c.test_id == "nodeattrs-derpmap-homeparams-regionscore")
@@ -911,7 +786,7 @@ fn added_region(region: &rustscale_types::DerpRegion) -> serde_json::Value {
 #[test]
 fn relays_a_policy_sets_are_sent_as_by_tailscale() {
     let captures = load("nodeattrs");
-    let captures: Vec<&Capture> = captures.iter().filter(about_relays).collect();
+    let captures: Vec<&Capture<CapturedDevice>> = captures.iter().filter(about_relays).collect();
     let configured = tailscales_regions(&captures);
 
     let mut failures = BTreeMap::new();
@@ -991,7 +866,8 @@ const NODE_ATTR_GAPS: &[(&str, &str)] = &[
 #[test]
 fn node_attributes_match_tailscale() {
     let captures = load("nodeattrs");
-    let captures: Vec<&Capture> = captures.iter().filter(about_node_attrs).collect();
+    let captures: Vec<&Capture<CapturedDevice>> =
+        captures.iter().filter(about_node_attrs).collect();
     assert!(captures.len() >= 60, "only {} captures", captures.len());
 
     let mut failures: BTreeMap<String, String> = BTreeMap::new();

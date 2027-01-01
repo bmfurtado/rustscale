@@ -1,6 +1,9 @@
 //! Packet filters as Tailscale and Headscale write them, and a form of
 //! them and of ours that can be compared.
 
+// Each test that uses this module needs another part of it.
+#![allow(dead_code)]
+
 use rustscale_types::{CapMap, FilterRule};
 use serde::Deserialize;
 

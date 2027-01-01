@@ -1,0 +1,81 @@
+import PolicySpec.Meaning
+
+/-! What holds for every policy, every tailnet and every packet. -/
+
+namespace PolicySpec
+
+/-- A policy that lists no rules lets nothing in. -/
+theorem nothing_without_a_rule (p : Policy) (t : Tailnet) (d : Device) (k : Packet)
+    (h : p.rules = some []) : allows p t d k = false := by
+  simp [allows, Policy.inForce, h]
+
+/-- The same groups and hosts, and these rules. -/
+def Policy.withRules (p : Policy) (rules : List Rule) : Policy := { p with rules := some rules }
+
+theorem allows_withRules (p : Policy) (t : Tailnet) (d : Device) (k : Packet) (rs : List Rule) :
+    allows (p.withRules rs) t d k =
+      (d.receives k.dst && rs.any fun r =>
+        r.connects p t d k.src k.dst && r.services.any (·.has k)) := rfl
+
+/-- Adding rules never takes access away: there is no way to write a
+denial. -/
+theorem more_rules_allow_more (p : Policy) (t : Tailnet) (d : Device) (k : Packet)
+    (rules more : List Rule) (h : allows (p.withRules rules) t d k = true) :
+    allows (p.withRules (rules ++ more)) t d k = true := by
+  simp only [allows_withRules, List.any_append, Bool.and_eq_true, Bool.or_eq_true] at h ⊢
+  exact ⟨h.1, Or.inl h.2⟩
+
+/-- The order of the rules does not matter. -/
+theorem order_does_not_matter (p : Policy) (t : Tailnet) (d : Device) (k : Packet)
+    (a b : List Rule) (h : a.Perm b) :
+    allows (p.withRules a) t d k = allows (p.withRules b) t d k := by
+  rw [allows_withRules, allows_withRules, h.any_eq]
+
+/-- Whoever a rule lets use anything at all of an address may ping it. -/
+theorem any_access_allows_ping (p : Policy) (t : Tailnet) (d : Device) (k ping : Packet)
+    (hsrc : ping.src = k.src) (hdst : ping.dst = k.dst) (hping : ping.isPing = true)
+    (h : allows p t d k = true) : allows p t d ping = true := by
+  simp only [allows, Bool.and_eq_true, List.any_eq_true] at h ⊢
+  obtain ⟨hr, r, hmem, hc, s, hs, _⟩ := h
+  exact ⟨hdst ▸ hr, r, hmem, by rw [hsrc, hdst]; exact hc, s, hs, by
+    simp [Service.has, Packet.fits, hping]⟩
+
+/-- A tagged device is never named by way of the user who set it up. -/
+theorem tagged_devices_belong_to_no_user (p : Policy) (t : Tailnet) (d : Device)
+    (h : d.isTagged = true) (n : String) :
+    names p t (.user n) d = false ∧ names p t (.group n) d = false ∧
+    names p t (.domain n) d = false ∧ names p t (.role n) d = false ∧
+    names p t .member d = false := by
+  have ho : d.owner = none := by simp [Device.owner, h]
+  simp [names, belongsTo, ownerIs, ho, h]
+
+/-- `autogroup:self` only ever connects devices of one user, neither of
+them tagged. -/
+theorem self_stays_with_one_user (p : Policy) (t : Tailnet) (r : Rule) (d : Device)
+    (src dst : Addr) (hself : r.destination = .self)
+    (h : r.connects p t d src dst = true) :
+    ∃ a ∈ t.devices, ∃ b ∈ t.devices, src ∈ a.ips ∧ dst ∈ b.ips ∧
+      a.owner.isSome ∧ b.owner = a.owner := by
+  simp only [Rule.connects, hself, ite_true, Bool.and_eq_true, toSelf, List.any_eq_true,
+    List.contains_iff_mem, beq_iff_eq] at h
+  obtain ⟨_, a, ha, ⟨⟨hsrc, hown⟩, _⟩, b, hb, hdst, heq⟩ := h
+  exact ⟨a, ha, b, hb, hsrc, hdst, hown, heq⟩
+
+/-- A rule with `via` lets nothing in on a device without one of its
+tags. -/
+theorem via_needs_the_tag (p : Policy) (t : Tailnet) (r : Rule) (d : Device) (src dst : Addr)
+    (hvia : r.via ≠ []) (htag : ∀ tag ∈ r.via, tag ∉ d.tags) :
+    r.connects p t d src dst = false := by
+  have h1 : r.via.isEmpty = false := by simpa using hvia
+  have h2 : r.via.any d.tags.contains = false := by
+    simpa [List.any_eq_false, List.contains_iff_mem] using htag
+  simp [Rule.connects, carries, h1, h2]
+
+/-- Nobody gets in from outside the tailnet and its approved subnets,
+unless a rule names the address or says `autogroup:danger-all`. -/
+theorem wildcard_is_the_tailnet (p : Policy) (t : Tailnet) (a : Addr)
+    (h : isSource p t .wildcard a = true) :
+    isTailnet a = true ∨ ∃ d ∈ t.devices, d.routesSubnet a = true := by
+  simpa [isSource] using h
+
+end PolicySpec

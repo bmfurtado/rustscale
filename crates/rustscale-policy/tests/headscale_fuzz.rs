@@ -14,325 +14,59 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
-use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use ipnet::IpNet;
 use proptest::prelude::*;
-use proptest::sample::{select, subsequence};
 use proptest::test_runner::{Config, RngSeed, TestRunner};
-use rustscale_policy::{Policy, PolicyNode, PolicyUser, Tailnet};
+use rustscale_policy::{Policy, Tailnet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod cases;
 mod wire;
+use cases::{Case, case};
 use wire::{Normal, WireRule, null_as_default};
 
-/// Login names of the tailnet's users; their ids count from 1.
-const USERS: &[&str] = &["alice@example.com", "bob@example.com", "carol@example.org"];
-const TAGS: &[&str] = &["tag:a", "tag:b", "tag:c"];
-const GROUPS: &[&str] = &["group:x", "group:y"];
-/// Names in `hosts`: a device's address, an address of no device, a
-/// subnet and a part of it.
-const HOSTS: &[(&str, &str)] = &[
-    ("first", "100.64.0.1"),
-    ("printer", "10.33.0.7"),
-    ("office", "10.33.0.0/16"),
-    ("desk", "10.33.1.0/24"),
-];
-/// Written as they are, as a source or a destination.
-const ADDRESSES: &[&str] = &[
-    "100.64.0.2",
-    "fd7a:115c:a1e0::3",
-    "100.64.0.0/30",
-    "10.33.1.9",
-    "10.32.0.0/15",
-    "172.16.0.0/12",
-    "fd00:33::/64",
-];
-/// What a router can serve; the exit routes come as a pair.
-const ROUTES: &[&[&str]] = &[
-    &["10.33.0.0/16"],
-    &["10.33.1.0/24"],
-    &["fd00:33::/64"],
-    &["0.0.0.0/0", "::/0"],
-];
-
-/// A policy and the tailnet it is for.
-#[derive(Clone)]
-struct Case {
-    policy: Value,
-    nodes: Vec<Node>,
+/// A case as the Go program reads it.
+fn question(case: &Case) -> Value {
+    let users: Vec<Value> = Case::users()
+        .iter()
+        .map(|user| json!({"id": user.id, "name": user.name, "email": user.email}))
+        .collect();
+    let nodes: Vec<Value> = case
+        .nodes()
+        .iter()
+        .map(|node| {
+            json!({
+                "id": node.id,
+                "user": node.user.unwrap_or(0),
+                "tags": node.tags,
+                "ipv4": node.ips[0],
+                "ipv6": node.ips[1],
+                "routes": node.approved_routes,
+            })
+        })
+        .collect();
+    json!({"policy": case.policy.to_string(), "users": users, "nodes": nodes})
 }
 
-/// A device. Its id and addresses follow from its place in the list.
-#[derive(Debug, Clone)]
-struct Node {
-    /// An index into [`USERS`], of the owner if it has no tags.
-    user: usize,
-    tags: Vec<&'static str>,
-    routes: Vec<IpNet>,
-}
-
-/// One of the names in `names`.
-fn one_of(names: &[&'static str]) -> BoxedStrategy<String> {
-    select(names.to_vec()).prop_map(str::to_owned).boxed()
-}
-
-/// Some of the names in `names`, none of them too.
-fn some_of(names: &[&'static str]) -> impl Strategy<Value = Vec<&'static str>> + use<> {
-    subsequence(names.to_vec(), 0..=names.len())
-}
-
-fn host() -> BoxedStrategy<String> {
-    select(HOSTS).prop_map(|(name, _)| name.to_owned()).boxed()
-}
-
-fn source() -> impl Strategy<Value = String> {
-    prop_oneof![
-        3 => one_of(USERS),
-        3 => one_of(TAGS),
-        2 => one_of(GROUPS),
-        2 => one_of(&["autogroup:member", "autogroup:tagged"]),
-        1 => one_of(&["*", "user:*@example.com"]),
-        1 => one_of(ADDRESSES),
-        1 => host(),
-    ]
-}
-
-fn destination() -> impl Strategy<Value = String> {
-    prop_oneof![
-        2 => one_of(USERS),
-        3 => one_of(TAGS),
-        1 => one_of(GROUPS),
-        1 => one_of(&["autogroup:member", "autogroup:tagged"]),
-        1 => one_of(&["*", "user:*@example.com", "autogroup:internet"]),
-        3 => one_of(ADDRESSES),
-        3 => host(),
-    ]
-}
-
-fn sources() -> impl Strategy<Value = Vec<String>> {
-    prop::collection::vec(source(), 1..4)
-}
-
-/// `autogroup:self` takes only people as sources.
-fn people() -> impl Strategy<Value = Vec<String>> {
-    let person = prop_oneof![one_of(USERS), one_of(GROUPS), one_of(&["autogroup:member"])];
-    prop::collection::vec(person, 1..4)
-}
-
-/// The sources and destinations of a rule.
-fn ends() -> impl Strategy<Value = (Vec<String>, Vec<String>)> {
-    let destinations = || prop::collection::vec(destination(), 1..4);
-    prop_oneof![
-        8 => (sources(), destinations()),
-        1 => (people(), destinations()).prop_map(|(from, mut to)| {
-            to.push("autogroup:self".to_owned());
-            (from, to)
-        }),
-    ]
-}
-
-/// An entry of `acls`.
-fn acl() -> impl Strategy<Value = Value> {
-    let ports = prop_oneof![
-        3 => one_of(&["*"]),
-        3 => one_of(&["22", "80,443", "8000-8100", "53,8000-8100"]),
-    ];
-    let proto = prop_oneof![
-        4 => Just(None),
-        2 => one_of(&["tcp", "udp", "6"]).prop_map(Some),
-        1 => one_of(&["icmp", "sctp", "gre", "47"]).prop_map(Some),
-    ];
-    (ends(), ports, proto).prop_map(|((src, dst), ports, proto)| {
-        let dst: Vec<String> = dst.iter().map(|dst| format!("{dst}:{ports}")).collect();
-        let mut acl = json!({"action": "accept", "src": src, "dst": dst});
-        if let Some(proto) = proto {
-            acl["proto"] = proto.into();
-        }
-        acl
-    })
-}
-
-/// An entry of `grants`.
-fn grant() -> impl Strategy<Value = Value> {
-    let ip = prop::collection::vec(
-        one_of(&[
-            "*", "22", "80-443", "tcp:443", "udp:53", "tcp:*", "icmp:*", "sctp:*",
-        ]),
-        1..4,
-    );
-    let app = one_of(&[
-        "example.com/cap/print",
-        "tailscale.com/cap/drive",
-        "tailscale.com/cap/relay",
-    ])
-    .prop_map(|name| json!({name: [{"level": 1}]}));
-    let what = prop_oneof![
-        4 => ip.clone().prop_map(|ip| (Some(ip), None)),
-        1 => app.clone().prop_map(|app| (None, Some(app))),
-        1 => (ip, app).prop_map(|(ip, app)| (Some(ip), Some(app))),
-    ];
-    let via = prop_oneof![
-        6 => Just(vec![]),
-        1 => subsequence(TAGS.to_vec(), 1..=2),
-    ];
-    (ends(), what, via).prop_map(|((src, dst), (ip, app), via)| {
-        let mut grant = json!({"src": src, "dst": dst});
-        if let Some(ip) = ip {
-            grant["ip"] = ip.into();
-        }
-        if let Some(app) = app {
-            grant["app"] = app;
-        }
-        if !via.is_empty() {
-            grant["via"] = via.into();
-        }
-        grant
-    })
-}
-
-fn policy() -> impl Strategy<Value = Value> {
-    let members = || prop::collection::vec(one_of(USERS), 0..3);
-    let rules = (
-        prop::option::weighted(0.8, prop::collection::vec(acl(), 0..5)),
-        prop::option::weighted(0.5, prop::collection::vec(grant(), 0..4)),
-    );
-    (members(), members(), rules).prop_map(|(x, y, (acls, grants))| {
-        let hosts: BTreeMap<_, _> = HOSTS.iter().copied().collect();
-        let owners: BTreeMap<_, _> = TAGS.iter().map(|tag| (*tag, Vec::<&str>::new())).collect();
-        let mut policy = json!({
-            "groups": {GROUPS[0]: x, GROUPS[1]: y},
-            "hosts": hosts,
-            "tagOwners": owners,
-        });
-        if let Some(acls) = acls {
-            policy["acls"] = acls.into();
-        }
-        if let Some(grants) = grants {
-            policy["grants"] = grants.into();
-        }
-        policy
-    })
-}
-
-fn node() -> impl Strategy<Value = Node> {
-    let tags = prop_oneof![Just(vec![]), some_of(TAGS)];
-    let routes = prop_oneof![
-        2 => Just(vec![]),
-        1 => subsequence(ROUTES.to_vec(), 1..=2),
-    ];
-    (0..USERS.len(), tags, routes).prop_map(|(user, tags, routes)| Node {
-        user,
-        tags,
-        routes: routes
-            .concat()
-            .iter()
-            .map(|route| route.parse().unwrap())
+/// What rustscale makes of a case, or why it refuses the policy.
+fn ours(case: &Case) -> Result<Meaning, String> {
+    let policy = Policy::parse(&case.policy.to_string()).map_err(|e| e.to_string())?;
+    let (users, nodes) = (Case::users(), case.nodes());
+    let evaluation = policy.evaluate(Tailnet {
+        users: &users,
+        nodes: &nodes,
+    });
+    let filter = |id| evaluation.filter(id).iter().map(Normal::of_rule).collect();
+    let ids = || nodes.iter().map(|node| node.id);
+    Ok(Meaning {
+        filters: ids().map(|id| (id, filter(id))).collect(),
+        peers: ids()
+            .map(|id| (id, evaluation.peers(id).collect()))
             .collect(),
     })
-}
-
-fn case() -> impl Strategy<Value = Case> {
-    (policy(), prop::collection::vec(node(), 1..7))
-        .prop_map(|(policy, nodes)| Case { policy, nodes })
-}
-
-impl Case {
-    fn users() -> Vec<PolicyUser> {
-        let user = |(index, email): (usize, &&str)| PolicyUser {
-            id: index as u64 + 1,
-            name: email.split('@').next().unwrap().to_owned(),
-            local: false,
-            email: Some((*email).to_owned()),
-            role: rustscale_types::Role::Member,
-        };
-        USERS.iter().enumerate().map(user).collect()
-    }
-
-    fn nodes(&self) -> Vec<PolicyNode> {
-        let node = |(index, node): (usize, &Node)| {
-            let id = index as u64 + 1;
-            let ips = [format!("100.64.0.{id}"), format!("fd7a:115c:a1e0::{id:x}")];
-            PolicyNode {
-                id,
-                user: node.tags.is_empty().then_some(node.user as u64 + 1),
-                tags: node.tags.iter().map(|tag| (*tag).to_owned()).collect(),
-                ips: ips.iter().map(|ip| ip.parse::<IpAddr>().unwrap()).collect(),
-                approved_routes: node.routes.clone(),
-                zone: None,
-            }
-        };
-        self.nodes.iter().enumerate().map(node).collect()
-    }
-
-    /// As the Go program reads it.
-    fn question(&self) -> Value {
-        let users: Vec<Value> = Self::users()
-            .iter()
-            .map(|user| json!({"id": user.id, "name": user.name, "email": user.email}))
-            .collect();
-        let nodes: Vec<Value> = self
-            .nodes()
-            .iter()
-            .map(|node| {
-                json!({
-                    "id": node.id,
-                    "user": node.user.unwrap_or(0),
-                    "tags": node.tags,
-                    "ipv4": node.ips[0],
-                    "ipv6": node.ips[1],
-                    "routes": node.approved_routes,
-                })
-            })
-            .collect();
-        json!({"policy": self.policy.to_string(), "users": users, "nodes": nodes})
-    }
-
-    /// What rustscale makes of it, or why it refuses the policy.
-    fn ours(&self) -> Result<Meaning, String> {
-        let policy = Policy::parse(&self.policy.to_string()).map_err(|e| e.to_string())?;
-        let (users, nodes) = (Self::users(), self.nodes());
-        let evaluation = policy.evaluate(Tailnet {
-            users: &users,
-            nodes: &nodes,
-        });
-        let filter = |id| evaluation.filter(id).iter().map(Normal::of_rule).collect();
-        let ids = || nodes.iter().map(|node| node.id);
-        Ok(Meaning {
-            filters: ids().map(|id| (id, filter(id))).collect(),
-            peers: ids()
-                .map(|id| (id, evaluation.peers(id).collect()))
-                .collect(),
-        })
-    }
-}
-
-/// Short enough to read in a failure: `hosts` and `tagOwners` are always
-/// the same.
-impl std::fmt::Debug for Case {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (section, value) in self.policy.as_object().into_iter().flatten() {
-            if !["hosts", "tagOwners"].contains(&section.as_str()) {
-                write!(f, "\n  {section}: {value}")?;
-            }
-        }
-        for node in self.nodes() {
-            let routes: Vec<String> = node
-                .approved_routes
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            write!(
-                f,
-                "\n  node {}: user {:?}, {:?}, routes {routes:?}",
-                node.id, node.user, node.tags
-            )?;
-        }
-        Ok(())
-    }
 }
 
 /// What an engine makes of a policy it accepts.
@@ -405,7 +139,7 @@ impl Headscale {
     /// would be the smallest there is instead of one that ends it.
     fn ask(&mut self, case: &Case) -> Result<Result<Meaning, String>, TestCaseError> {
         let mut line = String::new();
-        let asked = writeln!(self.questions, "{}", case.question())
+        let asked = writeln!(self.questions, "{}", question(case))
             .and_then(|()| self.answers.read_line(&mut line));
         if !matches!(asked, Ok(read) if read > 0) {
             let _ = self.child.kill();
@@ -465,7 +199,7 @@ fn policies_mean_the_same_as_on_headscale() {
         ..Config::default()
     });
     let result = runner.run(&case(), |case| {
-        let (ours, theirs) = match (case.ours(), headscale.borrow_mut().ask(&case)?) {
+        let (ours, theirs) = match (ours(&case), headscale.borrow_mut().ask(&case)?) {
             (Ok(ours), Ok(theirs)) => (ours, theirs),
             (Err(_), Err(_)) => return Ok(()),
             (ours, theirs) => {
