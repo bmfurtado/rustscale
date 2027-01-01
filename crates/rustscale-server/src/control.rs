@@ -829,6 +829,9 @@ async fn map(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    // In case the store did not say so when the client first asked. This
+    // may be the last request on the connection for days.
+    session.is_no_stranger();
 
     req.endpoints.truncate(MAX_ENDPOINTS);
     let (endpoints, hostinfo) = (std::mem::take(&mut req.endpoints), req.hostinfo.take());

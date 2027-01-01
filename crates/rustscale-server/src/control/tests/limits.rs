@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::clients::{self, Limit};
-use crate::control::{FIRST_REQUEST_TIMEOUT, MAX_STRANGERS_PER_SOURCE};
+use crate::control::{FIRST_REQUEST_TIMEOUT, LOOKUP_TIMEOUT, MAX_STRANGERS_PER_SOURCE};
 
 const BEHIND_A_PROXY: &str = "trusted_proxies = [\"127.0.0.1\"]";
 
@@ -105,18 +105,42 @@ async fn a_devices_handshake_sent_again_is_no_way_around_the_limit() {
     drop((strangers, others));
 }
 
-#[tokio::test]
-async fn a_connection_stops_counting_as_a_strangers_when_its_machine_joins() {
-    let server = server().await;
-    let key = server.auth_key("alice", Default::default()).await;
-    // Room for one stranger.
-    let mut state = server.state.clone();
+async fn server_with_room_for_one_stranger() -> Server {
+    let mut state = server().await.state;
     state.strangers = Limit::new("tests", 1, 1);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let server = Server { addr, state };
+    Server { addr, state }
+}
+
+/// A store too busy to say whose a connection is, as when all devices come
+/// back at once, does not leave a device counted as a stranger.
+#[tokio::test]
+async fn a_device_the_store_did_not_know_in_time_stops_counting_with_its_map() {
+    let server = server_with_room_for_one_stranger().await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut device = server.connect(1).await;
+    device.register(1, "a", Some(&key)).await;
+
+    let mut device = server.connect(1).await;
+    let busy = server.state.tailnet.plugins().store.begin().await.unwrap();
+    device.taken().await;
+    pause_clock();
+    tokio::time::sleep(LOOKUP_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    drop(busy);
+    device.taken().await;
+    assert!(server.state.strangers.take(None).is_err());
+    let _stream = device.map_stream(1, "").await;
+    assert!(server.state.strangers.take(None).is_ok());
+}
+
+#[tokio::test]
+async fn a_connection_stops_counting_as_a_strangers_when_its_machine_joins() {
+    let server = server_with_room_for_one_stranger().await;
+    let key = server.auth_key("alice", Default::default()).await;
 
     let mut client = server.connect(1).await;
     let refused = server.upgrade_from(2, "").await;
