@@ -1,5 +1,6 @@
 import PolicySpec.Address
 import PolicySpec.Capabilities
+import PolicySpec.Given
 import PolicySpec.Policy
 import PolicySpec.Meaning
 import PolicySpec.Properties

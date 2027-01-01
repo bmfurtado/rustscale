@@ -30,7 +30,8 @@ use wire::{Normal, WireRule, null_as_default};
 
 /// A case as the Go program reads it.
 fn question(case: &Case) -> Value {
-    let users: Vec<Value> = Case::users()
+    let users: Vec<Value> = case
+        .users()
         .iter()
         .map(|user| json!({"id": user.id, "name": user.name, "email": user.email}))
         .collect();
@@ -54,7 +55,7 @@ fn question(case: &Case) -> Value {
 /// What rustscale makes of a case, or why it refuses the policy.
 fn ours(case: &Case) -> Result<Meaning, String> {
     let policy = Policy::parse(&case.policy.to_string()).map_err(|e| e.to_string())?;
-    let (users, nodes) = (Case::users(), case.nodes());
+    let (users, nodes) = (case.users(), case.nodes());
     let evaluation = policy.evaluate(Tailnet {
         users: &users,
         nodes: &nodes,
@@ -198,14 +199,22 @@ fn policies_mean_the_same_as_on_headscale() {
         failure_persistence: None,
         ..Config::default()
     });
-    // SSH rules are left out: some that Tailscale takes, and so does
-    // rustscale, Headscale refuses. They are held against the
-    // specification instead.
-    let cases_without_ssh = case().prop_map(|mut case| {
-        case.policy.as_object_mut().unwrap().remove("ssh");
+    // Only who reaches whom is compared. The other sections are left out,
+    // as Headscale refuses some of them that Tailscale takes, and so does
+    // rustscale. They are held against the specification instead.
+    let cases_about_access = case().prop_map(|mut case| {
+        let policy = case.policy.as_object_mut().unwrap();
+        for section in ["ssh", "nodeAttrs", "autoApprovers"] {
+            policy.remove(section);
+        }
+        policy["tagOwners"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .for_each(|owners| *owners = Value::Array(Vec::new()));
         case
     });
-    let result = runner.run(&cases_without_ssh, |case| {
+    let result = runner.run(&cases_about_access, |case| {
         let (ours, theirs) = match (ours(&case), headscale.borrow_mut().ask(&case)?) {
             (Ok(ours), Ok(theirs)) => (ours, theirs),
             (Err(_), Err(_)) => return Ok(()),

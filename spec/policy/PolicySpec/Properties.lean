@@ -1,4 +1,5 @@
 import PolicySpec.Capabilities
+import PolicySpec.Given
 import PolicySpec.Routes
 import PolicySpec.Ssh
 
@@ -140,6 +141,38 @@ theorem nothing_held_without_a_rule (p : Policy) (t : Tailnet) (src dst : Addr)
   simp only [held, List.flatMap_eq_nil_iff]
   intro r hr
   simp [h r hr]
+
+/-! ## Attributes, approval and tags -/
+
+/-- Only `exitNode` makes exit nodes, whatever `routes` says. -/
+theorem routes_approve_no_exit_node (p : Policy) (t : Tailnet) (g : Given) (d : Device)
+    (route : Prefix) (hexit : route.isExit = true) (h : g.exitApprovers = []) :
+    approves p t g d route = false := by
+  simp [approves, hexit, h]
+
+/-- Nobody may give a tag the policy does not define, not even whoever
+runs the server. -/
+theorem undefined_tags_are_nobodys (p : Policy) (t : Tailnet) (g : Given) (by_ : Asker)
+    (tag : String) (h : tagDefined g tag = false) : mayGiveTag p t g by_ tag = false := by
+  have h : g.tagOwners.lookup tag = none := by simpa [tagDefined] using h
+  simp [mayGiveTag, h]
+
+/-- Owning a tag gives a user nothing that tag owns: if only tags own it,
+no ordinary user may give it. -/
+theorem owning_a_tag_is_not_being_it (p : Policy) (t : Tailnet) (g : Given) (id : Nat)
+    (tag : String) (owners : List Selector) (ho : g.tagOwners.lookup tag = some owners)
+    (htags : ∀ s ∈ owners, ∃ n, s = .tag n)
+    (hrole : ∀ u ∈ t.users, u.id = id → givesAnyTag u.role = false) :
+    mayGiveTag p t g (.user id) tag = false := by
+  have h : ∀ u, owners.any (isOwner p t u) = false := by
+    intro u
+    simp only [List.any_eq_false]
+    intro s hs
+    obtain ⟨n, rfl⟩ := htags s hs
+    simp [isOwner]
+  simp only [mayGiveTag, ho, h, Bool.or_false, List.any_eq_false, List.mem_filter]
+  intro u hu
+  simp [hrole u hu.1 (by simpa using hu.2)]
 
 /-! ## SSH -/
 

@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import PolicySpec.Filter
+import PolicySpec.Given
 import PolicySpec.Ssh
 import PolicySpec.Capabilities
 
@@ -201,6 +202,40 @@ def policy (j : Json) : Result Policy := do
       if let .host name := s then
         if (hosts.lookup name).isNone then throw s!"no host {name}"
   return ⟨groups, hosts, rules⟩
+
+/-- The sections `nodeAttrs`, `autoApprovers` and `tagOwners`. The
+top-level `randomizeClientPort` is short for an entry for every device. -/
+def given (j : Json) : Result Given := do
+  let o ← fields j
+  let object (o : List (String × Json)) (name : String) : Result (List (String × Json)) :=
+    match o.lookup name with
+    | none | some .null => .ok []
+    | some j => return (← j.getObj?).toList
+  let who (j : Json) : Result (List Selector) := do
+    if j == .null then return []
+    (← j.getArr?).toList.mapM fun s => do selector (← s.getStr?)
+  let entries ← match o.lookup "nodeattrs" with
+    | none | some .null => pure []
+    | some j => pure (← j.getArr?).toList
+  let attributes ← entries.mapM fun e => do
+    let e ← fields e
+    return NodeAttributes.mk (← (← texts e ["target"]).mapM selector) (← texts e ["attr"])
+  let randomize := match o.lookup "randomizeclientport" with
+    | some (.bool true) => [⟨[.wildcard], ["randomize-client-port"]⟩]
+    | _ => []
+  let approvers := (← object o "autoapprovers").map fun (k, v) => (k.toLower, v)
+  return {
+    attributes := randomize ++ attributes
+    routeApprovers := ← (← object approvers "routes").mapM fun (route, by_) => do
+      return (← orFail route (prefix? route), ← who by_)
+    exitApprovers := ← who ((approvers.lookup "exitnode").getD .null)
+    tagOwners := ← (← object o "tagowners").mapM fun (tag, by_) => return (tag, ← who by_) }
+
+def asker (j : Json) : Result Asker :=
+  match j with
+  | .null => .ok .server
+  | .arr held => return .holder (← held.toList.mapM Json.getStr?)
+  | id => return .user (← id.getNat?)
 
 def login (s : String) : Login :=
   if s == "autogroup:nonroot" then .nonroot

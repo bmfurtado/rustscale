@@ -71,6 +71,32 @@ def judge (line : String) : Except String Json := do
           ("ssh", reprStr (sentSsh own src login)),
           ("should", reprStr (t.devices.filterMap fun f =>
             if f.ips.contains src then ssh p t rules f d login else none))]
+  let g ← Read.given (← j.getObjVal? "policy")
+  if let .ok told := j.getObjVal? "attributes" then
+    for d in devices do
+      let .ok own := told.getObjValAs? (List String) (toString d.id) | continue
+      for name in (g.attributes.flatMap (·.names) ++ own).eraseDups do
+        let should := hasAttribute p t g d name
+        if should != own.contains name then
+          wrong := wrong.push <| Json.mkObj [
+            ("device", d.id), ("attribute", name), ("has", should)]
+  if let .ok approvals := j.getObjVal? "approvals" then
+    for d in devices do
+      let .ok own := approvals.getObjVal? (toString d.id) | continue
+      let approved ← Read.prefixes own "approved"
+      for route in ← Read.prefixes own "advertised" do
+        let should := approves p t g d route
+        if should != approved.contains route then
+          wrong := wrong.push <| Json.mkObj [
+            ("device", d.id), ("approved", should),
+            ("route", s!"{showAddr route.addr}/{route.length}")]
+  if let .ok asked := j.getObjVal? "tagging" then
+    for a in ← asked.getArr? do
+      let by_ ← Read.asker (← a.getObjVal? "by")
+      let tags ← a.getObjValAs? (List String) "tags"
+      let should := tags.all (mayGiveTag p t g by_)
+      if should != (← a.getObjValAs? Bool "may") then
+        wrong := wrong.push <| Json.mkObj [("tagging", a), ("should", should)]
   return Json.mkObj [("wrong", .arr wrong)]
 
 partial def main : IO Unit := do

@@ -5,8 +5,8 @@
 //! policy, a tailnet and the packet filter of every device, it looks for
 //! a packet that a filter treats otherwise than the policy means. It
 //! tries every combination that can make a difference, so finding none
-//! settles it for that policy and tailnet. It also says which peers each
-//! device is told about, and which of their routes.
+//! settles it for that policy and tailnet. It judges the same way whatever
+//! else `Answers` holds, such as the peers each device is told about.
 //!
 //! Run with: cargo test -p rustscale-policy --test spec -- --ignored
 
@@ -21,6 +21,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
 use rustscale_policy::{Policy, PolicyNode, PolicyUser, Router, Tailnet, hujson};
 use rustscale_types::{FilterRule, SshAction, SshRule};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 mod captures;
@@ -40,6 +41,17 @@ struct Answers {
     routers: Vec<Router>,
     routes: BTreeMap<u64, BTreeMap<u64, Vec<IpNet>>>,
     ssh: BTreeMap<u64, Value>,
+    attributes: BTreeMap<u64, BTreeSet<String>>,
+    approvals: BTreeMap<u64, Approvals>,
+    /// Whether someone may give a device some tags.
+    tagging: Vec<Value>,
+}
+
+/// The routes a device advertises, and those of them the policy approves.
+#[derive(Serialize)]
+struct Approvals {
+    advertised: Vec<IpNet>,
+    approved: Vec<IpNet>,
 }
 
 struct Spec {
@@ -126,7 +138,8 @@ impl Spec {
             .map(|r| json!({"id": r.id, "serving": r.serving, "standby": r.standby}))
             .collect();
         let question = json!({"policy": policy, "users": users, "nodes": nodes, "filters": answers.filters, "peers": answers.peers,
-                "routers": routers, "routes": answers.routes, "ssh": answers.ssh});
+                "routers": routers, "routes": answers.routes, "ssh": answers.ssh, "attributes": answers.attributes,
+                "approvals": answers.approvals, "tagging": answers.tagging});
         let mut line = String::new();
         let asked =
             writeln!(self.questions, "{question}").and_then(|()| self.answers.read_line(&mut line));
@@ -207,9 +220,25 @@ fn from_env<T: std::str::FromStr>(name: &str, default: T) -> T {
     })
 }
 
+/// Captures in which routes were approved that no entry of `autoApprovers`
+/// covers, so someone approved them. A route the policy does approve has
+/// to be approved in these too.
+const APPROVED_BY_HAND: &[&str] = &[
+    "acl-self-routed-by-other-user",
+    "acl-self-routed-by-third-user",
+    "acl-self-routed-wide-route",
+    "grant-via-internet-one-family-exit",
+    "grant-via-internet-one-family-exit-untagged",
+    "grant-via-router-covered",
+    "routes-t4-admin",
+    "routes-t5-oauth-routes-scope",
+    "routes-tailnet-range-route",
+];
+
 /// The specification describes what Tailscale does: every filter
-/// Tailscale sent lets in what the specification says and no more, and
-/// every device was told about the peers and routes it names.
+/// Tailscale sent lets in what the specification says and no more, every
+/// device was told about the peers and routes it names, and had those of
+/// its own routes approved that it names.
 #[test]
 #[ignore = "needs Lean"]
 fn the_specification_describes_tailscale() {
@@ -223,6 +252,15 @@ fn the_specification_describes_tailscale() {
                 continue;
             }
             let (users, nodes, ids) = captures::tailnet(&capture);
+            let approvals = (capture.nodes.iter())
+                .map(|(name, node)| {
+                    let approvals = Approvals {
+                        advertised: node.routable_ips.clone(),
+                        approved: node.approved_routes.clone(),
+                    };
+                    (ids[name], approvals)
+                })
+                .collect();
             let mut filters: BTreeMap<u64, Value> = BTreeMap::new();
             let mut peers: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
             for (name, device) in &capture.devices {
@@ -267,7 +305,8 @@ fn the_specification_describes_tailscale() {
                 peers,
                 routers,
                 routes,
-                ssh: BTreeMap::new(),
+                approvals,
+                ..Answers::default()
             };
             let found = spec.wrong(&capture.policy, &users, &nodes, &answers);
             for packet in found.unwrap_or_else(|e| panic!("{}: {e}", capture.test_id)) {
@@ -279,6 +318,9 @@ fn the_specification_describes_tailscale() {
                         left_out.insert(listed);
                         continue;
                     }
+                }
+                if packet["approved"] == false && APPROVED_BY_HAND.contains(&&*capture.test_id) {
+                    continue;
                 }
                 wrong.push(format!("{}: {packet}", capture.test_id));
             }
@@ -325,6 +367,75 @@ fn the_specification_describes_tailscale_ssh() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// The same for the attributes `nodeAttrs` gives.
+#[test]
+#[ignore = "needs Lean"]
+fn the_specification_describes_tailscale_node_attributes() {
+    let mut spec = Spec::start();
+    let mut wrong = Vec::new();
+    let mut devices = 0;
+    for capture in captures::load::<Value>("nodeattrs") {
+        // Those about `derpMap` recorded no attributes.
+        if !capture.accepted || capture.test_id.starts_with("nodeattrs-derpmap-") {
+            continue;
+        }
+        let (mut users, nodes, ids) = captures::tailnet(&capture);
+        captures::set_roles(&mut users);
+        let attributes = (capture.devices.iter())
+            .map(|(name, device)| {
+                let own = serde_json::from_value(device["capabilities"].clone()).unwrap();
+                (ids[name], own)
+            })
+            .collect();
+        let answers = Answers {
+            attributes,
+            ..Answers::default()
+        };
+        devices += answers.attributes.len();
+        let found = spec.wrong(&capture.policy, &users, &nodes, &answers);
+        for difference in found.unwrap_or_else(|e| panic!("{}: {e}", capture.test_id)) {
+            let name = difference["attribute"].as_str().unwrap();
+            if !captures::NOT_FROM_NODE_ATTRS.contains(&name) && !WITH_FUNNEL.contains(&name) {
+                wrong.push(format!("{}: {difference}", capture.test_id));
+            }
+        }
+    }
+    println!("nodeattrs: {devices} devices judged");
+    assert!(devices >= 280, "only {devices} devices judged");
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// What Tailscale's service tells a device besides, once it has the
+/// attribute `funnel`.
+const WITH_FUNNEL: &[&str] = &[
+    "https://tailscale.com/cap/funnel-ports?ports=443,8443,10000",
+    "https://tailscale.com/cap/warn-funnel-no-https",
+];
+
+/// What the engine says to everyone who could ask for tags, for each tag
+/// and for some two at once.
+fn tagging(policy: &Policy, users: &[PolicyUser]) -> Vec<Value> {
+    let tags: Vec<String> = Case::tags().into_iter().map(str::to_owned).collect();
+    let one_or_two = tags.chunks(1).chain(tags.windows(2));
+    let asked: Vec<BTreeSet<String>> = one_or_two
+        .map(|tags| tags.iter().cloned().collect())
+        .collect();
+    let mut answers = Vec::new();
+    for tags in &asked {
+        // The last is a user who is not there.
+        let people = (1..=users.len() as u64 + 1).map(Some);
+        for by in people.chain([None]) {
+            let may = policy.check_tags(users, by, tags).is_ok();
+            answers.push(json!({"by": by, "tags": tags, "may": may}));
+        }
+        for held in &asked {
+            let may = policy.check_tags_held(held, tags).is_ok();
+            answers.push(json!({"by": held, "tags": tags, "may": may}));
+        }
+    }
+    answers
+}
+
 /// Fails where the engine does otherwise than the specification says.
 fn hold_engine_against(
     spec: &mut Spec,
@@ -358,7 +469,32 @@ fn hold_engine_against(
         })
         .collect();
     let filters = filters(policy, users, nodes);
+    let attributes = nodes
+        .iter()
+        .map(|node| {
+            let own = evaluation.attributes().get(&node.id).cloned();
+            (node.id, own.unwrap_or_default())
+        })
+        .collect();
+    let tailnet = Tailnet { users, nodes };
+    let approvals = nodes
+        .iter()
+        .map(|node| {
+            let advertised = Case::routes();
+            let approved = (advertised.iter().copied())
+                .filter(|route| policy.auto_approves(tailnet, node, *route))
+                .collect();
+            let approvals = Approvals {
+                advertised,
+                approved,
+            };
+            (node.id, approvals)
+        })
+        .collect();
     let answers = Answers {
+        attributes,
+        approvals,
+        tagging: tagging(policy, users),
         filters,
         peers,
         routers,
@@ -430,7 +566,7 @@ fn the_engine_does_what_the_specification_says() {
             return Ok(());
         };
         judged.set(judged.get() + 1);
-        let (users, nodes) = (Case::users(), case.nodes());
+        let (users, nodes) = (case.users(), case.nodes());
         hold_engine_against(
             &mut spec.borrow_mut(),
             &text,
