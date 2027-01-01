@@ -58,10 +58,13 @@ address and its certificates are checked against it at start.
   device that uses an exit node asks the exit node for every name but
   those a marked nameserver is there for. Clients follow the mark of a
   global nameserver only where those replace the device's own
-  (`override_local_dns`), which the console says. The API's endpoints that list
-  addresses alone cannot say which are marked, so a nameserver that is
-  still on the list keeps its mark. Tailscale's documentation does not
-  say what its service does there.
+  (`override_local_dns`), which the console says. On Tailscale only the
+  API's `/configuration` knows the mark. Here `/nameservers` and
+  `/split-dns` also take a nameserver as an object with its mark, so that
+  the console changes one list without sending back all the other
+  settings as it read them. They still answer with addresses alone, and a
+  nameserver that stays and comes without a mark keeps its own.
+  Tailscale's documentation does not say what its service does there.
 - **Those who manage the network change DNS**: Owners, Admins and
   Network admins, as on Tailscale. IT admins, Billing admins and
   Auditors see it. The API scope is `dns`.
