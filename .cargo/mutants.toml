@@ -3,7 +3,7 @@
 exclude_re = [
     # Arithmetic in a constant, such as `10 * 60` for ten minutes: a test
     # could only repeat the number. These mutants name no function.
-    '^[^ ]+: replace [^ ]+ with [^ ]+$',
+    '^[^ ]+: replace [-+*/%<>=!&|^]+ with [-+*/%<>=!&|^]+$',
     # Words for people reading logs and errors, not behaviour.
     'impl (fmt::|std::fmt::)?Debug for',
     '::expecting -> ',

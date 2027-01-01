@@ -1136,9 +1136,15 @@ mod tests {
     fn auto_approvers_approve_advertised_routes_of_the_policy_in_force() {
         let advertises = |routes: &[&str]| Some(serde_json::json!({"RoutableIPs": routes}));
         let mut router = node(3, 1, &["tag:web"]);
-        router.hostinfo = advertises(&["10.1.0.0/16", "192.168.0.0/24", "0.0.0.0/0", "::/0"]);
+        router.hostinfo = advertises(&[
+            "10.1.0.0/16",
+            "10.2.0.0/16",
+            "192.168.0.0/24",
+            "0.0.0.0/0",
+            "::/0",
+        ]);
         let mut laptop = node(1, 1, &[]);
-        laptop.hostinfo = advertises(&["192.168.0.0/24", "0.0.0.0/0", "::/0"]);
+        laptop.hostinfo = advertises(&["10.1.0.0/16", "192.168.0.0/24", "0.0.0.0/0", "::/0"]);
         let (users, nodes) = (users(), [laptop, router]);
         let view = TailnetView {
             users: &users,
@@ -1167,7 +1173,10 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert_eq!(approved(&engine, 3), ["0.0.0.0/0", "10.1.0.0/16", "::/0"]);
+        assert_eq!(
+            approved(&engine, 3),
+            ["0.0.0.0/0", "10.1.0.0/16", "10.2.0.0/16", "::/0"]
+        );
         assert_eq!(approved(&engine, 1), ["192.168.0.0/24"]);
         // A node that is not in the tailnet is approved nothing.
         assert!(approved(&engine, 9).is_empty());
