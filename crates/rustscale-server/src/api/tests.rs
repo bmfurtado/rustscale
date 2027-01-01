@@ -678,12 +678,17 @@ async fn a_persons_token_does_what_their_role_allows_at_the_time() {
     let keys = "/api/v2/tailnet/-/keys";
     let policy: Value = serde_json::from_str(POLICY).unwrap();
 
-    // Create a key; replace the policy file; list devices.
+    // Create a key; replace the policy file; list devices. The token
+    // outlasts a role that could not be given one.
     for (role, expected) in [
         (Role::Owner, [200, 200, 200]),
         (Role::Admin, [200, 200, 200]),
         (Role::NetworkAdmin, [200, 200, 200]),
         (Role::ItAdmin, [200, 403, 200]),
+        (Role::BillingAdmin, [403, 403, 200]),
+        (Role::Auditor, [403, 403, 200]),
+        (Role::Member, [404, 403, 403]),
+        (Role::Owner, [200, 200, 200]),
     ] {
         store.set_user_role(alice.id, role).await.unwrap();
         let request = key_request(&[]);
@@ -695,19 +700,24 @@ async fn a_persons_token_does_what_their_role_allows_at_the_time() {
         assert_eq!(found, expected, "{role}");
     }
 
-    // A role that cannot have a token ends it for good.
-    for role in [Role::Auditor, Role::Owner] {
-        store.set_user_role(alice.id, role).await.unwrap();
-        assert_eq!(status("GET", keys, None).await, 401, "{role}");
+    // As Tailscale's service answers a token of someone made a member who
+    // reads a key that is there (recorded by Headscale,
+    // tag-member.hujson). Listing and deleting are taken to be the same.
+    let (_, key) = call(&app, Some(&token), "POST", keys, Some(key_request(&[]))).await;
+    let key = format!("{keys}/{}", key["id"].as_str().unwrap());
+    store.set_user_role(alice.id, Role::Member).await.unwrap();
+    for (method, path) in [
+        ("GET", keys),
+        ("GET", &key),
+        ("GET", &format!("{keys}/999")),
+        ("DELETE", &key),
+    ] {
+        let (status, body) = call(&app, Some(&token), method, path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(body["message"], "not found", "{method} {path}");
     }
-
-    // One a store failed to delete opens nothing either.
-    let (_, token) = person(&state, "bob", Role::Admin).await;
-    let kept = store.list_personal_tokens().await.unwrap().remove(0);
-    store.set_user_role(kept.user, Role::Auditor).await.unwrap();
-    store.create_personal_token(kept).await.unwrap();
-    let (status, _) = call(&app, Some(&token), "GET", keys, None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    store.set_user_role(alice.id, Role::Admin).await.unwrap();
+    assert_eq!(status("GET", &key, None).await, 200);
 }
 
 #[tokio::test]

@@ -208,9 +208,9 @@ impl Tailnet {
     /// ([`Role::has_personal_tokens`]): fails with
     /// [`PluginError::Invalid`] if its user holds another.
     ///
-    /// The role is read in the transaction that stores the token, and a
-    /// change of role deletes the tokens it finds, so no token outlives
-    /// the role it was made under.
+    /// The role is read in the transaction that stores the token, so none
+    /// is stored once a demotion went through. Those from before stay,
+    /// and open what the user's role of the moment allows.
     pub async fn create_personal_token(&self, by: Actor, token: PersonalToken) -> CoreResult<()> {
         let (prefix, id) = (token.prefix.clone(), token.user);
         let tx = within(&self.ctx(), async {

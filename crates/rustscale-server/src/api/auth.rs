@@ -403,10 +403,9 @@ async fn person_for_token(
         return Ok(None);
     }
     // A store deletes a user's tokens with the user; one asked in
-    // between finds no user here. It deletes them too when the user gets
-    // a role that has none; that one be left over opens nothing.
+    // between finds no user here. The user's role may be one that could
+    // not be given a token now. It still says what the token may do.
     let user = store.get_user(stored.user).await?;
-    let user = user.filter(|user| user.role.has_personal_tokens());
     Ok(user.map(|user| Caller::User {
         id: user.id,
         role: user.role,

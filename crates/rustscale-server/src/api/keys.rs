@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use rustscale_auth_preauth::KeyOptions;
-use rustscale_types::{Actor, AuthKey, AuthKeyId, PersonalToken};
+use rustscale_types::{Actor, AuthKey, AuthKeyId, PersonalToken, Role};
 use serde::{Deserialize, Serialize};
 
 use super::auth::{Action, Caller, MAX_DESCRIPTION};
@@ -137,6 +137,18 @@ fn token_view(token: PersonalToken, now: SystemTime) -> Key {
     }
 }
 
+/// As [`allow`], but a Member, whose token is from when they had another
+/// role, is told that there is nothing here. Tailscale's service answers
+/// them so when they read or create a key.
+fn allow_keys(caller: &Caller, action: Action) -> ApiResult<()> {
+    allow(caller, action).map_err(|refused| match caller {
+        Caller::User {
+            role: Role::Member, ..
+        } => ApiError::new(axum::http::StatusCode::NOT_FOUND, "not found"),
+        _ => refused,
+    })
+}
+
 /// `POST /api/v2/tailnet/{tailnet}/keys`: create a pre-auth key.
 ///
 /// A key made by an OAuth client belongs to no user, so it has to give
@@ -150,7 +162,7 @@ pub(super) async fn create(
     ApiJson(request): ApiJson<CreateKey>,
 ) -> ApiResult<Json<Key>> {
     check_tailnet(&state, &tailnet)?;
-    allow(&caller, Action::WriteKeys)?;
+    allow_keys(&caller, Action::WriteKeys)?;
     if request
         .key_type
         .as_deref()
@@ -226,7 +238,7 @@ pub(super) async fn list(
 ) -> ApiResult<Json<Keys>> {
     check_tailnet(&state, &tailnet)?;
     if !caller.may(Action::ReadTokens) {
-        allow(&caller, Action::ReadKeys)?;
+        allow_keys(&caller, Action::ReadKeys)?;
     }
     let only = match &caller {
         Caller::User { id, .. } if !which.all => Some(*id),
@@ -273,7 +285,7 @@ pub(super) async fn get(
     {
         return Ok(Json(token_view(token, SystemTime::now())));
     }
-    allow(&caller, Action::ReadKeys)?;
+    allow_keys(&caller, Action::ReadKeys)?;
     let id = key_id(&id)?;
     let key = state.tailnet.plugins().store.get_auth_key(id).await?;
     let key = key.ok_or_else(|| ApiError::not_found("key"))?;
@@ -292,7 +304,7 @@ pub(super) async fn delete(
     if caller.may(Action::WriteTokens) && state.tailnet.delete_personal_token(by, &id).await? {
         return Ok(());
     }
-    allow(&caller, Action::WriteKeys)?;
+    allow_keys(&caller, Action::WriteKeys)?;
     match state.tailnet.delete_auth_key(by, key_id(&id)?).await? {
         true => Ok(()),
         false => Err(ApiError::not_found("key")),

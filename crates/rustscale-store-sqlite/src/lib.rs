@@ -490,20 +490,14 @@ impl<A: Access> StoreOps for Sqlite<A> {
 
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()> {
         self.with(move |conn| {
-            // First, so that whatever happens next no session or token
-            // outlives the role it was made under.
-            let ended = [
-                ("web_sessions", !role.opens_console()),
-                ("personal_tokens", !role.has_personal_tokens()),
-            ];
-            for (table, ended) in ended {
-                if ended {
-                    conn.execute(
-                        &format!("DELETE FROM {table} WHERE user_id = ?1"),
-                        params![id.0 as i64],
-                    )
-                    .map_err(backend)?;
-                }
+            // First, so that whatever happens next no session outlives
+            // the role it was made under.
+            if !role.opens_console() {
+                conn.execute(
+                    "DELETE FROM web_sessions WHERE user_id = ?1",
+                    params![id.0 as i64],
+                )
+                .map_err(backend)?;
             }
             let changed = conn
                 .execute(
