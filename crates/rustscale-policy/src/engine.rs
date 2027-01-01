@@ -196,17 +196,22 @@ impl PolicyEngine for AclPolicyEngine {
     }
 
     fn check(&self, _ctx: &Ctx, view: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
+        // As for a tag nobody defined: a rule for it would silently mean
+        // nothing. Asked first, and of a policy that is refused if new but
+        // kept in force if stored too, since a zone is deleted only if this
+        // has nothing against it.
+        if let Some(view) = view
+            && let Ok((policy, _)) = Policy::parse_stored(text)
+            && let Some(zone) = policy.zones().difference(view.zones).next()
+        {
+            return Err(PluginError::Invalid(format!(
+                "zone not found: \"zone:{zone}\" (create it with `rustscale zones create`)"
+            )));
+        }
         let policy = parse(text)?;
         let failed = |e: crate::TestsFailed| PluginError::Invalid(e.to_string());
         match view {
             Some(view) => {
-                // As for a tag nobody defined: a rule for it would
-                // silently mean nothing.
-                if let Some(zone) = policy.zones().difference(view.zones).next() {
-                    return Err(PluginError::Invalid(format!(
-                        "zone not found: \"zone:{zone}\" (create it with `rustscale zones create`)"
-                    )));
-                }
                 let snapshot = Snapshot::of(view);
                 policy
                     .run_all_tests(Tailnet {
@@ -992,6 +997,16 @@ mod tests {
                 "{rules}: {reason}"
             );
         }
+        // Also by one that is refused anyway but stays in force if stored:
+        // its zone is not to be deleted either.
+        let kept = |zone: &str| {
+            format!(
+                r#""acls": [{{"action": "accept", "src": ["zone:{zone}"], "dst": ["0.0.0.0/0:*"]}}]"#
+            )
+        };
+        assert!(Policy::parse_stored(&format!("{{{}}}", kept("porto"))).is_ok());
+        assert!(refused(&kept("porto")).contains(r#"zone not found: "zone:porto""#));
+        assert!(!refused(&kept("lisbon")).contains("zone not found"));
         // A zone is no list of people, so its devices have no `self`.
         assert!(refused(&accept("zone:lisbon", "autogroup:self")).contains("autogroup:self"));
         assert!(refused(&accept("zone:", "*")).contains("zone:"));
