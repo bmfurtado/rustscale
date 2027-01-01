@@ -118,6 +118,14 @@ impl RustscaleProcess {
             proxy = Some(TlsProxy::start(public, port)?);
         }
         let extra_config = with_test_defaults(extra_config);
+        // A test may bring a database of its own.
+        let store = match extra_config.contains("[store]") {
+            true => String::new(),
+            false => {
+                let db = config_dir.path().join("db.sqlite");
+                format!("[store]\nbackend = \"sqlite\"\npath = {db:?}\n")
+            }
+        };
         std::fs::write(
             &config_path,
             format!(
@@ -126,11 +134,8 @@ impl RustscaleProcess {
                  noise_private_key_path = {key:?}\n\
                  admin_socket = {socket:?}\n\
                  {extra_config}\n\
-                 [store]\n\
-                 backend = \"sqlite\"\n\
-                 path = {db:?}\n",
+                 {store}",
                 key = config_dir.path().join("noise.key"),
-                db = config_dir.path().join("db.sqlite"),
             ),
         )?;
 

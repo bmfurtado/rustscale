@@ -36,7 +36,7 @@ use axum::routing::get;
 use rustscale_auth_preauth::PreAuthKeys;
 use rustscale_core::{CoreConfig, Plugins, Tailnet};
 use rustscale_noise::ControlKey;
-use rustscale_plugin_api::{DnsProvider, Plugin, StaticDerpSource, Store};
+use rustscale_plugin_api::{DnsProvider, OpenStore, Plugin, StaticDerpSource, Store, StorePurpose};
 use rustscale_policy::AclPolicyEngine;
 use rustscale_store_memory::MemoryStore;
 use rustscale_store_sqlite::SqliteStore;
@@ -217,7 +217,13 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     tailnet_from(config, &[], None).await
 }
 
-fn open_store(config: &StoreConfig) -> anyhow::Result<Arc<dyn Store>> {
+/// Open the database of `config`, or `from_plugin` if that is the one it
+/// asks for.
+async fn open_store(
+    config: &StoreConfig,
+    from_plugin: Option<Arc<dyn OpenStore>>,
+    purpose: StorePurpose,
+) -> anyhow::Result<Arc<dyn Store>> {
     Ok(match config {
         StoreConfig::Sqlite { path } => Arc::new(
             SqliteStore::open(path)
@@ -226,6 +232,11 @@ fn open_store(config: &StoreConfig) -> anyhow::Result<Arc<dyn Store>> {
         StoreConfig::Memory {} => {
             tracing::warn!("using the in-memory store: all state is lost on restart");
             Arc::new(MemoryStore::new())
+        }
+        StoreConfig::Plugin {} => {
+            let plugin = from_plugin.context("no plugin adds a database")?;
+            let opened = plugin.open(purpose).await;
+            opened.context("opening the database of a plugin")?
         }
     })
 }
@@ -279,7 +290,7 @@ async fn tailnet_from(
     for name in config.plugins.keys() {
         tracing::info!(plugin = name, "plugin enabled");
     }
-    let store = open_store(&config.store)?;
+    let store = open_store(&config.store, extensions.store, StorePurpose::Serve).await?;
     let store = match metrics {
         Some(metrics) => metrics.timed_store(store),
         None => store,

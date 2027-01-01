@@ -1309,6 +1309,9 @@ pub enum StoreConfig {
     },
     /// State is lost on restart. For tests and throwaway setups.
     Memory {},
+    /// The database of the plugin that adds one, with the settings in
+    /// that plugin's own section.
+    Plugin {},
 }
 
 impl Default for StoreConfig {
@@ -2631,6 +2634,10 @@ mod tests {
         assert_eq!(
             with_store("backend = \"memory\"").unwrap(),
             StoreConfig::Memory {}
+        );
+        assert_eq!(
+            with_store("backend = \"plugin\"").unwrap(),
+            StoreConfig::Plugin {}
         );
         // A path only makes sense for a backend that has a file.
         assert!(with_store("backend = \"memory\"\npath = \"/data/rs.db\"").is_err());

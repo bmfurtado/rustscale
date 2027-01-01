@@ -43,7 +43,8 @@ default backend. `memory` remains for tests.
 - **One crate per database.** Another database would be its own `Store`
   crate with its own SQL, not a second dialect behind a shared query
   layer. The two would share only the trait and its conformance suite. A
-  Postgres store is not planned (#76).
+  Postgres store is not planned (#76); someone who needs one can add it
+  as a plugin ([0038](0038-third-party-plugins.md)).
 
 Transactions on that one connection are described in
 `0007-transactions.md`.
