@@ -181,19 +181,82 @@ fn grant() -> impl Strategy<Value = Value> {
     })
 }
 
+/// An entry of `ssh`.
+fn ssh() -> impl Strategy<Value = Value> {
+    let accept = (
+        Just("accept"),
+        prop_oneof![
+            3 => (
+                prop::collection::vec(
+                    prop_oneof![
+                        one_of(USERS),
+                        one_of(GROUPS),
+                        one_of(TAGS),
+                        one_of(&["autogroup:member", "autogroup:tagged", "user:*@example.com"]),
+                    ],
+                    1..3,
+                ),
+                prop::collection::vec(one_of(&["tag:a", "tag:b", "autogroup:tagged"]), 1..3),
+            ),
+            1 => to_own(&["autogroup:member", "autogroup:tagged", "group:x"]),
+        ],
+    );
+    let check = (
+        Just("check"),
+        prop_oneof![
+            3 => (
+                people_by_name(),
+                prop::collection::vec(one_of(&["tag:a", "tag:b", "autogroup:tagged"]), 1..3),
+            ),
+            1 => to_own(&["autogroup:member", "group:x"]),
+        ],
+    );
+    let users = prop::collection::vec(
+        one_of(&[
+            "root",
+            "ubuntu",
+            "alice",
+            "autogroup:nonroot",
+            "localpart:*@example.com",
+        ]),
+        1..3,
+    );
+    (prop_oneof![accept, check], users).prop_map(|((action, (src, dst)), users)| {
+        json!({"action": action, "src": src, "dst": dst, "users": users})
+    })
+}
+
+/// People as sources, without `*`.
+fn people_by_name() -> impl Strategy<Value = Vec<String>> {
+    let person = prop_oneof![one_of(USERS), one_of(GROUPS), one_of(&["autogroup:member"])];
+    prop::collection::vec(person, 1..3)
+}
+
+/// An SSH rule to people's own devices, from one of `sources` to
+/// `autogroup:self` or from a user to that user.
+fn to_own(sources: &[&'static str]) -> impl Strategy<Value = (Vec<String>, Vec<String>)> + use<> {
+    let myself = one_of(sources).prop_map(|from| (vec![from], vec!["autogroup:self".to_owned()]));
+    prop_oneof![
+        myself,
+        one_of(USERS).prop_map(|user| (vec![user.clone()], vec![user]))
+    ]
+}
+
 fn policy() -> impl Strategy<Value = Value> {
     let members = || prop::collection::vec(one_of(USERS), 0..3);
     let rules = (
         prop::option::weighted(0.8, prop::collection::vec(acl(), 0..5)),
         prop::option::weighted(0.5, prop::collection::vec(grant(), 0..4)),
+        prop::collection::vec(ssh(), 0..4),
     );
-    (members(), members(), rules).prop_map(|(x, y, (acls, grants))| {
+    (members(), members(), rules).prop_map(|(x, y, (acls, grants, ssh))| {
         let hosts: BTreeMap<_, _> = HOSTS.iter().copied().collect();
         let owners: BTreeMap<_, _> = TAGS.iter().map(|tag| (*tag, Vec::<&str>::new())).collect();
         let mut policy = json!({
             "groups": {GROUPS[0]: x, GROUPS[1]: y},
             "hosts": hosts,
             "tagOwners": owners,
+            "ssh": ssh,
         });
         if let Some(acls) = acls {
             policy["acls"] = acls.into();

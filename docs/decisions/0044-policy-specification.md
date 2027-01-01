@@ -55,7 +55,7 @@ Lean is needed to run these checks and not to build or run the server.
 Answers to what a device itself began, which the client lets in whatever
 the policy says.
 
-What capabilities (`app`) reach a device, SSH rules,
+What capabilities (`app`) reach a device, how long an SSH check lasts,
 `nodeAttrs`, `autoApprovers`, who may give a tag, and which policies are
 refused. That trying the chosen addresses and ports tries everything is
 argued in a comment, not proved.

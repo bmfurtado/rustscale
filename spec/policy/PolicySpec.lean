@@ -5,4 +5,5 @@ import PolicySpec.Properties
 import PolicySpec.Filter
 import PolicySpec.Peers
 import PolicySpec.Routes
+import PolicySpec.Ssh
 import PolicySpec.Read

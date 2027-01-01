@@ -198,7 +198,14 @@ fn policies_mean_the_same_as_on_headscale() {
         failure_persistence: None,
         ..Config::default()
     });
-    let result = runner.run(&case(), |case| {
+    // SSH rules are left out: some that Tailscale takes, and so does
+    // rustscale, Headscale refuses. They are held against the
+    // specification instead.
+    let cases_without_ssh = case().prop_map(|mut case| {
+        case.policy.as_object_mut().unwrap().remove("ssh");
+        case
+    });
+    let result = runner.run(&cases_without_ssh, |case| {
         let (ours, theirs) = match (ours(&case), headscale.borrow_mut().ask(&case)?) {
             (Ok(ours), Ok(theirs)) => (ours, theirs),
             (Err(_), Err(_)) => return Ok(()),

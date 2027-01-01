@@ -18,11 +18,10 @@ def judge (line : String) : Except String Json := do
   let users ← (← (← j.getObjVal? "users").getArr?).toList.mapM Read.user
   let devices ← (← (← j.getObjVal? "nodes").getArr?).toList.mapM Read.device
   let t : Tailnet := ⟨users, devices⟩
-  let filters ← j.getObjVal? "filters"
   let mut wrong := #[]
   for d in devices do
     -- A device whose filter is not given is not judged.
-    let .ok filter := filters.getObjVal? (toString d.id) | continue
+    let .ok filter := (j.getObjVal? "filters").bind (·.getObjVal? (toString d.id)) | continue
     let filter ← (← filter.getArr?).toList.mapM Read.filterRule
     if let some k := disagreement p t d filter then
       wrong := wrong.push <| Json.mkObj [
@@ -55,6 +54,17 @@ def judge (line : String) : Except String Json := do
             wrong := wrong.push <| Json.mkObj [
               ("device", d.id), ("router", r.device.id), ("told", should),
               ("route", s!"{showAddr route.addr}/{route.length}")]
+  if let .ok sent := j.getObjVal? "ssh" then
+    let rules ← Read.sshRules (← j.getObjVal? "policy")
+    for d in devices do
+      let .ok own := sent.getObjVal? (toString d.id) | continue
+      let own ← (← own.getArr?).toList.mapM Read.sentSshRule
+      if let some (src, login) := sshDisagreement p t rules d own then
+        wrong := wrong.push <| Json.mkObj [
+          ("device", d.id), ("src", showAddr src), ("login", login),
+          ("ssh", reprStr (sentSsh own src login)),
+          ("should", reprStr (t.devices.filterMap fun f =>
+            if f.ips.contains src then ssh p t rules f d login else none))]
   return Json.mkObj [("wrong", .arr wrong)]
 
 partial def main : IO Unit := do

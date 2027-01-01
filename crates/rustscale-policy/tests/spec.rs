@@ -20,7 +20,7 @@ use ipnet::IpNet;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
 use rustscale_policy::{Policy, PolicyNode, PolicyUser, Router, Tailnet, hujson};
-use rustscale_types::FilterRule;
+use rustscale_types::{FilterRule, SshAction, SshRule};
 use serde_json::{Value, json};
 
 mod captures;
@@ -31,6 +31,7 @@ use cases::{Case, case};
 
 /// What devices were sent, by device. One that is not listed is not
 /// judged.
+#[derive(Default)]
 struct Answers {
     filters: BTreeMap<u64, Value>,
     peers: BTreeMap<u64, Vec<u64>>,
@@ -38,6 +39,7 @@ struct Answers {
     /// the device was told of.
     routers: Vec<Router>,
     routes: BTreeMap<u64, BTreeMap<u64, Vec<IpNet>>>,
+    ssh: BTreeMap<u64, Value>,
 }
 
 struct Spec {
@@ -124,7 +126,7 @@ impl Spec {
             .map(|r| json!({"id": r.id, "serving": r.serving, "standby": r.standby}))
             .collect();
         let question = json!({"policy": policy, "users": users, "nodes": nodes, "filters": answers.filters, "peers": answers.peers,
-                "routers": routers, "routes": answers.routes});
+                "routers": routers, "routes": answers.routes, "ssh": answers.ssh});
         let mut line = String::new();
         let asked =
             writeln!(self.questions, "{question}").and_then(|()| self.answers.read_line(&mut line));
@@ -165,6 +167,20 @@ fn wire(rule: &FilterRule) -> Value {
         })
         .collect();
     json!({"SrcIPs": rule.src_ips, "DstPorts": ports, "IPProto": rule.ip_proto})
+}
+
+/// An SSH rule as clients are sent it, as far as it decides who gets in.
+fn wire_ssh(rule: &SshRule) -> Value {
+    let principals: Vec<Value> = rule
+        .principals
+        .iter()
+        .map(|ip| json!({"nodeIP": ip}))
+        .collect();
+    let action = match rule.action {
+        SshAction::Accept => json!({"accept": true}),
+        SshAction::Check => json!({"holdAndDelegate": "https://unused"}),
+    };
+    json!({"principals": principals, "sshUsers": rule.ssh_users, "action": action})
 }
 
 fn filters(policy: &Policy, users: &[PolicyUser], nodes: &[PolicyNode]) -> BTreeMap<u64, Value> {
@@ -244,6 +260,7 @@ fn the_specification_describes_tailscale() {
                 peers,
                 routers,
                 routes,
+                ssh: BTreeMap::new(),
             };
             let found = spec.wrong(&capture.policy, &users, &nodes, &answers);
             for packet in found.unwrap_or_else(|e| panic!("{}: {e}", capture.test_id)) {
@@ -268,6 +285,39 @@ fn the_specification_describes_tailscale() {
     assert!(now_match.is_empty(), "no longer differ: {now_match:?}");
 }
 
+/// The same for Tailscale SSH: every device was sent rules that let in
+/// whom the specification says, and ask for a check where it says.
+#[test]
+#[ignore = "needs Lean"]
+fn the_specification_describes_tailscale_ssh() {
+    let mut spec = Spec::start();
+    let mut wrong = Vec::new();
+    let mut devices = 0;
+    for category in ["ssh", "ssh-forwarding"] {
+        for capture in captures::load::<Value>(category) {
+            if !capture.accepted {
+                continue;
+            }
+            let (users, nodes, ids) = captures::tailnet(&capture);
+            let rules = |device: &Value| device["ssh_rules"].clone();
+            let answers = Answers {
+                ssh: (capture.devices.iter())
+                    .map(|(name, device)| (ids[name], rules(device)))
+                    .collect(),
+                ..Answers::default()
+            };
+            devices += answers.ssh.len();
+            let found = spec.wrong(&capture.policy, &users, &nodes, &answers);
+            for session in found.unwrap_or_else(|e| panic!("{}: {e}", capture.test_id)) {
+                wrong.push(format!("{}: {session}", capture.test_id));
+            }
+        }
+    }
+    println!("ssh: {devices} devices judged");
+    assert!(devices >= 1300, "only {devices} devices judged");
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// Fails where the engine does otherwise than the specification says.
 fn hold_engine_against(
     spec: &mut Spec,
@@ -280,6 +330,13 @@ fn hold_engine_against(
     let evaluation = policy.evaluate(Tailnet { users, nodes });
     let ids = nodes.iter().map(|node| node.id);
     let peers = ids.map(|id| (id, evaluation.peers(id).collect())).collect();
+    let ssh = nodes
+        .iter()
+        .map(|node| {
+            let rules = evaluation.ssh(node.id).iter().map(wire_ssh);
+            (node.id, rules.collect())
+        })
+        .collect();
     // Of a device that is left out, or is not its peer, it is told no
     // route: the core only looks up the routes of peers.
     let routes = nodes
@@ -299,6 +356,7 @@ fn hold_engine_against(
         peers,
         routers,
         routes,
+        ssh,
     };
     let wrong = spec.wrong(text, users, nodes, &answers)?;
     prop_assert!(

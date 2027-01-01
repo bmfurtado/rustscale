@@ -1,4 +1,5 @@
 import PolicySpec.Routes
+import PolicySpec.Ssh
 
 /-! What holds for every policy, every tailnet and every packet. -/
 
@@ -110,5 +111,48 @@ theorem told_routes_exist (p : Policy) (t : Tailnet) (points : List Addr)
   · simp only [Router.canServe, hs, Bool.true_or]
   · simp only [leadsTo, hs, Bool.false_eq_true, ite_false, Bool.and_eq_true] at h
     simp only [Router.canServe, h.1.1.1, Bool.or_true]
+
+/-! ## SSH -/
+
+/-- No rule opens a session, no session. -/
+theorem no_session_without_a_rule (p : Policy) (t : Tailnet) (a b : Device) (login : String) :
+    ssh p t [] a b login = none := by
+  simp [ssh]
+
+/-- A rule that accepts never saves anyone a check another rule asks
+for. -/
+theorem a_check_is_never_skipped (p : Policy) (t : Tailnet) (rules : List SshRule)
+    (a b : Device) (login : String) (r : SshRule) (hr : r ∈ rules) (hc : r.action = .check)
+    (ho : r.opens p t a b login = true) : ssh p t rules a b login = some .check := by
+  have h : (rules.filter (·.opens p t a b login)).any (·.action == .check) = true := by
+    simp only [List.any_eq_true, List.mem_filter]
+    exact ⟨r, ⟨hr, ho⟩, by simp [hc]⟩
+  simp [ssh, h]
+
+/-- A person's device is only ever opened to devices of that person. -/
+theorem a_persons_device_opens_only_to_them (p : Policy) (t : Tailnet) (r : SshRule)
+    (a b : Device) (login : String) (hb : b.tags = [])
+    (h : r.opens p t a b login = true) : a.owner.isSome = true ∧ a.owner = b.owner := by
+  have ht : b.isTagged = false := by simp [Device.isTagged, hb]
+  simp only [SshRule.opens, Bool.and_eq_true, Bool.or_eq_true] at h
+  rcases h.1.2 with h | h
+  · simp only [SshRule.reaches, List.any_eq_true] at h
+    obtain ⟨s, _, hs⟩ := h
+    cases s <;> simp only [SshRule.reaches.sameOwner] at hs <;>
+      grind [Device.isTagged]
+  · simp only [SshRule.reachesBack, ht, Bool.and_eq_true] at h
+    have h2 := h.2
+    simp at h2
+    exact ⟨by rw [h2.2]; exact h2.1, h2.2⟩
+
+/-- Root has to be spelled out: neither `autogroup:nonroot` nor an
+e-mail address leads to it. -/
+theorem root_is_spelled_out (t : Tailnet) (r : SshRule) (a : Device)
+    (h : r.allowsLogin t a "root" = true) : r.spells "root" = true := by
+  have hp : isPlainName "root" = false := by simp [isPlainName, rootNames]
+  have hn : rootNames.contains "root" = true := by decide
+  simp only [SshRule.allowsLogin, SshRule.byLocalpart, hp, hn, Bool.false_or, Bool.not_true,
+    Bool.and_false, Bool.or_false, Bool.or_eq_true, Bool.and_eq_true] at h
+  exact h.elim id (·.1)
 
 end PolicySpec

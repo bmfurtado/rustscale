@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import PolicySpec.Filter
+import PolicySpec.Ssh
 
 /-! Reads policies, tailnets and filters from JSON. A policy comes as the
 text an administrator wrote, without comments, and is one that was
@@ -89,13 +90,15 @@ def selector (s : String) : Result Selector :=
   else if s.startsWith "group:" then .ok (.group s)
   else if s.startsWith "tag:" then .ok (.tag s)
   else if s.startsWith "autogroup:" then
-    .ok <| match after 10 with
-      | "member" => .member
-      | "tagged" => .tagged
-      | "internet" => .internet
-      | "self" => .self
-      | "danger-all" => .dangerAll
-      | role => .role role
+    match after 10 with
+      | "member" => .ok .member
+      | "tagged" => .ok .tagged
+      | "internet" => .ok .internet
+      | "self" => .ok .self
+      | "danger-all" => .ok .dangerAll
+      | role =>
+        if ["owner", "admin", "it-admin", "network-admin", "billing-admin", "auditor"].contains role
+        then .ok (.role role) else .error s!"cannot read {s}"
   else match prefix? s with
     | some p => .ok (.range p)
     | none => .ok (.host s)
@@ -187,7 +190,34 @@ def policy (j : Json) : Result Policy := do
   let rules ← match ← section? "grants" grant, ← section? "acls" acl with
     | none, none => pure none
     | a, b => pure (some (a.getD [] ++ b.getD []))
+  -- A kind of selector this does not know would look like a host.
+  for rule in rules.getD [] do
+    for s in rule.destination :: rule.sources do
+      if let .host name := s then
+        if (hosts.lookup name).isNone then throw s!"no host {name}"
   return ⟨groups, hosts, rules⟩
+
+def login (s : String) : Login :=
+  if s == "autogroup:nonroot" then .nonroot
+  else if s.startsWith "localpart:*@" && s != "localpart:*@" then .localpart (s.drop 12).toString
+  else .name s
+
+/-- The `ssh` section. How long a check lasts is not described here. -/
+def sshRules (j : Json) : Result (List SshRule) := do
+  let some rules := (← fields j).lookup "ssh" | return []
+  if rules == .null then return []
+  (← rules.getArr?).toList.mapM fun j => do
+    let o ← fields j
+    let trimmed (name : String) := return (← texts o [name]).map (·.trimAscii.toString)
+    let some action := o.lookup "action" | throw "an ssh rule has no action"
+    return {
+      action := ← match (← action.getStr?).trimAscii.toString with
+        | "accept" => pure .accept
+        | "check" => pure .check
+        | other => throw s!"cannot read ssh action {other}"
+      sources := ← (← trimmed "src").mapM selector
+      destinations := ← (← trimmed "dst").mapM selector
+      logins := (← trimmed "users").map login }
 
 /-! ## Tailnets and filters -/
 
@@ -226,5 +256,20 @@ def filterRule (j : Json) : Result FilterRule := do
       return (← entry (← d.getObjValAs? String "IP"),
         ← ports.getObjValAs? Nat "First", ← ports.getObjValAs? Nat "Last")
     protocols := ← (← list "IPProto").mapM (·.getNat?) }
+
+/-- An SSH rule as it is sent to clients. One that does not accept asks
+the server first, which is a check. -/
+def sentSshRule (j : Json) : Result SentSshRule := do
+  let action ← j.getObjVal? "action"
+  let accepts := (action.getObjValAs? Bool "accept").toOption.getD false
+  let asks := (action.getObjValAs? String "holdAndDelegate").toOption.any (· != "")
+  if accepts == asks then throw s!"neither an accept nor a check: {action.compress}"
+  return {
+    sources := ← (← (← j.getObjVal? "principals").getArr?).toList.mapM fun p => do
+      let ip ← p.getObjValAs? String "nodeIP"
+      orFail ip (addr? ip)
+    logins := ← (← (← j.getObjVal? "sshUsers").getObj?).toList.mapM fun (k, v) => do
+      return (k, ← v.getStr?)
+    action := if asks then .check else .accept }
 
 end PolicySpec.Read
