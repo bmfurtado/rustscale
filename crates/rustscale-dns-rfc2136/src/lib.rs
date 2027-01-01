@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hickory_net::client::{Client, ClientHandle};
-use hickory_net::runtime::TokioRuntimeProvider;
+use hickory_net::runtime::{RuntimeProvider, TokioRuntimeProvider};
 use hickory_net::tcp::TcpClientStream;
-use hickory_net::xfer::DnsMultiplexer;
+use hickory_net::xfer::{BufDnsStreamHandle, DnsMultiplexer};
 use hickory_proto::op::{DnsResponse, ResponseCode};
 use hickory_proto::rr::rdata::TXT;
 use hickory_proto::rr::rdata::tsig::TsigAlgorithm;
@@ -24,6 +24,8 @@ use rustscale_plugin_api::{Ctx, DnsProvider, PluginError, PluginResult, TxtRecor
 
 const PLUGIN: &str = "rfc2136";
 
+type Connection = TcpClientStream<<TokioRuntimeProvider as RuntimeProvider>::Tcp>;
+
 /// How far the server's clock and this one may be apart for a signature
 /// to count, in seconds. RFC 8945 recommends this value.
 const FUDGE_SECONDS: u16 = 300;
@@ -31,6 +33,10 @@ const FUDGE_SECONDS: u16 = 300;
 /// How long one exchange with the nameserver may take when the caller
 /// sets no deadline.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one address of the nameserver may take to accept a connection
+/// when there is another one to try.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The algorithms a key can sign with. The shorter and older ones TSIG
 /// knows (MD5, SHA-1, truncated signatures) are left out.
@@ -148,13 +154,15 @@ impl Rfc2136 {
         })
     }
 
-    async fn address(&self) -> Result<SocketAddr, Rfc2136Error> {
-        let mut found = tokio::net::lookup_host(&self.server)
+    async fn addresses(&self) -> Result<Vec<SocketAddr>, Rfc2136Error> {
+        let found: Vec<SocketAddr> = tokio::net::lookup_host(&self.server)
             .await
-            .map_err(|e| Rfc2136Error::Unreachable(e.to_string()))?;
-        found
-            .next()
-            .ok_or_else(|| Rfc2136Error::NoAddress(self.server.clone()))
+            .map_err(|e| Rfc2136Error::Unreachable(e.to_string()))?
+            .collect();
+        match found.is_empty() {
+            true => Err(Rfc2136Error::NoAddress(self.server.clone())),
+            false => Ok(found),
+        }
     }
 
     /// Send one update for `record`: add its value, or remove it.
@@ -181,13 +189,12 @@ impl Rfc2136 {
         // Set once the nameserver may have received the update.
         let sent = AtomicBool::new(false);
         let exchange = async {
-            let address = self.address().await?;
+            let addresses = self.addresses().await?;
             let failed = |e: hickory_net::NetError| Rfc2136Error::Exchange(e.to_string());
-            let (connecting, sender) =
-                TcpClientStream::new(address, None, Some(timeout), TokioRuntimeProvider::new());
-            let stream = connecting
-                .await
-                .map_err(|e| Rfc2136Error::Unreachable(e.to_string()))?;
+            // Only connecting is tried at every address. The update goes to
+            // the first that answers, and to no other if that fails: it may
+            // have been applied.
+            let (stream, sender) = connect(&addresses, CONNECT_TIMEOUT, timeout).await?;
             let signed = DnsMultiplexer::new(stream, sender)
                 .with_timeout(timeout)
                 .with_signer(self.signer.clone());
@@ -216,6 +223,29 @@ impl Rfc2136 {
                 })
             })
     }
+}
+
+/// Connect to the first of `addresses` that accepts. The last one may take
+/// `timeout`, and each before it no more than `each`.
+async fn connect(
+    addresses: &[SocketAddr],
+    each: Duration,
+    timeout: Duration,
+) -> Result<(Connection, BufDnsStreamHandle), Rfc2136Error> {
+    let mut failures = Vec::new();
+    for (n, &address) in addresses.iter().enumerate() {
+        let limit = match n + 1 == addresses.len() {
+            true => timeout,
+            false => each.min(timeout),
+        };
+        let (connecting, sender) =
+            TcpClientStream::new(address, None, Some(limit), TokioRuntimeProvider::new());
+        match connecting.await {
+            Ok(stream) => return Ok((stream, sender)),
+            Err(e) => failures.push(format!("{address}: {e}")),
+        }
+    }
+    Err(Rfc2136Error::Unreachable(failures.join(", ")))
 }
 
 /// `server` with the DNS port, unless it names one.
@@ -366,6 +396,49 @@ mod tests {
 
         assert!(Rfc2136Error::Refused(ResponseCode::Refused).changed_nothing());
         assert!(!Rfc2136Error::Refused(ResponseCode::ServFail).changed_nothing());
+    }
+
+    #[tokio::test]
+    async fn every_address_of_the_nameserver_is_tried_until_one_accepts() {
+        use tokio::net::{TcpListener, TcpSocket, TcpStream};
+
+        let limit = Duration::from_secs(10);
+        let each = Duration::from_millis(200);
+        let any = || "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+        let listener = TcpListener::bind(any()).await.unwrap();
+        let works = listener.local_addr().unwrap();
+        let refuses = {
+            let closed = TcpListener::bind(any()).await.unwrap();
+            closed.local_addr().unwrap()
+        };
+        // Its queue of connections is full, so it answers no more of them.
+        let full = TcpSocket::new_v4().unwrap();
+        full.bind(any()).unwrap();
+        let full = full.listen(1).unwrap();
+        let silent = full.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(stream) = tokio::time::timeout(each, TcpStream::connect(silent)).await {
+            queued.push(stream.unwrap());
+        }
+
+        let reached = connect(&[refuses, silent, works], each, limit).await;
+        assert!(reached.is_ok(), "{:?}", reached.err());
+        let (_, client) = listener.accept().await.unwrap();
+        assert!(client.ip().is_loopback());
+        // The next address is left alone once one has accepted.
+        let second = TcpListener::bind(any()).await.unwrap();
+        let addresses = [works, second.local_addr().unwrap()];
+        assert!(connect(&addresses, each, limit).await.is_ok());
+        assert!(
+            tokio::time::timeout(each, second.accept()).await.is_err(),
+            "both were connected to"
+        );
+
+        let error = connect(&[silent, refuses], each, limit).await.err();
+        let error = error.expect("nobody answers").to_string();
+        for address in [silent, refuses] {
+            assert!(error.contains(&address.to_string()), "{error}");
+        }
     }
 
     #[tokio::test]

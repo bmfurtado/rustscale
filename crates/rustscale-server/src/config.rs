@@ -89,23 +89,20 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct NodeConfig {
     /// How long a node that belongs to a user stays logged in after it
     /// joins, through a login or with a pre-auth key, e.g. `180d`; `0`
     /// means until it logs out. Tagged nodes never expire.
-    #[serde(default = "default_node_expiry")]
     pub expiry: Expiry,
-    #[serde(default)]
     pub ephemeral: EphemeralConfig,
-    #[serde(default)]
     pub routes: RoutesConfig,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
-            expiry: default_node_expiry(),
+            expiry: Expiry(Some(rustscale_core::CoreConfig::DEFAULT_NODE_EXPIRY)),
             ephemeral: EphemeralConfig::default(),
             routes: RoutesConfig::default(),
         }
@@ -113,9 +110,8 @@ impl Default for NodeConfig {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct RoutesConfig {
-    #[serde(default)]
     pub ha: RouterProbes,
 }
 
@@ -123,17 +119,17 @@ pub struct RoutesConfig {
 /// `node.routes.ha`; unlike there, probing is off unless an interval is
 /// set.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct RouterProbes {
     /// How often the routers that share a subnet are asked whether they
     /// are still there, e.g. `10s`. A router that does not answer within
     /// `probe_timeout` serves no subnet until it answers again. Absent
     /// or `0s`, routers are not probed, and a subnet moves only when its
     /// router's connection to the server closes.
-    #[serde(default, deserialize_with = "duration")]
+    #[serde(deserialize_with = "duration")]
     pub probe_interval: Duration,
     /// How long a router has to answer a probe.
-    #[serde(default = "default_probe_timeout", deserialize_with = "duration")]
+    #[serde(deserialize_with = "duration")]
     pub probe_timeout: Duration,
 }
 
@@ -141,7 +137,8 @@ impl Default for RouterProbes {
     fn default() -> Self {
         Self {
             probe_interval: Duration::ZERO,
-            probe_timeout: default_probe_timeout(),
+            // What Headscale waits for an answer.
+            probe_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -175,38 +172,22 @@ impl RouterProbes {
     }
 }
 
-/// What Headscale waits for an answer.
-fn default_probe_timeout() -> Duration {
-    Duration::from_secs(5)
-}
-
 /// Nodes registered with an ephemeral pre-auth key.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct EphemeralConfig {
     /// How long an ephemeral node may stay disconnected before it is
     /// removed, e.g. `30m`.
-    #[serde(
-        default = "default_ephemeral_inactivity_timeout",
-        deserialize_with = "duration"
-    )]
+    #[serde(deserialize_with = "duration")]
     pub inactivity_timeout: Duration,
 }
 
 impl Default for EphemeralConfig {
     fn default() -> Self {
         Self {
-            inactivity_timeout: default_ephemeral_inactivity_timeout(),
+            inactivity_timeout: rustscale_core::CoreConfig::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT,
         }
     }
-}
-
-fn default_ephemeral_inactivity_timeout() -> Duration {
-    rustscale_core::CoreConfig::DEFAULT_EPHEMERAL_INACTIVITY_TIMEOUT
-}
-
-fn default_node_expiry() -> Expiry {
-    Expiry(Some(rustscale_core::CoreConfig::DEFAULT_NODE_EXPIRY))
 }
 
 /// A lifetime written as a number and a unit (`90s`, `30m`, `12h`, `180d`,
@@ -315,7 +296,7 @@ pub struct OidcConfig {
     /// sign in again, and has to say when they did (`auth_time`). Set
     /// to false only for a provider that does not send it; whether the
     /// person really signed in again is then the provider's word.
-    #[serde(default = "default_true")]
+    #[serde(default = "yes")]
     pub require_auth_time: bool,
     /// Expire a node when the ID token of its login expires, instead of
     /// after `node.expiry`.
@@ -439,11 +420,10 @@ fn yes() -> bool {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
     /// What nodes may do while no policy has been set. Once one is set
     /// (`rustscale policy set`), only that policy counts.
-    #[serde(default)]
     pub default: DefaultPolicy,
 }
 
@@ -482,13 +462,11 @@ impl<'de> Deserialize<'de> for SocketMode {
 
 /// What the server logs, and how.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Log {
     /// The least severe messages logged. The `RUST_LOG` environment
     /// variable, when set, takes its place.
-    #[serde(default)]
     pub level: LogLevel,
-    #[serde(default)]
     pub format: LogFormat,
 }
 
@@ -541,13 +519,10 @@ pub enum Allocation {
 /// clients treat only those as tailnet addresses, and `*` in a policy
 /// means exactly those ranges.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Prefixes {
-    #[serde(default = "default_v4")]
     pub v4: Ipv4Net,
-    #[serde(default = "default_v6")]
     pub v6: Ipv6Net,
-    #[serde(default)]
     pub allocation: Allocation,
 }
 
@@ -591,28 +566,24 @@ impl Prefixes {
 /// Tailscale clients upload their own logs to Tailscale's log server
 /// (`log.tailscale.com`) unless the control server tells them not to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Logtail {
     /// Whether clients are left to upload their logs to Tailscale.
-    #[serde(default)]
     pub enabled: bool,
 }
 
 /// Client updates: whether clients update themselves where their user
 /// has not chosen, and whether the server learns which client is newest.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct AutoUpdate {
-    #[serde(default)]
     pub enabled: bool,
     /// Whether the server reads the list of newest Tailscale clients, to
     /// tell which devices could be updated. Off, the server never calls
     /// `client_versions_url` and no device is shown as out of date.
-    #[serde(default = "default_true")]
     pub check_client_versions: bool,
     /// Where that list is read: Tailscale's package server, or a copy
     /// of its list kept elsewhere.
-    #[serde(default = "default_client_versions_url")]
     pub client_versions_url: String,
 }
 
@@ -620,16 +591,12 @@ pub struct AutoUpdate {
 /// that the configuration reads the same in a build that cannot fetch.
 pub const DEFAULT_CLIENT_VERSIONS_URL: &str = "https://pkgs.tailscale.com/stable/?mode=json";
 
-fn default_client_versions_url() -> String {
-    DEFAULT_CLIENT_VERSIONS_URL.to_owned()
-}
-
 impl Default for AutoUpdate {
     fn default() -> Self {
         Self {
             enabled: false,
             check_client_versions: true,
-            client_versions_url: default_client_versions_url(),
+            client_versions_url: DEFAULT_CLIENT_VERSIONS_URL.to_owned(),
         }
     }
 }
@@ -647,9 +614,8 @@ impl AutoUpdate {
 
 /// Taildrop: nodes send files to the other nodes of their user.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Taildrop {
-    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -661,9 +627,8 @@ impl Default for Taildrop {
 
 /// The API under `/api/v2`, for programs written for Tailscale's.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Api {
-    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -673,27 +638,19 @@ impl Default for Api {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// The admin console and signing in to it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Web {
     /// Whether the console and its sign-in are served, under `/admin`
     /// on `listen_addr`.
-    #[serde(default = "default_true")]
     pub enabled: bool,
     /// How long a sign-in to the console lasts, e.g. `30d`.
-    #[serde(
-        default = "default_web_session_lifetime",
-        deserialize_with = "duration"
-    )]
+    #[serde(deserialize_with = "duration")]
     pub session_lifetime: Duration,
     /// How long a console session may go unused before it ends, e.g.
     /// `1h`. Left out, a session runs for its whole lifetime.
-    #[serde(default, deserialize_with = "optional_duration")]
+    #[serde(deserialize_with = "optional_duration")]
     pub session_idle_timeout: Option<Duration>,
 }
 
@@ -701,14 +658,10 @@ impl Default for Web {
     fn default() -> Self {
         Self {
             enabled: true,
-            session_lifetime: default_web_session_lifetime(),
+            session_lifetime: rustscale_core::CoreConfig::DEFAULT_WEB_SESSION_LIFETIME,
             session_idle_timeout: None,
         }
     }
-}
-
-fn default_web_session_lifetime() -> Duration {
-    rustscale_core::CoreConfig::DEFAULT_WEB_SESSION_LIFETIME
 }
 
 impl Web {
@@ -734,7 +687,7 @@ impl Web {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Dns {
     // `magic_dns`, `nameservers.global`, `nameservers.split`,
     // `override_local_dns` and `search_domains` may be left out, and are
@@ -742,30 +695,22 @@ pub struct Dns {
     // `docs/decisions/0026-dns-settings.md`.
     /// Whether clients are told to resolve node names themselves
     /// (MagicDNS). They are unless it is turned off.
-    #[serde(default)]
     pub magic_dns: Option<bool>,
     /// Domain node names live under: `<name>.<base_domain>`.
-    #[serde(default = "default_base_domain")]
     pub base_domain: String,
-    #[serde(default)]
     pub nameservers: Nameservers,
     /// Whether `nameservers.global` replace the resolvers a device
     /// already has, or are only used by devices that have none. Unset
     /// means they replace them, as in Headscale.
-    #[serde(default)]
     pub override_local_dns: Option<bool>,
     /// Domains clients try bare names under, after the base domain.
-    #[serde(default)]
     pub search_domains: Option<Vec<String>>,
     /// Address records clients answer themselves.
-    #[serde(default)]
     pub extra_records: Vec<ExtraRecord>,
     /// A JSON file of such records, read again whenever it changes.
     /// Used instead of `extra_records`, not together with it.
-    #[serde(default)]
     pub extra_records_path: Option<PathBuf>,
     /// HTTPS certificates for nodes (`tailscale cert`).
-    #[serde(default)]
     pub certificates: Certificates,
 }
 
@@ -774,26 +719,22 @@ pub struct Dns {
 /// proves the node holds its name. See
 /// `docs/decisions/0018-node-certificates.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Certificates {
-    #[serde(default)]
     pub enabled: bool,
     /// The public DNS zone the records are written into, when the base
     /// domain is not a zone of its own but lies inside one. Left out,
     /// the base domain.
-    #[serde(default)]
     pub zone: Option<String>,
     /// How long a node waits for its record to show on every nameserver
     /// of the zone. `0s` answers as soon as the provider took the record.
-    #[serde(default = "default_propagation_timeout", deserialize_with = "duration")]
+    #[serde(deserialize_with = "duration")]
     pub propagation_timeout: Duration,
     /// The resolvers the zone's nameservers are found through: IP
     /// addresses, with a port unless it is 53. Left out, the ones of the
     /// machine the server runs on.
-    #[serde(default)]
     pub resolvers: Vec<String>,
     /// Who writes the records.
-    #[serde(default)]
     pub provider: Option<DnsProviderConfig>,
 }
 
@@ -802,15 +743,11 @@ impl Default for Certificates {
         Self {
             enabled: false,
             zone: None,
-            propagation_timeout: default_propagation_timeout(),
+            propagation_timeout: Duration::from_secs(120),
             resolvers: Vec::new(),
             provider: None,
         }
     }
-}
-
-fn default_propagation_timeout() -> Duration {
-    Duration::from_secs(120)
 }
 
 /// A DNS provider, chosen by `name`.
@@ -885,13 +822,11 @@ impl Certificates {
 /// Resolvers clients are told to use: IP addresses for plain DNS, or
 /// `https://` URLs for DNS over HTTPS.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Nameservers {
     /// For every name no other rule covers.
-    #[serde(default)]
     pub global: Option<Vec<String>>,
     /// For the names under one domain (split DNS).
-    #[serde(default)]
     pub split: Option<BTreeMap<String, Vec<String>>>,
 }
 
@@ -909,7 +844,7 @@ impl Default for Dns {
     fn default() -> Self {
         Self {
             magic_dns: None,
-            base_domain: default_base_domain(),
+            base_domain: "rustscale.internal".into(),
             nameservers: Nameservers::default(),
             override_local_dns: None,
             search_domains: None,
@@ -1132,33 +1067,24 @@ pub struct Derp {
 /// that nodes need no relay from anyone else. The relay answers on the
 /// server's own address under `/derp`; STUN needs a UDP port of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct DerpServer {
-    #[serde(default)]
     pub enabled: bool,
     /// Id the relay's region is announced under. Tailscale leaves 900 to
     /// 999 to relays of your own.
-    #[serde(default = "default_derp_region_id")]
     pub region_id: u32,
-    #[serde(default = "default_derp_region_code")]
     pub region_code: String,
-    #[serde(default = "default_derp_region_name")]
     pub region_name: String,
     /// UDP address the STUN server listens on. Nodes are told its port.
-    #[serde(default = "default_stun_listen_addr")]
     pub stun_listen_addr: SocketAddr,
     /// The relay's private key. Created on first start.
-    #[serde(default = "default_derp_key_path")]
     pub private_key_path: PathBuf,
     /// Serve only this server's nodes. Turned off, anyone who can reach
     /// the server can relay through it.
-    #[serde(default = "yes")]
     pub verify_clients: bool,
     /// The server's public addresses, so nodes reach the relay and STUN
     /// without a DNS lookup.
-    #[serde(default)]
     pub ipv4: Option<Ipv4Addr>,
-    #[serde(default)]
     pub ipv6: Option<Ipv6Addr>,
 }
 
@@ -1166,11 +1092,11 @@ impl Default for DerpServer {
     fn default() -> Self {
         Self {
             enabled: false,
-            region_id: default_derp_region_id(),
-            region_code: default_derp_region_code(),
-            region_name: default_derp_region_name(),
-            stun_listen_addr: default_stun_listen_addr(),
-            private_key_path: default_derp_key_path(),
+            region_id: 999,
+            region_code: "rustscale".into(),
+            region_name: "rustscale embedded relay".into(),
+            stun_listen_addr: SocketAddr::from(([0, 0, 0, 0], 3478)),
+            private_key_path: PathBuf::from("/var/lib/rustscale/derp_private.key"),
             verify_clients: true,
             ipv4: None,
             ipv6: None,
@@ -1251,17 +1177,12 @@ impl DerpServer {
 
 /// `[derp]` as it is written in the config file.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct DerpFile {
     urls: Option<Vec<String>>,
-    #[serde(
-        default = "default_derp_refresh_interval",
-        deserialize_with = "duration"
-    )]
+    #[serde(deserialize_with = "duration")]
     refresh_interval: Duration,
-    #[serde(default)]
     regions: Vec<DerpRegion>,
-    #[serde(default)]
     server: DerpServer,
 }
 
@@ -1286,14 +1207,20 @@ impl From<DerpFile> for Derp {
     }
 }
 
-impl Default for Derp {
+impl Default for DerpFile {
     fn default() -> Self {
         Self {
-            urls: default_derp_urls(),
-            refresh_interval: default_derp_refresh_interval(),
+            urls: None,
+            refresh_interval: Duration::from_secs(3 * 3600),
             regions: Vec::new(),
             server: DerpServer::default(),
         }
+    }
+}
+
+impl Default for Derp {
+    fn default() -> Self {
+        DerpFile::default().into()
     }
 }
 
@@ -1421,34 +1348,6 @@ fn default_derp_urls() -> Vec<String> {
     return vec![rustscale_derp_url::TAILSCALE_DERP_MAP_URL.into()];
     #[cfg(not(feature = "derp-url"))]
     Vec::new()
-}
-
-fn default_derp_region_id() -> u32 {
-    999
-}
-
-fn default_derp_region_code() -> String {
-    "rustscale".into()
-}
-
-fn default_derp_region_name() -> String {
-    "rustscale embedded relay".into()
-}
-
-fn default_stun_listen_addr() -> SocketAddr {
-    SocketAddr::from(([0, 0, 0, 0], 3478))
-}
-
-fn default_derp_key_path() -> PathBuf {
-    PathBuf::from("/var/lib/rustscale/derp_private.key")
-}
-
-fn default_derp_refresh_interval() -> Duration {
-    Duration::from_secs(3 * 3600)
-}
-
-fn default_base_domain() -> String {
-    "rustscale.internal".into()
 }
 
 /// Refuse a `server_url` that login links and redirect addresses could
@@ -2463,6 +2362,97 @@ mod tests {
         let node = &with_relay.derp.regions[0].nodes[0];
         assert_eq!(node.host_name, "derp.example.com");
         assert_eq!(node.ipv4, Some("203.0.113.10".parse().unwrap()));
+    }
+
+    /// Every option the example shows commented out can be uncommented
+    /// where it stands, also together with the others.
+    #[test]
+    #[cfg(all(feature = "derp-url", feature = "derp-server"))]
+    fn every_commented_option_of_the_example_works_where_it_stands() {
+        let uncommented = |left_out: &str| {
+            let mut in_array = false;
+            let mut options = 0;
+            let mut text = String::new();
+            for line in include_str!("../../../config-example.toml").lines() {
+                let bare = line.trim_start_matches("# ");
+                let key = bare.split_once(" = ").map(|(key, _)| key);
+                let is_key = key.is_some_and(|key| {
+                    let key = key.trim_matches('"');
+                    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_.-".contains(&b);
+                    !key.is_empty() && key.bytes().all(plain)
+                });
+                let is_table = bare.starts_with('[') && bare.ends_with(']');
+                let is_option = line != bare && (is_key || is_table || in_array);
+                if is_option && key != Some(left_out) && !(in_array && left_out == "extra_records")
+                {
+                    options += 1;
+                    text.push_str(bare);
+                } else {
+                    text.push_str(line);
+                }
+                text.push('\n');
+                if is_option {
+                    in_array = bare.ends_with('[') || (in_array && bare != "]");
+                }
+            }
+            assert!(options > 50, "only {options} options found");
+            // Certificates are for names in a public zone, which the
+            // default base domain is not.
+            let base_domain = "base_domain = \"rustscale.internal\"";
+            assert!(text.contains(base_domain));
+            text.replace(base_domain, "base_domain = \"tailnet.example.com\"")
+        };
+        // The records are listed in the config or in a file, not in both.
+        for left_out in ["extra_records", "extra_records_path"] {
+            let text = uncommented(left_out);
+            let config = Config::from_toml(&text).unwrap_or_else(|e| panic!("{e:#}\n{text}"));
+            let dns = &config.dns;
+            assert_eq!(
+                dns.extra_records.is_empty(),
+                dns.extra_records_path.is_some()
+            );
+            assert_eq!(dns.override_local_dns, Some(true));
+            assert!(dns.certificates.enabled && dns.certificates.provider.is_some());
+            assert!(dns.nameservers.global.is_some() && dns.nameservers.split.is_some());
+            assert!(config.tls_key_path.is_some() && config.metrics_listen_addr.is_some());
+            assert!(config.node.routes.ha.enabled().is_some());
+            assert!(config.web.session_idle_timeout.is_some());
+            assert_eq!(config.login_providers().count(), 2);
+            assert!(!config.oidc.unwrap().extra_params.is_empty());
+            assert!(config.derp.server.ipv6.is_some());
+            assert!(config.derp.regions[0].nodes[0].ipv6.is_some());
+        }
+    }
+
+    #[test]
+    fn an_empty_section_means_the_same_as_none() {
+        let with = |section: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://rs.example.com\"\n{section}"
+            ))
+            .unwrap_or_else(|e| panic!("{section}: {e:#}"))
+        };
+        for section in [
+            "log",
+            "prefixes",
+            "dns",
+            "dns.nameservers",
+            "dns.certificates",
+            "derp",
+            "derp.server",
+            "node",
+            "node.ephemeral",
+            "node.routes",
+            "node.routes.ha",
+            "policy",
+            "logtail",
+            "taildrop",
+            "auto_update",
+            "api",
+            "web",
+        ] {
+            assert_eq!(with(&format!("[{section}]")), with(""), "{section}");
+        }
     }
 
     #[test]

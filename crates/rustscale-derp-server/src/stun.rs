@@ -12,6 +12,8 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use std::time::Duration;
+
 use tokio::net::UdpSocket;
 
 const HEADER_LEN: usize = 20;
@@ -123,9 +125,13 @@ pub fn binding_response(tx_id: &TxId, from: SocketAddr) -> Vec<u8> {
     out
 }
 
-/// Answer binding requests on `socket` until it fails. Anything else
-/// that arrives is dropped without an answer.
-pub async fn serve(socket: UdpSocket) -> std::io::Result<()> {
+/// How long the server waits after an error on its socket, as Tailscale's
+/// does.
+const ERROR_PAUSE: Duration = Duration::from_secs(1);
+
+/// Answer binding requests on `socket` for as long as the process runs.
+/// Anything else that arrives is dropped without an answer.
+pub async fn serve(socket: UdpSocket) {
     // Requests are 40 bytes; nothing longer is one.
     let mut buf = [0u8; 256];
     loop {
@@ -134,7 +140,13 @@ pub async fn serve(socket: UdpSocket) -> std::io::Result<()> {
             // A sender's ICMP error surfaces here on some systems; it says
             // nothing about the socket.
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-            Err(e) => return Err(e),
+            // It may pass, as a shortage of memory does, and nodes are told
+            // of this server either way.
+            Err(e) => {
+                tracing::warn!(error = %e, "receiving STUN requests");
+                tokio::time::sleep(ERROR_PAUSE).await;
+                continue;
+            }
         };
         let Ok(tx_id) = parse_binding_request(&buf[..len]) else {
             continue;
@@ -274,6 +286,32 @@ mod tests {
             mapped_address(&binding_response(&tx_id, mapped), &tx_id),
             "203.0.113.7:41641".parse().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn the_server_goes_on_after_an_error_on_its_socket() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = socket.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = client.local_addr().unwrap();
+        // A connected socket is told that nobody listens at the other end,
+        // and the next receive on it fails.
+        socket.connect(address).await.unwrap();
+        drop(client);
+        socket.send(b"anyone there?").await.unwrap();
+        let error = socket.peek(&mut [0u8; 1]).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        socket.send(b"anyone there?").await.unwrap();
+        tokio::spawn(serve(socket));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let client = UdpSocket::bind(address).await.unwrap();
+        let tx_id: TxId = [4; 12];
+        client.send_to(&request(&tx_id), server).await.unwrap();
+        let mut buf = [0u8; 256];
+        let answer = tokio::time::timeout(Duration::from_secs(10), client.recv_from(&mut buf));
+        let (len, _) = answer.await.expect("no answer").unwrap();
+        assert_eq!(mapped_address(&buf[..len], &tx_id), address);
     }
 
     #[tokio::test]

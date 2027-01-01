@@ -351,6 +351,7 @@ tests = [
     "rustscale-server::fetching_reads_a_served_list_and_fails_on_an_error_or_an_endless_one",
     "rustscale-server::the_list_is_read_as_tailscale_writes_it",
     "rustscale-server::the_list_is_only_read_over_https_or_from_this_machine",
+    "rustscale-server::the_list_is_read_again_soon_until_a_read_has_worked",
     "rustscale-core::a_newer_client_is_known_only_for_devices_the_list_covers",
 ]
 
@@ -1007,6 +1008,7 @@ tests = [
     "rustscale-derp-server::a_client_that_does_not_read_is_dropped_without_stalling_others",
     "rustscale-derp-server::sealing_matches_nacls_own_test_vector",
     "rustscale-derp-server::a_tailscale_clients_request_is_recognised",
+    "rustscale-derp-server::the_server_goes_on_after_an_error_on_its_socket",
 ]
 
 [[feature]]
@@ -1112,6 +1114,7 @@ tests = [
     "rustscale-core::a_removal_that_hangs_at_shutdown_is_tried_again",
     "rustscale-dns-rfc2136::an_update_counts_as_not_made_only_when_that_is_certain",
     "rustscale-dns-rfc2136::a_record_outside_the_zone_is_never_sent",
+    "rustscale-dns-rfc2136::every_address_of_the_nameserver_is_tried_until_one_accepts",
     "rustscale-dns-rfc2136::only_full_length_sha2_signatures_are_offered",
     "rustscale-dns-propagation::a_value_is_found_only_at_its_own_name_and_whole",
     "rustscale-server::values_are_added_beside_each_other",

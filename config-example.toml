@@ -95,6 +95,10 @@ base_domain = "rustscale.internal"
 # without a restart. While it is missing or cannot be used, the records
 # last read stay in force.
 # extra_records_path = "/etc/rustscale/extra-records.json"
+# Whether the global nameservers below replace the ones a device already
+# has (true, the default) or are used only by devices that have none.
+# override_local_dns = true
+
 # HTTPS certificates for nodes (`tailscale cert`, `tailscale serve`), off
 # by default. A node gets its certificate from Let's Encrypt itself;
 # rustscale publishes the DNS record that proves the node holds its name.
@@ -120,10 +124,6 @@ base_domain = "rustscale.internal"
 # key_name = "rustscale"
 # key_algorithm = "hmac-sha256"   # or hmac-sha384, hmac-sha512
 # key_path = "/etc/rustscale/tsig.key"
-
-# Whether the global nameservers below replace the ones a device already
-# has (true, the default) or are used only by devices that have none.
-# override_local_dns = true
 
 # Nameservers clients are told to use: IP addresses, or https:// URLs of
 # DNS-over-HTTPS resolvers.

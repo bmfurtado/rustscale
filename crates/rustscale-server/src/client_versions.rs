@@ -12,6 +12,8 @@ use rustscale_core::{NewestClients, Tailnet};
 /// How often the list is read again. A new client comes out every few
 /// weeks.
 const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How soon the list is read again while no read has worked yet.
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// How long one read may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The list is a few kilobytes; anything much longer is not it.
@@ -95,8 +97,9 @@ pub async fn fetch(client: &reqwest::Client, url: &str) -> anyhow::Result<Newest
 
 /// Read the list at `url` now and every six hours for as long as the
 /// process runs, and tell `tailnet` what it names. A read that fails
-/// keeps what the last one that worked said. The server does not wait
-/// for the first read: the list is someone else's service.
+/// keeps what the last one that worked said; until one has worked, it is
+/// tried again every 30 seconds. The server does not wait for the first
+/// read: the list is someone else's service.
 pub fn follow(tailnet: Tailnet, url: String) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     // Redirects are not followed: the list is read from where the
     // configuration says, not from wherever that place points.
@@ -104,21 +107,33 @@ pub fn follow(tailnet: Tailnet, url: String) -> anyhow::Result<tokio::task::Join
         .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    Ok(tokio::spawn(async move {
-        let mut rounds = tokio::time::interval(INTERVAL);
-        loop {
-            rounds.tick().await;
-            match fetch(&client, &url).await {
-                Ok(newest) => {
-                    tracing::debug!(?newest, "read the newest Tailscale clients");
-                    tailnet.set_newest_clients(newest);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "reading the newest Tailscale clients failed");
-                }
+    Ok(tokio::spawn(repeat(async move || {
+        match fetch(&client, &url).await {
+            Ok(newest) => {
+                tracing::debug!(?newest, "read the newest Tailscale clients");
+                tailnet.set_newest_clients(newest);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the newest Tailscale clients failed");
+                false
             }
         }
-    }))
+    })))
+}
+
+/// Call `read`, which says whether it worked, every [`INTERVAL`], and
+/// every [`RETRY_INTERVAL`] until it has worked once.
+async fn repeat(mut read: impl AsyncFnMut() -> bool) {
+    let mut has_worked = false;
+    loop {
+        has_worked |= read().await;
+        tokio::time::sleep(match has_worked {
+            true => INTERVAL,
+            false => RETRY_INTERVAL,
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +190,34 @@ mod tests {
         ] {
             assert!(check_url(url).is_err(), "{url}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_list_is_read_again_soon_until_a_read_has_worked() {
+        let started = tokio::time::Instant::now();
+        let mut read_at = Vec::new();
+        let mut answers = [false, false, true, false, true].into_iter();
+        let reading = repeat(async || {
+            read_at.push(started.elapsed());
+            match answers.next() {
+                Some(worked) => worked,
+                None => std::future::pending().await,
+            }
+        });
+        let _ = tokio::time::timeout(INTERVAL * 10, reading).await;
+        let first = RETRY_INTERVAL * 2;
+        assert_eq!(
+            read_at,
+            [
+                Duration::ZERO,
+                RETRY_INTERVAL,
+                first,
+                // A read that fails later does not bring the next forward.
+                first + INTERVAL,
+                first + INTERVAL * 2,
+                first + INTERVAL * 3,
+            ]
+        );
     }
 
     async fn serve(body: &'static str, status: u16) -> String {
