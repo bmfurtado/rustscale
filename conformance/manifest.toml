@@ -1633,6 +1633,26 @@ tests = [
 ]
 
 [[feature]]
+id = "ext.dns-zones"
+area = "dns"
+source = "rustscale"
+description = "DNS zones: devices placed in subdomains of the base domain, with names unique in each (docs/decisions/0039)"
+# Administered from the command line. Auth keys, the API, the console and
+# the policy do not know zones yet (#33).
+status = "partial"
+tests = [
+    "rustscale-server::clients_find_each_other_by_the_dns_zones_they_are_in",
+    "rustscale-server::admin_zones_are_managed_and_nodes_placed_in_them",
+    "rustscale-core::each_zone_has_names_of_its_own",
+    "rustscale-core::a_chosen_name_moves_to_a_zone_or_the_move_is_refused",
+    "rustscale-core::a_node_in_a_zone_is_told_of_its_zone_first_and_answers_for_the_rest",
+    "rustscale-core::zones_are_created_and_deleted",
+    "rustscale-core::names_in_a_zone_keep_clear_of_its_dns_records",
+    "rustscale-core::a_zone_has_no_nameservers",
+    "rustscale-store-sqlite::given_names_are_unique",
+]
+
+[[feature]]
 id = "ext.mullvad-exit-nodes"
 area = "exit-providers"
 source = "rustscale"

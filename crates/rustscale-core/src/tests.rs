@@ -37,6 +37,7 @@ mod saving;
 mod tags;
 mod updates;
 mod users;
+mod zones;
 
 /// Authorizes requests carrying a specific key for a user.
 #[derive(Debug)]

@@ -14,7 +14,7 @@ use tracing_subscriber::EnvFilter;
 
 use commands::{
     Output, api_tokens, client, nodes, oauth_clients, policy, preauthkeys, settings, ssh_checks,
-    users, web,
+    users, web, zones,
 };
 
 mod commands;
@@ -66,6 +66,10 @@ enum Command {
     /// Manage nodes.
     #[command(subcommand)]
     Nodes(nodes::NodesCommand),
+    /// Manage DNS zones, the subdomains of the base domain that nodes can
+    /// be placed in.
+    #[command(subcommand)]
+    Zones(zones::ZonesCommand),
     /// Manage the policy file: who may reach what.
     #[command(subcommand)]
     Policy(policy::PolicyCommand),
@@ -121,6 +125,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Web(cmd) => web::run(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Nodes(cmd) => nodes::run(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
+        Command::Zones(cmd) => zones::run(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Settings(cmd) => {
             settings::run(&client(&cli.config, cli.socket)?, cli.output, cmd).await
         }

@@ -50,6 +50,21 @@ pub(crate) enum NodesCommand {
         #[arg(long, conflicts_with = "new_name")]
         from_hostname: bool,
     },
+    /// Place a node in a DNS zone (`zones create`), which puts the
+    /// zone's name into its own: `nas` in the zone `lisbon` is
+    /// `nas.lisbon` under the base domain. Devices in the same zone find
+    /// it as `nas`.
+    SetZone {
+        /// The node's id, as `nodes list` shows it.
+        #[arg(short, long)]
+        identifier: u64,
+        #[arg(required_unless_present = "none")]
+        zone: Option<String>,
+        /// Take the node out of its zone, back to directly under the
+        /// base domain.
+        #[arg(long, conflicts_with = "zone")]
+        none: bool,
+    },
     /// Replace a node's tags. A tagged node belongs to its tags rather
     /// than its user. The tags cannot all be taken off here: they last
     /// until someone logs in on the node again.
@@ -126,7 +141,7 @@ fn print_routes(nodes: Vec<admin::Node>) {
         .map(|n| {
             vec![
                 n.id.to_string(),
-                n.name,
+                n.short_name(),
                 n.advertised_routes.join(", "),
                 n.approved_routes.join(", "),
                 if n.unresponsive {
@@ -162,7 +177,22 @@ pub(crate) async fn run(
                 )
                 .await?;
             output.show(node, |node| {
-                println!("node {} renamed to {}", node.id, node.name);
+                println!("node {} renamed to {}", node.id, node.short_name());
+            })?;
+        }
+        NodesCommand::SetZone {
+            identifier,
+            zone,
+            none: _,
+        } => {
+            let node: admin::Node = client
+                .put_for(
+                    &format!("/v1/nodes/{identifier}/zone"),
+                    &admin::PlaceNode { zone },
+                )
+                .await?;
+            output.show(node, |node| {
+                println!("node {} is now {}", node.id, node.short_name());
             })?;
         }
         NodesCommand::Tag { identifier, tags } => {
@@ -277,7 +307,7 @@ pub(crate) async fn run(
                     .map(|n| {
                         vec![
                             n.id.to_string(),
-                            n.name,
+                            n.short_name(),
                             n.hostname,
                             owner(n.user),
                             match n.ipv4 {

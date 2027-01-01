@@ -356,6 +356,7 @@ mod tests {
             user: Some(UserId(user)),
             hostname: format!("node-{id}"),
             given_name: format!("node-{id}"),
+            zone: None,
             machine_key: MachineKey::from_bytes([id; 32]),
             node_key: NodeKey::from_bytes([id; 32]),
             disco_key: None,

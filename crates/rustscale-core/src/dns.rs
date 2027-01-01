@@ -1,12 +1,13 @@
 //! Node names and the DNS settings clients are sent.
 //!
-//! Everything that decides what a node is called in DNS lives here, so
-//! that the naming scheme can change in one place (#33).
+//! Everything that decides what a node is called in DNS lives here. The
+//! zones nodes are placed in are in `zones.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use ipnet::{Ipv4Net, Ipv6Net};
+use rustscale_plugin_api::{PluginResult, StoreOps};
 use rustscale_types::{DnsChoices, Node, NodeId, Resolver};
 
 use crate::{CoreError, CoreResult, Tailnet, within};
@@ -129,7 +130,11 @@ pub const DOMAIN_RULES: &str = "use lowercase letters, digits and hyphens in lab
                                 dots, without a trailing dot";
 
 /// Whether clients could use what is asked for. Returns what is wrong.
-fn check(settings: &DnsSettings, base_domain: &str) -> Result<(), String> {
+fn check(
+    settings: &DnsSettings,
+    zones: &BTreeSet<String>,
+    base_domain: &str,
+) -> Result<(), String> {
     for domain in settings.search_domains.iter().chain(settings.split.keys()) {
         if !is_domain(domain) {
             return Err(format!("{domain:?} is not a domain name: {DOMAIN_RULES}"));
@@ -148,7 +153,26 @@ fn check(settings: &DnsSettings, base_domain: &str) -> Result<(), String> {
              MagicDNS is on: it cannot have nameservers"
         ));
     }
+    if settings.magic_dns
+        && let Some(zone) = split_zone(&settings.split, zones, base_domain)
+    {
+        return Err(format!(
+            "{zone}.{base_domain} is the DNS zone {zone:?} of the tailnet, which clients resolve \
+             themselves while MagicDNS is on: it cannot have nameservers"
+        ));
+    }
     Ok(())
+}
+
+/// The first of `zones` whose domain `split` gives nameservers.
+pub(crate) fn split_zone<'a>(
+    split: &BTreeMap<String, Vec<Resolver>>,
+    zones: &'a BTreeSet<String>,
+    base_domain: &str,
+) -> Option<&'a String> {
+    zones
+        .iter()
+        .find(|zone| split.contains_key(&zone_domain(Some(zone), base_domain)))
 }
 
 impl Tailnet {
@@ -184,6 +208,9 @@ impl Tailnet {
                 && let Some(split) = &mut stored.split
             {
                 split.remove(&config.base_domain);
+                for zone in &settings.zones {
+                    split.remove(&zone_domain(Some(zone), &config.base_domain));
+                }
             }
             choose(
                 "dns.magic_dns",
@@ -220,7 +247,14 @@ impl Tailnet {
                 split: first(&fixed.split, &stored.split).unwrap_or_default(),
                 ..DnsSettings::in_force(fixed, stored, &config.base_domain)
             };
-            check(&asked, &config.base_domain).map_err(CoreError::UnusableDns)?;
+            // What the file has is not this change's doing: a zone it gives
+            // nameservers is passed over (`DnsConfig::placed_in`).
+            let none = BTreeSet::new();
+            let zones = match fixed.split {
+                Some(_) => &none,
+                None => &settings.zones,
+            };
+            check(&asked, zones, &config.base_domain).map_err(CoreError::UnusableDns)?;
             if settings.dns == stored_before {
                 return Ok((None, before, false));
             }
@@ -330,6 +364,36 @@ impl DnsConfig {
             },
         }
     }
+
+    /// These settings as a node in `zone` is sent them, where the tailnet
+    /// has `zones`. Without MagicDNS nothing answers for zones, and they
+    /// stay as they are.
+    #[must_use]
+    pub(crate) fn placed_in(
+        mut self,
+        zone: Option<&str>,
+        zones: &BTreeSet<String>,
+        base_domain: &str,
+    ) -> Self {
+        if !self.magic_dns {
+            return self;
+        }
+        // Nobody can give a zone nameservers, but the configuration file
+        // may come to after the zone was made.
+        for zone in zones {
+            self.routes.remove(&zone_domain(Some(zone), base_domain));
+        }
+        if let Some(zone) = zone {
+            let domain = zone_domain(Some(zone), base_domain);
+            self.search_domains.retain(|other| *other != domain);
+            self.search_domains.insert(0, domain);
+            // A client takes over lookups under the domain its own name
+            // is in, here its zone. That it also answers for the rest of
+            // the tailnet has to be said.
+            self.routes.entry(base_domain.to_owned()).or_default();
+        }
+        self
+    }
 }
 
 /// Where NextDNS answers DNS over HTTPS. A resolver is NextDNS's when its
@@ -415,7 +479,7 @@ fn nextdns_profile(attributes: &BTreeSet<String>) -> Option<&str> {
 fn device_details(node: &Node) -> Vec<(&'static str, String)> {
     let mut details = vec![
         ("device_id", node.id.0.to_string()),
-        ("device_name", node.given_name.clone()),
+        ("device_name", node.short_name()),
     ];
     let os = node
         .hostinfo
@@ -523,7 +587,16 @@ fn reverse_zones_v6(prefix: Ipv6Net) -> Vec<String> {
 
 /// The fully qualified name of `node`, without a trailing dot.
 pub fn fqdn(node: &Node, base_domain: &str) -> String {
-    format!("{}.{base_domain}", node.given_name)
+    format!("{}.{base_domain}", node.short_name())
+}
+
+/// The domain the nodes of `zone` are named directly under: the base
+/// domain for those in none.
+pub fn zone_domain(zone: Option<&str>, base_domain: &str) -> String {
+    match zone {
+        Some(zone) => format!("{zone}.{base_domain}"),
+        None => base_domain.to_owned(),
+    }
 }
 
 /// Lowercase DNS label: letters, digits and hyphens, at most 63 characters.
@@ -550,10 +623,15 @@ pub(crate) fn sanitize_hostname(raw: &str) -> String {
 /// node that already holds a name of that form keeps it, also when the
 /// name was reserved after the node took it.
 ///
+/// Only the names within `zone` count, which is the one the node is in:
+/// two zones may each have a `laptop`. `reserved` are the names of that
+/// zone ([`Tailnet::reserved_names`]).
+///
 /// A name an administrator chose for `own` is kept whatever the device
 /// is called: it does not follow the hostname.
 pub(crate) fn given_name_for(
     hostname: &str,
+    zone: Option<&str>,
     own: Option<&Node>,
     nodes: &[Node],
     reserved: &[String],
@@ -562,7 +640,7 @@ pub(crate) fn given_name_for(
     let held = |name: &str| {
         nodes
             .iter()
-            .any(|n| Some(n.id) != own_id && n.given_name == name)
+            .any(|n| Some(n.id) != own_id && n.zone.as_deref() == zone && n.given_name == name)
     };
     let taken = |name: &str| held(name) || reserved.iter().any(|r| r == name);
     if let Some(own) = own
@@ -588,11 +666,12 @@ pub(crate) fn given_name_for(
 /// The longest name the DNS allows, dots included.
 const MAX_FQDN: usize = 255;
 
-/// Whether an administrator may name a node `name` under `base_domain`.
+/// Whether an administrator may name a node `name` under `domain`, its
+/// zone or the base domain.
 /// The name is taken as typed or refused, never corrected: it must be a
 /// DNS label in lower case, and short enough for the full name to be one
 /// the DNS can carry. Returns what is wrong with it.
-pub(crate) fn check_given_name(name: &str, base_domain: &str) -> Result<(), String> {
+pub(crate) fn check_given_name(name: &str, domain: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > MAX_LABEL {
         return Err(format!(
             "a node name has 1 to {MAX_LABEL} characters, {name:?} has {}",
@@ -607,24 +686,25 @@ pub(crate) fn check_given_name(name: &str, base_domain: &str) -> Result<(), Stri
         ));
     }
     // With the dot between the two and the one at the end.
-    let fqdn = name.len() + base_domain.len() + 2;
+    let fqdn = name.len() + domain.len() + 2;
     if fqdn > MAX_FQDN {
         return Err(format!(
-            "{name}.{base_domain} is {fqdn} characters long; a DNS name has at most {MAX_FQDN}"
+            "{name}.{domain} is {fqdn} characters long; a DNS name has at most {MAX_FQDN}"
         ));
     }
     Ok(())
 }
 
-/// The node names `records` use up: the label of each record that sits
-/// directly under the base domain, where a node of that name would
+/// The node names `records` use up in the zone of this `domain`, or
+/// among the nodes in no zone for the base domain: the label of each
+/// record that sits directly under it, where a node of that name would
 /// share the record's full name. Clients answer a shared name with the
 /// record's addresses and the node's together, so whoever names a device
 /// after a record would receive part of what was meant for the record.
-pub(crate) fn reserved_names(records: &[DnsRecord], base_domain: &str) -> Vec<String> {
+pub(crate) fn reserved_names(records: &[DnsRecord], domain: &str) -> Vec<String> {
     let mut names: Vec<String> = records
         .iter()
-        .filter_map(|record| record.name.strip_suffix(base_domain)?.strip_suffix('.'))
+        .filter_map(|record| record.name.strip_suffix(domain)?.strip_suffix('.'))
         .filter(|label| !label.contains('.'))
         .map(str::to_owned)
         .collect();
@@ -634,9 +714,19 @@ pub(crate) fn reserved_names(records: &[DnsRecord], base_domain: &str) -> Vec<St
 }
 
 impl Tailnet {
-    /// Names no node is given, because an extra DNS record has them.
-    pub(crate) fn reserved_names(&self) -> Vec<String> {
-        reserved_names(&self.extra_records(), &self.inner.config.base_domain)
+    /// Names no node in `zone` is given: those an extra DNS record has
+    /// there, and directly under the base domain those of the zones.
+    pub(crate) async fn reserved_names(
+        &self,
+        store: &dyn StoreOps,
+        zone: Option<&str>,
+    ) -> PluginResult<Vec<String>> {
+        let domain = zone_domain(zone, &self.inner.config.base_domain);
+        let mut names = reserved_names(&self.extra_records(), &domain);
+        if zone.is_none() {
+            names.extend(store.tailnet_settings().await?.zones);
+        }
+        Ok(names)
     }
 
     /// The extra DNS records clients are sent now.
@@ -940,12 +1030,12 @@ mod tests {
         };
         let long = "a".repeat(63);
         let mut nodes = vec![node(1, &long)];
-        let second = given_name_for(&long, None, &nodes, &[]);
+        let second = given_name_for(&long, None, None, &nodes, &[]);
         assert_eq!(second, format!("{}-1", "a".repeat(61)));
         nodes.push(node(2, &second));
         // Ten or more of them need a shorter stem still.
         for n in 2..=10 {
-            let name = given_name_for(&long, None, &nodes, &[]);
+            let name = given_name_for(&long, None, None, &nodes, &[]);
             assert!(
                 name.len() <= 63 && name.ends_with(&format!("-{n}")),
                 "{name}"
