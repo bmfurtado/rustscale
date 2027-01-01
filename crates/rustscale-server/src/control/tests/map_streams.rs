@@ -285,7 +285,10 @@ async fn an_open_stream_is_sent_only_what_changed() {
     );
     drop(again);
     let offline = stream_a.raw().await.unwrap();
-    assert!(offline["PeersChangedPatch"][0]["LastSeen"].is_string());
+    let later = offline["PeersChangedPatch"][0]["LastSeen"]
+        .as_str()
+        .unwrap();
+    assert!(crate::tailcfg::parse_time(later).unwrap() > seen);
 
     // The policy changes: the filter is sent, and the peers are not.
     let policy = r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:22"]}]}"#;
@@ -370,11 +373,13 @@ async fn a_change_that_leaves_a_clients_map_as_it_is_sends_nothing() {
 
 #[test]
 fn peer_changes_name_every_peer_that_differs() {
-    let peer = |id: u64, name: &str, online: bool| crate::tailcfg::Node {
-        id,
-        name: name.into(),
-        online: Some(online),
-        ..Default::default()
+    let peer = |id: u64, name: &str, online: bool| {
+        Arc::new(crate::tailcfg::Node {
+            id,
+            name: name.into(),
+            online: Some(online),
+            ..Default::default()
+        })
     };
     // Per id: gone, unchanged, renamed, gone online or new. Every id
     // takes every turn, so that each happens first, last and in between.
@@ -403,7 +408,8 @@ fn peer_changes_name_every_peer_that_differs() {
             }
         }
         let changes = crate::control::peer_changes(&new, &old);
-        let ids = |peers: &[crate::tailcfg::Node]| peers.iter().map(|p| p.id).collect::<Vec<_>>();
+        let ids =
+            |peers: &[Arc<crate::tailcfg::Node>]| peers.iter().map(|p| p.id).collect::<Vec<_>>();
         assert_eq!(ids(&changes.changed), changed, "turn {turn}");
         let patches: Vec<u64> = changes.patched.iter().map(|p| p.node_id).collect();
         assert_eq!(patches, patched, "turn {turn}");

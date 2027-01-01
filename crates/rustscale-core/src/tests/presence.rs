@@ -3,17 +3,12 @@
 use super::*;
 use crate::Presence;
 
-const ONLINE: Presence = Presence {
-    online: true,
-    last_seen: None,
-};
-
 /// How `observer` is told of its only peer.
 async fn peer_of(net: &Tailnet, observer: NodeId) -> (Option<SystemTime>, bool) {
     let netmap = net.netmap(observer).await.unwrap().unwrap();
     assert_eq!(netmap.peers.len(), 1, "{:?}", netmap.peers);
-    let (peer, online) = &netmap.peers[0];
-    (peer.last_seen, *online)
+    let Presence { online, last_seen } = netmap.peers[0].1;
+    (last_seen, online)
 }
 
 /// What the store says of when `node` and its user alice were last seen,
@@ -56,11 +51,11 @@ async fn a_node_that_disconnects_is_last_seen_then() {
         assert_eq!(peer_of(&net, a.id).await, (None, false));
         let (one, other) = (net.connect(b.id), net.connect(b.id));
         assert_eq!(peer_of(&net, a.id).await, (None, true));
-        assert_eq!(net.presence(&b), ONLINE);
+        assert_eq!(net.presence(&b), Presence::ONLINE);
         let now = SystemTime::now();
         assert_eq!(net.presence(&b).seen_by(now), Some(now));
         drop(one);
-        assert_eq!(net.presence(&b), ONLINE);
+        assert_eq!(net.presence(&b), Presence::ONLINE);
 
         // Its peers are told at once, before the store is written to.
         let before = SystemTime::now();

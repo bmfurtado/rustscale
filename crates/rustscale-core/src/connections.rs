@@ -27,6 +27,11 @@ pub struct Presence {
 }
 
 impl Presence {
+    pub const ONLINE: Self = Self {
+        online: true,
+        last_seen: None,
+    };
+
     /// When the node was last connected, which is `now` while it is.
     pub fn seen_by(self, now: SystemTime) -> Option<SystemTime> {
         if self.online {
@@ -98,11 +103,15 @@ impl Tailnet {
     /// Whether `node` is connected, and if not when it last was. Right
     /// also for a node read from the store a while ago.
     pub fn presence(&self, node: &Node) -> Presence {
-        match self.connections().get(&node.id) {
-            Some(streams) if streams.open > 0 => Presence {
-                online: true,
-                last_seen: None,
-            },
+        self.presences()(node)
+    }
+
+    /// [`presence`](Self::presence), for asking about many nodes: none
+    /// connects or disconnects for as long as the answer is held.
+    pub(crate) fn presences(&self) -> impl Fn(&Node) -> Presence {
+        let connections = self.connections();
+        move |node| match connections.get(&node.id) {
+            Some(streams) if streams.open > 0 => Presence::ONLINE,
             streams => Presence {
                 online: false,
                 last_seen: streams.and_then(|s| s.ended).max(node.last_seen),

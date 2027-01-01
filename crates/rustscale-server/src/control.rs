@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::body::{Body, Bytes};
@@ -16,8 +17,8 @@ use base64::Engine;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustscale_core::{
-    ChallengeError, NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer, SshCheckRefusal,
-    SshConnection, as_devices_name_it,
+    ChallengeError, NetMap, Presence, RegisterInput, RegisterOutcome, SshCheckAnswer,
+    SshCheckRefusal, SshConnection, as_devices_name_it, key_expired,
 };
 use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
 use rustscale_plugin_api::RegistrationId;
@@ -27,6 +28,9 @@ use rustscale_types::{
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+pub(crate) mod peers;
+
+use self::peers::WrittenPeers;
 use crate::AppState;
 use crate::metrics::{self, MapResponse, Registration};
 use crate::tailcfg::{self, parse_key};
@@ -715,7 +719,7 @@ async fn map(
                 state.metrics.map_response(MapResponse::Full);
                 stream_body(vec![encode_frame(
                     &req.compress,
-                    &map_response(netmap, &server_url),
+                    &map_response(&netmap, &server_url, &state.written_peers),
                 )])
             }
             Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -729,6 +733,7 @@ async fn map(
     let (tx, rx) = mpsc::channel::<Bytes>(4);
     let tailnet = tailnet.clone();
     let metrics = state.metrics.clone();
+    let written = Arc::clone(&state.written_peers);
     tokio::spawn(async move {
         // Held for the life of the stream: the node is online while it lives.
         let mut connection = tailnet.connect(node.id);
@@ -769,7 +774,7 @@ async fn map(
                     match tailnet.netmap(node.id).await {
                         Ok(Some(netmap)) => {
                             next_expiry = next_key_expiry(&netmap, asked);
-                            let whole = map_response(netmap, &server_url);
+                            let whole = map_response(&netmap, &server_url, &written);
                             // Every change in the tailnet wakes every
                             // stream, also those whose client is told
                             // nothing new.
@@ -874,36 +879,26 @@ fn encode_frame(compress: &str, msg: &tailcfg::MapResponse) -> Bytes {
     Bytes::from(out)
 }
 
-/// The full map for a node.
-fn map_response(mut netmap: NetMap, server_url: &str) -> tailcfg::MapResponse {
+/// The full map for a node, its peers taken from `written` as far as
+/// other maps have them already.
+fn map_response(netmap: &NetMap, server_url: &str, written: &WrittenPeers) -> tailcfg::MapResponse {
+    let now = SystemTime::now();
     // The accounts of the nodes in this map: the users of the untagged
     // ones, and the stand-in for the tagged ones.
-    let shown = || netmap.peers.iter().map(|(n, _)| n).chain([&netmap.node]);
+    let shown = || netmap.peers.iter().map(|(n, _)| &**n).chain([&netmap.node]);
     let owners: HashSet<UserId> = shown()
         .filter(|n| n.tags.is_empty())
         .filter_map(|n| n.user)
         .collect();
     let any_tagged = shown().any(|n| !n.tags.is_empty());
-    let mut peers: Vec<tailcfg::Node> = std::mem::take(&mut netmap.peers)
-        .into_iter()
-        .map(|(n, online)| {
-            let (id, fqdn) = (n.id, netmap.fqdn(&n));
-            let routes = routes_of(&netmap, id);
-            let mut peer = ts_node(n, fqdn, routes, routes, Some(online));
-            if let Some(capabilities) = netmap.peer_capabilities.get(&id) {
-                peer.cap_map.clone_from(capabilities);
-            }
-            peer
-        })
-        .collect();
-    peers.sort_by_key(|p| p.id);
     let mut node = ts_node(
         netmap.node.clone(),
         netmap.fqdn(&netmap.node),
         &netmap.own_routes,
-        routes_of(&netmap, netmap.node.id),
+        routes_of(netmap, netmap.node.id),
         // The node asking is connected, or it would not be asking.
-        Some(true),
+        Presence::ONLINE,
+        now,
     );
     node.cap_map = netmap.capabilities.clone();
     let mut user_profiles: Vec<tailcfg::UserProfile> = netmap
@@ -923,7 +918,7 @@ fn map_response(mut netmap: NetMap, server_url: &str) -> tailcfg::MapResponse {
     tailcfg::MapResponse {
         node: Some(node),
         derp_map: Some(derp_map(&netmap.derp)),
-        peers: Some(peers),
+        peers: Some(written.of(netmap, now)),
         domain: netmap.base_domain.clone(),
         packet_filter: Some(netmap.filter.iter().map(filter_rule).collect()),
         user_profiles,
@@ -935,7 +930,7 @@ fn map_response(mut netmap: NetMap, server_url: &str) -> tailcfg::MapResponse {
                 .map(|rule| ssh_rule(rule, server_url))
                 .collect(),
         }),
-        control_time: Some(SystemTime::now()),
+        control_time: Some(now),
         // In every map, because a client forgets it when it restarts.
         debug: (!netmap.client_log_upload).then_some(tailcfg::Debug {
             disable_log_tail: true,
@@ -1051,13 +1046,13 @@ fn map_changes(
 #[derive(Default)]
 struct PeerChanges {
     /// Peers that are new, or differ in more than a patch can say.
-    changed: Vec<tailcfg::Node>,
+    changed: Vec<Arc<tailcfg::Node>>,
     patched: Vec<tailcfg::PeerChange>,
     removed: Vec<u64>,
 }
 
 /// What turns the peers `old` into `new`, both sorted by id.
-fn peer_changes(new: &[tailcfg::Node], old: &[tailcfg::Node]) -> PeerChanges {
+fn peer_changes(new: &[Arc<tailcfg::Node>], old: &[Arc<tailcfg::Node>]) -> PeerChanges {
     debug_assert!(new.is_sorted_by_key(|peer| peer.id) && old.is_sorted_by_key(|peer| peer.id));
     let mut changes = PeerChanges::default();
     let mut old = old.iter().peekable();
@@ -1066,12 +1061,13 @@ fn peer_changes(new: &[tailcfg::Node], old: &[tailcfg::Node]) -> PeerChanges {
             changes.removed.push(gone.id);
         }
         match old.next_if(|old| old.id == peer.id) {
-            Some(old) if old == peer => {}
+            // Mostly the very same: a peer is written once for all maps.
+            Some(old) if Arc::ptr_eq(old, peer) || old == peer => {}
             Some(old) => match tailcfg::PeerChange::between(old, peer) {
                 Some(patch) => changes.patched.push(patch),
-                None => changes.changed.push(peer.clone()),
+                None => changes.changed.push(Arc::clone(peer)),
             },
-            None => changes.changed.push(peer.clone()),
+            None => changes.changed.push(Arc::clone(peer)),
         }
     }
     changes.removed.extend(old.map(|gone| gone.id));
@@ -1121,7 +1117,7 @@ fn next_key_expiry(netmap: &NetMap, now: SystemTime) -> Option<SystemTime> {
     netmap
         .peers
         .iter()
-        .map(|(peer, _)| peer)
+        .map(|(peer, _)| &**peer)
         .chain([&netmap.node])
         .filter_map(|node| node.key_expiry)
         .filter(|expiry| *expiry > now)
@@ -1141,8 +1137,10 @@ fn ts_node(
     fqdn: String,
     allowed: &[IpNet],
     serving: &[IpNet],
-    online: Option<bool>,
+    presence: Presence,
+    now: SystemTime,
 ) -> tailcfg::Node {
+    let expired = key_expired(&node, now);
     let mut addresses = Vec::new();
     if let Some(v4) = node.ipv4 {
         addresses.push(format!("{v4}/32"));
@@ -1185,12 +1183,12 @@ fn ts_node(
         hostinfo: node.hostinfo,
         created: Some(node.created_at),
         tags: node.tags.into_iter().collect(),
-        online,
-        last_seen: node.last_seen.filter(|_| online == Some(false)),
+        online: Some(presence.online),
+        last_seen: presence.last_seen,
         // Of a peer this is always so: a device that waits for approval
         // is nobody's peer.
         machine_authorized: node.approved,
-        expired: node.key_expiry.is_some_and(|t| t <= SystemTime::now()),
+        expired,
         cap: node.cap_version.unwrap_or(0),
         cap_map: Default::default(),
     }

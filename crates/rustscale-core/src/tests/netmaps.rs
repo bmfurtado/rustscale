@@ -10,13 +10,13 @@ async fn netmap_lists_peers_with_online_state_and_allows_all_without_policy() {
 
     let map = net.netmap(a.id).await.unwrap().unwrap();
     assert_eq!(map.peers.len(), 1);
-    assert_eq!((map.peers[0].0.id, map.peers[0].1), (b.id, false));
+    assert_eq!((map.peers[0].0.id, map.peers[0].1.online), (b.id, false));
     assert_eq!(map.filter, [rustscale_types::FilterRule::allow_all()]);
     // Reaching a node is not being let in over SSH: that takes a rule.
     assert!(map.ssh.is_empty());
 
     let conn = net.connect(b.id);
-    assert!(net.netmap(a.id).await.unwrap().unwrap().peers[0].1);
+    assert!(net.netmap(a.id).await.unwrap().unwrap().peers[0].1.online);
     drop(conn);
     assert!(!net.is_online(b.id));
 }
@@ -88,7 +88,7 @@ async fn netmaps_of_a_generation_share_one_snapshot() {
         assert_eq!(first.nodes.len(), 1);
         assert_eq!(
             net.netmap(b.id).await.unwrap().unwrap().peers,
-            vec![(a, true)]
+            vec![(Arc::new(a), crate::Presence::ONLINE)]
         );
         drop(online);
     }

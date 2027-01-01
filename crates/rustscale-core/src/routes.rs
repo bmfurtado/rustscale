@@ -303,10 +303,12 @@ impl Tailnet {
     /// and those it stands by for. Nodes with neither are left out.
     pub(crate) fn routers(&self, nodes: &[Node], now: SystemTime) -> Vec<RouterRoutes> {
         let config = &self.inner.config;
+        // Few nodes route anything, and what the others advertise need
+        // not be read: no route of theirs is approved.
+        let nodes = || nodes.iter().filter(|n| !n.approved_routes.is_empty());
         let able: Vec<&Node> = {
             let health = self.health();
-            nodes
-                .iter()
+            nodes()
                 .filter(|n| self.is_online(n.id) && !key_expired(n, now))
                 .filter(|n| !health.is_unhealthy(n.id))
                 .collect()
@@ -330,7 +332,7 @@ impl Tailnet {
         }
         // A node whose key has run out serves no routes and is offered
         // as an exit node to no one, though its peers still list it.
-        let current = nodes.iter().filter(|n| !key_expired(n, now));
+        let current = nodes().filter(|n| !key_expired(n, now));
         let mut serving = serving(current, &primaries);
         let mut standby = standby(&able, &primaries);
         let routers: BTreeSet<NodeId> = serving.keys().chain(standby.keys()).copied().collect();

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use rustscale_plugin_api::{AllowAll, Ctx, PluginResult, TailnetPolicy, TailnetView};
 use rustscale_types::{Node, User, UserId, check_hostinfo};
 
+use crate::netmap::ipv4_switched_off;
 use crate::{CoreResult, DnsSettings, Tailnet, routes};
 
 /// The users, nodes and DNS settings of the tailnet as of one generation. A node's
@@ -31,11 +32,18 @@ pub(crate) struct Snapshot {
     policy: tokio::sync::Mutex<Option<PolicyAnswer>>,
 }
 
-#[derive(Debug)]
-struct PolicyAnswer {
+/// What the policy engine answered for one tailnet, and what follows from
+/// it for every netmap alike.
+#[derive(Debug, Clone)]
+pub(crate) struct PolicyAnswer {
     /// The version of the stored policy the engine had when asked.
     version: Option<u64>,
-    policy: Arc<dyn TailnetPolicy>,
+    pub(crate) policy: Arc<dyn TailnetPolicy>,
+    /// The snapshot's nodes, in its order, as they and their peers are
+    /// told of them. Every netmap with a node in it holds this one. None
+    /// says when it was last seen, which changes without the generation
+    /// moving: that is asked with [`Tailnet::presence`].
+    pub(crate) told: Arc<[Arc<Node>]>,
 }
 
 impl Snapshot {
@@ -127,7 +135,7 @@ impl Tailnet {
         &self,
         ctx: &Ctx,
         snapshot: &Snapshot,
-    ) -> PluginResult<Arc<dyn TailnetPolicy>> {
+    ) -> PluginResult<PolicyAnswer> {
         let mut answered = snapshot.policy.lock().await;
         // Read before the engine is asked. If it is given another policy
         // meanwhile, its answer may be by either, and is asked for again.
@@ -135,17 +143,27 @@ impl Tailnet {
         if let Some(answer) = &*answered
             && answer.version == version
         {
-            return Ok(Arc::clone(&answer.policy));
+            return Ok(answer.clone());
         }
         let view = snapshot.view();
         let policy = match &self.plugins.policy {
             Some(engine) => engine.evaluate(ctx, view)?,
             None => Arc::new(AllowAll::new(view)),
         };
-        *answered = Some(PolicyAnswer {
-            version,
-            policy: Arc::clone(&policy),
+        let told = snapshot.nodes.iter().map(|node| {
+            let mut node = node.clone();
+            if ipv4_switched_off(&node, policy.attributes(node.id)) {
+                node.ipv4 = None;
+            }
+            node.last_seen = None;
+            Arc::new(node)
         });
-        Ok(policy)
+        let answer = PolicyAnswer {
+            version,
+            told: told.collect(),
+            policy,
+        };
+        *answered = Some(answer.clone());
+        Ok(answer)
     }
 }

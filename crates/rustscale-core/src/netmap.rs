@@ -1,6 +1,7 @@
 //! What one node is told: itself, its peers, the filter and the DERP map.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use rustscale_plugin_api::{Ctx, TailnetPolicy};
@@ -8,7 +9,8 @@ use rustscale_types::{
     DerpMap, FilterRule, Node, NodeId, Role, SshRule, User, UserId, is_exit_route,
 };
 
-use crate::{CoreResult, DnsConfig, Snapshot, Tailnet, dns};
+use crate::snapshot::PolicyAnswer;
+use crate::{CoreResult, DnsConfig, Presence, Snapshot, Tailnet, dns};
 
 /// The prefix of the capabilities the server decides itself, such as
 /// file sharing. A policy's node attributes never name one.
@@ -51,9 +53,10 @@ pub struct NetMap {
     pub node: Node,
     /// The user the node belongs to, if it has one; see [`Node::user`].
     pub user: Option<User>,
-    /// Peers this node may see, each with whether it is currently online.
-    /// One that is not says when it last was in [`Node::last_seen`].
-    pub peers: Vec<(Node, bool)>,
+    /// Peers this node may see, each with whether it is currently online
+    /// and when it last was. The nodes are shared with the maps of the
+    /// other nodes.
+    pub peers: Vec<(Arc<Node>, Presence)>,
     /// Every user owning this node or one of its peers.
     pub users: Vec<User>,
     /// What each of `users` is known by to peers; see
@@ -144,7 +147,7 @@ async fn waiting(
 /// its IPv4 address: the address stays the node's, but neither it nor
 /// its peers are told of it. A node with no IPv6 address keeps the one
 /// it has.
-fn ipv4_switched_off(node: &Node, attributes: Option<&BTreeSet<String>>) -> bool {
+pub(crate) fn ipv4_switched_off(node: &Node, attributes: Option<&BTreeSet<String>>) -> bool {
     node.ipv4.is_some()
         && node.ipv6.is_some()
         && attributes.is_some_and(|attributes| attributes.contains(ATTR_DISABLE_IPV4))
@@ -154,7 +157,7 @@ fn ipv4_switched_off(node: &Node, attributes: Option<&BTreeSet<String>>) -> bool
 /// `disable-ipv4` attribute.
 pub(crate) async fn without_ipv4(tailnet: &Tailnet) -> CoreResult<BTreeSet<NodeId>> {
     let snapshot = tailnet.snapshot().await?;
-    let policy = tailnet.policy_for(&tailnet.ctx(), &snapshot).await?;
+    let policy = tailnet.policy_for(&tailnet.ctx(), &snapshot).await?.policy;
     Ok(snapshot
         .nodes
         .iter()
@@ -178,11 +181,11 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     let snapshot = tailnet.snapshot().await?;
     let (nodes, all_users) = (&snapshot.nodes, &snapshot.users);
     // One answer for the whole map, so that no map mixes two policies.
-    let policy = tailnet.policy_for(&ctx, &snapshot).await?;
+    let PolicyAnswer { policy, told, .. } = tailnet.policy_for(&ctx, &snapshot).await?;
     if let Some(node) = snapshot.waiting.iter().find(|n| n.id == id) {
         return waiting(tailnet, &ctx, node, &snapshot, &*policy).await;
     }
-    let Some(node) = nodes.iter().find(|n| n.id == id).cloned() else {
+    let Some(node) = told.iter().find(|n| n.id == id).map(|n| Node::clone(n)) else {
         return Ok(None);
     };
 
@@ -210,41 +213,36 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         });
     }
     serving.remove(&id);
-    let visible: HashSet<NodeId> = policy.visible_peers(id).into_iter().collect();
+    let mut visible = policy.visible_peers(id);
+    visible.sort_unstable();
+    let visible = |peer: &NodeId| visible.binary_search(peer).is_ok();
     serving.extend(own);
-    // A node with the `disable-ipv4` attribute is known by its IPv6
-    // address alone, to itself and to its peers.
-    let as_told = |node: &Node| {
-        let mut node = node.clone();
-        if ipv4_switched_off(&node, policy.attributes(node.id)) {
-            node.ipv4 = None;
-        }
-        node
-    };
-    let node = as_told(&node);
 
     // A node whose key expired is cut off until it logs in again: it is
     // told about nobody. Its peers go on being told about it, with the
     // expiry that makes their clients stop talking to it, so that it
     // shows as expired rather than vanishing; it is never online to them.
     let self_expired = crate::key_expired(&node, now);
-    let peers: Vec<(Node, bool)> = nodes
-        .iter()
-        .filter(|n| !self_expired && n.id != id && visible.contains(&n.id))
-        .map(|n| {
-            let presence = tailnet.presence(n);
-            let mut peer = as_told(n);
-            // None for one that is connected with an expired key: it is
-            // shown offline, but not as having gone.
-            peer.last_seen = presence.last_seen;
-            (peer, presence.online && !crate::key_expired(n, now))
-        })
-        .collect();
+    let peers: Vec<(Arc<Node>, Presence)> = {
+        let presence_of = tailnet.presences();
+        nodes
+            .iter()
+            .zip(told.iter())
+            .filter(|(n, _)| !self_expired && n.id != id && visible(&n.id))
+            .map(|(n, told)| {
+                let mut presence = presence_of(n);
+                // One that is connected with an expired key is shown
+                // offline, but not as having gone: it gets no time.
+                presence.online &= !crate::key_expired(n, now);
+                (Arc::clone(told), presence)
+            })
+            .collect()
+    };
 
     serving.retain(|served_by, routes| {
         // A node whose key expired has no peers, whoever the policy
         // lets it see.
-        !routes.is_empty() && (*served_by == id || (!self_expired && visible.contains(served_by)))
+        !routes.is_empty() && (*served_by == id || (!self_expired && visible(served_by)))
     });
 
     let config = tailnet.config();
