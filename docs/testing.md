@@ -16,8 +16,8 @@ equivalent. Five layers check this.
    `forcing_a_new_login_goes_through_the_login_page_as_on_headscale` run
    one scenario on both and compare what was observed.
    `clients_hold_the_same_network_map_as_under_headscale` compares
-   everything at once: see below. Planned: fuzz the policy engine against
-   Headscale's with `proptest` (#6).
+   everything at once: see below. `policies_mean_the_same_as_on_headscale`
+   compares the policy engines alone, on random policies.
 3. **API v2 contracts.** `crates/rustscale-server/tests/api_v2.rs` calls
    the API through Tailscale's own Go client
    (`tailscale.com/client/tailscale/v2`, the library its Kubernetes
@@ -67,6 +67,22 @@ capture cannot be held against us for, with the reasons:
   reasons than `nodeAttrs`, such as the role of their owner. They are
   left out on both sides, so these captures do not say whether rustscale
   sends them. Nothing notices when an entry is no longer needed.
+
+Captures only cover the policies somebody thought of.
+`policies_mean_the_same_as_on_headscale`
+(`crates/rustscale-policy/tests/headscale_fuzz.rs`) makes up 5,000
+policies with `acls` and `grants` and a tailnet for each, and asks
+Headscale's engine about them too, through a small Go program in
+`crates/rustscale-policy/policyoracle` whose `go.mod` pins the version
+(0.30 beta, which follows the same captures). Both have to accept or
+refuse the policy, and give every device the same filter rules, in the
+same order, and the same peers. A case that differs is cut down to the
+smallest one that still does. Every run tries the same policies;
+`RUSTSCALE_FUZZ_SEED=7 RUSTSCALE_FUZZ_CASES=50000` tries others. Left
+out is where the two are meant to differ: autogroups of roles, which
+Headscale does not have, and `0.0.0.0/0` as a destination, which
+Tailscale refuses and Headscale does not. Routes offered to peers, SSH
+rules and the policy's own tests are not compared there.
 
 The network map a client holds (`tailscale debug netmap`) is everything
 its control server told it: itself, its peers, the packet filter, DNS
