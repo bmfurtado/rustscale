@@ -20,7 +20,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo xtask conformance
-cargo test -p rustscale-policy -- --ignored   # needs Go
+cargo test -p rustscale-policy -- --ignored   # needs Go and Lean (elan)
 cargo test -p rustscale-harness -p rustscale-server -p rustscale-example -- --ignored   # needs Docker, Go, kind, kubectl, helm
 ```
 

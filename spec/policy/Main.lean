@@ -1,0 +1,45 @@
+import PolicySpec
+
+/-! Judges answers of a policy engine. Each line of the input is a policy,
+a tailnet and the filter an engine sends each device; each line of the
+output says whether those filters do what the policy means. -/
+
+open PolicySpec Lean
+
+def showAddr (a : Addr) : String :=
+  let groups (n bits : Nat) := (List.range n).reverse.map fun i =>
+    a.value >>> (i * bits) % 2 ^ bits
+  if a.v6 then ":".intercalate ((groups 8 16).map fun g => String.ofList (Nat.toDigits 16 g))
+  else ".".intercalate ((groups 4 8).map toString)
+
+def judge (line : String) : Except String Json := do
+  let j ← Json.parse line
+  let p ← Read.policy (← j.getObjVal? "policy")
+  let users ← (← (← j.getObjVal? "users").getArr?).toList.mapM Read.user
+  let devices ← (← (← j.getObjVal? "nodes").getArr?).toList.mapM Read.device
+  let t : Tailnet := ⟨users, devices⟩
+  let filters ← j.getObjVal? "filters"
+  let mut wrong := #[]
+  for d in devices do
+    -- A device whose filter is not given is not judged.
+    let .ok filter := filters.getObjVal? (toString d.id) | continue
+    let filter ← (← filter.getArr?).toList.mapM Read.filterRule
+    if let some k := disagreement p t d filter then
+      wrong := wrong.push <| Json.mkObj [
+        ("device", d.id), ("src", showAddr k.src), ("dst", showAddr k.dst),
+        ("proto", k.proto), ("port", k.port), ("allowed", allows p t d k)]
+  return Json.mkObj [("wrong", .arr wrong)]
+
+partial def main : IO Unit := do
+  let stdin ← IO.getStdin
+  let stdout ← IO.getStdout
+  let rec loop : IO Unit := do
+    let line ← stdin.getLine
+    if line.isEmpty then return
+    let answer := match judge line with
+      | .ok answer => answer
+      | .error why => Json.mkObj [("error", why)]
+    stdout.putStrLn answer.compress
+    stdout.flush
+    loop
+  loop
