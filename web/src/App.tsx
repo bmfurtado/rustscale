@@ -1,5 +1,6 @@
 import { type Dispatch, type SetStateAction, useCallback, useEffect, useRef, useState } from "react";
 import { type Session, describe, fetchSession, signOut } from "./api";
+import { Boundary } from "./broken";
 import { Dns } from "./dns";
 import { Keys } from "./keys";
 import { MachinePage } from "./machine";
@@ -266,7 +267,10 @@ function Console({ session, draft, setDraft, onEnded, onLeft }: ConsoleProps) {
       )}
       <main className="page">
         <ServerProvider session={session} onSignedOut={onEnded}>
-          <Page path={path} session={session} draft={draft} setDraft={setDraft} />
+          {/* By path, so that another page is tried afresh. */}
+          <Boundary key={path}>
+            <Page path={path} session={session} draft={draft} setDraft={setDraft} />
+          </Boundary>
         </ServerProvider>
       </main>
     </div>

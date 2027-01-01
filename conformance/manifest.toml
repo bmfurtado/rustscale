@@ -1555,6 +1555,8 @@ tests = [
     "rustscale-server::a_link_from_the_admin_socket_signs_in_once",
     "rustscale-core::a_console_sign_in_admits_administrators_and_leaves_no_trace_of_strangers",
     "rustscale-core::a_console_session_ends_with_its_time_its_use_and_its_users_role",
+    "rustscale-core::a_console_session_runs_out_and_times_out_when_unused",
+    "rustscale-server::a_page_left_open_does_not_keep_its_session_in_use",
     "rustscale-store-sqlite::web_sessions_are_found_by_token_and_go_with_their_user",
 ]
 

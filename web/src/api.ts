@@ -49,6 +49,11 @@ export interface Session {
 }
 
 const CSRF_HEADER = "x-rustscale-csrf";
+/**
+ * Marks what the console reads again by itself, so that a page nobody is
+ * at does not keep its session from going idle.
+ */
+export const BACKGROUND = { "x-rustscale-background": "1" };
 
 /** The server answered, and not with what was asked for. */
 export class ApiError extends Error {

@@ -5544,15 +5544,26 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
         .unwrap()
         .unwrap();
     assert_eq!((user.id, user.role), (alice.id, Role::Admin));
-    assert_eq!(net.web_session(&[2; 32]).await.unwrap(), None);
-    let found = net.web_session(&[1; 32]).await.unwrap().unwrap();
+    assert_eq!(
+        net.web_session(&[2; 32], SessionUse::Person).await.unwrap(),
+        None
+    );
+    let found = net
+        .web_session(&[1; 32], SessionUse::Person)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(found, (session.clone(), user));
 
     // The role is the user's of the moment.
     net.set_user_role(alice.id, Role::NetworkAdmin)
         .await
         .unwrap();
-    let (_, user) = net.web_session(&[1; 32]).await.unwrap().unwrap();
+    let (_, user) = net
+        .web_session(&[1; 32], SessionUse::Person)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(user.role, Role::NetworkAdmin);
 
     // Losing the role ends the session there and then, and regaining
@@ -5561,7 +5572,10 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
     net.set_user_role(alice.id, Role::Member).await.unwrap();
     assert_eq!(store.list_web_sessions().await.unwrap(), []);
     net.set_user_role(alice.id, Role::Admin).await.unwrap();
-    assert_eq!(net.web_session(&[1; 32]).await.unwrap(), None);
+    assert_eq!(
+        net.web_session(&[1; 32], SessionUse::Person).await.unwrap(),
+        None
+    );
     assert_eq!(store.list_web_sessions().await.unwrap(), []);
 
     // Removing the user ends theirs and nobody else's.
@@ -5575,8 +5589,16 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
         .unwrap()
         .unwrap();
     assert!(net.delete_user(alice.id).await.unwrap());
-    assert_eq!(net.web_session(&[3; 32]).await.unwrap(), None);
-    assert!(net.web_session(&[4; 32]).await.unwrap().is_some());
+    assert_eq!(
+        net.web_session(&[3; 32], SessionUse::Person).await.unwrap(),
+        None
+    );
+    assert!(
+        net.web_session(&[4; 32], SessionUse::Person)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let listed = net.web_sessions().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!((listed[0].0.id, listed[0].1.id), (bobs.id, bob.id));
@@ -5584,7 +5606,10 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
     // Closed by id, once.
     assert!(net.close_web_session(bobs.id).await.unwrap());
     assert!(!net.close_web_session(bobs.id).await.unwrap());
-    assert_eq!(net.web_session(&[4; 32]).await.unwrap(), None);
+    assert_eq!(
+        net.web_session(&[4; 32], SessionUse::Person).await.unwrap(),
+        None
+    );
 }
 
 /// The clock side of a console session, on a store whose times the test
@@ -5626,10 +5651,17 @@ async fn a_console_session_runs_out_and_times_out_when_unused() {
     let net = net_with(None);
     put(1, 9 * hour, 9 * hour, hour).await;
     put(2, 11 * hour, hour / 60, Duration::ZERO).await;
-    let (unused, _) = net.web_session(&[1; 32]).await.unwrap().unwrap();
+    let (unused, _) = net
+        .web_session(&[1; 32], SessionUse::Person)
+        .await
+        .unwrap()
+        .unwrap();
     // Its use is noted, so it is no longer idle.
     assert!(unused.last_seen >= now);
-    assert_eq!(net.web_session(&[2; 32]).await.unwrap(), None);
+    assert_eq!(
+        net.web_session(&[2; 32], SessionUse::Person).await.unwrap(),
+        None
+    );
     assert_eq!(store.list_web_sessions().await.unwrap().len(), 1);
 
     // With one, a session unused for that long is over although its
@@ -5637,14 +5669,39 @@ async fn a_console_session_runs_out_and_times_out_when_unused() {
     let net = net_with(Some(2 * hour));
     put(3, 5 * hour, 3 * hour, 5 * hour).await;
     let fresh = put(4, 5 * hour, hour, 5 * hour).await;
-    assert_eq!(net.web_session(&[3; 32]).await.unwrap(), None);
-    let (used, _) = net.web_session(&[4; 32]).await.unwrap().unwrap();
+    assert_eq!(
+        net.web_session(&[3; 32], SessionUse::Person).await.unwrap(),
+        None
+    );
+    let (used, _) = net
+        .web_session(&[4; 32], SessionUse::Person)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(used.id, fresh);
     assert!(used.last_seen >= now);
 
+    // A page that refreshes itself is answered and does not put the end
+    // off.
+    let left_open = put(9, 5 * hour, hour, 5 * hour).await;
+    let before = now - hour;
+    for _ in 0..2 {
+        let (session, _) = (net.web_session(&[9; 32], SessionUse::Background).await)
+            .unwrap()
+            .unwrap();
+        assert_eq!((session.id, session.last_seen), (left_open, before));
+    }
+    put(8, 5 * hour, 2 * hour, 5 * hour).await;
+    let ended = net.web_session(&[8; 32], SessionUse::Background).await;
+    assert_eq!(ended.unwrap(), None);
+
     // Use within the last minute is not written again.
     let seen = used.last_seen;
-    let (again, _) = net.web_session(&[4; 32]).await.unwrap().unwrap();
+    let (again, _) = net
+        .web_session(&[4; 32], SessionUse::Person)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(again.last_seen, seen);
 
     // One that ended without its browser coming back is not listed as

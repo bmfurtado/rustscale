@@ -19,6 +19,17 @@ use crate::{CoreResult, Tailnet, keeps_email, within};
 /// timeout is exact to within this.
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Who a request made with a console session is from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionUse {
+    /// The person did something. The session is used, and its idle
+    /// timeout starts over.
+    Person,
+    /// The console refreshed what it shows by itself. An open page that
+    /// nobody is at must not keep its session from going idle.
+    Background,
+}
+
 /// What a login at the identity provider comes to at the console.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsoleSignIn {
@@ -145,7 +156,8 @@ impl Tailnet {
     }
 
     /// The session of the browser that holds the token `token_hash` is
-    /// the SHA-256 of, and the user it acts as, as they are now.
+    /// the SHA-256 of, and the user it acts as, as they are now. Whether
+    /// that counts as use of the session is for `by` to say.
     ///
     /// `None` when there is none, and when it has ended: by running out,
     /// by going unused for longer than the idle timeout, or because its
@@ -155,6 +167,7 @@ impl Tailnet {
     pub async fn web_session(
         &self,
         token_hash: &[u8; 32],
+        by: SessionUse,
     ) -> CoreResult<Option<(WebSession, User)>> {
         let ctx = self.ctx();
         let now = ctx.now();
@@ -169,7 +182,7 @@ impl Tailnet {
                 tracing::info!(session = session.id.0, "console session ended");
                 return Ok(None);
             };
-            if unused_for(&session, now) >= TOUCH_INTERVAL {
+            if by == SessionUse::Person && unused_for(&session, now) >= TOUCH_INTERVAL {
                 store.touch_web_session(session.id, now).await?;
                 session.last_seen = now;
             }

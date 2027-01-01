@@ -55,7 +55,7 @@ pub use ssh_check::{
     DEFAULT_CHECK_PERIOD, PendingSshCheck, SshCheckAnswer, SshCheckDecision, SshCheckRefusal,
     SshConnection,
 };
-pub use web_session::ConsoleSignIn;
+pub use web_session::{ConsoleSignIn, SessionUse};
 
 /// The plugins a running server uses, chosen from config at startup.
 #[derive(Debug, Clone)]

@@ -29,7 +29,7 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rustscale_core::{ConsoleSignIn, CoreError};
+use rustscale_core::{ConsoleSignIn, CoreError, SessionUse};
 use rustscale_plugin_api::{Identity, LoginPurpose, RegistrationId, WebSession};
 use rustscale_types::{NodeId, Role, User, UserId};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,9 @@ use crate::tailcfg::format_time;
 /// The header a request that changes something carries the anti-forgery
 /// token in.
 pub(crate) const CSRF_HEADER: &str = "x-rustscale-csrf";
+/// The header by which the console says that it reads something again by
+/// itself, with nobody asking. It can only shorten a session.
+const BACKGROUND_HEADER: &str = "x-rustscale-background";
 /// Where the console lives, and where a sign-in ends.
 const CONSOLE_PATH: &str = "/admin";
 /// How long someone has to finish signing in at the provider.
@@ -338,7 +341,12 @@ impl Session {
                 return Err(NoSession::Forged);
             }
         }
-        match state.tailnet.web_session(&token_hash(token)).await {
+        // Nothing is changed by itself: a change is a person's doing.
+        let by = match safe && headers.contains_key(BACKGROUND_HEADER) {
+            true => SessionUse::Background,
+            false => SessionUse::Person,
+        };
+        match state.tailnet.web_session(&token_hash(token), by).await {
             Ok(Some((session, user))) => Ok(Self {
                 session,
                 user,
