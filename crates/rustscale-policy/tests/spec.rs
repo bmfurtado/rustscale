@@ -220,20 +220,94 @@ fn from_env<T: std::str::FromStr>(name: &str, default: T) -> T {
     })
 }
 
-/// Captures in which routes were approved that no entry of `autoApprovers`
-/// covers, so someone approved them. A route the policy does approve has
-/// to be approved in these too.
-const APPROVED_BY_HAND: &[&str] = &[
-    "acl-self-routed-by-other-user",
-    "acl-self-routed-by-third-user",
-    "acl-self-routed-wide-route",
-    "grant-via-internet-one-family-exit",
-    "grant-via-internet-one-family-exit-untagged",
-    "grant-via-router-covered",
-    "routes-t4-admin",
-    "routes-t5-oauth-routes-scope",
-    "routes-tailnet-range-route",
+/// Routes that were approved though no entry of `autoApprovers` covers
+/// them, so someone approved them: captures, a device and its routes.
+const APPROVED_BY_HAND: &[(&[&str], &str, &[&str])] = &[
+    (
+        &["acl-self-routed-by-other-user"],
+        "kris-router",
+        &["100.64.0.19/32"],
+    ),
+    (
+        &["acl-self-routed-by-third-user"],
+        "mon-router",
+        &["100.64.0.19/32"],
+    ),
+    (
+        &["acl-self-routed-wide-route"],
+        "kris-router",
+        &["100.64.0.16/30"],
+    ),
+    (
+        &["grant-via-internet-one-family-exit"],
+        "exit-v4",
+        &["2001:4860::/32"],
+    ),
+    (
+        &["grant-via-internet-one-family-exit-untagged"],
+        "exit-v4",
+        &["0.0.0.0/0", "2001:4860::/32"],
+    ),
+    (
+        &["grant-via-router-covered"],
+        "caterpie",
+        &["100.64.0.16/30"],
+    ),
+    (
+        &["grant-via-router-covered"],
+        "kris-router",
+        &["100.64.0.1/32"],
+    ),
+    (OVERLAPPING, "ovl-r-ctrl", &["10.9.0.0/24"]),
+    (OVERLAPPING, "ovl-r-host4", &["100.64.0.11/32"]),
+    (OVERLAPPING, "ovl-r-host6", &["fd7a:115c:a1e0::b/128"]),
+    (
+        OVERLAPPING,
+        "ovl-r-mapped",
+        &[
+            "::ffff:100.64.0.11/128",
+            "::ffff:100.64.0.0/112",
+            "::ffff:10.9.0.0/120",
+        ],
+    ),
+    (
+        OVERLAPPING,
+        "ovl-r-narrow",
+        &[
+            "100.64.1.1/32",
+            "100.64.1.2/31",
+            "100.64.1.4/30",
+            "100.64.1.8/29",
+            "100.64.2.0/24",
+            "fd7a:115c:a1e0::1:1/128",
+            "fd7a:115c:a1e0::1:2/127",
+            "fd7a:115c:a1e0::2:0/120",
+        ],
+    ),
+    (
+        OVERLAPPING,
+        "ovl-r-via",
+        &[
+            "fd7a:115c:a1e0:b1a:0:7:a09:0/120",
+            "fd7a:115c:a1e0:b1a:0:7:a09:5/128",
+        ],
+    ),
+    (
+        OVERLAPPING,
+        "ovl-r-wide-in",
+        &["100.64.0.8/29", "fd7a:115c:a1e0::/48"],
+    ),
+    (OVERLAPPING, "ovl-r-wide-out", &["0.0.0.0/1", "fd00::/8"]),
+    (
+        &["routes-tailnet-range-route"],
+        "caterpie",
+        &["100.64.0.16/30", "100.64.0.19/32"],
+    ),
 ];
+
+/// Two captures of the same routers, whose routes overlap the tailnet's
+/// own ranges.
+const OVERLAPPING: &[&str] = &["routes-t4-admin", "routes-t5-oauth-routes-scope"];
 
 /// The specification describes what Tailscale does: every filter
 /// Tailscale sent lets in what the specification says and no more, every
@@ -245,6 +319,15 @@ fn the_specification_describes_tailscale() {
     let mut spec = Spec::start();
     let mut wrong = Vec::new();
     let mut left_out = BTreeSet::new();
+    let mut by_hand = BTreeSet::new();
+    for (captures, device, routes) in APPROVED_BY_HAND {
+        for capture in *captures {
+            for route in *routes {
+                let route: IpNet = route.parse().unwrap();
+                by_hand.insert(((*capture).to_owned(), (*device).to_owned(), route));
+            }
+        }
+    }
     for category in ["acl", "grant", "routes"] {
         let (mut policies, mut devices) = (0, 0);
         for capture in captures::load::<Value>(category) {
@@ -319,8 +402,13 @@ fn the_specification_describes_tailscale() {
                         continue;
                     }
                 }
-                if packet["approved"] == false && APPROVED_BY_HAND.contains(&&*capture.test_id) {
-                    continue;
+                if packet["approved"] == false {
+                    let name = name_of(&packet["device"].as_u64().unwrap());
+                    let route = packet["route"].as_str().unwrap().parse().unwrap();
+                    let entry = (capture.test_id.clone(), name.clone(), route);
+                    if by_hand.remove(&entry) {
+                        continue;
+                    }
                 }
                 wrong.push(format!("{}: {packet}", capture.test_id));
             }
@@ -332,6 +420,7 @@ fn the_specification_describes_tailscale() {
         .filter(|pair| !left_out.contains(pair))
         .collect();
     assert!(now_match.is_empty(), "no longer differ: {now_match:?}");
+    assert!(by_hand.is_empty(), "not approved by hand: {by_hand:?}");
 }
 
 /// The same for Tailscale SSH: every device was sent rules that let in

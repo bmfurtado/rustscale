@@ -71,7 +71,8 @@ def byLocalpart (t : Tailnet) (r : SshRule) (from_ : Device) (login : String) : 
         | _ => false
 
 /-- Whether the rule lets a session from the device log in as `login`.
-`0` is never let in by name: root has to be spelled out as `root`. -/
+`autogroup:nonroot` and `localpart:` never lead to `root` or `0`: each has
+to be spelled out. -/
 def allowsLogin (t : Tailnet) (r : SshRule) (from_ : Device) (login : String) : Bool :=
   r.spells login ||
   (r.logins.contains .nonroot && !rootNames.contains login) ||

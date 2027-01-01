@@ -222,6 +222,7 @@ fn ssh() -> impl Strategy<Value = Value> {
     let users = prop::collection::vec(
         one_of(&[
             "root",
+            "0",
             "ubuntu",
             "alice",
             "autogroup:nonroot",

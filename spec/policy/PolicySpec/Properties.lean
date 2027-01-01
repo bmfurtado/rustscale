@@ -207,13 +207,13 @@ theorem a_persons_device_opens_only_to_them (p : Policy) (t : Tailnet) (r : SshR
     simp at h2
     exact ⟨by rw [h2.2]; exact h2.1, h2.2⟩
 
-/-- Root has to be spelled out: neither `autogroup:nonroot` nor an
-e-mail address leads to it. -/
-theorem root_is_spelled_out (t : Tailnet) (r : SshRule) (a : Device)
-    (h : r.allowsLogin t a "root" = true) : r.spells "root" = true := by
-  have hp : isPlainName "root" = false := by simp [isPlainName, rootNames]
-  have hn : rootNames.contains "root" = true := by decide
-  simp only [SshRule.allowsLogin, SshRule.byLocalpart, hp, hn, Bool.false_or, Bool.not_true,
+/-- Root has to be spelled out, by either of its names: neither
+`autogroup:nonroot` nor an e-mail address leads to it. -/
+theorem root_is_spelled_out (t : Tailnet) (r : SshRule) (a : Device) (login : String)
+    (root : rootNames.contains login = true)
+    (h : r.allowsLogin t a login = true) : r.spells login = true := by
+  have hp : isPlainName login = false := by simp only [isPlainName, root]; simp
+  simp only [SshRule.allowsLogin, SshRule.byLocalpart, hp, root, Bool.false_or, Bool.not_true,
     Bool.and_false, Bool.or_false, Bool.or_eq_true, Bool.and_eq_true] at h
   exact h.elim id (·.1)
 
