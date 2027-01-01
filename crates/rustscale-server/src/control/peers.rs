@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
-use rustscale_core::{NetMap, key_expired};
+use rustscale_core::{NetMap, Presence, key_expired};
 use rustscale_types::{IpNet, Node, NodeId};
 
 use super::{routes_of, ts_node};
@@ -26,7 +26,7 @@ pub(crate) struct WrittenPeers(RwLock<HashMap<NodeId, Written>>);
 #[derive(Debug)]
 struct Written {
     node: Arc<Node>,
-    online: bool,
+    presence: Presence,
     expired: bool,
     routes: Vec<IpNet>,
     capabilities: BTreeMap<String, Vec<serde_json::Value>>,
@@ -36,7 +36,7 @@ struct Written {
 /// What one map says of a peer.
 struct Seen<'a> {
     node: &'a Arc<Node>,
-    online: bool,
+    presence: Presence,
     expired: bool,
     routes: &'a [IpNet],
     capabilities: Option<&'a BTreeMap<String, Vec<serde_json::Value>>>,
@@ -46,7 +46,7 @@ impl Seen<'_> {
     /// Whether `written` says all of this, as far as can be told without
     /// reading the node itself.
     fn is_around(&self, written: &Written) -> bool {
-        self.online == written.online
+        self.presence == written.presence
             && self.expired == written.expired
             && self.routes == written.routes
             && match self.capabilities {
@@ -61,14 +61,14 @@ impl Seen<'_> {
             netmap.fqdn(self.node),
             self.routes,
             self.routes,
-            Some(self.online),
+            self.presence,
             now,
         );
         let capabilities = self.capabilities.cloned().unwrap_or_default();
         peer.cap_map.clone_from(&capabilities);
         Written {
             node: Arc::clone(self.node),
-            online: self.online,
+            presence: self.presence,
             expired: self.expired,
             routes: self.routes.to_vec(),
             capabilities,
@@ -83,9 +83,9 @@ impl WrittenPeers {
         let seen: Vec<Seen<'_>> = netmap
             .peers
             .iter()
-            .map(|(node, online)| Seen {
+            .map(|(node, presence)| Seen {
                 node,
-                online: *online,
+                presence: *presence,
                 expired: key_expired(node, now),
                 routes: routes_of(netmap, node.id),
                 capabilities: netmap.peer_capabilities.get(&node.id),

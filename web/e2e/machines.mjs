@@ -52,6 +52,7 @@ const steps = {
     assert.equal(await rows.count(), 1);
     await openMachine(page, "gateway");
     await page.getByText("10.33.0.0/16").waitFor();
+    await page.locator("dt", { hasText: "Last seen" }).locator("+ dd", { hasText: "Now" }).waitFor();
     // Signing out is all there is to press.
     assert.deepEqual(await page.getByRole("button").allTextContents(), ["Sign out"]);
   },

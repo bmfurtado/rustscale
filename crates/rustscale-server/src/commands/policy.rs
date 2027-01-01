@@ -2,14 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::admin;
+use crate::config::Config;
+use crate::offline::{DatabaseInUse, stopped_tailnet};
 use anyhow::Context;
 use clap::Subcommand;
 use rustscale_core::Tailnet;
 use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
-use rustscale_server::admin;
-use rustscale_server::config::Config;
-use rustscale_server::offline::{DatabaseInUse, stopped_tailnet};
 
 use super::{Output, client};
 

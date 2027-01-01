@@ -125,6 +125,7 @@ pub(crate) fn node_columns(node: &Node) -> PluginResult<Columns> {
         ),
         ("cap_version", node.cap_version.into()),
         ("approved", node.approved.into()),
+        ("last_seen", optional_time(node.last_seen)?),
     ])
 }
 
@@ -156,6 +157,7 @@ fn node(row: &Record<'_>) -> PluginResult<Node> {
         approved_routes: get_json(row, "approved_routes")?,
         cap_version: get(row, "cap_version")?,
         approved: get(row, "approved")?,
+        last_seen: get_optional_time(row, "last_seen")?,
     })
 }
 

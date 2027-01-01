@@ -134,3 +134,47 @@ async fn a_node_whose_key_expires_while_it_is_away_is_shown_expired_to_its_peer(
         }
     }
 }
+
+/// A client keeps the time a peer was last seen when the peer comes back.
+/// Should the peer's key then expire while it is connected, it is shown
+/// offline without a time, and the one the client kept has to go.
+#[tokio::test]
+async fn a_connected_peer_that_expires_is_sent_whole() {
+    let server = server().await;
+    let opts = rustscale_auth_preauth::KeyOptions {
+        reusable: true,
+        ..Default::default()
+    };
+    let key = server.auth_key("alice", opts).await;
+    for node in 1..=2 {
+        let mut client = server.connect(node).await;
+        client
+            .register(node, &format!("node-{node}"), Some(&key))
+            .await;
+    }
+    let tailnet = &server.state.tailnet;
+    drop(tailnet.connect(NodeId(2)));
+    let mut a = server.connect(1).await;
+    let mut stream = a.map_stream(1, "").await;
+    let first = stream.raw().await.unwrap();
+    assert!(first["Peers"][0]["LastSeen"].is_string(), "{first:#}");
+    let _online = tailnet.connect(NodeId(2));
+    let online = stream.raw().await.unwrap();
+    assert_eq!(
+        online["PeersChangedPatch"],
+        json!([{"NodeID": 2, "Online": true}])
+    );
+
+    let past = SystemTime::now() - Duration::from_secs(1);
+    tailnet
+        .set_node_expiry(NodeId(2), Some(past))
+        .await
+        .unwrap();
+    let expired = stream.raw().await.unwrap();
+    assert!(expired.get("PeersChangedPatch").is_none(), "{expired:#}");
+    let peer = &expired["PeersChanged"][0];
+    assert_eq!(peer["ID"], 2, "{expired:#}");
+    assert_eq!(peer["Online"], false, "{expired:#}");
+    assert_eq!(peer["Expired"], true, "{expired:#}");
+    assert!(peer.get("LastSeen").is_none(), "{expired:#}");
+}

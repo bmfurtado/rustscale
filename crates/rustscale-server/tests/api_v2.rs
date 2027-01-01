@@ -128,7 +128,15 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     assert!(!version.is_empty(), "{device}");
     assert_eq!(named(&devices, "laptop")["user"], "alice@local");
     assert_eq!(named(&devices, "laptop")["tags"], Value::Null);
-    assert_eq!(&api.ok(&["device", &device_id]).unwrap(), device);
+    // Asked for alone it is the same, but for the time it was last seen:
+    // it is connected, so that is the time of each answer.
+    let mut alone = api.ok(&["device", &device_id]).unwrap();
+    assert!(
+        alone["lastSeen"].as_str().unwrap() >= device["lastSeen"].as_str().unwrap(),
+        "{alone}"
+    );
+    alone["lastSeen"] = device["lastSeen"].clone();
+    assert_eq!(&alone, device);
 
     // Tags: what the client holds or owns, and the device is told.
     let refused = api.call(&["set-tags", &device_id, "tag:other"]).unwrap();
@@ -553,10 +561,8 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
     let scopes = ["devices:core", "devices:routes", "dns", "policy_file"];
     let tags = ["tag:a", "tag:b", "tag:c"];
     let (id, secret) = server.create_oauth_client(&scopes, &tags).unwrap();
-    let devices = ApiClient::new(server.port(), &id, &secret)
-        .unwrap()
-        .ok(&["devices"])
-        .unwrap();
+    let api = ApiClient::new(server.port(), &id, &secret).unwrap();
+    let devices = api.ok(&["devices"]).unwrap();
     let name = named(&devices, "managed")["name"].as_str().unwrap();
     let token = server.api_token(&id, &secret).unwrap();
     provider_acceptance_tests(
@@ -568,7 +574,6 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
             "TestAccACL_resetOnDestroy",
             "TestAccTailscaleACL",
             "TestAccTailscaleACL_UpgradeToPluginFramework",
-            "TestAccTailscaleDevices",
             "TestAccTailscaleDeviceAuthorization",
             "TestAccTailscaleDeviceAuthorization_UsesNodeID",
             "TestAccTailscaleDeviceKey",
@@ -607,6 +612,16 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
         json!(["tag:a", "tag:b"]),
         "{status:#}"
     );
+
+    // This one compares two answers in full. A connected device is last
+    // seen at the time of each answer, so they agree once it is gone.
+    drop(device);
+    server.wait_until("the device is offline", Duration::from_secs(90), || {
+        let devices = api.ok(&["devices"]).unwrap();
+        named(&devices, "managed")["connectedToControl"] == false
+    });
+    provider_acceptance_tests(server.port(), &token, name, &["TestAccTailscaleDevices"])
+        .unwrap_or_else(|e| panic!("{e:#}\nServer log:\n{}", server.logs()));
 }
 
 /// DNS settings the configuration file leaves open are set through the

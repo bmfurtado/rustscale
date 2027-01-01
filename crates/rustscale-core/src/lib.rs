@@ -47,7 +47,7 @@ pub use c2n::{
 };
 pub use certificates::{ACME_CHALLENGE_PREFIX, CertificateSettings, ChallengeError};
 pub use client_versions::NewestClients;
-pub use connections::Connection;
+pub use connections::{Connection, Presence};
 pub use dns::{DOMAIN_RULES, DnsConfig, DnsRecord, DnsSettings, is_domain};
 use ephemeral::Inactive;
 pub use ipalloc::IpAllocation;
@@ -316,8 +316,9 @@ struct Inner {
     changes: watch::Sender<u64>,
     /// How many operations have started; numbers their contexts.
     requests: AtomicU64,
-    /// Open map streams per node.
-    connections: Mutex<HashMap<NodeId, usize>>,
+    /// The nodes with a map stream open, and those that had one since the
+    /// server started.
+    connections: Mutex<HashMap<NodeId, connections::Streams>>,
     /// The open map streams, to send a node a request; see [`ping`].
     pings: ping::Streams,
     /// Requests to clients that wait for an answer; see [`c2n`].

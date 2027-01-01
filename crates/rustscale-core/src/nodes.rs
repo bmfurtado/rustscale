@@ -311,6 +311,13 @@ impl Tailnet {
     pub async fn delete_node(&self, node: NodeId) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            // Once the node is gone, nothing says any more that its user
+            // was here until now.
+            if self.is_online(node)
+                && let Some(user) = tx.get_node(node).await?.and_then(|n| n.person())
+            {
+                tx.mark_seen(&[], &[user], SystemTime::now()).await?;
+            }
             Ok(tx.delete_node(node).await?.then_some(tx))
         })
         .await?;

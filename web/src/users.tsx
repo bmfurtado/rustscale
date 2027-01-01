@@ -5,6 +5,7 @@ import type { Role, SessionUser } from "./api";
 import { Dialog } from "./dialog";
 import { ROLES } from "./roles";
 import { useLoaded, useServer } from "./server";
+import { Time } from "./time";
 
 export const USERS_PATH = "/api/v2/tailnet/-/users";
 
@@ -17,6 +18,8 @@ export interface User {
   created?: string;
   deviceCount: number;
   currentlyConnected: boolean;
+  /** Left out for a user who never was here. */
+  lastSeen?: string;
 }
 
 export function Users({ user: me }: { user: SessionUser }) {
@@ -71,6 +74,7 @@ export function Users({ user: me }: { user: SessionUser }) {
                   <th scope="col">Role</th>
                   <th scope="col">Machines</th>
                   <th scope="col">Joined</th>
+                  <th scope="col">Last seen</th>
                   <th scope="col">
                     <span className="hidden">Actions</span>
                   </th>
@@ -85,15 +89,17 @@ export function Users({ user: me }: { user: SessionUser }) {
                       <p className="quiet">{user.loginName}</p>
                     </td>
                     <td>{ROLES[user.role].name}</td>
+                    <td>{user.deviceCount}</td>
+                    <td>{user.created ? new Date(user.created).toLocaleDateString() : "Unknown"}</td>
                     <td>
-                      {user.deviceCount}
-                      {user.deviceCount > 0 && (
-                        <p className={user.currentlyConnected ? "state on" : "state"}>
-                          {user.currentlyConnected ? "Connected" : "Offline"}
-                        </p>
+                      {user.currentlyConnected ? (
+                        <span className="state on">Connected</span>
+                      ) : user.lastSeen ? (
+                        <Time at={user.lastSeen} />
+                      ) : (
+                        "Never"
                       )}
                     </td>
-                    <td>{user.created ? new Date(user.created).toLocaleDateString() : "Unknown"}</td>
                     <td>
                       {changeable(user) && (
                         <button type="button" onClick={() => setChanging(user)}>

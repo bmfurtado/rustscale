@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use rustscale_core::CoreError;
-use rustscale_plugin_api::{PluginError, Store, WebSession};
+use rustscale_plugin_api::{PluginError, Store};
 use rustscale_types::{Node, Role, UnknownRole, UserId};
 use serde::{Deserialize, Serialize};
 
@@ -33,9 +33,12 @@ pub(super) struct User {
     #[serde(rename = "type")]
     kind: &'static str,
     role: String,
-    /// Only given when it is known: see [`Everyone::view`].
+    /// Left out, with `last_seen`, for a user who was never here: one an
+    /// administrator created and who has no device that connected yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen: Option<String>,
     device_count: usize,
     currently_connected: bool,
 }
@@ -49,7 +52,6 @@ pub(super) struct Users {
 struct Everyone {
     users: Vec<rustscale_types::User>,
     nodes: Vec<Node>,
-    sessions: Vec<WebSession>,
 }
 
 impl Everyone {
@@ -57,19 +59,15 @@ impl Everyone {
         Ok(Self {
             users: store.list_users().await?,
             nodes: store.list_nodes().await?,
-            sessions: store.list_web_sessions().await?,
         })
     }
 
     fn view(&self, state: &AppState, user: &rustscale_types::User, now: SystemTime) -> User {
-        let devices = || self.nodes.iter().filter(|node| node.user == Some(user.id));
-        let connected = devices().any(|node| state.tailnet.is_online(node.id));
-        let in_console = self.sessions.iter().any(|session| {
-            session.user == user.id
-                && now
-                    .duration_since(session.last_seen)
-                    .is_ok_and(|ago| ago <= ACTIVE)
-        });
+        let devices = || (self.nodes.iter()).filter(|node| node.person() == Some(user.id));
+        let presences = || devices().map(|node| state.tailnet.presence(node));
+        let last_seen = presences()
+            .map(|presence| presence.seen_by(now))
+            .fold(user.last_seen, Option::max);
         User {
             id: user.id.0.to_string(),
             display_name: user.display_name.as_ref().unwrap_or(&user.name).clone(),
@@ -79,11 +77,13 @@ impl Everyone {
             created: user.created_at.map(format_time),
             kind: "member",
             role: user.role.to_string(),
-            // TODO(#163): without the time a device was last connected
-            // nobody can be called idle, nor `lastSeen` be told.
-            status: (connected || in_console).then_some("active"),
+            status: last_seen.map(|at| match now.duration_since(at) {
+                Ok(ago) if ago > ACTIVE => "idle",
+                _ => "active",
+            }),
+            last_seen: last_seen.map(format_time),
             device_count: devices().count(),
-            currently_connected: connected,
+            currently_connected: presences().any(|presence| presence.online),
         }
     }
 }

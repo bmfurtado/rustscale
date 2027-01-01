@@ -42,7 +42,9 @@ pub(crate) struct PolicyAnswer {
     version: Option<u64>,
     pub(crate) policy: Arc<dyn TailnetPolicy>,
     /// The snapshot's nodes, in its order, as they and their peers are
-    /// told of them. Every netmap with a node in it holds this one.
+    /// told of them. Every netmap with a node in it holds this one. None
+    /// says when it was last seen, which changes without the generation
+    /// moving: that is asked with [`Tailnet::presence`].
     pub(crate) told: Arc<[Arc<Node>]>,
 }
 
@@ -79,6 +81,7 @@ impl Tailnet {
         // generation, the nodes and the users are of one moment.
         let tx = store.begin().await?;
         let mut nodes = tx.list_nodes().await?;
+        self.forget_deleted(&nodes);
         // An approved route that is never served (see `routes::is_served`)
         // is no route of the node's to anything built from the snapshot:
         // the policy engine must not count it either, or the node would
@@ -152,6 +155,7 @@ impl Tailnet {
             if ipv4_switched_off(&node, policy.attributes(node.id)) {
                 node.ipv4 = None;
             }
+            node.last_seen = None;
             Arc::new(node)
         });
         let answer = PolicyAnswer {

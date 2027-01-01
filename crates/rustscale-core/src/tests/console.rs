@@ -33,10 +33,17 @@ async fn a_console_sign_in_admits_administrators_and_leaves_no_trace_of_stranger
             panic!("an IT admin opens the console");
         };
         assert_eq!(alice.role, Role::ItAdmin);
+        // It is noted that she was here.
+        let stored = store.get_user(alice.id).await.unwrap().unwrap();
+        assert!(stored.last_seen.is_some());
         assert_eq!(
             store.list_users().await.unwrap(),
-            std::slice::from_ref(&alice)
+            [User {
+                last_seen: stored.last_seen,
+                ..alice.clone()
+            }]
         );
+        let alice = stored;
 
         // No word on the role: the stored one decides.
         assert_eq!(
@@ -135,7 +142,10 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(found, (session.clone(), user));
+    assert_eq!(found.0, session);
+    // Opening it noted that she was here.
+    let last_seen = Some(session.created_at);
+    assert_eq!(found.1, User { last_seen, ..user });
 
     // The role is the user's of the moment.
     net.set_user_role(alice.id, Role::NetworkAdmin)
@@ -262,6 +272,16 @@ async fn a_console_session_runs_out_and_times_out_when_unused() {
         .unwrap();
     assert_eq!(used.id, fresh);
     assert!(used.last_seen >= now);
+    // Use is also noted on the user, whom signing out leaves as seen.
+    assert!(net.close_web_session(fresh).await.unwrap());
+    let bob = store.get_user(bob.id).await.unwrap().unwrap();
+    assert_eq!(bob.last_seen, Some(used.last_seen));
+    let fresh = put(4, 5 * hour, Duration::ZERO, 5 * hour).await;
+    let used = WebSession {
+        id: fresh,
+        last_seen: now,
+        ..used
+    };
 
     // A page that refreshes itself is answered and does not put the end
     // off.

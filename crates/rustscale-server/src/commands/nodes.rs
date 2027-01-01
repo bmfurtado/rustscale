@@ -1,7 +1,7 @@
 //! Nodes: what they are called, who they belong to, what they may do.
 
+use crate::admin;
 use clap::Subcommand;
-use rustscale_server::admin;
 
 use super::{Output, owner, print_table, query_value, yes_no};
 
@@ -317,6 +317,11 @@ pub(crate) async fn run(
                             },
                             n.ipv6.unwrap_or_default(),
                             yes_no(n.online),
+                            match n.last_seen {
+                                _ if n.online => "now".into(),
+                                Some(at) => at,
+                                None => "never".into(),
+                            },
                             yes_no(n.approved),
                             yes_no(n.ephemeral),
                             match n.key_expiry {
@@ -346,6 +351,7 @@ pub(crate) async fn run(
                         "IPV4",
                         "IPV6",
                         "ONLINE",
+                        "LAST SEEN",
                         "APPROVED",
                         "EPHEMERAL",
                         "EXPIRES",
