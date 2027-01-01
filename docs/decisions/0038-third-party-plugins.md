@@ -1,0 +1,64 @@
+# 0038: Plugins from others are compiled in
+
+Status: accepted. The maintainer chose this on 2027-01-01. It settles what
+[0002](0002-plugin-traits.md) left open.
+
+## The problem
+
+Anyone could write a crate that implements a plugin trait, but there was
+no way to get it into a running server short of changing rustscale's own
+code.
+
+## Decision
+
+- **People build their own rustscale with the plugins they want**, as with
+  Caddy. `rustscale_server::App` is the whole program; a `main` of a few
+  lines adds plugins to it. rustscale's own binary is the same `App` with
+  none, so this way in is used by every test that runs the binary.
+- **A plugin is a name and a function from settings to what it adds**: the
+  `Plugin` trait and the `Extension` enum in `rustscale-plugin-api`. It may
+  add several things, such as a login and the relays that go with it.
+- **Settings are in `[plugins.NAME]`.** The server hands them over unread,
+  and the plugin parses them into a type of its own. A plugin without a
+  section is off. A section without its plugin stops the start: a server
+  that ran on without its login or its relays would be worse.
+- **Building a plugin is synchronous and has no effects**, so that
+  `configtest` can do it and check everything `serve` would. What needs
+  another service is done on first use.
+- **First come the four kinds that add to a server**: browser logins,
+  credentials for devices, relays and DNS providers. Our own pre-auth keys
+  are judged before a plugin is asked, so a plugin does not see them.
+  Databases can follow in the same way. The policy engine stays ours: the
+  policy commands, the API and the console expect Tailscale's format.
+
+## Alternatives
+
+- **A separate process speaking gRPC**, as HashiCorp's tools have. A plugin
+  could be in any language, would not need a rebuild, and would be kept
+  from the server's keys. It needs a second interface that has to stay
+  stable, and processes to start and watch. Today it would carry little:
+  a credential is judged inside a database transaction, which must not
+  wait for another process ([0007](0007-transactions.md)), and a login
+  system in another language is reached through OpenID Connect.
+- **WebAssembly.** Since WASI 0.3 (June 2026) a component can wait for the
+  network, and Rust can build one on its stable releases. It too needs a
+  second, stable interface, and a runtime to keep patched.
+- **Shared libraries** stay ruled out: Rust has no stable ABI.
+
+Tailscale's own service gives no guidance: nobody runs code in it. It is
+extended from outside, through its API and login providers, and so is
+rustscale.
+
+A process or WebAssembly loader can come later without undoing this: it
+would be one more implementation of the same traits. The time to look again
+is when someone has a plugin that cannot be written in Rust, or that has to
+be added without a rebuild.
+
+## What it costs
+
+- Every new plugin or version of rustscale takes a build, and the image and
+  packages we publish hold only our own plugins.
+- A plugin is trusted with everything the server has.
+- Until 1.0 there is no promise that the traits stay as they are. A change
+  shows when a plugin is compiled, not in a running server.
+- `rustscale-server` is now a library others build on, if only its `App`.

@@ -11,6 +11,10 @@ pub trait DerpSource: Send + Sync + std::fmt::Debug {
     /// The regions the source has now, each with an id of its own that is
     /// not 0. The names of a region's nodes differ too, and each node has
     /// a host name.
+    ///
+    /// Asked for with every update of the nodes' network maps, which waits
+    /// for the answer and fails with it. So a source that asks another
+    /// service answers with what it last heard.
     async fn derp_map(&self, ctx: &Ctx) -> PluginResult<DerpMap>;
 }
 

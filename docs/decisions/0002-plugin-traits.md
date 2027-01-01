@@ -24,23 +24,9 @@ startup. A trait is added together with what calls it, not before
   is `Denied`; one that carries none waits for a browser login
   ([0005](0005-oidc-login.md)). An empty chain admits nobody.
 
-## Open: third-party plugins
+## Third-party plugins
 
-A crate in another repository can already implement these traits; the
-question is how it gets into a running server. Options:
-
-1. **Compile-time:** the user builds their own binary with a builder API
-   (`rustscale_server::Builder::new().auth(MyAuth)`). Simple, fast,
-   no ABI issues; requires a rebuild.
-2. **Out-of-process:** plugin is a separate process speaking gRPC over a
-   socket, like Terraform providers. Any language, crash-isolated; slower
-   and needs a wire-stable API.
-3. **WASM:** sandboxed, language-agnostic; async and networking support is
-   still maturing.
-
-Native `.so`/`.dylib` loading is ruled out: Rust has no stable ABI, so a
-plugin built with a different compiler version breaks.
-
-Recommendation: the compile-time builder first, then out-of-process gRPC
-for auth and exit-node providers. Not decided ([#9](https://github.com/bmfurtado/rustscale/issues/9)); no
-loading mechanism is built until it is.
+A crate in another repository can implement these traits. It gets into a
+server by being compiled in: people build their own rustscale with the
+plugins they want. [0038](0038-third-party-plugins.md) has the reasons and
+what else was considered.
