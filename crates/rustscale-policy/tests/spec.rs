@@ -166,7 +166,14 @@ fn wire(rule: &FilterRule) -> Value {
             json!({"IP": dst.ip, "Ports": {"First": dst.ports.first, "Last": dst.ports.last}})
         })
         .collect();
-    json!({"SrcIPs": rule.src_ips, "DstPorts": ports, "IPProto": rule.ip_proto})
+    let caps: Vec<Value> = rule
+        .cap_grant
+        .iter()
+        .map(|grant| json!({"Dsts": grant.dsts, "CapMap": grant.cap_map}))
+        .collect();
+    json!({
+        "SrcIPs": rule.src_ips, "DstPorts": ports, "IPProto": rule.ip_proto, "CapGrant": caps,
+    })
 }
 
 /// An SSH rule as clients are sent it, as far as it decides who gets in.

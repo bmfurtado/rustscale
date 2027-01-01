@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import PolicySpec.Filter
 import PolicySpec.Ssh
+import PolicySpec.Capabilities
 
 /-! Reads policies, tailnets and filters from JSON. A policy comes as the
 text an administrator wrote, without comments, and is one that was
@@ -155,6 +156,12 @@ def acl (j : Json) : Result (List Rule) := do
       sources, destination := ← selector name
       services := ← ports proto (parts.getLastD ""), via := [] }
 
+/-- Capabilities by name, each with a list of values or null. -/
+def capabilities (j : Json) : Result (List Capability) := do
+  (← j.getObj?).toList.mapM fun (name, values) => do
+    let values ← if values == .null then pure #[] else values.getArr?
+    return ⟨name, values.toList.map (·.compress)⟩
+
 def grant (j : Json) : Result (List Rule) := do
   let o ← fields j
   let sources ← (← texts o ["src"]).mapM selector
@@ -164,13 +171,11 @@ def grant (j : Json) : Result (List Rule) := do
     | [proto, n] => do ports (← protocol proto) n
     | _ => .error s!"cannot read {ip}"
   let via ← texts o ["via"]
-  let capable := match o.lookup "app" with
-    | none | some .null => false
-    | some caps => caps.getObj?.toOption.any (!·.isEmpty)
-  let paired := ["tailscale.com/cap/drive", "tailscale.com/cap/relay"].any fun name =>
-    ((o.lookup "app").bind fun caps => (caps.getObjVal? name).toOption).isSome
+  let capabilities ← match o.lookup "app" with
+    | none | some .null => pure []
+    | some app => capabilities app
   (← texts o ["dst"]).mapM fun dst => return {
-    sources, destination := ← selector dst, services := services.flatten, via, capable, paired }
+    sources, destination := ← selector dst, services := services.flatten, via, capabilities }
 
 def policy (j : Json) : Result Policy := do
   let o ← fields j
@@ -256,6 +261,19 @@ def filterRule (j : Json) : Result FilterRule := do
       return (← entry (← d.getObjValAs? String "IP"),
         ← ports.getObjValAs? Nat "First", ← ports.getObjValAs? Nat "Last")
     protocols := ← (← list "IPProto").mapM (·.getNat?) }
+
+/-- The same rule as far as it grants capabilities. -/
+def sentGrants (j : Json) : Result SentGrants := do
+  let list (j : Json) (name : String) : Result (List Json) :=
+    match j.getObjVal? name with
+    | .error _ | .ok .null => .ok []
+    | .ok v => return (← v.getArr?).toList
+  let entries (j : Json) (name : String) : Result (List Entry) := do
+    (← list j name).mapM fun s => do entry (← s.getStr?)
+  return {
+    sources := ← entries j "SrcIPs"
+    grants := ← (← list j "CapGrant").mapM fun g => do
+      return (← entries g "Dsts", ← capabilities (← g.getObjVal? "CapMap")) }
 
 /-- An SSH rule as it is sent to clients. One that does not accept asks
 the server first, which is a check. -/

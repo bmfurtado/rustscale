@@ -22,7 +22,13 @@ def judge (line : String) : Except String Json := do
   for d in devices do
     -- A device whose filter is not given is not judged.
     let .ok filter := (j.getObjVal? "filters").bind (·.getObjVal? (toString d.id)) | continue
-    let filter ← (← filter.getArr?).toList.mapM Read.filterRule
+    let sent := (← filter.getArr?).toList
+    if let some (src, dst, h) := capabilityDisagreement p t d (← sent.mapM Read.sentGrants) then
+      wrong := wrong.push <| Json.mkObj [
+        ("device", d.id), ("src", showAddr src), ("dst", showAddr dst),
+        ("capability", h.name), ("value", h.value.elim .null .str),
+        ("held", (held p t src dst).contains h)]
+    let filter ← sent.mapM Read.filterRule
     if let some k := disagreement p t d filter then
       wrong := wrong.push <| Json.mkObj [
         ("device", d.id), ("src", showAddr k.src), ("dst", showAddr k.dst),
