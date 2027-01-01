@@ -131,6 +131,8 @@ fn claimed_issuer<'a>(config: &'a Config, provider: &dyn InteractiveAuth) -> Opt
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use rustscale_core::{RegisterInput, RegisterOutcome};
     use rustscale_noise::ControlKey;
     use rustscale_plugin_api::types::{MachineKey, NodeKey};
@@ -204,16 +206,43 @@ mod tests {
         }
     }
 
+    /// A DNS zone in memory.
+    #[derive(Debug, Default)]
+    struct Zone(Mutex<Vec<TxtRecord>>);
+
     #[async_trait]
-    impl DnsProvider for Provider {
+    impl DnsProvider for Zone {
         fn name(&self) -> &'static str {
-            self.0
+            "zone"
         }
-        async fn add_txt(&self, _: &Ctx, _: &TxtRecord) -> PluginResult<()> {
-            unreachable!("no test writes records")
+        async fn add_txt(&self, _: &Ctx, record: &TxtRecord) -> PluginResult<()> {
+            self.0.lock().unwrap().push(record.clone());
+            Ok(())
         }
-        async fn remove_txt(&self, _: &Ctx, _: &TxtRecord) -> PluginResult<()> {
-            unreachable!("no test writes records")
+        async fn remove_txt(&self, _: &Ctx, record: &TxtRecord) -> PluginResult<()> {
+            self.0.lock().unwrap().retain(|held| held != record);
+            Ok(())
+        }
+    }
+
+    /// A public DNS with nothing at any name, which shows what is written
+    /// at once.
+    #[cfg(feature = "certificates")]
+    #[derive(Debug)]
+    struct Empty;
+
+    #[cfg(feature = "certificates")]
+    #[async_trait]
+    impl rustscale_plugin_api::DnsPropagation for Empty {
+        async fn wait_for_txt(&self, _: &Ctx, _: &str, _: &str) -> PluginResult<()> {
+            Ok(())
+        }
+        async fn records_at(
+            &self,
+            _: &Ctx,
+            _: &str,
+        ) -> PluginResult<Vec<rustscale_plugin_api::PublicRecord>> {
+            Ok(Vec::new())
         }
     }
 
@@ -258,8 +287,21 @@ mod tests {
         }
     }
 
+    /// A device that joins with the credential `key`.
+    fn device(machine: u8, key: &str) -> RegisterInput {
+        RegisterInput {
+            machine_key: MachineKey::from_bytes([machine; 32]),
+            node_key: NodeKey::from_bytes([machine; 32]),
+            hostname: "printer".into(),
+            hostinfo: None,
+            auth_key: Some(key.into()),
+            expiry: None,
+            followup: None,
+        }
+    }
+
     fn dns() -> Extension {
-        Extension::Dns(Arc::new(Provider("dns")))
+        Extension::Dns(Arc::<Zone>::default())
     }
 
     fn config(extra: &str) -> Config {
@@ -347,15 +389,7 @@ mod tests {
         assert_eq!(site.nodes().await, 1);
 
         let join = async |machine: u8, key: &str| {
-            let input = RegisterInput {
-                machine_key: MachineKey::from_bytes([machine; 32]),
-                node_key: NodeKey::from_bytes([machine; 32]),
-                hostname: "printer".into(),
-                hostinfo: None,
-                auth_key: Some(key.into()),
-                expiry: None,
-                followup: None,
-            };
+            let input = device(machine, key);
             site.state.tailnet.register(input).await.unwrap()
         };
         match join(2, "badge").await {
@@ -375,12 +409,39 @@ mod tests {
     #[cfg(feature = "certificates")]
     #[tokio::test]
     async fn a_plugin_can_write_the_dns_records_of_certificates() {
-        let plugins = [fake("dns", vec![dns()]), fake("other", vec![dns()])];
+        let zone = Arc::new(Zone::default());
+        let adds = vec![
+            Extension::Dns(zone.clone()),
+            Extension::Registration(Arc::new(Badges)),
+        ];
+        let plugins = [fake("dns", adds), fake("other", vec![dns()])];
         let on = config(&format!("{CERTIFICATES}[plugins.dns]"));
         check_config(&on, &plugins).unwrap();
         let tailnet = start(&on, &plugins).await.unwrap().tailnet;
-        assert_eq!(tailnet.plugins().dns.as_ref().unwrap().name(), "dns");
         assert!(tailnet.plugins().dns_propagation.is_some());
+
+        // The same server, but for the look at the real DNS.
+        let mut with_empty_dns = tailnet.plugins().clone();
+        with_empty_dns.dns_propagation = Some(Arc::new(Empty));
+        let tailnet =
+            rustscale_core::Tailnet::with_config(with_empty_dns, tailnet.config().clone());
+        let profile = Default::default();
+        tailnet.create_user("alice", profile).await.unwrap();
+        let outcome = tailnet.register(device(1, "badge")).await.unwrap();
+        assert!(matches!(outcome, RegisterOutcome::Authorized { .. }));
+        let name = "_acme-challenge.printer.ts.example.com";
+        let device = device(1, "badge");
+        let value = "a".repeat(43);
+        tailnet
+            .publish_challenge(&device.machine_key, &device.node_key, name, "TXT", &value)
+            .await
+            .unwrap();
+        let written = zone.0.lock().unwrap().clone();
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0].name, name);
+        assert_eq!(written[0].zone, "ts.example.com");
+        tailnet.close_challenges().await;
+        assert!(zone.0.lock().unwrap().is_empty());
 
         let own = "[dns.certificates.provider]\nname = \"rfc2136\"\nserver = \"192.0.2.1\"\n\
                    key_name = \"k\"\nkey_path = \"/none\"\n";

@@ -71,10 +71,34 @@ impl Settings {
     /// The settings as a type of the plugin's. Put
     /// `#[serde(deny_unknown_fields)]` on it, so that a misspelt setting
     /// is an error and not ignored.
+    ///
+    /// An error names the setting and what was expected, and leaves out
+    /// the value, which may be a secret. An error that the type makes
+    /// itself, with serde's `Error::custom`, is passed on as it is.
     pub fn parse<T: DeserializeOwned>(&self) -> PluginResult<T> {
-        T::deserialize(serde_json::Value::Object(self.0.clone()))
-            .map_err(|e| PluginError::Invalid(e.to_string()))
+        let settings = serde_json::Value::Object(self.0.clone());
+        serde_path_to_error::deserialize(settings).map_err(|e| {
+            let what = without_value(&e.inner().to_string());
+            PluginError::Invalid(match e.path().iter().next() {
+                Some(_) => format!("{}: {what}", e.path()),
+                None => what,
+            })
+        })
     }
+}
+
+/// One of serde's messages without the value it quotes.
+fn without_value(message: &str) -> String {
+    for kind in ["invalid type", "invalid value", "unknown variant"] {
+        if message.starts_with(&format!("{kind}: ")) || message.starts_with(&format!("{kind} `")) {
+            // What was expected comes last, whatever the value holds.
+            return match message.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("{kind}, expected {expected}"),
+                None => kind.to_owned(),
+            };
+        }
+    }
+    message.to_owned()
 }
 
 /// Shows no settings: some may be secrets.
@@ -124,5 +148,42 @@ mod tests {
     fn settings_are_not_shown_in_logs() {
         let shown = format!("{:?}", settings(serde_json::json!({"password": "hunter2"})));
         assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    #[test]
+    fn a_wrong_setting_is_named_and_its_value_is_not_shown() {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Mode {
+            Fast,
+        }
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct Nested {
+            mine: Option<Mine>,
+            mode: Option<Mode>,
+        }
+        for (wrong, message) in [
+            (
+                serde_json::json!({"mine": {"server": 123456}}),
+                "mine.server: invalid type, expected a string",
+            ),
+            (
+                serde_json::json!({"mine": {"server": "a", "port": "x, expected 123456"}}),
+                "mine.port: invalid type, expected u16",
+            ),
+            (
+                serde_json::json!({"mine": {"server": "a", "port": 123456}}),
+                "mine.port: invalid value, expected u16",
+            ),
+            (
+                serde_json::json!({"mode": "123456"}),
+                "mode: unknown variant, expected `fast`",
+            ),
+        ] {
+            let error = settings(wrong).parse::<Nested>().unwrap_err().to_string();
+            assert!(error.ends_with(message), "{error}");
+            assert!(!error.contains("123456"), "{error}");
+        }
     }
 }
