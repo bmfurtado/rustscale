@@ -983,6 +983,24 @@ mod tests {
         }
     }
 
+    /// A name whose challenge would not fit in DNS cannot be proven.
+    #[tokio::test]
+    async fn a_node_whose_challenge_would_be_too_long_gets_no_certificate() {
+        let base = ["b".repeat(60), "c".repeat(60), "d".repeat(60)].join(".");
+        let config = CoreConfig {
+            base_domain: base.clone(),
+            ..config()
+        };
+        let Setup { net, .. } = setup_with(config, Some(Slow(Some(Duration::ZERO)))).await;
+        let longest = MAX_NAME - ACME_CHALLENGE_PREFIX.len() - 1 - base.len();
+        for (n, length, offered) in [(1, longest, 1), (2, longest + 1, 0)] {
+            let node = join(&net, n, &"a".repeat(length)).await;
+            assert_eq!(node.given_name.len(), length);
+            let map = net.netmap(node.id).await.unwrap().unwrap();
+            assert_eq!(map.dns.cert_domains.len(), offered, "{length}");
+        }
+    }
+
     #[tokio::test]
     async fn a_node_can_publish_only_the_challenge_of_its_own_name() {
         let Setup { net, zone } = setup().await;
@@ -990,8 +1008,10 @@ mod tests {
         join(&net, 2, "phone").await;
         let own = challenge("laptop");
 
-        publish(&net, 1, &own, &value('a')).await.unwrap();
-        assert_eq!(zone.values_at(&own), [value('a')]);
+        // All the characters of URL-safe base64.
+        let first = format!("{}aZ09_-", "a".repeat(37));
+        publish(&net, 1, &own, &first).await.unwrap();
+        assert_eq!(zone.values_at(&own), [first]);
         let published = zone.records.lock().unwrap()[0].clone();
         assert_eq!(published.zone, ZONE);
         assert_eq!(published.ttl, Duration::from_secs(60));

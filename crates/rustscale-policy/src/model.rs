@@ -1975,6 +1975,28 @@ mod tests {
     }
 
     #[test]
+    fn a_host_name_that_could_be_read_as_something_else_is_refused() {
+        for name in ["", "db:22", "alice@"] {
+            let err = Policy::parse(&format!(r#"{{"hosts": {{"{name}": "10.0.0.1"}}}}"#));
+            assert_eq!(
+                err.unwrap_err().to_string(),
+                format!("invalid host name {name:?}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_destination_needs_both_an_alias_and_ports() {
+        for dst in [":22", "*:"] {
+            let acl = format!(r#"{{"action": "accept", "src": ["*"], "dst": ["{dst}"]}}"#);
+            assert_eq!(
+                rejected(&acl),
+                format!("dst={dst:?}: must be written as alias:ports")
+            );
+        }
+    }
+
+    #[test]
     fn a_grant_has_network_access_capabilities_or_both() {
         let parsed = grants(
             r#"{"src": ["group:dev", "user:*@example.com"], "dst": ["10.0.0.0/8", "lan"],

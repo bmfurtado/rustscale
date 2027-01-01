@@ -126,6 +126,8 @@ mod tests {
             ("1.090.4", "1.90.4", Ordering::Equal),
             ("1.90.4", "1.90.4-pre", Ordering::Less),
             ("1.90.99999999999999999999999", "1.90.4", Ordering::Greater),
+            ("", "1.90.4", Ordering::Less),
+            ("1.90.4", "1.90.x", Ordering::Less),
         ] {
             assert_eq!(compare(a, b), order, "{a} against {b}");
             assert_eq!(compare(b, a), order.reverse(), "{b} against {a}");

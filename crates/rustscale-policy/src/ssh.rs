@@ -1188,6 +1188,10 @@ mod go_duration {
                 ("1.5ms", "1.5ms"),
                 ("2us", "2µs"),
                 ("7ns", "7ns"),
+                ("1us", "1µs"),
+                ("1ms", "1ms"),
+                ("1s", "1s"),
+                ("9223372036854775807ns", "2562047h47m16.854775807s"),
                 (".5h", "30m0s"),
                 ("+2h", "2h0m0s"),
             ] {
@@ -1210,6 +1214,10 @@ mod go_duration {
                     "time: invalid duration \"99999999999999999999h\"",
                 ),
                 ("3000000h", "time: invalid duration \"3000000h\""),
+                (
+                    "9223372036854775808ns",
+                    "time: invalid duration \"9223372036854775808ns\"",
+                ),
             ] {
                 assert_eq!(parse(text).unwrap_err(), message, "{text}");
             }

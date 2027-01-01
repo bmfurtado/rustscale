@@ -270,9 +270,12 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         assert_eq!(c.given_name, "laptop");
         let d = authorized(net.register(named(4, "db")).await.unwrap());
         assert_eq!(d.given_name, "db-1");
+        // That is not a name an administrator chose, so there is nothing
+        // to hand back: it stays, also once `db` is free.
         // A chosen name that looks like one made from the hostname is
         // kept all the same.
         net.rename_node(a.id, Some("tablet-2")).await.unwrap();
+        assert_eq!(net.rename_node(d.id, None).await.unwrap(), Some(d));
         let hostinfo = serde_json::json!({"Hostname": "slate"});
         net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo), 0)
             .await
