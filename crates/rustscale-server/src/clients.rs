@@ -85,8 +85,13 @@ impl Proxies {
             // Read one by one: a client may have sent bytes that are not
             // text, and must not keep what follows them from being read.
             for address in value.as_bytes().rsplit(|byte| *byte == b',') {
-                let text = std::str::from_utf8(address).ok()?;
-                let address = parse_address(text.trim())?.to_canonical();
+                let text = std::str::from_utf8(address).ok();
+                let Some(address) = text.and_then(|text| parse_address(text.trim())) else {
+                    // Past a proxy's address this may be the claim of a
+                    // client that has an address among the proxies' own.
+                    return client;
+                };
+                let address = address.to_canonical();
                 client = Some(address);
                 if !self.trusts(address) {
                     return client;
@@ -293,6 +298,8 @@ mod tests {
         assert_eq!(found, source("192.0.2.7"));
         // A client in the proxies' own network.
         assert_eq!(from("10.0.0.1", &["10.0.0.9"]), source("10.0.0.9"));
+        let claim = &["not an address, 10.0.0.9"];
+        assert_eq!(from("10.0.0.1", claim), source("10.0.0.9"));
         // A proxy that does not say leaves it open.
         assert_eq!(from("10.0.0.1", &[]), None);
         assert_eq!(from("10.0.0.1", &["192.0.2.7, unknown"]), None);

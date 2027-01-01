@@ -279,7 +279,8 @@ trusted_proxies = ["127.0.0.1", "::1"]
 
 To rustscale every client behind a proxy has the proxy's address, and the
 proxy names the real one in `X-Forwarded-For`. Anyone can send that
-header, so rustscale reads it only from the addresses listed here. It
+header, so rustscale reads it only from the addresses listed here. List
+the proxies alone: a client at a listed address can claim any other. It
 needs to know because it limits what one address can hold of it, and one
 client could otherwise use up what there is for all. Without the setting
 the server works, and the log says that there seems to be a proxy.
