@@ -136,8 +136,8 @@ Tailscale's list of its newest clients: the harness turns
 `auto_update.check_client_versions` off, and the test of it reads a
 list it serves itself. Relays in tests
 speak plain HTTP, which clients accept with `TS_DEBUG_USE_DERP_HTTP`;
-`clients_use_the_embedded_relay_over_the_servers_own_tls` runs clients
-without it against a server that serves HTTPS itself.
+`clients_use_the_embedded_relay_through_a_reverse_proxy` runs clients
+without it against a server reached over HTTPS.
 
 Browser logins are tested against a real identity provider:
 [Dex](https://dexidp.io) in a container (`Dex`, image from
@@ -167,8 +167,9 @@ it to stop, may still be on its way. Uploads from before that map are not
 ours to prevent.
 
 HTTPS is tested with a certificate authority made for the test
-(`TestCa`). `RustscaleProcess::start_with_tls` serves a certificate from
-it, and clients started with `TailscaleNode::start_trusting` have that
+(`TestCa`). `RustscaleProcess::start_behind_https` puts an nginx with a
+certificate from it in front of the server, set up as
+[install.md](install.md#reverse-proxy) tells people to, and clients started with `TailscaleNode::start_trusting` have that
 authority as their only root, so they check the certificate as they would
 a public one.
 
@@ -185,12 +186,12 @@ alone. Pebble sits behind an nginx that adds the `Location` header Let's
 Encrypt sends with a finalize answer and Pebble leaves out, without
 which a client fails whenever its certificate is not ready at once.
 `a_node_gets_the_same_certificate_as_on_headscale` has a client of each
-server get one and compares what it was offered and given. That
-Headscale is the 0.30 beta, the first version with the feature; every
+server get one and compares what it was offered and given, reading the
+certificates with the host's `openssl` command. That Headscale is the 0.30 beta, the first version with the feature; every
 other comparison keeps to the pinned release.
 
 The admin console is tested in Chromium. The scripts in `web/e2e` drive
-it with Playwright against a `RustscaleProcess` serving HTTPS, started
+it with Playwright against a `RustscaleProcess` behind HTTPS, started
 by the `console` test of `rustscale-server`. Locally the test is skipped
 with a message where the built console, `web/node_modules` or Node is
 missing; CI sets `RUSTSCALE_REQUIRE_CONSOLE`, which makes that a

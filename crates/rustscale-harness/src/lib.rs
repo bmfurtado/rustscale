@@ -21,7 +21,8 @@
 //! - `RUSTSCALE_BIND_IMAGE`: the BIND image for zones that take updates.
 //! - `RUSTSCALE_PEBBLE_IMAGE`: the Pebble image, Let's Encrypt's test
 //!   certificate authority.
-//! - `RUSTSCALE_NGINX_IMAGE`: the nginx image for the proxy in front of it.
+//! - `RUSTSCALE_NGINX_IMAGE`: the nginx image for the proxies in front of
+//!   Pebble and of a rustscale reached over HTTPS.
 //! - `RUSTSCALE_REQUIRE_DOCKER`: when set, tests that need Docker fail
 //!   rather than skip where it is not reachable.
 //! - `RUSTSCALE_SHOW_NETMAP_DIFFERENCES`: when set, the netmap comparison
@@ -39,6 +40,7 @@ mod kind;
 mod logsink;
 mod nameserver;
 pub mod netmap;
+mod proxy;
 mod rustscale;
 mod tailscale;
 mod terraform;

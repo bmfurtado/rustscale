@@ -60,7 +60,7 @@ fn setup(key_file: Option<&Path>, records: &str) -> Setup {
     );
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Over HTTPS, as a server that hands out certificates would run.
-    let server = RustscaleProcess::start_with_tls(bin, &config).unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, &config).unwrap();
     let roots = trusted([server.ca_file().unwrap(), acme.ca_file()]);
     Setup {
         roots,
@@ -424,7 +424,7 @@ fn names_in(pem: &str) -> String {
         .args(["x509", "-noout", "-ext", "subjectAltName", "-in"])
         .arg(file.path())
         .output()
-        .unwrap();
+        .expect("this test needs the `openssl` command on the host");
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     text.lines().skip(1).map(str::trim).collect()

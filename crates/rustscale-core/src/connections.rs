@@ -60,12 +60,15 @@ impl Tailnet {
     }
 
     pub fn is_online(&self, node: NodeId) -> bool {
-        self.inner
-            .connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&node)
-            .is_some_and(|n| *n > 0)
+        self.online()(node)
+    }
+
+    /// [`is_online`](Self::is_online), for asking about many nodes: none
+    /// connects or disconnects for as long as the answer is held.
+    pub(crate) fn online(&self) -> impl Fn(NodeId) -> bool {
+        let connections = self.inner.connections.lock();
+        let connections = connections.unwrap_or_else(|e| e.into_inner());
+        move |node| connections.get(&node).is_some_and(|n| *n > 0)
     }
 
     /// How many nodes have a map stream open.

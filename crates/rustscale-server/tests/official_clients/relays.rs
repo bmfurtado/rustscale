@@ -127,18 +127,18 @@ fn relayed(net: &Network, id: u32, code: &str, join: &dyn Fn(&TailscaleNode)) ->
     }
 }
 
-/// With the server serving HTTPS itself, clients use its relay the way
-/// they use any relay outside tests: over TLS, checking the server's
-/// certificate, with nothing in front of the server.
+/// With a reverse proxy serving HTTPS for the server, clients use its
+/// relay the way they use any relay outside tests: over TLS, checking the
+/// certificate.
 #[test]
 #[cfg(feature = "derp-server")]
 #[ignore = "needs docker; run in the integration CI job"]
-fn clients_use_the_embedded_relay_over_the_servers_own_tls() {
+fn clients_use_the_embedded_relay_through_a_reverse_proxy() {
     require_docker!();
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, &relay.rustscale_config()).unwrap();
     server.create_user("alice").unwrap();
     let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
     let ca = server.ca_file().unwrap();

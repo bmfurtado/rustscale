@@ -1,3 +1,5 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -209,6 +211,26 @@ impl Drop for Container {
     fn drop(&mut self) {
         let _ = docker_unchecked(["rm", "-f", &self.name]);
     }
+}
+
+/// A directory containers started as another user can read.
+pub(crate) fn shared_dir() -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
+    Ok(dir)
+}
+
+/// Write a file into such a directory, with `mode` as its permissions.
+pub(crate) fn write_shared(
+    dir: &Path,
+    name: &str,
+    text: &str,
+    mode: u32,
+) -> anyhow::Result<PathBuf> {
+    let path = dir.join(name);
+    std::fs::write(&path, text)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+    Ok(path)
 }
 
 #[cfg(test)]
