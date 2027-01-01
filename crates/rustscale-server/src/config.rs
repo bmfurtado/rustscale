@@ -2788,4 +2788,29 @@ mod tests {
             assert!(web(bad).is_err(), "{bad}");
         }
     }
+
+    #[test]
+    fn durations_parse_with_units() {
+        assert_eq!(parse_duration_secs("90s").unwrap(), 90);
+        assert_eq!(parse_duration_secs("30m").unwrap(), 1800);
+        assert_eq!(parse_duration_secs("1h").unwrap(), 3600);
+        assert_eq!(parse_duration_secs("7d").unwrap(), 604_800);
+        assert_eq!(parse_duration_secs("2w").unwrap(), 1_209_600);
+        for bad in [
+            "",
+            "10",
+            "h",
+            "1.5h",
+            "-1h",
+            "1 h",
+            "1y",
+            "99999999999999999999s",
+            "18446744073709551615w",
+        ] {
+            assert!(
+                parse_duration_secs(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
 }

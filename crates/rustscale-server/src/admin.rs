@@ -1228,22 +1228,7 @@ async fn register_node(
         .complete_registration(&id, Approval::Admin(user.id))
         .await
     {
-        Ok((node, user)) => {
-            let owner = state.tailnet.login_name(&user).await.map_err(core_error)?;
-            let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-            let without_ipv4 = state
-                .tailnet
-                .nodes_without_ipv4()
-                .await
-                .map_err(core_error)?;
-            Ok(Json(node_view(
-                &state,
-                &serving,
-                &without_ipv4,
-                node,
-                Some(owner),
-            )))
-        }
+        Ok((node, _)) => shown_node(&state, node).await,
         Err(CoreError::NoSuchRegistration) => Err(no_such_key()),
         Err(
             e @ (CoreError::NodeKeyInUse
@@ -1268,6 +1253,18 @@ async fn delete_node(
     }
 }
 
+/// `node` as listings show it.
+async fn shown_node(state: &AppState, node: rustscale_types::Node) -> ApiResult<Node> {
+    let owner = user_names(state).await?(node.user);
+    let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
+    let without_ipv4 = state
+        .tailnet
+        .nodes_without_ipv4()
+        .await
+        .map_err(core_error)?;
+    Ok(Json(node_view(state, &serving, &without_ipv4, node, owner)))
+}
+
 /// A node an operation changed, as listings show it, or 404 if the
 /// operation found no node `id`.
 async fn changed_node(
@@ -1278,14 +1275,7 @@ async fn changed_node(
     let node = result
         .map_err(core_error)?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
-    let owner = user_names(state).await?(node.user);
-    let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-    let without_ipv4 = state
-        .tailnet
-        .nodes_without_ipv4()
-        .await
-        .map_err(core_error)?;
-    Ok(Json(node_view(state, &serving, &without_ipv4, node, owner)))
+    shown_node(state, node).await
 }
 
 /// Name a node in MagicDNS, or hand its name back to the device. A name
@@ -1385,16 +1375,7 @@ async fn approve_routes(
         }
         Err(e) => return Err(core_error(e)),
     };
-    let owner = user_names(&state).await?(node.user);
-    let serving = tailnet.serving_routes().await.map_err(core_error)?;
-    let without_ipv4 = tailnet.nodes_without_ipv4().await.map_err(core_error)?;
-    Ok(Json(node_view(
-        &state,
-        &serving,
-        &without_ipv4,
-        node,
-        owner,
-    )))
+    shown_node(&state, node).await
 }
 
 /// Why `node`'s client did not start to update, with the status to
@@ -1451,19 +1432,10 @@ async fn update_client(
     let outcome = outcome.ok_or_else(no_such_node)?;
     let node = tailnet.plugins().store.get_node(NodeId(id)).await?;
     let node = node.ok_or_else(no_such_node)?;
-    let Some((status, why)) = update_refusal(&node, outcome) else {
-        let owner = user_names(&state).await?(node.user);
-        let serving = tailnet.serving_routes().await.map_err(core_error)?;
-        let without_ipv4 = tailnet.nodes_without_ipv4().await.map_err(core_error)?;
-        return Ok(Json(node_view(
-            &state,
-            &serving,
-            &without_ipv4,
-            node,
-            owner,
-        )));
-    };
-    Err(ApiError(status, why))
+    match update_refusal(&node, outcome) {
+        Some((status, why)) => Err(ApiError(status, why)),
+        None => shown_node(&state, node).await,
+    }
 }
 
 async fn expire_node(
@@ -1497,21 +1469,8 @@ async fn expire_node(
             Some(at)
         }
     };
-    let node = state
-        .tailnet
-        .set_node_expiry(NodeId(id), expiry)
-        .await
-        .map_err(core_error)?
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}")))?;
-    let name_of = user_names(&state).await?;
-    let user = name_of(node.user);
-    let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
-    let without_ipv4 = state
-        .tailnet
-        .nodes_without_ipv4()
-        .await
-        .map_err(core_error)?;
-    Ok(Json(node_view(&state, &serving, &without_ipv4, node, user)))
+    let result = state.tailnet.set_node_expiry(NodeId(id), expiry).await;
+    changed_node(&state, id, result).await
 }
 
 /// Fail if a server is listening at `path`. A socket whose server is gone
