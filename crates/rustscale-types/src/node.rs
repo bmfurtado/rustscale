@@ -106,8 +106,9 @@ impl Role {
         !matches!(self, Role::Member)
     }
 
-    /// Whether a user with this role can have personal access tokens of
-    /// the API, as on Tailscale.
+    /// Whether a user with this role can be given personal access tokens
+    /// of the API, as on Tailscale. Those they have outlast the role, and
+    /// open what the role of the moment allows.
     pub fn has_personal_tokens(self) -> bool {
         matches!(
             self,

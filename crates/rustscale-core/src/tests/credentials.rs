@@ -126,9 +126,9 @@ async fn a_role_taken_away_meanwhile_creates_no_credentials() {
 
 /// The role is judged in the transaction that stores the token. The
 /// request is held up at each point where it waits, long enough for a
-/// demotion to go through, and no token outlives the role.
+/// demotion to go through, and none is stored after that.
 #[tokio::test]
-async fn a_role_taken_away_at_any_point_leaves_no_token() {
+async fn a_role_taken_away_at_any_point_lets_no_token_be_stored_after() {
     let (mut demoted_first, mut demoted_after) = (false, false);
     for polls in 0.. {
         let store: Arc<dyn Store> = Arc::new(SqliteStore::in_memory().unwrap());
@@ -153,7 +153,16 @@ async fn a_role_taken_away_at_any_point_leaves_no_token() {
             async move { net.set_user_role(alice, Role::Auditor).await }
         });
         let now = tokio::time::timeout(Duration::from_millis(50), &mut demotion).await;
+        let tokens = async || store.list_personal_tokens().await.unwrap().len();
+        let stored = match now {
+            Ok(_) => Some(tokens().await),
+            Err(_) => None,
+        };
         let created = creation.await;
+        // All that is stored now was when the demotion went through.
+        if let Some(stored) = stored {
+            assert_eq!(tokens().await, stored, "held up after {polls} polls");
+        }
         match now {
             Ok(done) => {
                 done.unwrap().unwrap();
@@ -164,8 +173,8 @@ async fn a_role_taken_away_at_any_point_leaves_no_token() {
                 demoted_after |= created.is_ok();
             }
         }
-        let left = store.list_personal_tokens().await.unwrap();
-        assert_eq!(left, [], "held up after {polls} polls: {created:?}");
+        let left = tokens().await;
+        assert_eq!(left == 1, created.is_ok(), "{polls} polls: {created:?}");
     }
     assert!(demoted_first && demoted_after, "one order never happened");
 }

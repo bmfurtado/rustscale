@@ -1305,19 +1305,10 @@ pub async fn personal_tokens_are_found_by_prefix_and_go_with_their_user(store: A
     assert!(store.delete_user(alice.id).await.unwrap());
     assert_eq!(list().await, std::slice::from_ref(&bobs));
 
-    // A role that can have tokens leaves them. Any other ends them, and
-    // they are not there again when the user is given a role later.
-    let having = [Role::Admin, Role::NetworkAdmin, Role::ItAdmin, Role::Owner];
-    for without in [Role::Member, Role::Auditor, Role::BillingAdmin] {
-        for role in having {
-            store.set_user_role(bob.id, role).await.unwrap();
-            assert_eq!(list().await, std::slice::from_ref(&bobs), "{role}");
-        }
-        for role in [without, Role::Admin] {
-            store.set_user_role(bob.id, role).await.unwrap();
-            assert_eq!(list().await, [], "{without}");
-        }
-        store.create_personal_token(bobs.clone()).await.unwrap();
+    // They stay whatever role the user is given.
+    for role in Role::ALL {
+        store.set_user_role(bob.id, role).await.unwrap();
+        assert_eq!(list().await, std::slice::from_ref(&bobs), "{role}");
     }
 }
 

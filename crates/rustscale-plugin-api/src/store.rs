@@ -243,11 +243,10 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     /// [`crate::PluginError::NotFound`] if there is no such user.
     ///
     /// A role that does not open the admin console
-    /// ([`Role::opens_console`]) ends the user's console sessions, and
-    /// one that has no personal access tokens
-    /// ([`Role::has_personal_tokens`]) deletes theirs, with the same
-    /// change, so that a role given back later does not bring an old
-    /// browser or token back.
+    /// ([`Role::opens_console`]) ends the user's console sessions with
+    /// the same change, so that a role given back later does not bring an
+    /// old browser back. The user's personal access tokens stay, whatever
+    /// the role: what they open is asked at each use.
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()>;
     /// Give a local user another name. Fails with
     /// [`crate::PluginError::NotFound`] if there is no such user, with
