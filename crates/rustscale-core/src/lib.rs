@@ -58,7 +58,7 @@ use pending::Pending;
 pub use pending::PendingRegistration;
 pub use ping::Ping;
 pub use registration::{Approval, RegisterInput, RegisterOutcome};
-pub use rustscale_types::{DnsChoices, Resolver};
+pub use rustscale_types::{DnsChoices, Resolver, ResolverAddr};
 use snapshot::Snapshot;
 pub use source::Source;
 use ssh_check::SshChecks;

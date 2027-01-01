@@ -581,6 +581,7 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
             "TestAccTailscaleDeviceSubnetRoutes",
             "TestAccTailscaleDeviceTags",
             "TestAccTailscaleDeviceTags_UsesNodeID",
+            "TestAccTailscaleDNSConfiguration",
             "TestAccTailscaleDNSNameservers",
             "TestAccTailscaleDNSPreferences",
             "TestAccTailscaleDNSPreferences_UpgradeToPluginFramework",

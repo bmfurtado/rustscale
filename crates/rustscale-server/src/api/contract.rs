@@ -522,7 +522,7 @@ async fn dns_settings_are_taken_and_given_as_tailscales_schema_has_them() {
             DNS_CONFIGURATION,
             "POST",
             json!({
-                "nameservers": [{"address": "9.9.9.9", "useWithExitNode": false}],
+                "nameservers": [{"address": "9.9.9.9", "useWithExitNode": true}],
                 "splitDNS": {"corp.example.com": [{"address": "10.0.0.53"}]},
                 "searchPaths": ["corp.example.com"],
                 "preferences": {"overrideLocalDNS": true, "magicDNS": true},

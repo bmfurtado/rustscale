@@ -138,6 +138,10 @@ base_domain = "rustscale.internal"
 # # For the names under one domain (split DNS).
 # [dns.nameservers.split]
 # "corp.example.com" = ["10.0.0.53"]
+# A device that uses an exit node asks the exit node instead of these. To
+# have it ask one all the same, write that one as a table (clients from
+# v1.88 on):
+# global = [{ address = "9.9.9.9", use_with_exit_node = true }, "2620:fe::fe"]
 
 [logtail]
 # Tailscale clients upload their own logs to Tailscale Inc.'s log server

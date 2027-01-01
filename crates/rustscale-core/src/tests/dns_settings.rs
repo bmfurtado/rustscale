@@ -94,7 +94,7 @@ fn restarted(store: &Arc<MemoryStore>, user: UserId, dns: DnsChoices) -> Tailnet
 
 #[tokio::test]
 async fn dns_settings_the_file_leaves_open_are_changed_and_kept() {
-    let ip = |s: &str| Resolver::Ip(s.parse().unwrap());
+    let ip = |s: &str| Resolver::from(ResolverAddr::Ip(s.parse().unwrap()));
     let store = Arc::new(MemoryStore::new());
     let user = store.create_user("alice").await.unwrap().id;
     let net = restarted(&store, user, DnsChoices::default());

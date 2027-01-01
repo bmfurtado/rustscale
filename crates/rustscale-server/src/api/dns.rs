@@ -41,17 +41,32 @@ async fn change(
     Ok(now)
 }
 
+fn resolver(address: &str, use_with_exit_node: bool) -> ApiResult<Resolver> {
+    let addr = parse_resolver("the list of nameservers", address)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Resolver {
+        addr,
+        use_with_exit_node,
+    })
+}
+
 fn resolvers(list: &[String]) -> ApiResult<Vec<Resolver>> {
-    list.iter()
-        .map(|text| {
-            parse_resolver("the list of nameservers", text)
-                .map_err(|e| ApiError::bad_request(e.to_string()))
-        })
-        .collect()
+    list.iter().map(|text| resolver(text, false)).collect()
+}
+
+/// `list` as somebody gave it who cannot say which nameservers are used
+/// with an exit node: those that stay keep what was said of them.
+fn with_marks_of(mut list: Vec<Resolver>, before: &[Resolver]) -> Vec<Resolver> {
+    for resolver in &mut list {
+        resolver.use_with_exit_node = before
+            .iter()
+            .any(|old| old.addr == resolver.addr && old.use_with_exit_node);
+    }
+    list
 }
 
 fn texts(list: &[Resolver]) -> Vec<String> {
-    list.iter().map(Resolver::to_string).collect()
+    list.iter().map(|r| r.addr.to_string()).collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -95,8 +110,8 @@ pub(super) async fn set_nameservers(
 ) -> ApiResult<Json<Nameservers>> {
     may_change(&state, &caller, &tailnet)?;
     let nameservers = resolvers(&request.dns.unwrap_or_default())?;
-    let now = change(&state, &caller, |_| DnsChoices {
-        nameservers: Some(nameservers),
+    let now = change(&state, &caller, |before| DnsChoices {
+        nameservers: Some(with_marks_of(nameservers, &before.nameservers)),
         ..DnsChoices::default()
     })
     .await?;
@@ -201,6 +216,21 @@ fn split_resolvers(request: &SplitDns<String>) -> ApiResult<BTreeMap<String, Vec
         .collect()
 }
 
+/// [`with_marks_of`] for each domain.
+fn split_with_marks_of(
+    split: BTreeMap<String, Vec<Resolver>>,
+    before: &BTreeMap<String, Vec<Resolver>>,
+) -> BTreeMap<String, Vec<Resolver>> {
+    split
+        .into_iter()
+        .map(|(domain, list)| {
+            let before = before.get(&domain).map_or(&[][..], Vec::as_slice);
+            let list = with_marks_of(list, before);
+            (domain, list)
+        })
+        .collect()
+}
+
 /// `GET /api/v2/tailnet/{tailnet}/dns/split-dns`
 pub(super) async fn split_dns(
     State(state): State<AppState>,
@@ -223,7 +253,7 @@ pub(super) async fn update_split_dns(
     let changes = split_resolvers(&request)?;
     let now = change(&state, &caller, |before| {
         let mut split = before.split.clone();
-        split.extend(changes);
+        split.extend(split_with_marks_of(changes, &before.split));
         split.retain(|_, list| !list.is_empty());
         DnsChoices {
             split: Some(split),
@@ -244,8 +274,8 @@ pub(super) async fn set_split_dns(
     may_change(&state, &caller, &tailnet)?;
     let mut split = split_resolvers(&request)?;
     split.retain(|_, list| !list.is_empty());
-    let now = change(&state, &caller, |_| DnsChoices {
-        split: Some(split),
+    let now = change(&state, &caller, |before| DnsChoices {
+        split: Some(split_with_marks_of(split, &before.split)),
         ..DnsChoices::default()
     })
     .await?;
@@ -258,7 +288,6 @@ pub(super) struct Address {
     address: String,
     /// Whether a device that uses an exit node asks this nameserver all
     /// the same.
-    // TODO(#170): send it to clients. Until then it is refused.
     #[serde(default)]
     use_with_exit_node: bool,
 }
@@ -290,9 +319,9 @@ struct ConfigurationPreferences {
 impl Configuration {
     fn of(settings: &DnsSettings) -> Self {
         let addresses = |list: &[Resolver]| {
-            let addresses = texts(list).into_iter().map(|address| Address {
-                address,
-                use_with_exit_node: false,
+            let addresses = list.iter().map(|resolver| Address {
+                address: resolver.addr.to_string(),
+                use_with_exit_node: resolver.use_with_exit_node,
             });
             Some(addresses.collect())
         };
@@ -314,15 +343,10 @@ impl Configuration {
 
     fn choices(self) -> ApiResult<DnsChoices> {
         let addresses = |list: Option<Vec<Address>>| {
-            let list = list.unwrap_or_default();
-            if let Some(asked) = list.iter().find(|address| address.use_with_exit_node) {
-                return Err(ApiError::bad_request(format!(
-                    "{} has useWithExitNode set, which this server does not have",
-                    asked.address
-                )));
-            }
-            let texts: Vec<String> = list.into_iter().map(|address| address.address).collect();
-            resolvers(&texts)
+            list.unwrap_or_default()
+                .iter()
+                .map(|asked| resolver(&asked.address, asked.use_with_exit_node))
+                .collect::<ApiResult<Vec<_>>>()
         };
         let mut split = BTreeMap::new();
         for (domain, list) in self.split_dns.unwrap_or_default() {

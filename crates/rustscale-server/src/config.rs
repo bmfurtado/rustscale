@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use rustscale_core::{DOMAIN_RULES, DnsChoices, DnsRecord, Resolver, is_domain};
+use rustscale_core::{DOMAIN_RULES, DnsChoices, DnsRecord, Resolver, ResolverAddr, is_domain};
 use rustscale_types::{DerpNode, DerpRegion};
 use serde::Deserialize;
 
@@ -827,15 +827,50 @@ impl Certificates {
     }
 }
 
+/// A resolver in the config file: its address, or a table that says more.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a nameserver is an address, or a table such as \
+                 { address = \"9.9.9.9\", use_with_exit_node = true }"
+)]
+pub enum NameserverEntry {
+    Address(String),
+    Table(NameserverTable),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameserverTable {
+    pub address: String,
+    /// Whether a device that uses an exit node asks this nameserver all
+    /// the same, instead of the exit node.
+    #[serde(default)]
+    pub use_with_exit_node: bool,
+}
+
+impl NameserverEntry {
+    fn resolver(&self, setting: &str) -> anyhow::Result<Resolver> {
+        let (address, use_with_exit_node) = match self {
+            Self::Address(address) => (address, false),
+            Self::Table(table) => (&table.address, table.use_with_exit_node),
+        };
+        Ok(Resolver {
+            addr: parse_resolver(setting, address)?,
+            use_with_exit_node,
+        })
+    }
+}
+
 /// Resolvers clients are told to use: IP addresses for plain DNS, or
 /// `https://` URLs for DNS over HTTPS.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Nameservers {
     /// For every name no other rule covers.
-    pub global: Option<Vec<String>>,
+    pub global: Option<Vec<NameserverEntry>>,
     /// For the names under one domain (split DNS).
-    pub split: Option<BTreeMap<String, Vec<String>>>,
+    pub split: Option<BTreeMap<String, Vec<NameserverEntry>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -863,11 +898,11 @@ impl Default for Dns {
     }
 }
 
-/// The resolver `text` names, or what is wrong with it. `setting` says
+/// Where the resolver `text` names is asked, or what is wrong with it. `setting` says
 /// where it was read from.
-pub(crate) fn parse_resolver(setting: &str, text: &str) -> anyhow::Result<Resolver> {
+pub(crate) fn parse_resolver(setting: &str, text: &str) -> anyhow::Result<ResolverAddr> {
     if let Ok(ip) = text.parse::<IpAddr>() {
-        return Ok(Resolver::Ip(ip));
+        return Ok(ResolverAddr::Ip(ip));
     }
     let is_https_url = text.starts_with("https://")
         && text
@@ -878,7 +913,7 @@ pub(crate) fn parse_resolver(setting: &str, text: &str) -> anyhow::Result<Resolv
         "{setting} has {text:?}, which is neither an IP address nor an https:// URL of a \
          DNS-over-HTTPS resolver"
     );
-    Ok(Resolver::Https(text.to_owned()))
+    Ok(ResolverAddr::Https(text.to_owned()))
 }
 
 /// The records of `list`, or what is wrong with one of them. `source`
@@ -987,9 +1022,9 @@ impl Dns {
 
     /// The DNS settings the file fixes, or what is wrong with them.
     pub fn choices(&self) -> anyhow::Result<DnsChoices> {
-        let resolvers = |setting: &str, list: &[String]| {
+        let resolvers = |setting: &str, list: &[NameserverEntry]| {
             list.iter()
-                .map(|text| parse_resolver(setting, text))
+                .map(|entry| entry.resolver(setting))
                 .collect::<anyhow::Result<Vec<_>>>()
         };
         let global = self.nameservers.global.as_deref();
@@ -1995,11 +2030,11 @@ mod tests {
             [dns.nameservers]
             global = ["9.9.9.9", "2620:fe::fe", "https://dns.nextdns.io/abc123"]
             [dns.nameservers.split]
-            "corp.example.com" = ["10.0.0.53"]
+            "corp.example.com" = [{ address = "10.0.0.53", use_with_exit_node = true }]
             "#,
         )
         .unwrap();
-        let ip = |s: &str| Resolver::Ip(s.parse().unwrap());
+        let ip = |s: &str| Resolver::from(ResolverAddr::Ip(s.parse().unwrap()));
         let record = |addr: &str| DnsRecord {
             name: "grafana.ts.example.com".into(),
             addr: addr.parse().unwrap(),
@@ -2013,11 +2048,14 @@ mod tests {
                 nameservers: Some(vec![
                     ip("9.9.9.9"),
                     ip("2620:fe::fe"),
-                    Resolver::Https("https://dns.nextdns.io/abc123".into()),
+                    ResolverAddr::Https("https://dns.nextdns.io/abc123".into()).into(),
                 ]),
                 split: Some(BTreeMap::from([(
                     "corp.example.com".to_owned(),
-                    vec![ip("10.0.0.53")]
+                    vec![Resolver {
+                        use_with_exit_node: true,
+                        ..ip("10.0.0.53")
+                    }]
                 )])),
                 search_domains: Some(vec!["corp.example.com".into()]),
             }
@@ -2175,12 +2213,16 @@ mod tests {
                 "neither an IP address nor an https:// URL",
             );
         }
+        refused(
+            "[dns.nameservers]\nglobal = [{ address = \"9.9.9.9\", with_exit_node = true }]",
+            "a nameserver is an address, or a table such as",
+        );
         // There is nothing to override with, and nobody could add it.
-        // With the nameservers left out, somebody can.
         refused(
             "override_local_dns = true\n[dns.nameservers]\nglobal = []",
             "dns.nameservers.global is empty",
         );
+        // With the nameservers left out, somebody can.
         Config::from_toml(
             "server_url = \"https://rs.example.com\"\n[dns]\noverride_local_dns = true",
         )

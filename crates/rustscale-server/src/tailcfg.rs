@@ -439,6 +439,10 @@ pub struct DnsConfig {
 #[serde(rename_all = "PascalCase")]
 pub struct Resolver {
     pub addr: String,
+    /// Whether a client that uses an exit node asks this resolver all
+    /// the same. Clients know it from capability version 125 (v1.88).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub use_with_exit_node: bool,
 }
 
 /// `tailcfg.DNSRecord`.

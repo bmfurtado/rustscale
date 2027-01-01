@@ -2541,6 +2541,57 @@ async fn dns_settings_are_read_and_changed() {
     );
 }
 
+/// A nameserver can be marked for use with an exit node. The endpoints
+/// that list addresses alone cannot say so, and leave the mark of those
+/// that stay as it is.
+#[tokio::test]
+async fn nameservers_are_marked_for_use_with_an_exit_node() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["dns"], &[]).await;
+    let dns = async |method: &str, what: &str, body: Option<Value>| {
+        let path = format!("/api/v2/tailnet/-/dns/{what}");
+        let (status, answer) = call(&app, Some(&token), method, &path, body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {what}: {answer}");
+        answer
+    };
+    let of = |address: &str, marked: bool| json!({"address": address, "useWithExitNode": marked});
+    let all = json!({
+        "nameservers": [of("9.9.9.9", true), of("1.1.1.1", false)],
+        "splitDNS": {"corp.example.com": [of("10.0.0.53", true)]},
+        "searchPaths": [],
+        "preferences": {"overrideLocalDNS": true, "magicDNS": true},
+    });
+    assert_eq!(dns("POST", "configuration", Some(all.clone())).await, all);
+    assert_eq!(dns("GET", "configuration", None).await, all);
+    assert_eq!(
+        dns("GET", "nameservers", None).await,
+        json!({"dns": ["9.9.9.9", "1.1.1.1"]})
+    );
+
+    let list = json!({"dns": ["2620:fe::fe", "9.9.9.9"]});
+    dns("POST", "nameservers", Some(list)).await;
+    let split = json!({"corp.example.com": ["10.0.0.53", "10.0.0.54"]});
+    dns("PATCH", "split-dns", Some(split)).await;
+    let now = dns("GET", "configuration", None).await;
+    assert_eq!(
+        now["nameservers"],
+        json!([of("2620:fe::fe", false), of("9.9.9.9", true)])
+    );
+    let corp = json!([of("10.0.0.53", true), of("10.0.0.54", false)]);
+    assert_eq!(now["splitDNS"]["corp.example.com"], corp);
+    // The mark belongs to the domain's nameserver, not to the address.
+    let split = json!({"corp.example.com": ["10.0.0.53"], "lab.example.com": ["10.0.0.53"]});
+    dns("PUT", "split-dns", Some(split)).await;
+    assert_eq!(
+        dns("GET", "configuration", None).await["splitDNS"],
+        json!({
+            "corp.example.com": [of("10.0.0.53", true)],
+            "lab.example.com": [of("10.0.0.53", false)],
+        })
+    );
+}
+
 /// What clients could not use, or this server cannot do, is refused, and
 /// nothing of the request is done.
 #[tokio::test]
@@ -2568,11 +2619,6 @@ async fn dns_settings_that_cannot_be_are_refused() {
         ("PUT", "split-dns", json!({"corp.example.com": ["here"]})),
         // Clients answer for it themselves.
         ("PUT", "split-dns", json!({"ts.example.com": ["10.0.0.53"]})),
-        (
-            "POST",
-            "configuration",
-            json!({"nameservers": [{"address": "9.9.9.9", "useWithExitNode": true}]}),
-        ),
         (
             "POST",
             "configuration",

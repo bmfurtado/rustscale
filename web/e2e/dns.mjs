@@ -51,8 +51,11 @@ const steps = {
     await button(row, "Edit").click();
     assert.equal(await typed.inputValue(), everything);
     await typed.fill(corp);
+    await dialog.getByRole("checkbox", { name: corp, exact: true }).check();
+    await picture(page, "dns-edit");
     await button(dialog, "Save").click();
     await row.getByText(corp, { exact: true }).waitFor();
+    await row.getByText("also with an exit node").waitFor();
 
     await button(nameservers, "Stop replacing").click();
     await button(dialog, "Stop replacing").click();
@@ -61,7 +64,8 @@ const steps = {
     await button(nameservers, "Stop replacing").waitFor();
     await dialog.waitFor({ state: "detached" });
     // That is sent with all the other settings, which stay.
-    await row.getByText(corp, { exact: true }).waitFor();
+    await row.getByText("also with an exit node").waitFor();
+    assert.equal(await nameservers.getByText("also with an exit node").count(), 0);
 
     const fixed = section(page, "Search domains");
     await fixed.getByText("fixed.test").waitFor();

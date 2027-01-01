@@ -915,6 +915,8 @@ description = "Global and split nameservers"
 # Also `override_local_dns` and extra search domains.
 status = "partial"
 tests = [
+    "rustscale-server::a_marked_nameserver_is_asked_from_behind_an_exit_node",
+    "rustscale-types::resolvers_are_stored_with_their_mark_and_read_from_before_there_was_one",
     "rustscale-server::clients_ask_the_configured_nameservers_and_answer_extra_records",
     "rustscale-server::clients_report_the_same_nameservers_and_records_as_under_headscale",
     "rustscale-server::clients_are_sent_nameservers_split_dns_search_domains_and_extra_records",
@@ -1528,9 +1530,10 @@ tests = [
 id = "api.dns"
 area = "api-v2"
 source = "tailscale-api"
-description = "Read and change DNS settings (`/api/v2/tailnet/{tailnet}/dns/nameservers`, `/preferences`, `/searchpaths`, `/split-dns`, `/configuration`); a setting of the configuration file is refused another value (docs/decisions/0026); no `useWithExitNode`, and MagicDNS does not depend on nameservers"
+description = "Read and change DNS settings (`/api/v2/tailnet/{tailnet}/dns/nameservers`, `/preferences`, `/searchpaths`, `/split-dns`, `/configuration`); a setting of the configuration file is refused another value (docs/decisions/0026); MagicDNS does not depend on nameservers"
 status = "partial"
 tests = [
+    "rustscale-server::nameservers_are_marked_for_use_with_an_exit_node",
     "rustscale-server::dns_settings_are_read_and_changed",
     "rustscale-server::dns_settings_that_cannot_be_are_refused",
     "rustscale-server::dns_settings_of_the_configuration_file_are_not_changed",

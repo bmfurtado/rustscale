@@ -228,7 +228,9 @@ async fn a_zone_has_no_nameservers() {
         split: Some(
             [(
                 domain.to_owned(),
-                vec![Resolver::Ip("10.0.0.53".parse().unwrap())],
+                vec![Resolver::from(ResolverAddr::Ip(
+                    "10.0.0.53".parse().unwrap(),
+                ))],
             )]
             .into(),
         ),

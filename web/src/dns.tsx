@@ -10,6 +10,8 @@ const PATH = "/api/v2/tailnet/-/dns";
 
 interface Address {
   address: string;
+  /** Whether a machine that uses an exit node asks it all the same. */
+  useWithExitNode: boolean;
 }
 
 interface Configuration {
@@ -176,8 +178,8 @@ function Sections({ settings, around, zones, onAsk }: SectionsProps) {
       <section aria-labelledby="nameservers">
         <h2 id="nameservers">Nameservers</h2>
         <p className="quiet">Asked for every name that nothing else on this page covers.</p>
-        <Names
-          names={addresses(settings.nameservers)}
+        <Nameservers
+          list={settings.nameservers}
           none="None. Machines use the nameservers of the network they are in."
         />
         {actions("nameservers", button("Edit nameservers", { about: "nameservers" }))}
@@ -222,7 +224,7 @@ function Sections({ settings, around, zones, onAsk }: SectionsProps) {
                   <tr key={domain}>
                     <td className="name">{domain}</td>
                     <td>
-                      <Names names={addresses(nameservers)} none="" />
+                      <Nameservers list={nameservers} none="" />
                     </td>
                     {splitOpen && (
                       <td>
@@ -286,15 +288,28 @@ function Sections({ settings, around, zones, onAsk }: SectionsProps) {
 }
 
 function Names({ names, none }: { names: string[]; none: string }) {
-  if (names.length === 0) {
+  return <Entries entries={names.map((name) => ({ name, note: "" }))} none={none} />;
+}
+
+function Nameservers({ list, none }: { list: Address[]; none: string }) {
+  const entries = list.map(({ address, useWithExitNode }) => ({
+    name: address,
+    note: useWithExitNode ? "also with an exit node" : "",
+  }));
+  return <Entries entries={entries} none={none} />;
+}
+
+function Entries({ entries, none }: { entries: { name: string; note: string }[]; none: string }) {
+  if (entries.length === 0) {
     return none ? <p>{none}</p> : null;
   }
   return (
     <ul className="routes">
       {/* The same one twice is allowed, if pointless. */}
-      {names.map((name, index) => (
+      {entries.map(({ name, note }, index) => (
         <li key={`${index} ${name}`}>
           <code>{name}</code>
+          {note && <span className="quiet"> {note}</span>}
         </li>
       ))}
     </ul>
@@ -323,6 +338,28 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
         return "";
     }
   });
+  /** The nameservers marked for use with an exit node. */
+  const [marked, setMarked] = useState<string[]>(() => {
+    const list =
+      asking.about === "nameservers"
+        ? settings.nameservers
+        : asking.about === "split" && asking.domain
+          ? (settings.splitDNS[asking.domain] ?? [])
+          : [];
+    return addresses(list.filter(({ useWithExitNode }) => useWithExitNode));
+  });
+  /** What was typed and ticked. */
+  const typed = (): Address[] =>
+    parseList(text).map((address) => ({ address, useWithExitNode: marked.includes(address) }));
+  /**
+   * Change part of the settings where there is no address for it alone:
+   * all are sent, as they are now and not as they were when the page was
+   * read.
+   */
+  const changeConfiguration = async (change: (now: Configuration) => Partial<Configuration>) => {
+    const now = (await get(`${PATH}/configuration`)) as Configuration;
+    await post(`${PATH}/configuration`, { ...now, ...change(now) });
+  };
   const dialog = (
     title: string,
     action: string,
@@ -356,8 +393,39 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
       <span className="quiet block">{hint}</span>
     </label>
   );
-  const nameservers = () =>
-    list("Nameservers", "One to a line: IP addresses, or https:// URLs of DNS-over-HTTPS resolvers.");
+  const nameservers = () => (
+    <>
+      {list(
+        "Nameservers",
+        "One to a line: IP addresses, or https:// URLs of DNS-over-HTTPS resolvers.",
+      )}
+      {parseList(text).length > 0 && (
+        <fieldset>
+          <legend>Use with exit node</legend>
+          {[...new Set(parseList(text))].map((address) => (
+            <label key={address} className="check">
+              <input
+                type="checkbox"
+                checked={marked.includes(address)}
+                onChange={() =>
+                  setMarked(
+                    marked.includes(address)
+                      ? marked.filter((other) => other !== address)
+                      : [...marked, address],
+                  )
+                }
+              />
+              {address}
+            </label>
+          ))}
+          <p className="quiet">
+            A machine that uses an exit node asks the exit node instead of the nameservers that are
+            not ticked.
+          </p>
+        </fieldset>
+      )}
+    </>
+  );
 
   switch (asking.about) {
     case "magic-dns":
@@ -376,13 +444,10 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
       return dialog(
         asking.on ? "Replace machines' own nameservers?" : "Stop replacing machines' nameservers?",
         asking.on ? "Replace" : "Stop replacing",
-        async () => {
-          // There is no address for this one alone, so all are sent, as
-          // they are now and not as they were when the page was read.
-          const now = (await get(`${PATH}/configuration`)) as Configuration;
-          const preferences = { ...now.preferences, overrideLocalDNS: asking.on };
-          await post(`${PATH}/configuration`, { ...now, preferences });
-        },
+        () =>
+          changeConfiguration((now) => ({
+            preferences: { ...now.preferences, overrideLocalDNS: asking.on },
+          })),
         <p>
           {asking.on
             ? "Every machine will ask the nameservers on this page, whatever network it is in."
@@ -393,7 +458,7 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
       return dialog(
         "Nameservers",
         "Save",
-        () => post(`${PATH}/nameservers`, { dns: parseList(text) }),
+        () => changeConfiguration(() => ({ nameservers: typed() })),
         nameservers(),
       );
     case "search-domains":
@@ -410,7 +475,7 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
         known ? "Save" : "Add",
         async () => {
           const wanted = known ?? domain.trim();
-          const list = parseList(text);
+          const list = typed();
           // To the server a domain without any is one to take away.
           if (list.length === 0) {
             throw new ApiError(400, "Give at least one nameserver.");
@@ -418,7 +483,7 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
           if (!known && Object.hasOwn(settings.splitDNS, wanted)) {
             throw new ApiError(400, `${wanted} has nameservers already: edit them instead.`);
           }
-          await patch(`${PATH}/split-dns`, { [wanted]: list });
+          await changeConfiguration((now) => ({ splitDNS: { ...now.splitDNS, [wanted]: list } }));
         },
         <>
           {!known && (

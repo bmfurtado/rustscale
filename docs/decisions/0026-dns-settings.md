@@ -53,6 +53,13 @@ address and its certificates are checked against it at start.
   stored in one transaction. A request that names a fixed setting with
   the value it has is not refused for that, so a program can send back
   what it read.
+- **A nameserver can be marked for use with an exit node**, in the file
+  (`use_with_exit_node`), the console and the API (`useWithExitNode`). A
+  device that uses an exit node asks the exit node for every name but
+  those a marked nameserver is there for. The API's endpoints that list
+  addresses alone cannot say which are marked, so a nameserver that is
+  still on the list keeps its mark. Tailscale's documentation does not
+  say what its service does there.
 - **Those who manage the network change DNS**: Owners, Admins and
   Network admins, as on Tailscale. IT admins, Billing admins and
   Auditors see it. The API scope is `dns`.
@@ -63,8 +70,6 @@ address and its certificates are checked against it at start.
   not turn it on without one. Here the two are independent, as in
   Headscale: clients answer for the tailnet's names without any
   nameserver.
-- A nameserver cannot be marked for use with an exit node
-  (`useWithExitNode`, #170). Asking for it is refused.
 
 ## Alternatives
 
