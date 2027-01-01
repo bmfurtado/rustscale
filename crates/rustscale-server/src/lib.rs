@@ -1205,7 +1205,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["alicia", "bob", "carol"]);
 
-        // A user with a node stays, keys and all, until the node is gone.
+        // A user goes with their keys and their device.
         let key = json!({"user": "alicia", "reusable": true});
         let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
         call(
@@ -1225,16 +1225,13 @@ mod tests {
             followup: None,
         };
         state.tailnet.register(input).await.unwrap();
-        let (status, body) = call(&app, "DELETE", "/v1/users/1", None).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(body["error"].as_str().unwrap().contains("1 node"), "{body}");
         let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
         assert_eq!(keys.as_array().unwrap().len(), 2);
 
-        let (status, _) = call(&app, "DELETE", "/v1/nodes/1", None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, _) = call(&app, "DELETE", "/v1/users/1", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes, json!([]));
         let (status, _) = call(&app, "DELETE", "/v1/users/1", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // Only bob's key is left, and the name is free again.

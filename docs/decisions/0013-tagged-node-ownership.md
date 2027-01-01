@@ -38,8 +38,11 @@ devices send each other files, as on Tailscale's own service.
   6. A tagged node that a user's login or a user's key registered
      keeps that user for as long as the user exists. Deleting the user
      leaves the node in place with no user, and it then belongs to its
-     tags alone, as in 5. Only nodes without tags keep a user from being
-     deleted. Headscale does the same.
+     tags alone, as in 5. Headscale does the same. The user's own
+     devices, those without tags, are deleted with them, as on
+     Tailscale's service, which the maintainer wants followed where its
+     behaviour is known (2026-12-31). Headscale refuses to delete a user
+     who has any.
 - **Tagged nodes do not get Taildrop.** With one account for all of them,
   a client takes any two tagged nodes for the same owner's. Given the
   file-sharing capability, a node tagged `tag:web` could then send files

@@ -41,10 +41,9 @@ pub(crate) enum UsersCommand {
         user: String,
         role: String,
     },
-    /// Remove a user, their pre-auth keys, and the keys they created
-    /// for other users (`--as`), which stop registering nodes. A user
-    /// who still has nodes without tags is not removed: delete those
-    /// nodes first. Tagged nodes stay and belong to their tags alone.
+    /// Remove a user and their devices, their pre-auth keys, and the
+    /// keys they created for other users (`--as`), which stop registering
+    /// nodes. Tagged nodes stay and belong to their tags alone.
     #[command(visible_alias = "delete")]
     Destroy {
         #[command(flatten)]
@@ -188,10 +187,21 @@ pub(crate) async fn run(
                         && k.user.as_ref() != Some(&user.login)
                 })
                 .count();
-            let mut question = format!(
-                "Remove user {:?} (id {}) and their pre-auth keys",
-                user.name, user.id
-            );
+            let nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
+            let devices: Vec<&str> = nodes
+                .iter()
+                .filter(|node| node.user.as_ref() == Some(&user.login) && node.tags.is_empty())
+                .map(|node| node.name.as_str())
+                .collect();
+            let mut question = format!("Remove user {:?} (id {}), ", user.name, user.id);
+            if !devices.is_empty() {
+                question.push_str(&format!(
+                    "their {} device(s) ({}) ",
+                    devices.len(),
+                    devices.join(", ")
+                ));
+            }
+            question.push_str("and their pre-auth keys");
             if for_others > 0 {
                 question.push_str(&format!(
                     ", and {for_others} key(s) they created for other users"
