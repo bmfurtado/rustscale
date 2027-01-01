@@ -1,6 +1,11 @@
 //! Client updates and the list of versions.
 
 use super::*;
+#[cfg(feature = "client-versions")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
@@ -88,6 +93,7 @@ fn a_client_asked_to_update_starts_updating_itself() {
 
 /// Serve `body` as JSON to every request on a port of this machine, for
 /// as long as the test runs, and return the URL.
+#[cfg(feature = "client-versions")]
 fn serve_json(body: &'static str) -> (String, Arc<AtomicUsize>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -117,6 +123,7 @@ fn serve_json(body: &'static str) -> (String, Arc<AtomicUsize>) {
 }
 
 #[test]
+#[cfg(feature = "client-versions")]
 #[ignore = "needs docker; run in the integration CI job"]
 fn a_client_older_than_the_newest_listed_is_shown_as_out_of_date() {
     require_docker!();
@@ -126,7 +133,7 @@ fn a_client_older_than_the_newest_listed_is_shown_as_out_of_date() {
     // client joined to it, and how the server lists that client. Each
     // server has a relay of its own and is gone when the call returns.
     let listed_under = |looks: bool, list: &'static str, out_of_date: bool| {
-        let relay = EmbeddedRelay::new().unwrap();
+        let relay = start_relay!(&net).unwrap();
         let (url, served) = serve_json(list);
         let config = format!(
             "{}\n[auto_update]\ncheck_client_versions = {looks}\n\

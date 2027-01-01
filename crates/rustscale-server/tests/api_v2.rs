@@ -3,15 +3,12 @@
 //!
 //! Run with: cargo test -p rustscale-server -- --ignored
 
-// The clients relay through the server's own relay.
-#![cfg(feature = "derp-server")]
-
 use std::path::Path;
 use std::time::Duration;
 
 use rustscale_harness::{
-    ApiClient, EmbeddedRelay, Nameserver, Network, RustscaleProcess, TailscaleNode,
-    provider_acceptance_tests, require_docker,
+    ApiClient, Nameserver, Network, RustscaleProcess, TailscaleNode, provider_acceptance_tests,
+    require_docker, start_relay,
 };
 use serde_json::{Value, json};
 
@@ -42,7 +39,7 @@ fn named<'a>(devices: &'a Value, hostname: &str) -> &'a Value {
 fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.set_policy(POLICY).unwrap();
@@ -237,7 +234,7 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
 fn tailscales_api_client_switches_device_approval_and_approves_a_waiting_device() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.create_user("alice").unwrap();
@@ -295,7 +292,7 @@ fn tailscales_api_client_switches_device_approval_and_approves_a_waiting_device(
 fn a_device_joins_with_an_oauth_clients_secret_as_its_auth_key() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.set_policy(POLICY).unwrap();
@@ -345,7 +342,7 @@ fn a_device_joins_with_an_oauth_clients_secret_as_its_auth_key() {
 fn tailscales_api_client_enables_the_routes_of_a_subnet_router() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.create_user("alice").unwrap();
@@ -416,7 +413,7 @@ fn tailscales_api_client_enables_the_routes_of_a_subnet_router() {
 fn a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.create_user("alice").unwrap();
@@ -477,7 +474,7 @@ fn a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api() {
 fn a_person_calls_the_api_with_their_own_access_token() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.create_user("alice").unwrap();
@@ -553,7 +550,7 @@ fn a_person_calls_the_api_with_their_own_access_token() {
 fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.create_user("alice").unwrap();
@@ -635,7 +632,7 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
 fn a_connected_client_uses_dns_settings_set_through_the_api() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let everything = Nameserver::start(
         &net,
         &[

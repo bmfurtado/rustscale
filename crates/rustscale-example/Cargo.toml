@@ -1,0 +1,37 @@
+[package]
+name = "rustscale-example"
+description = "An example of a rustscale with a plugin of one's own: what docs/plugins.md describes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "rustscale-example"
+path = "src/main.rs"
+
+# Only for this crate's tests: plugins for logins, credentials and DNS.
+[[bin]]
+name = "rustscale-badges"
+path = "test-server/main.rs"
+
+[dependencies]
+rustscale-plugin-api.workspace = true
+rustscale-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+# For `rustscale-badges` alone. Cargo has no dependencies of one program.
+base64.workspace = true
+rustscale-dns-rfc2136.workspace = true
+
+[dev-dependencies]
+rustscale-harness.workspace = true
+rustscale-plugin-api = { workspace = true, features = ["testing"] }
+tempfile = "3"
+
+[lints]
+workspace = true

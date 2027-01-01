@@ -1,7 +1,7 @@
 //! Users.
 
+use crate::admin;
 use clap::{Args, Subcommand};
-use rustscale_server::admin;
 
 use super::{Output, print_table, query_value};
 

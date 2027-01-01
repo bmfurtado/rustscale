@@ -26,6 +26,7 @@ rustscale-policy = { path = "crates/rustscale-policy", version = "0.0.1" }
 rustscale-core = { path = "crates/rustscale-core", version = "0.0.1" }
 rustscale-harness = { path = "crates/rustscale-harness", version = "0.0.1" }
 rustscale-web-ui = { path = "crates/rustscale-web-ui", version = "0.0.1" }
+rustscale-server = { path = "crates/rustscale-server", version = "0.0.1" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -41,6 +42,7 @@ ipnet = { version = "2", features = ["serde"] }
 ruzstd = "0.9"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util", "fs"] }

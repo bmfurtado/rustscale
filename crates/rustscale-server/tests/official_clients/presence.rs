@@ -3,9 +3,9 @@
 use super::*;
 
 /// A server that removes ephemeral nodes after `timeout` of inactivity.
-fn setup_with_ephemeral_timeout(timeout: &str) -> (Network, EmbeddedRelay, RustscaleProcess) {
+fn setup_with_ephemeral_timeout(timeout: &str) -> (Network, Relay, RustscaleProcess) {
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
         "{}\n[node.ephemeral]\ninactivity_timeout = \"{timeout}\"\n",

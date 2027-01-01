@@ -1,7 +1,7 @@
 //! Who is signed in to the admin console.
 
+use crate::admin;
 use clap::Subcommand;
-use rustscale_server::admin;
 
 use super::{Output, print_table};
 
