@@ -8,6 +8,15 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[[bin]]
+name = "rustscale-example"
+path = "src/main.rs"
+
+# Only for this crate's tests: a plugin that lets devices in.
+[[bin]]
+name = "rustscale-badges"
+path = "test-server/main.rs"
+
 [dependencies]
 rustscale-plugin-api.workspace = true
 rustscale-server.workspace = true

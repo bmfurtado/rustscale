@@ -1674,6 +1674,7 @@ description = "Plugins from outside rustscale, compiled into a build of one's ow
 status = "implemented"
 tests = [
     "rustscale-example::official_clients_get_the_relays_of_a_plugin",
+    "rustscale-example::official_clients_join_with_the_credential_of_a_plugin",
     "rustscale-example::a_build_with_a_plugin_names_it_and_checks_its_settings",
     "rustscale-server::what_a_plugin_adds_reaches_the_server_once_it_is_configured",
     "rustscale-server::devices_join_through_a_plugins_login_and_with_its_credential",

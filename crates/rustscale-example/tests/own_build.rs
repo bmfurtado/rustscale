@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use rustscale_harness::{Network, RustscaleProcess, TailscaleNode, require_docker};
+use rustscale_harness::{EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, require_docker};
 
 fn bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_rustscale-example"))
@@ -88,4 +88,45 @@ fn official_clients_get_the_relays_of_a_plugin() {
     let region = &map["Regions"]["900"];
     assert_eq!(region["RegionName"], "Home relay", "{map}");
     assert_eq!(region["Nodes"][0]["HostName"], "derp.example.com", "{map}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn official_clients_join_with_the_credential_of_a_plugin() {
+    require_docker!();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale-badges"));
+    let relay = EmbeddedRelay::new().unwrap();
+    let config = format!("{}\n[plugins.badges]\n", relay.rustscale_config());
+    let server = RustscaleProcess::start(bin, &config).unwrap();
+    server.create_user("ops").unwrap();
+    let net = Network::create().unwrap();
+    let up = |node: &TailscaleNode, key: &str| {
+        node.up(&server.login_server(), key, Duration::from_secs(30))
+            .unwrap()
+    };
+
+    // The plugin refuses what it does not know, and does not get to see
+    // what was meant to be a key of rustscale's own.
+    for (name, key, why) in [
+        ("bad", "badge-bad", "no badge starts with badge-"),
+        ("mistyped", "rskey-auth-mistyped", "invalid auth key"),
+    ] {
+        let node = TailscaleNode::start(&net, name).unwrap();
+        let refused = up(&node, key);
+        assert!(!refused.success, "{key}: {}", refused.output);
+        assert!(refused.output.contains(why), "{key}: {}", refused.output);
+    }
+    assert!(server.nodes().unwrap().is_empty());
+
+    let node = TailscaleNode::start(&net, "node-a").unwrap();
+    let joined = up(&node, "badge-good");
+    assert!(joined.success, "{}\n{}", joined.output, server.logs());
+    assert_eq!(server.nodes().unwrap()[0]["hostname"], "node-a");
+    let other = TailscaleNode::start(&net, "node-b").unwrap();
+    let key = server.create_auth_key("ops", &[]).unwrap();
+    let up = up(&other, &key);
+    assert!(up.success, "{}", up.output);
+    other.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    let pong = other.ping(&node.ipv4().unwrap()).unwrap();
+    assert!(pong.contains("pong"), "{pong}");
 }
