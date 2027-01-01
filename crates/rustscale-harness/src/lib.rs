@@ -14,6 +14,8 @@
 //! Environment variables:
 //! - `RUSTSCALE_TS_VERSION`: Tailscale image tag (default `stable`).
 //! - `RUSTSCALE_HEADSCALE_IMAGE`: reference Headscale image.
+//! - `RUSTSCALE_HEADSCALE_BETA_IMAGE`: the one for features only 0.30 has,
+//!   configured as that version wants it.
 //! - `RUSTSCALE_DEX_IMAGE`: the Dex identity provider image.
 //! - `RUSTSCALE_COREDNS_IMAGE`: the CoreDNS image for test nameservers.
 //! - `RUSTSCALE_BIND_IMAGE`: the BIND image for zones that take updates.

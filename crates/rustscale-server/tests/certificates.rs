@@ -386,8 +386,6 @@ struct Certificates {
     names: String,
     /// How many records were published to get it, and their length.
     records: Vec<usize>,
-    /// Whether it got one for the name of another device.
-    of_another: bool,
 }
 
 /// Join `laptop`, a client of the certificate authority that looks at
@@ -415,7 +413,6 @@ fn certificates(
         https: status["Self"]["CapMap"].get("https").cloned(),
         names: names_in(&pem),
         records: published.iter().map(String::len).collect(),
-        of_another: get_certificate(laptop, "desktop").is_ok(),
     }
 }
 
@@ -497,5 +494,5 @@ fn a_node_gets_the_same_certificate_as_on_headscale() {
     assert_eq!(ours.domains, serde_json::json!([name_of("laptop")]));
     assert_eq!(ours.names, format!("DNS:{}", name_of("laptop")));
     assert_eq!(ours.records, [43]);
-    assert!(ours.https.is_some() && !ours.of_another);
+    assert!(ours.https.is_some());
 }

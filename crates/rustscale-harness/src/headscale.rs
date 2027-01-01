@@ -158,8 +158,7 @@ pub struct HeadscaleSetup<'a> {
     /// Have nodes get certificates for names under a domain in a zone,
     /// and serve HTTPS, without which clients do not ask for any:
     /// they have to trust [`Headscale::ca_file`].
-    /// Runs the newest beta, the first release that can, unless
-    /// `RUSTSCALE_HEADSCALE_IMAGE` says which to run.
+    /// Runs the 0.30 beta, the first version that can.
     pub certificates: Option<HeadscaleCertificates<'a>>,
 }
 
@@ -352,8 +351,12 @@ impl Headscale {
     }
 
     fn run(net: &Network, run: &Run<'_>) -> anyhow::Result<Self> {
-        let image = std::env::var("RUSTSCALE_HEADSCALE_IMAGE")
-            .unwrap_or_else(|_| if run.beta { BETA_IMAGE } else { DEFAULT_IMAGE }.into());
+        let (variable, default) = if run.beta {
+            ("RUSTSCALE_HEADSCALE_BETA_IMAGE", BETA_IMAGE)
+        } else {
+            ("RUSTSCALE_HEADSCALE_IMAGE", DEFAULT_IMAGE)
+        };
+        let image = std::env::var(variable).unwrap_or_else(|_| default.into());
         let config_dir = tempfile::tempdir()?;
         let mut config = config_on(
             &Self::url(run.port, run.beta),
