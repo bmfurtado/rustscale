@@ -186,6 +186,7 @@ impl Rfc2136 {
             .deadline()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or(DEFAULT_TIMEOUT);
+        let deadline = Instant::now() + timeout;
         // Set once the nameserver may have received the update.
         let sent = AtomicBool::new(false);
         let exchange = async {
@@ -194,7 +195,7 @@ impl Rfc2136 {
             // Only connecting is tried at every address. The update goes to
             // the first that answers, and to no other if that fails: it may
             // have been applied.
-            let (stream, sender) = connect(&addresses, CONNECT_TIMEOUT, timeout).await?;
+            let (stream, sender) = connect(&addresses, CONNECT_TIMEOUT, deadline).await?;
             let signed = DnsMultiplexer::new(stream, sender)
                 .with_timeout(timeout)
                 .with_signer(self.signer.clone());
@@ -225,18 +226,21 @@ impl Rfc2136 {
     }
 }
 
-/// Connect to the first of `addresses` that accepts. The last one may take
-/// `timeout`, and each before it no more than `each`.
+/// Connect to the first of `addresses` that accepts, before `deadline`.
+/// Each but the last may take no more than `each`, and leaves those after
+/// it an equal share of the time.
 async fn connect(
     addresses: &[SocketAddr],
     each: Duration,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(Connection, BufDnsStreamHandle), Rfc2136Error> {
     let mut failures = Vec::new();
     for (n, &address) in addresses.iter().enumerate() {
-        let limit = match n + 1 == addresses.len() {
-            true => timeout,
-            false => each.min(timeout),
+        let left = deadline.saturating_duration_since(Instant::now());
+        let limit = match u32::try_from(addresses.len() - n) {
+            Ok(1) => left,
+            Ok(to_try) => each.min(left / to_try),
+            Err(_) => each,
         };
         let (connecting, sender) =
             TcpClientStream::new(address, None, Some(limit), TokioRuntimeProvider::new());
@@ -402,7 +406,7 @@ mod tests {
     async fn every_address_of_the_nameserver_is_tried_until_one_accepts() {
         use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-        let limit = Duration::from_secs(10);
+        let in_ten_seconds = || Instant::now() + Duration::from_secs(10);
         let each = Duration::from_millis(200);
         let any = || "127.0.0.1:0".parse::<SocketAddr>().unwrap();
         let listener = TcpListener::bind(any()).await.unwrap();
@@ -421,20 +425,26 @@ mod tests {
             queued.push(stream.unwrap());
         }
 
-        let reached = connect(&[refuses, silent, works], each, limit).await;
+        let reached = connect(&[refuses, silent, works], each, in_ten_seconds()).await;
         assert!(reached.is_ok(), "{:?}", reached.err());
         let (_, client) = listener.accept().await.unwrap();
         assert!(client.ip().is_loopback());
+        // A short time is shared out, so that the last is still tried.
+        let soon = Instant::now() + Duration::from_millis(1500);
+        let reached = connect(&[silent, silent, works], CONNECT_TIMEOUT, soon).await;
+        assert!(reached.is_ok(), "{:?}", reached.err());
         // The next address is left alone once one has accepted.
         let second = TcpListener::bind(any()).await.unwrap();
         let addresses = [works, second.local_addr().unwrap()];
-        assert!(connect(&addresses, each, limit).await.is_ok());
+        assert!(connect(&addresses, each, in_ten_seconds()).await.is_ok());
         assert!(
             tokio::time::timeout(each, second.accept()).await.is_err(),
             "both were connected to"
         );
 
-        let error = connect(&[silent, refuses], each, limit).await.err();
+        let error = connect(&[silent, refuses], each, in_ten_seconds())
+            .await
+            .err();
         let error = error.expect("nobody answers").to_string();
         for address in [silent, refuses] {
             assert!(error.contains(&address.to_string()), "{error}");
