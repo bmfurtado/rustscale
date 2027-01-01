@@ -324,6 +324,20 @@ impl Headscale {
         }
     }
 
+    /// Delete a user, as an administrator with `headscale users destroy`.
+    pub fn delete_user(&self, id: u64) -> anyhow::Result<()> {
+        let id = id.to_string();
+        self.container.exec_ok(&[
+            "headscale",
+            "users",
+            "destroy",
+            "--identifier",
+            &id,
+            "--force",
+        ])?;
+        Ok(())
+    }
+
     /// Create a user and return its numeric id.
     pub fn create_user(&self, name: &str) -> anyhow::Result<u64> {
         self.container

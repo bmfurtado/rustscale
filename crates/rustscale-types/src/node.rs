@@ -330,8 +330,8 @@ pub struct Node {
     pub id: NodeId,
     /// The user the node belongs to. A node without tags always has
     /// one. A tagged node is owned by its tags and has a user only if
-    /// one was behind its credential: someone's login, or a pre-auth
-    /// key made for a user.
+    /// one was behind its credential (someone's login, or a pre-auth
+    /// key made for a user) and that user still exists.
     pub user: Option<UserId>,
     /// The name the device reports for itself, reduced to a DNS label.
     /// Several nodes may share one.

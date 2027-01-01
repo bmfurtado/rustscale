@@ -103,12 +103,13 @@ every pre-auth key a creator, and checks tags against the creator.
 
 ## What a role allows besides tags
 
-Nothing yet: every administrative action goes through the socket. When
-the API v2 and the admin UI authorize callers, they follow Tailscale's
-table (policy and network settings: Owner, Admin, Network admin; users,
+The API v2 and the admin console authorize their callers by role
+([0017](0017-api-v2.md), [0023](0023-admin-console.md)), following
+Tailscale's table (policy and network settings: Owner, Admin, Network admin; users,
 roles and devices: Owner, Admin, IT admin; keys: those four; read-only:
 Billing admin and Auditor; Members administer nothing). That is where
-"who may create a key at all" is enforced; `--as` checks tags only.
+"who may create a key at all" is enforced; `--as`, on the socket, checks
+tags only.
 
 ## Changes to the plugin traits
 

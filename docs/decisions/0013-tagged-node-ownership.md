@@ -36,7 +36,10 @@ devices send each other files, as on Tailscale's own service.
      an SSH `check` rule never lets it in: there is no person to sign
      in.
   6. A tagged node that a user's login or a user's key registered
-     keeps that user, as before (#53).
+     keeps that user for as long as the user exists. Deleting the user
+     leaves the node in place with no user, and it then belongs to its
+     tags alone, as in 5. Only nodes without tags keep a user from being
+     deleted. Headscale does the same.
 - **Tagged nodes do not get Taildrop.** With one account for all of them,
   a client takes any two tagged nodes for the same owner's. Given the
   file-sharing capability, a node tagged `tag:web` could then send files
