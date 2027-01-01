@@ -15,7 +15,7 @@ use rustscale_types::{FilterRule, PortRange, ProviderIdentity, without_local};
 
 use crate::compile::{PolicyNode, PolicyUser, Tailnet};
 use crate::ipset::IpSet;
-use crate::model::{Alias, Owner, Policy, PolicyTest, parse_proto};
+use crate::model::{Alias, AutoGroup, Owner, Policy, PolicyTest, parse_proto};
 
 /// A `tests` or `sshTests` entry the policy does not satisfy, or that
 /// cannot be read.
@@ -416,13 +416,18 @@ impl Policy {
     }
 
     /// Whether the outcome of the policy's tests depends on which devices
-    /// are in which DNS zone, because a rule or a test names one. The
-    /// policy does not tell, so no made-up tailnet can answer for the real
-    /// one: [`AclPolicyEngine`](crate::AclPolicyEngine) then leaves the
-    /// tests to the server.
+    /// are in which DNS zone, because a rule or a test names one, or a rule
+    /// the source's own. The policy does not tell, so no made-up tailnet
+    /// can answer for the real one:
+    /// [`AclPolicyEngine`](crate::AclPolicyEngine) then leaves the tests to
+    /// the server.
     pub fn tests_depend_on_zones(&self) -> bool {
         let mut named = false;
         self.each_alias(&mut |alias| named |= matches!(alias, Alias::Zone(_)));
+        // A test cannot name the source's own zone, and is refused for it
+        // when it is run.
+        let own_zone = Alias::AutoGroup(AutoGroup::SelfZone);
+        self.each_rule_alias(&mut |alias| named |= *alias == own_zone);
         named && !(self.tests.is_empty() && self.ssh_tests.is_empty())
     }
 
@@ -442,18 +447,7 @@ impl Policy {
 
     /// Shows `see` whatever the rules and the policy's tests name.
     fn each_alias(&self, see: &mut dyn FnMut(&Alias)) {
-        for acl in &self.acls {
-            acl.sources.iter().for_each(&mut *see);
-            acl.destinations.iter().for_each(|dst| see(&dst.alias));
-        }
-        for grant in &self.grants {
-            grant.sources.iter().for_each(&mut *see);
-            grant.destinations.iter().for_each(&mut *see);
-        }
-        for rule in &self.ssh {
-            rule.sources.iter().for_each(&mut *see);
-            rule.destinations.iter().for_each(&mut *see);
-        }
+        self.each_rule_alias(see);
         for test in &self.ssh_tests {
             for written in std::iter::once(&test.src).chain(&test.dst) {
                 if let Ok(alias) = Alias::parse(written) {
@@ -472,6 +466,22 @@ impl Policy {
                     see(&alias);
                 }
             }
+        }
+    }
+
+    /// Shows `see` whatever the rules name.
+    fn each_rule_alias(&self, see: &mut dyn FnMut(&Alias)) {
+        for acl in &self.acls {
+            acl.sources.iter().for_each(&mut *see);
+            acl.destinations.iter().for_each(|dst| see(&dst.alias));
+        }
+        for grant in &self.grants {
+            grant.sources.iter().for_each(&mut *see);
+            grant.destinations.iter().for_each(&mut *see);
+        }
+        for rule in &self.ssh {
+            rule.sources.iter().for_each(&mut *see);
+            rule.destinations.iter().for_each(&mut *see);
         }
     }
 }

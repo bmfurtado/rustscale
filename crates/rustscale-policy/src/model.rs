@@ -58,6 +58,9 @@ pub enum AutoGroup {
     Tagged,
     /// The devices of the same user as the destination device.
     SelfDevices,
+    /// The devices in the same DNS zone as the source. Ours, not
+    /// Tailscale's, which has no zones.
+    SelfZone,
     /// Every address, including ones outside the tailnet.
     DangerAll,
     /// The untagged devices of the users holding a role:
@@ -72,6 +75,7 @@ impl AutoGroup {
             "autogroup:member" => Self::Member,
             "autogroup:tagged" => Self::Tagged,
             "autogroup:self" => Self::SelfDevices,
+            "autogroup:self-zone" => Self::SelfZone,
             "autogroup:danger-all" => Self::DangerAll,
             other => match role_autogroup(other) {
                 Some(role) => Self::Role(role),
@@ -86,6 +90,7 @@ impl AutoGroup {
             Self::Member => "autogroup:member",
             Self::Tagged => "autogroup:tagged",
             Self::SelfDevices => "autogroup:self",
+            Self::SelfZone => "autogroup:self-zone",
             Self::DangerAll => "autogroup:danger-all",
             Self::Role(Role::Owner) => "autogroup:owner",
             Self::Role(Role::Admin) => "autogroup:admin",
@@ -202,9 +207,10 @@ impl Owner {
                 group @ (AutoGroup::Member | AutoGroup::Tagged | AutoGroup::Role(_)) => {
                     Ok(Self::AutoGroup(group))
                 }
-                AutoGroup::Internet | AutoGroup::SelfDevices | AutoGroup::DangerAll => {
-                    invalid(format!("{text:?} not valid as an owner"))
-                }
+                AutoGroup::Internet
+                | AutoGroup::SelfDevices
+                | AutoGroup::SelfZone
+                | AutoGroup::DangerAll => invalid(format!("{text:?} not valid as an owner")),
             }
         } else if text.contains('@') {
             Ok(Self::User(user_name(text)))
@@ -510,7 +516,10 @@ impl Policy {
                     return invalid(format!("{host:?}: invalid address"));
                 }
                 Alias::AutoGroup(
-                    group @ (AutoGroup::SelfDevices | AutoGroup::Internet | AutoGroup::DangerAll),
+                    group @ (AutoGroup::SelfDevices
+                    | AutoGroup::SelfZone
+                    | AutoGroup::Internet
+                    | AutoGroup::DangerAll),
                 ) => {
                     return invalid(format!(
                         "{:?} not valid as a nodeAttrs target",
@@ -572,7 +581,9 @@ impl Policy {
                 Alias::Host(host) if !self.hosts.contains_key(host) => {
                     return invalid(format!("src=host not found: {host:?}"));
                 }
-                Alias::AutoGroup(group @ (AutoGroup::SelfDevices | AutoGroup::Internet)) => {
+                Alias::AutoGroup(
+                    group @ (AutoGroup::SelfDevices | AutoGroup::SelfZone | AutoGroup::Internet),
+                ) => {
                     return invalid(format!(
                         "{:?} not valid on the src side of a rule",
                         group.as_str()
@@ -688,7 +699,9 @@ impl Policy {
                 Alias::Host(host) if !self.hosts.contains_key(host) => {
                     return invalid(format!("src=host not found: {host:?}"));
                 }
-                Alias::AutoGroup(group @ (AutoGroup::SelfDevices | AutoGroup::Internet)) => {
+                Alias::AutoGroup(
+                    group @ (AutoGroup::SelfDevices | AutoGroup::SelfZone | AutoGroup::Internet),
+                ) => {
                     return invalid(format!(
                         "{:?} not valid on the src side of a rule",
                         group.as_str()

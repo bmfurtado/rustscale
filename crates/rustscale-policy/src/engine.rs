@@ -957,10 +957,116 @@ mod tests {
             "users": ["root"]}], "sshTests": [{"src": "alice@", "dst": ["tag:web"], "accept": ["root"]}]"#;
         assert_eq!(check(&[], ssh), [true, true]);
 
+        let own = r#""acls": [{"action": "accept", "src": ["*"], "dst": ["autogroup:self-zone:22"]}],
+            "tests": [{"src": "alice@", "deny": ["tag:web:22"]}, {"src": "alice@", "accept": ["alice@:22"]}]"#;
+        assert_eq!(check(&[], own), [true, true]);
+
         // Attributes give no access, so the tests still run.
         let wrong = r#""nodeAttrs": [{"target": ["zone:lisbon"], "attr": ["example-attr"]}],
             "acls": [], "tests": [{"src": "alice@", "accept": ["tag:web:22"]}]"#;
         assert_eq!(check(&[], wrong), [false, false]);
+    }
+
+    #[test]
+    fn a_rule_to_the_sources_own_zone_opens_each_zone_to_itself() {
+        let in_zone = |id, zone: &str, tags: &[&str]| Node {
+            zone: Some(zone.into()),
+            ..node(id, u64::from(id), tags)
+        };
+        let users = [1, 2, 3, 4, 5, 6].map(|id| User::local(UserId(id), format!("user{id}")));
+        let mut nodes = [
+            in_zone(1, "lisbon", &[]),
+            in_zone(2, "lisbon", &["tag:web"]),
+            in_zone(3, "porto", &[]),
+            in_zone(4, "porto", &["tag:web"]),
+            node(5, 5, &[]),
+            node(6, 6, &["tag:web"]),
+        ];
+        let zones = BTreeSet::from(["lisbon".to_owned(), "porto".to_owned()]);
+        let engine = AclPolicyEngine::new();
+        let reached = |rules: &str, nodes: &[Node]| {
+            let text = format!(r#"{{"tagOwners": {{"tag:web": []}}, {rules}}}"#);
+            let view = TailnetView {
+                users: &users,
+                nodes,
+                zones: &zones,
+            };
+            engine.check(&ctx(), Some(view), &text).unwrap();
+            engine.set_policy(&ctx(), Some(&text)).unwrap();
+            [1, 2, 3, 4, 5, 6].map(|id| peers(&engine, view, id))
+        };
+
+        // The two devices in no zone do not reach each other.
+        let each_site = [vec![2], vec![1], vec![4], vec![3], vec![], vec![]];
+        let acl =
+            r#""acls": [{"action": "accept", "src": ["*"], "dst": ["autogroup:self-zone:*"]}]"#;
+        assert_eq!(reached(acl, &nodes), each_site);
+        let grant = r#""grants": [{"src": ["autogroup:member"], "dst": ["autogroup:self-zone"],
+            "app": {"example.com/cap/a": [{}]}, "ip": ["22"]}]"#;
+        assert_eq!(reached(grant, &nodes), each_site);
+        // Who the sources leave out reaches nothing by it, and what
+        // stands beside it is open to all sources as before.
+        let from_lisbon = r#""acls": [{"action": "accept", "src": ["zone:lisbon"],
+            "dst": ["autogroup:self-zone:*"]}]"#;
+        assert_eq!(
+            reached(from_lisbon, &nodes),
+            [vec![2], vec![1], vec![], vec![], vec![], vec![]]
+        );
+        let beside = r#""grants": [{"src": ["zone:lisbon", "zone:porto"],
+            "dst": ["autogroup:self-zone", "user5@"], "ip": ["22"]}]"#;
+        assert_eq!(
+            reached(beside, &nodes),
+            [
+                vec![2, 5],
+                vec![1, 5],
+                vec![4, 5],
+                vec![3, 5],
+                vec![1, 2, 3, 4],
+                vec![]
+            ]
+        );
+
+        // The packet filter keeps the zones apart too.
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+            zones: &zones,
+        };
+        reached(acl, &nodes);
+        assert_eq!(
+            sources(&engine, view, 4).concat()[..2],
+            ["100.64.0.3", "100.64.0.4"]
+        );
+        // The policy's own tests can hold it to that.
+        let tested = format!(
+            r#"{acl}, "tests": [{{"src": "user1@", "accept": ["100.64.0.2:22"],
+                "deny": ["100.64.0.4:22"]}}]"#
+        );
+        reached(&tested, &nodes);
+
+        // A new zone needs no new rule.
+        nodes[4].zone = Some("faro".into());
+        nodes[5].zone = Some("faro".into());
+        assert_eq!(reached(acl, &nodes)[4..], [vec![6], vec![5]]);
+    }
+
+    #[test]
+    fn the_sources_own_zone_is_a_destination_alone() {
+        let engine = AclPolicyEngine::new();
+        for rules in [
+            r#""acls": [{"action": "accept", "src": ["autogroup:self-zone"], "dst": ["*:*"]}]"#,
+            r#""grants": [{"src": ["autogroup:self-zone"], "dst": ["*"], "ip": ["*"]}]"#,
+            r#""nodeAttrs": [{"target": ["autogroup:self-zone"], "attr": ["example-attr"]}]"#,
+            r#""tagOwners": {"tag:web": ["autogroup:self-zone"]}"#,
+            r#""tests": [{"src": "autogroup:self-zone", "deny": ["100.64.0.1:22"]}]"#,
+        ] {
+            match engine.check(&ctx(), None, &format!("{{{rules}}}")) {
+                Err(PluginError::Invalid(reason)) => {
+                    assert!(reason.contains("autogroup:self-zone"), "{rules}: {reason}");
+                }
+                other => panic!("{rules}: {other:?}"),
+            }
+        }
     }
 
     #[test]

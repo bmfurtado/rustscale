@@ -98,6 +98,7 @@ def selector (s : String) : Result Selector :=
       | "tagged" => .ok .tagged
       | "internet" => .ok .internet
       | "self" => .ok .self
+      | "self-zone" => .ok .selfZone
       | "danger-all" => .ok .dangerAll
       | role =>
         if ["owner", "admin", "it-admin", "network-admin", "billing-admin", "auditor"].contains role

@@ -1698,6 +1698,8 @@ tests = [
     "rustscale-policy::a_zones_tagged_devices_open_to_all_and_a_persons_to_them_alone",
     "rustscale-policy::a_check_from_a_zone_is_for_its_people_alone",
     "rustscale-policy::a_policy_names_the_devices_in_a_dns_zone",
+    "rustscale-policy::a_rule_to_the_sources_own_zone_opens_each_zone_to_itself",
+    "rustscale-policy::a_rule_to_the_sources_own_zone_stays_in_each_zone",
     "rustscale-policy::a_policy_that_names_an_unknown_dns_zone_is_refused",
     "rustscale-policy::tests_about_dns_zones_are_left_to_the_server",
     "rustscale-server::policy_check_says_when_it_leaves_tests_to_the_server",

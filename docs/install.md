@@ -515,6 +515,13 @@ The policy can name a zone as a source or a destination:
 {"action": "accept", "src": ["zone:lisbon"], "dst": ["zone:lisbon:445"]}
 ```
 
+`autogroup:self-zone` is the zone of whoever connects. This one rule lets
+each zone reach its own devices, and gives those in no zone nothing:
+
+```json
+{"action": "accept", "src": ["*"], "dst": ["autogroup:self-zone:*"]}
+```
+
 In an SSH rule a zone as the destination means its tagged devices. A
 person's own device there opens to nobody but that person.
 
