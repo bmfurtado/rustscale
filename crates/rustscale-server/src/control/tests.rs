@@ -217,6 +217,24 @@ struct NoiseClient {
 }
 
 impl NoiseClient {
+    /// The same client, to ask for something while a request waits.
+    fn another(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+        }
+    }
+
+    /// Return once the server has taken every request sent before this
+    /// one as far as it gets without waiting for something. It takes the
+    /// requests of a connection in the order they were sent, and the one
+    /// thread of a test runs its tasks in turn, so that is so when it
+    /// has answered one sent after them.
+    async fn taken(&mut self) {
+        // A request made by a task the test has just spawned goes first.
+        tokio::task::yield_now().await;
+        assert_eq!(self.get("/machine/no-such-endpoint").await.0, 404);
+    }
+
     async fn post(&mut self, path: &str, body: Value) -> hyper::Response<Incoming> {
         let req = hyper::Request::post(format!("http://localhost{path}"))
             .body(Full::from(serde_json::to_vec(&body).unwrap()))
@@ -1605,8 +1623,12 @@ async fn a_change_that_leaves_a_clients_map_as_it_is_sends_nothing() {
     let mut stream = a.map_stream(1, "").await;
     stream.raw().await.unwrap();
     server.state.tailnet.notify_changed();
-    let again = tokio::time::timeout(Duration::from_millis(300), stream.raw()).await;
-    assert!(again.is_err(), "{again:?}");
+    a.taken().await;
+    // The next thing the client hears is a change that does concern it.
+    let policy = r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:22"]}]}"#;
+    server.state.tailnet.set_policy(policy).await.unwrap();
+    let next = stream.raw().await.unwrap();
+    assert_eq!(fields(&next), ["PacketFilter"], "{next:#}");
 }
 
 #[test]
@@ -1792,12 +1814,16 @@ async fn interactive_registration_holds_the_followup_until_login_completes() {
     );
 
     // The client asks again with the URL and gets no answer yet.
-    let mut waiting = tokio::spawn(async move {
+    let mut same = a.another();
+    let waiting = tokio::spawn(async move {
         let res = a.register_with(1, "laptop", None, &url).await;
         (a, res)
     });
-    let early = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
-    assert!(early.is_err(), "the follow-up returned before the login");
+    same.taken().await;
+    assert!(
+        !waiting.is_finished(),
+        "the follow-up returned before the login"
+    );
 
     let login = rustscale_core::Approval::Login(alice());
     let tailnet = &server.state.tailnet;
@@ -2320,12 +2346,10 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
     assert_eq!(action["reject"], true, "{action}");
 
     // The device waits until an administrator vouches for her.
-    let mut waiting = NoiseClient {
-        sender: web.sender.clone(),
-    };
+    let mut waiting = web.another();
     let asked = wait.clone();
     let answer = tokio::spawn(async move { waiting.get(&asked).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    web.taken().await;
     assert!(!answer.is_finished());
     assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
     assert_eq!(
@@ -2464,8 +2488,9 @@ async fn an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_
     // device is already waiting for the answer, as a real one is: it is
     // not left waiting for an answer nobody can give any more.
     let later = SystemTime::now() + Duration::from_secs(3600);
+    let mut same = web.another();
     let ((_, action), ()) = tokio::join!(web.get(&wait), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        same.taken().await;
         tailnet
             .set_node_expiry(NodeId(1), Some(later))
             .await
@@ -2511,8 +2536,9 @@ async fn one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server() {
     // next in turn.
     let mut waiting = server.connect(2).await;
     let oldest = opened[0].1.clone();
+    let mut same = waiting.another();
     let (dropped, ()) = tokio::join!(waiting.get(&oldest), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        same.taken().await;
         for _ in 0..2 {
             opened.push(sign_in(&devices[0].get(&root_login(1, 2)).await.1));
         }
@@ -3865,12 +3891,12 @@ async fn a_node_is_refused_any_record_but_its_own_challenge() {
     // A fifth value at once is one too many.
     let own = "_acme-challenge.phone.ts.example.com";
     for letter in ['a', 'b', 'c', 'd'] {
-        let mut phone = server.connect(2).await;
+        let mut phone = phone.another();
         let value = challenge_value(letter);
         // Not waited for: a second value at a name is held back.
         tokio::spawn(async move { phone.set_dns(2, own, "TXT", &value).await });
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    phone.taken().await;
     let (status, body) = phone.set_dns(2, own, "TXT", &challenge_value('e')).await;
     assert_eq!(status, 429, "{body}");
     assert_eq!(zone.records.lock().unwrap().len(), 4);

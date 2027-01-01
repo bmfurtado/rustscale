@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 
 use crate::docker::{Container, Network, docker, unique_name};
-use crate::rustscale::free_port_for_container;
+use crate::rustscale::free_port;
 
 /// Pinned so differential results don't move under us; bump deliberately.
 pub(crate) const DEFAULT_IMAGE: &str = "headscale/headscale:0.29.8";
@@ -201,7 +201,7 @@ impl Headscale {
     /// container the kernel can give such a connection the very port it
     /// is about to listen on, so this is not one the kernel picks.
     pub fn oidc_port() -> anyhow::Result<u16> {
-        free_port_for_container()
+        free_port()
     }
 
     /// The redirect URI of a Headscale started on `port`.
