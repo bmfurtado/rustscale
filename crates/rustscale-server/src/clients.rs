@@ -82,8 +82,11 @@ impl Proxies {
     fn forwarded_for(&self, headers: &HeaderMap) -> Option<IpAddr> {
         let mut client = None;
         for value in headers.get_all(X_FORWARDED_FOR).iter().rev() {
-            for address in value.to_str().ok()?.rsplit(',') {
-                let address = parse_address(address.trim())?.to_canonical();
+            // Read one by one: a client may have sent bytes that are not
+            // text, and must not keep what follows them from being read.
+            for address in value.as_bytes().rsplit(|byte| *byte == b',') {
+                let text = std::str::from_utf8(address).ok()?;
+                let address = parse_address(text.trim())?.to_canonical();
                 client = Some(address);
                 if !self.trusts(address) {
                     return client;
@@ -230,6 +233,8 @@ impl IntoResponse for Full {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::HeaderValue;
+
     use super::*;
 
     fn headers(list: &[(&'static str, &str)]) -> HeaderMap {
@@ -280,6 +285,12 @@ mod tests {
         ] {
             assert_eq!(from("10.0.0.1", list), source("192.0.2.7"), "{list:?}");
         }
+        // Also where the client sent something that is not text.
+        let mut not_text = HeaderMap::new();
+        let value = HeaderValue::from_bytes(b"\xff, 192.0.2.7").unwrap();
+        not_text.insert(X_FORWARDED_FOR, value);
+        let found = proxies.source(address("10.0.0.1"), &not_text);
+        assert_eq!(found, source("192.0.2.7"));
         // A client in the proxies' own network.
         assert_eq!(from("10.0.0.1", &["10.0.0.9"]), source("10.0.0.9"));
         // A proxy that does not say leaves it open.
