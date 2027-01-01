@@ -21,12 +21,10 @@ use rustscale_derp_server::{
 };
 use rustscale_types::NodeKey;
 
-pub(crate) mod places;
-
-use self::places::Places;
 use crate::AppState;
 use crate::clients::CameFrom;
 use crate::config::{Config, DerpServer};
+use crate::places::Places;
 
 /// Connections that may be proving their key to the relay at once, in all
 /// and from one address. Each takes a moment, and ten seconds at most.

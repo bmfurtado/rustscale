@@ -18,8 +18,8 @@ use rustscale_types::{MachineKey, Node, NodeKey};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use super::places::Places;
 use crate::config::Config;
+use crate::places::Places;
 use crate::{AppState, build_tailnet, router};
 
 struct Server {

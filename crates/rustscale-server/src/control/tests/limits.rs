@@ -10,15 +10,24 @@ const BEHIND_A_PROXY: &str = "trusted_proxies = [\"127.0.0.1\"]";
 impl Server {
     /// Ask for a Noise session from `address`, as the proxy says.
     async fn upgrade_from(&self, machine: u8, address: &str) -> hyper::Response<Incoming> {
+        self.send_handshake(&self.handshake_of(machine), address)
+            .await
+    }
+
+    fn handshake_of(&self, machine: u8) -> Vec<u8> {
         let secret = StaticSecret::from([machine; 32]);
         let (init, _) =
             rustscale_noise::client_initiate(&secret, &self.state.control_key.public(), 130);
+        init.to_vec()
+    }
+
+    async fn send_handshake(&self, init: &[u8], address: &str) -> hyper::Response<Incoming> {
         let req = hyper::Request::post("/ts2021")
             .header("host", "localhost")
             .header("upgrade", UPGRADE_PROTOCOL)
             .header("connection", "upgrade")
             .header("x-forwarded-for", address)
-            .header(HANDSHAKE_HEADER, base64_encode(&init))
+            .header(HANDSHAKE_HEADER, base64_encode(init))
             .body(Full::default())
             .unwrap();
         self.http1(req).await
@@ -46,6 +55,54 @@ async fn connections_of_strangers_are_limited_by_address_and_devices_get_in() {
     assert_eq!(server.upgrade_from(2, "192.0.2.2").await.status(), 101);
     drop(held);
     assert_eq!(server.upgrade_from(2, "192.0.2.1").await.status(), 101);
+}
+
+/// Anyone can send a handshake again that they saw a device send. Past the
+/// limit on strangers, such copies take each other's places, and never
+/// that of a device that has asked for something.
+#[tokio::test]
+async fn a_devices_handshake_sent_again_is_no_way_around_the_limit() {
+    let server = server_with(BEHIND_A_PROXY).await;
+    let key = server.auth_key("alice", Default::default()).await;
+    let mut device = server.connect(1).await;
+    device.register(1, "a", Some(&key)).await;
+    let address = "192.0.2.1";
+    let source = Some(address.parse::<std::net::IpAddr>().unwrap().into());
+    let strangers: Vec<_> = (0..MAX_STRANGERS_PER_SOURCE)
+        .map(|_| server.state.strangers.take(source).unwrap())
+        .collect();
+
+    let mut device = server
+        .connect_from(1, 130, Arc::default(), Some(address))
+        .await;
+    device.taken().await;
+    let unproven = &server.state.unproven;
+    let given_back = async {
+        while unproven.taken() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), given_back)
+        .await
+        .unwrap();
+
+    let seen = server.handshake_of(1);
+    let copy = server.send_handshake(&seen, address).await;
+    assert_eq!(copy.status(), 101);
+    let mut copy = TokioIo::new(hyper::upgrade::on(copy).await.unwrap());
+    let others: Vec<_> = (1..MAX_STRANGERS_PER_SOURCE)
+        .map(|_| unproven.take(source))
+        .collect();
+    assert_eq!(unproven.taken(), MAX_STRANGERS_PER_SOURCE);
+    let another = server.send_handshake(&seen, address).await;
+    assert_eq!(another.status(), 101);
+    assert_eq!(unproven.taken(), MAX_STRANGERS_PER_SOURCE);
+    let mut rest = Vec::new();
+    let closed = tokio::io::AsyncReadExt::read_to_end(&mut copy, &mut rest);
+    let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+    assert!(closed.is_ok(), "the first copy is still open");
+    device.taken().await;
+    drop((strangers, others));
 }
 
 #[tokio::test]

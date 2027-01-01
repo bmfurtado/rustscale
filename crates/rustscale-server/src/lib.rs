@@ -22,6 +22,7 @@ pub mod derp;
 mod login;
 pub mod metrics;
 pub mod offline;
+mod places;
 mod plugins;
 pub mod tailcfg;
 pub mod tcp;
@@ -75,9 +76,12 @@ pub struct AppState {
     proxies: Arc<clients::Proxies>,
     /// Connections of machines that are not in the tailnet.
     strangers: Arc<clients::Limit>,
+    /// Connections past that limit that name a machine of the tailnet and
+    /// have not shown yet that they are its.
+    unproven: Arc<places::Places>,
     /// Connections to the relay that have not proven their key.
     #[cfg(feature = "derp-server")]
-    relay_handshakes: Arc<derp::places::Places>,
+    relay_handshakes: Arc<places::Places>,
     /// The relay this server runs itself, if any.
     #[cfg(feature = "derp-server")]
     relay: Option<Arc<rustscale_derp_server::Relay>>,
@@ -108,6 +112,7 @@ impl AppState {
             web: true,
             proxies: Arc::default(),
             strangers: control::limit_strangers(),
+            unproven: control::limit_unproven(),
             #[cfg(feature = "derp-server")]
             relay_handshakes: derp::limit_handshakes(),
             #[cfg(feature = "derp-server")]

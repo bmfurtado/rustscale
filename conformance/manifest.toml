@@ -1124,6 +1124,7 @@ tests = [
     "rustscale-core::logins_waiting_at_one_address_are_limited",
     "rustscale-server::connections_of_strangers_are_limited_by_address_and_devices_get_in",
     "rustscale-server::a_connection_stops_counting_as_a_strangers_when_its_machine_joins",
+    "rustscale-server::a_devices_handshake_sent_again_is_no_way_around_the_limit",
     "rustscale-server::a_session_that_asks_for_nothing_is_closed",
     "rustscale-server::relay_connections_that_prove_nothing_are_limited_by_address",
     "rustscale-server::a_flood_of_sign_ins_from_one_address_leaves_the_others_alone",

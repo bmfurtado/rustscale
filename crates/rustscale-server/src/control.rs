@@ -34,6 +34,7 @@ use self::peers::WrittenPeers;
 use crate::AppState;
 use crate::clients::{CameFrom, Limit, Slot};
 use crate::metrics::{self, MapResponse, Registration};
+use crate::places::{Place, Places};
 use crate::tailcfg::{self, parse_key};
 
 /// How often an idle map stream gets a keep-alive. Clients treat a stream
@@ -73,6 +74,18 @@ const LOGIN_RETRY_AFTER: &str = "60";
 pub(crate) fn limit_strangers() -> Arc<Limit> {
     Limit::new(
         "connections of machines that are not in the tailnet",
+        MAX_STRANGERS,
+        MAX_STRANGERS_PER_SOURCE,
+    )
+}
+
+/// Anyone who has seen a device open a connection can send its handshake
+/// again, and only the first request shows that it is the device. So
+/// there are only as many places again for devices let in past the limit
+/// on strangers, until they ask for something.
+pub(crate) fn limit_unproven() -> Arc<Places> {
+    Places::new(
+        "connections that name a device and have asked for nothing",
         MAX_STRANGERS,
         MAX_STRANGERS_PER_SOURCE,
     )
@@ -173,27 +186,26 @@ async fn upgrade(
 
     let machine_key = MachineKey::from_bytes(accepted.machine_key);
     // Devices of the tailnet are let in however many strangers there are.
-    let stranger = match state.strangers.take(source.0) {
-        Ok(slot) => Some(slot),
-        Err(_) if is_in_tailnet(&state, &machine_key).await => None,
-        Err(full) => return full.into_response(),
+    let (stranger, unproven) = match state.strangers.take(source.0) {
+        Ok(slot) => (Some(slot), None),
+        Err(full) => {
+            let place = state.unproven.take(source.0);
+            let known = tokio::select! {
+                known = is_in_tailnet(&state, &machine_key) => known,
+                () = place.lost() => false,
+            };
+            if !known {
+                return full.into_response();
+            }
+            (None, Some(place))
+        }
     };
-    let counted = stranger.is_some();
     let session = Session {
         machine_key,
         source,
         stranger: Arc::new(Mutex::new(stranger)),
         version: accepted.protocol_version,
     };
-    if counted {
-        // Not waited for: a slow store must not hold up who connects.
-        let (state, session) = (state.clone(), session.clone());
-        tokio::spawn(async move {
-            if is_in_tailnet(&state, &session.machine_key).await {
-                session.is_no_stranger();
-            }
-        });
-    }
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
@@ -205,7 +217,7 @@ async fn upgrade(
             }
         };
         tracing::debug!(%machine_key, version = accepted.protocol_version, "noise session opened");
-        if let Err(e) = serve_session(state, io, accepted, session).await {
+        if let Err(e) = serve_session(state, io, accepted, session, unproven).await {
             tracing::debug!(%machine_key, error = %e, "noise session ended");
         }
     });
@@ -223,6 +235,7 @@ async fn serve_session<S>(
     mut io: S,
     accepted: rustscale_noise::Accepted,
     session: Session,
+    unproven: Option<Place>,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -260,19 +273,30 @@ where
             state.metrics.clone(),
             metrics::track_http,
         ))
-        .with_state(state)
-        .layer(Extension(session))
+        .with_state(state.clone())
+        .layer(Extension(session.clone()))
         .layer(axum::middleware::map_request(move |request: Request| {
             asks.notify_one();
             std::future::ready(request)
         }));
     let silent = async {
-        if tokio::time::timeout(FIRST_REQUEST_TIMEOUT, asked.notified())
-            .await
-            .is_ok()
-        {
-            std::future::pending::<()>().await;
+        let lost = async {
+            match &unproven {
+                Some(place) => place.lost().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = asked.notified() => {}
+            () = lost => return "others needed its place",
+            () = tokio::time::sleep(FIRST_REQUEST_TIMEOUT) => return "it took too long",
         }
+        // Only the machine the handshake named can have asked.
+        drop(unproven);
+        if is_in_tailnet(&state, &session.machine_key).await {
+            session.is_no_stranger();
+        }
+        std::future::pending().await
     };
     let serving = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
@@ -281,7 +305,7 @@ where
         .serve_connection(TokioIo::new(app), TowerToHyperService::new(router));
     tokio::select! {
         served = serving => Ok(served?),
-        () = silent => anyhow::bail!("the client asked for nothing"),
+        why = silent => anyhow::bail!("the client asked for nothing: {why}"),
     }
 }
 

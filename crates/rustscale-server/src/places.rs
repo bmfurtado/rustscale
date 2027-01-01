@@ -1,4 +1,4 @@
-//! Places for connections to the relay whose clients are not known yet.
+//! Places for connections whose clients have yet to prove who they are.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

@@ -42,9 +42,13 @@ they would all be locked out by the first that misbehaves.
    | Console sign-ins | 100 | 1,000 |
 
 5. **Devices of the tailnet always get in.** The Noise handshake names the
-   machine before anything else happens. A connection stops counting once
-   the store says that its machine is in the tailnet, or when it joins,
-   and when the limit is reached the store is asked first.
+   machine, and when the limit is reached the store is asked whether it is
+   in the tailnet. But anyone who saw a handshake can send it again, and
+   only the first request shows that it is the device. So a connection
+   counts as a stranger's until the first request of a machine in the
+   tailnet, or until its machine joins. Those let in past the limit have
+   as many places again until they ask for something, and a new one takes
+   the place of the oldest.
 6. **A refusal says when to come back.** A device over the limit on logins
    gets `429` with `Retry-After`. Tailscale's clients know that answer to
    a registration: since 1.98 they tell the user that it is rate limited,
