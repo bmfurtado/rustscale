@@ -364,11 +364,41 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_buffering off;
         proxy_read_timeout 1d;
     }
 }
 ```
+
+Then tell rustscale the address the proxy connects from:
+
+```toml
+trusted_proxies = ["127.0.0.1", "::1"]
+```
+
+To rustscale every client behind a proxy has the proxy's address, and the
+proxy names the real one in `X-Forwarded-For`. Anyone can send that
+header, so rustscale reads it only from the addresses listed here. It
+needs to know because it limits what one address can hold of it, and one
+client could otherwise use up what there is for all. Without the setting
+the server works, and the log says that there seems to be a proxy.
+
+- Caddy and the nginx configuration above send the header. Another proxy
+  must set it or add to it. One that passes on what a client sent lets
+  clients choose their own address.
+- A proxy in a container or on another machine connects from an address of
+  its own, which the log names. A range such as `172.18.0.0/16` works too;
+  list only networks where nobody but the proxy can reach rustscale.
+
+What one address (for IPv6, one /64) can hold at once:
+
+| | One address | In all | Past that |
+| --- | --- | --- | --- |
+| Connections of machines that are not in the tailnet | 500 | 5,000 | refused; devices of the tailnet still get in |
+| Devices waiting for someone to log them in | 200 | 10,000 | told to ask again after a minute; auth keys still work |
+| Connections to the built-in relay that have not proven their key | 200 | 2,000 | refused |
+| Sign-ins to the admin console | 100 | 1,000 | the oldest one gives way |
 
 Proxies and tunnels that only pass WebSocket upgrades, Cloudflare's among
 them, do not work.

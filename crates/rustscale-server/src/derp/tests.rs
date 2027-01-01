@@ -17,6 +17,7 @@ use rustscale_noise::ControlKey;
 use rustscale_types::{MachineKey, Node, NodeKey};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
+use crate::clients::Limit;
 use crate::config::Config;
 use crate::{AppState, build_tailnet, router};
 
@@ -25,6 +26,7 @@ struct Server {
     stun: SocketAddr,
     tailnet: Tailnet,
     relay: Arc<Relay>,
+    handshakes: Arc<Limit>,
     _dir: tempfile::TempDir,
 }
 
@@ -54,14 +56,17 @@ async fn server(extra: &str) -> Server {
         &config.server_url,
     )
     .with_relay(Some(Arc::clone(&relay)));
+    let handshakes = Arc::clone(&state.relay_handshakes);
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         addr,
         stun,
         tailnet,
         relay,
+        handshakes,
         _dir: dir,
     }
 }
@@ -349,6 +354,7 @@ async fn a_server_without_the_relay_has_no_relay_endpoints() {
             RelayKey::generate().unwrap(),
             Arc::new(rustscale_derp_server::AdmitAll),
         ),
+        handshakes: super::limit_handshakes(),
         _dir: tempfile::tempdir().unwrap(),
     };
     for path in ["/derp", "/derp/probe", "/derp/latency-check"] {
@@ -374,4 +380,44 @@ async fn the_relay_is_announced_to_nodes_at_the_servers_address() {
     assert_eq!(node.stun_port, Some(server.stun.port()));
     assert_eq!(node.ipv4, Some("203.0.113.9".parse().unwrap()));
     assert!(!node.stun_only);
+}
+
+/// Clients that connect and prove nothing hold only so many places, and
+/// give them back when they have proven their key or given up.
+#[tokio::test]
+async fn relay_connections_that_prove_nothing_are_limited_by_address() {
+    let server = server("").await;
+    let here = Some(server.addr.ip().into());
+    let places = || {
+        let mut taken = Vec::new();
+        while let Ok(slot) = server.handshakes.take(here) {
+            taken.push(slot);
+        }
+        taken
+    };
+    assert_eq!(places().len(), super::MAX_HANDSHAKES_PER_SOURCE);
+
+    let silent = server.upgrade().await;
+    let mut held = places();
+    assert_eq!(held.len(), super::MAX_HANDSHAKES_PER_SOURCE - 1);
+    let refused = server.request("GET", "/derp", "DERP").await;
+    assert_eq!(refused.status(), 429);
+    assert!(refused.headers().contains_key("retry-after"));
+
+    // A node is connected for good, and takes no place once it is.
+    held.pop();
+    let key = RelayKey::generate().unwrap();
+    server.register(1, &key).await;
+    let _node = server.connect(&key).await.unwrap();
+    assert_eq!(places().len(), 1);
+
+    drop(silent);
+    let given_back = async {
+        while places().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), given_back)
+        .await
+        .unwrap();
 }

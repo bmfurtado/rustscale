@@ -23,6 +23,7 @@ mod registration;
 mod relays;
 mod routes;
 mod snapshot;
+mod source;
 mod ssh_check;
 mod users;
 mod web_session;
@@ -58,6 +59,7 @@ pub use ping::Ping;
 pub use registration::{Approval, RegisterInput, RegisterOutcome};
 pub use rustscale_types::{DnsChoices, Resolver};
 use snapshot::Snapshot;
+pub use source::Source;
 use ssh_check::SshChecks;
 pub use ssh_check::{
     DEFAULT_CHECK_PERIOD, PendingSshCheck, SshCheckAnswer, SshCheckDecision, SshCheckRefusal,

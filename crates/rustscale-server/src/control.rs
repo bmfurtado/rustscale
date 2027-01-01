@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use axum::body::{Body, Bytes};
@@ -16,8 +17,8 @@ use base64::Engine;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustscale_core::{
-    ChallengeError, NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer, SshCheckRefusal,
-    SshConnection, as_devices_name_it,
+    ChallengeError, CoreResult, NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer,
+    SshCheckRefusal, SshConnection, as_devices_name_it,
 };
 use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
 use rustscale_plugin_api::RegistrationId;
@@ -25,9 +26,10 @@ use rustscale_types::{
     DiscoKey, IpNet, MachineKey, NodeId, NodeKey, UserId, check_hostinfo, is_exit_route,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::AppState;
+use crate::clients::{CameFrom, Limit, Slot};
 use crate::metrics::{self, MapResponse, Registration};
 use crate::tailcfg::{self, parse_key};
 
@@ -49,6 +51,30 @@ const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// Endpoints kept per node; clients put the preferred ones first.
 const MAX_ENDPOINTS: usize = 256;
 
+/// Connections of machines that are not in the tailnet, in all and from
+/// one address. Anyone can open one, with a machine key made up for it;
+/// a device holds one while someone logs it in. There is room for more of
+/// them than for logins that wait at one address, so that those leave
+/// some for devices that come with an auth key.
+const MAX_STRANGERS: usize = 5_000;
+const MAX_STRANGERS_PER_SOURCE: usize = 500;
+/// How long a connection may take over its first request. Clients open
+/// one when they have something to ask.
+const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the store may take to say whether a machine is known.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many seconds a client is told to wait before it asks for a login
+/// again when too many are in progress.
+const LOGIN_RETRY_AFTER: &str = "60";
+
+pub(crate) fn limit_strangers() -> Arc<Limit> {
+    Limit::new(
+        "connections of machines that are not in the tailnet",
+        MAX_STRANGERS,
+        MAX_STRANGERS_PER_SOURCE,
+    )
+}
+
 /// Routes served over plain HTTP(S).
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -57,11 +83,37 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The client identity established by the Noise handshake.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Session {
     machine_key: MachineKey,
+    source: CameFrom,
+    /// What counts the connection as a stranger's, until its machine is
+    /// in the tailnet.
+    stranger: Arc<Mutex<Option<Slot>>>,
     /// The capability version the client opened the connection with.
     version: u16,
+}
+
+impl Session {
+    /// Count the connection as a stranger's no longer.
+    fn is_no_stranger(&self) {
+        let mut stranger = self.stranger.lock().unwrap_or_else(PoisonError::into_inner);
+        stranger.take();
+    }
+}
+
+/// Whether the tailnet has a device on the machine with `key`. No, if the
+/// store does not say within [`LOOKUP_TIMEOUT`].
+async fn is_in_tailnet(state: &AppState, key: &MachineKey) -> bool {
+    let store = &state.tailnet.plugins().store;
+    match tokio::time::timeout(LOOKUP_TIMEOUT, store.nodes_by_machine_key(key)).await {
+        Ok(Ok(nodes)) => !nodes.is_empty(),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "looking up a client's machine key");
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 /// The oldest Tailscale release served, and the capability version it
@@ -79,7 +131,11 @@ async fn noise_key(State(state): State<AppState>) -> Json<tailcfg::OverTlsPublic
     })
 }
 
-async fn upgrade(State(state): State<AppState>, mut req: Request) -> Response {
+async fn upgrade(
+    State(state): State<AppState>,
+    Extension(source): Extension<CameFrom>,
+    mut req: Request,
+) -> Response {
     let wants_ts2021 = req
         .headers()
         .get(header::UPGRADE)
@@ -112,6 +168,30 @@ async fn upgrade(State(state): State<AppState>, mut req: Request) -> Response {
         }
     };
 
+    let machine_key = MachineKey::from_bytes(accepted.machine_key);
+    // Devices of the tailnet are let in however many strangers there are.
+    let stranger = match state.strangers.take(source.0) {
+        Ok(slot) => Some(slot),
+        Err(_) if is_in_tailnet(&state, &machine_key).await => None,
+        Err(full) => return full.into_response(),
+    };
+    let counted = stranger.is_some();
+    let session = Session {
+        machine_key,
+        source,
+        stranger: Arc::new(Mutex::new(stranger)),
+        version: accepted.protocol_version,
+    };
+    if counted {
+        // Not waited for: a slow store must not hold up who connects.
+        let (state, session) = (state.clone(), session.clone());
+        tokio::spawn(async move {
+            if is_in_tailnet(&state, &session.machine_key).await {
+                session.is_no_stranger();
+            }
+        });
+    }
+
     let on_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         let io = match on_upgrade.await {
@@ -121,9 +201,8 @@ async fn upgrade(State(state): State<AppState>, mut req: Request) -> Response {
                 return;
             }
         };
-        let machine_key = MachineKey::from_bytes(accepted.machine_key);
         tracing::debug!(%machine_key, version = accepted.protocol_version, "noise session opened");
-        if let Err(e) = serve_session(state, io, accepted).await {
+        if let Err(e) = serve_session(state, io, accepted, session).await {
             tracing::debug!(%machine_key, error = %e, "noise session ended");
         }
     });
@@ -140,16 +219,13 @@ async fn serve_session<S>(
     state: AppState,
     mut io: S,
     accepted: rustscale_noise::Accepted,
+    session: Session,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     io.write_all(&accepted.response).await?;
     io.flush().await?;
-    let session = Session {
-        machine_key: MachineKey::from_bytes(accepted.machine_key),
-        version: accepted.protocol_version,
-    };
     if session.version < OLDEST_CLIENT_VERSION {
         tracing::info!(
             machine_key = %session.machine_key,
@@ -170,6 +246,8 @@ where
     app.write_all(&rustscale_noise::early_payload(&early))
         .await?;
 
+    let asked = Arc::new(Notify::new());
+    let asks = Arc::clone(&asked);
     let router = noise_routes()
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -180,14 +258,28 @@ where
             metrics::track_http,
         ))
         .with_state(state)
-        .layer(Extension(session));
-    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .layer(Extension(session))
+        .layer(axum::middleware::map_request(move |request: Request| {
+            asks.notify_one();
+            std::future::ready(request)
+        }));
+    let silent = async {
+        if tokio::time::timeout(FIRST_REQUEST_TIMEOUT, asked.notified())
+            .await
+            .is_ok()
+        {
+            std::future::pending::<()>().await;
+        }
+    };
+    let serving = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .keep_alive_interval(PING_INTERVAL)
         .keep_alive_timeout(PING_TIMEOUT)
-        .serve_connection(TokioIo::new(app), TowerToHyperService::new(router))
-        .await?;
-    Ok(())
+        .serve_connection(TokioIo::new(app), TowerToHyperService::new(router));
+    tokio::select! {
+        served = serving => Ok(served?),
+        () = silent => anyhow::bail!("the client asked for nothing"),
+    }
 }
 
 /// Answer every request of a client older than [`OLDEST_CLIENT`] with a
@@ -533,18 +625,36 @@ async fn register(
         followup: crate::login::registration_in_url(&req.followup),
     };
 
-    let (resp, outcome) = register_response(&state, &session, input).await;
+    let registered = state.tailnet.register_from(input, session.source.0).await;
+    match &registered {
+        Ok(RegisterOutcome::Busy) => {
+            tracing::info!(machine_key = %session.machine_key, source = ?session.source.0,
+                "registration refused: too many logins are in progress");
+            state.metrics.registration(Registration::Denied);
+            // Clients since 1.98 tell their user so and ask again after
+            // that time; older ones ask again on their own.
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, LOGIN_RETRY_AFTER)],
+                "too many logins are in progress; try again later",
+            )
+                .into_response();
+        }
+        Ok(RegisterOutcome::Authorized { .. }) => session.is_no_stranger(),
+        _ => {}
+    }
+    let (resp, outcome) = register_response(&state, &session, registered).await;
     state.metrics.registration(outcome);
     Json(resp).into_response()
 }
 
-/// Run a registration, and say how it ended along with the answer.
+/// The answer to a registration, and how it ended.
 async fn register_response(
     state: &AppState,
     session: &Session,
-    input: RegisterInput,
+    registered: CoreResult<RegisterOutcome>,
 ) -> (tailcfg::RegisterResponse, Registration) {
-    let outcome = match state.tailnet.register(input).await {
+    let outcome = match registered {
         Ok(o) => o,
         Err(e) => {
             tracing::error!(error = %e, "registration failed");
@@ -626,6 +736,10 @@ async fn register_response(
                 ..Default::default()
             },
             Registration::LoginRequired,
+        ),
+        RegisterOutcome::Busy => (
+            register_error("too many logins are in progress; try again later"),
+            Registration::Denied,
         ),
         RegisterOutcome::Denied { reason } => {
             tracing::info!(machine_key = %session.machine_key, %reason, "registration denied");

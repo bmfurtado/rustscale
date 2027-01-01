@@ -283,7 +283,11 @@ impl Relay {
     /// Serve one client on `io`, a connection already upgraded to DERP,
     /// until it ends. The error says why it ended; a client hanging up is
     /// an error like any other.
-    pub async fn serve<S>(self: &Arc<Self>, io: S) -> RelayError
+    ///
+    /// `handshaking` is dropped as soon as the client has proven its key
+    /// and is admitted, or has failed to: whoever bounds the connections
+    /// of clients nobody knows yet counts this one until then.
+    pub async fn serve<S>(self: &Arc<Self>, io: S, handshaking: impl Send) -> RelayError
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
@@ -304,6 +308,7 @@ impl Relay {
                 return RelayError::HandshakeTimeout;
             }
         };
+        drop(handshaking);
         self.counters.accepted.fetch_add(1, Ordering::Relaxed);
 
         let client = Arc::new(Client {

@@ -17,6 +17,15 @@ listen_addr = "0.0.0.0:8080"
 # tls_cert_path = "/etc/rustscale/tls/fullchain.pem"
 # tls_key_path = "/etc/rustscale/tls/privkey.pem"
 
+# The reverse proxies in front of the server, as addresses or ranges. Only
+# they are believed when they say, in `X-Forwarded-For`, which address a
+# request comes from. rustscale limits what one address can hold of it:
+# connections of devices it does not know, waiting logins and console
+# sign-ins. Without this it cannot tell the clients of a proxy apart, and
+# one of them can use up what there is for all. The proxy must set the
+# header itself or add to it, not pass on what a client sent.
+# trusted_proxies = ["127.0.0.1", "::1"]
+
 # The server's Noise private key, created on first start. Clients pin the
 # matching public key: if this file is lost, every node has to log in again.
 noise_private_key_path = "/var/lib/rustscale/noise_private.key"

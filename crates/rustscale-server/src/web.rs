@@ -22,14 +22,14 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State};
 use axum::http::header::{self, HeaderMap};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rustscale_core::{ConsoleSignIn, CoreError, SessionUse};
+use rustscale_core::{ConsoleSignIn, CoreError, SessionUse, Source};
 use rustscale_plugin_api::{Identity, LoginPurpose, RegistrationId, WebSession};
 use rustscale_secrets::{hash, hex};
 use rustscale_types::{NodeId, Role, User, UserId};
@@ -40,6 +40,7 @@ use crate::AppState;
 use crate::admin::update_refusal;
 use crate::api::auth::{Action, Caller, create_personal_token};
 use crate::api::{ApiError, ApiJson, ApiResult, allow};
+use crate::clients::CameFrom;
 use crate::login::{
     Choice, HOW_TO_APPROVE_A_DEVICE, account_of, begin_login, chosen, cookie, escape, failed,
     is_token, message, page, provider_silent, random_token, redirect, same, with_cookie,
@@ -64,6 +65,10 @@ pub(crate) const LINK_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// the console keeps to a small part of it: past this, a new sign-in
 /// takes the place of the oldest one still waiting.
 const MAX_LOGINS: usize = 1_000;
+/// How many of them for browsers at one address. Past this, a new sign-in
+/// from there takes the place of the oldest one from there, and leaves
+/// everyone else's alone.
+const MAX_LOGINS_PER_SOURCE: usize = 100;
 /// How many sign-in links may be waiting; the oldest make room.
 const MAX_LINKS: usize = 1_000;
 /// The link's form posts nothing.
@@ -94,11 +99,18 @@ struct Link {
     expires: Instant,
 }
 
+/// A sign-in at the provider that has not come back.
+struct SignIn {
+    /// Where it was started, if known.
+    source: Option<Source>,
+    expires: Instant,
+}
+
 /// The sign-ins to the console that are under way: logins at the
 /// provider that have not come back, and links that have not been used.
 #[derive(Default)]
 pub(crate) struct SignIns {
-    logins: Mutex<HashMap<RegistrationId, Instant>>,
+    logins: Mutex<HashMap<RegistrationId, SignIn>>,
     /// By the SHA-256 of the link's token.
     links: Mutex<HashMap<[u8; 32], Link>>,
 }
@@ -113,23 +125,34 @@ impl SignIns {
     /// The name for a new sign-in at the provider, remembered as one to
     /// the console. `None` if no random name could be made.
     ///
-    /// While fewer than `max` are waiting the name is new. Past that it
-    /// is the name of the oldest one waiting: one login is kept per
-    /// name, so starting a login under it ends that sign-in too, and the
-    /// console never holds more than `max` of the logins in progress.
-    fn login_id(&self, max: usize) -> Option<RegistrationId> {
+    /// While fewer than `max` are waiting, and fewer than `per_source`
+    /// of them from `source`, the name is new. Past that it is the name
+    /// of the oldest one waiting, from `source` if that is where there
+    /// are too many: one login is kept per name, so starting a login
+    /// under it ends that sign-in too, and the console never holds more
+    /// than `max` of the logins in progress.
+    fn login_id(
+        &self,
+        source: Option<Source>,
+        max: usize,
+        per_source: usize,
+    ) -> Option<RegistrationId> {
         let mut logins = self.logins.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        logins.retain(|_, expires| *expires > now);
+        logins.retain(|_, login| login.expires > now);
+        let from_there = |login: &SignIn| source.is_some() && login.source == source;
+        let too_many_there = logins.values().filter(|l| from_there(l)).count() >= per_source;
         let oldest = logins
             .iter()
-            .min_by_key(|(_, expires)| **expires)
+            .filter(|(_, login)| !too_many_there || from_there(login))
+            .min_by_key(|(_, login)| login.expires)
             .map(|(id, _)| id.clone());
         let id = match oldest {
-            Some(oldest) if logins.len() >= max => oldest,
+            Some(oldest) if too_many_there || logins.len() >= max => oldest,
             _ => RegistrationId::from_bytes(rustscale_secrets::random().ok()?),
         };
-        logins.insert(id.clone(), now + LOGIN_LIFETIME);
+        let expires = now + LOGIN_LIFETIME;
+        logins.insert(id.clone(), SignIn { source, expires });
         Some(id)
     }
 
@@ -139,7 +162,7 @@ impl SignIns {
         let mut logins = self.logins.lock().unwrap_or_else(|e| e.into_inner());
         logins
             .remove(id)
-            .is_some_and(|expires| expires > Instant::now())
+            .is_some_and(|login| login.expires > Instant::now())
     }
 
     /// Make a link token that signs `user` in, once, within
@@ -533,7 +556,11 @@ async fn console(path: Option<Path<String>>) -> Response {
 
 /// `GET /admin/login`: sign in at the identity provider, or say how to
 /// sign in without one.
-async fn login(State(state): State<AppState>, Query(choice): Query<Choice>) -> Response {
+async fn login(
+    State(state): State<AppState>,
+    Extension(CameFrom(source)): Extension<CameFrom>,
+    Query(choice): Query<Choice>,
+) -> Response {
     let providers = &state.tailnet.plugins().interactive;
     if providers.is_empty() {
         let body = "<p>This server has no identity provider to sign in with. An \
@@ -546,7 +573,7 @@ async fn login(State(state): State<AppState>, Query(choice): Query<Choice>) -> R
         Ok(provider) => provider,
         Err(ask) => return ask,
     };
-    let Some(id) = state.console.login_id(MAX_LOGINS) else {
+    let Some(id) = (state.console).login_id(source, MAX_LOGINS, MAX_LOGINS_PER_SOURCE) else {
         return failed();
     };
     // Who the person is matters here, as when a device joins; a session

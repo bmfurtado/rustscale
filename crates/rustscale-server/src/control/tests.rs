@@ -28,6 +28,7 @@ mod certificates;
 mod connecting;
 mod dns_settings;
 mod expiry;
+mod limits;
 mod map_requests;
 mod map_streams;
 mod metrics;
@@ -82,10 +83,11 @@ async fn server_from(config: Config) -> Server {
         build_tailnet(&config).await.unwrap(),
         Arc::new(ControlKey::generate().unwrap()),
         &config.server_url,
-    );
+    )
+    .with_trusted_proxies(config.trusted_proxies.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = router(state.clone());
+    let app = router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     // What is written arrives at once, or a paused clock (`pause_clock`)
     // would run ahead of what the kernel holds back.
     let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
@@ -137,16 +139,30 @@ impl Server {
         version: u16,
         frozen: Arc<AtomicBool>,
     ) -> NoiseClient {
+        self.connect_from(machine, version, frozen, None).await
+    }
+
+    /// [`connect_freezable`](Self::connect_freezable) with a proxy's word
+    /// that the client is at `address`.
+    async fn connect_from(
+        &self,
+        machine: u8,
+        version: u16,
+        frozen: Arc<AtomicBool>,
+        address: Option<&str>,
+    ) -> NoiseClient {
         let secret = StaticSecret::from([machine; 32]);
         let (init, handshake) =
             rustscale_noise::client_initiate(&secret, &self.state.control_key.public(), version);
-        let req = hyper::Request::post("/ts2021")
+        let mut req = hyper::Request::post("/ts2021")
             .header("host", "localhost")
             .header("upgrade", UPGRADE_PROTOCOL)
             .header("connection", "upgrade")
-            .header(HANDSHAKE_HEADER, base64_encode(&init))
-            .body(Full::default())
-            .unwrap();
+            .header(HANDSHAKE_HEADER, base64_encode(&init));
+        if let Some(address) = address {
+            req = req.header("x-forwarded-for", address);
+        }
+        let req = req.body(Full::default()).unwrap();
         let res = self.http1(req).await;
         assert_eq!(res.status(), 101);
         assert_eq!(res.headers()["upgrade"], UPGRADE_PROTOCOL);

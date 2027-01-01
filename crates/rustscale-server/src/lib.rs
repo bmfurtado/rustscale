@@ -10,6 +10,7 @@ pub mod admin;
 pub mod api;
 #[cfg(feature = "client-versions")]
 pub mod client_versions;
+mod clients;
 pub mod config;
 mod control;
 #[cfg(feature = "derp-server")]
@@ -61,6 +62,13 @@ pub struct AppState {
     console: Arc<web::SignIns>,
     /// Whether the admin console and its sign-in are served.
     web: bool,
+    /// The reverse proxies that tell where their clients are.
+    proxies: Arc<clients::Proxies>,
+    /// Connections of machines that are not in the tailnet.
+    strangers: Arc<clients::Limit>,
+    /// Connections to the relay that have not proven their key.
+    #[cfg(feature = "derp-server")]
+    relay_handshakes: Arc<clients::Limit>,
     /// The relay this server runs itself, if any.
     #[cfg(feature = "derp-server")]
     relay: Option<Arc<rustscale_derp_server::Relay>>,
@@ -88,6 +96,10 @@ impl AppState {
             logging_in: Arc::default(),
             console: Arc::default(),
             web: true,
+            proxies: Arc::default(),
+            strangers: control::limit_strangers(),
+            #[cfg(feature = "derp-server")]
+            relay_handshakes: derp::limit_handshakes(),
             #[cfg(feature = "derp-server")]
             relay: None,
         }
@@ -106,6 +118,13 @@ impl AppState {
         self
     }
 
+    /// Believe the reverse proxies in `trusted` about where the clients
+    /// are whose requests they pass on.
+    pub fn with_trusted_proxies(mut self, trusted: Vec<ipnet::IpNet>) -> Self {
+        self.proxies = Arc::new(clients::Proxies::new(trusted));
+        self
+    }
+
     /// The state of a server run from `config`: [`build_tailnet`], with
     /// the store's calls timed in the state's metrics.
     pub async fn build(config: &Config, control_key: Arc<ControlKey>) -> anyhow::Result<Self> {
@@ -114,7 +133,9 @@ impl AppState {
         let mut state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
         state.api_enabled = config.api.enabled;
         state.default_policy = config.policy.default;
-        Ok(state.with_web(config.web.enabled))
+        Ok(state
+            .with_web(config.web.enabled)
+            .with_trusted_proxies(config.trusted_proxies.clone()))
     }
 }
 
@@ -590,7 +611,9 @@ impl VersionInfo {
     }
 }
 
-/// The public router: everything Tailscale clients reach.
+/// The public router: everything Tailscale clients reach. Serve it with
+/// the peer's `SocketAddr` as connection info, or nothing is limited by
+/// address.
 pub fn router(state: AppState) -> Router {
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -616,6 +639,10 @@ pub fn router(state: AppState) -> Router {
     };
     router
         .fallback(unknown_endpoint)
+        .layer(axum::middleware::from_fn_with_state(
+            state.proxies.clone(),
+            clients::identify,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.metrics.clone(),
             metrics::track_http,

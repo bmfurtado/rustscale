@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -241,10 +242,14 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             .with_graceful_shutdown(stopped(shutdown_rx.clone()))
     });
     let tailnet = state.tailnet.clone();
-    let router = rustscale_server::router(state);
+    let router =
+        rustscale_server::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let stop_public = stopped(shutdown_rx.clone());
     let public: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> = match listener {
         Public::Tls(listener) => Box::pin(async {
+            // Only a listener with something to do to its connections
+            // tells the router where they come from.
+            let listener = listener.tap_io(|_| {});
             axum::serve(listener, router)
                 .with_graceful_shutdown(stop_public)
                 .await

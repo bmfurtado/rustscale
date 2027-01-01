@@ -13,15 +13,16 @@ use rustscale_types::{MachineKey, NodeKey};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::{RegisterInput, RegisterOutcome};
+use crate::{RegisterInput, RegisterOutcome, Source};
 
 /// How long a login may take, as in Headscale.
 pub(crate) const LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// Registrations kept at once. Each is under a kilobyte.
-// TODO(#29): a machine key holds one, but keys are free to generate, so
-// one source can still take every slot until requests are limited per
-// source address.
 const MAX_PENDING: usize = 10_000;
+/// Registrations kept at once for clients at one address. A machine key
+/// holds one, but keys are free to generate: without this, one address
+/// could take every slot.
+pub(crate) const MAX_PENDING_PER_SOURCE: usize = 200;
 const MAX_HOSTNAME_CHARS: usize = 255;
 const MAX_OS_CHARS: usize = 64;
 /// Tags kept of those a client asks for, and how much of each. Policies
@@ -88,6 +89,8 @@ pub struct PendingRegistration {
 
 #[derive(Debug)]
 struct Entry {
+    /// Where the request that took this slot came from, if known.
+    source: Option<Source>,
     registration: PendingRegistration,
     expires: Instant,
     done: watch::Sender<Option<RegisterOutcome>>,
@@ -121,8 +124,13 @@ impl Pending {
     /// earlier keeps working. Unless it now asks for other tags: those
     /// replace the earlier registration with a new one, so that nobody
     /// confirms tags other than the ones they were shown. `None` when too
-    /// many machines are waiting.
-    pub fn insert(&self, input: &RegisterInput) -> PluginResult<Option<RegistrationId>> {
+    /// many machines are waiting, in all or at `source`, the address the
+    /// request came from.
+    pub fn insert(
+        &self,
+        input: &RegisterInput,
+        source: Option<Source>,
+    ) -> PluginResult<Option<RegistrationId>> {
         let os = input
             .hostinfo
             .as_ref()
@@ -140,7 +148,9 @@ impl Pending {
         };
         let id = RegistrationId::from_bytes(crate::random()?);
 
+        let mut source = source;
         let mut entries = self.lock();
+        let mut replaces = false;
         if let Some((held, entry)) = entries
             .iter_mut()
             .find(|(_, e)| e.registration.machine_key == input.machine_key)
@@ -155,15 +165,23 @@ impl Pending {
             // asked for, about to confirm them. Other tags are another
             // registration with another login URL: the earlier one is
             // gone, so confirming it gives nothing.
+            // It keeps the slot, which stays counted where it was taken.
+            source = entry.source;
+            replaces = true;
             let held = held.clone();
             entries.remove(&held);
         }
-        if entries.len() >= MAX_PENDING {
+        let at_source = || entries.values().filter(|e| e.source == source).count();
+        if !replaces
+            && (entries.len() >= MAX_PENDING
+                || (source.is_some() && at_source() >= MAX_PENDING_PER_SOURCE))
+        {
             return Ok(None);
         }
         entries.insert(
             id.clone(),
             Entry {
+                source,
                 registration,
                 expires: Instant::now() + LIFETIME,
                 done: watch::channel(None).0,
