@@ -49,6 +49,7 @@ macro_rules! store_tests {
             node_ids_are_never_reused,
             auth_key_lifecycle,
             auth_keys_are_expired_and_deleted,
+            auth_keys_dead_for_long_are_cleared,
             personal_tokens_are_found_by_prefix_and_go_with_their_user,
             web_sessions_are_found_by_token_and_go_with_their_user,
             ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes,
@@ -1148,7 +1149,7 @@ pub async fn auth_key_lifecycle(store: Arc<dyn Store>) {
     assert_eq!(key.secret_hash, full.secret_hash);
     assert_eq!(key.tags, full.tags);
     assert_eq!(key.expires_at, Some(expires_at));
-    assert!(key.reusable && key.ephemeral && !key.used);
+    assert!(key.reusable && key.ephemeral && key.used_at.is_none());
     assert!(matches!(
         store.create_auth_key(new_key(alice.id, "abc")).await,
         Err(PluginError::Conflict(_))
@@ -1163,6 +1164,11 @@ pub async fn auth_key_lifecycle(store: Arc<dyn Store>) {
         Some(key.clone())
     );
     assert_eq!(store.auth_key_by_prefix("ab").await.unwrap(), None);
+    assert_eq!(
+        store.get_auth_key(plain.id).await.unwrap(),
+        Some(plain.clone())
+    );
+    assert_eq!(store.get_auth_key(AuthKeyId(99)).await.unwrap(), None);
     assert_eq!(store.list_auth_keys().await.unwrap(), vec![key, plain]);
 }
 
@@ -1210,6 +1216,40 @@ pub async fn auth_keys_are_expired_and_deleted(store: Arc<dyn Store>) {
     assert!(next.id > key.id);
 }
 
+pub async fn auth_keys_dead_for_long_are_cleared(store: Arc<dyn Store>) {
+    let alice = store.create_user("alice").await.unwrap();
+    let node = store.create_node(new_node(alice.id, 1)).await.unwrap();
+    let at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 7);
+    let after = at + Duration::from_nanos(1);
+    let add = async |prefix: &str, reusable, expires_at, used_at| {
+        let key = NewAuthKey {
+            reusable,
+            expires_at,
+            ..new_key(alice.id, prefix)
+        };
+        let id = store.create_auth_key(key).await.unwrap().id;
+        if let Some(used_at) = used_at {
+            assert!(store.mark_auth_key_used(id, used_at).await.unwrap());
+        }
+    };
+    add("expired", true, Some(at), None).await;
+    add("spent", false, None, Some(at)).await;
+    add("spent, expires later", false, Some(after), Some(at)).await;
+    add("expired, spent later", false, Some(at), Some(after)).await;
+    add("unused", false, None, None).await;
+    add("expires later", false, Some(after), None).await;
+    add("spent later", false, None, Some(after)).await;
+    // A key for many devices is not spent by one of them.
+    add("reusable", true, None, Some(at)).await;
+
+    assert_eq!(store.delete_auth_keys_dead_by(at).await.unwrap(), 4);
+    assert_eq!(store.delete_auth_keys_dead_by(at).await.unwrap(), 0);
+    let left = store.list_auth_keys().await.unwrap();
+    let left: Vec<_> = left.iter().map(|key| key.prefix.as_str()).collect();
+    assert_eq!(left, ["unused", "expires later", "spent later", "reusable"]);
+    assert_eq!(store.list_nodes().await.unwrap(), vec![node]);
+}
+
 pub async fn personal_tokens_are_found_by_prefix_and_go_with_their_user(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let bob = store.create_user("bob").await.unwrap();
@@ -1247,6 +1287,17 @@ pub async fn personal_tokens_are_found_by_prefix_and_go_with_their_user(store: A
     // They are no access tokens of OAuth clients, nor cleared like them.
     assert_eq!(store.api_token_by_prefix("a").await.unwrap(), None);
     store.delete_api_tokens_expired_by(at(9999)).await.unwrap();
+    assert_eq!(list().await.len(), 3);
+
+    // Those that expired by a time are cleared, and no others.
+    let expire = async |secs| {
+        let deleted = store.delete_personal_tokens_expired_by(at(secs)).await;
+        deleted.unwrap()
+    };
+    assert_eq!(expire(199).await, 0);
+    assert_eq!(expire(200).await, 1);
+    assert_eq!(list().await, [late.clone(), bobs.clone()]);
+    store.create_personal_token(early).await.unwrap();
 
     assert!(store.delete_personal_token("b").await.unwrap());
     assert!(!store.delete_personal_token("b").await.unwrap());
@@ -1479,11 +1530,17 @@ pub async fn auth_key_can_be_marked_used_only_once(store: Arc<dyn Store>) {
         .create_auth_key(new_key(alice.id, "abc"))
         .await
         .unwrap();
-    assert!(store.mark_auth_key_used(key.id).await.unwrap());
-    assert!(!store.mark_auth_key_used(key.id).await.unwrap());
-    assert!(store.auth_key_by_prefix("abc").await.unwrap().unwrap().used);
+    let at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 7);
+    let later = at + Duration::from_secs(1);
+    assert!(store.mark_auth_key_used(key.id, at).await.unwrap());
+    assert!(!store.mark_auth_key_used(key.id, later).await.unwrap());
+    // The time is when it was spent, not when someone tried again.
+    let spent = store.get_auth_key(key.id).await.unwrap().unwrap();
+    assert_eq!(spent.used_at, Some(at));
     assert!(matches!(
-        store.mark_auth_key_used(AuthKeyId(99)).await,
+        store
+            .mark_auth_key_used(AuthKeyId(99), SystemTime::now())
+            .await,
         Err(PluginError::NotFound(_))
     ));
 }
@@ -1499,7 +1556,12 @@ pub async fn concurrent_use_of_a_key_has_one_winner(store: Arc<dyn Store>) {
     let attempts: Vec<_> = (0..32)
         .map(|_| {
             let store = Arc::clone(&store);
-            tokio::spawn(async move { store.mark_auth_key_used(key.id).await.unwrap() })
+            tokio::spawn(async move {
+                store
+                    .mark_auth_key_used(key.id, SystemTime::now())
+                    .await
+                    .unwrap()
+            })
         })
         .collect();
     let mut winners = 0;
@@ -1549,7 +1611,11 @@ pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
     let spare = tx.create_node(new_node(bob.id, 2)).await.unwrap();
     assert!(tx.delete_node(spare.id).await.unwrap());
     let bobs_key = tx.create_auth_key(new_key(bob.id, "k2")).await.unwrap();
-    assert!(tx.mark_auth_key_used(key.id).await.unwrap());
+    assert!(
+        tx.mark_auth_key_used(key.id, SystemTime::now())
+            .await
+            .unwrap()
+    );
     tx.set_policy(Some("{}")).await.unwrap();
     tx.upsert_provider_user(profile("sub-carol", "carol"))
         .await
@@ -1575,7 +1641,14 @@ pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
         Some(carol.clone())
     );
     assert_eq!(tx.list_nodes().await.unwrap(), vec![renamed.clone()]);
-    assert!(tx.auth_key_by_prefix("k1").await.unwrap().unwrap().used);
+    assert!(
+        tx.auth_key_by_prefix("k1")
+            .await
+            .unwrap()
+            .unwrap()
+            .used_at
+            .is_some()
+    );
     assert_eq!(tx.policy().await.unwrap().as_deref(), Some("{}"));
 
     // Someone reading the store meanwhile sees none of it: they get the
@@ -1607,7 +1680,15 @@ pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
     );
     assert_eq!(store.list_users().await.unwrap(), vec![alice, bob, carol]);
     assert_eq!(store.list_nodes().await.unwrap(), vec![renamed]);
-    assert!(store.auth_key_by_prefix("k1").await.unwrap().unwrap().used);
+    assert!(
+        store
+            .auth_key_by_prefix("k1")
+            .await
+            .unwrap()
+            .unwrap()
+            .used_at
+            .is_some()
+    );
     assert_eq!(
         store.auth_key_by_prefix("k2").await.unwrap(),
         Some(bobs_key)
@@ -1631,7 +1712,11 @@ pub async fn dropped_transaction_changes_nothing(store: Arc<dyn Store>) {
     tx.create_node(new_node(alice.id, 2)).await.unwrap();
     assert!(tx.delete_node(node.id).await.unwrap());
     // A single-use key spent by an operation that is then abandoned...
-    assert!(tx.mark_auth_key_used(key.id).await.unwrap());
+    assert!(
+        tx.mark_auth_key_used(key.id, SystemTime::now())
+            .await
+            .unwrap()
+    );
     tx.set_policy(None).await.unwrap();
     drop(tx);
 
@@ -1639,8 +1724,21 @@ pub async fn dropped_transaction_changes_nothing(store: Arc<dyn Store>) {
     assert_eq!(store.list_nodes().await.unwrap(), vec![node]);
     assert_eq!(store.policy().await.unwrap().as_deref(), Some("before"));
     // ...is still there to be spent.
-    assert!(!store.auth_key_by_prefix("k1").await.unwrap().unwrap().used);
-    assert!(store.mark_auth_key_used(key.id).await.unwrap());
+    assert!(
+        store
+            .auth_key_by_prefix("k1")
+            .await
+            .unwrap()
+            .unwrap()
+            .used_at
+            .is_none()
+    );
+    assert!(
+        store
+            .mark_auth_key_used(key.id, SystemTime::now())
+            .await
+            .unwrap()
+    );
 
     // The next transaction starts from the committed state.
     let tx = store.begin().await.unwrap();
@@ -1690,12 +1788,22 @@ pub async fn concurrent_transactions_run_one_at_a_time(store: Arc<dyn Store>) {
             let tx = store.begin().await.unwrap();
             // Read, pause, then write: a second transaction running in
             // between would also read "unused".
-            let unused = !tx.auth_key_by_prefix("k1").await.unwrap().unwrap().used;
+            let unused = tx
+                .auth_key_by_prefix("k1")
+                .await
+                .unwrap()
+                .unwrap()
+                .used_at
+                .is_none();
             tokio::time::sleep(Duration::from_millis(5)).await;
             if !unused {
                 return false;
             }
-            assert!(tx.mark_auth_key_used(key.id).await.unwrap());
+            assert!(
+                tx.mark_auth_key_used(key.id, SystemTime::now())
+                    .await
+                    .unwrap()
+            );
             tx.create_node(new_node(alice.id, n + 1)).await.unwrap();
             tx.commit().await.unwrap();
             true

@@ -48,7 +48,12 @@ impl AuthProvider for SpendsKey {
         let Some(key) = state.store().auth_key_by_prefix(prefix).await? else {
             return Ok(AuthDecision::NotHandled);
         };
-        assert!(state.store().mark_auth_key_used(key.id).await?);
+        assert!(
+            state
+                .store()
+                .mark_auth_key_used(key.id, std::time::SystemTime::now())
+                .await?
+        );
         Ok(AuthDecision::Authorized(self.0.clone()))
     }
 }

@@ -93,6 +93,7 @@ pub(super) struct Keys {
 }
 
 fn view(key: AuthKey, text: Option<String>, now: SystemTime) -> Key {
+    let invalid = key.dead_since().is_some_and(|at| at <= now);
     Key {
         id: key.id.0.to_string(),
         key_type: "auth",
@@ -101,7 +102,7 @@ fn view(key: AuthKey, text: Option<String>, now: SystemTime) -> Key {
         expiry_seconds: key.expires_at.map(|at| lifetime(key.created_at, at)),
         created: format_time(key.created_at),
         expires: key.expires_at.map(format_time),
-        invalid: key.expires_at.is_some_and(|at| at <= now) || (key.used && !key.reusable),
+        invalid,
         capabilities: Some(Capabilities {
             devices: Devices {
                 create: Create {
@@ -274,8 +275,7 @@ pub(super) async fn get(
     }
     allow(&caller, Action::ReadKeys)?;
     let id = key_id(&id)?;
-    let keys = state.tailnet.plugins().store.list_auth_keys().await?;
-    let key = keys.into_iter().find(|key| key.id == id);
+    let key = state.tailnet.plugins().store.get_auth_key(id).await?;
     let key = key.ok_or_else(|| ApiError::not_found("key"))?;
     Ok(Json(view(key, None, SystemTime::now())))
 }

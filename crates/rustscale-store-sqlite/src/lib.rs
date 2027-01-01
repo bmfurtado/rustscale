@@ -711,18 +711,23 @@ impl<A: Access> StoreOps for Sqlite<A> {
             .await
     }
 
+    async fn get_auth_key(&self, id: AuthKeyId) -> PluginResult<Option<AuthKey>> {
+        self.with(move |conn| Ok(rows::auth_keys(conn, "WHERE id = ?1", [id.0 as i64])?.pop()))
+            .await
+    }
+
     async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>> {
         self.with(|conn| rows::auth_keys(conn, "ORDER BY id", []))
             .await
     }
 
-    async fn mark_auth_key_used(&self, id: AuthKeyId) -> PluginResult<bool> {
+    async fn mark_auth_key_used(&self, id: AuthKeyId, at: SystemTime) -> PluginResult<bool> {
         self.with(move |conn| {
             // One statement, so the check and the write cannot be split.
             let changed = conn
                 .execute(
-                    "UPDATE auth_keys SET used = 1 WHERE id = ?1 AND used = 0",
-                    [id.0 as i64],
+                    "UPDATE auth_keys SET used_at = ?2 WHERE id = ?1 AND used_at IS NULL",
+                    params![id.0 as i64, to_nanos(at)?],
                 )
                 .map_err(backend)?;
             if changed > 0 {
@@ -767,6 +772,19 @@ impl<A: Access> StoreOps for Sqlite<A> {
             conn.execute("DELETE FROM auth_keys WHERE id = ?1", [id.0 as i64])
                 .map(|deleted| deleted > 0)
                 .map_err(backend)
+        })
+        .await
+    }
+
+    async fn delete_auth_keys_dead_by(&self, at: SystemTime) -> PluginResult<u64> {
+        self.with(move |conn| {
+            conn.execute(
+                "DELETE FROM auth_keys \
+                 WHERE expires_at <= ?1 OR (reusable = 0 AND used_at <= ?1)",
+                [to_nanos(at)?],
+            )
+            .map(|deleted| deleted as u64)
+            .map_err(backend)
         })
         .await
     }
@@ -897,6 +915,18 @@ impl<A: Access> StoreOps for Sqlite<A> {
             conn.execute("DELETE FROM personal_tokens WHERE prefix = ?1", [&prefix])
                 .map(|deleted| deleted > 0)
                 .map_err(backend)
+        })
+        .await
+    }
+
+    async fn delete_personal_tokens_expired_by(&self, at: SystemTime) -> PluginResult<u64> {
+        self.with(move |conn| {
+            conn.execute(
+                "DELETE FROM personal_tokens WHERE expires_at <= ?1",
+                [to_nanos(at)?],
+            )
+            .map(|deleted| deleted as u64)
+            .map_err(backend)
         })
         .await
     }

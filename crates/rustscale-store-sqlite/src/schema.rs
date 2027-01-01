@@ -332,6 +332,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // 21: the DNS settings chosen while the server runs, as a JSON
     // object with the ones that were.
     "ALTER TABLE tailnet_settings ADD COLUMN dns TEXT NOT NULL DEFAULT '{}';",
+    // 22: when a single-use key was spent, in place of whether it was.
+    // For those already spent the creation stands in, the only time known.
+    "ALTER TABLE auth_keys ADD COLUMN used_at INTEGER;
+    UPDATE auth_keys SET used_at = created_at WHERE used = 1;
+    ALTER TABLE auth_keys DROP COLUMN used;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -716,9 +721,16 @@ mod tests {
             )
         };
         let key = |conn: &Connection, user: Option<i64>, prefix: &str, tags: &str| {
+            let used = match conn.prepare("SELECT used FROM auth_keys") {
+                Ok(_) => "used",
+                Err(_) => "used_at",
+            };
             conn.execute(
-                "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, \
-                 used, tags, created_at) VALUES (?1, zeroblob(32), ?2, 0, 0, 0, ?3, 0)",
+                &format!(
+                    "INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, \
+                     ephemeral, {used}, tags, created_at) \
+                     VALUES (?1, zeroblob(32), ?2, 0, 0, 0, ?3, 0)"
+                ),
                 rusqlite::params![prefix, user, tags],
             )
         };
@@ -771,7 +783,8 @@ mod tests {
         assert_eq!((before.0.len(), before.1.len(), before.2.len()), (2, 2, 1));
 
         migrate(&mut conn, MIGRATIONS).unwrap();
-        let after = (rows(&conn, nodes), rows(&conn, keys), rows(&conn, proofs));
+        let keys = keys.replace(" used ", " (used_at IS NOT NULL) ");
+        let after = (rows(&conn, nodes), rows(&conn, &keys), rows(&conn, proofs));
         assert_eq!(after, before);
         assert_eq!(
             tables(&conn),
@@ -1071,6 +1084,24 @@ mod tests {
     }
 
     #[test]
+    fn keys_spent_before_the_time_was_noted_count_from_their_creation() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..21]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO auth_keys (prefix, secret_hash, reusable, ephemeral, used,
+                                    tags, created_at)
+                 VALUES ('spent', zeroblob(32), 0, 0, 1, '[\"tag:a\"]', 7),
+                        ('unused', zeroblob(32), 0, 0, 0, '[\"tag:a\"]', 7);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let keys = crate::rows::auth_keys(&conn, "", []).unwrap();
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(7);
+        let used: Vec<_> = keys.iter().map(|key| key.used_at).collect();
+        assert_eq!(used, [Some(at), None]);
+    }
+
+    #[test]
     fn users_from_before_every_user_had_a_provider_become_local() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
@@ -1134,8 +1165,8 @@ mod tests {
         migrate(&mut conn, MIGRATIONS).unwrap();
         conn.execute_batch(
             "INSERT INTO users (name, issuer, subject) VALUES ('alice', 'local', '1');
-             INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral, used,
-                                    tags, created_at) VALUES ('p', zeroblob(32), 1, 0, 0, 0, '[]', 0);",
+             INSERT INTO auth_keys (prefix, secret_hash, user_id, reusable, ephemeral,
+                                    tags, created_at) VALUES ('p', zeroblob(32), 1, 0, 0, '[]', 0);",
         )
         .unwrap();
         let mut broken = MIGRATIONS.to_vec();

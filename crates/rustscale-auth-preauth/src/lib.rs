@@ -115,7 +115,7 @@ impl AuthProvider for PreAuthKeys {
             Err(e) => return Err(e),
         }
         if !key.reusable {
-            match store.mark_auth_key_used(key.id).await {
+            match store.mark_auth_key_used(key.id, ctx.base().now()).await {
                 Ok(true) => {}
                 Ok(false) => return deny("auth key already used"),
                 Err(PluginError::NotFound(_)) => return deny("invalid auth key"),
@@ -357,7 +357,10 @@ mod tests {
             }
         );
         let stored = store.auth_key_by_prefix(&record.prefix).await.unwrap();
-        assert!(!stored.unwrap().used, "the refused attempt spent the key");
+        assert!(
+            stored.unwrap().used_at.is_none(),
+            "the refused attempt spent the key"
+        );
         // A wrong secret learns nothing about the key's tags.
         let mut forged = tagged.clone();
         forged.pop();

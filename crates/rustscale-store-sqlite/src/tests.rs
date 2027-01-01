@@ -47,7 +47,12 @@ async fn state_survives_reopening_the_file() {
         .create_auth_key(suite::new_key(alice.id, "abc"))
         .await
         .unwrap();
-    assert!(store.mark_auth_key_used(key.id).await.unwrap());
+    assert!(
+        store
+            .mark_auth_key_used(key.id, std::time::SystemTime::now())
+            .await
+            .unwrap()
+    );
     store.set_policy(Some("{ \"acls\": [] }")).await.unwrap();
     drop(store);
 
@@ -59,7 +64,12 @@ async fn state_survives_reopening_the_file() {
         Some("{ \"acls\": [] }")
     );
     // A spent key stays spent, and ids keep counting from where they were.
-    assert!(!store.mark_auth_key_used(key.id).await.unwrap());
+    assert!(
+        !store
+            .mark_auth_key_used(key.id, std::time::SystemTime::now())
+            .await
+            .unwrap()
+    );
     let next = store
         .create_node(suite::new_node(alice.id, 3))
         .await

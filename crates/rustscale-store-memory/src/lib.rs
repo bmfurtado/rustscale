@@ -383,17 +383,25 @@ impl<A: Access> StoreOps for Memory<A> {
             .cloned())
     }
 
+    async fn get_auth_key(&self, id: AuthKeyId) -> PluginResult<Option<AuthKey>> {
+        Ok(self.lock().await.auth_keys.get(&id).cloned())
+    }
+
     async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>> {
         Ok(self.lock().await.auth_keys.values().cloned().collect())
     }
 
-    async fn mark_auth_key_used(&self, id: AuthKeyId) -> PluginResult<bool> {
+    async fn mark_auth_key_used(&self, id: AuthKeyId, at: SystemTime) -> PluginResult<bool> {
         let mut s = self.lock().await;
         let key = s
             .auth_keys
             .get_mut(&id)
             .ok_or_else(|| PluginError::NotFound(format!("auth key {}", id.0)))?;
-        Ok(!std::mem::replace(&mut key.used, true))
+        if key.used_at.is_some() {
+            return Ok(false);
+        }
+        key.used_at = Some(at);
+        Ok(true)
     }
 
     async fn set_auth_key_expiry(
@@ -408,6 +416,14 @@ impl<A: Access> StoreOps for Memory<A> {
 
     async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool> {
         Ok(self.lock().await.auth_keys.remove(&id).is_some())
+    }
+
+    async fn delete_auth_keys_dead_by(&self, at: SystemTime) -> PluginResult<u64> {
+        let mut s = self.lock().await;
+        let before = s.auth_keys.len();
+        s.auth_keys
+            .retain(|_, key| key.dead_since().is_none_or(|dead| dead > at));
+        Ok((before - s.auth_keys.len()) as u64)
     }
 
     async fn create_oauth_client(&self, new: NewOAuthClient) -> PluginResult<OAuthClient> {
@@ -505,6 +521,13 @@ impl<A: Access> StoreOps for Memory<A> {
 
     async fn delete_personal_token(&self, prefix: &str) -> PluginResult<bool> {
         Ok(self.lock().await.personal_tokens.remove(prefix).is_some())
+    }
+
+    async fn delete_personal_tokens_expired_by(&self, at: SystemTime) -> PluginResult<u64> {
+        let mut s = self.lock().await;
+        let before = s.personal_tokens.len();
+        s.personal_tokens.retain(|_, token| token.expires_at > at);
+        Ok((before - s.personal_tokens.len()) as u64)
     }
 
     async fn put_ssh_check_proof(&self, proof: SshCheckProof) -> PluginResult<()> {

@@ -3074,7 +3074,11 @@ impl AuthProvider for Spender {
             return Ok(AuthDecision::NotHandled);
         }
         let key = ctx.store().auth_key_by_prefix("one").await?.unwrap();
-        if !ctx.store().mark_auth_key_used(key.id).await? {
+        if !ctx
+            .store()
+            .mark_auth_key_used(key.id, SystemTime::now())
+            .await?
+        {
             return Ok(AuthDecision::Denied {
                 reason: "already used".into(),
             });
@@ -3116,7 +3120,13 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
 
 async fn key_is_used(net: &Tailnet) -> bool {
     let store = &net.plugins().store;
-    store.auth_key_by_prefix("one").await.unwrap().unwrap().used
+    store
+        .auth_key_by_prefix("one")
+        .await
+        .unwrap()
+        .unwrap()
+        .used_at
+        .is_some()
 }
 
 fn both_stores() -> [Arc<dyn Store>; 2] {
@@ -3707,7 +3717,11 @@ impl AuthProvider for Stuck {
             return Ok(AuthDecision::NotHandled);
         }
         let key = ctx.store().auth_key_by_prefix("one").await?.unwrap();
-        assert!(ctx.store().mark_auth_key_used(key.id).await?);
+        assert!(
+            ctx.store()
+                .mark_auth_key_used(key.id, SystemTime::now())
+                .await?
+        );
         std::future::pending().await
     }
 }
