@@ -279,7 +279,10 @@ async fn tailnet_from(
     // The key provider asks the policy about a key's tags before spending
     // the key; the core refuses the registration either way.
     plugins.auth.push(Arc::new(PreAuthKeys::new()));
-    plugins.auth.extend(extensions.registration);
+    if !extensions.registration.is_empty() {
+        plugins.auth.push(Arc::new(plugins::OwnCredentials));
+        plugins.auth.extend(extensions.registration);
+    }
     plugins.policy = Some(policy);
     // Fetched maps first, so a region written in the config replaces a
     // fetched one with the same id.

@@ -45,10 +45,12 @@ impl Plugin for RelayFile {
     fn build(&self, settings: &Settings) -> PluginResult<Vec<Extension>> {
         let RelayFileSettings { path } = settings.parse()?;
         // A file that cannot be used stops the server from starting.
-        let last = read(&path).map_err(PluginError::Invalid)?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| PluginError::Invalid(format!("{}: {e}", path.display())))?;
+        let map = parse(&path, &text).map_err(PluginError::Invalid)?;
         let source = FileRelays {
             path,
-            last: Mutex::new(last),
+            last: Mutex::new(Last { text, map }),
         };
         Ok(vec![Extension::Relays(Arc::new(source))])
     }
@@ -58,8 +60,15 @@ impl Plugin for RelayFile {
 #[derive(Debug)]
 struct FileRelays {
     path: PathBuf,
-    /// What the file held when it could last be read.
-    last: Mutex<DerpMap>,
+    last: Mutex<Last>,
+}
+
+#[derive(Debug)]
+struct Last {
+    /// What the file held when it was last read.
+    text: String,
+    /// The relays of the last text that could be used.
+    map: DerpMap,
 }
 
 #[async_trait]
@@ -69,23 +78,32 @@ impl DerpSource for FileRelays {
     }
 
     async fn derp_map(&self, _ctx: &Ctx) -> PluginResult<DerpMap> {
-        let now = read(&self.path);
+        // Asked for with every update of the devices' network maps, so it
+        // must not block, and parses only what has changed.
+        let now = tokio::fs::read_to_string(&self.path).await;
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        match now {
-            Ok(map) => *last = map,
-            // An error here would keep every device from getting its
-            // network map.
-            Err(error) => tracing::warn!("keeping the relays read before: {error}"),
+        let changed = match now {
+            Ok(text) if text == last.text => Ok(()),
+            Ok(text) => {
+                let map = parse(&self.path, &text);
+                last.text = text;
+                map.map(|map| last.map = map)
+            }
+            Err(e) => Err(format!("{}: {e}", self.path.display())),
+        };
+        // Returned, the error would keep every device from getting its
+        // network map.
+        if let Err(error) = changed {
+            tracing::warn!("keeping the relays read before: {error}");
         }
-        Ok(last.clone())
+        Ok(last.map.clone())
     }
 }
 
-/// The relays in the file at `path`, or what is wrong with it.
-fn read(path: &Path) -> Result<DerpMap, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("reading the relays in {}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("in {}: {e}", path.display()))
+/// The relays in `text`, the contents of the file at `path`, or what is
+/// wrong with them.
+fn parse(path: &Path, text: &str) -> Result<DerpMap, String> {
+    serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]

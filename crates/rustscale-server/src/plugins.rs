@@ -7,7 +7,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use rustscale_plugin_api::types::ProviderIdentity;
 use rustscale_plugin_api::{
-    AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, Plugin,
+    AuthDecision, AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, Plugin,
+    PluginResult, RegistrationRequest, StateCtx, async_trait,
 };
 
 use crate::config::Config;
@@ -116,6 +117,39 @@ impl Extensions {
     }
 }
 
+/// Refuses what is, or was meant to be, a credential of rustscale's own:
+/// a mistyped key still holds its secret, which no plugin should get.
+/// Asked after the provider of pre-auth keys and before the plugins.
+#[derive(Debug)]
+pub(crate) struct OwnCredentials;
+
+#[async_trait]
+impl AuthProvider for OwnCredentials {
+    fn name(&self) -> &'static str {
+        "own-credentials"
+    }
+
+    async fn authenticate(
+        &self,
+        _: &StateCtx<'_>,
+        request: &RegistrationRequest,
+    ) -> PluginResult<AuthDecision> {
+        // Pre-auth keys start with the first, and the API's credentials,
+        // which are named as Tailscale's are, with the second.
+        let own = (request.auth_key.as_deref()).is_some_and(|key| {
+            ["rskey-", "tskey-"]
+                .iter()
+                .any(|own| key.trim().starts_with(own))
+        });
+        Ok(match own {
+            true => AuthDecision::Denied {
+                reason: "invalid auth key".into(),
+            },
+            false => AuthDecision::NotHandled,
+        })
+    }
+}
+
 /// An issuer that `provider`, a plugin's, vouches for although its users
 /// belong to rustscale itself or to a provider of the configuration.
 fn claimed_issuer<'a>(config: &'a Config, provider: &dyn InteractiveAuth) -> Option<&'a str> {
@@ -137,9 +171,8 @@ mod tests {
     use rustscale_noise::ControlKey;
     use rustscale_plugin_api::types::{MachineKey, NodeKey};
     use rustscale_plugin_api::{
-        AuthDecision, Ctx, Grant, LoginAnswer, LoginOutcome, LoginRequest, LoginStart,
-        PluginResult, RegistrationRequest, Settings, StateCtx, StaticDerpSource, TxtRecord,
-        async_trait,
+        Ctx, Grant, LoginAnswer, LoginOutcome, LoginRequest, LoginStart, Settings,
+        StaticDerpSource, TxtRecord,
     };
 
     use super::*;
@@ -363,6 +396,15 @@ mod tests {
         // rustscale's own keys never reach a plugin.
         let own = format!("rskey-auth-{}-{}", "a".repeat(12), "b".repeat(64));
         assert_eq!(reason(&own).await, "invalid auth key");
+        // Nor do mistyped ones, or credentials of the API.
+        for own in [
+            &own[..30],
+            "rskey-auth-short-x",
+            " tskey-client-a-b",
+            "tskey-api-a-b",
+        ] {
+            assert_eq!(reason(own).await, "invalid auth key", "{own}");
+        }
     }
 
     #[tokio::test]

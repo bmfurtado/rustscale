@@ -120,11 +120,16 @@ Things to know:
   by tests you can run on your plugin with one line, such as
   `rustscale_plugin_api::interactive_auth_tests!`. They come with the
   crate's `testing` feature; see [testing.md](testing.md).
+- rustscale keeps credentials that start with `rskey-` or `tskey-`, its own
+  kinds, from plugins. Give yours another prefix.
 - `AuthProvider::authenticate` runs while the database waits for it, so
   it must not call another service.
 - A login provider vouches only for users of its own. The server does not
   start with one that claims the users of a configured OpenID Connect
   provider or the ones an administrator created.
+- `DerpSource::derp_map` is called with every update of the devices'
+  network maps. Answer from memory where you can, and with the last good
+  answer when something fails.
 - A change in a plugin's relays reaches connected devices with their next
   update, not at once.
 - Until version 1.0 any version of rustscale may change these traits. You
