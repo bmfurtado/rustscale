@@ -85,35 +85,29 @@ impl Tailnet {
         .await
     }
 
-    /// Remove a user, their pre-auth keys and the keys they created
-    /// for others, which carried their right to tags. Returns whether the user
-    /// existed. A tagged node they registered stays and belongs to its
-    /// tags alone from then on. Fails with [`PluginError::Conflict`] while
-    /// the user has nodes without tags, which have to be deleted first.
+    /// Remove a user, their devices, their pre-auth keys and the keys they
+    /// created for others, which carried their right to tags. Returns
+    /// whether the user existed. A tagged node they registered is not
+    /// theirs: it stays and belongs to its tags alone from then on.
     pub async fn delete_user(&self, id: UserId) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             if tx.get_user(id).await?.is_none() {
                 return Ok(None);
             }
-            let (tagged, own): (Vec<_>, Vec<_>) = tx
-                .list_nodes()
-                .await?
-                .into_iter()
-                .filter(|n| n.user == Some(id))
-                .partition(|n| !n.tags.is_empty());
-            if !own.is_empty() {
-                return Err(PluginError::Conflict(format!(
-                    "user {} still has {} node(s) without tags; delete them first",
-                    id.0,
-                    own.len()
-                ))
-                .into());
-            }
-            let kept = tagged.len();
-            for mut node in tagged {
-                node.user = None;
-                tx.update_node(node).await?;
+            let (mut deleted, mut kept) = (Vec::new(), 0);
+            for mut node in tx.list_nodes().await? {
+                if node.user != Some(id) {
+                    continue;
+                }
+                if node.tags.is_empty() {
+                    tx.delete_node(node.id).await?;
+                    deleted.push(node.id.0);
+                } else {
+                    node.user = None;
+                    tx.update_node(node).await?;
+                    kept += 1;
+                }
             }
             let mut keys = 0;
             for key in tx.list_auth_keys().await? {
@@ -123,10 +117,10 @@ impl Tailnet {
                 }
             }
             tx.delete_user(id).await?;
-            Ok(Some((tx, keys, kept)))
+            Ok(Some((tx, keys, deleted, kept)))
         })
         .await?;
-        let Some((tx, keys, kept)) = deleted else {
+        let Some((tx, keys, nodes, kept)) = deleted else {
             return Ok(false);
         };
         // Other users can be known by another name once this one is gone
@@ -134,9 +128,10 @@ impl Tailnet {
         self.save(tx, async move {
             tracing::info!(
                 user = id.0,
+                ?nodes,
                 keys,
                 tagged_nodes_kept = kept,
-                "user deleted with their pre-auth keys"
+                "user deleted with their nodes and pre-auth keys"
             );
             true
         })

@@ -79,7 +79,7 @@ fn clients_show_the_profile_a_user_was_created_with() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
-fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed() {
+fn a_renamed_user_is_renamed_on_clients_and_a_destroyed_one_goes_with_their_devices() {
     require_docker!();
     let (net, _relay, server) = setup();
     server.create_user("alice").unwrap();
@@ -116,26 +116,20 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
     let out = a.ping(&b.ipv4().unwrap()).unwrap();
     assert!(out.contains("pong"), "{out}");
 
-    // Not without a yes, and not while the user has a node.
+    // Not without a yes, and the question says what goes.
     server.create_auth_key("bob", &["--reusable"]).unwrap();
     let unconfirmed = server
         .admin(&["users", "destroy", "--name", "bob"])
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
+    assert!(unconfirmed.contains("not confirmed"), "{unconfirmed}");
     assert!(
-        unconfirmed.to_string().contains("not confirmed"),
+        unconfirmed.contains("their 1 device(s) (node-b)"),
         "{unconfirmed}"
     );
-    let refused = server
-        .admin(&["users", "destroy", "--name", "bob", "--force"])
-        .unwrap_err();
-    assert!(refused.to_string().contains("1 node"), "{refused}");
     assert_eq!(server.users().unwrap().len(), 2);
     assert_eq!(login_names(&a), ["alicia@local", "bob@local"]);
 
-    let node_b = nodes.iter().find(|n| n["hostname"] == "node-b").unwrap();
-    server
-        .admin(&["nodes", "delete", &node_b["id"].to_string()])
-        .unwrap();
     server
         .admin(&["users", "destroy", "--name", "bob", "--force"])
         .unwrap();
@@ -152,7 +146,8 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
         .collect();
     assert_eq!(key_owners, ["alicia@local"], "{keys}");
 
-    // The node left over stays connected, alone.
+    // So did his device. The node left over stays connected, alone.
+    assert_eq!(server.nodes().unwrap().len(), 1);
     a.wait_for_peer_names(&[], Duration::from_secs(30)).unwrap();
     assert_eq!(a.backend_state().unwrap(), "Running");
     assert_eq!(a.account().unwrap().0, "alicia@local");
