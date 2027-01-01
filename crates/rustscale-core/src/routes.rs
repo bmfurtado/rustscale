@@ -8,9 +8,13 @@
 //! them, because each client picks its own exit node.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use rustscale_plugin_api::{Ctx, PluginError, RouterRoutes, StoreOps, TailnetView};
 use rustscale_types::{Node, NodeId, is_exit_route};
+
+use crate::{CoreResult, Tailnet, commit_change, key_expired, within};
 
 /// A list of routes to approve as it is stored: in network form, sorted,
 /// without duplicates, and with both exit routes if it has either.
@@ -158,6 +162,187 @@ pub(crate) fn serving<'a>(
         routes.sort();
     }
     serving
+}
+
+impl Tailnet {
+    /// Replace the routes `node` is approved to serve, and return the
+    /// node as stored. A route takes effect once the node advertises it;
+    /// approving one it does not advertise yet is allowed, and approvals
+    /// of routes it stops advertising are kept. Approving either exit
+    /// route approves both, because clients only treat a node as an exit
+    /// node when it has both.
+    pub async fn set_approved_routes(&self, node: NodeId, routes: &[IpNet]) -> CoreResult<Node> {
+        let approved = normalize(routes);
+        let (changed, stored) = within(&self.ctx(), async {
+            let tx = self.store().begin().await?;
+            let Some(mut current) = tx.get_node(node).await? else {
+                return Err(PluginError::NotFound(format!("node {}", node.0)).into());
+            };
+            if current.approved_routes == approved {
+                return Ok((None, current));
+            }
+            current.approved_routes = approved;
+            tx.update_node(current.clone()).await?;
+            Ok((Some(tx), current))
+        })
+        .await?;
+        let Some(tx) = changed else {
+            return Ok(stored);
+        };
+        self.save(tx, async move {
+            tracing::info!(node = node.0, routes = ?stored.approved_routes, "approved routes set");
+            stored
+        })
+        .await
+    }
+
+    /// Add to `node`'s approved routes those it advertises that the
+    /// policy approves for it, and return whether that added any. `node`
+    /// is as it is about to be stored, and `state` the caller's
+    /// transaction, which has followed the stored policy. An approval
+    /// is only ever added here: one the policy no longer gives stays
+    /// until an administrator withdraws it.
+    ///
+    /// Nothing is approved for a node whose device waits for approval,
+    /// and the policy is not shown the waiting ones: they are not part
+    /// of the tailnet. What such a node advertises is judged when its
+    /// device is approved.
+    pub(crate) async fn approve_by_policy(
+        &self,
+        ctx: &Ctx,
+        state: &dyn StoreOps,
+        node: &mut Node,
+    ) -> CoreResult<bool> {
+        let Some(engine) = &self.plugins.policy else {
+            return Ok(false);
+        };
+        if !node.approved {
+            return Ok(false);
+        }
+        let advertised = node.advertised_routes();
+        if advertised
+            .iter()
+            .all(|route| node.approved_routes.contains(route))
+        {
+            return Ok(false);
+        }
+        let users = state.list_users().await?;
+        let mut nodes = state.list_nodes().await?;
+        nodes.retain(|n| n.approved);
+        match nodes.iter_mut().find(|n| n.id == node.id) {
+            Some(stored) => *stored = node.clone(),
+            None => nodes.push(node.clone()),
+        }
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+        };
+        let mut approved = node.approved_routes.clone();
+        approved.extend(engine.auto_approved_routes(ctx, view, node.id)?);
+        let approved = normalize(&approved);
+        if approved == node.approved_routes {
+            return Ok(false);
+        }
+        tracing::info!(node = node.id.0, routes = ?approved, "routes approved by the policy");
+        node.approved_routes = approved;
+        Ok(true)
+    }
+
+    /// Have the policy approve what it approves of the routes every node
+    /// advertises. Run after the policy changes: routes advertised
+    /// before the policy approved them would otherwise wait for their
+    /// node to advertise them again. Part of what follows a change in
+    /// [`Self::save`], which wakes the map streams afterwards.
+    pub(crate) async fn approve_all_by_policy(&self) -> CoreResult<()> {
+        let ctx = self.ctx();
+        let changed = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            self.follow_stored_policy(&ctx, &*tx).await?;
+            let mut changed = false;
+            for mut node in tx.list_nodes().await? {
+                if self.approve_by_policy(&ctx, &*tx, &mut node).await? {
+                    tx.update_node(node).await?;
+                    changed = true;
+                }
+            }
+            Ok(changed.then_some(tx))
+        })
+        .await?;
+        if let Some(tx) = changed {
+            commit_change(tx).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::approve_all_by_policy`] after a user's role changed. The
+    /// role is set either way; a failure here leaves routes to be
+    /// approved when their nodes next report them.
+    pub(crate) async fn approve_under_new_role(&self) {
+        if let Err(e) = self.approve_all_by_policy().await {
+            tracing::warn!(error = %e, "approving routes under the new role");
+        }
+    }
+
+    /// The routes each node is serving now: the subnet routes it was
+    /// chosen for among the nodes that could serve them, and its exit
+    /// routes. Nodes serving none are left out.
+    pub async fn serving_routes(&self) -> CoreResult<BTreeMap<NodeId, Vec<IpNet>>> {
+        let snapshot = self.snapshot().await?;
+        Ok(self.serving(&snapshot.nodes, self.ctx().now()))
+    }
+
+    pub(crate) fn serving(&self, nodes: &[Node], now: SystemTime) -> BTreeMap<NodeId, Vec<IpNet>> {
+        self.routers(nodes, now)
+            .into_iter()
+            .filter(|router| !router.serving.is_empty())
+            .map(|router| (router.node, router.serving))
+            .collect()
+    }
+
+    /// What each router can hand to its peers now: the routes it serves
+    /// and those it stands by for. Nodes with neither are left out.
+    pub(crate) fn routers(&self, nodes: &[Node], now: SystemTime) -> Vec<RouterRoutes> {
+        let config = &self.inner.config;
+        let able: Vec<&Node> = {
+            let health = self.health();
+            nodes
+                .iter()
+                .filter(|n| self.is_online(n.id) && !key_expired(n, now))
+                .filter(|n| !health.is_unhealthy(n.id))
+                .collect()
+        };
+        let mut primaries = self
+            .inner
+            .primaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let elected = elect(&able, &primaries, |route| {
+            is_served(route, config.ipv4_prefix, config.ipv6_prefix)
+        });
+        if elected != *primaries {
+            *primaries = elected;
+            // The election runs in whichever netmap build gets here
+            // first, and not every cause of a change wakes every stream
+            // (a router's key running out wakes only the streams that
+            // have it as a peer). The other streams elect the same
+            // again and find they have nothing new to send.
+            self.notify_changed();
+        }
+        // A node whose key has run out serves no routes and is offered
+        // as an exit node to no one, though its peers still list it.
+        let current = nodes.iter().filter(|n| !key_expired(n, now));
+        let mut serving = serving(current, &primaries);
+        let mut standby = standby(&able, &primaries);
+        let routers: BTreeSet<NodeId> = serving.keys().chain(standby.keys()).copied().collect();
+        routers
+            .into_iter()
+            .map(|node| RouterRoutes {
+                node,
+                serving: serving.remove(&node).unwrap_or_default(),
+                standby: standby.remove(&node).unwrap_or_default(),
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

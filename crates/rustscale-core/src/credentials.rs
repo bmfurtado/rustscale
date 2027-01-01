@@ -17,7 +17,8 @@ use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, OAuthClient, OAuthClientId, PersonalToken, Role,
 };
 
-use crate::{CoreError, CoreResult, Ctx, Tailnet, check_tag_names, within};
+use crate::nodes::check_tag_names;
+use crate::{CoreError, CoreResult, Ctx, Tailnet, within};
 
 /// How long a pre-auth key that was spent, revoked or expired, and a personal
 /// access token that expired, can still be seen. Creating another clears

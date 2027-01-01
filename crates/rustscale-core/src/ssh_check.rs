@@ -19,7 +19,8 @@ use rustscale_types::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::{CoreError, CoreResult, Tailnet, key_expired, pending, user_of, within};
+use crate::users::user_of;
+use crate::{CoreError, CoreResult, Tailnet, key_expired, pending, within};
 
 /// Sign-ins waiting at once, over all devices. Each is under a kilobyte.
 const MAX_WAITING: usize = 10_000;

@@ -8,9 +8,13 @@
 //! answers again or connects anew.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
 
-use rustscale_types::{MachineKey, NodeId};
+use ipnet::IpNet;
+use rustscale_types::{MachineKey, Node, NodeId};
 use tokio::sync::oneshot;
+
+use crate::{CoreResult, Tailnet, key_expired, routes};
 
 /// What a round of probes found of one router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +155,111 @@ pub(crate) fn probe_id() -> Option<String> {
     Some(rustscale_types::hex(
         &rustscale_secrets::random::<16>().ok()?,
     ))
+}
+
+impl Tailnet {
+    pub(crate) fn health(&self) -> std::sync::MutexGuard<'_, Health> {
+        self.inner.health.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The routers that stopped answering the server's probes and serve
+    /// no subnet until they answer again.
+    pub fn unhealthy_routers(&self) -> BTreeSet<NodeId> {
+        self.health().unhealthy().clone()
+    }
+
+    /// Ask every router that shares a subnet with another to call the
+    /// server back, and wait up to `timeout` for the answers. A router
+    /// that does not answer serves no subnet until it does; its subnets
+    /// move to the routers that did.
+    ///
+    /// `send` hands a node the name of its probe and says whether the
+    /// node could be told. The node answers by having
+    /// [`Tailnet::probe_answered`] called with that name. A connected
+    /// node that cannot be told has stopped reading its map stream, and
+    /// counts as not answering.
+    ///
+    /// A router is not marked on the first probe of a connection: it may
+    /// not have taken in its first map yet. A router marked before is
+    /// probed again even when it is the only one left for its subnets,
+    /// so that it can take them back.
+    pub async fn probe_routers(
+        &self,
+        timeout: Duration,
+        send: impl Fn(NodeId, &str) -> bool,
+    ) -> CoreResult<()> {
+        let snapshot = self.snapshot().await?;
+        let now = self.ctx().now();
+        let config = &self.inner.config;
+        let served =
+            |route: &IpNet| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix);
+        let connected: Vec<&Node> = snapshot
+            .nodes
+            .iter()
+            .filter(|n| self.is_online(n.id) && !key_expired(n, now))
+            .collect();
+        let routers = routes::subnet_routers(&connected, served);
+        let mut probes = Vec::new();
+        let dropped = {
+            let mut health = self.health();
+            let dropped = health.keep_only(&routers);
+            let mut probed = routes::sharing_a_subnet(&connected, served);
+            probed.extend(health.unhealthy());
+            for node in connected.iter().filter(|n| probed.contains(&n.id)) {
+                let (Some(session), Some(id)) = (health.session(node.id), probe_id()) else {
+                    continue;
+                };
+                let seen_before = health.probing(node.id, session);
+                let answer = health.wait(id.clone(), node.id, node.machine_key);
+                probes.push((node.id, session, seen_before, id, answer));
+            }
+            dropped
+        };
+        // Every router is told before any answer is waited for, and all
+        // answers are due at the same moment and taken over at once, so
+        // that a subnet moves once per round however many of its routers
+        // changed.
+        let probes: Vec<_> = probes
+            .into_iter()
+            .map(|(node, session, seen_before, id, answer)| {
+                (node, session, seen_before, send(node, &id), id, answer)
+            })
+            .collect();
+        let due = tokio::time::Instant::now() + timeout;
+        let mut verdicts = Vec::new();
+        for (node, session, seen_before, told, id, answer) in probes {
+            let answered = told && matches!(tokio::time::timeout_at(due, answer).await, Ok(Ok(())));
+            self.health().give_up(&id);
+            let healthy = if answered {
+                true
+            } else if seen_before {
+                false
+            } else {
+                continue;
+            };
+            match (healthy, self.health().is_unhealthy(node)) {
+                (false, false) => tracing::warn!(
+                    node = node.0,
+                    ?timeout,
+                    "router did not answer its probe and serves no subnet until it does"
+                ),
+                (true, true) => tracing::info!(node = node.0, "router answers its probe again"),
+                _ => {}
+            }
+            verdicts.push((node, Verdict { healthy, session }));
+        }
+        if self.health().apply(&verdicts) || dropped {
+            self.notify_changed();
+        }
+        Ok(())
+    }
+
+    /// A probe was answered over a connection `machine` proved to be at
+    /// the other end of. Returns whether the server was waiting for that
+    /// answer from a node on that machine.
+    pub fn probe_answered(&self, id: &str, machine: &MachineKey) -> bool {
+        self.health().answered(id, machine).is_some()
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! Removing ephemeral nodes that stay away.
 
 use super::*;
+use crate::ephemeral::may_be_ephemeral;
 
 /// A tailnet whose key `good` admits ephemeral nodes.
 async fn tailnet_of_ephemeral_nodes() -> Tailnet {

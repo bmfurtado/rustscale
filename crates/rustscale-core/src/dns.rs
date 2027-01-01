@@ -633,6 +633,36 @@ pub(crate) fn reserved_names(records: &[DnsRecord], base_domain: &str) -> Vec<St
     names
 }
 
+impl Tailnet {
+    /// Names no node is given, because an extra DNS record has them.
+    pub(crate) fn reserved_names(&self) -> Vec<String> {
+        reserved_names(&self.extra_records(), &self.inner.config.base_domain)
+    }
+
+    /// The extra DNS records clients are sent now.
+    pub fn extra_records(&self) -> Vec<DnsRecord> {
+        let records = self.inner.extra_records.read();
+        records.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replace the extra DNS records, and send connected clients the new
+    /// ones. They are kept in memory: after a restart the tailnet has
+    /// those of its configuration again. Returns whether they differ
+    /// from the ones before.
+    pub fn set_extra_records(&self, records: Vec<DnsRecord>) -> bool {
+        {
+            let current = self.inner.extra_records.write();
+            let mut current = current.unwrap_or_else(|e| e.into_inner());
+            if *current == records {
+                return false;
+            }
+            *current = records;
+        }
+        self.notify_changed();
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
