@@ -295,7 +295,7 @@ async fn the_policy_engine_is_asked_once_for_the_maps_of_all_nodes() {
     // An engine given another policy for the same tailnet is asked again.
     let snapshot = net.snapshot().await.unwrap();
     let ctx = net.ctx();
-    let answer = async || net.policy_for(&ctx, &snapshot).await.unwrap();
+    let answer = async || net.policy_for(&ctx, &snapshot).await.unwrap().policy;
     assert!(answer().await.visible_peers(a.id).is_empty());
     engine.set_policy(&ctx, Some("open")).unwrap();
     *net.engine_policy() = Some(99);

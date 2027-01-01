@@ -88,7 +88,7 @@ async fn netmaps_of_a_generation_share_one_snapshot() {
         assert_eq!(first.nodes.len(), 1);
         assert_eq!(
             net.netmap(b.id).await.unwrap().unwrap().peers,
-            vec![(a, true)]
+            vec![(Arc::new(a), true)]
         );
         drop(online);
     }

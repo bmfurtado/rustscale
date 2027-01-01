@@ -49,6 +49,7 @@ pub struct AppState {
     /// trailing slash. Login URLs handed to clients are built on it.
     pub server_url: Arc<str>,
     pub metrics: Arc<Metrics>,
+    written_peers: Arc<control::peers::WrittenPeers>,
     /// Whether programs may call the API under `/api/v2`. The admin
     /// console calls it either way.
     pub api_enabled: bool,
@@ -89,6 +90,7 @@ impl AppState {
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
             metrics,
+            written_peers: Arc::default(),
             api_enabled: true,
             default_policy: config::DefaultPolicy::default(),
             logins: Arc::default(),

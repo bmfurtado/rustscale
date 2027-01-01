@@ -11,7 +11,7 @@ impl Tailnet {
     pub async fn derp_map(&self) -> CoreResult<DerpMap> {
         let ctx = self.ctx();
         let snapshot = self.snapshot().await?;
-        let policy = self.policy_for(&ctx, &snapshot).await?;
+        let policy = self.policy_for(&ctx, &snapshot).await?.policy;
         Ok(self.derp_map_in(&ctx, &*policy).await?)
     }
 

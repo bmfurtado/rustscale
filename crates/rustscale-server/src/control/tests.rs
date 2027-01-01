@@ -38,6 +38,7 @@ mod registration;
 mod relays;
 mod requests_to_clients;
 mod routes;
+mod shared_peers;
 mod ssh;
 
 /// Put the clock in the test's hands. It then jumps to the next timer
