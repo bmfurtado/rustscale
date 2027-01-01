@@ -86,6 +86,20 @@ impl Network {
         &self.name
     }
 
+    /// Put a running container on this network as well, reachable there as
+    /// `alias`.
+    pub(crate) fn connect(&self, container: &Container, alias: &str) -> anyhow::Result<()> {
+        docker([
+            "network",
+            "connect",
+            "--alias",
+            alias,
+            &self.name,
+            container.name(),
+        ])
+        .map(drop)
+    }
+
     /// The network's IPv4 subnet, such as `172.18.0.0/16`.
     pub fn subnet(&self) -> anyhow::Result<String> {
         let out = docker([

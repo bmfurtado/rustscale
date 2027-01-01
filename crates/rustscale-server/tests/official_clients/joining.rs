@@ -55,7 +55,7 @@ fn two_nodes_register_with_preauth_key_and_ping() {
 fn nodes_with_randomly_allocated_addresses_reach_each_other() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Random is what a server does that is not told how to pick.
     let config = format!(
@@ -90,7 +90,7 @@ fn nodes_with_randomly_allocated_addresses_reach_each_other() {
 fn clients_register_and_ping_through_a_server_serving_https_itself() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
     assert!(server.login_server().starts_with("https://"));
@@ -364,7 +364,7 @@ fn clients_older_than_the_oldest_supported_are_refused_as_on_headscale() {
 fn a_new_device_waits_until_an_administrator_approves_it() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     // New devices are made to wait while the server runs.
@@ -472,4 +472,45 @@ fn a_new_device_waits_until_an_administrator_approves_it() {
         .ping(&member_ip)
         .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
     assert!(out.contains("pong"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn without_a_provider_an_administrator_approves_the_login() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = start_relay!(&net).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    server.create_user("alice").unwrap();
+
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let url = a
+        .start_login(&server.login_server(), Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+
+    // The page tells the user what the administrator has to run.
+    let browser = Browser::new(&["host.docker.internal"]).unwrap();
+    let page = browser.get(&url).unwrap();
+    assert_eq!(page.status, 200, "{}", page.body);
+    let key = url.rsplit('/').next().unwrap();
+    assert!(
+        page.body.contains(&format!(
+            "rustscale nodes register --user USERNAME --key {key}"
+        )),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("node-a"), "{}", page.body);
+    assert_eq!(a.backend_state().unwrap(), "NeedsLogin");
+
+    assert!(server.register_node("nobody", &url).is_err());
+    let node = server.register_node("alice", &url).unwrap();
+    assert_eq!(node["hostname"], "node-a");
+    a.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(a.account().unwrap().0, "alice@local");
+    assert_eq!(a.ipv4().unwrap(), "100.64.0.1");
+    // The key worked once.
+    assert!(server.register_node("alice", &url).is_err());
 }

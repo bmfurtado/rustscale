@@ -170,7 +170,7 @@ fn a_subnet_two_routers_share_fails_over_when_one_disconnects() {
 fn a_shared_subnet_moves_off_a_router_that_stays_connected_but_stops_answering() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
         "{}\n[node.routes.ha]\nprobe_interval = \"2s\"\nprobe_timeout = \"1s\"\n",

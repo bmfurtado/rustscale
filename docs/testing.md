@@ -119,7 +119,11 @@ them.
 
 Tests that run clients against rustscale turn on its own relay and
 STUN server (`EmbeddedRelay` in the harness), so the relay is exercised
-by official clients in every scenario.
+by official clients in every scenario. In a build without the
+`derp-server` feature the same tests run with a separate relay
+(`DerpRelay`, below), which `start_relay!` sees to; only the tests of the
+relay itself, and the Kubernetes operator's, are left out. CI lints that
+build but runs the clients with the default features only.
 `nodes_reach_each_other_through_the_embedded_relay_as_under_headscale`
 runs clients that are forbidden any direct path and compares what they
 report with the same clients under Headscale's embedded relay. A relay
@@ -180,9 +184,10 @@ another node fetches the served page with `curl`, trusting Pebble's root
 alone. Pebble sits behind an nginx that adds the `Location` header Let's
 Encrypt sends with a finalize answer and Pebble leaves out, without
 which a client fails whenever its certificate is not ready at once.
-These tests are not compared with Headscale yet: the pinned release
-answers the request to publish a record with 501, and the feature is
-only on its main branch (#136).
+`a_node_gets_the_same_certificate_as_on_headscale` has a client of each
+server get one and compares what it was offered and given. That
+Headscale is the 0.30 beta, the first version with the feature; every
+other comparison keeps to the pinned release.
 
 The admin console is tested in Chromium. The scripts in `web/e2e` drive
 it with Playwright against a `RustscaleProcess` serving HTTPS, started

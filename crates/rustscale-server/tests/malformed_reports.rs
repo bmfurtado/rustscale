@@ -4,9 +4,6 @@
 //!
 //! Run with: cargo test -p rustscale-server --test malformed_reports -- --ignored
 
-// The clients relay through the server's own relay.
-#![cfg(feature = "derp-server")]
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,7 +12,7 @@ use base64::Engine;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustscale_harness::{EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, require_docker};
+use rustscale_harness::{Network, RustscaleProcess, TailscaleNode, require_docker, start_relay};
 use rustscale_noise::{HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
 use rustscale_types::MachineKey;
 use serde_json::{Value, json};
@@ -92,7 +89,7 @@ impl Device {
 async fn a_device_that_reports_nonsense_cuts_no_client_off() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
     server.create_user("alice").unwrap();

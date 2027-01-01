@@ -1084,10 +1084,11 @@ tests = [
 id = "dns.node-certificates"
 area = "dns"
 source = "headscale"
-description = "HTTPS certificates for nodes (`tailscale cert`, `tailscale serve` over HTTPS): `/machine/set-dns`, `DNSConfig.CertDomains`, the `https` capability; records published through RFC 2136 only. Checked with official clients; not yet compared with Headscale, whose pinned release lacks it (#136)"
+description = "HTTPS certificates for nodes (`tailscale cert`, `tailscale serve` over HTTPS): `/machine/set-dns`, `DNSConfig.CertDomains`, the `https` capability; records published through RFC 2136 only. Checked with official clients, and against Headscale 0.30 beta"
 status = "implemented"
 tests = [
     "rustscale-server::a_node_gets_a_certificate_for_its_name_and_serves_https_with_it",
+    "rustscale-server::a_node_gets_the_same_certificate_as_on_headscale",
     "rustscale-server::a_nameserver_that_refuses_the_update_fails_the_certificate",
     "rustscale-server::published_records_are_removed_when_the_server_stops",
     "rustscale-server::a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it",
