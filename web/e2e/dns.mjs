@@ -59,6 +59,11 @@ const steps = {
 
     await button(nameservers, "Stop replacing").click();
     await button(dialog, "Stop replacing").click();
+    await nameservers.getByText("none while it uses an exit node").waitFor();
+    await dialog.waitFor({ state: "detached" });
+    await button(nameservers, "Edit nameservers").click();
+    await dialog.getByText("A tick counts only once these replace").waitFor();
+    await button(dialog, "Cancel").click();
     await button(nameservers, "Replace machines' own").click();
     await button(dialog, "Replace").click();
     await button(nameservers, "Stop replacing").waitFor();

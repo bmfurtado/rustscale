@@ -916,6 +916,7 @@ description = "Global and split nameservers"
 status = "partial"
 tests = [
     "rustscale-server::a_marked_nameserver_is_asked_from_behind_an_exit_node",
+    "rustscale-server::a_marked_global_nameserver_is_asked_from_behind_an_exit_node_if_it_replaces_the_devices_own",
     "rustscale-types::resolvers_are_stored_with_their_mark_and_read_from_before_there_was_one",
     "rustscale-server::clients_ask_the_configured_nameservers_and_answer_extra_records",
     "rustscale-server::clients_report_the_same_nameservers_and_records_as_under_headscale",

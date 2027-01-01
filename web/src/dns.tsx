@@ -179,7 +179,12 @@ function Sections({ settings, around, zones, onAsk }: SectionsProps) {
         <h2 id="nameservers">Nameservers</h2>
         <p className="quiet">Asked for every name that nothing else on this page covers.</p>
         <Nameservers
-          list={settings.nameservers}
+          // Machines do not look at the mark of one that replaces nothing.
+          list={
+            overrideLocalDNS
+              ? settings.nameservers
+              : settings.nameservers.map((one) => ({ ...one, useWithExitNode: false }))
+          }
           none="None. Machines use the nameservers of the network they are in."
         />
         {actions("nameservers", button("Edit nameservers", { about: "nameservers" }))}
@@ -188,7 +193,7 @@ function Sections({ settings, around, zones, onAsk }: SectionsProps) {
             <p>
               {overrideLocalDNS
                 ? "They replace the nameservers a machine has from its own network."
-                : "Only machines that have no nameservers of their own use them."}
+                : "Only machines that have no nameservers of their own use them, and none while it uses an exit node."}
             </p>
             {actions(
               "override_local_dns",
@@ -421,6 +426,9 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
           <p className="quiet">
             A machine that uses an exit node asks the exit node instead of the nameservers that are
             not ticked.
+            {asking.about === "nameservers" &&
+              !settings.preferences.overrideLocalDNS &&
+              " A tick counts only once these replace the nameservers a machine has from its own network."}
           </p>
         </fieldset>
       )}

@@ -634,6 +634,46 @@ fn a_grant_sends_its_sources_through_the_routers_it_names() {
         .unwrap();
 }
 
+/// Have `client` use `router` as its exit node, which also takes it to
+/// the addresses of `net`.
+fn use_as_exit_node(
+    server: &RustscaleProcess,
+    net: &Network,
+    router: &TailscaleNode,
+    client: &TailscaleNode,
+) {
+    // An exit node forwards nothing to private addresses by itself, which
+    // the nameservers have: their subnet needs a route of its own.
+    let subnet = net.subnet().unwrap();
+    let advertise = format!("--advertise-routes={subnet}");
+    router.set(&[&advertise, "--advertise-exit-node"]).unwrap();
+    client.set(&["--accept-routes"]).unwrap();
+    server.eventually(Duration::from_secs(30), || {
+        let nodes = server.nodes().unwrap();
+        let routes = nodes[0]["advertised_routes"].as_array().unwrap().len();
+        (routes == 3)
+            .then_some(())
+            .ok_or(format!("not advertised yet: {nodes:?}"))
+    });
+    server
+        .approve_routes(node_id(server, "router"), &["0.0.0.0/0", &subnet])
+        .unwrap();
+    server.eventually(Duration::from_secs(30), || {
+        let peer = client.known_peer("router").unwrap();
+        (peer["ExitNodeOption"] == true)
+            .then_some(())
+            .ok_or(format!("not an exit node yet: {peer:#}"))
+    });
+    let exit_node = format!("--exit-node={}", router.ipv4().unwrap());
+    client.set(&[&exit_node]).unwrap();
+    server.eventually(Duration::from_secs(30), || {
+        let peer = client.known_peer("router").unwrap();
+        (peer["ExitNode"] == true)
+            .then_some(())
+            .ok_or(format!("not used yet: {peer:#}"))
+    });
+}
+
 /// A device that uses an exit node leaves its lookups to it, except the
 /// ones a nameserver marked for use with an exit node is there for.
 #[test]
@@ -675,30 +715,7 @@ fn a_marked_nameserver_is_asked_from_behind_an_exit_node() {
     resolves("db.corp.test", "10.1.1.1");
     resolves("db.lab.test", "10.2.2.2");
 
-    // An exit node forwards nothing to private addresses by itself, which
-    // the nameservers have: their subnet needs a route of its own.
-    let subnet = net.subnet().unwrap();
-    let advertise = format!("--advertise-routes={subnet}");
-    router.set(&[&advertise, "--advertise-exit-node"]).unwrap();
-    client.set(&["--accept-routes"]).unwrap();
-    server.eventually(Duration::from_secs(30), || {
-        let nodes = server.nodes().unwrap();
-        let routes = nodes[0]["advertised_routes"].as_array().unwrap().len();
-        (routes == 3)
-            .then_some(())
-            .ok_or(format!("not advertised yet: {nodes:?}"))
-    });
-    server
-        .approve_routes(node_id(&server, "router"), &["0.0.0.0/0", &subnet])
-        .unwrap();
-    server.eventually(Duration::from_secs(30), || {
-        let peer = client.known_peer("router").unwrap();
-        (peer["ExitNodeOption"] == true)
-            .then_some(())
-            .ok_or(format!("not an exit node yet: {peer:#}"))
-    });
-    let exit_node = format!("--exit-node={}", router.ipv4().unwrap());
-    client.set(&[&exit_node]).unwrap();
+    use_as_exit_node(&server, &net, &router, &client);
 
     // The exit node is asked for the unmarked domain now, and does not
     // know it.
@@ -709,6 +726,51 @@ fn a_marked_nameserver_is_asked_from_behind_an_exit_node() {
     server.eventually(Duration::from_secs(30), unresolved);
     resolves("db.corp.test", "10.1.1.1");
     unresolved().unwrap();
+}
+
+/// A nameserver for every name is asked from behind an exit node where it
+/// is marked and replaces the device's own. One that only stands in for
+/// them is not asked: clients do not look at its mark.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_marked_global_nameserver_is_asked_from_behind_an_exit_node_if_it_replaces_the_devices_own() {
+    require_docker!();
+    // Older clients do not know the mark.
+    if !tailscale_is_at_least(88) {
+        eprintln!("skipped: this client is older than v1.88");
+        return;
+    }
+    for replaces in [true, false] {
+        let net = Network::create().unwrap();
+        let relay = start_relay!(&net).unwrap();
+        let global = Nameserver::start(&net, &[("db.corp.test", "10.1.1.1")]).unwrap();
+        let config = format!(
+            "[dns]\nbase_domain = \"ts.test\"\noverride_local_dns = {replaces}\n\
+             [dns.nameservers]\n\
+             global = [{{ address = \"{}\", use_with_exit_node = true }}]\n{}",
+            global.ip(),
+            relay.rustscale_config()
+        );
+        let server =
+            RustscaleProcess::start(Path::new(env!("CARGO_BIN_EXE_rustscale")), &config).unwrap();
+        server.create_user("alice").unwrap();
+        let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+        let router = TailscaleNode::start(&net, "router").unwrap();
+        let client = TailscaleNode::start(&net, "client").unwrap();
+        server.join(&router, &key);
+        server.join(&client, &key);
+        // The exit node looks names up as its own machine does.
+        router.set(&["--accept-dns=false"]).unwrap();
+        use_as_exit_node(&server, &net, &router, &client);
+
+        server.eventually(Duration::from_secs(30), || {
+            let found = client.resolve("db.corp.test").unwrap_or_default();
+            let asked = found == ["10.1.1.1"];
+            (asked == replaces)
+                .then_some(())
+                .ok_or(format!("replaces: {replaces}, found: {found:?}"))
+        });
+    }
 }
 
 #[test]

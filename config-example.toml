@@ -142,6 +142,8 @@ base_domain = "rustscale.internal"
 # have it ask one all the same, write that one as a table (clients from
 # v1.88 on):
 # global = [{ address = "9.9.9.9", use_with_exit_node = true }, "2620:fe::fe"]
+# In `global` this needs `override_local_dns`: without it, devices that use
+# an exit node ask none of the global ones.
 
 [logtail]
 # Tailscale clients upload their own logs to Tailscale Inc.'s log server
