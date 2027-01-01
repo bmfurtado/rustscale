@@ -324,9 +324,10 @@ private network.
 - Caddy and the nginx configuration above send the header. Another proxy
   must set it or add to it. One that passes on what a client sent lets
   clients choose their own address.
-- List a proxy that only passes on TCP connections as well. It names no
-  client, so only the limits in all hold, instead of one address's share
-  for everyone.
+- Do not list a proxy that only passes on TCP connections. It adds no
+  header, so the one a client wrote would be believed. Not listed, a proxy
+  on the same machine leaves only the limits in all, and the clients of one
+  elsewhere share what one address can hold.
 - A proxy in a container or on another machine connects from an address of
   its own, which the log names. A range such as `172.18.0.0/16` works too;
   list only networks where nobody but the proxy can reach rustscale.
