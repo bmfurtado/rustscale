@@ -38,19 +38,8 @@ impl DatabaseInUse {
             .mode(0o600)
             .open(&lock)
             .with_context(|| format!("opening {}", lock.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self(Some(file))),
-            Err(TryLockError::WouldBlock) => Err(in_use(path)),
-            // Some network file systems have no locks.
-            Err(TryLockError::Error(error)) => {
-                tracing::warn!(
-                    path = %lock.display(),
-                    %error,
-                    "the database cannot be locked: make sure that no other server uses it"
-                );
-                Ok(Self(None))
-            }
-        }
+        let attempt = file.try_lock();
+        Self::locked(file, attempt, path, |warning| tracing::warn!("{warning}"))
     }
 
     /// Take the database at `path` for a command.
@@ -63,11 +52,33 @@ impl DatabaseInUse {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self(None)),
             Err(e) => return Err(e).with_context(|| format!("opening {}", lock.display())),
         };
-        match file.try_lock() {
+        let attempt = file.try_lock();
+        Self::locked(file, attempt, path, |warning| {
+            eprintln!("warning: {warning}");
+        })
+    }
+
+    /// What an attempt to lock `file` for the database at `path` comes to.
+    /// Some network file systems have no locks. Neither a server nor the
+    /// way to mend its policy is refused for that, only warned.
+    fn locked(
+        file: File,
+        attempt: Result<(), TryLockError>,
+        path: &Path,
+        warn: impl FnOnce(String),
+    ) -> anyhow::Result<Self> {
+        match attempt {
             Ok(()) => Ok(Self(Some(file))),
-            Err(TryLockError::WouldBlock) => Err(in_use(path)),
-            Err(TryLockError::Error(e)) => {
-                Err(e).with_context(|| format!("locking {}", lock.display()))
+            Err(TryLockError::WouldBlock) => {
+                anyhow::bail!("a server is running on the database {}", path.display())
+            }
+            Err(TryLockError::Error(error)) => {
+                warn(format!(
+                    "the database {} cannot be locked ({error}): make sure that no \
+                     other server uses it",
+                    path.display()
+                ));
+                Ok(Self(None))
             }
         }
     }
@@ -77,10 +88,6 @@ fn lock_file(database: &Path) -> PathBuf {
     let mut name = OsString::from(database);
     name.push(".lock");
     name.into()
-}
-
-fn in_use(database: &Path) -> anyhow::Error {
-    anyhow::anyhow!("a server is running on the database {}", database.display())
 }
 
 /// The tailnet of a server that is not running, to read and replace the
@@ -107,4 +114,28 @@ pub fn stopped_tailnet(config: &Config) -> anyhow::Result<(Tailnet, DatabaseInUs
     plugins.policy = Some(policy_engine(config));
     let tailnet = Tailnet::with_config(plugins, core_config(config)?);
     Ok((tailnet, in_use))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_system_without_locks_is_warned_about_and_used() {
+        let database = Path::new("/data/db.sqlite");
+        let locked = |attempt| {
+            let mut warnings = Vec::new();
+            let file = tempfile::tempfile().unwrap();
+            let taken = DatabaseInUse::locked(file, attempt, database, |w| warnings.push(w));
+            (taken.map(|_| ()).map_err(|e| e.to_string()), warnings)
+        };
+        assert_eq!(locked(Ok(())), (Ok(()), vec![]));
+        let (taken, warnings) = locked(Err(TryLockError::WouldBlock));
+        assert!(taken.unwrap_err().contains("a server is running"));
+        assert!(warnings.is_empty());
+
+        let (taken, warnings) = locked(Err(TryLockError::Error(ErrorKind::Unsupported.into())));
+        assert_eq!(taken, Ok(()));
+        assert!(warnings[0].contains("/data/db.sqlite cannot be locked"));
+    }
 }
