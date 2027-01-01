@@ -313,6 +313,7 @@ fn clients_hold_the_same_network_map_as_under_headscale() {
             dns: Some(THEIR_DNS),
             policy: Some(POLICY),
             node_expiry: Some("180d"),
+            ..HeadscaleSetup::default()
         },
     )
     .unwrap();

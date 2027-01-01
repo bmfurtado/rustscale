@@ -1,5 +1,5 @@
-//! Official Tailscale clients logging in interactively: through Dex, a
-//! real OpenID Connect provider, and by an administrator's approval.
+//! Official Tailscale clients logging in interactively through Dex, a
+//! real OpenID Connect provider.
 //!
 //! The test plays the user's browser, so it can also do what a careless
 //! or hostile user would: stop before confirming, or sign in as someone
@@ -7,31 +7,30 @@
 //!
 //! Run with: cargo test -p rustscale-server -- --ignored
 
-// The clients relay through the server's own relay.
-#![cfg(feature = "derp-server")]
+#![cfg(feature = "oidc")]
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    Browser, Dex, EmbeddedRelay, Headscale, Network, Page, RustscaleProcess, TailscaleNode,
-    eventually, free_port, require_docker,
+    Browser, Dex, Headscale, Network, Page, Relay, RustscaleProcess, TailscaleNode, eventually,
+    free_port, require_docker, start_relay,
 };
 
 struct Setup {
-    _relay: EmbeddedRelay,
+    _relay: Relay,
     dex: Dex,
     server: RustscaleProcess,
     // Last, because Docker keeps a network that a container is still on.
     net: Network,
 }
 
-/// Dex, and a rustscale server with its own relay that logs users in
+/// Dex, and a rustscale server that logs users in
 /// through Dex.
 /// `config` is extra server configuration; `oidc` extends `[oidc]`.
 fn setup(config: &str, oidc: &str) -> Setup {
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let port = free_port().unwrap();
     let callback = format!("http://host.docker.internal:{port}/oidc/callback");
     // rustscale runs on this machine, so Dex's issuer is a loopback URL.
@@ -175,7 +174,7 @@ fn oidc_login_registers_a_node_that_reaches_its_peers() {
 fn with_two_providers_people_choose_and_each_signs_in_its_own_users() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let port = free_port().unwrap();
     let base = format!("http://host.docker.internal:{port}");
     let staff = Dex::start(&net, "127.0.0.1", &format!("{base}/oidc/callback")).unwrap();
@@ -442,50 +441,10 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
-fn without_a_provider_an_administrator_approves_the_login() {
-    require_docker!();
-    let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
-    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
-    server.create_user("alice").unwrap();
-
-    let a = TailscaleNode::start(&net, "node-a").unwrap();
-    let url = a
-        .start_login(&server.login_server(), Duration::from_secs(30))
-        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
-
-    // The page tells the user what the administrator has to run.
-    let page = browser().get(&url).unwrap();
-    assert_eq!(page.status, 200, "{}", page.body);
-    let key = url.rsplit('/').next().unwrap();
-    assert!(
-        page.body.contains(&format!(
-            "rustscale nodes register --user USERNAME --key {key}"
-        )),
-        "{}",
-        page.body
-    );
-    assert!(page.body.contains("node-a"), "{}", page.body);
-    assert_eq!(a.backend_state().unwrap(), "NeedsLogin");
-
-    assert!(server.register_node("nobody", &url).is_err());
-    let node = server.register_node("alice", &url).unwrap();
-    assert_eq!(node["hostname"], "node-a");
-    a.wait_running(Duration::from_secs(60))
-        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
-    assert_eq!(a.account().unwrap().0, "alice@local");
-    assert_eq!(a.ipv4().unwrap(), "100.64.0.1");
-    // The key worked once.
-    assert!(server.register_node("alice", &url).is_err());
-}
-
-#[test]
-#[ignore = "needs docker; run in the integration CI job"]
 fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Nobody listens at the issuer.
     let oidc = |extra: &str| {

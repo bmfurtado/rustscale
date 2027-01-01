@@ -1,10 +1,11 @@
 //! Relays for tests.
 //!
+//! [`start_relay!`](crate::start_relay) is what most tests use.
 //! [`EmbeddedRelay`] turns on the relay and STUN server of the rustscale
-//! under test, which is what most tests use. [`DerpRelay`] is a relay
-//! that is not rustscale's: the embedded relay of a Headscale container
-//! no client registers with, for tests of relays rustscale only
-//! announces, such as a DERP map fetched from a URL.
+//! under test. [`DerpRelay`] is a relay that is not rustscale's: the
+//! embedded relay of a Headscale container no client registers with, for
+//! tests of relays rustscale only announces, such as a DERP map fetched
+//! from a URL.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -65,6 +66,56 @@ impl EmbeddedRelay {
     pub fn stun_port(&self) -> u16 {
         self.stun_port
     }
+}
+
+/// The relay of a test that needs one for its clients and does not care
+/// whose it is; see [`start_relay!`](crate::start_relay).
+#[derive(Debug)]
+pub enum Relay {
+    /// The server's own.
+    Embedded(EmbeddedRelay),
+    /// One beside a server that was built without a relay.
+    Separate(DerpRelay),
+}
+
+impl Relay {
+    /// The server's own relay if it is `embedded` in the build under
+    /// test, else one in a container on `net`.
+    pub fn start(net: &Network, embedded: bool) -> anyhow::Result<Self> {
+        if embedded {
+            EmbeddedRelay::new().map(Self::Embedded)
+        } else {
+            DerpRelay::start(net).map(Self::Separate)
+        }
+    }
+
+    /// The `[derp]` config that makes this relay the only one rustscale
+    /// announces.
+    pub fn rustscale_config(&self) -> String {
+        match self {
+            Self::Embedded(relay) => relay.rustscale_config(),
+            Self::Separate(relay) => relay.rustscale_config(),
+        }
+    }
+
+    /// Have the clients on `net` reach the relay too. They reach the
+    /// server's own from any network.
+    pub fn join_network(&self, net: &Network) -> anyhow::Result<()> {
+        match self {
+            Self::Embedded(_) => Ok(()),
+            Self::Separate(relay) => net.connect(&relay.container, "derp"),
+        }
+    }
+}
+
+/// Start a [`Relay`] for the clients on a network: the one inside the
+/// rustscale under test, or a separate one where the calling crate is
+/// built without its `derp-server` feature.
+#[macro_export]
+macro_rules! start_relay {
+    ($net:expr) => {
+        $crate::Relay::start($net, cfg!(feature = "derp-server"))
+    };
 }
 
 #[derive(Debug)]

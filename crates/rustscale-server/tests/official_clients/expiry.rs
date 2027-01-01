@@ -230,7 +230,7 @@ fn forcing_a_new_login_goes_through_the_login_page_as_on_headscale() {
     let ours = std::thread::spawn(|| {
         // No expiry, as Headscale has by default.
         let net = Network::create().unwrap();
-        let relay = EmbeddedRelay::new().unwrap();
+        let relay = start_relay!(&net).unwrap();
         let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
         let config = format!("[node]\nexpiry = \"0\"\n{}", relay.rustscale_config());
         let server = RustscaleProcess::start(bin, &config).unwrap();

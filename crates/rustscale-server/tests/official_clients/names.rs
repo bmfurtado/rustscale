@@ -178,7 +178,7 @@ fn clients_resolve_each_other_by_magic_dns_name() {
 fn without_magic_dns_clients_are_told_it_is_off() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!("[dns]\nmagic_dns = false\n{}", relay.rustscale_config());
     let server = RustscaleProcess::start(bin, &config).unwrap();
@@ -219,7 +219,7 @@ fn but_for_the_exit_node_filter(mut dns: serde_json::Value) -> serde_json::Value
 fn clients_report_the_same_dns_settings_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     // Headscale in the harness uses this base domain.
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
@@ -285,7 +285,7 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
 fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     // Two nameservers that disagree about one name, so that the answer
     // shows which of them was asked.
     let everything = Nameserver::start(
@@ -390,7 +390,7 @@ fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
 fn clients_answer_records_from_a_file_and_follow_its_changes() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records.json");
     let write = |addr: &str| {
@@ -431,7 +431,7 @@ fn clients_answer_records_from_a_file_and_follow_its_changes() {
 fn clients_report_the_same_records_from_a_file_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     // One file for both servers, with keys in the case Headscale's
     // documentation uses, in the case a Go program writes, and with a
     // key neither server knows.
@@ -497,7 +497,7 @@ fn clients_report_the_same_records_from_a_file_as_under_headscale() {
 fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Once with nameservers that replace the device's own, once with
     // nameservers that only stand in for missing ones.
@@ -590,7 +590,7 @@ fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
 fn clients_ask_nextdns_as_the_policy_says_and_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let ours = r#"
         [dns]
