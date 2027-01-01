@@ -1082,18 +1082,25 @@ impl<A: Access> StoreOps for Sqlite<A> {
         self.with(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT device_approval, dns FROM tailnet_settings WHERE id = 1",
+                    "SELECT device_approval, dns, zones FROM tailnet_settings WHERE id = 1",
                     [],
-                    |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(backend)?;
-            let Some((device_approval, dns)) = row else {
+            let Some((device_approval, dns, zones)) = row else {
                 return Ok(TailnetSettings::default());
             };
             Ok(TailnetSettings {
                 device_approval,
                 dns: from_json("dns settings", &dns)?,
+                zones: from_json("dns zones", &zones)?,
             })
         })
         .await
@@ -1103,12 +1110,14 @@ impl<A: Access> StoreOps for Sqlite<A> {
         let settings = settings.clone();
         self.with(move |conn| {
             conn.execute(
-                "INSERT INTO tailnet_settings (id, device_approval, dns) VALUES (1, ?1, ?2)
+                "INSERT INTO tailnet_settings (id, device_approval, dns, zones) VALUES (1, ?1, ?2, ?3)
                  ON CONFLICT (id) DO UPDATE SET device_approval = excluded.device_approval,
-                                                dns = excluded.dns",
+                                                dns = excluded.dns,
+                                                zones = excluded.zones",
                 params![
                     settings.device_approval,
-                    to_json("dns settings", &settings.dns)?
+                    to_json("dns settings", &settings.dns)?,
+                    to_json("dns zones", &settings.zones)?
                 ],
             )
             .map_err(backend)?;

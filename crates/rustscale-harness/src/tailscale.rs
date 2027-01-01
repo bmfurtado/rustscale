@@ -322,6 +322,27 @@ impl TailscaleNode {
         Self::start_image(&[net], hostname, &ssh_image()?, &[], &[], true)
     }
 
+    /// A client that handles the whole device's traffic and changes its
+    /// DNS settings, as one installed on a computer does, so that every
+    /// program in the container looks names up through it.
+    pub fn start_for_whole_device(net: &Network, hostname: &str) -> anyhow::Result<Self> {
+        let image = format!("tailscale/tailscale:{}", tailscale_version());
+        let docker = ["--cap-add=NET_ADMIN", "--device=/dev/net/tun"];
+        // Of two values for one option, `tailscaled` takes the last.
+        let daemon = ["--tun=tailscale0"];
+        Self::start_daemon(&[net], hostname, &image, &[], &docker, true, &daemon)
+    }
+
+    /// The address a program on the device gets for `name`, or `None` if
+    /// there is no such name. Unlike [`resolve`](Self::resolve) this asks
+    /// the operating system, which tries a bare name under the search
+    /// domains.
+    pub fn resolve_as_program(&self, name: &str) -> anyhow::Result<Option<String>> {
+        let out = self.container.exec(&["getent", "hosts", name])?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text.split_whitespace().next().map(str::to_owned))
+    }
+
     fn start_image(
         nets: &[&Network],
         hostname: &str,

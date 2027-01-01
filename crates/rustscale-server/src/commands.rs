@@ -15,6 +15,7 @@ pub(crate) mod settings;
 pub(crate) mod ssh_checks;
 pub(crate) mod users;
 pub(crate) mod web;
+pub(crate) mod zones;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Output {

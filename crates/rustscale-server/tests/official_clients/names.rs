@@ -678,3 +678,106 @@ fn clients_ask_nextdns_as_the_policy_says_and_as_under_headscale() {
         });
     }
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_find_each_other_by_the_dns_zones_they_are_in() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    for zone in ["lisbon", "porto"] {
+        server.admin(&["zones", "create", zone]).unwrap();
+    }
+    // Two devices call themselves `nas`, one at each site. The desk in
+    // Porto uses its client as people do, for the whole device.
+    let join = |node: TailscaleNode, zone: Option<&str>| {
+        server.join(&node, &key);
+        let nodes = server.nodes().unwrap();
+        let last = nodes.iter().filter_map(|n| n["id"].as_u64()).max().unwrap();
+        if let Some(zone) = zone {
+            let id = last.to_string();
+            server
+                .admin(&["nodes", "set-zone", "--identifier", &id, zone])
+                .unwrap();
+        }
+        (node, last.to_string())
+    };
+    let (laptop, _) = join(TailscaleNode::start(&net, "laptop").unwrap(), None);
+    let (lisbon, lisbon_id) = join(TailscaleNode::start(&net, "nas").unwrap(), Some("lisbon"));
+    let (porto, _) = join(TailscaleNode::start(&net, "nas").unwrap(), Some("porto"));
+    let desk = TailscaleNode::start_for_whole_device(&net, "desk").unwrap();
+    let (desk, _) = join(desk, Some("porto"));
+    let wait = Duration::from_secs(30);
+    for node in [&laptop, &lisbon, &porto, &desk] {
+        node.wait_for_peers(3, wait).unwrap();
+    }
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        server.eventually(wait, || done().then_some(()).ok_or(what.to_owned()));
+    };
+    until("the desk does not learn its zone", &|| {
+        desk.status().unwrap()["Self"]["DNSName"] == "desk.porto.rustscale.internal."
+    });
+
+    // Every client resolves every full name, in whatever zone it is, and
+    // knows which names nobody has.
+    let ip = |node: &TailscaleNode| node.ipv4().unwrap();
+    for node in [&laptop, &lisbon, &desk] {
+        for (name, address) in [
+            ("laptop", ip(&laptop)),
+            ("nas.lisbon", ip(&lisbon)),
+            ("nas.porto", ip(&porto)),
+            ("desk.porto", ip(&desk)),
+        ] {
+            let full = format!("{name}.rustscale.internal");
+            until(
+                &format!("{} does not find {full}", node.hostname()),
+                &|| {
+                    node.resolve(&full)
+                        .is_ok_and(|found| found == [address.clone()])
+                },
+            );
+        }
+        for name in ["nas", "nobody", "nobody.lisbon", "nobody.porto"] {
+            let full = format!("{name}.rustscale.internal");
+            assert_eq!(node.resolve(&full).unwrap(), [] as [&str; 0], "{full}");
+        }
+    }
+
+    // A program on the desk finds its own zone's `nas` by the bare name,
+    // and so the devices in no zone. Another zone's it names in full:
+    // whether `nas.lisbon` is tried under the search domains differs
+    // between operating systems, and the one here does not.
+    let program = |name: &str| desk.resolve_as_program(name).unwrap();
+    assert_eq!(program("nas"), Some(ip(&porto)));
+    let other_zone = "nas.lisbon.rustscale.internal";
+    assert_eq!(program(other_zone), Some(ip(&lisbon)));
+    assert_eq!(program("laptop"), Some(ip(&laptop)));
+    lisbon.serve_greeting(8080, "lisbon").unwrap();
+    porto.serve_greeting(8080, "porto").unwrap();
+    let greeting = |name: &str| desk.read_greeting(name, 8080, wait).unwrap();
+    assert_eq!(greeting("nas.porto.rustscale.internal"), "porto");
+    assert_eq!(greeting("nas.lisbon.rustscale.internal"), "lisbon");
+
+    // Moved, a device is found in its new zone and no longer in the old.
+    let moved = server
+        .admin(&["nodes", "set-zone", "--identifier", &lisbon_id, "porto"])
+        .unwrap();
+    assert_eq!(
+        (&moved["name"], &moved["zone"]),
+        (&"nas-1".into(), &"porto".into())
+    );
+    until("the moved device is not found", &|| {
+        program("nas-1") == Some(ip(&lisbon))
+    });
+    assert_eq!(program(other_zone), None);
+    server
+        .admin(&["nodes", "set-zone", "--identifier", &lisbon_id, "--none"])
+        .unwrap();
+    until("the device is not found outside zones", &|| {
+        desk.resolve("nas.rustscale.internal")
+            .is_ok_and(|found| found == [ip(&lisbon)])
+    });
+    // Its own zone comes first.
+    assert_eq!(program("nas"), Some(ip(&porto)));
+}

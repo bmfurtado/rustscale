@@ -489,8 +489,8 @@ fn ssh_check_details(check: &PendingSshCheck) -> String {
     format!(
         "<dl><dt>From</dt><dd>{}</dd><dt>To</dt><dd>{}</dd><dt>Logging in as</dt><dd>{}</dd>\
          <dt>Letting it in covers</dt><dd>{}</dd></dl>",
-        escape(&check.source.given_name),
-        escape(&check.destination.given_name),
+        escape(&check.source.short_name()),
+        escape(&check.destination.short_name()),
         escape(&check.local_user),
         escape(&crate::admin::approval_covers(check)),
     )

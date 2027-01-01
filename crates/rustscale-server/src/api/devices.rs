@@ -97,7 +97,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         addresses: (node.ipv4.map(|a| a.to_string()).into_iter())
             .chain(node.ipv6.map(|a| a.to_string()))
             .collect(),
-        name: format!("{}.{}", node.given_name, state.tailnet.config().base_domain),
+        name: rustscale_core::dns::fqdn(&node, &state.tailnet.config().base_domain),
         id: node.id.0.to_string(),
         node_id: node.id.0.to_string(),
         authorized: node.approved,

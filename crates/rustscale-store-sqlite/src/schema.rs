@@ -339,6 +339,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE auth_keys DROP COLUMN used;",
     // 23: when a key was revoked.
     "ALTER TABLE auth_keys ADD COLUMN revoked_at INTEGER;",
+    // 24: DNS zones: those there are, as a JSON list, and the one each
+    // node is in, empty for none. A name is now unique within its zone.
+    "ALTER TABLE tailnet_settings ADD COLUMN zones TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE nodes ADD COLUMN zone TEXT NOT NULL DEFAULT '';
+    DROP INDEX nodes_by_given_name;
+    CREATE UNIQUE INDEX nodes_by_given_name ON nodes(zone, given_name);",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.

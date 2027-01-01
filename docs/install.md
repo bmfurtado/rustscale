@@ -428,6 +428,25 @@ adds. Connected nodes are told as soon as the policy is set.
 A node whose relay is removed while it is connected can take a few
 minutes to settle on another.
 
+## DNS zones
+
+Devices can be grouped under subdomains of `dns.base_domain`, for example
+one per site. Each zone has its own names, so there can be a `nas` in
+both:
+
+```sh
+rustscale zones create lisbon
+rustscale zones create porto
+rustscale nodes set-zone --identifier 3 lisbon   # nas.lisbon.<base domain>
+rustscale nodes set-zone --identifier 7 porto    # nas.porto.<base domain>
+```
+
+Devices find those in their own zone, and those in none, by the bare
+name. Use the full name for a device in another zone, and always with
+`tailscale ssh`: given a bare name, that command can pick a device of the
+same name in another zone. `nodes set-zone --none` takes a device out of
+its zone.
+
 ## First node
 
 ```sh
