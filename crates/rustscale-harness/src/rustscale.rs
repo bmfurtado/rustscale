@@ -5,7 +5,7 @@ use crate::certs::TestCa;
 
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
-/// A TCP port nothing is listening on right now, for a server to listen
-/// on here or inside a container. Never the same one twice in a process,
-/// so a port may be chosen before it is used.
+/// A port nothing is using right now, over TCP or UDP, for a server to
+/// listen on here or inside a container. Never the same one twice in a
+/// process, so a port may be chosen before it is used.
 ///
 /// It is below the range, from 32768, that the kernel picks ports from.
 /// Those can be taken before the server gets to them, by any connection
@@ -34,7 +34,8 @@ pub fn free_port() -> anyhow::Result<u16> {
         let port = PORTS.start + u16::try_from(nth)?;
         // On every address, as the servers listen: that fails too if the
         // port is taken on one of them.
-        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+        let any = ("0.0.0.0", port);
+        if TcpListener::bind(any).is_ok() && UdpSocket::bind(any).is_ok() {
             return Ok(port);
         }
     }
