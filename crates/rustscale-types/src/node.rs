@@ -451,7 +451,9 @@ pub struct AuthKey {
     pub created_by: Actor,
     pub reusable: bool,
     pub ephemeral: bool,
-    pub used: bool,
+    /// When a single-use key joined its device, after which it joins no
+    /// other. A reusable key is never marked.
+    pub used_at: Option<SystemTime>,
     pub tags: BTreeSet<String>,
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
@@ -463,6 +465,15 @@ pub struct AuthKey {
     /// What its creator wrote about the key, for people to read.
     #[serde(default)]
     pub description: String,
+}
+
+impl AuthKey {
+    /// Since when the key joins no more devices: it expired, or it was
+    /// for one device and has joined it. May lie ahead.
+    pub fn dead_since(&self) -> Option<SystemTime> {
+        let spent = self.used_at.filter(|_| !self.reusable);
+        spent.into_iter().chain(self.expires_at).min()
+    }
 }
 
 /// A credential of the API that stands for a program, not a person: it

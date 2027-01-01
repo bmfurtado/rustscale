@@ -146,10 +146,12 @@ timed_store! {
     delete_node(id: NodeId) -> bool;
     create_auth_key(key: NewAuthKey) -> AuthKey;
     auth_key_by_prefix(prefix: &str) -> Option<AuthKey>;
+    get_auth_key(id: AuthKeyId) -> Option<AuthKey>;
     list_auth_keys() -> Vec<AuthKey>;
-    mark_auth_key_used(id: AuthKeyId) -> bool;
+    mark_auth_key_used(id: AuthKeyId, at: SystemTime) -> bool;
     set_auth_key_expiry(id: AuthKeyId, expires_at: SystemTime) -> bool;
     delete_auth_key(id: AuthKeyId) -> bool;
+    delete_auth_keys_dead_by(at: SystemTime) -> u64;
     create_oauth_client(client: NewOAuthClient) -> OAuthClient;
     get_oauth_client(id: OAuthClientId) -> Option<OAuthClient>;
     oauth_client_by_client_id(client_id: &str) -> Option<OAuthClient>;
@@ -162,6 +164,7 @@ timed_store! {
     personal_token_by_prefix(prefix: &str) -> Option<PersonalToken>;
     list_personal_tokens() -> Vec<PersonalToken>;
     delete_personal_token(prefix: &str) -> bool;
+    delete_personal_tokens_expired_by(at: SystemTime) -> u64;
     put_ssh_check_proof(proof: SshCheckProof) -> ();
     ssh_check_proofs(source: NodeId) -> Vec<SshCheckProof>;
     delete_ssh_check_proofs_before(at: SystemTime) -> u64;

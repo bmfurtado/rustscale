@@ -93,7 +93,7 @@ impl NewAuthKey {
             created_by: self.created_by,
             reusable: self.reusable,
             ephemeral: self.ephemeral,
-            used: false,
+            used_at: None,
             tags: self.tags,
             created_at: self.created_at,
             expires_at: self.expires_at,
@@ -296,10 +296,12 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     /// not exist.
     async fn create_auth_key(&self, key: NewAuthKey) -> PluginResult<AuthKey>;
     async fn auth_key_by_prefix(&self, prefix: &str) -> PluginResult<Option<AuthKey>>;
+    async fn get_auth_key(&self, id: AuthKeyId) -> PluginResult<Option<AuthKey>>;
     async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>>;
-    /// Atomically mark a key used. Returns `false` if it was already used,
-    /// so a single-use key can be spent only once even under concurrency.
-    async fn mark_auth_key_used(&self, id: AuthKeyId) -> PluginResult<bool>;
+    /// Atomically mark a key used at `at`. Returns `false`, and leaves
+    /// the time as it is, if it was already used, so a single-use key can
+    /// be spent only once even under concurrency.
+    async fn mark_auth_key_used(&self, id: AuthKeyId, at: SystemTime) -> PluginResult<bool>;
     /// Replace when a key stops being accepted. Returns whether there is
     /// such a key.
     async fn set_auth_key_expiry(
@@ -309,6 +311,10 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     ) -> PluginResult<bool>;
     /// Returns whether a key was deleted. Nodes registered with it stay.
     async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool>;
+    /// Delete the keys that stopped working at or before `at`
+    /// ([`AuthKey::dead_since`]), and say how many went. Nodes registered
+    /// with them stay.
+    async fn delete_auth_keys_dead_by(&self, at: SystemTime) -> PluginResult<u64>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the client id is
     /// taken.
@@ -343,6 +349,9 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     async fn list_personal_tokens(&self) -> PluginResult<Vec<PersonalToken>>;
     /// Returns whether a token was deleted.
     async fn delete_personal_token(&self, prefix: &str) -> PluginResult<bool>;
+    /// Delete the personal access tokens that expired at or before `at`,
+    /// and say how many went.
+    async fn delete_personal_tokens_expired_by(&self, at: SystemTime) -> PluginResult<u64>;
 
     /// The tailnet policy file as it was submitted, if one has been set.
     /// The store keeps the text verbatim, comments included, and does not

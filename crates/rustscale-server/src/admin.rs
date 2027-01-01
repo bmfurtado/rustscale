@@ -805,7 +805,7 @@ fn key_view(
         },
         reusable: key.reusable,
         ephemeral: key.ephemeral,
-        used: key.used,
+        used: key.used_at.is_some(),
         tags: key.tags.into_iter().collect(),
         created_at: format_time(key.created_at),
         expires_at: key.expires_at.map(format_time),

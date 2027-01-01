@@ -8,6 +8,7 @@
 //! created and who removed it.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use rustscale_plugin_api::{
     NewAuthKey, NewOAuthClient, PluginError, StateCtx, StoreOps, TagGiver, tags_not_permitted,
@@ -17,6 +18,11 @@ use rustscale_types::{
 };
 
 use crate::{CoreError, CoreResult, Ctx, Tailnet, check_tag_names, within};
+
+/// How long a pre-auth key that was spent or expired, and a personal
+/// access token that expired, can still be seen. Creating another clears
+/// away those dead for longer, so they do not pile up.
+const DEAD_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// Fails unless `by` may do now what takes a role that `suffices`. The
 /// front end asked when the request came in; this asks in the
@@ -65,6 +71,9 @@ impl Tailnet {
             StateCtx::new(&ctx, &*tx, self.plugins.policy.as_deref())
                 .check_tags(key.created_by, &key.tags)
                 .await?;
+            if let Some(cut_off) = key.created_at.checked_sub(DEAD_KEPT) {
+                tx.delete_auth_keys_dead_by(cut_off).await?;
+            }
             let key = tx.create_auth_key(key).await?;
             Ok((tx, key))
         })
@@ -91,8 +100,7 @@ impl Tailnet {
         let expired = within(&ctx, async {
             let tx = self.store().begin().await?;
             still_may(&*tx, by, Role::creates_auth_keys).await?;
-            let keys = tx.list_auth_keys().await?;
-            let Some(key) = keys.iter().find(|key| key.id == id) else {
+            let Some(key) = tx.get_auth_key(id).await? else {
                 return Ok(None);
             };
             if key.expires_at.is_some_and(|at| at <= ctx.now()) {
@@ -218,6 +226,9 @@ impl Tailnet {
                      role owner, admin, network-admin or it-admin"
                 ))
                 .into());
+            }
+            if let Some(cut_off) = token.created_at.checked_sub(DEAD_KEPT) {
+                tx.delete_personal_tokens_expired_by(cut_off).await?;
             }
             tx.create_personal_token(token).await?;
             Ok(tx)

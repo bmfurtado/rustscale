@@ -48,6 +48,52 @@ async fn with_alice(store: &Arc<dyn Store>) -> (Tailnet, UserId) {
     (net, alice)
 }
 
+/// Creating a credential clears away those that have been dead for 30
+/// days. Until then people can still see what became of them.
+#[tokio::test]
+async fn credentials_dead_for_long_are_cleared_by_the_next_one() {
+    let day = Duration::from_secs(24 * 3600);
+    for store in both_stores() {
+        let (net, alice) = with_alice(&store).await;
+        let by = Actor::User(alice);
+        let now = SystemTime::now();
+        for (name, died) in [("old", now - 31 * day), ("recent", now - 29 * day)] {
+            let expired = NewAuthKey {
+                prefix: format!("{name} expired"),
+                expires_at: Some(died),
+                ..key(by, Some(alice), &[])
+            };
+            store.create_auth_key(expired).await.unwrap();
+            let spent = NewAuthKey {
+                prefix: format!("{name} spent"),
+                reusable: false,
+                ..key(by, Some(alice), &[])
+            };
+            let spent = store.create_auth_key(spent).await.unwrap();
+            store.mark_auth_key_used(spent.id, died).await.unwrap();
+            let expired = PersonalToken {
+                prefix: name.into(),
+                expires_at: died,
+                ..token(alice)
+            };
+            store.create_personal_token(expired).await.unwrap();
+        }
+
+        net.create_auth_key(by, None, key(by, Some(alice), &[]))
+            .await
+            .unwrap();
+        let keys = store.list_auth_keys().await.unwrap();
+        let keys: Vec<_> = keys.iter().map(|key| key.prefix.as_str()).collect();
+        assert_eq!(keys, ["recent expired", "recent spent", "key"]);
+
+        net.create_personal_token(by, token(alice)).await.unwrap();
+        for (prefix, there) in [("old", false), ("recent", true), ("token", true)] {
+            let found = store.personal_token_by_prefix(prefix).await.unwrap();
+            assert_eq!(found.is_some(), there, "{prefix}");
+        }
+    }
+}
+
 /// A role taken away while a request to create a credential is on its
 /// way leaves none behind, though the front end had let the request in.
 #[tokio::test]
