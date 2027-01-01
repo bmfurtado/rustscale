@@ -322,16 +322,17 @@ pub(super) struct Address {
     use_with_exit_node: bool,
 }
 
-/// All DNS settings at once. Tailscale's Go library leaves out what is
-/// empty or off, so in a request a setting left out is empty or off.
+/// All DNS settings at once. An empty list is left out of the answer, as
+/// by Tailscale's service. Its Go library leaves out what is empty or off,
+/// so in a request a setting left out is empty or off.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Configuration {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     nameservers: Option<Vec<Address>>,
-    #[serde(default, rename = "splitDNS")]
+    #[serde(default, rename = "splitDNS", skip_serializing_if = "Option::is_none")]
     split_dns: Option<SplitDns<Address>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     search_paths: Option<Vec<String>>,
     #[serde(default)]
     preferences: ConfigurationPreferences,
@@ -356,14 +357,13 @@ impl Configuration {
             Some(addresses.collect())
         };
         let split = settings.split.iter();
+        let split: SplitDns<Address> = split
+            .map(|(domain, list)| (domain.clone(), addresses(list)))
+            .collect();
         Self {
-            nameservers: addresses(&settings.nameservers),
-            split_dns: Some(
-                split
-                    .map(|(d, list)| (d.clone(), addresses(list)))
-                    .collect(),
-            ),
-            search_paths: Some(settings.search_domains.clone()),
+            nameservers: addresses(&settings.nameservers).filter(|list: &Vec<_>| !list.is_empty()),
+            split_dns: Some(split).filter(|split| !split.is_empty()),
+            search_paths: Some(settings.search_domains.clone()).filter(|list| !list.is_empty()),
             preferences: ConfigurationPreferences {
                 override_local_dns: settings.override_local_dns,
                 magic_dns: settings.magic_dns,

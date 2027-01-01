@@ -2457,7 +2457,7 @@ async fn state_with_dns(dns: &str) -> AppState {
 }
 
 /// Each DNS setting is read and replaced at its own address, and all of
-/// them at one.
+/// them at one, which leaves out empty lists.
 #[tokio::test]
 async fn dns_settings_are_read_and_changed() {
     let state = state().await;
@@ -2472,9 +2472,6 @@ async fn dns_settings_are_read_and_changed() {
     assert_eq!(
         dns("GET", "configuration", None).await,
         json!({
-            "nameservers": [],
-            "splitDNS": {},
-            "searchPaths": [],
             "preferences": {"overrideLocalDNS": true, "magicDNS": true},
         })
     );
@@ -2525,17 +2522,14 @@ async fn dns_settings_are_read_and_changed() {
     dns("POST", "searchpaths", Some(json!({"searchPaths": null}))).await;
     assert_eq!(dns("PUT", "split-dns", Some(json!({}))).await, json!({}));
     let left = dns("GET", "configuration", None).await;
-    assert_eq!(left["nameservers"], json!([]));
-    assert_eq!(left["searchPaths"], json!([]));
+    let preferences = json!({"overrideLocalDNS": true, "magicDNS": false});
+    assert_eq!(left, json!({"preferences": preferences}));
 
     // All at once; what is left out is empty or off.
     assert_eq!(dns("POST", "configuration", Some(all.clone())).await, all);
     assert_eq!(
         dns("POST", "configuration", Some(json!({}))).await,
         json!({
-            "nameservers": [],
-            "splitDNS": {},
-            "searchPaths": [],
             "preferences": {"overrideLocalDNS": false, "magicDNS": false},
         })
     );
@@ -2559,7 +2553,6 @@ async fn nameservers_are_marked_for_use_with_an_exit_node() {
     let all = json!({
         "nameservers": [of("9.9.9.9", true), of("1.1.1.1", false)],
         "splitDNS": {"corp.example.com": [of("10.0.0.53", true)]},
-        "searchPaths": [],
         "preferences": {"overrideLocalDNS": true, "magicDNS": true},
     });
     assert_eq!(dns("POST", "configuration", Some(all.clone())).await, all);
@@ -2606,7 +2599,6 @@ async fn nameservers_are_marked_for_use_with_an_exit_node() {
                 "corp.example.com": [of("10.0.0.53", true)],
                 "lab.example.com": [of("10.0.0.53", true)],
             },
-            "searchPaths": [],
             "preferences": {"overrideLocalDNS": true, "magicDNS": true},
         })
     );

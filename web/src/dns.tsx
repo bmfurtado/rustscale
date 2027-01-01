@@ -21,6 +21,9 @@ interface Configuration {
   preferences: { overrideLocalDNS: boolean; magicDNS: boolean };
 }
 
+/** As the server sends it: without the lists that are empty. */
+type Answer = Partial<Configuration> & Pick<Configuration, "preferences">;
+
 type Setting =
   | "magic_dns"
   | "nameservers"
@@ -54,7 +57,13 @@ const parseList = (text: string) => text.split(/[\s,]+/).filter(Boolean);
 
 export function Dns() {
   const { may } = useServer();
-  const { data, problem, reload } = useLoaded<Configuration>(`${PATH}/configuration`);
+  const { data: answer, problem, reload } = useLoaded<Answer>(`${PATH}/configuration`);
+  const data: Configuration | null = answer && {
+    nameservers: [],
+    splitDNS: {},
+    searchPaths: [],
+    ...answer,
+  };
   const around = useLoaded<Surroundings>("/admin/api/dns");
   const zones = useLoaded<Zones>(ZONES_PATH);
   const [asking, setAsking] = useState<Asking | null>(null);
@@ -446,7 +455,7 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
         async () => {
           // There is no address for this one alone, so all are sent, as
           // they are now and not as they were when the page was read.
-          const now = (await get(`${PATH}/configuration`)) as Configuration;
+          const now = (await get(`${PATH}/configuration`)) as Answer;
           const preferences = { ...now.preferences, overrideLocalDNS: asking.on };
           await post(`${PATH}/configuration`, { ...now, preferences });
         },
