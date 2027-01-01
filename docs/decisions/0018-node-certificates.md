@@ -145,8 +145,8 @@ client version.
 
 ## What is not built
 
-- The control server's own certificate from Let's Encrypt (#77). That is
-  a Headscale feature, not a Tailscale one.
+- The control server's own certificate from Let's Encrypt (#77). HTTPS
+  is left to a reverse proxy (note 0037).
 - Providers other than RFC 2136.
 - acme-dns. One acme-dns account answers for every name it is used for,
   so one node could get another's certificate unless each node has its
