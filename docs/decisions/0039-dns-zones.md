@@ -1,9 +1,9 @@
 # 0039: DNS zones
 
-Status: accepted, but for the details marked as proposed. The maintainer
-chose zones that are set on each device (2027-01-01), from a proposal in
-which auth keys can carry a zone and the roles that may change the DNS
-settings define zones and place devices.
+Status: accepted. The maintainer chose zones that are set on each device
+(2027-01-01), from a proposal in which auth keys can carry a zone and the
+roles that may change the DNS settings define zones and place devices. On
+the same day the maintainer confirmed the rules for such keys, 10 to 12.
 
 ## Context
 
@@ -38,22 +38,17 @@ that split: the zone is kept with the device, and the policy may read it.
    An IT admin makes keys, but none with a zone. A zone is meant to become
    something the policy can name, so placing a device can widen what it
    reaches.
-10. MagicDNS answers for zones as it does for the base domain, so a zone
+10. A key with a zone also moves a device the tailnet already has, when
+   the device logs in anew with it, as with the key's tags. A restart is no
+   new login, and a key without a zone moves nothing. The login is refused
+   if the zone has another device of the name an administrator chose for
+   this one.
+11. The key's creator is asked for the zone again at each use, as for its
+   tags: the key of a creator who lost the role lets no device in.
+12. A zone is not deleted while a key that still works names it. The key
+   has to be revoked first.
+13. MagicDNS answers for zones as it does for the base domain, so a zone
    cannot be given nameservers.
-
-## Proposed
-
-These details of zones in keys were not in the proposal. They are built
-this way, and the maintainer has yet to confirm them.
-
-- **A key with a zone also moves a device the tailnet already has** when
-  the device logs in with it, as with the key's tags. A key without a
-  zone moves nothing. The login is refused if the zone has another device
-  of the name an administrator chose for this one.
-- **The key's creator is asked again at each use**, as for its tags: the
-  key of a creator who lost the role no longer lets devices in.
-- **A zone is not deleted while a key that still works names it.** The
-  key has to be revoked first.
 
 ## How clients are told
 
