@@ -327,14 +327,20 @@ fn log_filter(log: &Log, rust_log: Option<String>) -> EnvFilter {
         .unwrap_or_else(|| EnvFilter::new(log.level.as_str()))
 }
 
+/// A line that cannot be written is lost in silence. The subscriber would
+/// say so on stderr, and where that is gone too, which it is when both are
+/// one pipe, saying so panics and takes down the task that logged: the one
+/// that stops the server, for instance.
 fn init_logging(log: &Log, rust_log: Option<String>) {
     let filter = log_filter(log, rust_log);
     match log.format {
         LogFormat::Text => tracing_subscriber::fmt()
+            .log_internal_errors(false)
             .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
             .with_env_filter(filter)
             .init(),
         LogFormat::Json => tracing_subscriber::fmt()
+            .log_internal_errors(false)
             .json()
             .with_env_filter(filter)
             .init(),
