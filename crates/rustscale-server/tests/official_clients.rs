@@ -3237,7 +3237,8 @@ fn forcing_a_new_login_goes_through_the_login_page_as_on_headscale() {
 
 /// How many batches of log lines a client that has joined
 /// `login_server` uploads to Tailscale's log server, here a stand-in,
-/// over half a minute in which it keeps doing things it logs.
+/// over half a minute in which it keeps doing things it logs. That half
+/// minute begins 10 seconds after it has joined.
 fn log_uploads_after_joining(net: &Network, login_server: &str, key: &str) -> usize {
     let sink = LogSink::start().unwrap();
     let node = TailscaleNode::start_with_env(net, "node-a", &[&sink.client_env()]).unwrap();

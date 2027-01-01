@@ -342,12 +342,14 @@ fn filter_failures(category: &str, at_least: usize) -> BTreeMap<String, String> 
 /// Compares the peer list of every device under every accepted policy of
 /// `category`. Returns the captures that differ.
 fn peer_failures(category: &str, at_least: usize) -> BTreeMap<String, String> {
+    let captures = load::<CapturedDevice>(category);
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
     let mut compared = 0;
-    for capture in load::<CapturedDevice>(category)
+    let mut left_out: BTreeSet<&(&str, &str)> = PEERS_NOT_COMPARED
         .iter()
-        .filter(|c| c.accepted)
-    {
+        .filter(|(capture, _)| capture.starts_with(category))
+        .collect();
+    for capture in captures.iter().filter(|c| c.accepted) {
         let Ok(policy) = Policy::parse(&capture.policy) else {
             failures.insert(capture.test_id.clone(), "rejected".to_owned());
             continue;
@@ -358,15 +360,19 @@ fn peer_failures(category: &str, at_least: usize) -> BTreeMap<String, String> {
             nodes: &nodes,
         });
         for (name, device) in &capture.devices {
-            if PEERS_NOT_COMPARED.contains(&(capture.test_id.as_str(), name.as_str())) {
-                continue;
-            }
             let visible: BTreeSet<u64> = evaluation.peers(ids[name]).collect();
             let got: BTreeSet<String> = ids
                 .iter()
                 .filter(|(_, id)| visible.contains(id))
                 .map(|(name, _)| name.clone())
                 .collect();
+            let pair = (capture.test_id.as_str(), name.as_str());
+            if PEERS_NOT_COMPARED.contains(&pair) {
+                if device.peers != got {
+                    left_out.remove(&pair);
+                }
+                continue;
+            }
             compared += 1;
             if device.peers != got {
                 failures.entry(capture.test_id.clone()).or_insert_with(|| {
@@ -379,6 +385,12 @@ fn peer_failures(category: &str, at_least: usize) -> BTreeMap<String, String> {
         compared >= at_least,
         "only {compared} device peer lists compared"
     );
+    for (capture, device) in left_out {
+        // A policy that was refused is in here as that already.
+        failures.entry((*capture).to_owned()).or_insert_with(|| {
+            format!("{device} matches now or is gone; take it off PEERS_NOT_COMPARED")
+        });
+    }
     failures
 }
 
@@ -580,7 +592,8 @@ fn ssh_tests_pass_and_fail_as_on_tailscale() {
 /// In these captures routers that overlap the tailnet's own address
 /// range were sent every device as a peer, whatever the policy says,
 /// which Tailscale's answer elsewhere contradicts. Headscale leaves the
-/// same ones out of its own comparison for that reason.
+/// same ones out of its own comparison for that reason. The test fails
+/// once one of them matches.
 const PEERS_NOT_COMPARED: &[(&str, &str)] = &[
     ("routes-t1-auto-v4-default", "ovl-r-ctrl"),
     ("routes-t1-auto-v4-default", "ovl-r-host4"),
@@ -627,7 +640,8 @@ fn route_peer_visibility_matches_tailscale() {
 }
 
 /// Captures whose routes were approved through Tailscale's API by the
-/// capture tool, not by `autoApprovers`; they say nothing about it.
+/// capture tool, not by `autoApprovers`; they say nothing about it, also
+/// where the two agree.
 const APPROVED_BY_HAND: &[&str] = &[
     "routes-t4-admin",
     "routes-t5-oauth-routes-scope",
@@ -640,10 +654,11 @@ const APPROVED_BY_HAND: &[&str] = &[
 fn routes_are_auto_approved_as_by_tailscale() {
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
     let (mut approved, mut refused) = (0, 0);
-    for capture in load::<CapturedDevice>("routes")
-        .iter()
-        .filter(|c| c.accepted)
-    {
+    let captures = load::<CapturedDevice>("routes");
+    for id in APPROVED_BY_HAND {
+        assert!(captures.iter().any(|c| c.test_id == *id), "no capture {id}");
+    }
+    for capture in captures.iter().filter(|c| c.accepted) {
         if APPROVED_BY_HAND.contains(&capture.test_id.as_str()) {
             continue;
         }
