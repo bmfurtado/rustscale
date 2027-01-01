@@ -700,9 +700,9 @@ async fn a_persons_token_does_what_their_role_allows_at_the_time() {
         assert_eq!(found, expected, "{role}");
     }
 
-    // As Tailscale's service answers a token of someone made a member
-    // (recorded by Headscale, tag-owner-chain.hujson): whether the key
-    // exists or not.
+    // As Tailscale's service answers a token of someone made a member who
+    // reads a key that is there (recorded by Headscale,
+    // tag-member.hujson). Listing and deleting are taken to be the same.
     let (_, key) = call(&app, Some(&token), "POST", keys, Some(key_request(&[]))).await;
     let key = format!("{keys}/{}", key["id"].as_str().unwrap());
     store.set_user_role(alice.id, Role::Member).await.unwrap();
