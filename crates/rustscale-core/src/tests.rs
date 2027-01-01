@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use rustscale_plugin_api::testing::policy_engine::{Differs, Permissive};
 use rustscale_plugin_api::{
     Grant, NewWebSession, StaticDerpSource, TagGiver, TailnetView, WebSession, async_trait,
 };
@@ -108,15 +109,60 @@ fn identity(sub: &str, name: &str) -> Identity {
     }
 }
 
+/// A tailnet for a test: a store, and what the test needs besides it.
+struct Setup {
+    plugins: Plugins,
+    config: CoreConfig,
+}
+
+impl Setup {
+    /// A tailnet on a new store.
+    fn new() -> Self {
+        Self::on(Arc::new(MemoryStore::new()))
+    }
+
+    fn on(store: Arc<dyn Store>) -> Self {
+        Self {
+            plugins: Plugins::with_store(store),
+            config: CoreConfig::default(),
+        }
+    }
+
+    /// A tailnet on a new store with one user, alice.
+    async fn with_alice() -> (Self, UserId) {
+        let setup = Self::new();
+        let alice = setup.plugins.store.create_user("alice").await.unwrap();
+        (setup, alice.id)
+    }
+
+    /// Nodes that register with `key` get `grant`.
+    fn key(self, key: &'static str, grant: Grant) -> Self {
+        self.auth(Arc::new(KeyAuth { key, grant }))
+    }
+
+    fn auth(mut self, provider: Arc<dyn AuthProvider>) -> Self {
+        self.plugins.auth.push(provider);
+        self
+    }
+
+    fn policy(mut self, engine: Arc<dyn PolicyEngine>) -> Self {
+        self.plugins.policy = Some(engine);
+        self
+    }
+
+    fn config(mut self, config: CoreConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    fn build(self) -> Tailnet {
+        Tailnet::with_config(self.plugins, self.config)
+    }
+}
+
 async fn tailnet_with_user(grant: impl FnOnce(UserId) -> Grant) -> (Tailnet, UserId) {
-    let store = Arc::new(MemoryStore::new());
-    let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: grant(user),
-    })];
-    (Tailnet::new(plugins), user)
+    let (setup, user) = Setup::with_alice().await;
+    (setup.key("good", grant(user)).build(), user)
 }
 
 fn authorized(outcome: RegisterOutcome) -> Node {
@@ -128,15 +174,10 @@ fn authorized(outcome: RegisterOutcome) -> Node {
 
 #[tokio::test]
 async fn auth_chain_uses_first_provider_that_handles_request() {
-    let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));
-    plugins.auth = vec![
-        Arc::new(KeyAuth {
-            key: "k1",
-            grant: Grant::user(UserId(7)),
-        }),
-        Arc::new(Interactive),
-    ];
-    let net = Tailnet::new(plugins);
+    let net = Setup::new()
+        .key("k1", Grant::user(UserId(7)))
+        .auth(Arc::new(Interactive))
+        .build();
     assert_eq!(
         net.authenticate(&request(Some("k1"))).await.unwrap(),
         AuthDecision::Authorized(Grant::user(UserId(7)))
@@ -149,7 +190,7 @@ async fn auth_chain_uses_first_provider_that_handles_request() {
 
 #[tokio::test]
 async fn auth_chain_denies_when_nothing_handles_request() {
-    let net = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    let net = Setup::new().build();
     assert!(matches!(
         net.authenticate(&request(Some("k1"))).await.unwrap(),
         AuthDecision::Denied { .. }
@@ -170,25 +211,14 @@ async fn a_tagged_node_needs_no_user() {
         ephemeral: false,
         approves_device: false,
     };
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![
-        Arc::new(KeyAuth {
-            key: "tagged",
-            grant: nobodys(&tags),
-        }),
-        Arc::new(KeyAuth {
-            key: "plain",
-            grant: Grant::user(alice),
-        }),
-        Arc::new(KeyAuth {
-            key: "neither",
-            grant: nobodys(&BTreeSet::new()),
-        }),
-    ];
-    // A policy under which anyone may give `tag:server`, so that what
-    // is refused below is refused for whose the node is.
-    plugins.policy = Some(Arc::new(WordPolicy::default()));
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store)
+        .key("tagged", nobodys(&tags))
+        .key("plain", Grant::user(alice))
+        .key("neither", nobodys(&BTreeSet::new()))
+        // A policy under which anyone may give `tag:server`, so that what
+        // is refused below is refused for whose the node is.
+        .policy(Arc::new(WordPolicy::default()))
+        .build();
     net.set_policy("open").await.unwrap();
     let stored = async || net.plugins().store.list_nodes().await.unwrap();
 
@@ -508,7 +538,7 @@ async fn log_in(net: &Tailnet, machine: u8, key: u8, sub: &str) -> Node {
 
 #[tokio::test]
 async fn another_user_on_the_same_machine_gets_a_node_of_their_own() {
-    let net = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    let net = Setup::new().build();
     let alices = log_in(&net, 1, 1, "alice").await;
 
     // Bob logs in on the machine: a new node, under his name, with its
@@ -554,7 +584,7 @@ async fn another_user_on_the_same_machine_gets_a_node_of_their_own() {
 
 #[tokio::test]
 async fn a_node_key_cannot_be_claimed_for_another_node_of_the_machine() {
-    let net = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    let net = Setup::new().build();
     let alices = log_in(&net, 1, 1, "alice").await;
 
     // Bob logs in on the machine under the key of Alice's node: he gets
@@ -875,7 +905,7 @@ async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() 
     assert!(store.list_nodes().await.unwrap().is_empty());
 
     // Without a policy engine nobody owns any tag.
-    let net = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    let net = Setup::new().build();
     let request = asking_for(&["tag:server"], 1, 1, None);
     let id = pending(net.register(request).await.unwrap());
     let refused = net
@@ -1017,16 +1047,16 @@ async fn a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part() 
 async fn asking_for_tags_a_key_already_gives_changes_nothing() {
     let store = Arc::new(MemoryStore::new());
     let ops = store.create_user("ops").await.unwrap().id;
-    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "tagged",
-        grant: Grant {
-            tags: ["tag:db".to_owned(), "tag:server".to_owned()].into(),
-            ..Grant::user(ops)
-        },
-    }));
-    plugins.policy = Some(Arc::new(WordPolicy::default()));
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store.clone())
+        .key(
+            "tagged",
+            Grant {
+                tags: ["tag:db".to_owned(), "tag:server".to_owned()].into(),
+                ..Grant::user(ops)
+            },
+        )
+        .policy(Arc::new(WordPolicy::default()))
+        .build();
 
     // Some of the key's own tags: the node gets what the key gives.
     let outcome = net
@@ -1435,21 +1465,20 @@ async fn a_key_whose_expiry_is_switched_on_again_expires_when_it_was_to() {
 #[tokio::test]
 async fn a_key_that_never_expired_is_given_the_configured_lifetime() {
     for lifetime in [Some(Duration::from_secs(3600)), None] {
-        let store = Arc::new(MemoryStore::new());
-        let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(store);
-        plugins.auth = vec![Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant {
-                tags: ["tag:server".to_owned()].into(),
-                ..Grant::user(user)
-            },
-        })];
-        let config = CoreConfig {
-            node_expiry: lifetime,
-            ..CoreConfig::default()
-        };
-        let net = Tailnet::with_config(plugins, config);
+        let (setup, user) = Setup::with_alice().await;
+        let net = setup
+            .key(
+                "good",
+                Grant {
+                    tags: ["tag:server".to_owned()].into(),
+                    ..Grant::user(user)
+                },
+            )
+            .config(CoreConfig {
+                node_expiry: lifetime,
+                ..CoreConfig::default()
+            })
+            .build();
         let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
         assert_eq!((node.key_expiry, node.paused_key_expiry), (None, None));
         let before = SystemTime::now();
@@ -1613,12 +1642,7 @@ async fn overlapping_map_requests_do_not_undo_a_rename() {
     // A store that really suspends between reading and writing a node.
     let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    })];
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store).key("good", Grant::user(user)).build();
     let node = authorized(net.register(named(1, "web-0")).await.unwrap());
 
     for round in 1..=200u16 {
@@ -1662,14 +1686,11 @@ async fn netmap_carries_dns_settings_only_with_magic_dns() {
         ..CoreConfig::default()
     };
     for magic_dns in [true, false] {
-        let store = Arc::new(MemoryStore::new());
-        let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(store);
-        plugins.auth = vec![Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        })];
-        let net = Tailnet::with_config(plugins, config(magic_dns));
+        let (setup, user) = Setup::with_alice().await;
+        let net = setup
+            .key("good", Grant::user(user))
+            .config(config(magic_dns))
+            .build();
         let node = authorized(net.register(named(1, "laptop")).await.unwrap());
         let map = net.netmap(node.id).await.unwrap().unwrap();
         // The name is the same either way; only whether clients resolve it differs.
@@ -1682,22 +1703,18 @@ async fn netmap_carries_dns_settings_only_with_magic_dns() {
 
 #[tokio::test]
 async fn a_node_is_not_given_the_name_of_an_extra_record() {
-    let store = Arc::new(MemoryStore::new());
-    let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    })];
-    let config = CoreConfig {
-        base_domain: "ts.example.com".into(),
-        extra_records: vec![crate::DnsRecord {
-            name: "grafana.ts.example.com".into(),
-            addr: "100.64.0.9".parse().unwrap(),
-        }],
-        ..CoreConfig::default()
-    };
-    let net = Tailnet::with_config(plugins, config);
+    let (setup, user) = Setup::with_alice().await;
+    let net = setup
+        .key("good", Grant::user(user))
+        .config(CoreConfig {
+            base_domain: "ts.example.com".into(),
+            extra_records: vec![crate::DnsRecord {
+                name: "grafana.ts.example.com".into(),
+                addr: "100.64.0.9".parse().unwrap(),
+            }],
+            ..CoreConfig::default()
+        })
+        .build();
 
     // A device that calls itself what the record is called gets the
     // next free name, as if a node had it, on joining and on renaming.
@@ -1787,17 +1804,14 @@ async fn replaced_extra_records_reach_netmaps_and_wake_streams() {
 /// A store kept across restarts, and what a server with `dns` in its
 /// configuration file makes of it.
 fn restarted(store: &Arc<MemoryStore>, user: UserId, dns: DnsChoices) -> Tailnet {
-    let mut plugins = Plugins::with_store(store.clone());
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    })];
-    let config = CoreConfig {
-        base_domain: "ts.example.com".into(),
-        dns,
-        ..CoreConfig::default()
-    };
-    Tailnet::with_config(plugins, config)
+    Setup::on(store.clone())
+        .key("good", Grant::user(user))
+        .config(CoreConfig {
+            base_domain: "ts.example.com".into(),
+            dns,
+            ..CoreConfig::default()
+        })
+        .build()
 }
 
 #[tokio::test]
@@ -2048,21 +2062,20 @@ async fn an_ephemeral_node_that_never_connects_is_removed_after_the_timeout() {
 
 #[tokio::test(start_paused = true)]
 async fn the_inactivity_timeout_is_the_configured_one() {
-    let store = Arc::new(MemoryStore::new());
-    let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant {
-            ephemeral: true,
-            ..Grant::user(user)
-        },
-    })];
-    let config = CoreConfig {
-        ephemeral_inactivity_timeout: Duration::from_secs(90),
-        ..CoreConfig::default()
-    };
-    let net = Tailnet::with_config(plugins, config);
+    let (setup, user) = Setup::with_alice().await;
+    let net = setup
+        .key(
+            "good",
+            Grant {
+                ephemeral: true,
+                ..Grant::user(user)
+            },
+        )
+        .config(CoreConfig {
+            ephemeral_inactivity_timeout: Duration::from_secs(90),
+            ..CoreConfig::default()
+        })
+        .build();
     let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
 
     drop(net.connect(node.id));
@@ -2407,7 +2420,7 @@ async fn logins_are_matched_to_users_by_issuer_and_subject_only() {
 #[tokio::test]
 async fn a_login_does_not_clear_an_email_the_provider_could_not_be_asked_for() {
     for store in both_stores() {
-        let net = Tailnet::new(Plugins::with_store(Arc::clone(&store)));
+        let net = Setup::on(Arc::clone(&store)).build();
         let mut unanswered = identity("sub-1", "alice");
         unanswered.profile.email = None;
         unanswered.profile.name = "renamed".into();
@@ -2534,18 +2547,14 @@ async fn nodes_of_users_expire_and_tagged_nodes_do_not() {
     assert_eq!((back.id, back.key_expiry), (tagged.id, None));
 
     // With expiry disabled, nothing expires.
-    let store = Arc::new(MemoryStore::new());
-    let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    })];
-    let config = CoreConfig {
-        node_expiry: None,
-        ..CoreConfig::default()
-    };
-    let net = Tailnet::with_config(plugins, config);
+    let (setup, user) = Setup::with_alice().await;
+    let net = setup
+        .key("good", Grant::user(user))
+        .config(CoreConfig {
+            node_expiry: None,
+            ..CoreConfig::default()
+        })
+        .build();
     let by_key = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     assert_eq!(by_key.key_expiry, None);
     let id = pending(net.register(input(2, 2, None)).await.unwrap());
@@ -2734,13 +2743,10 @@ impl PolicyEngine for WordPolicy {
 
 async fn tailnet_with_policy_engine(store: Arc<MemoryStore>) -> Tailnet {
     let user = store.create_user("alice").await.unwrap();
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user.id),
-    }));
-    plugins.policy = Some(Arc::new(WordPolicy::default()));
-    Tailnet::new(plugins)
+    Setup::on(store)
+        .key("good", Grant::user(user.id))
+        .policy(Arc::new(WordPolicy::default()))
+        .build()
 }
 
 #[tokio::test]
@@ -2795,27 +2801,21 @@ async fn a_netmap_carries_the_ssh_rules_of_the_policy_in_force() {
 /// that covers it neither lets it in nor opens a sign-in for anyone.
 #[tokio::test]
 async fn an_ssh_check_rule_never_lets_in_a_node_without_a_user() {
-    let store = Arc::new(MemoryStore::new());
-    let alice = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![
-        Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(alice),
-        }),
-        Arc::new(KeyAuth {
-            key: "tagged",
-            grant: Grant {
+    let (setup, alice) = Setup::with_alice().await;
+    let net = setup
+        .key("good", Grant::user(alice))
+        .key(
+            "tagged",
+            Grant {
                 user: None,
                 tags: ["tag:server".to_owned()].into(),
                 tags_by: Actor::Admin,
                 ephemeral: false,
                 approves_device: false,
             },
-        }),
-    ];
-    plugins.policy = Some(Arc::new(WordPolicy::default()));
-    let net = Tailnet::new(plugins);
+        )
+        .policy(Arc::new(WordPolicy::default()))
+        .build();
     net.set_policy("checking").await.unwrap();
     let hers = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let nobodys = authorized(net.register(input(2, 2, Some("tagged"))).await.unwrap());
@@ -2891,9 +2891,9 @@ async fn the_stored_policy_is_enforced_after_a_restart() {
     net.set_policy("closed").await.unwrap();
 
     // A new process: same store, fresh engine.
-    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
-    plugins.policy = Some(Arc::new(WordPolicy::default()));
-    let restarted = Tailnet::new(plugins);
+    let restarted = Setup::on(store.clone())
+        .policy(Arc::new(WordPolicy::default()))
+        .build();
     restarted.load_policy().await.unwrap();
     assert!(
         restarted
@@ -2917,13 +2917,13 @@ async fn startup_fails_on_a_stored_policy_that_cannot_be_enforced() {
     assert!(Tailnet::new(plugins).load_policy().await.is_err());
 
     // There is no engine at all.
-    let without_engine = Tailnet::new(Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>));
+    let without_engine = Setup::on(store.clone()).build();
     assert!(without_engine.load_policy().await.is_err());
     assert!(without_engine.set_policy("open").await.is_err());
     assert!(without_engine.check_policy("open").await.is_err());
 
     // Nothing stored and no engine is the plain allow-all server.
-    let empty = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    let empty = Setup::new().build();
     empty.load_policy().await.unwrap();
 }
 
@@ -2931,20 +2931,17 @@ async fn startup_fails_on_a_stored_policy_that_cannot_be_enforced() {
 async fn registration_is_denied_when_the_policy_refuses_the_credentials_tags() {
     let store = Arc::new(MemoryStore::new());
     let user = store.create_user("alice").await.unwrap();
-    let mut plugins = Plugins::with_store(store.clone());
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "tagged",
-        grant: Grant {
-            tags: BTreeSet::from(["tag:ci".to_owned()]),
-            ..Grant::user(user.id)
-        },
-    }));
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "plain",
-        grant: Grant::user(user.id),
-    }));
-    plugins.policy = Some(Arc::new(WordPolicy::default()));
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store.clone())
+        .key(
+            "tagged",
+            Grant {
+                tags: BTreeSet::from(["tag:ci".to_owned()]),
+                ..Grant::user(user.id)
+            },
+        )
+        .key("plain", Grant::user(user.id))
+        .policy(Arc::new(WordPolicy::default()))
+        .build();
 
     // Accepted while the policy knows the tag.
     let node = authorized(net.register(input(1, 1, Some("tagged"))).await.unwrap());
@@ -3013,9 +3010,7 @@ async fn credentials_are_judged_after_the_wait_for_a_login_not_before() {
         user,
         asked_at: Mutex::new(None),
     });
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![clock.clone()];
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store).auth(clock.clone()).build();
 
     // A request with no credential waits for a login; none comes while
     // the client asks again, this time with a key.
@@ -3110,12 +3105,12 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
         })
         .await
         .unwrap();
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth.push(Arc::new(Spender {
-        user: user.unwrap_or(alice),
-    }));
-    plugins.policy = Some(Arc::new(WordPolicy::default()));
-    Tailnet::new(plugins)
+    Setup::on(store)
+        .auth(Arc::new(Spender {
+            user: user.unwrap_or(alice),
+        }))
+        .policy(Arc::new(WordPolicy::default()))
+        .build()
 }
 
 async fn key_is_used(net: &Tailnet) -> bool {
@@ -3209,13 +3204,10 @@ async fn authenticating_alone_keeps_only_what_an_authorized_request_wrote() {
 async fn visible_changes_move_the_stored_generation() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth.push(Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        }));
-        plugins.policy = Some(Arc::new(WordPolicy::default()));
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(user))
+            .policy(Arc::new(WordPolicy::default()))
+            .build();
         let mut last = store.generation().await.unwrap();
         let mut moved = async |what: &str, expected: bool| {
             let now = store.generation().await.unwrap();
@@ -3322,9 +3314,9 @@ async fn the_engine_never_goes_back_to_an_older_policy() {
 async fn policy_changes_at_once_leave_the_engine_and_the_store_agreeing() {
     let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
     store.create_user("alice").await.unwrap();
-    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
-    plugins.policy = Some(Arc::new(WordPolicy::default()));
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store.clone())
+        .policy(Arc::new(WordPolicy::default()))
+        .build();
     let tags = BTreeSet::from(["tag:ci".to_owned()]);
 
     for round in 0..50 {
@@ -3353,12 +3345,7 @@ async fn policy_changes_at_once_leave_the_engine_and_the_store_agreeing() {
 async fn registrations_at_once_get_distinct_addresses() {
     let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    }));
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store).key("good", Grant::user(user)).build();
 
     let registering: Vec<_> = (1..=40u8)
         .map(|machine| {
@@ -3391,12 +3378,9 @@ async fn registrations_at_once_get_distinct_addresses() {
 async fn netmaps_of_a_generation_share_one_snapshot() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth.push(Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        }));
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(user))
+            .build();
         let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
 
         let first = net.snapshot().await.unwrap();
@@ -3483,12 +3467,9 @@ async fn the_policy_engine_is_asked_once_for_the_maps_of_all_nodes() {
 async fn a_snapshot_is_of_one_generation() {
     let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>);
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    }));
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store.clone())
+        .key("good", Grant::user(user))
+        .build();
     let base = store.generation().await.unwrap();
 
     let registering = {
@@ -3542,12 +3523,9 @@ async fn a_user_created_through_the_core_is_seen_at_once() {
 async fn renaming_a_user_renames_them_to_their_peers() {
     for store in both_stores() {
         let alice = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth.push(Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(alice),
-        }));
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(alice))
+            .build();
         let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
         let known_as = async || {
             let map = net.netmap(node.id).await.unwrap().unwrap();
@@ -3645,17 +3623,17 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
             ..key(bob, "b2")
         };
         store.create_auth_key(by_alice).await.unwrap();
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        // A tagged node: it still belongs to the user who registered it.
-        plugins.auth.push(Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant {
-                tags: ["tag:server".to_owned()].into(),
-                tags_by: Actor::Admin,
-                ..Grant::user(alice)
-            },
-        }));
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            // A tagged node: it still belongs to the user who registered it.
+            .key(
+                "good",
+                Grant {
+                    tags: ["tag:server".to_owned()].into(),
+                    tags_by: Actor::Admin,
+                    ..Grant::user(alice)
+                },
+            )
+            .build();
         let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
         let mut woken = net.subscribe();
         woken.mark_unchanged();
@@ -3746,24 +3724,21 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
         })
         .await
         .unwrap();
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth.push(Arc::new(Stuck));
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(alice),
-    }));
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "ephemeral",
-        grant: Grant {
-            ephemeral: true,
-            ..Grant::user(alice)
-        },
-    }));
-    let config = CoreConfig {
-        operation_timeout: timeout,
-        ..CoreConfig::default()
-    };
-    Tailnet::with_config(plugins, config)
+    Setup::on(store)
+        .auth(Arc::new(Stuck))
+        .key("good", Grant::user(alice))
+        .key(
+            "ephemeral",
+            Grant {
+                ephemeral: true,
+                ..Grant::user(alice)
+            },
+        )
+        .config(CoreConfig {
+            operation_timeout: timeout,
+            ..CoreConfig::default()
+        })
+        .build()
 }
 
 /// An operation that does not get to its commit in time is abandoned
@@ -3888,7 +3863,7 @@ async fn a_netmap_waits_out_a_busy_store() {
 #[tokio::test]
 async fn changing_a_role_moves_the_generation_and_wakes_map_streams() {
     let store = Arc::new(MemoryStore::new());
-    let net = Tailnet::new(Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>));
+    let net = Setup::on(store.clone()).build();
     let alice = net
         .create_user("alice", LocalProfile::default())
         .await
@@ -3916,7 +3891,7 @@ async fn changing_a_role_moves_the_generation_and_wakes_map_streams() {
 #[tokio::test]
 async fn only_an_owner_changes_who_is_one_and_nobody_changes_themselves() {
     let store = Arc::new(MemoryStore::new());
-    let net = Tailnet::new(Plugins::with_store(Arc::clone(&store) as Arc<dyn Store>));
+    let net = Setup::on(store.clone()).build();
     let user = async |name, role| {
         let user = net.create_user(name, LocalProfile::default()).await;
         let id = user.unwrap().id;
@@ -3960,12 +3935,9 @@ async fn only_an_owner_changes_who_is_one_and_nobody_changes_themselves() {
 async fn nodes_missing_an_address_are_given_the_next_free_one() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth = vec![Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        })];
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(user))
+            .build();
         let a = authorized(net.register(named(1, "a")).await.unwrap());
         let b = authorized(net.register(named(2, "b")).await.unwrap());
         let c = authorized(net.register(named(3, "c")).await.unwrap());
@@ -4029,7 +4001,7 @@ async fn nodes_missing_an_address_are_given_the_next_free_one() {
 #[tokio::test]
 async fn a_login_sets_the_role_the_provider_gives_and_otherwise_keeps_it() {
     for store in both_stores() {
-        let net = Tailnet::new(Plugins::with_store(Arc::clone(&store)));
+        let net = Setup::on(Arc::clone(&store)).build();
         let role = async || store.list_users().await.unwrap()[0].role;
         let log_in = async |node_key: u8, role: Option<Role>| {
             let id = pending(net.register(input(1, node_key, None)).await.unwrap());
@@ -4126,12 +4098,9 @@ async fn routes_seen(net: &Tailnet, viewer: NodeId, of: NodeId) -> Vec<IpNet> {
 async fn a_router_whose_key_expired_stays_listed_and_serves_nothing() {
     let store = Arc::new(MemoryStore::new());
     let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store.clone());
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    }));
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store.clone())
+        .key("good", Grant::user(user))
+        .build();
     let router = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let client = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
     let _online = net.connect(router.id);
@@ -4157,12 +4126,9 @@ async fn a_router_whose_key_expired_stays_listed_and_serves_nothing() {
 async fn a_route_is_served_only_once_advertised_and_approved() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth.push(Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        }));
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(user))
+            .build();
         let router = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
         let client = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
         let _online = net.connect(router.id);
@@ -4295,22 +4261,11 @@ async fn approvals_do_not_follow_a_machine_to_another_user_or_other_tags() {
         tags: ["tag:router".to_owned()].into(),
         ..Grant::user(alice)
     };
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![
-        Arc::new(KeyAuth {
-            key: "alice",
-            grant: Grant::user(alice),
-        }),
-        Arc::new(KeyAuth {
-            key: "bob",
-            grant: Grant::user(bob),
-        }),
-        Arc::new(KeyAuth {
-            key: "tagged",
-            grant: tagged,
-        }),
-    ];
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(store)
+        .key("alice", Grant::user(alice))
+        .key("bob", Grant::user(bob))
+        .key("tagged", tagged)
+        .build();
     let routes = nets(&["0.0.0.0/0", "10.0.0.0/8", "::/0"]);
     let offer = serde_json::json!({"RoutableIPs": ["10.0.0.0/8", "0.0.0.0/0", "::/0"]});
     let login = |machine: u8, node_key: u8, key: &'static str| RegisterInput {
@@ -4709,47 +4664,25 @@ struct RouteApprover {
     exits: Mutex<bool>,
 }
 
-impl PolicyEngine for RouteApprover {
-    fn name(&self) -> &'static str {
-        "test-approver"
+impl Differs for RouteApprover {
+    fn set_policy(&self, policy: Option<&str>) {
+        *self.exits.lock().unwrap() = policy == Some("exits");
     }
-    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
-        Ok(())
-    }
-    fn set_policy(&self, _: &Ctx, text: Option<&str>) -> PluginResult<()> {
-        *self.exits.lock().unwrap() = text == Some("exits");
-        Ok(())
-    }
-    fn check_tags(
-        &self,
-        _: &Ctx,
-        _: &[User],
-        _: TagGiver<'_>,
-        _: &BTreeSet<String>,
-    ) -> PluginResult<()> {
-        Ok(())
-    }
-    fn auto_approved_routes(
-        &self,
-        _: &Ctx,
-        view: TailnetView<'_>,
-        node: NodeId,
-    ) -> PluginResult<Vec<IpNet>> {
-        let node = view.nodes.iter().find(|n| n.id == node).unwrap();
+    fn auto_approved_routes(&self, tailnet: TailnetView<'_>, node: NodeId) -> Vec<IpNet> {
+        let node = tailnet.nodes.iter().find(|n| n.id == node).unwrap();
         let ten: IpNet = "10.0.0.0/8".parse().unwrap();
         let exits = *self.exits.lock().unwrap();
-        Ok(node
-            .advertised_routes()
+        node.advertised_routes()
             .into_iter()
             .filter(|_| !node.tags.is_empty())
             .filter(|route| match route.prefix_len() {
                 0 => exits,
                 _ => ten.contains(route),
             })
-            .collect())
+            .collect()
     }
-    fn evaluate(&self, _: &Ctx, _: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
-        Ok(Arc::new(Isolated))
+    fn evaluate(&self, _: TailnetView<'_>) -> Arc<dyn TailnetPolicy> {
+        Arc::new(Isolated)
     }
 }
 
@@ -4757,20 +4690,17 @@ impl PolicyEngine for RouteApprover {
 async fn the_policy_approves_routes_as_they_are_advertised_and_when_it_changes() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth.push(Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        }));
-        plugins.auth.push(Arc::new(KeyAuth {
-            key: "router",
-            grant: Grant {
-                tags: ["tag:router".to_owned()].into(),
-                ..Grant::user(user)
-            },
-        }));
-        plugins.policy = Some(Arc::new(RouteApprover::default()));
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(user))
+            .key(
+                "router",
+                Grant {
+                    tags: ["tag:router".to_owned()].into(),
+                    ..Grant::user(user)
+                },
+            )
+            .policy(Arc::new(Permissive(RouteApprover::default())))
+            .build();
         let approved = async |node: NodeId| {
             let node = store.get_node(node).await.unwrap().unwrap();
             node.approved_routes
@@ -4883,31 +4813,15 @@ impl TailnetPolicy for Steered {
     }
 }
 
-impl PolicyEngine for Steerer {
-    fn name(&self) -> &'static str {
-        "test-steerer"
+impl Differs for Steerer {
+    fn set_policy(&self, policy: Option<&str>) {
+        *self.through.lock().unwrap() = policy.map(|id| id.parse().unwrap());
     }
-    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
-        Ok(())
-    }
-    fn set_policy(&self, _: &Ctx, text: Option<&str>) -> PluginResult<()> {
-        *self.through.lock().unwrap() = text.map(|id| id.parse().unwrap());
-        Ok(())
-    }
-    fn check_tags(
-        &self,
-        _: &Ctx,
-        _: &[User],
-        _: TagGiver<'_>,
-        _: &BTreeSet<String>,
-    ) -> PluginResult<()> {
-        Ok(())
-    }
-    fn evaluate(&self, _: &Ctx, view: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
-        Ok(Arc::new(Steered {
-            nodes: view.nodes.iter().map(|n| n.id).collect(),
+    fn evaluate(&self, tailnet: TailnetView<'_>) -> Arc<dyn TailnetPolicy> {
+        Arc::new(Steered {
+            nodes: tailnet.nodes.iter().map(|n| n.id).collect(),
             through: self.through.lock().unwrap().map(NodeId),
-        }))
+        })
     }
 }
 
@@ -4915,13 +4829,10 @@ impl PolicyEngine for Steerer {
 async fn the_policy_can_send_a_node_to_a_router_standing_by() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth.push(Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        }));
-        plugins.policy = Some(Arc::new(Steerer::default()));
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(user))
+            .policy(Arc::new(Permissive(Steerer::default())))
+            .build();
         let first = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
         let second = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
         let client = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
@@ -4971,12 +4882,9 @@ async fn the_policy_can_send_a_node_to_a_router_standing_by() {
 async fn a_name_an_administrator_gives_a_node_is_kept() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth = vec![Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        })];
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(user))
+            .build();
         let a = authorized(net.register(named(1, "laptop")).await.unwrap());
         let b = authorized(net.register(named(2, "phone")).await.unwrap());
         let mut woken = net.subscribe();
@@ -5087,18 +4995,14 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
 
 #[tokio::test]
 async fn a_node_name_must_leave_room_for_the_base_domain() {
-    let store = Arc::new(MemoryStore::new());
-    let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    })];
-    let config = CoreConfig {
-        base_domain: format!("{}.example", "b".repeat(63)).repeat(3),
-        ..CoreConfig::default()
-    };
-    let net = Tailnet::with_config(plugins, config);
+    let (setup, user) = Setup::with_alice().await;
+    let net = setup
+        .key("good", Grant::user(user))
+        .config(CoreConfig {
+            base_domain: format!("{}.example", "b".repeat(63)).repeat(3),
+            ..CoreConfig::default()
+        })
+        .build();
     let a = authorized(net.register(named(1, "laptop")).await.unwrap());
     assert!(net.rename_node(a.id, Some(&"a".repeat(40))).await.is_ok());
     let err = net
@@ -5233,13 +5137,10 @@ async fn tagging_a_node_leaves_its_key_expiry_alone() {
 async fn tagging_a_node_approves_its_routes_anew() {
     for store in both_stores() {
         let user = store.create_user("alice").await.unwrap().id;
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.auth.push(Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        }));
-        plugins.policy = Some(Arc::new(RouteApprover::default()));
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(user))
+            .policy(Arc::new(Permissive(RouteApprover::default())))
+            .build();
         let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
         advertise(&net, node.id, &["10.1.0.0/16", "192.168.0.0/24"]).await;
         // The policy approves nothing for an untagged node; an
@@ -5316,7 +5217,7 @@ async fn logging_out_ends_the_login_of_a_node_an_administrator_tagged() {
 
 #[tokio::test]
 async fn a_machine_is_not_given_a_second_tagged_node() {
-    let net = Tailnet::new(Plugins::with_store(Arc::new(MemoryStore::new())));
+    let net = Setup::new().build();
     let alices = log_in(&net, 1, 1, "alice").await;
     let bobs = log_in(&net, 1, 2, "bob").await;
     let tags = |name: &str| -> BTreeSet<String> { [name.to_owned()].into() };
@@ -5354,27 +5255,9 @@ impl TailnetPolicy for Attributed {
     }
 }
 
-impl PolicyEngine for Attributor {
-    fn name(&self) -> &'static str {
-        "test-attributor"
-    }
-    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
-        Ok(())
-    }
-    fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
-        Ok(())
-    }
-    fn check_tags(
-        &self,
-        _: &Ctx,
-        _: &[User],
-        _: TagGiver<'_>,
-        _: &BTreeSet<String>,
-    ) -> PluginResult<()> {
-        Ok(())
-    }
-    fn evaluate(&self, _: &Ctx, _: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
-        Ok(Arc::new(Attributed(
+impl Differs for Attributor {
+    fn evaluate(&self, _: TailnetView<'_>) -> Arc<dyn TailnetPolicy> {
+        Arc::new(Attributed(
             [
                 "drive:share",
                 "https",
@@ -5383,7 +5266,7 @@ impl PolicyEngine for Attributor {
             ]
             .map(str::to_owned)
             .into(),
-        )))
+        ))
     }
 }
 
@@ -5391,16 +5274,16 @@ impl PolicyEngine for Attributor {
 async fn no_policy_engine_can_give_a_node_the_servers_own_capabilities() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
     let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(Arc::clone(&store));
-    plugins.auth.push(Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant {
-            tags: ["tag:server".to_owned()].into(),
-            ..Grant::user(user)
-        },
-    }));
-    plugins.policy = Some(Arc::new(Attributor));
-    let net = Tailnet::new(plugins);
+    let net = Setup::on(Arc::clone(&store))
+        .key(
+            "good",
+            Grant {
+                tags: ["tag:server".to_owned()].into(),
+                ..Grant::user(user)
+            },
+        )
+        .policy(Arc::new(Permissive(Attributor)))
+        .build();
     let tagged = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
 
     // The attribute arrives; file sharing, which the core keeps from a
@@ -5426,7 +5309,7 @@ async fn no_policy_engine_can_give_a_node_the_servers_own_capabilities() {
 #[tokio::test]
 async fn a_console_sign_in_admits_administrators_and_leaves_no_trace_of_strangers() {
     for store in both_stores() {
-        let net = Tailnet::new(Plugins::with_store(Arc::clone(&store)));
+        let net = Setup::on(Arc::clone(&store)).build();
         let sign_in = async |sub: &str, role: Option<Role>| {
             let identity = Identity {
                 role,
@@ -5489,7 +5372,7 @@ async fn a_console_sign_in_admits_administrators_and_leaves_no_trace_of_stranger
 #[tokio::test]
 async fn a_console_sign_in_tells_nodes_only_when_it_changes_something() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-    let net = Tailnet::new(Plugins::with_store(Arc::clone(&store)));
+    let net = Setup::on(Arc::clone(&store)).build();
     let admin = Identity {
         role: Some(Role::Admin),
         ..identity("sub-1", "alice")
@@ -5734,23 +5617,17 @@ async fn a_console_session_runs_out_and_times_out_when_unused() {
 /// `good` lets a device join as alice; the key `approving` does too, and
 /// approves the device.
 async fn tailnet_with_device_approval(waits: bool) -> (Tailnet, UserId) {
-    let store = Arc::new(MemoryStore::new());
-    let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![
-        Arc::new(KeyAuth {
-            key: "good",
-            grant: Grant::user(user),
-        }),
-        Arc::new(KeyAuth {
-            key: "approving",
-            grant: Grant {
+    let (setup, user) = Setup::with_alice().await;
+    let net = setup
+        .key("good", Grant::user(user))
+        .key(
+            "approving",
+            Grant {
                 approves_device: true,
                 ..Grant::user(user)
             },
-        }),
-    ];
-    let net = Tailnet::new(plugins);
+        )
+        .build();
     assert_eq!(net.set_device_approval(waits).await.unwrap(), waits);
     (net, user)
 }
@@ -5845,7 +5722,7 @@ async fn the_setting_is_switched_while_running_and_changes_no_registered_device(
 
     // The setting is the store's, so it holds for a server started on
     // the same store.
-    let restarted = Tailnet::new(Plugins::with_store(store.clone()));
+    let restarted = Setup::on(store.clone()).build();
     assert!(restarted.device_approval().await.unwrap());
 
     // Switched off, new devices join at once, and the one that waits
@@ -6088,7 +5965,7 @@ async fn the_policy_approves_no_routes_for_a_device_until_the_device_is_approved
     ];
     // Approves a tagged node's routes inside 10.0.0.0/8, and fails the
     // test if asked about a node that is not in its view.
-    plugins.policy = Some(Arc::new(RouteApprover::default()));
+    plugins.policy = Some(Arc::new(Permissive(RouteApprover::default())));
     let net = Tailnet::new(plugins);
     net.set_device_approval(true).await.unwrap();
     let approved_routes = async |node: NodeId| {
@@ -6137,18 +6014,14 @@ async fn the_policy_approves_no_routes_for_a_device_until_the_device_is_approved
 /// user. The first reports a client version and whether its control
 /// server may update it; the second reports neither.
 async fn tailnet_to_update(allows_update: bool) -> (Tailnet, Node, Node) {
-    let store = Arc::new(MemoryStore::new());
-    let user = store.create_user("alice").await.unwrap().id;
-    let mut plugins = Plugins::with_store(store);
-    plugins.auth = vec![Arc::new(KeyAuth {
-        key: "good",
-        grant: Grant::user(user),
-    })];
-    let config = CoreConfig {
-        server_url: "http://control:8080".to_owned(),
-        ..CoreConfig::default()
-    };
-    let net = Tailnet::with_config(plugins, config);
+    let (setup, user) = Setup::with_alice().await;
+    let net = setup
+        .key("good", Grant::user(user))
+        .config(CoreConfig {
+            server_url: "http://control:8080".to_owned(),
+            ..CoreConfig::default()
+        })
+        .build();
     let mut asked = input(1, 1, Some("good"));
     asked.hostinfo = Some(serde_json::json!({
         "IPNVersion": "1.90.1-t1",
@@ -6503,27 +6376,9 @@ impl TailnetPolicy for WithoutRelay {
     }
 }
 
-impl PolicyEngine for RelayRemover {
-    fn name(&self) -> &'static str {
-        "test-relay-remover"
-    }
-    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
-        Ok(())
-    }
-    fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
-        Ok(())
-    }
-    fn check_tags(
-        &self,
-        _: &Ctx,
-        _: &[User],
-        _: TagGiver<'_>,
-        _: &BTreeSet<String>,
-    ) -> PluginResult<()> {
-        Ok(())
-    }
-    fn evaluate(&self, _: &Ctx, _: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
-        Ok(Arc::new(WithoutRelay(self.0)))
+impl Differs for RelayRemover {
+    fn evaluate(&self, _: TailnetView<'_>) -> Arc<dyn TailnetPolicy> {
+        Arc::new(WithoutRelay(self.0))
     }
 }
 
@@ -6553,7 +6408,7 @@ async fn the_policy_engine_has_the_last_word_on_the_relays_nodes_are_sent() {
             regions: vec![region(2)],
         })),
     ];
-    plugins.policy = Some(Arc::new(RelayRemover(2)));
+    plugins.policy = Some(Arc::new(Permissive(RelayRemover(2))));
     let net = Tailnet::new(plugins);
 
     let ids = |map: &DerpMap| map.regions.iter().map(|r| r.id).collect::<Vec<_>>();
@@ -6573,7 +6428,7 @@ async fn the_policy_engine_has_the_last_word_on_the_relays_nodes_are_sent() {
     plugins.derp = vec![Arc::new(StaticDerpSource(DerpMap {
         regions: vec![region(2)],
     }))];
-    plugins.policy = Some(Arc::new(RelayRemover(2)));
+    plugins.policy = Some(Arc::new(Permissive(RelayRemover(2))));
     let net = Tailnet::new(plugins);
     assert!(net.derp_map().await.unwrap().regions.is_empty());
     assert!(net.warn_if_policy_leaves_no_relays().await);

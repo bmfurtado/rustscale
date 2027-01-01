@@ -7,7 +7,7 @@
 #![cfg(feature = "derp-server")]
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustscale_harness::{
     ApiClient, EmbeddedRelay, Nameserver, Network, RustscaleProcess, TailscaleNode,
@@ -25,32 +25,6 @@ const POLICY: &str = r#"{
     },
     "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]
 }"#;
-
-fn join(server: &RustscaleProcess, node: &TailscaleNode, key: &str) {
-    let up = node
-        .up(&server.login_server(), key, Duration::from_secs(60))
-        .unwrap();
-    assert!(
-        up.success,
-        "{} failed to join: {}\nServer log:\n{}\nClient log:\n{}",
-        node.hostname(),
-        up.output,
-        server.logs(),
-        node.container().logs()
-    );
-}
-
-fn wait_until(what: &str, server: &RustscaleProcess, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting until {what}\nServer log:\n{}",
-            server.logs()
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
 
 fn named<'a>(devices: &'a Value, hostname: &str) -> &'a Value {
     let devices = devices.as_array().unwrap();
@@ -110,8 +84,8 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     // no user, and reaches a user's device.
     let proxy = TailscaleNode::start(&net, "proxy").unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
-    join(&server, &proxy, key_text);
-    join(&server, &laptop, &alices_key);
+    server.join(&proxy, key_text);
+    server.join(&laptop, &alices_key);
     proxy
         .wait_for_peers(1, Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
@@ -164,9 +138,11 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     assert_eq!(refused.unwrap_err().status, 400);
     api.ok(&["set-tags", &device_id, "tag:k8s-operator"])
         .unwrap();
-    wait_until("the device has its new tag", &server, || {
-        proxy.status().unwrap()["Self"]["Tags"] == json!(["tag:k8s-operator"])
-    });
+    server.wait_until(
+        "the device has its new tag",
+        Duration::from_secs(30),
+        || proxy.status().unwrap()["Self"]["Tags"] == json!(["tag:k8s-operator"]),
+    );
 
     // Named by its full name, the device is known to its peers by the
     // new name; without a name it goes by its hostname again.
@@ -177,15 +153,19 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
         let peers = status["Peer"].as_object().unwrap();
         peers.values().any(|peer| peer["DNSName"] == name)
     };
-    wait_until("the laptop knows the new name", &server, || {
-        renamed_to("ingress.rustscale.internal.")
-    });
+    server.wait_until(
+        "the laptop knows the new name",
+        Duration::from_secs(30),
+        || renamed_to("ingress.rustscale.internal."),
+    );
     let taken = api.call(&["rename", &device_id, "laptop"]).unwrap();
     assert_eq!(taken.unwrap_err().status, 409);
     api.ok(&["rename", &device_id]).unwrap();
-    wait_until("the laptop knows the old name", &server, || {
-        renamed_to("proxy.rustscale.internal.")
-    });
+    server.wait_until(
+        "the laptop knows the old name",
+        Duration::from_secs(30),
+        || renamed_to("proxy.rustscale.internal."),
+    );
 
     // A token asked for with less than the client's scopes does less,
     // and what is not a client's secret gets no token at all.
@@ -211,12 +191,16 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
 
     // Deleted through the API, the device is gone for its peers too.
     api.ok(&["delete-device", &device_id]).unwrap();
-    wait_until("the laptop no longer sees the proxy", &server, || {
-        let status = laptop.status().unwrap();
-        status["Peer"]
-            .as_object()
-            .is_none_or(|peers| peers.is_empty())
-    });
+    server.wait_until(
+        "the laptop no longer sees the proxy",
+        Duration::from_secs(30),
+        || {
+            let status = laptop.status().unwrap();
+            status["Peer"]
+                .as_object()
+                .is_none_or(|peers| peers.is_empty())
+        },
+    );
     let nodes = server.nodes().unwrap();
     let names: Vec<_> = nodes.iter().map(|n| n["hostname"].clone()).collect();
     assert_eq!(names, ["laptop"]);
@@ -255,7 +239,7 @@ fn tailscales_api_client_switches_device_approval_and_approves_a_waiting_device(
     let api = ApiClient::new(server.port(), &id, &secret).unwrap();
 
     let member = TailscaleNode::start(&net, "member").unwrap();
-    join(&server, &member, &key);
+    server.join(&member, &key);
     assert_eq!(
         api.ok(&["settings"]).unwrap()["devicesApprovalOn"],
         json!(false)
@@ -364,8 +348,8 @@ fn tailscales_api_client_enables_the_routes_of_a_subnet_router() {
 
     let router = TailscaleNode::start(&net, "router").unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
-    join(&server, &router, &key);
-    join(&server, &laptop, &key);
+    server.join(&router, &key);
+    server.join(&laptop, &key);
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     router
         .set(&["--advertise-routes=10.33.0.0/16,10.34.0.0/16"])
@@ -373,11 +357,15 @@ fn tailscales_api_client_enables_the_routes_of_a_subnet_router() {
     let devices = api.ok(&["devices"]).unwrap();
     let router_id = named(&devices, "router")["nodeId"].as_str().unwrap();
     let advertised = json!(["10.33.0.0/16", "10.34.0.0/16"]);
-    wait_until("the API shows what is advertised", &server, || {
-        let routes = api.ok(&["routes", router_id]).unwrap();
-        assert_eq!(routes["enabledRoutes"], json!([]), "{routes}");
-        routes["advertisedRoutes"] == advertised
-    });
+    server.wait_until(
+        "the API shows what is advertised",
+        Duration::from_secs(30),
+        || {
+            let routes = api.ok(&["routes", router_id]).unwrap();
+            assert_eq!(routes["enabledRoutes"], json!([]), "{routes}");
+            routes["advertisedRoutes"] == advertised
+        },
+    );
 
     let served = || {
         let status = laptop.status().unwrap();
@@ -386,9 +374,11 @@ fn tailscales_api_client_enables_the_routes_of_a_subnet_router() {
     };
     assert_eq!(served(), Value::Null);
     api.ok(&["set-routes", router_id, "10.33.0.0/16"]).unwrap();
-    wait_until("the laptop is given the enabled route", &server, || {
-        served() == json!(["10.33.0.0/16"])
-    });
+    server.wait_until(
+        "the laptop is given the enabled route",
+        Duration::from_secs(30),
+        || served() == json!(["10.33.0.0/16"]),
+    );
     assert_eq!(
         api.ok(&["routes", router_id]).unwrap(),
         json!({"advertisedRoutes": advertised, "enabledRoutes": ["10.33.0.0/16"]})
@@ -402,9 +392,11 @@ fn tailscales_api_client_enables_the_routes_of_a_subnet_router() {
         assert_eq!(refused.status, 403, "{args:?}: {refused:?}");
     }
     api.ok(&["set-routes", router_id]).unwrap();
-    wait_until("the laptop no longer has the route", &server, || {
-        served() == Value::Null
-    });
+    server.wait_until(
+        "the laptop no longer has the route",
+        Duration::from_secs(30),
+        || served() == Value::Null,
+    );
 }
 
 /// Switched off with Tailscale's library, a key's expiry is gone from
@@ -426,8 +418,8 @@ fn a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api() {
 
     let phone = TailscaleNode::start(&net, "phone").unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
-    join(&server, &phone, &key);
-    join(&server, &laptop, &key);
+    server.join(&phone, &key);
+    server.join(&laptop, &key);
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let devices = api.ok(&["devices"]).unwrap();
     let phone_id = named(&devices, "phone")["nodeId"].as_str().unwrap();
@@ -436,27 +428,35 @@ fn a_devices_key_expiry_is_switched_and_its_key_expired_through_the_api() {
     assert!(original.is_string(), "{original}");
 
     api.ok(&["set-key-expiry", phone_id, "off"]).unwrap();
-    wait_until("the phone's key no longer expires", &server, || {
-        own_expiry() == Value::Null
-    });
+    server.wait_until(
+        "the phone's key no longer expires",
+        Duration::from_secs(30),
+        || own_expiry() == Value::Null,
+    );
     let device = api.ok(&["device", phone_id]).unwrap();
     assert_eq!(device["keyExpiryDisabled"], true, "{device}");
     api.ok(&["set-key-expiry", phone_id, "on"]).unwrap();
-    wait_until("the phone's key expires when it was to", &server, || {
-        own_expiry() == original
-    });
+    server.wait_until(
+        "the phone's key expires when it was to",
+        Duration::from_secs(30),
+        || own_expiry() == original,
+    );
 
     let token = server.api_token(&id, &secret).unwrap();
     server.api_expire_device(&token, phone_id).unwrap();
     phone
         .wait_for_state("NeedsLogin", Duration::from_secs(60))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
-    wait_until("the laptop is cut off from the phone", &server, || {
-        laptop
-            .peer("phone")
-            .unwrap()
-            .is_none_or(|peer| peer["Expired"] == true)
-    });
+    server.wait_until(
+        "the laptop is cut off from the phone",
+        Duration::from_secs(30),
+        || {
+            laptop
+                .peer("phone")
+                .unwrap()
+                .is_none_or(|peer| peer["Expired"] == true)
+        },
+    );
     assert_eq!(laptop.backend_state().unwrap(), "Running");
 }
 
@@ -487,7 +487,7 @@ fn a_person_calls_the_api_with_their_own_access_token() {
     let key = api.ok(&["create-key"]).unwrap();
     let unused = api.ok(&["create-key"]).unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
-    join(&server, &laptop, key["key"].as_str().unwrap());
+    server.join(&laptop, key["key"].as_str().unwrap());
     let devices = api.ok(&["devices"]).unwrap();
     assert_eq!(named(&devices, "laptop")["user"], "alice@local");
 
@@ -551,7 +551,7 @@ fn tailscales_terraform_provider_manages_the_policy_file_and_tags_devices() {
     server.create_user("alice").unwrap();
     let key = server.create_auth_key("alice", &[]).unwrap();
     let device = TailscaleNode::start(&net, "managed").unwrap();
-    join(&server, &device, &key);
+    server.join(&device, &key);
 
     let scopes = ["devices:core", "devices:routes", "dns", "policy_file"];
     let tags = ["tag:a", "tag:b", "tag:c"];
@@ -642,8 +642,8 @@ fn a_connected_client_uses_dns_settings_set_through_the_api() {
     let api = ApiClient::new(server.port(), &id, &secret).unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
-    join(&server, &laptop, &key);
-    join(&server, &web, &key);
+    server.join(&laptop, &key);
+    server.join(&web, &key);
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let ours = |field: &str, wanted: &Value| {
         let status = laptop.dns_status().unwrap();
@@ -661,10 +661,12 @@ fn a_connected_client_uses_dns_settings_set_through_the_api() {
         .ok(&["set-split-dns", "corp.test", &corp.ip().to_string()])
         .unwrap();
     assert_eq!(split, json!({"corp.test": [corp.ip().to_string()]}));
-    wait_until("the client has the nameserver", &server, || {
-        ours("Resolvers", &json!([{"Addr": global}]))
-    });
-    wait_until("each nameserver is asked", &server, || {
+    server.wait_until(
+        "the client has the nameserver",
+        Duration::from_secs(30),
+        || ours("Resolvers", &json!([{"Addr": global}])),
+    );
+    server.wait_until("each nameserver is asked", Duration::from_secs(30), || {
         resolves("db.corp.test", "10.9.8.7") && resolves("www.example.test", "10.1.1.1")
     });
 
@@ -681,9 +683,11 @@ fn a_connected_client_uses_dns_settings_set_through_the_api() {
 
     for (switch, on) in [("off", false), ("on", true)] {
         api.ok(&["set-magic-dns", switch]).unwrap();
-        wait_until("the client is told of MagicDNS", &server, || {
-            laptop.dns_status().unwrap()["CurrentTailnet"]["MagicDNSEnabled"] == on
-        });
+        server.wait_until(
+            "the client is told of MagicDNS",
+            Duration::from_secs(30),
+            || laptop.dns_status().unwrap()["CurrentTailnet"]["MagicDNSEnabled"] == on,
+        );
     }
     let address = web.ipv4().unwrap();
     assert!(resolves("web.rustscale.internal", &address));
@@ -698,7 +702,9 @@ fn a_connected_client_uses_dns_settings_set_through_the_api() {
     let kept = api.ok(&["dns"]).unwrap();
     assert_eq!(kept["nameservers"], json!([{"address": global}]), "{kept}");
     assert_eq!(kept["searchPaths"], json!(["fixed.test"]), "{kept}");
-    wait_until("the client has the nameserver again", &server, || {
-        ours("Resolvers", &json!([{"Addr": global}]))
-    });
+    server.wait_until(
+        "the client has the nameserver again",
+        Duration::from_secs(30),
+        || ours("Resolvers", &json!([{"Addr": global}])),
+    );
 }

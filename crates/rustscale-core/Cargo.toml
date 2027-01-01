@@ -20,6 +20,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rustscale-plugin-api = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 rustscale-store-memory.workspace = true
 rustscale-store-sqlite.workspace = true

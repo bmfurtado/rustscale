@@ -2,6 +2,8 @@
 //! via `host.docker.internal`.
 
 use crate::certs::TestCa;
+use crate::tailscale::TailscaleNode;
+use crate::wait::eventually;
 
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read};
@@ -435,6 +437,57 @@ impl RustscaleProcess {
 
     pub fn logs(&self) -> String {
         self.log.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    /// Have `node` join with an auth key, which must succeed.
+    #[track_caller]
+    pub fn join(&self, node: &TailscaleNode, key: &str) {
+        self.join_at(&self.login_server(), node, key);
+    }
+
+    /// Like [`join`](Self::join), for tests in which the client dials the
+    /// server again. Returns the login server to give it from then on.
+    ///
+    /// A client that dialled a server by name less than two minutes
+    /// before redials it on port 443 only, where the test servers do not
+    /// listen. Waiting is not enough: `tailscale up` may itself dial
+    /// twice. Servers with a private address are exempt.
+    #[track_caller]
+    pub fn join_by_address(&self, node: &TailscaleNode, key: &str) -> String {
+        let login_server = node.with_address(&self.login_server()).unwrap();
+        self.join_at(&login_server, node, key);
+        login_server
+    }
+
+    /// Like [`join`](Self::join), with the server at `login_server`.
+    #[track_caller]
+    pub fn join_at(&self, login_server: &str, node: &TailscaleNode, key: &str) {
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(
+            up.success,
+            "{} failed to join: {}\nServer log:\n{}\nClient log:\n{}",
+            node.hostname(),
+            up.output,
+            self.logs(),
+            node.container().logs()
+        );
+    }
+
+    /// [`eventually`] with this server's log.
+    #[track_caller]
+    pub fn eventually<T>(&self, limit: Duration, check: impl FnMut() -> Result<T, String>) -> T {
+        eventually(limit, || format!("Server log:\n{}", self.logs()), check)
+    }
+
+    /// Wait until `done`, which `what` says in words, for `limit` at
+    /// most.
+    #[track_caller]
+    pub fn wait_until(&self, what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+        self.eventually(limit, || {
+            done()
+                .then_some(())
+                .ok_or_else(|| format!("still waiting until {what}"))
+        });
     }
 }
 

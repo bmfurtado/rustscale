@@ -9,10 +9,11 @@
 #![cfg(feature = "derp-server")]
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustscale_harness::{
-    EmbeddedRelay, KindCluster, RustscaleProcess, TailscaleNode, require_docker, tailscale_version,
+    EmbeddedRelay, KindCluster, RustscaleProcess, TailscaleNode, eventually, require_docker,
+    tailscale_version,
 };
 use serde_json::{Value, json};
 
@@ -113,16 +114,15 @@ fn tailscales_kubernetes_operator_exposes_a_service_on_the_tailnet() {
         .unwrap();
 
     let wait_until = |what: &str, timeout: Duration, done: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + timeout;
-        while !done() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting until {what}\nServer log:\n{}\nCluster:\n{}",
-                server.logs(),
-                cluster.describe(NAMESPACE)
-            );
-            std::thread::sleep(Duration::from_secs(2));
-        }
+        let logs = || {
+            let (server, cluster) = (server.logs(), cluster.describe(NAMESPACE));
+            format!("Server log:\n{server}\nCluster:\n{cluster}")
+        };
+        eventually(timeout, logs, || {
+            done()
+                .then_some(())
+                .ok_or_else(|| format!("still waiting until {what}"))
+        });
     };
 
     // The chart names the operator's and the proxies' images itself:

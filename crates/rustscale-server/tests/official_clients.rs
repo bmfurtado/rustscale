@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use rustscale_harness::{
     DerpRelay, EmbeddedRelay, GreetingHost, Headscale, HeadscaleSetup, LogSink, Nameserver,
     Network, RustscaleProcess, SERVERS_OWN_ALLOCATION, SshLogin, TailscaleNode, UpOutcome,
-    require_docker, tailscale_is_at_least,
+    eventually, require_docker, tailscale_is_at_least,
 };
 
 /// A network, and a rustscale server that relays for its nodes itself.
@@ -45,35 +45,6 @@ fn nameserver_if_needed() -> &'static str {
     }
 }
 
-fn join(server: &RustscaleProcess, node: &TailscaleNode, key: &str) {
-    join_at(&server.login_server(), server, node, key);
-}
-
-/// Like [`join`], for tests in which the client dials the server again.
-/// Returns the login server to give it from then on.
-///
-/// A client that dialled a server by name less than two minutes before
-/// redials it on port 443 only, where the test servers do not listen.
-/// Waiting is not enough: `tailscale up` may itself dial twice. Servers
-/// with a private address are exempt.
-fn join_by_address(server: &RustscaleProcess, node: &TailscaleNode, key: &str) -> String {
-    let login_server = node.with_address(&server.login_server()).unwrap();
-    join_at(&login_server, server, node, key);
-    login_server
-}
-
-fn join_at(login_server: &str, server: &RustscaleProcess, node: &TailscaleNode, key: &str) {
-    let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
-    assert!(
-        up.success,
-        "{} failed to join: {}\nServer log:\n{}\nClient log:\n{}",
-        node.hostname(),
-        up.output,
-        server.logs(),
-        node.container().logs()
-    );
-}
-
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn two_nodes_register_with_preauth_key_and_ping() {
@@ -84,8 +55,8 @@ fn two_nodes_register_with_preauth_key_and_ping() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
 
     // Addresses come from the configured prefix, in registration order.
     assert_eq!(a.ipv4().unwrap(), "100.64.0.1");
@@ -140,8 +111,8 @@ fn nodes_with_randomly_allocated_addresses_reach_each_other() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
     let (ip_a, ip_b) = (a.ipv4().unwrap(), b.ipv4().unwrap());
     assert!(ip_a.starts_with("100.72.") && ip_b.starts_with("100.72."));
     assert_ne!(ip_a, ip_b);
@@ -181,8 +152,8 @@ fn clients_register_and_ping_through_a_server_serving_https_itself() {
     let ca = server.ca_file().unwrap();
     let a = TailscaleNode::start_trusting(&net, "node-a", ca).unwrap();
     let b = TailscaleNode::start_trusting(&net, "node-b", ca).unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
     a.wait_for_peers(1, Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     let out = a
@@ -212,8 +183,8 @@ fn clients_use_relays_from_a_fetched_derp_map_and_follow_its_changes() {
     // joining shows the fetched map reached them in a form they accept.
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
     let home_relay = |node: &TailscaleNode| node.status().unwrap()["Self"]["Relay"].clone();
     assert_eq!(home_relay(&a), "fetched");
     a.wait_for_peers(1, Duration::from_secs(30))
@@ -226,17 +197,17 @@ fn clients_use_relays_from_a_fetched_derp_map_and_follow_its_changes() {
     // The list changes: connected clients learn it at the next refresh,
     // without reconnecting.
     map.set_region_code("renamed");
-    let deadline = Instant::now() + Duration::from_secs(100);
-    while home_relay(&a) != "renamed" || home_relay(&b) != "renamed" {
-        assert!(
-            Instant::now() < deadline,
-            "clients kept the old relay list: {} and {}\nServer log:\n{}",
-            home_relay(&a),
-            home_relay(&b),
-            server.logs()
-        );
-        std::thread::sleep(Duration::from_secs(1));
-    }
+    server.eventually(Duration::from_secs(100), || {
+        (home_relay(&a) == "renamed" && home_relay(&b) == "renamed")
+            .then_some(())
+            .ok_or_else(|| {
+                format!(
+                    "clients kept the old relay list: {} and {}",
+                    home_relay(&a),
+                    home_relay(&b)
+                )
+            })
+    });
     let out = b.ping(&a.ipv4().unwrap()).unwrap();
     assert!(out.contains("pong"), "{out}");
 }
@@ -253,7 +224,7 @@ fn invalid_and_spent_keys_are_rejected() {
     let b = TailscaleNode::start(&net, "node-b").unwrap();
     let c = TailscaleNode::start(&net, "node-c").unwrap();
 
-    join(&server, &a, &single_use);
+    server.join(&a, &single_use);
 
     // A single-use key registers exactly one node.
     let up = b
@@ -288,7 +259,7 @@ fn a_container_restarted_with_a_spent_auth_key_comes_back() {
     let key = server.create_auth_key("alice", &[]).unwrap();
     // By address, because the container dials the server again soon
     // after it did before.
-    let login_server = join_by_address(&server, &peer, &key);
+    let login_server = server.join_by_address(&peer, &key);
 
     let key = server.create_auth_key("alice", &[]).unwrap();
     let container =
@@ -307,17 +278,12 @@ fn a_container_restarted_with_a_spent_auth_key_comes_back() {
     let address = container.ipv4().unwrap();
 
     container.container().restart().unwrap();
-    wait_until(
-        "the container is back",
-        Duration::from_secs(60),
-        &server,
-        || {
-            // While the client starts there is nothing to ask yet.
-            container
-                .status()
-                .is_ok_and(|status| status["BackendState"] == "Running")
-        },
-    );
+    server.wait_until("the container is back", Duration::from_secs(60), || {
+        // While the client starts there is nothing to ask yet.
+        container
+            .status()
+            .is_ok_and(|status| status["BackendState"] == "Running")
+    });
     container
         .wait_for_peers(1, Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\n{}", shown()));
@@ -346,7 +312,7 @@ fn a_joined_client_applies_a_new_auth_key_only_when_forced_to_log_in_again() {
         .unwrap();
     let node = TailscaleNode::start(&net, "node-a").unwrap();
     let key = server.create_auth_key("alice", &[]).unwrap();
-    let login_server = join_by_address(&server, &node, &key);
+    let login_server = server.join_by_address(&node, &key);
     let joined = listed(&server, "node-a").unwrap();
     assert_eq!(joined["tags"], serde_json::json!([]));
 
@@ -362,7 +328,7 @@ fn a_joined_client_applies_a_new_auth_key_only_when_forced_to_log_in_again() {
     // The key works once, so it was not used up before.
     let up = node.up_again(&login_server, &tagged, wait).unwrap();
     assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
-    wait_until("the login applies the key's tags", wait, &server, || {
+    server.wait_until("the login applies the key's tags", wait, || {
         listed(&server, "node-a").unwrap()["tags"] == serde_json::json!(["tag:web"])
     });
     assert_eq!(listed(&server, "node-a").unwrap()["id"], joined["id"]);
@@ -388,18 +354,6 @@ fn listed(server: &RustscaleProcess, hostname: &str) -> Option<serde_json::Value
     nodes.into_iter().find(|n| n["hostname"] == hostname)
 }
 
-fn wait_until(what: &str, timeout: Duration, server: &RustscaleProcess, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !done() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting until {what}\nServer log:\n{}",
-            server.logs()
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn expired_and_deleted_keys_register_nothing_more() {
@@ -413,8 +367,8 @@ fn expired_and_deleted_keys_register_nothing_more() {
     let b = TailscaleNode::start(&net, "node-b").unwrap();
     let c = TailscaleNode::start(&net, "node-c").unwrap();
     let d = TailscaleNode::start(&net, "node-d").unwrap();
-    join(&server, &a, &to_expire);
-    join(&server, &b, &to_delete);
+    server.join(&a, &to_expire);
+    server.join(&b, &to_delete);
 
     let keys = server.admin(&["preauthkeys", "list"]).unwrap();
     let id_of = |key: &str| {
@@ -488,8 +442,8 @@ fn clients_show_the_profile_a_user_was_created_with() {
     server.create_user("bob").unwrap();
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &server.create_auth_key("alice", &[]).unwrap());
-    join(&server, &b, &server.create_auth_key("bob", &[]).unwrap());
+    server.join(&a, &server.create_auth_key("alice", &[]).unwrap());
+    server.join(&b, &server.create_auth_key("bob", &[]).unwrap());
     b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
 
     // The login is the name; the display name and picture are the ones
@@ -537,8 +491,8 @@ fn a_node_renamed_by_an_administrator_is_found_under_that_name() {
     let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
-    join(&server, &laptop, &key);
-    join(&server, &web, &key);
+    server.join(&laptop, &key);
+    server.join(&web, &key);
     let wait = Duration::from_secs(30);
     laptop.wait_for_peers(1, wait).unwrap();
     let web_ip = web.ipv4().unwrap();
@@ -568,15 +522,7 @@ fn a_node_renamed_by_an_administrator_is_found_under_that_name() {
     // The peer finds the node under the new name and no longer under the
     // old one, and the node itself reports the new name.
     let until = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + wait;
-        while !done() {
-            assert!(
-                Instant::now() < deadline,
-                "{what}\nServer log:\n{}",
-                server.logs()
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        server.eventually(wait, || done().then_some(()).ok_or(what.to_owned()));
     };
     until("the new name does not resolve", &|| {
         laptop.resolve("intranet.rustscale.internal").unwrap() == [web_ip.as_str()]
@@ -632,13 +578,9 @@ fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
     server.create_user("bob").unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
-    join(
-        &server,
-        &laptop,
-        &server.create_auth_key("alice", &[]).unwrap(),
-    );
+    server.join(&laptop, &server.create_auth_key("alice", &[]).unwrap());
     let bob = server.create_auth_key("bob", &[]).unwrap();
-    let login_server = join_by_address(&server, &web, &bob);
+    let login_server = server.join_by_address(&web, &bob);
     let web_ip = web.ipv4().unwrap();
     web.serve_greeting(8080, "open").unwrap();
     let wait = Duration::from_secs(30);
@@ -677,12 +619,12 @@ fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
         reach(&laptop).unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs())),
         "open"
     );
-    let deadline = Instant::now() + wait;
     let own_tags = || web.status().unwrap()["Self"]["Tags"].clone();
-    while own_tags() != serde_json::json!(["tag:prod", "tag:web"]) {
-        assert!(Instant::now() < deadline, "web reports tags {}", own_tags());
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    server.eventually(wait, || {
+        (own_tags() == serde_json::json!(["tag:prod", "tag:web"]))
+            .then_some(())
+            .ok_or_else(|| format!("web reports tags {}", own_tags()))
+    });
     let peer_tags = laptop.status().unwrap()["Peer"]
         .as_object()
         .unwrap()
@@ -708,17 +650,17 @@ fn tags_set_by_an_administrator_decide_what_the_policy_allows() {
     assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
     // The command can return while the client still says "running" from
     // before, a moment ahead of the new login.
-    wait_until("the login takes the tags away", wait, &server, || {
+    server.wait_until("the login takes the tags away", wait, || {
         let nodes = server.nodes().unwrap();
         let node = nodes.iter().find(|n| n["hostname"] == "web").unwrap();
         assert_eq!(node["user"], "bob@local");
         node["tags"] == serde_json::json!([])
     });
-    let deadline = Instant::now() + wait;
-    while !own_tags().is_null() {
-        assert!(Instant::now() < deadline, "web reports tags {}", own_tags());
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    server.eventually(wait, || {
+        (own_tags().is_null())
+            .then_some(())
+            .ok_or_else(|| format!("web reports tags {}", own_tags()))
+    });
 }
 
 #[test]
@@ -730,8 +672,8 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
     server.create_user("bob").unwrap();
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &server.create_auth_key("alice", &[]).unwrap());
-    join(&server, &b, &server.create_auth_key("bob", &[]).unwrap());
+    server.join(&a, &server.create_auth_key("alice", &[]).unwrap());
+    server.join(&b, &server.create_auth_key("bob", &[]).unwrap());
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     assert_eq!(a.account().unwrap().0, "alice@local");
@@ -742,18 +684,18 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
         .admin(&["users", "rename", "--name", "alice", "--new-name", "alicia"])
         .unwrap();
     assert_eq!(renamed["name"], "alicia");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while a.account().unwrap().0 != "alicia@local"
-        || login_names(&b) != ["alicia@local", "bob@local"]
-    {
-        assert!(
-            Instant::now() < deadline,
-            "clients still show the old name: {:?} and {:?}",
-            a.account().unwrap(),
-            login_names(&b)
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    server.eventually(Duration::from_secs(30), || {
+        (a.account().unwrap().0 == "alicia@local"
+            && login_names(&b) == ["alicia@local", "bob@local"])
+        .then_some(())
+        .ok_or_else(|| {
+            format!(
+                "clients still show the old name: {:?} and {:?}",
+                a.account().unwrap(),
+                login_names(&b)
+            )
+        })
+    });
     let nodes = server.nodes().unwrap();
     let owners: Vec<_> = nodes.iter().map(|n| n["user"].clone()).collect();
     assert_eq!(owners, ["alicia@local", "bob@local"], "{nodes:?}");
@@ -813,25 +755,21 @@ fn peer_goes_offline_and_ephemeral_node_is_removed() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &ephemeral_key);
+    server.join(&a, &key);
+    server.join(&b, &ephemeral_key);
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
 
     // Stopping the ephemeral client closes its map stream. The server
     // keeps the node for the inactivity timeout, and the other client
     // sees it offline meanwhile.
     drop(b);
-    wait_until(
-        "node-b is offline",
-        Duration::from_secs(15),
-        &server,
-        || listed(&server, "node-b").unwrap()["online"] == false,
-    );
+    server.wait_until("node-b is offline", Duration::from_secs(15), || {
+        listed(&server, "node-b").unwrap()["online"] == false
+    });
     let offline_since = Instant::now();
-    wait_until(
+    server.wait_until(
         "node-a sees its peer offline",
         Duration::from_secs(10),
-        &server,
         || {
             let status = a.status().unwrap();
             let peers = status["Peer"].as_object().unwrap();
@@ -849,10 +787,9 @@ fn peer_goes_offline_and_ephemeral_node_is_removed() {
     }
 
     // Then it removes the node, and the other client's peer list empties.
-    wait_until(
+    server.wait_until(
         "node-a no longer lists the removed peer",
         Duration::from_secs(30),
-        &server,
         || {
             let status = a.status().unwrap();
             status["Peer"].as_object().map_or(0, |p| p.len()) == 0
@@ -873,8 +810,8 @@ fn a_frozen_client_goes_offline_until_it_runs_again() {
     let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join_by_address(&server, &a, &key);
-    join_by_address(&server, &b, &key);
+    server.join_by_address(&a, &key);
+    server.join_by_address(&b, &key);
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let online = |name: &str| listed(&server, name).unwrap()["online"] == true;
     assert!(online("node-a") && online("node-b"));
@@ -882,10 +819,9 @@ fn a_frozen_client_goes_offline_until_it_runs_again() {
     // Asked every 50 seconds, with 20 to answer.
     b.container().pause().unwrap();
     let frozen_at = Instant::now();
-    wait_until(
+    server.wait_until(
         "the frozen node-b is offline",
         Duration::from_secs(90),
-        &server,
         || !online("node-b"),
     );
     // A client that runs answers, and stays online with nothing to say.
@@ -895,12 +831,9 @@ fn a_frozen_client_goes_offline_until_it_runs_again() {
     }
 
     b.container().unpause().unwrap();
-    wait_until(
-        "node-b is back online",
-        Duration::from_secs(90),
-        &server,
-        || online("node-b"),
-    );
+    server.wait_until("node-b is back online", Duration::from_secs(90), || {
+        online("node-b")
+    });
 }
 
 #[test]
@@ -914,8 +847,8 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join_by_address(&server, &a, &key);
-    let login_server = join_by_address(&server, &b, &ephemeral_key);
+    server.join_by_address(&a, &key);
+    let login_server = server.join_by_address(&b, &ephemeral_key);
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let before = listed(&server, "node-b").unwrap();
 
@@ -924,21 +857,15 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
     // The ephemeral client drops its connection to a server that keeps
     // running, and is back before the timeout ends.
     b.down().unwrap();
-    wait_until(
-        "node-b is offline",
-        Duration::from_secs(15),
-        &server,
-        || listed(&server, "node-b").unwrap()["online"] == false,
-    );
+    server.wait_until("node-b is offline", Duration::from_secs(15), || {
+        listed(&server, "node-b").unwrap()["online"] == false
+    });
     let offline_since = Instant::now();
     std::thread::sleep(Duration::from_secs(15));
     b.reconnect(&login_server).unwrap();
-    wait_until(
-        "node-b is back online",
-        Duration::from_secs(20),
-        &server,
-        || listed(&server, "node-b").is_some_and(|n| n["online"] == true),
-    );
+    server.wait_until("node-b is back online", Duration::from_secs(20), || {
+        listed(&server, "node-b").is_some_and(|n| n["online"] == true)
+    });
 
     // Long after the timeout would have ended it is the same node, with
     // the same addresses, and reachable.
@@ -971,16 +898,12 @@ fn an_ephemeral_node_that_reconnects_in_time_keeps_its_node() {
         );
         std::thread::sleep(Duration::from_secs(1));
     }
-    wait_until(
-        "node-b is removed",
-        Duration::from_secs(60),
-        &server,
-        || listed(&server, "node-b").is_none(),
-    );
-    wait_until(
+    server.wait_until("node-b is removed", Duration::from_secs(60), || {
+        listed(&server, "node-b").is_none()
+    });
+    server.wait_until(
         "node-a no longer lists the removed peer",
         Duration::from_secs(60),
-        &server,
         || {
             let status = a.status().unwrap();
             status["Peer"].as_object().map_or(0, |p| p.len()) == 0
@@ -1000,8 +923,8 @@ fn nodes_survive_a_server_restart() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join_by_address(&server, &a, &key_a);
-    join_by_address(&server, &b, &key_b);
+    server.join_by_address(&a, &key_a);
+    server.join_by_address(&b, &key_b);
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let before = server.nodes().unwrap();
 
@@ -1017,8 +940,11 @@ fn nodes_survive_a_server_restart() {
 
     // Without logging in again, both clients reconnect as the same nodes
     // with the same addresses.
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
+    let logs = || {
+        let (server, client) = (server.logs(), a.container().logs());
+        format!("Server log:\n{server}\nClient log:\n{client}")
+    };
+    eventually(Duration::from_secs(90), logs, || {
         let nodes = server.nodes().unwrap();
         assert_eq!(nodes.len(), 2, "{nodes:?}");
         if nodes.iter().all(|n| n["online"] == true) {
@@ -1033,16 +959,10 @@ fn nodes_survive_a_server_restart() {
             let was: Vec<_> = before.iter().map(stable).collect();
             let is: Vec<_> = nodes.iter().map(stable).collect();
             assert_eq!(was, is);
-            break;
+            return Ok(());
         }
-        assert!(
-            Instant::now() < deadline,
-            "clients did not reconnect: {nodes:?}\nServer log:\n{}\nClient log:\n{}",
-            server.logs(),
-            a.container().logs()
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+        Err(format!("clients did not reconnect: {nodes:?}"))
+    });
     assert_eq!(a.ipv4().unwrap(), "100.64.0.1");
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let out = a.ping(&b.ipv4().unwrap()).unwrap();
@@ -1060,7 +980,7 @@ fn nodes_survive_a_server_restart() {
         up.output
     );
     let d = TailscaleNode::start(&net, "node-d").unwrap();
-    join(&server, &d, &key_c);
+    server.join(&d, &key_c);
     assert_eq!(d.ipv4().unwrap(), "100.64.0.3");
 }
 
@@ -1080,9 +1000,9 @@ fn the_policy_decides_who_reaches_what() {
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     let phone = TailscaleNode::start(&net, "phone").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
-    join(&server, &laptop, &alice);
-    join(&server, &phone, &bob);
-    join(&server, &web, &tagged);
+    server.join(&laptop, &alice);
+    server.join(&phone, &bob);
+    server.join(&web, &tagged);
     let web_ip = web.ipv4().unwrap();
     web.serve_greeting(8080, "open").unwrap();
     web.serve_greeting(9090, "closed").unwrap();
@@ -1170,9 +1090,9 @@ fn grants_open_ports_and_hand_out_capabilities() {
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     let phone = TailscaleNode::start(&net, "phone").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
-    join(&server, &laptop, &alice);
-    join(&server, &phone, &bob);
-    join(&server, &web, &tagged);
+    server.join(&laptop, &alice);
+    server.join(&phone, &bob);
+    server.join(&web, &tagged);
     let web_ip = web.ipv4().unwrap();
     let laptop_ip = laptop.ipv4().unwrap();
     let phone_ip = phone.ipv4().unwrap();
@@ -1284,8 +1204,8 @@ fn a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it() {
         .unwrap();
     let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
     let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
-    join(&server, &laptop, &alice);
-    join(&server, &web, &tagged);
+    server.join(&laptop, &alice);
+    server.join(&web, &tagged);
     web.add_local_user("deploy").unwrap();
     web.enable_ssh()
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
@@ -1301,14 +1221,13 @@ fn a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it() {
 
     // The rule without a check lets the laptop in as soon as the web
     // server's SSH server is up and has its rules.
-    let deadline = Instant::now() + wait;
-    loop {
+    let name = eventually(wait, context, || {
         match laptop.ssh("deploy", "web", "whoami", Duration::from_secs(20)) {
-            Ok(SshLogin::In(name)) => break assert_eq!(name, "deploy"),
-            other if Instant::now() >= deadline => panic!("{other:?}\n{}", context()),
-            _ => std::thread::sleep(Duration::from_millis(500)),
+            Ok(SshLogin::In(name)) => Ok(name),
+            other => Err(format!("{other:?}")),
         }
-    }
+    });
+    assert_eq!(name, "deploy");
 
     let waiting = || -> Vec<serde_json::Value> {
         let listed = server.admin(&["ssh-checks", "list"]).unwrap();
@@ -1320,18 +1239,14 @@ fn a_check_rule_holds_an_ssh_login_until_an_administrator_vouches_for_it() {
         std::thread::scope(|scope| {
             let login =
                 scope.spawn(|| laptop.ssh_output("root", "web", "whoami", Duration::from_secs(60)));
-            let deadline = Instant::now() + wait;
-            let check = loop {
-                if let [check] = waiting().as_slice() {
-                    break check.clone();
+            let check = eventually(wait, context, || {
+                let unasked = "the web server never asked about the connection";
+                assert!(!login.is_finished(), "{unasked}\n{}", context());
+                match waiting().as_slice() {
+                    [check] => Ok(check.clone()),
+                    _ => Err(unasked.to_owned()),
                 }
-                assert!(
-                    Instant::now() < deadline && !login.is_finished(),
-                    "the web server never asked about the connection\n{}",
-                    context()
-                );
-                std::thread::sleep(Duration::from_millis(200));
-            };
+            });
             assert_eq!(
                 (&check["user"], &check["source"], &check["destination"]),
                 (
@@ -1430,8 +1345,8 @@ fn an_ssh_check_approval_outlasts_a_server_restart() {
         .unwrap();
     let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
     let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
-    join_by_address(&server, &laptop, &alice);
-    join_by_address(&server, &web, &tagged);
+    server.join_by_address(&laptop, &alice);
+    server.join_by_address(&web, &tagged);
     web.add_local_user("deploy").unwrap();
     web.enable_ssh()
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
@@ -1439,16 +1354,12 @@ fn an_ssh_check_approval_outlasts_a_server_restart() {
     laptop.wait_for_peer_names(&["web"], wait).unwrap();
     // The login nobody is asked about tells when the web server's SSH
     // server is up and has its rules.
-    let deadline = Instant::now() + wait;
-    loop {
+    server.eventually(wait, || {
         match laptop.ssh("deploy", "web", "whoami", Duration::from_secs(20)) {
-            Ok(SshLogin::In(_)) => break,
-            other if Instant::now() >= deadline => {
-                panic!("{other:?}\nServer log:\n{}", server.logs())
-            }
-            _ => std::thread::sleep(Duration::from_millis(500)),
+            Ok(SshLogin::In(_)) => Ok(()),
+            other => Err(format!("{other:?}")),
         }
-    }
+    });
 
     // Root is held, and let in once an administrator vouches.
     let approve = |link: &str| {
@@ -1476,8 +1387,11 @@ fn an_ssh_check_approval_outlasts_a_server_restart() {
         let listed = server.admin(&["ssh-checks", "list"]).unwrap();
         listed.as_array().cloned().unwrap_or_default()
     };
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
+    let logs = || {
+        let (server, web) = (server.logs(), web.container().logs());
+        format!("Server log:\n{server}\nweb log:\n{web}")
+    };
+    let name = eventually(Duration::from_secs(120), logs, || {
         let login = laptop.ssh("root", "web", "whoami", Duration::from_secs(20));
         assert_eq!(
             waiting(),
@@ -1485,15 +1399,11 @@ fn an_ssh_check_approval_outlasts_a_server_restart() {
             "the person was asked again after the restart"
         );
         match login {
-            Ok(SshLogin::In(name)) => break assert_eq!(name, "root"),
-            other if Instant::now() >= deadline => panic!(
-                "{other:?}\nServer log:\n{}\nweb log:\n{}",
-                server.logs(),
-                web.container().logs()
-            ),
-            _ => std::thread::sleep(Duration::from_secs(1)),
+            Ok(SshLogin::In(name)) => Ok(name),
+            other => Err(format!("{other:?}")),
         }
-    }
+    });
+    assert_eq!(name, "root");
 }
 
 #[test]
@@ -1524,9 +1434,9 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
     let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
     let phone = TailscaleNode::start_with_ssh(&net, "phone").unwrap();
     let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
-    join(&server, &laptop, &alice);
-    join(&server, &phone, &bob);
-    join(&server, &web, &tagged);
+    server.join(&laptop, &alice);
+    server.join(&phone, &bob);
+    server.join(&web, &tagged);
     web.add_local_user("deploy").unwrap();
     // The server lets every node run an SSH server; a client refuses to
     // turn it on otherwise.
@@ -1550,38 +1460,21 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
     // reason than the policy is neither a login nor a refusal, and is
     // repeated until the server answers or the test fails.
     let attempt = |from: &TailscaleNode, user: &str| {
-        let deadline = Instant::now() + wait;
-        loop {
-            match login(from, user) {
-                Ok(answer) => return answer,
-                Err(e) if Instant::now() >= deadline => panic!("{e}\n{}", context()),
-                Err(_) => std::thread::sleep(Duration::from_millis(500)),
-            }
-        }
+        eventually(wait, context, || {
+            login(from, user).map_err(|e| e.to_string())
+        })
     };
-    let eventually = |from: &TailscaleNode, user: &str| {
-        let deadline = Instant::now() + wait;
-        loop {
-            match attempt(from, user) {
-                SshLogin::In(name) => return name,
-                SshLogin::Refused(why) => {
-                    assert!(Instant::now() < deadline, "{why}\n{}", context());
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-            }
-        }
+    let let_in = |from: &TailscaleNode, user: &str| {
+        eventually(wait, context, || match attempt(from, user) {
+            SshLogin::In(name) => Ok(name),
+            SshLogin::Refused(why) => Err(why),
+        })
     };
     let refused = |from: &TailscaleNode, user: &str| {
-        let deadline = Instant::now() + wait;
-        while let SshLogin::In(name) = attempt(from, user) {
-            assert!(
-                Instant::now() < deadline,
-                "{} still logs in as {name}\n{}",
-                from.hostname(),
-                context()
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        eventually(wait, context, || match attempt(from, user) {
+            SshLogin::In(name) => Err(format!("{} still logs in as {name}", from.hostname())),
+            SshLogin::Refused(_) => Ok(()),
+        });
     };
 
     // Reaching port 22 is not enough: with no SSH rule nobody gets in.
@@ -1595,7 +1488,7 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
                         "users": ["deploy"]}],"#,
         ))
         .unwrap();
-    assert_eq!(eventually(&laptop, "deploy"), "deploy");
+    assert_eq!(let_in(&laptop, "deploy"), "deploy");
     refused(&laptop, "root");
     refused(&phone, "deploy");
 
@@ -1606,7 +1499,7 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
                         "users": ["root"]}],"#,
         ))
         .unwrap();
-    assert_eq!(eventually(&laptop, "root"), "root");
+    assert_eq!(let_in(&laptop, "root"), "root");
     refused(&laptop, "deploy");
     refused(&phone, "root");
 
@@ -1617,7 +1510,7 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
                         "users": ["autogroup:nonroot"]}],"#,
         ))
         .unwrap();
-    assert_eq!(eventually(&phone, "deploy"), "deploy");
+    assert_eq!(let_in(&phone, "deploy"), "deploy");
     refused(&phone, "root");
     // Nor under a number: the web server looks a name up with `getent`,
     // which reads a number as a user id, and zero is root's. The server
@@ -1676,14 +1569,12 @@ fn ssh_check_rules_hold_and_let_in_the_same_logins_as_on_headscale() {
             .unwrap_or_else(|e| panic!("{e}\n{}", context()));
         // The login nobody is asked about goes through once the SSH
         // server is up and has its rules.
-        let deadline = Instant::now() + wait;
-        loop {
+        eventually(wait, context, || {
             match laptop.ssh("deploy", "web", "whoami", Duration::from_secs(20)) {
-                Ok(SshLogin::In(_)) => break,
-                other if Instant::now() >= deadline => panic!("{other:?}\n{}", context()),
-                _ => std::thread::sleep(Duration::from_millis(500)),
+                Ok(SshLogin::In(_)) => Ok(()),
+                other => Err(format!("{other:?}")),
             }
-        }
+        });
         let mut seen = Vec::new();
         for (user, approve) in [
             // Held, then let in.
@@ -1724,8 +1615,8 @@ fn ssh_check_rules_hold_and_let_in_the_same_logins_as_on_headscale() {
             .unwrap();
         let laptop = TailscaleNode::start_with_ssh(&net, "laptop").unwrap();
         let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
-        join(&server, &laptop, &alice);
-        join(&server, &web, &tagged);
+        server.join(&laptop, &alice);
+        server.join(&web, &tagged);
         outcomes(
             &laptop,
             &web,
@@ -1831,25 +1722,17 @@ fn ssh_rules_let_in_the_same_logins_as_on_headscale() {
         // login or with a refusal under the policy; a connection that
         // never happens fails the test instead of counting as a refusal.
         let answer = |from: &str, to: &str, user: &str| {
-            let deadline = Instant::now() + wait;
-            loop {
-                match by_name(from).ssh(user, to, "whoami", Duration::from_secs(20)) {
-                    Ok(login) => return login,
-                    Err(e) if Instant::now() >= deadline => panic!("{e}\n{}", context()),
-                    Err(_) => std::thread::sleep(Duration::from_millis(500)),
-                }
-            }
+            eventually(wait, context, || {
+                by_name(from)
+                    .ssh(user, to, "whoami", Duration::from_secs(20))
+                    .map_err(|e| e.to_string())
+            })
         };
         // The rules arrive with the netmap, a moment after the peers.
-        let deadline = Instant::now() + wait;
-        while let SshLogin::Refused(why) = answer("laptop", "web", "root") {
-            assert!(
-                Instant::now() < deadline,
-                "no login yet: {why}\n{}",
-                context()
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        eventually(wait, context, || match answer("laptop", "web", "root") {
+            SshLogin::In(_) => Ok(()),
+            SshLogin::Refused(why) => Err(format!("no login yet: {why}")),
+        });
         let mut seen = Vec::new();
         for (from, to) in [
             ("laptop", "web"),
@@ -1882,10 +1765,10 @@ fn ssh_rules_let_in_the_same_logins_as_on_headscale() {
         let desktop = TailscaleNode::start_with_ssh(&net, "desktop").unwrap();
         let phone = TailscaleNode::start_with_ssh(&net, "phone").unwrap();
         let web = TailscaleNode::start_with_ssh(&net, "web").unwrap();
-        join(&server, &laptop, &alice);
-        join(&server, &desktop, &alice);
-        join(&server, &phone, &bob);
-        join(&server, &web, &tagged);
+        server.join(&laptop, &alice);
+        server.join(&desktop, &alice);
+        server.join(&phone, &bob);
+        server.join(&web, &tagged);
         outcomes(&[&laptop, &desktop, &phone, &web], &|| {
             format!("Server log:\n{}", server.logs())
         })
@@ -1964,8 +1847,8 @@ fn a_deny_all_default_isolates_nodes_until_a_policy_is_set() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
     let b_ip = b.ipv4().unwrap();
     b.serve_greeting(8080, "hello").unwrap();
 
@@ -2007,9 +1890,9 @@ fn clients_resolve_each_other_by_magic_dns_name() {
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
     let twin = TailscaleNode::start(&net, "web").unwrap();
-    join(&server, &laptop, &key);
-    join(&server, &web, &key);
-    join(&server, &twin, &key);
+    server.join(&laptop, &key);
+    server.join(&web, &key);
+    server.join(&twin, &key);
     let wait = Duration::from_secs(30);
     laptop
         .wait_for_peers(2, wait)
@@ -2063,15 +1946,11 @@ fn clients_resolve_each_other_by_magic_dns_name() {
     // Renaming the device on the device moves its DNS name. The old name
     // is gone, and a freed `web` is not handed to the remaining twin.
     web.set_hostname("Build Box").unwrap();
-    let deadline = Instant::now() + wait;
-    while laptop.resolve("build-box.rustscale.internal").unwrap() != [web_ip.as_str()] {
-        assert!(
-            Instant::now() < deadline,
-            "laptop never learned the new name\nServer log:\n{}",
-            server.logs()
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    server.eventually(wait, || {
+        (laptop.resolve("build-box.rustscale.internal").unwrap() == [web_ip.as_str()])
+            .then_some(())
+            .ok_or("laptop never learned the new name".to_owned())
+    });
     assert_eq!(resolve("web.rustscale.internal"), [] as [&str; 0]);
     assert_eq!(resolve("web-1.rustscale.internal"), [twin_ip.as_str()]);
     let names: Vec<_> = server
@@ -2097,8 +1976,8 @@ fn without_magic_dns_clients_are_told_it_is_off() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
 
     let dns = a.dns_status().unwrap();
@@ -2153,7 +2032,7 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
         TailscaleNode::start(&net, "box").unwrap(),
     ];
     for node in &ours {
-        join(&server, node, &key);
+        server.join(node, &key);
     }
     for node in &theirs {
         let up = node
@@ -2230,8 +2109,8 @@ fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
     let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
-    join(&server, &laptop, &key);
-    join(&server, &web, &key);
+    server.join(&laptop, &key);
+    server.join(&web, &key);
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
 
     // The client reports each setting as the server's.
@@ -2282,7 +2161,7 @@ fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
     // A device that calls itself what a record is called does not get
     // the record's name, and so none of what is sent to it.
     let impostor = TailscaleNode::start(&net, "grafana").unwrap();
-    join(&server, &impostor, &key);
+    server.join(&impostor, &key);
     laptop.wait_for_peers(2, Duration::from_secs(30)).unwrap();
     assert_eq!(
         impostor.status().unwrap()["Self"]["DNSName"],
@@ -2320,7 +2199,7 @@ fn clients_answer_records_from_a_file_and_follow_its_changes() {
     server.create_user("alice").unwrap();
     let key = server.create_auth_key("alice", &[]).unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
-    join(&server, &laptop, &key);
+    server.join(&laptop, &key);
     assert_eq!(
         laptop.resolve("grafana.rustscale.internal").unwrap(),
         ["100.64.0.9"]
@@ -2329,15 +2208,11 @@ fn clients_answer_records_from_a_file_and_follow_its_changes() {
     // The file changes while the server runs and the client is
     // connected: the client answers with the new address.
     write("100.64.0.10");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while laptop.resolve("grafana.rustscale.internal").unwrap() != ["100.64.0.10"] {
-        assert!(
-            Instant::now() < deadline,
-            "laptop never learned the new record\nServer log:\n{}",
-            server.logs()
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    server.eventually(Duration::from_secs(30), || {
+        (laptop.resolve("grafana.rustscale.internal").unwrap() == ["100.64.0.10"])
+            .then_some(())
+            .ok_or("laptop never learned the new record".to_owned())
+    });
 }
 
 #[test]
@@ -2371,7 +2246,7 @@ fn clients_report_the_same_records_from_a_file_as_under_headscale() {
 
     let our_node = TailscaleNode::start(&net, "box").unwrap();
     let their_node = TailscaleNode::start(&net, "box").unwrap();
-    join(&server, &our_node, &key);
+    server.join(&our_node, &key);
     let up = their_node
         .up(&headscale.login_server(), &hs_key, Duration::from_secs(60))
         .unwrap();
@@ -2458,7 +2333,7 @@ fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
 
         let our_node = TailscaleNode::start(&net, "box").unwrap();
         let their_node = TailscaleNode::start(&net, "box").unwrap();
-        join(&server, &our_node, &key);
+        server.join(&our_node, &key);
         let up = their_node
             .up(&headscale.login_server(), &hs_key, Duration::from_secs(60))
             .unwrap();
@@ -2529,7 +2404,7 @@ fn clients_ask_nextdns_as_the_policy_says_and_as_under_headscale() {
 
     let our_node = TailscaleNode::start(&net, "box").unwrap();
     let their_node = TailscaleNode::start(&net, "box").unwrap();
-    join(&server, &our_node, &key);
+    server.join(&our_node, &key);
     let up = their_node
         .up(&headscale.login_server(), &hs_key, Duration::from_secs(60))
         .unwrap();
@@ -2584,19 +2459,12 @@ fn clients_ask_nextdns_as_the_policy_says_and_as_under_headscale() {
         ),
     ] {
         server.set_policy(&policy(attributes)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
+        server.eventually(Duration::from_secs(30), || {
             let dns = our_node.dns_status().unwrap();
-            if nextdns(&dns) == sent {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "with {attributes} the client holds {dns:#}\nServer log:\n{}",
-                server.logs()
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        }
+            (nextdns(&dns) == sent)
+                .then_some(())
+                .ok_or_else(|| format!("with {attributes} the client holds {dns:#}"))
+        });
     }
 }
 
@@ -2629,7 +2497,7 @@ fn keys_for_tags_the_policy_does_not_define_register_nothing() {
 
     let web = TailscaleNode::start(&net, "web").unwrap();
     let old = TailscaleNode::start(&net, "old").unwrap();
-    join(&server, &web, &web_key);
+    server.join(&web, &web_key);
     let up = old
         .up(&server.login_server(), &old_key, Duration::from_secs(15))
         .unwrap();
@@ -2652,7 +2520,7 @@ fn keys_for_tags_the_policy_does_not_define_register_nothing() {
         .set_policy(r#"{"tagOwners": {"tag:web": [], "tag:old": []}, "acls": []}"#)
         .unwrap();
     let old_again = TailscaleNode::start(&net, "old-again").unwrap();
-    join(&server, &old_again, &old_key);
+    server.join(&old_again, &old_key);
     let nodes = server.nodes().unwrap();
     assert_eq!(nodes.len(), 2, "{nodes:?}");
     assert_eq!(nodes[1]["tags"], serde_json::json!(["tag:old"]));
@@ -2688,7 +2556,7 @@ fn a_key_carries_a_tag_only_while_its_creator_may_apply_it() {
     assert_eq!(keys[0]["created_by"], "alice@local");
 
     let first = TailscaleNode::start(&net, "first").unwrap();
-    join(&server, &first, &key);
+    server.join(&first, &key);
 
     // The tag goes to someone else: the same key registers nothing more,
     // and the client is told why.
@@ -2718,7 +2586,7 @@ fn a_key_carries_a_tag_only_while_its_creator_may_apply_it() {
     };
     role("network-admin");
     let third = TailscaleNode::start(&net, "third").unwrap();
-    join(&server, &third, &key);
+    server.join(&third, &key);
     role("auditor");
     let fourth = TailscaleNode::start(&net, "fourth").unwrap();
     let up = fourth
@@ -2738,23 +2606,6 @@ fn a_key_carries_a_tag_only_while_its_creator_may_apply_it() {
         .collect();
     let web = serde_json::json!(["tag:web"]);
     assert_eq!(registered, [("first", web.clone()), ("third", web)]);
-}
-
-/// Poll until `check` passes, panicking with its last complaint and the
-/// server log after `timeout`.
-fn eventually(
-    server: &RustscaleProcess,
-    timeout: Duration,
-    check: impl Fn() -> Result<(), String>,
-) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match check() {
-            Ok(()) => return,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
-            Err(why) => panic!("{why}\nServer log:\n{}", server.logs()),
-        }
-    }
 }
 
 /// A router's id on the server, by the name of its device.
@@ -2840,27 +2691,24 @@ fn headscale_nodes(hs: &Headscale) -> Vec<Listed> {
 /// use: gone from its list, or listed as expired. Says which, and for
 /// an expired one whether it is shown online.
 fn wait_cut_off(observer: &TailscaleNode, hostname: &str, logs: &dyn Fn() -> String) -> String {
-    let deadline = Instant::now() + Duration::from_secs(45);
-    loop {
+    let logs = || format!("Server log:\n{}", logs());
+    eventually(Duration::from_secs(45), logs, || {
         match observer.peer(hostname).unwrap() {
-            None => return "not listed".into(),
+            None => Ok("not listed".into()),
             Some(peer) if peer["Expired"] == true => {
                 let online = if peer["Online"] == true {
                     "online"
                 } else {
                     "offline"
                 };
-                return format!("listed as expired, {online}");
+                Ok(format!("listed as expired, {online}"))
             }
-            Some(peer) => assert!(
-                Instant::now() < deadline,
-                "{} still lists {hostname}: {peer:#}\nServer log:\n{}",
-                observer.hostname(),
-                logs()
-            ),
+            Some(peer) => Err(format!(
+                "{} still lists {hostname}: {peer:#}",
+                observer.hostname()
+            )),
         }
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    })
 }
 
 /// A user logs a node out, an administrator expires another, and both
@@ -3028,9 +2876,9 @@ fn role_autogroups_follow_the_roles_users_hold() {
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     let phone = TailscaleNode::start(&net, "phone").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
-    join(&server, &laptop, &alice);
-    join(&server, &phone, &bob);
-    join(&server, &web, &tagged);
+    server.join(&laptop, &alice);
+    server.join(&phone, &bob);
+    server.join(&web, &tagged);
     let web_ip = web.ipv4().unwrap();
     web.serve_greeting(8080, "open").unwrap();
     let wait = Duration::from_secs(30);
@@ -3270,8 +3118,8 @@ fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
 
     let router = TailscaleNode::start_on_networks(&[&net, &lan], "router").unwrap();
     let client = TailscaleNode::start(&net, "client").unwrap();
-    join(&server, &router, &key);
-    join(&server, &client, &key);
+    server.join(&router, &key);
+    server.join(&client, &key);
     client.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let router_id = node_id(&server, "router");
     let greeting = || client.read_greeting(&host_ip, host.port(), Duration::from_secs(5));
@@ -3282,7 +3130,7 @@ fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
     let advertise = format!("--advertise-routes={subnet}");
     router.set(&[&advertise, "--advertise-exit-node"]).unwrap();
     client.set(&["--accept-routes"]).unwrap();
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         let nodes = server.nodes().unwrap();
         let routes = nodes[0]["advertised_routes"].as_array().unwrap().len();
         (routes == 3)
@@ -3301,9 +3149,7 @@ fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
     // router.
     let node = server.approve_routes(router_id, &[&subnet]).unwrap();
     assert_eq!(node["serving_routes"], serde_json::json!([subnet]));
-    eventually(&server, wait, || {
-        greeting().map(drop).map_err(|e| e.to_string())
-    });
+    server.eventually(wait, || greeting().map(drop).map_err(|e| e.to_string()));
     assert_eq!(greeting().unwrap(), "hello-from-the-lan");
     let peer = client.known_peer("router").unwrap();
     assert_eq!(
@@ -3315,7 +3161,7 @@ fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
 
     // Approval withdrawn: the machine is out of reach again.
     server.approve_routes(router_id, &[]).unwrap();
-    eventually(&server, wait, || match greeting() {
+    server.eventually(wait, || match greeting() {
         Err(_) => Ok(()),
         Ok(text) => Err(format!("still routed: {text}")),
     });
@@ -3328,7 +3174,7 @@ fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
         node["approved_routes"],
         serde_json::json!(["0.0.0.0/0", "::/0"])
     );
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         let peer = client.known_peer("router").unwrap();
         (peer["ExitNodeOption"] == true)
             .then_some(())
@@ -3336,7 +3182,7 @@ fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
     });
     assert!(greeting().is_err());
     // It is also the one the client suggests when asked to choose.
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         let suggested = client.suggested_exit_node().map_err(|e| e.to_string())?;
         suggested
             .starts_with("router.")
@@ -3345,9 +3191,7 @@ fn a_subnet_router_and_exit_node_carry_traffic_once_approved() {
     });
     let exit_node = format!("--exit-node={}", router.ipv4().unwrap());
     client.set(&[&exit_node]).unwrap();
-    eventually(&server, wait, || {
-        greeting().map(drop).map_err(|e| e.to_string())
-    });
+    server.eventually(wait, || greeting().map(drop).map_err(|e| e.to_string()));
     assert_eq!(client.known_peer("router").unwrap()["ExitNode"], true);
 }
 
@@ -3370,14 +3214,14 @@ fn a_subnet_two_routers_share_fails_over_when_one_disconnects() {
     let client = TailscaleNode::start(&net, "client").unwrap();
     let advertise = format!("--advertise-routes={subnet}");
     for router in &routers {
-        join(&server, router, &key);
+        server.join(router, &key);
         router.set(&[&advertise]).unwrap();
     }
-    join(&server, &client, &key);
+    server.join(&client, &key);
     client.set(&["--accept-routes"]).unwrap();
     client.wait_for_peers(2, Duration::from_secs(30)).unwrap();
     let wait = Duration::from_secs(30);
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         let nodes = server.nodes().unwrap();
         let advertising =
             |n: &&serde_json::Value| n["advertised_routes"] == serde_json::json!([subnet]);
@@ -3396,22 +3240,18 @@ fn a_subnet_two_routers_share_fails_over_when_one_disconnects() {
         client.known_peer(hostname).unwrap()["PrimaryRoutes"] == serde_json::json!([subnet])
     };
     let greeting = || client.read_greeting(&host_ip, host.port(), Duration::from_secs(5));
-    eventually(&server, wait, || {
-        greeting().map(drop).map_err(|e| e.to_string())
-    });
+    server.eventually(wait, || greeting().map(drop).map_err(|e| e.to_string()));
     assert!(serving("router-1") && !serving("router-2"));
 
     // It goes away: the other takes the subnet over and traffic flows on.
     let [first, _second] = routers;
     drop(first);
-    eventually(&server, Duration::from_secs(60), || {
+    server.eventually(Duration::from_secs(60), || {
         serving("router-2")
             .then_some(())
             .ok_or("router-2 has not taken over".to_owned())
     });
-    eventually(&server, wait, || {
-        greeting().map(drop).map_err(|e| e.to_string())
-    });
+    server.eventually(wait, || greeting().map(drop).map_err(|e| e.to_string()));
     let listed = server.admin(&["nodes", "list-routes"]).unwrap();
     assert_eq!(
         listed[0]["serving_routes"],
@@ -3451,14 +3291,14 @@ fn a_shared_subnet_moves_off_a_router_that_stays_connected_but_stops_answering()
     let client = TailscaleNode::start(&net, "client").unwrap();
     let advertise = format!("--advertise-routes={subnet}");
     for router in &routers {
-        join(&server, router, &key);
+        server.join(router, &key);
         router.set(&[&advertise]).unwrap();
     }
-    join(&server, &client, &key);
+    server.join(&client, &key);
     client.set(&["--accept-routes"]).unwrap();
     client.wait_for_peers(2, Duration::from_secs(30)).unwrap();
     let wait = Duration::from_secs(30);
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         let nodes = server.nodes().unwrap();
         let advertising =
             |n: &&serde_json::Value| n["advertised_routes"] == serde_json::json!([subnet]);
@@ -3476,9 +3316,7 @@ fn a_shared_subnet_moves_off_a_router_that_stays_connected_but_stops_answering()
     };
     let greeting = || client.read_greeting(&host_ip, host.port(), Duration::from_secs(5));
     let on_server = |hostname: &str| listed(&server, hostname).unwrap();
-    eventually(&server, wait, || {
-        greeting().map(drop).map_err(|e| e.to_string())
-    });
+    server.eventually(wait, || greeting().map(drop).map_err(|e| e.to_string()));
     assert!(serving("router-1") && !serving("router-2"));
 
     // Both routers are probed every two seconds from here on. Were their
@@ -3495,7 +3333,7 @@ fn a_shared_subnet_moves_off_a_router_that_stays_connected_but_stops_answering()
     // the other takes the subnet over and traffic flows on.
     let [first, _second] = &routers;
     first.container().pause().unwrap();
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         serving("router-2")
             .then_some(())
             .ok_or("router-2 has not taken over".to_owned())
@@ -3513,14 +3351,12 @@ fn a_shared_subnet_moves_off_a_router_that_stays_connected_but_stops_answering()
         serde_json::json!([subnet])
     );
     assert!(!serving("router-1"));
-    eventually(&server, wait, || {
-        greeting().map(drop).map_err(|e| e.to_string())
-    });
+    server.eventually(wait, || greeting().map(drop).map_err(|e| e.to_string()));
 
     // It thaws and answers again: it stands by, and the subnet stays
     // with the router that took it over.
     first.container().unpause().unwrap();
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         (on_server("router-1")["unresponsive"] == false)
             .then_some(())
             .ok_or("router-1 still counts as not answering".to_owned())
@@ -3556,7 +3392,7 @@ fn clients_see_a_router_the_same_as_under_headscale() {
         TailscaleNode::start(&net, "client").unwrap(),
     ];
     for node in &ours {
-        join(&server, node, &key);
+        server.join(node, &key);
     }
     for node in &theirs {
         let up = node
@@ -3617,7 +3453,7 @@ fn clients_see_a_router_the_same_as_under_headscale() {
     for approved in steps {
         server.approve_routes(our_router, approved).unwrap();
         headscale.approve_routes(hs_router, approved).unwrap();
-        eventually(&server, Duration::from_secs(30), || {
+        server.eventually(Duration::from_secs(30), || {
             let (ours, theirs) = (seen(&ours), seen(&theirs));
             (ours == theirs).then_some(()).ok_or(format!(
                 "with {approved:?} approved, rustscale's clients see {ours:#} and Headscale's {theirs:#}"
@@ -3742,8 +3578,8 @@ fn clients_use_the_embedded_relay_over_the_servers_own_tls() {
 
     let a = TailscaleNode::start_relay_only_over_tls(&net, "node-a", ca).unwrap();
     let b = TailscaleNode::start_relay_only_over_tls(&net, "node-b", ca).unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
     a.wait_for_peers(1, Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     for node in [&a, &b] {
@@ -3800,7 +3636,7 @@ fn nodes_reach_each_other_through_the_embedded_relay_as_under_headscale() {
         &net,
         EmbeddedRelay::REGION_ID,
         EmbeddedRelay::REGION_CODE,
-        &|node| join(&server, node, &key),
+        &|node| server.join(node, &key),
     );
     assert_eq!(
         ours,
@@ -3862,9 +3698,9 @@ fn the_policy_approves_a_tagged_routers_subnet_without_an_administrator() {
     let router = TailscaleNode::start_on_networks(&[&net, &lan], "router").unwrap();
     let impostor = TailscaleNode::start(&net, "impostor").unwrap();
     let client = TailscaleNode::start(&net, "client").unwrap();
-    join(&server, &router, &tagged);
-    join(&server, &impostor, &plain);
-    join(&server, &client, &plain);
+    server.join(&router, &tagged);
+    server.join(&impostor, &plain);
+    server.join(&client, &plain);
     client.set(&["--accept-routes"]).unwrap();
     client.wait_for_peers(2, Duration::from_secs(30)).unwrap();
     let wait = Duration::from_secs(30);
@@ -3881,7 +3717,7 @@ fn the_policy_approves_a_tagged_routers_subnet_without_an_administrator() {
     for node in [&router, &impostor] {
         node.set(&[&advertise, "--advertise-exit-node"]).unwrap();
     }
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         let advertised = routes("impostor", "advertised_routes");
         (advertised.as_array().unwrap().len() == 3)
             .then_some(())
@@ -3890,9 +3726,7 @@ fn the_policy_approves_a_tagged_routers_subnet_without_an_administrator() {
 
     // The router's subnet is approved by the policy and carries traffic;
     // the untagged node's same offer is not, nor is either exit node.
-    eventually(&server, wait, || {
-        greeting().map(drop).map_err(|e| e.to_string())
-    });
+    server.eventually(wait, || greeting().map(drop).map_err(|e| e.to_string()));
     assert_eq!(
         routes("router", "approved_routes"),
         serde_json::json!([subnet])
@@ -3915,7 +3749,7 @@ fn the_policy_approves_a_tagged_routers_subnet_without_an_administrator() {
             r#"{{"routes": {{"{subnet}": ["tag:router"]}}, "exitNode": ["tag:router"]}}"#
         )))
         .unwrap();
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         let peer = client.known_peer("router").unwrap();
         (peer["ExitNodeOption"] == true)
             .then_some(())
@@ -4160,9 +3994,9 @@ fn a_client_is_told_only_of_the_routes_the_policy_lets_it_use() {
     let router = TailscaleNode::start_on_networks(&[&net, &lan], "router").unwrap();
     let alice = TailscaleNode::start(&net, "alice").unwrap();
     let bob = TailscaleNode::start(&net, "bob").unwrap();
-    join(&server, &router, &tagged);
-    join(&server, &alice, &alices);
-    join(&server, &bob, &bobs);
+    server.join(&router, &tagged);
+    server.join(&alice, &alices);
+    server.join(&bob, &bobs);
     for client in [&alice, &bob] {
         client.set(&["--accept-routes"]).unwrap();
     }
@@ -4172,7 +4006,7 @@ fn a_client_is_told_only_of_the_routes_the_policy_lets_it_use() {
     let wait = Duration::from_secs(30);
 
     // Alice is told of the LAN alone, and reaches a host on it.
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         alice
             .read_greeting(&host_ip, host.port(), Duration::from_secs(5))
             .map(drop)
@@ -4241,9 +4075,9 @@ fn a_grant_sends_its_sources_through_the_routers_it_names() {
     let second = TailscaleNode::start_on_networks(&[&net, &lan], "second").unwrap();
     let alice = TailscaleNode::start(&net, "alice").unwrap();
     let bob = TailscaleNode::start(&net, "bob").unwrap();
-    join(&server, &first, &first_key);
-    join(&server, &alice, &alices);
-    join(&server, &bob, &bobs);
+    server.join(&first, &first_key);
+    server.join(&alice, &alices);
+    server.join(&bob, &bobs);
     for client in [&alice, &bob] {
         client.set(&["--accept-routes"]).unwrap();
     }
@@ -4253,7 +4087,7 @@ fn a_grant_sends_its_sources_through_the_routers_it_names() {
 
     // While only the first router is there, Bob uses it and Alice has
     // no way to the LAN: the first router is not even her peer.
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         bob.read_greeting(&host_ip, host.port(), Duration::from_secs(5))
             .map(drop)
             .map_err(|e| e.to_string())
@@ -4267,9 +4101,9 @@ fn a_grant_sends_its_sources_through_the_routers_it_names() {
 
     // The second router joins and stands by. Alice is sent through it;
     // Bob stays with the first.
-    join(&server, &second, &second_key);
+    server.join(&second, &second_key);
     second.set(&[&advertise]).unwrap();
-    eventually(&server, wait, || {
+    server.eventually(wait, || {
         alice
             .read_greeting(&host_ip, host.port(), Duration::from_secs(5))
             .map(drop)
@@ -4310,11 +4144,11 @@ fn a_node_sends_files_to_its_users_other_nodes_with_taildrop() {
     let c = TailscaleNode::start(&net, "node-c").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
     let web2 = TailscaleNode::start(&net, "web2").unwrap();
-    join(&server, &a, &alice);
-    join(&server, &b, &alice);
-    join(&server, &c, &bob);
-    join(&server, &web, &tagged);
-    join(&server, &web2, &tagged);
+    server.join(&a, &alice);
+    server.join(&b, &alice);
+    server.join(&c, &bob);
+    server.join(&web, &tagged);
+    server.join(&web2, &tagged);
     for node in [&a, &b, &web, &web2] {
         node.wait_for_peers(4, Duration::from_secs(30)).unwrap();
     }
@@ -4366,8 +4200,8 @@ fn with_taildrop_turned_off_no_node_can_send_files() {
 
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
     a.wait_for_peers(1, Duration::from_secs(30)).unwrap();
 
     let refused = a.file_targets().unwrap_err().to_string();
@@ -4772,10 +4606,10 @@ fn an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users() {
     let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
     let router = TailscaleNode::start(&net, "router").unwrap();
     let client = TailscaleNode::start(&net, "client").unwrap();
-    join(&server, &router, &key);
-    join(&server, &client, &key);
+    server.join(&router, &key);
+    server.join(&client, &key);
     router.set(&["--advertise-exit-node"]).unwrap();
-    eventually(&server, Duration::from_secs(30), || {
+    server.eventually(Duration::from_secs(30), || {
         let nodes = server.nodes().unwrap();
         let routes = nodes[0]["advertised_routes"].as_array().unwrap().len();
         (routes == 2)
@@ -4785,7 +4619,7 @@ fn an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users() {
     server
         .approve_routes(node_id(&server, "router"), &["0.0.0.0/0"])
         .unwrap();
-    eventually(&server, Duration::from_secs(30), || {
+    server.eventually(Duration::from_secs(30), || {
         let peer = client.known_peer("router").unwrap();
         (peer["ExitNodeOption"] == true)
             .then_some(())
@@ -5122,18 +4956,13 @@ fn metrics_show_what_official_clients_did() {
         body
     };
     let wait_for_connected = |nodes: f64| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
+        server.eventually(Duration::from_secs(30), || {
             let body = scrape();
             if sample(&body, "rustscale_nodes_connected") == Some(nodes) {
-                return body;
+                return Ok(body);
             }
-            assert!(
-                Instant::now() < deadline,
-                "never saw {nodes} connected nodes:\n{body}"
-            );
-            std::thread::sleep(Duration::from_millis(200));
-        }
+            Err(format!("never saw {nodes} connected nodes:\n{body}"))
+        })
     };
 
     // The port clients use does not serve the metrics.
@@ -5146,8 +4975,8 @@ fn metrics_show_what_official_clients_did() {
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();
     let c = TailscaleNode::start(&net, "node-c").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
     let up = c
         .up(
             &server.login_server(),
@@ -5226,8 +5055,8 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
         .unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     let web = TailscaleNode::start(&net, "web").unwrap();
-    join(&server, &laptop, &alice);
-    join(&server, &web, &tagged);
+    server.join(&laptop, &alice);
+    server.join(&web, &tagged);
     laptop.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let has = |node: &TailscaleNode, attribute: &str| {
         !node.status().unwrap()["Self"]["CapMap"][attribute].is_null()
@@ -5248,16 +5077,16 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
             }"#,
         )
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !(has(&web, "drive:share") && has(&laptop, "drive:access")) {
-        assert!(
-            Instant::now() < deadline,
-            "attributes did not arrive: {:#}\nServer log:\n{}",
-            web.status().unwrap()["Self"],
-            server.logs()
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    server.eventually(Duration::from_secs(30), || {
+        (has(&web, "drive:share") && has(&laptop, "drive:access"))
+            .then_some(())
+            .ok_or_else(|| {
+                format!(
+                    "attributes did not arrive: {:#}",
+                    web.status().unwrap()["Self"]
+                )
+            })
+    });
     // Each client has what the policy aimed at it and no more.
     assert!(!has(&web, "drive:access") && !has(&laptop, "drive:share"));
     assert!(has(&web, "disable-ipv4") && !has(&laptop, "disable-ipv4"));
@@ -5317,7 +5146,7 @@ fn a_new_device_waits_until_an_administrator_approves_it() {
 
     // A device with a pre-approved key joins as usual.
     let member = TailscaleNode::start(&net, "member").unwrap();
-    join(&server, &member, &approving);
+    server.join(&member, &approving);
 
     // One with an ordinary key registers, and then waits: `tailscale up`
     // does not finish, and says where an administrator approves it.
@@ -5400,7 +5229,7 @@ fn a_new_device_waits_until_an_administrator_approves_it() {
     let shown = server.admin_text(&set).unwrap();
     assert!(shown.contains("false"), "{shown}");
     let late = TailscaleNode::start(&net, "late").unwrap();
-    join(&server, &late, &plain);
+    server.join(&late, &plain);
     late.wait_for_peers(2, Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{}", logs(e.to_string())));
     let out = late
@@ -5423,8 +5252,8 @@ fn a_client_asked_to_update_starts_updating_itself() {
     // client is kept from reaching that server and its update fails
     // after it started.
     allows.block_host("pkgs.tailscale.com").unwrap();
-    join(&server, &plain, &key);
-    join(&server, &allows, &key);
+    server.join(&plain, &key);
+    server.join(&allows, &key);
     plain.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let update = |name: &str| {
         let id = node_id(&server, name).to_string();
@@ -5453,24 +5282,19 @@ fn a_client_asked_to_update_starts_updating_itself() {
     // Its owner allows them on the device; the server learns of it from
     // the client and then asks.
     allows.set(&["--auto-update"]).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let started = loop {
-        match update("allows") {
-            Ok(node) => break node,
-            Err(e) if Instant::now() < deadline => {
-                assert!(e.to_string().contains("does not allow"), "{e}");
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Err(e) => panic!("{e}\nServer log:\n{}", server.logs()),
-        }
-    };
+    let started = server.eventually(Duration::from_secs(30), || {
+        update("allows").map_err(|e| {
+            let refused = e.to_string();
+            assert!(refused.contains("does not allow"), "{refused}");
+            refused
+        })
+    });
     assert_eq!(started["hostname"], "allows");
     assert_eq!(started["client_updating"], true);
     // The client ran its own update command, as `tailscale update` does.
-    wait_until(
+    server.wait_until(
         "the client runs its update",
         Duration::from_secs(30),
-        &server,
         || allows.container().logs().contains("tailscale update --yes"),
     );
     assert!(asked(&allows) && !asked(&plain));
@@ -5491,12 +5315,9 @@ fn a_client_asked_to_update_starts_updating_itself() {
 
     // A device that is not connected cannot be asked.
     allows.down().unwrap();
-    wait_until(
-        "the node is offline",
-        Duration::from_secs(30),
-        &server,
-        || listed(&server, "allows").unwrap()["online"] == false,
-    );
+    server.wait_until("the node is offline", Duration::from_secs(30), || {
+        listed(&server, "allows").unwrap()["online"] == false
+    });
     let refused = update("allows").unwrap_err().to_string();
     assert!(refused.contains("is not connected"), "{refused}");
 }
@@ -5552,19 +5373,16 @@ fn a_client_older_than_the_newest_listed_is_shown_as_out_of_date() {
         // A server that looks has the list before any client joins, so
         // what it says of the client below is said knowing the list.
         if looks {
-            wait_until(
-                "the list is asked for",
-                Duration::from_secs(30),
-                &server,
-                || served.load(Ordering::SeqCst) >= 1,
-            );
+            server.wait_until("the list is asked for", Duration::from_secs(30), || {
+                served.load(Ordering::SeqCst) >= 1
+            });
         }
         server.create_user("alice").unwrap();
         let key = server.create_auth_key("alice", &[]).unwrap();
         let node = TailscaleNode::start(&net, "device").unwrap();
-        join(&server, &node, &key);
+        server.join(&node, &key);
         if out_of_date {
-            wait_until("the list is read", Duration::from_secs(30), &server, || {
+            server.wait_until("the list is read", Duration::from_secs(30), || {
                 listed(&server, "device").unwrap()["update_available"] == true
             });
         }
@@ -5650,16 +5468,15 @@ fn clients_use_the_relays_the_policy_sets() {
     // configured one is not announced: the policy's is the one they use.
     let a = TailscaleNode::start_relay_only(&net, "node-a").unwrap();
     let b = TailscaleNode::start_relay_only(&net, "node-b").unwrap();
-    join(&server, &a, &key);
-    join(&server, &b, &key);
+    server.join(&a, &key);
+    server.join(&b, &key);
     a.wait_for_peers(1, Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     let home_relay = |node: &TailscaleNode| node.status().unwrap()["Self"]["Relay"].clone();
     let both_on = |code: &str| {
-        wait_until(
+        server.wait_until(
             &format!("both clients make {code:?} their relay"),
             Duration::from_secs(100),
-            &server,
             || home_relay(&a) == code && home_relay(&b) == code,
         );
     };

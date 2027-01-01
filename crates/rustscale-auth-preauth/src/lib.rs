@@ -143,9 +143,8 @@ mod tests {
     use std::time::Duration;
 
     use rustscale_plugin_api::testing::auth_provider::CredentialIssuer;
-    use rustscale_plugin_api::{
-        Ctx, PolicyEngine, RequestId, Store, StoreOps, TagGiver, TailnetView,
-    };
+    use rustscale_plugin_api::testing::policy_engine::{Differs, Permissive};
+    use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, Store, StoreOps, TagGiver};
     use rustscale_store_memory::MemoryStore;
     use rustscale_types::{AuthKey, MachineKey, NodeKey};
 
@@ -283,19 +282,9 @@ mod tests {
         asked: std::sync::Mutex<Option<(String, usize)>>,
     }
 
-    impl PolicyEngine for TagGate {
-        fn name(&self) -> &'static str {
-            "test-gate"
-        }
-        fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, _: &str) -> PluginResult<()> {
-            Ok(())
-        }
-        fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
-            Ok(())
-        }
+    impl Differs for TagGate {
         fn check_tags(
             &self,
-            _: &Ctx,
             users: &[rustscale_types::User],
             by: TagGiver<'_>,
             tags: &BTreeSet<String>,
@@ -308,13 +297,6 @@ mod tests {
                 _ => Ok(()),
             }
         }
-        fn evaluate(
-            &self,
-            _: &Ctx,
-            view: rustscale_plugin_api::TailnetView<'_>,
-        ) -> PluginResult<Arc<dyn rustscale_plugin_api::TailnetPolicy>> {
-            Ok(Arc::new(rustscale_plugin_api::AllowAll::new(view)))
-        }
     }
 
     #[tokio::test]
@@ -322,7 +304,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let (store, mut auth, user) = setup().await;
-        let gate = Arc::new(TagGate::default());
+        let gate = Arc::new(Permissive(TagGate::default()));
         auth.policy = Some(gate.clone());
         let opts = KeyOptions {
             tags: BTreeSet::from(["tag:ci".to_string()]),
@@ -335,7 +317,7 @@ mod tests {
             .await
             .unwrap();
 
-        gate.closed.store(true, Ordering::SeqCst);
+        gate.0.closed.store(true, Ordering::SeqCst);
         assert_eq!(
             auth.authenticate(&request(Some(&tagged))).await.unwrap(),
             AuthDecision::Denied {
@@ -364,7 +346,7 @@ mod tests {
         ));
 
         // Once the policy accepts the tag again the key works, once.
-        gate.closed.store(false, Ordering::SeqCst);
+        gate.0.closed.store(false, Ordering::SeqCst);
         assert!(matches!(
             auth.authenticate(&request(Some(&tagged))).await.unwrap(),
             AuthDecision::Authorized(_)
@@ -381,7 +363,7 @@ mod tests {
     async fn the_policy_is_asked_about_the_keys_creator_not_its_user() {
         let (store, mut auth, alice) = setup().await;
         let bob = store.create_user("bob").await.unwrap().id;
-        let gate = Arc::new(TagGate::default());
+        let gate = Arc::new(Permissive(TagGate::default()));
         auth.policy = Some(gate.clone());
         let tagged = || KeyOptions {
             tags: BTreeSet::from(["tag:ci".to_string()]),
@@ -404,13 +386,13 @@ mod tests {
         // policy was shown both users to judge that by.
         assert_eq!((grant.user, grant.tags_by), (Some(alice), Actor::User(bob)));
         let asked = |by: TagGiver<'_>| Some((format!("{by:?}"), 2));
-        assert_eq!(*gate.asked.lock().unwrap(), asked(TagGiver::User(bob)));
+        assert_eq!(*gate.0.asked.lock().unwrap(), asked(TagGiver::User(bob)));
 
         let (by_admin, _) = create_key(&*store, Some(alice), Actor::Admin, tagged())
             .await
             .unwrap();
         auth.authenticate(&request(Some(&by_admin))).await.unwrap();
-        assert_eq!(*gate.asked.lock().unwrap(), asked(TagGiver::Admin));
+        assert_eq!(*gate.0.asked.lock().unwrap(), asked(TagGiver::Admin));
     }
 
     #[tokio::test]
