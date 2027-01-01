@@ -32,7 +32,7 @@ def undefined (s : Selector) : Faults :=
 
 def sourceFaults (s : Selector) : Faults :=
   undefined p g zones s ++
-  fault (s = .internet || s = .self) s!"{reprStr s} is no source"
+  fault ([.internet, .self, .selfZone].contains s) s!"{reprStr s} is no source"
 
 /-- To all addresses is written `*` or `autogroup:internet`. -/
 def destinationFaults (s : Selector) : Faults :=
@@ -104,7 +104,7 @@ def sshFaults (r : SshRule) : Faults :=
     fault (r.action = .check && match s with | .tag _ | .tagged => true | _ => false)
       "nobody is behind a tagged device to be checked") ++
   r.destinations.flatMap fun s => undefined p g zones s ++ match s with
-    | .tag _ | .tagged | .zone _ => []
+    | .tag _ | .tagged | .zone _ | .selfZone => []
     | .user n => fault (!isOnly p r n) "a user's devices are opened to someone else"
     | .self => fault (r.sources.any fun | .tag _ | .zone _ => true | _ => false)
         "autogroup:self has a tag or a zone as a source"
@@ -114,7 +114,7 @@ def sshFaults (r : SshRule) : Faults :=
 
 def targetFaults (s : Selector) : Faults :=
   undefined p g zones s ++
-  fault ([.internet, .self, .dangerAll].contains s) s!"{reprStr s} is no target"
+  fault ([.internet, .self, .selfZone, .dangerAll].contains s) s!"{reprStr s} is no target"
 
 /-- Who can own a tag or have routes approved. -/
 def ownerFaults (s : Selector) : Faults :=

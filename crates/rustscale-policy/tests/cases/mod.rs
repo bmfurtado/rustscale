@@ -460,6 +460,7 @@ const NAMES: &[&str] = &[
     "autogroup:tagged",
     "autogroup:admin",
     "autogroup:self",
+    "autogroup:self-zone",
     "autogroup:internet",
     "autogroup:danger-all",
 ];
