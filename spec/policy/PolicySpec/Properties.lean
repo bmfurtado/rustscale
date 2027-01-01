@@ -1,4 +1,7 @@
+import PolicySpec.Capabilities
+import PolicySpec.Given
 import PolicySpec.Routes
+import PolicySpec.Ssh
 
 /-! What holds for every policy, every tailnet and every packet. -/
 
@@ -110,5 +113,108 @@ theorem told_routes_exist (p : Policy) (t : Tailnet) (points : List Addr)
   · simp only [Router.canServe, hs, Bool.true_or]
   · simp only [leadsTo, hs, Bool.false_eq_true, ite_false, Bool.and_eq_true] at h
     simp only [Router.canServe, h.1.1.1, Bool.or_true]
+
+/-! ## Capabilities -/
+
+/-- What `app` gives lets no packet in. -/
+theorem capabilities_let_nothing_in (p : Policy) (t : Tailnet) (d : Device) (k : Packet)
+    (rules : List Rule) :
+    allows (p.withRules (rules.map ({ · with capabilities := [] }))) t d k =
+      allows (p.withRules rules) t d k := by
+  simp only [allows_withRules, List.any_map]
+  rfl
+
+/-- A capability given to `autogroup:self` is only held between devices of
+one user. -/
+theorem self_capabilities_stay_with_one_user (p : Policy) (t : Tailnet) (r : Rule)
+    (src dst : Addr) (hself : r.destination = .self) (h : r.grants p t src dst = true) :
+    ∃ a ∈ t.devices, ∃ b ∈ t.devices, src ∈ a.ips ∧ dst ∈ b.ips ∧
+      a.owner.isSome ∧ b.owner = a.owner := by
+  simp only [Rule.grants, hself, ite_true, Bool.and_eq_true, toSelf, List.any_eq_true,
+    List.contains_iff_mem, beq_iff_eq] at h
+  obtain ⟨a, ha, ⟨⟨hsrc, hown⟩, _⟩, b, hb, hdst, heq⟩ := h
+  exact ⟨a, ha, b, hb, hsrc, hdst, hown, heq⟩
+
+/-- Nobody holds anything a rule does not give. -/
+theorem nothing_held_without_a_rule (p : Policy) (t : Tailnet) (src dst : Addr)
+    (h : ∀ r ∈ p.inForce, r.capabilities = []) : held p t src dst = [] := by
+  simp only [held, List.flatMap_eq_nil_iff]
+  intro r hr
+  simp [h r hr]
+
+/-! ## Attributes, approval and tags -/
+
+/-- Only `exitNode` makes exit nodes, whatever `routes` says. -/
+theorem routes_approve_no_exit_node (p : Policy) (t : Tailnet) (g : Given) (d : Device)
+    (route : Prefix) (hexit : route.isExit = true) (h : g.exitApprovers = []) :
+    approves p t g d route = false := by
+  simp [approves, hexit, h]
+
+/-- Nobody may give a tag the policy does not define, not even whoever
+runs the server. -/
+theorem undefined_tags_are_nobodys (p : Policy) (t : Tailnet) (g : Given) (by_ : Asker)
+    (tag : String) (h : tagDefined g tag = false) : mayGiveTag p t g by_ tag = false := by
+  have h : g.tagOwners.lookup tag = none := by simpa [tagDefined] using h
+  simp [mayGiveTag, h]
+
+/-- Owning a tag gives a user nothing that tag owns: if only tags own it,
+no ordinary user may give it. -/
+theorem owning_a_tag_is_not_being_it (p : Policy) (t : Tailnet) (g : Given) (id : Nat)
+    (tag : String) (owners : List Selector) (ho : g.tagOwners.lookup tag = some owners)
+    (htags : ∀ s ∈ owners, ∃ n, s = .tag n)
+    (hrole : ∀ u ∈ t.users, u.id = id → givesAnyTag u.role = false) :
+    mayGiveTag p t g (.user id) tag = false := by
+  have h : ∀ u, owners.any (isOwner p t u) = false := by
+    intro u
+    simp only [List.any_eq_false]
+    intro s hs
+    obtain ⟨n, rfl⟩ := htags s hs
+    simp [isOwner]
+  simp only [mayGiveTag, ho, h, Bool.or_false, List.any_eq_false, List.mem_filter]
+  intro u hu
+  simp [hrole u hu.1 (by simpa using hu.2)]
+
+/-! ## SSH -/
+
+/-- No rule opens a session, no session. -/
+theorem no_session_without_a_rule (p : Policy) (t : Tailnet) (a b : Device) (login : String) :
+    ssh p t [] a b login = none := by
+  simp [ssh]
+
+/-- A rule that accepts never saves anyone a check another rule asks
+for. -/
+theorem a_check_is_never_skipped (p : Policy) (t : Tailnet) (rules : List SshRule)
+    (a b : Device) (login : String) (r : SshRule) (hr : r ∈ rules) (hc : r.action = .check)
+    (ho : r.opens p t a b login = true) : ssh p t rules a b login = some .check := by
+  have h : (rules.filter (·.opens p t a b login)).any (·.action == .check) = true := by
+    simp only [List.any_eq_true, List.mem_filter]
+    exact ⟨r, ⟨hr, ho⟩, by simp [hc]⟩
+  simp [ssh, h]
+
+/-- A person's device is only ever opened to devices of that person. -/
+theorem a_persons_device_opens_only_to_them (p : Policy) (t : Tailnet) (r : SshRule)
+    (a b : Device) (login : String) (hb : b.tags = [])
+    (h : r.opens p t a b login = true) : a.owner.isSome = true ∧ a.owner = b.owner := by
+  have ht : b.isTagged = false := by simp [Device.isTagged, hb]
+  simp only [SshRule.opens, Bool.and_eq_true, Bool.or_eq_true] at h
+  rcases h.1.2 with h | h
+  · simp only [SshRule.reaches, List.any_eq_true] at h
+    obtain ⟨s, _, hs⟩ := h
+    cases s <;> simp only [SshRule.reaches.sameOwner] at hs <;>
+      grind [Device.isTagged]
+  · simp only [SshRule.reachesBack, ht, Bool.and_eq_true] at h
+    have h2 := h.2
+    simp at h2
+    exact ⟨by rw [h2.2]; exact h2.1, h2.2⟩
+
+/-- Root has to be spelled out, by either of its names: neither
+`autogroup:nonroot` nor an e-mail address leads to it. -/
+theorem root_is_spelled_out (t : Tailnet) (r : SshRule) (a : Device) (login : String)
+    (root : rootNames.contains login = true)
+    (h : r.allowsLogin t a login = true) : r.spells login = true := by
+  have hp : isPlainName login = false := by simp only [isPlainName, root]; simp
+  simp only [SshRule.allowsLogin, SshRule.byLocalpart, hp, root, Bool.false_or, Bool.not_true,
+    Bool.and_false, Bool.or_false, Bool.or_eq_true, Bool.and_eq_true] at h
+  exact h.elim id (·.1)
 
 end PolicySpec

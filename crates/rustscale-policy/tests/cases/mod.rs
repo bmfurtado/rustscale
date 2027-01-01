@@ -10,6 +10,7 @@ use ipnet::IpNet;
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
 use rustscale_policy::{PolicyNode, PolicyUser, Router};
+use rustscale_types::Role;
 use serde_json::{Value, json};
 
 /// Login names of the tailnet's users; their ids count from 1.
@@ -42,10 +43,17 @@ const ROUTES: &[&[&str]] = &[
     &["0.0.0.0/0", "::/0"],
 ];
 
+/// Prefixes the policy says who has routes approved for.
+const APPROVED: &[&str] = &["0.0.0.0/0", "10.33.0.0/16", "10.33.1.0/25", "fd00::/16"];
+
 /// A policy and the tailnet it is for.
 #[derive(Clone)]
 pub struct Case {
     pub policy: Value,
+    /// One for each of [`USERS`].
+    roles: Vec<Role>,
+    /// Which of [`USERS`] exist on this server only.
+    local: Vec<bool>,
     nodes: Vec<Node>,
 }
 
@@ -78,7 +86,7 @@ fn source() -> impl Strategy<Value = String> {
         3 => one_of(TAGS),
         2 => one_of(GROUPS),
         2 => one_of(&["autogroup:member", "autogroup:tagged"]),
-        1 => one_of(&["*", "user:*@example.com"]),
+        1 => one_of(&["*", "user:*@example.com", "autogroup:danger-all"]),
         1 => one_of(ADDRESSES),
         1 => host(),
     ]
@@ -181,19 +189,138 @@ fn grant() -> impl Strategy<Value = Value> {
     })
 }
 
+/// An entry of `ssh`.
+fn ssh() -> impl Strategy<Value = Value> {
+    let accept = (
+        Just("accept"),
+        prop_oneof![
+            3 => (
+                prop::collection::vec(
+                    prop_oneof![
+                        one_of(USERS),
+                        one_of(GROUPS),
+                        one_of(TAGS),
+                        one_of(&["autogroup:member", "autogroup:tagged", "user:*@example.com"]),
+                    ],
+                    1..3,
+                ),
+                prop::collection::vec(one_of(&["tag:a", "tag:b", "autogroup:tagged"]), 1..3),
+            ),
+            1 => to_own(&["autogroup:member", "autogroup:tagged", "group:x"]),
+        ],
+    );
+    let check = (
+        Just("check"),
+        prop_oneof![
+            3 => (
+                people_by_name(),
+                prop::collection::vec(one_of(&["tag:a", "tag:b", "autogroup:tagged"]), 1..3),
+            ),
+            1 => to_own(&["autogroup:member", "group:x"]),
+        ],
+    );
+    let users = prop::collection::vec(
+        one_of(&[
+            "root",
+            "0",
+            "ubuntu",
+            "alice",
+            "autogroup:nonroot",
+            "localpart:*@example.com",
+        ]),
+        1..3,
+    );
+    (prop_oneof![accept, check], users).prop_map(|((action, (src, dst)), users)| {
+        json!({"action": action, "src": src, "dst": dst, "users": users})
+    })
+}
+
+/// People as sources, without `*`.
+fn people_by_name() -> impl Strategy<Value = Vec<String>> {
+    let person = prop_oneof![one_of(USERS), one_of(GROUPS), one_of(&["autogroup:member"])];
+    prop::collection::vec(person, 1..3)
+}
+
+/// An SSH rule to people's own devices, from one of `sources` to
+/// `autogroup:self` or from a user to that user.
+fn to_own(sources: &[&'static str]) -> impl Strategy<Value = (Vec<String>, Vec<String>)> + use<> {
+    let myself = one_of(sources).prop_map(|from| (vec![from], vec!["autogroup:self".to_owned()]));
+    prop_oneof![
+        myself,
+        one_of(USERS).prop_map(|user| (vec![user.clone()], vec![user]))
+    ]
+}
+
+/// Who may be given something for the devices they have.
+fn owners() -> impl Strategy<Value = Vec<String>> {
+    let owner = prop_oneof![
+        one_of(USERS),
+        one_of(GROUPS),
+        one_of(TAGS),
+        one_of(&[
+            "autogroup:member",
+            "autogroup:tagged",
+            "autogroup:admin",
+            "autogroup:it-admin",
+        ]),
+    ];
+    prop::collection::vec(owner, 0..3)
+}
+
+/// What a policy gives besides access.
+#[derive(Debug)]
+struct Given {
+    attributes: Vec<Value>,
+    /// For each of [`APPROVED`].
+    route_approvers: Vec<Vec<String>>,
+    exit_approvers: Vec<String>,
+    /// For each of [`TAGS`].
+    tag_owners: Vec<Vec<String>>,
+}
+
+fn given() -> impl Strategy<Value = Given> {
+    let target = prop_oneof![
+        1 => Just(vec!["*".to_owned()]),
+        3 => owners(),
+        1 => one_of(ADDRESSES).prop_map(|address| vec![address]),
+    ];
+    let attributes = some_of(&["example-one", "example-two"]);
+    let entry =
+        (target, attributes).prop_map(|(target, attr)| json!({"target": target, "attr": attr}));
+    (
+        prop::collection::vec(entry, 0..3),
+        prop::collection::vec(owners(), APPROVED.len()),
+        owners(),
+        prop::collection::vec(owners(), TAGS.len()),
+    )
+        .prop_map(
+            |(attributes, route_approvers, exit_approvers, tag_owners)| Given {
+                attributes,
+                route_approvers,
+                exit_approvers,
+                tag_owners,
+            },
+        )
+}
+
 fn policy() -> impl Strategy<Value = Value> {
     let members = || prop::collection::vec(one_of(USERS), 0..3);
     let rules = (
         prop::option::weighted(0.8, prop::collection::vec(acl(), 0..5)),
         prop::option::weighted(0.5, prop::collection::vec(grant(), 0..4)),
+        prop::collection::vec(ssh(), 0..4),
     );
-    (members(), members(), rules).prop_map(|(x, y, (acls, grants))| {
+    (members(), members(), rules, given()).prop_map(|(x, y, (acls, grants, ssh), given)| {
+        let owners: BTreeMap<_, _> = TAGS.iter().zip(given.tag_owners).collect();
+        let approvers: BTreeMap<_, _> = APPROVED.iter().zip(given.route_approvers).collect();
         let hosts: BTreeMap<_, _> = HOSTS.iter().copied().collect();
-        let owners: BTreeMap<_, _> = TAGS.iter().map(|tag| (*tag, Vec::<&str>::new())).collect();
         let mut policy = json!({
             "groups": {GROUPS[0]: x, GROUPS[1]: y},
             "hosts": hosts,
             "tagOwners": owners,
+            "ssh": ssh,
+            "nodeAttrs": given.attributes,
+            "autoApprovers": {"routes": approvers, "exitNode": given.exit_approvers},
         });
         if let Some(acls) = acls {
             policy["acls"] = acls.into();
@@ -223,20 +350,70 @@ fn node() -> impl Strategy<Value = Node> {
 }
 
 pub fn case() -> impl Strategy<Value = Case> {
-    (policy(), prop::collection::vec(node(), 1..7))
-        .prop_map(|(policy, nodes)| Case { policy, nodes })
+    let roles = prop::collection::vec(select(Role::ALL.to_vec()), USERS.len());
+    let nodes = prop::collection::vec(node(), 1..7);
+    (policy(), roles, nodes).prop_map(|(policy, roles, nodes)| Case {
+        policy,
+        roles,
+        local: vec![false; USERS.len()],
+        nodes,
+    })
+}
+
+/// The same with what Headscale has no like for: users of this server,
+/// and sources and destinations that go by role.
+pub fn case_with_own_users() -> impl Strategy<Value = Case> {
+    let local = prop::collection::vec(prop::bool::weighted(0.3), USERS.len());
+    let role = one_of(&[
+        "autogroup:owner",
+        "autogroup:admin",
+        "autogroup:it-admin",
+        "autogroup:auditor",
+    ]);
+    let domain = one_of(&["user:*@example.com", "user:*@local"]);
+    (case(), local, prop::option::of(role), domain).prop_map(|(case, local, role, domain)| {
+        let sections = case.policy.as_object().unwrap();
+        let policy = sections.iter().map(|(section, value)| {
+            let mut text = value.to_string().replace("user:*@example.com", &domain);
+            if let Some(role) = role.as_ref().filter(|_| section != "groups") {
+                // In the place of one of the users.
+                text = text.replace("carol@example.org", role);
+            }
+            for (email, _) in USERS.iter().zip(&local).filter(|(_, local)| **local) {
+                let name = email.split('@').next().unwrap();
+                text = text.replace(email, &format!("{name}@local"));
+            }
+            (section.clone(), serde_json::from_str(&text).unwrap())
+        });
+        Case {
+            policy: Value::Object(policy.collect()),
+            local,
+            ..case
+        }
+    })
 }
 
 impl Case {
-    pub fn users() -> Vec<PolicyUser> {
+    pub fn users(&self) -> Vec<PolicyUser> {
         let user = |(index, email): (usize, &&str)| PolicyUser {
             id: index as u64 + 1,
             name: email.split('@').next().unwrap().to_owned(),
-            local: false,
-            email: Some((*email).to_owned()),
-            role: rustscale_types::Role::Member,
+            local: self.local[index],
+            email: (!self.local[index]).then(|| (*email).to_owned()),
+            role: self.roles[index],
         };
         USERS.iter().enumerate().map(user).collect()
+    }
+
+    /// Every route a device might advertise.
+    pub fn routes() -> Vec<IpNet> {
+        let routes = ROUTES.iter().copied().flatten();
+        routes.map(|route| route.parse().unwrap()).collect()
+    }
+
+    /// Tags someone may ask for, one of them in no policy.
+    pub fn tags() -> Vec<&'static str> {
+        TAGS.iter().copied().chain(["tag:undefined"]).collect()
     }
 
     pub fn nodes(&self) -> Vec<PolicyNode> {
@@ -279,15 +456,15 @@ impl Case {
     }
 }
 
-/// Short enough to read in a failure: `hosts` and `tagOwners` are always
-/// the same.
+/// Short enough to read in a failure: `hosts` is always the same.
 impl std::fmt::Debug for Case {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (section, value) in self.policy.as_object().into_iter().flatten() {
-            if !["hosts", "tagOwners"].contains(&section.as_str()) {
+            if section != "hosts" {
                 write!(f, "\n  {section}: {value}")?;
             }
         }
+        write!(f, "\n  roles {:?}, local {:?}", self.roles, self.local)?;
         for node in self.nodes() {
             let routes: Vec<String> = node
                 .approved_routes
