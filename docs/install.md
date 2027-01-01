@@ -116,6 +116,27 @@ sudo rustscale policy set --offline --file policy.hujson
 sudo systemctl start rustscale
 ```
 
+With Docker, run the commands in a container of their own, with the same
+volume and config file:
+
+```sh
+docker stop rustscale
+docker run --rm \
+  -v ./config.toml:/etc/rustscale/config.toml:ro \
+  -v rustscale-data:/var/lib/rustscale \
+  ghcr.io/bmfurtado/rustscale:latest policy get --offline > policy.hujson
+# edit policy.hujson
+docker run --rm \
+  -v ./config.toml:/etc/rustscale/config.toml:ro \
+  -v rustscale-data:/var/lib/rustscale \
+  -v ./policy.hujson:/policy.hujson:ro \
+  ghcr.io/bmfurtado/rustscale:latest policy set --offline --file /policy.hujson
+docker start rustscale
+```
+
+Both commands refuse to work while a server runs on the database, in
+whichever container.
+
 ## Debian and Ubuntu package
 
 Each release has a package per architecture, `rustscale_<version>_amd64.deb`

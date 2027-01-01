@@ -9,7 +9,7 @@ use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
 use rustscale_server::admin;
 use rustscale_server::config::Config;
-use rustscale_server::offline::stopped_tailnet;
+use rustscale_server::offline::{DatabaseInUse, stopped_tailnet};
 
 use super::{Output, client};
 
@@ -48,10 +48,8 @@ fn read_policy_file(path: &Path) -> anyhow::Result<String> {
 
 /// The tailnet of the server the config file is for, which has to be
 /// stopped.
-async fn stopped(config: &Path, socket: Option<PathBuf>) -> anyhow::Result<Tailnet> {
-    let config = Config::load(config)?;
-    let socket = socket.unwrap_or_else(|| config.admin_socket.clone());
-    stopped_tailnet(&config, &socket).await
+fn stopped(config: &Path) -> anyhow::Result<(Tailnet, DatabaseInUse)> {
+    stopped_tailnet(&Config::load(config)?)
 }
 
 pub(crate) async fn run(
@@ -63,7 +61,8 @@ pub(crate) async fn run(
     match cmd {
         PolicyCommand::Get { offline } => {
             let current: admin::Policy = if offline {
-                let policy = stopped(config, socket).await?.policy().await?;
+                let (tailnet, _database) = stopped(config)?;
+                let policy = tailnet.policy().await?;
                 admin::Policy { policy }
             } else {
                 client(config, socket)?.get("/v1/policy").await?
@@ -77,7 +76,7 @@ pub(crate) async fn run(
             let text = read_policy_file(&file)?;
             let set = async {
                 if offline {
-                    let tailnet = stopped(config, socket).await?;
+                    let (tailnet, _database) = stopped(config)?;
                     return Ok(tailnet.set_policy(&text).await?);
                 }
                 let policy = admin::Policy { policy: Some(text) };

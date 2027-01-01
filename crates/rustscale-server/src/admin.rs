@@ -1475,7 +1475,7 @@ async fn expire_node(
 
 /// Fail if a server is listening at `path`. A socket whose server is gone
 /// refuses connections.
-pub(crate) async fn ensure_not_in_use(path: &Path) -> anyhow::Result<()> {
+async fn ensure_not_in_use(path: &Path) -> anyhow::Result<()> {
     use std::io::ErrorKind;
     match tokio::net::UnixStream::connect(path).await {
         Ok(_) => anyhow::bail!(

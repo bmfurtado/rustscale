@@ -8,6 +8,7 @@ use axum::serve::ListenerExt;
 use clap::{Parser, Subcommand};
 use rustscale_noise::ControlKey;
 use rustscale_server::config::{Config, Log, LogFormat};
+use rustscale_server::offline::DatabaseInUse;
 use rustscale_server::tcp::keep_alive;
 use rustscale_server::tls::{RELOAD_INTERVAL, TlsListener};
 use rustscale_server::{AppState, VersionInfo, admin};
@@ -162,6 +163,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     };
     let admin_listener = admin::bind(&config.admin_socket, config.admin_socket_permission).await?;
     let _admin_socket = admin::SocketFile::new(&config.admin_socket)?;
+
+    let _database = DatabaseInUse::by_server(&config)?;
 
     let key_path = &config.noise_private_key_path;
     let control_key = ControlKey::load_or_create(key_path)

@@ -126,12 +126,13 @@ fn a_second_signal_stops_the_server_at_once() {
 }
 
 /// Run `rustscale serve` with a config of its own that listens on `port`
-/// and `socket`, and return what it said when it failed to start. It must
-/// not have touched its database.
-fn fails_to_start(port: u16, socket: &Path) -> String {
+/// and `socket`, and return what it said when it failed to start. Its
+/// database is `db`, or a new one, which it must not have made.
+fn fails_to_start(port: u16, socket: &Path, db: Option<&Path>) -> String {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    let (key, db) = (dir.path().join("noise.key"), dir.path().join("db.sqlite"));
+    let (key, new_db) = (dir.path().join("noise.key"), dir.path().join("db.sqlite"));
+    let db = db.unwrap_or(&new_db);
     let text = format!(
         "server_url = \"http://localhost\"\nlisten_addr = \"0.0.0.0:{port}\"\n\
          noise_private_key_path = {key:?}\nadmin_socket = {socket:?}\n{NO_RELAYS}\
@@ -159,7 +160,7 @@ fn fails_to_start(port: u16, socket: &Path) -> String {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(!status.success());
-    assert!(!db.exists() && !key.exists());
+    assert!(!new_db.exists() && !key.exists());
     let mut said = String::new();
     second.stderr.unwrap().read_to_string(&mut said).unwrap();
     said
@@ -171,11 +172,20 @@ fn a_second_server_leaves_the_running_one_alone() {
     server.create_user("alice").unwrap();
 
     // The same port, then another port with the same admin socket.
-    let said = fails_to_start(server.port(), server.admin_socket());
+    let said = fails_to_start(server.port(), server.admin_socket(), None);
     assert!(said.contains("binding 0.0.0.0"), "{said}");
     assert_eq!(server.users().unwrap().len(), 1);
-    let said = fails_to_start(free_port().unwrap(), server.admin_socket());
+    let said = fails_to_start(free_port().unwrap(), server.admin_socket(), None);
     assert!(said.contains("already running"), "{said}");
+    assert_eq!(server.users().unwrap().len(), 1);
+    // Nothing but the database in common, as from another container.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let said = fails_to_start(free_port().unwrap(), &socket, Some(&server.database()));
+    assert!(
+        said.contains("a server is running on the database"),
+        "{said}"
+    );
     assert_eq!(server.users().unwrap().len(), 1);
 
     // The socket a killed server left behind is no obstacle.
@@ -215,9 +225,20 @@ async fn a_policy_that_keeps_the_server_from_starting_is_replaced_offline() {
         offline_policy(server.config_file(), dir.path(), command, text)
     };
 
-    // Not beside a running server, which would not notice.
-    for command in ["get", "set"] {
-        let refused = policy(&server, command, MENDED).unwrap_err();
+    // Not beside a running server, which would not notice, also when its
+    // admin socket is out of sight, as from another container.
+    let elsewhere = dir.path().join("elsewhere.toml");
+    let text = std::fs::read_to_string(server.config_file()).unwrap();
+    let socket = server.admin_socket().to_str().unwrap();
+    assert!(text.contains(socket));
+    std::fs::write(&elsewhere, text.replace(socket, "/nowhere/admin.sock")).unwrap();
+    for (config, command) in [
+        (server.config_file(), "get"),
+        (server.config_file(), "set"),
+        (&elsewhere, "get"),
+        (&elsewhere, "set"),
+    ] {
+        let refused = offline_policy(config, dir.path(), command, MENDED).unwrap_err();
         assert!(
             refused.contains("for a server that is stopped"),
             "{refused}"
