@@ -124,7 +124,7 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   (maintainer, 2027-01-01). It never falls back to the default,
   not even a `deny-all` one: the operator set rules, and starting with
   different ones would hide that they are gone. The way out
-  (proposed, 2027-01-01) is
+  (maintainer, 2027-01-01) is
   `rustscale policy set --offline`, which checks a policy as the running
   server would and stores it in the database of a server that is
   stopped; `policy get --offline` shows the one it refuses. Both refuse

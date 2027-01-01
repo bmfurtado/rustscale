@@ -122,7 +122,7 @@ the server refuses, and would move the database to its own version.
 
 ```sh
 docker stop rustscale
-image=$(docker inspect -f '{{.Config.Image}}' rustscale)
+image=$(docker inspect -f '{{.Image}}' rustscale)
 docker run --rm --volumes-from rustscale "$image" \
   policy get --offline > policy.hujson
 # edit policy.hujson
