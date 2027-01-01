@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -127,7 +128,7 @@ pub struct MapResponse {
     #[serde(rename = "DERPMap", skip_serializing_if = "Option::is_none")]
     pub derp_map: Option<DerpMap>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub peers: Option<Vec<Node>>,
+    pub peers: Option<Vec<Arc<Node>>>,
     /// Ids of peers that are gone. Needed to empty the peer list, because
     /// clients read an empty `Peers` as "unchanged".
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -135,7 +136,7 @@ pub struct MapResponse {
     /// Peers that are new, or changed in more than a patch can say. The
     /// client keeps every other peer as it has it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub peers_changed: Vec<Node>,
+    pub peers_changed: Vec<Arc<Node>>,
     /// Changes to single fields of peers the client already has.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub peers_changed_patch: Vec<PeerChange>,
