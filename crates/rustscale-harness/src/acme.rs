@@ -3,7 +3,6 @@
 //! the zone before it signs.
 
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -12,26 +11,12 @@ use anyhow::{Context, bail};
 use base64::Engine;
 
 use crate::certs::TestCa;
-use crate::docker::{Container, Network, unique_name};
+use crate::docker::{Container, Network, shared_dir, unique_name, write_shared};
+use crate::proxy::nginx_image;
 
 /// Pinned so results don't move under us; bump deliberately.
 const DEFAULT_BIND_IMAGE: &str = "internetsystemsconsortium/bind9:9.20";
 const DEFAULT_PEBBLE_IMAGE: &str = "ghcr.io/letsencrypt/pebble:2.10.3";
-const DEFAULT_NGINX_IMAGE: &str = "nginx:1.29-alpine";
-
-/// A directory containers started as another user can read.
-fn shared_dir() -> anyhow::Result<tempfile::TempDir> {
-    let dir = tempfile::tempdir()?;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
-    Ok(dir)
-}
-
-fn write(dir: &Path, name: &str, text: &str, mode: u32) -> anyhow::Result<PathBuf> {
-    let path = dir.join(name);
-    std::fs::write(&path, text)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
-    Ok(path)
-}
 
 /// A [BIND](https://www.isc.org/bind/) that is the only nameserver of
 /// one zone and changes it for whoever signs an RFC 2136 update with the
@@ -68,7 +53,7 @@ impl UpdatableZone {
 
         let dir = shared_dir()?;
         let name = Self::KEY_NAME;
-        write(
+        write_shared(
             dir.path(),
             "named.conf",
             &format!(
@@ -83,7 +68,7 @@ impl UpdatableZone {
         )?;
         // The zone names its nameserver by the container's own address,
         // which is known only once it runs.
-        write(
+        write_shared(
             dir.path(),
             "start.sh",
             &format!(
@@ -102,7 +87,7 @@ impl UpdatableZone {
         )?;
         // What rustscale is given: the key alone, for its owner alone.
         let key_dir = tempfile::tempdir()?;
-        let key_file = write(key_dir.path(), "tsig.key", &format!("{key}\n"), 0o600)?;
+        let key_file = write_shared(key_dir.path(), "tsig.key", &format!("{key}\n"), 0o600)?;
 
         let mount = format!("{}:/cfg:ro", dir.path().display());
         let container = Container::run(
@@ -230,9 +215,9 @@ impl AcmeServer {
         let ca = TestCa::new()?;
         let cert = ca.issue(&[&name, &pebble])?;
         let dir = shared_dir()?;
-        let ca_file = write(dir.path(), "ca.pem", ca.ca_pem(), 0o644)?;
-        write(dir.path(), "cert.pem", &cert.cert_pem, 0o644)?;
-        write(dir.path(), "key.pem", &cert.key_pem, 0o644)?;
+        let ca_file = write_shared(dir.path(), "ca.pem", ca.ca_pem(), 0o644)?;
+        write_shared(dir.path(), "cert.pem", &cert.cert_pem, 0o644)?;
+        write_shared(dir.path(), "key.pem", &cert.key_pem, 0o644)?;
         let config = serde_json::json!({
             "pebble": {
                 "listenAddress": "0.0.0.0:14000",
@@ -247,7 +232,7 @@ impl AcmeServer {
                 "keyAlgorithm": "ecdsa",
             }
         });
-        write(dir.path(), "pebble.json", &config.to_string(), 0o644)?;
+        write_shared(dir.path(), "pebble.json", &config.to_string(), 0o644)?;
 
         let mount = format!("{}:/cfg:ro", dir.path().display());
         let dns = format!("{nameserver}:53");
@@ -285,7 +270,7 @@ impl AcmeServer {
             "proxy_set_header Host $http_host;\n      proxy_ssl_verify on;\n      \
              proxy_ssl_trusted_certificate /cfg/ca.pem;\n      proxy_ssl_name {pebble};\n"
         );
-        write(
+        write_shared(
             dir.path(),
             "nginx.conf",
             &format!(
@@ -301,8 +286,7 @@ impl AcmeServer {
             ),
             0o644,
         )?;
-        let nginx =
-            std::env::var("RUSTSCALE_NGINX_IMAGE").unwrap_or_else(|_| DEFAULT_NGINX_IMAGE.into());
+        let nginx = nginx_image();
         let front = Container::run(
             name.clone(),
             &[
