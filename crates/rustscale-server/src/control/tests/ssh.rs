@@ -312,6 +312,50 @@ fn root_login(source: u8, destination: u8) -> String {
     format!("/machine/ssh/action/{source}/to/{destination}?ssh_user=root&local_user=root")
 }
 
+/// A check lets in whoever can sign in, so a device must not get one for
+/// a connection its rules do not cover.
+#[tokio::test]
+async fn only_a_connection_the_rules_cover_is_held_for_a_check() {
+    let (server, _laptop, mut devices) = check_rule_setup(1, "12h").await;
+    let web = &mut devices[0];
+    let key = server.auth_key("bob", Default::default()).await;
+    let mut other = server.connect(3).await;
+    other.register(3, "other", Some(&key)).await;
+    server
+        .state
+        .tailnet
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:web": ["alice@"]},
+                "ssh": [{"action": "check", "src": ["alice@"], "dst": ["tag:web"],
+                         "users": ["autogroup:nonroot"]}],
+            }"#,
+        )
+        .await
+        .unwrap();
+    let login = |source: u8, ssh_user: &str, local_user: &str| {
+        format!("/machine/ssh/action/{source}/to/2?ssh_user={ssh_user}&local_user={local_user}")
+    };
+
+    sign_in(&web.get(&login(1, "deploy", "deploy")).await.1);
+    // The longest a login name may be.
+    let longest = "a".repeat(255);
+    sign_in(&web.get(&login(1, &longest, &longest)).await.1);
+
+    let longer = "a".repeat(256);
+    for refused in [
+        // Another user's device.
+        login(3, "deploy", "deploy"),
+        // A login the rule does not allow, or not as that local user.
+        login(1, "root", "root"),
+        login(1, "deploy", "root"),
+        login(1, &longer, &longer),
+    ] {
+        let (_, action) = web.get(&refused).await;
+        assert_eq!(action["reject"], true, "{refused}: {action}");
+    }
+}
+
 #[tokio::test]
 async fn an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_held() {
     let (server, mut laptop, mut devices) = check_rule_setup(1, "12h").await;

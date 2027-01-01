@@ -101,6 +101,43 @@ async fn a_console_sign_in_tells_nodes_only_when_it_changes_something() {
     assert!(changes.has_changed().unwrap());
 }
 
+/// Approves every route an administrator's node advertises.
+#[derive(Debug)]
+struct RoutesOfAdministrators;
+
+impl Differs for RoutesOfAdministrators {
+    fn auto_approved_routes(&self, tailnet: TailnetView<'_>, node: NodeId) -> Vec<IpNet> {
+        let node = tailnet.nodes.iter().find(|n| n.id == node).unwrap();
+        let owner = tailnet.users.iter().find(|user| Some(user.id) == node.user);
+        match owner.is_some_and(|user| user.role == Role::Admin) {
+            true => node.advertised_routes(),
+            false => Vec::new(),
+        }
+    }
+}
+
+/// The policy may approve routes by role, and a console sign-in is one of
+/// the ways a role changes.
+#[tokio::test]
+async fn a_console_sign_in_approves_the_routes_of_the_new_role() {
+    let setup = Setup::new().policy(Arc::new(Permissive(RoutesOfAdministrators)));
+    let net = setup.build();
+    let node = log_in(&net, 1, 1, "sub-1").await;
+    advertise(&net, node.id, &["10.1.0.0/16"]).await;
+    let approved = async || {
+        let node = net.plugins().store.get_node(node.id).await.unwrap();
+        node.unwrap().approved_routes
+    };
+    assert_eq!(approved().await, []);
+
+    let admin = Identity {
+        role: Some(Role::Admin),
+        ..identity("sub-1", "alice")
+    };
+    net.console_sign_in(admin).await.unwrap();
+    assert_eq!(approved().await, nets(&["10.1.0.0/16"]));
+}
+
 /// A console session lasts until it runs out, goes unused for too long,
 /// is closed, or its user loses the role or is removed. The role comes
 /// from the user as they are at each use.

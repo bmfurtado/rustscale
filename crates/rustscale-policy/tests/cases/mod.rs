@@ -42,6 +42,8 @@ const ROUTES: &[&[&str]] = &[
     &["10.33.0.0/16"],
     &["10.33.1.0/24"],
     &["fd00:33::/64"],
+    // The address of the first device, whose traffic it then carries.
+    &["100.64.0.1/32"],
     &["0.0.0.0/0", "::/0"],
 ];
 

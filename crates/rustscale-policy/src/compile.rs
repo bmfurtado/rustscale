@@ -2259,6 +2259,26 @@ mod tests {
         assert_eq!(peers(&evaluation, 3), [1, 2]);
     }
 
+    #[test]
+    fn routers_of_one_device_are_no_peers_by_its_users_own_rule() {
+        let users = [user(1, "alice")];
+        let nodes = [
+            node(1, 1, &[], &[]),
+            node(2, 1, &["tag:web"], &["100.64.0.1/32"]),
+            node(3, 1, &["tag:exit"], &["100.64.0.1/32"]),
+        ];
+        let evaluation = evaluate(
+            r#"{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"]}"#,
+            &users,
+            &nodes,
+        );
+        // Each carries alice's traffic to her device and back, and
+        // neither is hers.
+        assert_eq!(peers(&evaluation, 1), [2, 3]);
+        assert_eq!(peers(&evaluation, 2), [1]);
+        assert_eq!(peers(&evaluation, 3), [1]);
+    }
+
     fn evaluate_grants(grants: &str, users: &[PolicyUser], nodes: &[PolicyNode]) -> Evaluation {
         let policy = Policy::parse(&format!(
             r#"{{"tagOwners": {{"tag:router": [], "tag:web": []}}, "grants": [{grants}]}}"#

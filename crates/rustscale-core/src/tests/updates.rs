@@ -345,3 +345,38 @@ async fn a_newer_client_is_known_only_for_devices_the_list_covers() {
     assert!(net.update_available(&synology));
     assert!(!net.update_available(&old_linux));
 }
+
+/// Each kind of package has a newest version of its own.
+#[tokio::test]
+async fn a_node_is_compared_with_the_client_for_its_kind_of_device() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let newest = NewestClients {
+        tarballs: "1.1".into(),
+        msis: "1.2".into(),
+        mac_zips: "1.3".into(),
+        spks: "1.4".into(),
+        gafs: "1.5".into(),
+    };
+    for (os, distro, version) in [
+        ("linux", "debian", Some(1)),
+        ("linux", "synology", Some(4)),
+        ("linux", "gokrazy", Some(5)),
+        ("windows", "", Some(2)),
+        ("macOS", "", Some(3)),
+        ("iOS", "", None),
+    ] {
+        let mut newer = Vec::new();
+        for running in 0..6 {
+            let hostinfo = serde_json::json!({
+                "OS": os, "Distro": distro, "IPNVersion": format!("1.{running}"),
+            });
+            let mut node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+            node.hostinfo = Some(hostinfo);
+            if newest.newer_than(&node) {
+                newer.push(running);
+            }
+        }
+        let older: Vec<i32> = (0..version.unwrap_or(0)).collect();
+        assert_eq!(newer, older, "{os} {distro}");
+    }
+}
