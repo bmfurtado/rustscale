@@ -201,3 +201,6 @@ Integration tests are `#[ignore]`d so `cargo test` stays fast and
 Docker-free; CI runs them with `--ignored`. Where Docker is not
 reachable they are skipped with a message, which cargo reports as passed;
 CI sets `RUSTSCALE_REQUIRE_DOCKER`, which makes that a failure.
+
+On a pull request, CI checks the last commit pushed: a push cancels the
+jobs of the commit before it, whose `CI passed` then fails.
