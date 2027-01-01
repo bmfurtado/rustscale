@@ -216,7 +216,8 @@ impl PolicyEngine for AclPolicyEngine {
                     .map_err(failed)
             }
             // Away from a server the tests run in a tailnet made up from
-            // the policy itself.
+            // the policy itself, unless that cannot answer them.
+            None if policy.tests_depend_on_zones() => Ok(()),
             None => {
                 let (users, nodes) = policy.stand_in_tailnet();
                 policy
@@ -919,9 +920,42 @@ mod tests {
             attributes.is_some_and(|all| all.contains("example-attr"))
         };
         assert_eq!([1, 2, 3, 4].map(has), [false, true, false, true]);
-        // Without a server, in a tailnet made up for them.
-        let text = format!("{{{tested}}}");
-        engine.check(&ctx(), None, &text).unwrap();
+    }
+
+    #[test]
+    fn tests_about_dns_zones_are_left_to_the_server() {
+        let engine = AclPolicyEngine::new();
+        let zones = BTreeSet::from(["lisbon".to_owned()]);
+        let users = [User::local(UserId(1), "alice")];
+        let check = |tags: &[&str], rules: &str| {
+            let device = Node {
+                zone: Some("lisbon".into()),
+                ..node(1, 1, tags)
+            };
+            let view = TailnetView {
+                users: &users,
+                nodes: &[device, node(2, 2, &["tag:web"])],
+                zones: &zones,
+            };
+            let text = format!(r#"{{"tagOwners": {{"tag:web": [], "tag:nas": []}}, {rules}}}"#);
+            [None, Some(view)].map(|view| engine.check(&ctx(), view, &text).is_ok())
+        };
+        // Whose devices are in the zone decides each of these.
+        let people = r#""acls": [{"action": "accept", "src": ["autogroup:member"],
+            "dst": ["tag:web:22"]}], "tests": [{"src": "zone:lisbon", "accept": ["tag:web:22"]}]"#;
+        assert_eq!(check(&[], people), [true, true]);
+        assert_eq!(check(&["tag:nas"], people), [true, false]);
+        let alice = r#""acls": [{"action": "accept", "src": ["zone:lisbon"],
+            "dst": ["tag:web:22"]}], "tests": [{"src": "alice@", "accept": ["tag:web:22"]}]"#;
+        assert_eq!(check(&[], alice), [true, true]);
+        let ssh = r#""ssh": [{"action": "accept", "src": ["zone:lisbon"], "dst": ["tag:web"],
+            "users": ["root"]}], "sshTests": [{"src": "alice@", "dst": ["tag:web"], "accept": ["root"]}]"#;
+        assert_eq!(check(&[], ssh), [true, true]);
+
+        // Attributes give no access, so the tests still run.
+        let wrong = r#""nodeAttrs": [{"target": ["zone:lisbon"], "attr": ["example-attr"]}],
+            "acls": [], "tests": [{"src": "alice@", "accept": ["tag:web:22"]}]"#;
+        assert_eq!(check(&[], wrong), [false, false]);
     }
 
     #[test]
@@ -1374,6 +1408,7 @@ mod tests {
                 TailnetView {
                     users: &users,
                     nodes: &nodes,
+                    zones: &BTreeSet::new(),
                 },
             )
             .unwrap();

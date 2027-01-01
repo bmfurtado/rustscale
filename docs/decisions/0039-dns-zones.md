@@ -75,6 +75,10 @@ policy that uses it is not portable to Tailscale.
 A zone that is not defined is refused, like a tag without an owner. With
 `autogroup:self` a zone is refused as a source: that is about people.
 
+Only the server knows which devices are in a zone. So `policy check`, which
+needs no server, does not run the tests of a policy whose rules or tests
+name one, and says so; `policy set` runs them.
+
 In `ssh` and `sshTests` a zone is held to what Tailscale's SSH rules hold
 everyone to:
 

@@ -111,8 +111,8 @@ fn host_and_port(dst: &str) -> Result<(&str, u16), String> {
             (host, port, false)
         }
     };
-    // Tags, groups and zones carry a colon of their own; nothing else may, which
-    // also keeps autogroups out: none of them names one host.
+    // Tags, groups and zones carry a colon of their own; nothing else may,
+    // which also keeps autogroups out: none of them names one host.
     let prefixed = ["tag:", "group:", "user:", "zone:"]
         .iter()
         .any(|prefix| host.starts_with(prefix));
@@ -324,8 +324,7 @@ impl Policy {
 impl Policy {
     /// A tailnet made up from the policy alone, to run its tests in when
     /// the real one is out of reach: every user the policy names, with one
-    /// device each, and one device for every tag and for every DNS zone it
-    /// names. Their addresses are in
+    /// device each, and one device for every tag. Their addresses are in
     /// no range the policy writes out, unless that range takes in the
     /// whole tailnet or the policy leaves too few others.
     ///
@@ -413,19 +412,18 @@ impl Policy {
                 approved_routes: Vec::new(),
             });
         }
-        for zone in self.zones() {
-            nodes.push(PolicyNode {
-                id: nodes.len() as u64 + 1,
-                user: None,
-                // A tag no policy can name. SSH rules open only the
-                // tagged devices of a zone to everyone they let in.
-                tags: BTreeSet::from(["tag:".to_owned()]),
-                zone: Some(zone),
-                ips: addresses(),
-                approved_routes: Vec::new(),
-            });
-        }
         (users, nodes)
+    }
+
+    /// Whether the outcome of the policy's tests depends on which devices
+    /// are in which DNS zone, because a rule or a test names one. The
+    /// policy does not tell, so no made-up tailnet can answer for the real
+    /// one: [`AclPolicyEngine`](crate::AclPolicyEngine) then leaves the
+    /// tests to the server.
+    pub fn tests_depend_on_zones(&self) -> bool {
+        let mut named = false;
+        self.each_alias(&mut |alias| named |= matches!(alias, Alias::Zone(_)));
+        named && !(self.tests.is_empty() && self.ssh_tests.is_empty())
     }
 
     /// The DNS zones the policy names, in its rules, attributes and tests.
