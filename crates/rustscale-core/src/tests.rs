@@ -424,6 +424,7 @@ async fn tailnet_with_single_use_key(store: Arc<dyn Store>, user: Option<UserId>
             expires_at: None,
             preapproved: false,
             description: String::new(),
+            zone: None,
         })
         .await
         .unwrap();

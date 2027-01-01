@@ -55,6 +55,10 @@ pub(crate) struct CreateKey {
     /// makes new devices wait.
     #[arg(long)]
     preapproved: bool,
+    /// Place a device that joins with this key in this DNS zone (one of
+    /// `zones list`).
+    #[arg(long)]
+    zone: Option<String>,
 }
 
 pub(crate) async fn run(
@@ -80,6 +84,7 @@ pub(crate) async fn run(
                 expires_in_secs,
                 created_by: args.created_by,
                 preapproved: args.preapproved,
+                zone: args.zone,
             };
             let key: admin::PreAuthKey = client.post("/v1/preauthkeys", &req).await?;
             output.show(key, |key| {
@@ -115,6 +120,7 @@ pub(crate) async fn run(
                             yes_no(k.preapproved),
                             k.expires_at.unwrap_or_else(|| "never".into()),
                             k.tags.join(","),
+                            k.zone.unwrap_or_else(|| "-".into()),
                         ]
                     })
                     .collect();
@@ -131,6 +137,7 @@ pub(crate) async fn run(
                         "PREAPPROVED",
                         "EXPIRES",
                         "TAGS",
+                        "ZONE",
                     ],
                     &rows,
                 );

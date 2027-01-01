@@ -30,6 +30,10 @@ struct Create {
     /// `null` is how Tailscale's Go library sends no tags.
     #[serde(deserialize_with = "list_or_null")]
     tags: Vec<String>,
+    /// Ours, not Tailscale's: the DNS zone the key's devices are placed
+    /// in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zone: Option<String>,
 }
 
 fn list_or_null<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
@@ -120,6 +124,7 @@ fn view(key: AuthKey, text: Option<String>, now: SystemTime) -> Key {
                     ephemeral: key.ephemeral,
                     preauthorized: key.preapproved,
                     tags: key.tags.into_iter().collect(),
+                    zone: key.zone,
                 },
             },
         }),
@@ -201,6 +206,11 @@ pub(super) async fn create(
         }
     };
     let create = request.capabilities.devices.create;
+    // To place a device takes the same right whether it is there already
+    // or joins with the key.
+    if create.zone.is_some() {
+        allow(&caller, Action::WriteDns)?;
+    }
     let tags: BTreeSet<String> = create.tags.into_iter().collect();
     let (user, held) = match &caller {
         Caller::OAuthClient { tags: held, .. } => {
@@ -225,6 +235,7 @@ pub(super) async fn create(
         // Whoever may create keys may create pre-approved ones, as on
         // Tailscale: no right over devices is asked for (decision 0019).
         preapproved: create.preauthorized,
+        zone: create.zone,
     };
     let by = caller.actor();
     let (text, key) = rustscale_auth_preauth::make_key(user, by, opts, request.description, now)?;

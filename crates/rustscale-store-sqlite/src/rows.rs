@@ -184,6 +184,7 @@ pub(crate) fn auth_key_columns(key: &AuthKey) -> PluginResult<Columns> {
         ("expires_at", optional_time(key.expires_at)?),
         ("preapproved", key.preapproved.into()),
         ("description", key.description.clone().into()),
+        ("zone", key.zone.clone().unwrap_or_default().into()),
     ])
 }
 
@@ -209,6 +210,7 @@ fn auth_key(row: &Record<'_>) -> PluginResult<AuthKey> {
         expires_at: get_optional_time(row, "expires_at")?,
         preapproved: get(row, "preapproved")?,
         description: get(row, "description")?,
+        zone: Some(get::<String>(row, "zone")?).filter(|zone| !zone.is_empty()),
     })
 }
 

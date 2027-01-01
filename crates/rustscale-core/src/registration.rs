@@ -11,8 +11,10 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::{Actor, MachineKey, Node, NodeKey, User, UserId};
 
+use crate::nodes::refuse_taken_name;
 use crate::pending::Wait;
 use crate::users::{keeps_email, user_of};
+use crate::zones::check_placing;
 use crate::{
     CoreConfig, CoreError, CoreResult, PendingRegistration, Tailnet, dns, invalid_reason,
     key_expired, pending, within,
@@ -291,6 +293,11 @@ impl Tailnet {
             Err(PluginError::Invalid(reason)) => return refused(reason),
             Err(e) => return Err(e.into()),
         }
+        match check_placing(state, grant.tags_by, grant.zone.as_deref()).await {
+            Ok(()) => {}
+            Err(CoreError::Plugin(PluginError::Invalid(reason))) => return refused(reason),
+            Err(e) => return Err(e),
+        }
         // A credential says which tags its nodes get. A client that
         // asks for some of those same tags beside it asks for nothing
         // new, and gets what the credential gives. One that asks for
@@ -339,7 +346,8 @@ impl Tailnet {
             Err(
                 e @ (CoreError::NodeKeyInUse
                 | CoreError::AmbiguousMachine
-                | CoreError::MachineTaggedByAnother),
+                | CoreError::MachineTaggedByAnother
+                | CoreError::NameTakenInZone { .. }),
             ) => {
                 return refused(e.to_string());
             }
@@ -654,10 +662,26 @@ impl Tailnet {
         let taken = store.list_nodes().await?;
         let node = match existing {
             Some(mut node) => {
-                let zone = node.zone.as_deref();
-                let reserved = self.reserved_names(store, zone).await?;
-                node.given_name =
-                    dns::given_name_for(&hostname, zone, Some(&node), &taken, &reserved);
+                // Placed by the grant, like a node that an administrator
+                // moves; otherwise it stays where it is.
+                let moves = grant.zone.is_some() && grant.zone != node.zone;
+                let zone = if moves { grant.zone } else { node.zone.take() };
+                let reserved = self.reserved_names(store, zone.as_deref()).await?;
+                if moves && node.name_chosen {
+                    refuse_taken_name(&node.given_name, zone.as_deref(), &taken, &reserved)
+                        .map_err(|e| CoreError::NameTakenInZone {
+                            zone: zone.clone().unwrap_or_default(),
+                            reason: match e {
+                                PluginError::Conflict(reason) => reason,
+                                e => e.to_string(),
+                            },
+                        })?;
+                } else {
+                    let own = (!moves).then_some(&node);
+                    node.given_name =
+                        dns::given_name_for(&hostname, zone.as_deref(), own, &taken, &reserved);
+                }
+                node.zone = zone;
                 // Routes were approved for the node as it was: under
                 // another user or other tags it starts with none.
                 if node.user != grant.user || node.tags != grant.tags {
@@ -690,11 +714,12 @@ impl Tailnet {
                         user: grant.user,
                         given_name: dns::given_name_for(
                             &hostname,
-                            None,
+                            grant.zone.as_deref(),
                             None,
                             &taken,
-                            &self.reserved_names(store, None).await?,
+                            &self.reserved_names(store, grant.zone.as_deref()).await?,
                         ),
+                        zone: grant.zone,
                         hostname,
                         machine_key,
                         node_key,

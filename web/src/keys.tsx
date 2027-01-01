@@ -7,6 +7,7 @@ import { Dialog } from "./dialog";
 import { useLoaded, useServer } from "./server";
 import { parseTags } from "./tags";
 import { USERS_PATH, type User } from "./users";
+import { ZoneField, useZones } from "./zones";
 
 const PATH = "/api/v2/tailnet/-/keys";
 const DAY = 24 * 60 * 60;
@@ -23,7 +24,13 @@ interface Key {
   userId?: string;
   capabilities?: {
     devices: {
-      create: { reusable: boolean; ephemeral: boolean; preauthorized: boolean; tags: string[] };
+      create: {
+        reusable: boolean;
+        ephemeral: boolean;
+        preauthorized: boolean;
+        tags: string[];
+        zone?: string;
+      };
     };
   };
 }
@@ -233,6 +240,7 @@ function KeyBadges({ item }: { item: Key }) {
     create?.ephemeral && "Ephemeral",
     create?.preauthorized && "Pre-approved",
     ...(create?.tags ?? []),
+    create?.zone && `DNS zone ${create.zone}`,
   ].filter((text) => typeof text === "string");
   return (
     <>
@@ -252,7 +260,9 @@ interface CreateProps {
 }
 
 function CreateAuthKey({ onDone, onClose }: CreateProps) {
-  const { post } = useServer();
+  const { may, post } = useServer();
+  const zones = useZones();
+  const [zone, setZone] = useState<string | null>(null);
   const [description, setDescription] = useState("");
   const [days, setDays] = useState("90");
   const [tags, setTags] = useState("");
@@ -264,7 +274,7 @@ function CreateAuthKey({ onDone, onClose }: CreateProps) {
       title="Create an auth key"
       action="Create key"
       onConfirm={async () => {
-        const create = { reusable, ephemeral, preauthorized, tags: parseTags(tags) };
+        const create = { reusable, ephemeral, preauthorized, tags: parseTags(tags), zone };
         const answer = (await post(PATH, {
           description,
           expirySeconds: Number(days) * DAY,
@@ -282,6 +292,9 @@ function CreateAuthKey({ onDone, onClose }: CreateProps) {
         placeholder="tag:server"
         onChange={setTags}
       />
+      {may("write-dns") && zones.length > 0 && (
+        <ZoneField zones={zones} value={zone} none="Not set by the key" onChange={setZone} />
+      )}
       <Check checked={reusable} onChange={setReusable}>
         Reusable: more than one machine can join with it
       </Check>

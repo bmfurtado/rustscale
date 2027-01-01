@@ -35,6 +35,9 @@ pub(super) struct Device {
     user: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+    /// Ours, not Tailscale's: the DNS zone the device is in, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zone: Option<String>,
     key_expiry_disabled: bool,
     blocks_incoming_connections: bool,
     client_version: String,
@@ -124,6 +127,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         advertised_routes: all.then(|| route_strings(&advertised)),
         enabled_routes: all.then(|| route_strings(&node.approved_routes)),
         tags: node.tags.into_iter().collect(),
+        zone: node.zone,
     }
 }
 
@@ -391,6 +395,37 @@ pub(super) async fn set_tags(
         .await?;
     match tagged {
         Some(_) => Ok(()),
+        None => Err(ApiError::not_found("device")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SetZone {
+    /// `null` takes the device out of its zone. A body without the field
+    /// is refused, so that a misspelt one does not.
+    #[serde(deserialize_with = "Option::deserialize")]
+    zone: Option<String>,
+}
+
+/// `POST /api/v2/device/{id}/zone`: place the device in a DNS zone, or
+/// in none. Ours, not Tailscale's.
+pub(super) async fn set_zone(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<SetZone>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteDns)?;
+    let id = device_id(&id)?;
+    match state
+        .tailnet
+        .set_node_zone(id, request.zone.as_deref())
+        .await?
+    {
+        Some(node) => {
+            tracing::info!(node = id.0, zone = ?node.zone, by = ?caller.actor(), "device placed through the API");
+            Ok(())
+        }
         None => Err(ApiError::not_found("device")),
     }
 }

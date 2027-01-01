@@ -22,6 +22,7 @@ fn key(created_by: Actor, user: Option<UserId>, tags: &[&str]) -> NewAuthKey {
         expires_at: None,
         preapproved: true,
         description: String::new(),
+        zone: None,
     }
 }
 

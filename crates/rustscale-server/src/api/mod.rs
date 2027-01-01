@@ -172,6 +172,22 @@ fn endpoints() -> Vec<Endpoint> {
             "/api/v2/tailnet/{tailnet}/dns/configuration",
             dns::set_configuration,
         ),
+        endpoint(
+            Method::GET,
+            "/api/v2/tailnet/{tailnet}/dns/zones",
+            dns::zones,
+        ),
+        endpoint(
+            Method::POST,
+            "/api/v2/tailnet/{tailnet}/dns/zones",
+            dns::create_zone,
+        ),
+        endpoint(
+            Method::DELETE,
+            "/api/v2/tailnet/{tailnet}/dns/zones/{name}",
+            dns::delete_zone,
+        ),
+        endpoint(Method::POST, "/api/v2/device/{id}/zone", devices::set_zone),
         endpoint(Method::GET, "/api/v2/tailnet/{tailnet}/acl", policy::get),
         endpoint(Method::POST, "/api/v2/tailnet/{tailnet}/acl", policy::set),
         endpoint(

@@ -9,6 +9,8 @@ export interface Device {
   hostname: string;
   user: string;
   tags?: string[];
+  /** The DNS zone the device is in, if any. */
+  zone?: string;
   authorized: boolean;
   keyExpiryDisabled: boolean;
   /** In RFC 3339. Means nothing where key expiry is disabled. */
@@ -26,9 +28,14 @@ export interface Device {
   enabledRoutes?: string[];
 }
 
-/** The name alone, without the tailnet's domain. */
-export function shortName(device: Device): string {
+/** The name alone, without any domain. */
+export function label(device: Device): string {
   return device.name.split(".", 1)[0] || device.name;
+}
+
+/** The name without the tailnet's domain: `nas`, or `nas.lisbon` in a zone. */
+export function shortName(device: Device): string {
+  return device.zone ? `${label(device)}.${device.zone}` : label(device);
 }
 
 export function keyExpired(device: Device): boolean {

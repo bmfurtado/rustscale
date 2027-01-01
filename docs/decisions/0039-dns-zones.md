@@ -29,7 +29,19 @@ that split: the zone is kept with the device, and the policy may read it.
 6. No device directly under the base domain is named like a zone, and a
    zone is not created under the name of such a device.
 7. A zone with devices in it cannot be deleted.
-8. MagicDNS answers for zones as it does for the base domain, so a zone
+8. A pre-auth key can have a zone, and places the devices that log in
+   with it there. That goes for a device the tailnet already has too, as
+   with the key's tags. A key without a zone moves nothing. A login is
+   refused if the key's zone has another device of the name an
+   administrator chose for this one.
+9. Whoever may change the DNS settings defines zones and places devices:
+   Owners, Admins, Network admins, and OAuth clients with the scope `dns`.
+   An IT admin makes keys, but none with a zone. A zone is meant to become
+   something the policy can name, so placing a device can widen what it
+   reaches. Like a key's tags its zone is therefore asked of the key's
+   creator again at each use: a creator who lost the role places nothing.
+10. A zone is not deleted while a key that still works names it.
+11. MagicDNS answers for zones as it does for the base domain, so a zone
    cannot be given nameservers.
 
 ## How clients are told
@@ -44,6 +56,20 @@ device they are sent to:
   over lookups only for the domain its own name is in. Without the extra
   route, one in a zone asks a nameserver for names elsewhere in the
   tailnet that nobody has.
+
+## In the API and the console
+
+Tailscale's API has no zones, so these are additions. A tailnet without
+zones gets the same answers as before.
+
+- `GET` and `POST /api/v2/tailnet/{tailnet}/dns/zones`, and `DELETE` with
+  the zone's name at the end.
+- `POST /api/v2/device/{id}/zone` with `{"zone": "lisbon"}`, or `null` for
+  none. A device in a zone has the field `zone`.
+- `capabilities.devices.create.zone` of a key.
+
+The console manages zones on its DNS page and places a machine on the
+machine's own page.
 
 ## What follows
 

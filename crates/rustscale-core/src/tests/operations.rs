@@ -182,6 +182,7 @@ async fn tailnet_with_a_stuck_provider(store: Arc<dyn Store>, timeout: Duration)
             expires_at: None,
             preapproved: false,
             description: String::new(),
+            zone: None,
         })
         .await
         .unwrap();

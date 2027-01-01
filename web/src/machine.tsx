@@ -6,6 +6,7 @@ import {
   type Device,
   type RouteChoice,
   keyExpired,
+  label,
   routeChoices,
   shortName,
 } from "./device";
@@ -14,10 +15,12 @@ import { Badges, Connection } from "./machines";
 import { Link, navigate } from "./router";
 import { useLoaded, useServer } from "./server";
 import { parseTags } from "./tags";
+import { ZoneField, useZones } from "./zones";
 
 type Asking =
   | "rename"
   | "tags"
+  | "zone"
   | "routes"
   | "approve"
   | "revoke"
@@ -65,6 +68,8 @@ function Machine({ device, reload }: MachineProps) {
   const [asking, setAsking] = useState<Asking | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const manages = may("write-devices");
+  const zones = useZones();
+  const places = may("write-dns") && zones.length > 0;
   const routes = routeChoices(device);
 
   const ask = (what: Asking, text: string, danger = false) => (
@@ -104,6 +109,7 @@ function Machine({ device, reload }: MachineProps) {
         <h2>Details</h2>
         <dl className="facts">
           <Fact name="Full name">{device.name}</Fact>
+          {(device.zone || zones.length > 0) && <Fact name="DNS zone">{device.zone ?? "None"}</Fact>}
           <Fact name="Host name">{device.hostname}</Fact>
           <Fact name="User">{device.tags?.length ? "None: the machine is tagged" : device.user}</Fact>
           <Fact name="Tags">{device.tags?.join(", ") || "None"}</Fact>
@@ -125,12 +131,14 @@ function Machine({ device, reload }: MachineProps) {
             {device.blocksIncomingConnections ? "Blocked by the machine" : "As the policy allows"}
           </Fact>
         </dl>
-        {manages && (
+        {(manages || places) && (
           <div className="buttons start">
-            {ask("rename", "Rename")}
-            {ask("tags", "Edit tags")}
-            {ask("key-expiry", device.keyExpiryDisabled ? "Enable key expiry" : "Disable key expiry")}
-            {device.connectedToControl && ask("update", "Update client")}
+            {manages && ask("rename", "Rename")}
+            {manages && ask("tags", "Edit tags")}
+            {places && ask("zone", "Change DNS zone")}
+            {manages &&
+              ask("key-expiry", device.keyExpiryDisabled ? "Enable key expiry" : "Disable key expiry")}
+            {manages && device.connectedToControl && ask("update", "Update client")}
           </div>
         )}
       </section>
@@ -175,6 +183,7 @@ function Machine({ device, reload }: MachineProps) {
         <Ask
           what={asking}
           device={device}
+          zones={zones}
           onDone={async (text) => {
             await reload();
             setNotice(text);
@@ -202,12 +211,13 @@ function Time({ at }: { at: string }) {
 interface AskProps {
   what: Asking;
   device: Device;
+  zones: string[];
   /** Shows the machine as it is now, and says what was done. */
   onDone: (notice: string) => Promise<void>;
   onClose: () => void;
 }
 
-function Ask({ what, device, onDone, onClose }: AskProps) {
+function Ask({ what, device, zones, onDone, onClose }: AskProps) {
   const { post, remove } = useServer();
   const path = `/api/v2/device/${device.id}`;
   const name = shortName(device);
@@ -221,6 +231,8 @@ function Ask({ what, device, onDone, onClose }: AskProps) {
       return <Rename device={device} path={path} onDone={onDone} onClose={onClose} />;
     case "tags":
       return <EditTags device={device} path={path} onDone={onDone} onClose={onClose} />;
+    case "zone":
+      return <Place zones={zones} device={device} path={path} onDone={onDone} onClose={onClose} />;
     case "routes":
       return <EditRoutes device={device} path={path} onDone={onDone} onClose={onClose} />;
     case "approve":
@@ -328,7 +340,7 @@ interface EditProps {
 
 function Rename({ device, path, onDone, onClose }: EditProps) {
   const { post } = useServer();
-  const [name, setName] = useState(shortName(device));
+  const [name, setName] = useState(label(device));
   return (
     <Dialog
       title={`Rename ${shortName(device)}`}
@@ -346,6 +358,27 @@ function Rename({ device, path, onDone, onClose }: EditProps) {
       <p className="quiet">
         Others reach the machine by this name. Leave it empty to follow the machine's own host name,{" "}
         {device.hostname}.
+      </p>
+    </Dialog>
+  );
+}
+
+function Place({ zones, device, path, onDone, onClose }: EditProps & { zones: string[] }) {
+  const { post } = useServer();
+  const [zone, setZone] = useState(device.zone ?? null);
+  return (
+    <Dialog
+      title={`Change the DNS zone of ${shortName(device)}`}
+      action="Save zone"
+      onConfirm={async () => {
+        await post(`${path}/zone`, { zone });
+        await onDone("DNS zone saved.");
+      }}
+      onClose={onClose}
+    >
+      <ZoneField zones={zones} value={zone} none="None" onChange={setZone} />
+      <p className="quiet">
+        The machine's full name changes with its zone. What reaches it by the old name stops working.
       </p>
     </Dialog>
   );

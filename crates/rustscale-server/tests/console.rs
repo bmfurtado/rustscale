@@ -553,7 +553,7 @@ fn an_administrator_switches_device_approval_in_a_browser() {
 }
 
 /// A Network admin gives the tailnet nameservers on the DNS page, and a
-/// connected official client asks them. What the configuration file has
+/// connected official client asks them, and places it in a DNS zone. What the configuration file has
 /// cannot be changed there, and an IT admin only looks.
 #[test]
 #[ignore = "needs docker, node and a browser; run in the integration CI job"]
@@ -615,6 +615,15 @@ fn a_network_admin_changes_dns_settings_in_a_browser() {
         resolves("db.corp.test", "10.9.8.7") && resolves("www.example.test", "10.1.1.1")
     });
     require!(run("look", "erin"));
+
+    require!(run("zones", "nora"));
+    wait("named in its zone", &|| {
+        let name = &laptop.status().unwrap()["Self"]["DNSName"];
+        name.as_str()
+            .is_some_and(|name| name.starts_with("laptop.lisbon."))
+    });
+    require!(run("place", "erin"));
+
     require!(run("clear", "nora"));
     wait("without MagicDNS and split DNS", &|| {
         let status = laptop.dns_status().unwrap();

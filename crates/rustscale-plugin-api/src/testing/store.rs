@@ -89,6 +89,7 @@ pub fn new_node(user: UserId, byte: u8) -> NewNode {
         key_expiry: None,
         approved_routes: Vec::new(),
         approved: true,
+        zone: None,
     }
 }
 
@@ -106,6 +107,7 @@ pub fn new_key(user: UserId, prefix: &str) -> NewAuthKey {
         expires_at: None,
         preapproved: false,
         description: String::new(),
+        zone: None,
     }
 }
 
@@ -617,8 +619,10 @@ pub async fn node_fields_round_trip(store: Arc<dyn Store>) {
             "fd00:1::/64".parse().unwrap(),
         ],
         approved: false,
+        zone: Some("lisbon".into()),
     };
     let node = store.create_node(full.clone()).await.unwrap();
+    assert_eq!(node.zone, full.zone);
     assert!(!node.approved);
     assert_eq!(node.approved_routes, full.approved_routes);
     assert_eq!(node.disco_key, full.disco_key);
@@ -1116,6 +1120,17 @@ pub async fn given_names_are_unique(store: Arc<dyn Store>) {
     ));
     moved.zone = Some("porto".into());
     store.update_node(moved).await.unwrap();
+    // A new node is held to the same.
+    let in_zone = |machine, zone: &str| NewNode {
+        given_name: second.given_name.clone(),
+        zone: Some(zone.into()),
+        ..new_node(alice.id, machine)
+    };
+    assert!(matches!(
+        store.create_node(in_zone(8, "porto")).await,
+        Err(PluginError::Conflict(_))
+    ));
+    store.create_node(in_zone(9, "faro")).await.unwrap();
 
     // Keeping its own name is not a clash, and a deleted node's name is free.
     first.endpoints = vec!["192.0.2.1:1".parse().unwrap()];
@@ -1161,10 +1176,12 @@ pub async fn auth_key_lifecycle(store: Arc<dyn Store>) {
         ephemeral: true,
         tags: ["tag:ci".to_owned()].into(),
         expires_at: Some(expires_at),
+        zone: Some("lisbon".into()),
         ..new_key(alice.id, "abc")
     };
     let key = store.create_auth_key(full.clone()).await.unwrap();
     assert_eq!(key.secret_hash, full.secret_hash);
+    assert_eq!(key.zone, full.zone);
     assert_eq!(key.tags, full.tags);
     assert_eq!(key.expires_at, Some(expires_at));
     assert!(key.reusable && key.ephemeral && key.used_at.is_none());

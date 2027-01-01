@@ -293,6 +293,9 @@ pub struct CreatePreAuthKey {
     /// A device that joins with the key does not wait for approval.
     #[serde(default)]
     pub preapproved: bool,
+    /// The DNS zone a device that joins with the key is placed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +325,9 @@ pub struct PreAuthKey {
     /// A device that joins with the key does not wait for approval.
     #[serde(default)]
     pub preapproved: bool,
+    /// The DNS zone a device that joins with the key is placed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -859,6 +865,7 @@ fn key_view(
         created_at: format_time(key.created_at),
         expires_at: key.expires_at.map(format_time),
         preapproved: key.preapproved,
+        zone: key.zone,
     }
 }
 
@@ -910,6 +917,7 @@ async fn create_key(
         tags: req.tags.into_iter().collect(),
         expires_at,
         preapproved: req.preapproved,
+        zone: req.zone,
     };
     let (text, key) = rustscale_auth_preauth::make_key(user, created_by, opts, String::new(), now)?;
     let key = state.tailnet.create_auth_key(Actor::Admin, None, key).await;

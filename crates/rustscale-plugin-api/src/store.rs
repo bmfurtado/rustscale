@@ -17,6 +17,8 @@ pub struct NewNode {
     pub user: Option<UserId>,
     pub hostname: String,
     pub given_name: String,
+    /// See [`Node::zone`].
+    pub zone: Option<String>,
     pub machine_key: MachineKey,
     pub node_key: NodeKey,
     pub disco_key: Option<DiscoKey>,
@@ -42,7 +44,7 @@ impl NewNode {
             user: self.user,
             hostname: self.hostname,
             given_name: self.given_name,
-            zone: None,
+            zone: self.zone,
             name_chosen: false,
             tags_given: false,
             machine_key: self.machine_key,
@@ -81,6 +83,8 @@ pub struct NewAuthKey {
     pub preapproved: bool,
     /// See [`AuthKey::description`].
     pub description: String,
+    /// See [`AuthKey::zone`].
+    pub zone: Option<String>,
 }
 
 impl NewAuthKey {
@@ -101,6 +105,7 @@ impl NewAuthKey {
             expires_at: self.expires_at,
             preapproved: self.preapproved,
             description: self.description,
+            zone: self.zone,
         }
     }
 }

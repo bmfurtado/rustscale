@@ -270,3 +270,126 @@ async fn a_zone_has_no_nameservers() {
     .await
     .unwrap();
 }
+
+/// A network with the zone `lisbon` whose keys each grant what is said,
+/// on the authority of alice, who is a network admin.
+async fn with_keys(store: Arc<dyn Store>) -> (Tailnet, UserId) {
+    let alice = store.create_user("alice").await.unwrap().id;
+    store
+        .set_user_role(alice, Role::NetworkAdmin)
+        .await
+        .unwrap();
+    let placing = |zone: &str| Grant {
+        zone: Some(zone.into()),
+        ..Grant::user(alice)
+    };
+    let net = Setup::on(store)
+        .key("plain", Grant::user(alice))
+        .key("lisbon", placing("lisbon"))
+        .key("nowhere", placing("nowhere"))
+        .config(config())
+        .build();
+    assert!(net.create_zone("lisbon").await.unwrap());
+    (net, alice)
+}
+
+/// `machine` logs in with `key` and a node key it did not have before.
+async fn log_in(net: &Tailnet, machine: u8, node_key: u8, key: &str) -> RegisterOutcome {
+    let input = RegisterInput {
+        node_key: NodeKey::from_bytes([node_key; 32]),
+        auth_key: Some(key.into()),
+        ..named(machine, "nas")
+    };
+    net.register(input).await.unwrap()
+}
+
+fn denied(outcome: RegisterOutcome, part: &str) {
+    assert!(
+        matches!(&outcome, RegisterOutcome::Denied { reason } if reason.contains(part)),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_places_the_devices_that_join_with_it() {
+    for store in both_stores() {
+        let (net, alice) = with_keys(store).await;
+        let outside = authorized(log_in(&net, 1, 101, "plain").await);
+        let inside = authorized(log_in(&net, 2, 102, "lisbon").await);
+        assert_eq!(
+            [outside.short_name(), inside.short_name()],
+            ["nas", "nas.lisbon"]
+        );
+        let map = net.netmap(inside.id).await.unwrap().unwrap();
+        assert_eq!(map.fqdn(&map.node), "nas.lisbon.ts.example.com");
+
+        // A device that logs in again is placed by the key it does so
+        // with, and one without a zone leaves it where it is.
+        let moved = authorized(log_in(&net, 1, 111, "lisbon").await);
+        assert_eq!(
+            (moved.id, moved.short_name()),
+            (outside.id, "nas-1.lisbon".into())
+        );
+        let stays = authorized(log_in(&net, 1, 121, "plain").await);
+        assert_eq!(stays.short_name(), "nas-1.lisbon");
+
+        // A chosen name is not changed behind the administrator's back.
+        place(&net, &moved, None).await;
+        net.rename_node(moved.id, Some("nas")).await.unwrap();
+        denied(log_in(&net, 1, 131, "lisbon").await, "\"nas\"");
+        net.rename_node(moved.id, Some("store")).await.unwrap();
+        let moved = authorized(log_in(&net, 1, 131, "lisbon").await);
+        assert_eq!(moved.short_name(), "store.lisbon");
+
+        denied(log_in(&net, 3, 103, "nowhere").await, "no DNS zone");
+        // The key places devices for as long as its creator may.
+        net.set_user_role(alice, Role::ItAdmin).await.unwrap();
+        denied(log_in(&net, 3, 103, "lisbon").await, "may not place");
+        authorized(log_in(&net, 3, 103, "plain").await);
+    }
+}
+
+#[tokio::test]
+async fn a_key_has_a_zone_only_its_creator_may_place_devices_in() {
+    let key = |prefix: &str, created_by, zone: &str| rustscale_plugin_api::NewAuthKey {
+        prefix: prefix.into(),
+        secret_hash: [1; 32],
+        user: None,
+        created_by,
+        reusable: true,
+        ephemeral: false,
+        tags: BTreeSet::from(["tag:ci".to_owned()]),
+        created_at: SystemTime::now(),
+        expires_at: None,
+        preapproved: false,
+        description: String::new(),
+        zone: Some(zone.into()),
+    };
+    let invalid = |result: CoreResult<rustscale_types::AuthKey>, part: &str| {
+        assert!(
+            matches!(&result, Err(CoreError::Plugin(PluginError::Invalid(why))) if why.contains(part)),
+            "{result:?}"
+        );
+    };
+    for store in both_stores() {
+        let (net, alice) = with_keys(store).await;
+        let by = Actor::User(alice);
+        let create = |by, key| net.create_auth_key(by, None, key);
+        invalid(create(by, key("a", by, "porto")).await, "no DNS zone");
+        net.set_user_role(alice, Role::ItAdmin).await.unwrap();
+        invalid(create(by, key("b", by, "lisbon")).await, "may not place");
+        // Nor does it help to have the administrator make it in their name.
+        invalid(
+            create(Actor::Admin, key("c", by, "lisbon")).await,
+            "may not place",
+        );
+        net.set_user_role(alice, Role::NetworkAdmin).await.unwrap();
+        let made = create(by, key("d", by, "lisbon")).await.unwrap();
+        assert_eq!(made.zone.as_deref(), Some("lisbon"));
+
+        // The zone stays while a key that works has it.
+        conflict(net.delete_zone("lisbon").await, "auth key");
+        assert!(net.revoke_auth_key(by, made.id).await.unwrap());
+        assert!(net.delete_zone("lisbon").await.unwrap());
+    }
+}

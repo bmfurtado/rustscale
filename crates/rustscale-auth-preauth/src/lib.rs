@@ -28,10 +28,12 @@ pub struct KeyOptions {
     /// A device that joins with the key is approved by it; see
     /// [`rustscale_types::AuthKey::preapproved`].
     pub preapproved: bool,
+    /// The DNS zone a device that joins with the key is placed in.
+    pub zone: Option<String>,
 }
 
 /// Make a key for `user` on behalf of `created_by`, whose right to the
-/// key's tags is asked again each time the key is used. A key that
+/// key's tags and zone is asked again each time the key is used. A key that
 /// gives tags needs no user: its nodes belong to their tags alone.
 /// `description` is what the creator wrote about the key, and
 /// `created_at` what `opts.expires_at` was reckoned from.
@@ -61,6 +63,7 @@ pub fn make_key(
         expires_at: opts.expires_at,
         preapproved: opts.preapproved,
         description,
+        zone: opts.zone,
     };
     Ok((made.text, record))
 }
@@ -130,6 +133,7 @@ impl AuthProvider for PreAuthKeys {
         Ok(AuthDecision::Authorized(Grant {
             user: key.user,
             tags: key.tags,
+            zone: key.zone,
             tags_by: key.created_by,
             ephemeral: key.ephemeral,
             approves_device: key.preapproved,
@@ -260,6 +264,7 @@ mod tests {
             tags: BTreeSet::from(["tag:ci".to_string()]),
             expires_at: None,
             preapproved: false,
+            zone: None,
         };
         let (text, _) = create_key(&*store, Some(user), Actor::Admin, opts)
             .await

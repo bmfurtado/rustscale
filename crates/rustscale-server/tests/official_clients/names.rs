@@ -705,7 +705,12 @@ fn clients_find_each_other_by_the_dns_zones_they_are_in() {
     };
     let (laptop, _) = join(TailscaleNode::start(&net, "laptop").unwrap(), None);
     let (lisbon, lisbon_id) = join(TailscaleNode::start(&net, "nas").unwrap(), Some("lisbon"));
-    let (porto, _) = join(TailscaleNode::start(&net, "nas").unwrap(), Some("porto"));
+    // This one is placed by the key it joins with.
+    let placing = server
+        .create_auth_key("alice", &["--zone", "porto"])
+        .unwrap();
+    let porto = TailscaleNode::start(&net, "nas").unwrap();
+    server.join(&porto, &placing);
     let desk = TailscaleNode::start_for_whole_device(&net, "desk").unwrap();
     let (desk, _) = join(desk, Some("porto"));
     let wait = Duration::from_secs(30);
