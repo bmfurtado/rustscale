@@ -108,8 +108,9 @@ plugin adds. That can be any number of these:
 | `Registration` | `AuthProvider` | A credential that devices join with, given as `tailscale up --auth-key` |
 | `Relays` | `DerpSource` | DERP relays |
 | `Dns` | `DnsProvider` | DNS records for nodes' HTTPS certificates; needs `dns.certificates.enabled` |
+| `Store` | `OpenStore`, `Store` | The database; needs `backend = "plugin"` in `[store]` |
 
-Databases cannot be added yet, and the policy engine cannot be replaced.
+The policy engine cannot be replaced.
 
 Things to know:
 
@@ -130,6 +131,11 @@ Things to know:
 - `DerpSource::derp_map` is called with every update of the devices'
   network maps. Answer from memory where you can, and with the last good
   answer when something fails.
+- A database belongs to one server at a time. `OpenStore::open` takes a
+  lock that ends with the process, and fails while another holds it. It
+  also brings the tables up to date. `rustscale_plugin_api::store_tests!`
+  checks the rest of what a `Store` has to do. rustscale does not move
+  what is in one kind of database to another.
 - A change in a plugin's relays reaches connected devices with their next
   update, not at once.
 - Until version 1.0 any version of rustscale may change these traits. You

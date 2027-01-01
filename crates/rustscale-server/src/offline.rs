@@ -6,11 +6,14 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
 use rustscale_core::{Plugins, Tailnet};
+use rustscale_plugin_api::{Plugin, StorePurpose};
 
 use crate::config::{Config, StoreConfig};
+use crate::plugins::Extensions;
 use crate::{core_config, open_store, policy_engine};
 
 /// The database is this process's until this is dropped or the process
@@ -26,6 +29,7 @@ pub struct DatabaseInUse(#[expect(dead_code, reason = "held for its lock")] Opti
 
 impl DatabaseInUse {
     /// Take the database for a server. Fails if another server has it.
+    /// A plugin's database is taken when it is opened.
     pub fn by_server(config: &Config) -> anyhow::Result<Self> {
         let StoreConfig::Sqlite { path } = &config.store else {
             return Ok(Self(None));
@@ -103,18 +107,28 @@ fn open_lock_file(database: &Path) -> anyhow::Result<File> {
 /// its clients the old policy. None can start while the second value is
 /// held. Fails too if there is no database yet, rather than making one
 /// for what may be a wrong path.
-pub fn stopped_tailnet(config: &Config) -> anyhow::Result<(Tailnet, DatabaseInUse)> {
-    let StoreConfig::Sqlite { path } = &config.store else {
-        anyhow::bail!("the in-memory store keeps nothing while the server is stopped")
+pub async fn stopped_tailnet(
+    config: &Config,
+    plugins: &[Arc<dyn Plugin>],
+) -> anyhow::Result<(Tailnet, DatabaseInUse)> {
+    let extensions = Extensions::build(config, plugins)?;
+    let in_use = match &config.store {
+        StoreConfig::Sqlite { path } => {
+            anyhow::ensure!(
+                crate::is_there(path)?,
+                "there is no database at {}",
+                path.display()
+            );
+            DatabaseInUse::by_command(path).context("--offline is for a server that is stopped")?
+        }
+        StoreConfig::Memory {} => {
+            anyhow::bail!("the in-memory store keeps nothing while the server is stopped")
+        }
+        // Opening it takes it.
+        StoreConfig::Plugin {} => DatabaseInUse(None),
     };
-    anyhow::ensure!(
-        crate::is_there(path)?,
-        "there is no database at {}",
-        path.display()
-    );
-    let in_use =
-        DatabaseInUse::by_command(path).context("--offline is for a server that is stopped")?;
-    let mut plugins = Plugins::with_store(open_store(&config.store)?);
+    let store = open_store(&config.store, extensions.store, StorePurpose::Command).await?;
+    let mut plugins = Plugins::with_store(store);
     plugins.policy = Some(policy_engine(config));
     let tailnet = Tailnet::with_config(plugins, core_config(config)?);
     Ok((tailnet, in_use))

@@ -7,11 +7,11 @@ use std::sync::Arc;
 use anyhow::Context;
 use rustscale_plugin_api::types::ProviderIdentity;
 use rustscale_plugin_api::{
-    AuthDecision, AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, Plugin,
-    PluginResult, RegistrationRequest, StateCtx, async_trait,
+    AuthDecision, AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, OpenStore,
+    Plugin, PluginResult, RegistrationRequest, StateCtx, async_trait,
 };
 
-use crate::config::Config;
+use crate::config::{Config, StoreConfig};
 use crate::login::{check_providers, is_provider_name};
 
 /// What the plugins of the configuration file add to the server.
@@ -21,6 +21,8 @@ pub(crate) struct Extensions {
     pub registration: Vec<Arc<dyn AuthProvider>>,
     pub relays: Vec<Arc<dyn DerpSource>>,
     pub dns: Option<Arc<dyn DnsProvider>>,
+    /// There is one exactly when the configuration asks for a plugin's.
+    pub store: Option<Arc<dyn OpenStore>>,
 }
 
 impl Extensions {
@@ -53,6 +55,7 @@ impl Extensions {
 
         let mut all = Self::default();
         let mut dns_from = None;
+        let mut store_from = None;
         for plugin in available {
             let name = plugin.name();
             let Some(settings) = config.plugins.get(name) else {
@@ -75,6 +78,15 @@ impl Extensions {
                         }
                         all.dns = Some(provider);
                     }
+                    Extension::Store(store) => {
+                        if let Some(other) = store_from.replace(name) {
+                            anyhow::bail!(
+                                "[plugins.{other}] and [plugins.{name}] both add a database, \
+                                 and a server has one"
+                            );
+                        }
+                        all.store = Some(store);
+                    }
                     other => anyhow::bail!(
                         "[plugins.{name}] adds something this version of rustscale does not \
                          know: {other:?}"
@@ -94,6 +106,19 @@ impl Extensions {
                      dns.certificates is not enabled"
                 );
             }
+        }
+        // Said in the configuration, because there is a default: a server
+        // must not start on an empty database of another kind unnoticed.
+        match (store_from, &config.store) {
+            (None, StoreConfig::Plugin {}) => anyhow::bail!(
+                "[store] has backend = \"plugin\", but none of the plugins with a section \
+                 adds a database"
+            ),
+            (Some(_), StoreConfig::Plugin {}) | (None, _) => {}
+            (Some(name), _) => anyhow::bail!(
+                "[plugins.{name}] adds a database; set backend = \"plugin\" in [store] to \
+                 use it, or leave the plugin's section out"
+            ),
         }
         check_providers(&config.server_url, &all.login)?;
         for provider in &all.login {
@@ -169,8 +194,10 @@ mod tests {
     use rustscale_noise::ControlKey;
     use rustscale_plugin_api::types::{MachineKey, NodeKey};
     use rustscale_plugin_api::{
-        Ctx, Grant, LoginAnswer, LoginOutcome, LoginRequest, LoginStart, Settings, StaticDerpSource,
+        Ctx, Grant, LoginAnswer, LoginOutcome, LoginRequest, LoginStart, Settings,
+        StaticDerpSource, Store, StoreOps as _, StorePurpose,
     };
+    use rustscale_store_memory::MemoryStore;
 
     use super::*;
     use crate::login::tests::{Site, StubProvider};
@@ -510,6 +537,67 @@ mod tests {
         assert!(
             format!("{error:#}").contains("without a [dns.certificates.provider]"),
             "{error:#}"
+        );
+    }
+
+    /// A database in memory that notes what it was opened for.
+    #[derive(Debug, Default)]
+    struct Memory {
+        opened: std::sync::Mutex<Vec<StorePurpose>>,
+        store: Arc<MemoryStore>,
+    }
+
+    #[async_trait]
+    impl OpenStore for Memory {
+        async fn open(&self, purpose: StorePurpose) -> PluginResult<Arc<dyn Store>> {
+            self.opened.lock().unwrap().push(purpose);
+            Ok(self.store.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plugin_can_be_the_database() {
+        let memory = Arc::new(Memory::default());
+        let plugins = [
+            fake("db", vec![Extension::Store(memory.clone())]),
+            fake("other", vec![Extension::Store(memory.clone())]),
+        ];
+        let with = |backend: &str, sections: &str| {
+            let text = format!(
+                "server_url = \"https://rs.example.com\"\n{sections}\n\
+                 [store]\nbackend = {backend:?}\n[derp]\nurls = []\n"
+            );
+            Config::from_toml(&text).unwrap()
+        };
+        for (backend, sections, why) in [
+            ("plugin", "", "none of the plugins"),
+            ("memory", "[plugins.db]", "set backend = \"plugin\""),
+            (
+                "plugin",
+                "[plugins.db]\n[plugins.other]",
+                "both add a database",
+            ),
+        ] {
+            let error = check_config(&with(backend, sections), &plugins).unwrap_err();
+            assert!(format!("{error:#}").contains(why), "{error:#}");
+        }
+
+        let config = with("plugin", "[plugins.db]");
+        check_config(&config, &plugins).unwrap();
+        assert!(memory.opened.lock().unwrap().is_empty());
+        let tailnet = start(&config, &plugins).await.unwrap().tailnet;
+        let profile = Default::default();
+        tailnet.create_user("alice", profile).await.unwrap();
+        assert_eq!(memory.store.list_users().await.unwrap()[0].name, "alice");
+
+        let (stopped, _in_use) = crate::offline::stopped_tailnet(&config, &plugins)
+            .await
+            .unwrap();
+        stopped.set_policy(r#"{"acls": []}"#).await.unwrap();
+        assert!(memory.store.policy().await.unwrap().is_some());
+        assert_eq!(
+            *memory.opened.lock().unwrap(),
+            [StorePurpose::Serve, StorePurpose::Command]
         );
     }
 

@@ -2889,6 +2889,7 @@ dependencies = [
  "rustscale-harness",
  "rustscale-plugin-api",
  "rustscale-server",
+ "rustscale-store-sqlite",
  "serde",
  "serde_json",
  "tempfile",

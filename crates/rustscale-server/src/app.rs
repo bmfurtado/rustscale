@@ -215,7 +215,9 @@ async fn run(cli: Cli, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()> {
         Command::Settings(cmd) => {
             settings::run(&client(&cli.config, cli.socket)?, cli.output, cmd).await
         }
-        Command::Policy(cmd) => policy::run(&cli.config, cli.socket, cli.output, cmd).await,
+        Command::Policy(cmd) => {
+            policy::run(&cli.config, cli.socket, cli.output, plugins, cmd).await
+        }
     }
 }
 

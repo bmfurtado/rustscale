@@ -45,7 +45,7 @@ pub use context::{Ctx, RequestId, StateCtx};
 pub use derp::{DerpSource, StaticDerpSource};
 pub use dns::{DnsPropagation, DnsProvider, PublicRecord, TxtRecord};
 pub use error::{PluginError, PluginResult};
-pub use plugin::{Extension, Plugin, Settings};
+pub use plugin::{Extension, OpenStore, Plugin, Settings, StorePurpose};
 pub use policy::{
     AllowAll, PolicyEngine, RouterRoutes, TagGiver, TailnetPolicy, TailnetView, tags_not_permitted,
 };

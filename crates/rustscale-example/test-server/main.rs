@@ -1,5 +1,6 @@
 //! A rustscale for the tests, with plugins that let in whoever asks.
 
+use std::fs::File;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,15 +10,17 @@ use rustscale_dns_rfc2136::{KeyAlgorithm, Rfc2136};
 use rustscale_plugin_api::types::{ProviderIdentity, UserProfile};
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Ctx, Extension, Grant, Identity, InteractiveAuth, LoginAnswer,
-    LoginOutcome, LoginRequest, LoginStart, Plugin, PluginError, PluginResult, RegistrationRequest,
-    Settings, StateCtx, async_trait,
+    LoginOutcome, LoginRequest, LoginStart, OpenStore, Plugin, PluginError, PluginResult,
+    RegistrationRequest, Settings, StateCtx, Store, StorePurpose, async_trait,
 };
+use rustscale_store_sqlite::SqliteStore;
 
 fn main() -> ExitCode {
     rustscale_server::App::new()
         .plugin(Badges)
         .plugin(FrontDesk)
         .plugin(Nameserver)
+        .plugin(Cellar)
         .run()
 }
 
@@ -156,5 +159,46 @@ impl Plugin for Nameserver {
         let provider = Rfc2136::new(&server, &key_name, KeyAlgorithm::HmacSha256, key)
             .map_err(|e| PluginError::Invalid(e.to_string()))?;
         Ok(vec![Extension::Dns(Arc::new(provider))])
+    }
+}
+
+/// Keeps everything in a SQLite database of its own.
+#[derive(Debug)]
+struct Cellar;
+
+#[derive(Debug, serde::Deserialize)]
+struct CellarFile {
+    path: PathBuf,
+}
+
+impl Plugin for Cellar {
+    fn name(&self) -> &'static str {
+        "cellar"
+    }
+
+    fn version(&self) -> &'static str {
+        "0"
+    }
+
+    fn build(&self, settings: &Settings) -> PluginResult<Vec<Extension>> {
+        let file: CellarFile = settings.parse()?;
+        Ok(vec![Extension::Store(Arc::new(file))])
+    }
+}
+
+#[async_trait]
+impl OpenStore for CellarFile {
+    async fn open(&self, purpose: StorePurpose) -> PluginResult<Arc<dyn Store>> {
+        let invalid = |e: String| PluginError::Invalid(e);
+        if purpose == StorePurpose::Command && !self.path.exists() {
+            return Err(invalid("the cellar is empty".into()));
+        }
+        let lock = File::create(self.path.with_extension("lock"));
+        let lock = lock.map_err(|e| invalid(e.to_string()))?;
+        lock.try_lock()
+            .map_err(|_| invalid("somebody is in the cellar".into()))?;
+        // Held until the process ends, which is long enough here.
+        std::mem::forget(lock);
+        Ok(Arc::new(SqliteStore::open(&self.path)?))
     }
 }
