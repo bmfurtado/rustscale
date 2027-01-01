@@ -585,6 +585,7 @@ mod tests {
                             "tag:child": ["tag:web"],
                             "tag:nobodys": [],
                             "tag:admins": ["autogroup:admin"],
+                            "tag:shared": ["autogroup:tagged"],
                         },
                         "acls": [],
                     }"#,
@@ -608,6 +609,22 @@ mod tests {
         assert!(may(9, &["tag:any"]).is_err());
         // Owning a tag does not give the tags that tag owns.
         assert!(may(1, &["tag:child"]).is_err());
+        assert!(may(1, &["tag:shared"]).is_err());
+        // Whoever holds a tag gives what it owns, and what every tag of
+        // the policy owns. A tag that is not defined is none of them.
+        let holding = |held: &[&str], wanted: &[&str]| {
+            engine.check_tags(
+                &ctx(),
+                &users,
+                TagGiver::Holding(&tags(held)),
+                &tags(wanted),
+            )
+        };
+        holding(&["tag:web"], &["tag:web", "tag:child", "tag:shared"]).unwrap();
+        holding(&["tag:db"], &["tag:shared"]).unwrap();
+        assert!(holding(&["tag:db"], &["tag:child"]).is_err());
+        assert!(holding(&["tag:undefined"], &["tag:shared"]).is_err());
+        assert!(holding(&[], &["tag:shared"]).is_err());
         // The administrator is told which tag is not defined.
         let err = engine
             .check_tags(&ctx(), &users, TagGiver::Admin, &tags(&["tag:undefined"]))

@@ -4660,6 +4660,7 @@ fn clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale() {
                     "tag:server": ["alice@"],
                     "tag:ci": ["alice@"],
                     "tag:deploy": ["tag:ci"],
+                    "tag:shared": ["autogroup:tagged"],
                 },
                 "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
             }"#,
@@ -4679,6 +4680,8 @@ fn clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale() {
     for (hostname, key, tag) in [
         ("owned", &alices_key, "tag:server"),
         ("deploy", &ci_key, "tag:deploy"),
+        // `autogroup:tagged` is a key with any tag.
+        ("shared", &ci_key, "tag:shared"),
     ] {
         let (node, up) = join(hostname, key, tag);
         assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
@@ -4686,15 +4689,17 @@ fn clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale() {
         assert_eq!(status["Self"]["Tags"], serde_json::json!([tag]));
     }
     // What the user behind a tagged key owns does not count: alice owns
-    // `tag:server`, `tag:ci` does not.
-    let (_refused, up) = join("refused", &ci_key, "tag:server");
-    assert!(!up.success, "{}", up.output);
-    assert!(
-        up.output
-            .contains("requested tags [tag:server] are invalid or not permitted"),
-        "{}",
-        up.output
-    );
+    // `tag:server`, `tag:ci` does not. Nor is a user's key without tags
+    // one of `autogroup:tagged`.
+    for (hostname, key, tag) in [
+        ("refused", &ci_key, "tag:server"),
+        ("untagged", &alices_key, "tag:shared"),
+    ] {
+        let (_refused, up) = join(hostname, key, tag);
+        assert!(!up.success, "{}", up.output);
+        let why = format!("requested tags [{tag}] are invalid or not permitted");
+        assert!(up.output.contains(&why), "{}", up.output);
+    }
     let tagged: Vec<(String, serde_json::Value)> = server
         .nodes()
         .unwrap()
@@ -4713,6 +4718,7 @@ fn clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale() {
             ("same".to_owned(), serde_json::json!(["tag:server"])),
             ("owned".to_owned(), serde_json::json!(["tag:server"])),
             ("deploy".to_owned(), serde_json::json!(["tag:deploy"])),
+            ("shared".to_owned(), serde_json::json!(["tag:shared"])),
         ]
     );
 
