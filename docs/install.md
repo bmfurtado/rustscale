@@ -101,6 +101,21 @@ docker exec rustscale rustscale preauthkeys create --user alice
 A command that reads a file, such as `policy set --file`, needs the file
 inside the container: mount it, or copy it in with `docker cp`.
 
+## When the server refuses its stored policy
+
+A server that cannot enforce the policy in its database does not start,
+which can happen after moving to another version. The log says what is
+wrong with it. Stop the server, so that it is not restarted in between,
+and mend the policy:
+
+```sh
+sudo systemctl stop rustscale
+sudo rustscale policy get --offline > policy.hujson
+# edit policy.hujson
+sudo rustscale policy set --offline --file policy.hujson
+sudo systemctl start rustscale
+```
+
 ## Debian and Ubuntu package
 
 Each release has a package per architecture, `rustscale_<version>_amd64.deb`
