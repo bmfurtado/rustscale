@@ -10,25 +10,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread::sleep;
+use std::thread::{JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
-/// A TCP port nothing is listening on right now.
-pub fn free_port() -> anyhow::Result<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
-}
-
 /// A TCP port nothing is listening on right now, for a server to listen
-/// on both on this machine and inside its container. Never the same one
-/// twice in a process, so a port may be chosen before it is used.
+/// on here or inside a container. Never the same one twice in a process,
+/// so a port may be chosen before it is used.
 ///
 /// It is below the range, from 32768, that the kernel picks ports from.
-/// Inside a container those can be taken where [`free_port`] cannot see
+/// Those can be taken before the server gets to them, by any connection
+/// this machine makes, and inside a container also where this cannot see
 /// it: by Docker's DNS resolver, which listens in every container on a
-/// network of its own, or by a connection the server itself has made.
-pub(crate) fn free_port_for_container() -> anyhow::Result<u16> {
+/// network of its own.
+pub fn free_port() -> anyhow::Result<u16> {
     const PORTS: std::ops::Range<u16> = 20000..30000;
     // Starts anywhere, to keep apart from tests in other processes.
     static NEXT: LazyLock<AtomicU64> =
@@ -36,7 +32,9 @@ pub(crate) fn free_port_for_container() -> anyhow::Result<u16> {
     for _ in PORTS {
         let nth = NEXT.fetch_add(1, Ordering::Relaxed) % u64::from(PORTS.end - PORTS.start);
         let port = PORTS.start + u16::try_from(nth)?;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        // On every address, as the servers listen: that fails too if the
+        // port is taken on one of them.
+        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
             return Ok(port);
         }
     }
@@ -60,6 +58,10 @@ pub struct RustscaleProcess {
     /// The root certificate clients must trust, when serving HTTPS.
     ca_file: Option<PathBuf>,
     log: Arc<Mutex<String>>,
+    /// The threads that copy what the running process says to `log`.
+    readers: Vec<JoinHandle<()>>,
+    /// How much of `log` is from processes before this one.
+    earlier_log: usize,
     _config_dir: tempfile::TempDir,
 }
 
@@ -142,8 +144,8 @@ impl RustscaleProcess {
         )?;
 
         let log = Arc::new(Mutex::new(String::new()));
-        let child = spawn(bin, &config_path, &log)?;
-        let process = Self {
+        let (child, readers) = spawn(bin, &config_path, &log)?;
+        let mut process = Self {
             child,
             bin: bin.to_owned(),
             config_path,
@@ -152,6 +154,8 @@ impl RustscaleProcess {
             url,
             ca_file,
             log,
+            readers,
+            earlier_log: 0,
             _config_dir: config_dir,
         };
         process.wait_healthy()?;
@@ -163,7 +167,9 @@ impl RustscaleProcess {
     pub fn restart(&mut self) -> anyhow::Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.child = spawn(&self.bin, &self.config_path, &self.log)?;
+        self.read_to_the_end();
+        self.earlier_log = self.logs().len();
+        (self.child, self.readers) = spawn(&self.bin, &self.config_path, &self.log)?;
         self.wait_healthy()
     }
 
@@ -196,17 +202,29 @@ impl RustscaleProcess {
         }
     }
 
-    fn wait_healthy(&self) -> anyhow::Result<()> {
+    /// Wait until `log` holds all a process that has exited said.
+    fn read_to_the_end(&mut self) {
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+
+    /// Wait until the server has said that it listens, which it does once
+    /// it holds its ports and has loaded its certificate, and answers.
+    /// That it says so itself matters: what answers on the port may be
+    /// another server, which this one is about to fail over.
+    fn wait_healthy(&mut self) -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            // An HTTPS server is taken to be up once it has said so: it
-            // loads its certificate before that, and already holds the
-            // port.
-            let up = match self.ca_file {
-                Some(_) => self.logs().contains("listening"),
-                None => http_get_status(self.port, "/health") == Some(200),
-            };
-            if up {
+            if let Some(status) = self.child.try_wait()? {
+                self.read_to_the_end();
+                bail!("rustscale stopped at start, {status}:\n{}", self.logs());
+            }
+            let listens = self.logs()[self.earlier_log..].contains("listening");
+            // HTTPS is left to the clients of the test to speak.
+            let answers =
+                || self.ca_file.is_some() || http_get_status(self.port, "/health") == Some(200);
+            if listens && answers() {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));
@@ -426,7 +444,12 @@ impl Drop for RustscaleProcess {
     }
 }
 
-fn spawn(bin: &Path, config_path: &Path, log: &Arc<Mutex<String>>) -> anyhow::Result<Child> {
+/// Start the server, with the threads that copy what it says to `log`.
+fn spawn(
+    bin: &Path,
+    config_path: &Path,
+    log: &Arc<Mutex<String>>,
+) -> anyhow::Result<(Child, Vec<JoinHandle<()>>)> {
     let mut child = Command::new(bin)
         .arg("--config")
         .arg(config_path)
@@ -440,13 +463,14 @@ fn spawn(bin: &Path, config_path: &Path, log: &Arc<Mutex<String>>) -> anyhow::Re
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", bin.display()))?;
-    capture(child.stdout.take(), log);
-    capture(child.stderr.take(), log);
-    Ok(child)
+    let readers = [
+        child.stdout.take().map(|out| capture(out, log)),
+        child.stderr.take().map(|err| capture(err, log)),
+    ];
+    Ok((child, readers.into_iter().flatten().collect()))
 }
 
-fn capture(stream: Option<impl Read + Send + 'static>, log: &Arc<Mutex<String>>) {
-    let Some(stream) = stream else { return };
+fn capture(stream: impl Read + Send + 'static, log: &Arc<Mutex<String>>) -> JoinHandle<()> {
     let log = Arc::clone(log);
     std::thread::spawn(move || {
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
@@ -455,7 +479,7 @@ fn capture(stream: Option<impl Read + Send + 'static>, log: &Arc<Mutex<String>>)
                 l.push('\n');
             }
         }
-    });
+    })
 }
 
 /// Minimal HTTP/1.0 GET returning the status code, to avoid an HTTP client

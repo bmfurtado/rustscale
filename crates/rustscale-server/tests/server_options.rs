@@ -182,6 +182,22 @@ fn a_second_server_leaves_the_running_one_alone() {
     assert_eq!(server.users().unwrap().len(), 1);
 }
 
+/// The harness tells a server that is up from one that is not.
+#[test]
+fn a_test_server_that_cannot_start_is_reported_at_once_with_what_it_said() {
+    let began = Instant::now();
+    let refused = RustscaleProcess::start(bin(), "no_such_option = true\n[derp]\nurls = []\n");
+    let said = refused.unwrap_err().to_string();
+    assert!(said.contains("no_such_option"), "{said}");
+
+    // Another server answers on its port, and is not taken for it.
+    let running = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    let refused = RustscaleProcess::start_on(bin(), running.port(), NO_RELAYS);
+    let said = refused.unwrap_err().to_string();
+    assert!(said.contains("binding 0.0.0.0"), "{said}");
+    assert!(began.elapsed() < Duration::from_secs(10), "{said}");
+}
+
 /// The kernel is told to look after idle connections: `/proc/net/tcp`
 /// names the timer that runs for one, and 2 is the keep-alive timer.
 #[cfg(target_os = "linux")]
