@@ -116,21 +116,19 @@ sudo rustscale policy set --offline --file policy.hujson
 sudo systemctl start rustscale
 ```
 
-With Docker, run the commands in a container of their own, with the same
-volume and config file:
+With Docker, run the commands in a container of their own, with the
+server's volumes and its own image: another version could take a policy
+the server refuses, and would move the database to its own version.
 
 ```sh
 docker stop rustscale
-docker run --rm \
-  -v ./config.toml:/etc/rustscale/config.toml:ro \
-  -v rustscale-data:/var/lib/rustscale \
-  ghcr.io/bmfurtado/rustscale:latest policy get --offline > policy.hujson
+image=$(docker inspect -f '{{.Config.Image}}' rustscale)
+docker run --rm --volumes-from rustscale "$image" \
+  policy get --offline > policy.hujson
 # edit policy.hujson
-docker run --rm \
-  -v ./config.toml:/etc/rustscale/config.toml:ro \
-  -v rustscale-data:/var/lib/rustscale \
-  -v ./policy.hujson:/policy.hujson:ro \
-  ghcr.io/bmfurtado/rustscale:latest policy set --offline --file /policy.hujson
+docker run --rm --volumes-from rustscale \
+  -v ./policy.hujson:/policy.hujson:ro "$image" \
+  policy set --offline --file /policy.hujson
 docker start rustscale
 ```
 

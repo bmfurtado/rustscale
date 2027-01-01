@@ -34,7 +34,7 @@ default backend. `memory` remains for tests.
   never reused, and foreign keys are enforced.
 - **The file is created with mode 0600.** It holds pre-auth key hashes
   and everything about the tailnet.
-- **One server per database.** A server holds a lock on a file beside the
+- **One server per database** (proposed, 2027-01-01). A server holds a lock on a file beside the
   database (`db.sqlite.lock`) for as long as it runs, so a second one
   does not start, and commands that change the database of a stopped
   server notice one that runs, also in another container. SQLite itself
