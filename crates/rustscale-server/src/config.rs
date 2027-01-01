@@ -1,6 +1,6 @@
 //! Server configuration, read from a TOML file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -1303,6 +1303,7 @@ impl Derp {
     const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
     fn validate(&self, server_url: &str) -> anyhow::Result<()> {
+        self.validate_regions()?;
         self.server.validate(server_url, &self.regions)?;
         #[cfg(feature = "derp-url")]
         for url in &self.urls {
@@ -1318,6 +1319,33 @@ impl Derp {
             self.refresh_interval >= Self::MIN_REFRESH_INTERVAL,
             "derp.refresh_interval must be at least 1m"
         );
+        Ok(())
+    }
+
+    /// Nodes tell regions apart by id, with 0 for none, and the nodes of a
+    /// region by name. Of two that are alike they would get one.
+    fn validate_regions(&self) -> anyhow::Result<()> {
+        let mut ids = BTreeSet::new();
+        for region in &self.regions {
+            let id = region.id;
+            anyhow::ensure!(id != 0, "the id of a [[derp.regions]] entry must not be 0");
+            anyhow::ensure!(
+                ids.insert(id),
+                "two [[derp.regions]] entries have id = {id}"
+            );
+            let mut names = BTreeSet::new();
+            for node in &region.nodes {
+                let name = &node.name;
+                anyhow::ensure!(
+                    names.insert(name),
+                    "two nodes of derp region {id} have name = {name:?}"
+                );
+                anyhow::ensure!(
+                    !node.host_name.is_empty(),
+                    "node {name:?} of derp region {id} has an empty host_name"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -1506,6 +1534,11 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use rustscale_plugin_api::StaticDerpSource;
+    use rustscale_types::DerpMap;
+
     use super::*;
 
     #[test]
@@ -1898,6 +1931,47 @@ mod tests {
         assert_eq!(cfg.prefixes.v4.to_string(), "100.80.0.0/16");
         assert_eq!(cfg.prefixes.v6, default_v6());
         assert_eq!(cfg.dns.base_domain, "ts.example.com");
+    }
+
+    fn with_regions(regions: &str) -> anyhow::Result<Config> {
+        Config::from_toml(&format!(
+            "server_url = \"https://ts.example.com\"\n{regions}"
+        ))
+    }
+
+    fn region(id: u32, nodes: &[(&str, &str)]) -> String {
+        let mut text = format!("[[derp.regions]]\nid = {id}\ncode = \"r\"\nname = \"R\"\n");
+        for (name, host) in nodes {
+            text += &format!(
+                "[[derp.regions.nodes]]\nname = \"{name}\"\nhost_name = \"{host}\"\nderp_port = 443\n"
+            );
+        }
+        text
+    }
+
+    /// Two regions whose nodes share a name, which they may.
+    fn two_regions() -> String {
+        region(900, &[("a", "a.example.com"), ("b", "b.example.com")])
+            + &region(901, &[("a", "c.example.com")])
+    }
+
+    rustscale_plugin_api::derp_source_tests!(Arc::new(StaticDerpSource(DerpMap {
+        regions: with_regions(&two_regions()).unwrap().derp.regions,
+    })));
+
+    #[test]
+    fn relays_nodes_could_not_tell_apart_are_refused() {
+        with_regions(&two_regions()).unwrap();
+        let node = ("a", "a.example.com");
+        for (regions, why) in [
+            (region(0, &[node]), "must not be 0"),
+            (region(900, &[node]) + &region(900, &[node]), "id = 900"),
+            (region(900, &[node, node]), "name = \"a\""),
+            (region(900, &[("a", "")]), "empty host_name"),
+        ] {
+            let error = with_regions(&regions).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
     }
 
     #[test]

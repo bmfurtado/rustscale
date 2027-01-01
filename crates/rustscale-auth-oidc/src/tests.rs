@@ -278,11 +278,16 @@ async fn userinfo(State(idp): State<Idp>, headers: HeaderMap) -> (StatusCode, Js
     }
 }
 
+rustscale_plugin_api::interactive_auth_tests!(Arc::new(
+    OidcLogin::discover(Idp::start().await.config())
+        .await
+        .unwrap()
+));
+
 #[tokio::test]
-async fn the_plugin_keeps_the_rules_of_every_login_provider() {
+async fn a_provider_is_called_by_its_name_and_vouches_for_its_own_users() {
     let idp = Idp::start().await;
     let oidc = OidcLogin::discover(idp.config()).await.unwrap();
-    rustscale_plugin_api::testing::auth::suite(&oidc).await;
     assert_eq!(oidc.title(), "127.0.0.1");
     let mut named = idp.config();
     named.name = "partners".into();

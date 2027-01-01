@@ -593,10 +593,8 @@ fn state_of(start: &Page) -> String {
     start.location().rsplit('=').next().unwrap().to_owned()
 }
 
-#[tokio::test]
-async fn the_stand_in_provider_keeps_the_rules_of_a_real_one() {
-    rustscale_plugin_api::testing::auth::suite(&StubProvider::default()).await;
-}
+// The stand-in provider keeps the rules of a real one.
+rustscale_plugin_api::interactive_auth_tests!(Arc::new(StubProvider::default()));
 
 #[tokio::test(start_paused = true)]
 async fn a_login_is_answered_once_in_time_by_its_browser_and_not_after_a_later_one() {

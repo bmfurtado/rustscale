@@ -8,6 +8,9 @@ use crate::{Ctx, PluginResult, async_trait};
 pub trait DerpSource: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
 
+    /// The regions the source has now, each with an id of its own that is
+    /// not 0. The names of a region's nodes differ too, and each node has
+    /// a host name.
     async fn derp_map(&self, ctx: &Ctx) -> PluginResult<DerpMap>;
 }
 

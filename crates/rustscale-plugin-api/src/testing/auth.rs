@@ -3,6 +3,7 @@
 //! That a login belongs to one browser and is answered once is not here:
 //! the server sees to it for every provider.
 
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use rustscale_types::ProviderIdentity;
@@ -11,12 +12,19 @@ use crate::{
     Ctx, InteractiveAuth, LoginAnswer, LoginOutcome, LoginPurpose, LoginRequest, RequestId,
 };
 
-/// Every check of this module.
-pub async fn suite(provider: &dyn InteractiveAuth) {
-    its_name_fits_an_address(provider);
-    it_does_not_vouch_for_local_users(provider);
-    the_login_page_is_told_which_login_it_is_for(provider).await;
-    an_answer_that_proves_nothing_is_denied(provider).await;
+/// Holds an [`InteractiveAuth`] to everything in this module: one test per
+/// case. The argument makes an `Arc<dyn InteractiveAuth>` and may await.
+#[macro_export]
+macro_rules! interactive_auth_tests {
+    ($($plugin:tt)+) => {
+        $crate::plugin_tests! {
+            auth: $crate::InteractiveAuth = $($plugin)+;
+            its_name_fits_an_address,
+            it_does_not_vouch_for_local_users,
+            the_login_page_is_told_which_login_it_is_for,
+            an_answer_that_proves_nothing_is_denied,
+        }
+    };
 }
 
 fn login(state: &str, purpose: LoginPurpose) -> LoginRequest {
@@ -29,7 +37,7 @@ fn login(state: &str, purpose: LoginPurpose) -> LoginRequest {
 }
 
 /// The name is part of the callback address.
-pub fn its_name_fits_an_address(provider: &dyn InteractiveAuth) {
+pub async fn its_name_fits_an_address(provider: Arc<dyn InteractiveAuth>) {
     let name = provider.name();
     assert!(
         !name.is_empty()
@@ -43,14 +51,14 @@ pub fn its_name_fits_an_address(provider: &dyn InteractiveAuth) {
 }
 
 /// Users an administrator created are no provider's to sign in.
-pub fn it_does_not_vouch_for_local_users(provider: &dyn InteractiveAuth) {
+pub async fn it_does_not_vouch_for_local_users(provider: Arc<dyn InteractiveAuth>) {
     let local = ProviderIdentity::new(ProviderIdentity::LOCAL, "1");
     assert!(!provider.vouches_for(&local));
 }
 
 /// The state is in the address of the login page, where the provider
 /// gets it from, and what the plugin has the server keep is not.
-pub async fn the_login_page_is_told_which_login_it_is_for(provider: &dyn InteractiveAuth) {
+pub async fn the_login_page_is_told_which_login_it_is_for(provider: Arc<dyn InteractiveAuth>) {
     let ctx = Ctx::start(RequestId(0));
     for purpose in [LoginPurpose::Join, LoginPurpose::ProveNow] {
         for state in ["a1", "b2"] {
@@ -79,7 +87,7 @@ pub async fn the_login_page_is_told_which_login_it_is_for(provider: &dyn Interac
 }
 
 /// Anyone can start a login and come back without having signed in.
-pub async fn an_answer_that_proves_nothing_is_denied(provider: &dyn InteractiveAuth) {
+pub async fn an_answer_that_proves_nothing_is_denied(provider: Arc<dyn InteractiveAuth>) {
     let ctx = Ctx::start(RequestId(0));
     let login = login("c3", LoginPurpose::Join);
     let state = (provider.state_parameter().to_owned(), login.state.clone());

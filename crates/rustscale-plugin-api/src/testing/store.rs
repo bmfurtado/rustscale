@@ -25,9 +25,9 @@ use crate::{
 /// ```
 #[macro_export]
 macro_rules! store_tests {
-    ($store:expr) => {
+    ($($store:tt)+) => {
         $crate::plugin_tests! {
-            store: $crate::Store = $store;
+            store: $crate::Store = $($store)+;
             users_get_sequential_ids_and_unique_names,
             local_users_are_given_a_profile,
             users_are_renamed_and_deleted,

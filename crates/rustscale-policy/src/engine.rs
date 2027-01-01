@@ -339,6 +339,7 @@ impl PolicyEngine for AclPolicyEngine {
 
 #[cfg(test)]
 mod tests {
+    use rustscale_plugin_api::testing::policy_engine::Policies;
     use std::time::SystemTime;
 
     use rustscale_types::{MachineKey, Node, NodeKey, User, UserId};
@@ -374,6 +375,26 @@ mod tests {
             cap_version: None,
         }
     }
+
+    impl Policies for AclPolicyEngine {
+        fn engine(&self) -> &dyn PolicyEngine {
+            self
+        }
+
+        fn open(&self) -> &str {
+            r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#
+        }
+
+        fn closed(&self) -> &str {
+            r#"{"acls": []}"#
+        }
+
+        fn refused(&self) -> &str {
+            r#"{"acls": [{"action": "accept", "src": ["nobody@"], "dst": 5}]}"#
+        }
+    }
+
+    rustscale_plugin_api::policy_engine_tests!(Arc::new(AclPolicyEngine::new()));
 
     fn users() -> Vec<User> {
         vec![
