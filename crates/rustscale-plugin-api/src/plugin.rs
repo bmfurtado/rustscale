@@ -1,10 +1,13 @@
 use std::fmt;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::{AuthProvider, DerpSource, DnsProvider, InteractiveAuth, PluginError, PluginResult};
+use crate::{
+    AuthProvider, DerpSource, DnsProvider, InteractiveAuth, PluginError, PluginResult, Store,
+};
 
 /// A plugin as the server's configuration file knows it: a name, and
 /// what it adds to a server when it is given settings.
@@ -56,6 +59,38 @@ pub enum Extension {
     /// Writes the DNS records for nodes' certificates, in place of a
     /// `[dns.certificates.provider]`. A server has one.
     Dns(Arc<dyn DnsProvider>),
+    /// The database, for a server with `backend = "plugin"` in its
+    /// `[store]` section. A server has one.
+    Store(Arc<dyn OpenStore>),
+}
+
+/// Opens the database a plugin adds. It is apart from [`Plugin::build`]
+/// because opening one has effects, which checking a configuration must
+/// not have.
+#[async_trait]
+pub trait OpenStore: Send + Sync + fmt::Debug {
+    /// Connect to the database, bring its tables up to date and hand it
+    /// over.
+    ///
+    /// **One process at a time may have a database.** Two servers on one
+    /// would not tell their clients what the other changed. So this fails
+    /// if another process has the database open, on whatever machine, and
+    /// keeps others out until the [`Store`] is dropped or the process
+    /// ends, however it ends. Databases have locks for this that end with
+    /// a connection, such as Postgres's advisory locks.
+    async fn open(&self, purpose: StorePurpose) -> PluginResult<Arc<dyn Store>>;
+}
+
+/// What a database is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorePurpose {
+    /// A server starts. One that has no database yet gets an empty one.
+    Serve,
+    /// A command such as `rustscale policy get --offline` works on the
+    /// database of a server that is stopped. If there is none this is an
+    /// error, rather than an empty database for what may be a mistake in
+    /// the settings.
+    Command,
 }
 
 /// The settings in a plugin's section of the configuration file.

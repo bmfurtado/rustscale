@@ -180,7 +180,8 @@ enabled = true
 
 # Where users, nodes, keys and the policy are kept: a SQLite database file,
 # created on first start and readable by its owner only. Back it up together with the
-# Noise key. `backend = "memory"` keeps nothing across restarts.
+# Noise key. `backend = "memory"` keeps nothing across restarts, and
+# `backend = "plugin"` is for a build with a database of its own (docs/plugins.md).
 [store]
 backend = "sqlite"
 path = "/var/lib/rustscale/db.sqlite"

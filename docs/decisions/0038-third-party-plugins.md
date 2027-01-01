@@ -25,11 +25,18 @@ code.
 - **Building a plugin is synchronous and has no effects**, so that
   `configtest` can do it and check everything `serve` would. What needs
   another service is done on first use.
-- **First come the four kinds that add to a server**: browser logins,
-  credentials for devices, relays and DNS providers. Our own pre-auth keys
-  are judged before a plugin is asked, so a plugin does not see them.
-  Databases can follow in the same way. The policy engine stays ours: the
-  policy commands, the API and the console expect Tailscale's format.
+- **Five kinds of plugin**: browser logins, credentials for devices,
+  relays, DNS providers and databases. Our own pre-auth keys are judged
+  before a plugin is asked, so a plugin does not see them. The policy
+  engine stays ours: the policy commands, the API and the console expect
+  Tailscale's format.
+- **The configuration says that the database is a plugin's**, with
+  `backend = "plugin"` in `[store]`, besides the plugin's own section. A
+  server that changed to another database because a section came or went
+  would start without its users and devices.
+- **The plugin keeps other servers away from its database.** Only it
+  knows a lock that holds across machines. Our lock on a file beside the
+  database ([0003](0003-sqlite-store.md)) is for SQLite.
 
 ## Alternatives
 

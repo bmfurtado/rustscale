@@ -224,3 +224,75 @@ fn official_clients_get_certificates_through_the_dns_provider_of_a_plugin() {
     let published = zone.txt(&format!("_acme-challenge.{name}")).unwrap();
     assert_eq!(published.len(), 1, "{published:?}");
 }
+
+/// A server that keeps everything in the database of a plugin, in the
+/// directory to keep for as long as it is needed.
+fn with_cellar(config: &str) -> (tempfile::TempDir, RustscaleProcess) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cellar.sqlite");
+    let config =
+        format!("{config}\n[store]\nbackend = \"plugin\"\n[plugins.cellar]\npath = {path:?}\n");
+    let server = RustscaleProcess::start(badges(), &config).unwrap();
+    (dir, server)
+}
+
+#[test]
+fn a_server_keeps_everything_in_the_database_of_a_plugin() {
+    let (dir, mut server) = with_cellar("[derp]\nurls = []\n");
+    server.create_user("ops").unwrap();
+    let config = server.config_file().to_owned();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(badges());
+        let out = command.arg("--config").arg(&config).args(args).output();
+        let out = out.unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        match out.status.success() {
+            true => Ok(text(&out.stdout)),
+            false => Err(text(&out.stderr)),
+        }
+    };
+    let get = ["policy", "get", "--offline"];
+    let refused = run(&get).unwrap_err();
+    assert!(refused.contains("somebody is in the cellar"), "{refused}");
+
+    server.stop().unwrap();
+    let policy = dir.path().join("policy.hujson");
+    std::fs::write(&policy, r#"{"acls": []}"#).unwrap();
+    let file = policy.to_str().unwrap();
+    run(&["policy", "set", "--offline", "--file", file]).unwrap();
+    assert_eq!(run(&get).unwrap(), r#"{"acls": []}"#);
+    server.restart().unwrap();
+    assert_eq!(server.users().unwrap().len(), 1);
+    assert_eq!(server.policy().unwrap().unwrap(), r#"{"acls": []}"#);
+    assert!(!server.database().exists());
+
+    server.stop().unwrap();
+    std::fs::remove_file(dir.path().join("cellar.sqlite")).unwrap();
+    let refused = run(&get).unwrap_err();
+    assert!(refused.contains("the cellar is empty"), "{refused}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn official_clients_stay_joined_to_a_server_with_the_database_of_a_plugin() {
+    require_docker!();
+    let relay = EmbeddedRelay::new().unwrap();
+    let (_dir, mut server) = with_cellar(&relay.rustscale_config());
+    server.create_user("ops").unwrap();
+    let key = server.create_auth_key("ops", &["--reusable"]).unwrap();
+    let net = Network::create().unwrap();
+    let a = TailscaleNode::start(&net, "node-a").unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    server.join_by_address(&a, &key);
+    server.restart().unwrap();
+
+    // The first device is known after a restart, and comes back.
+    server.join_by_address(&b, &key);
+    b.wait_for_peers(1, Duration::from_secs(30)).unwrap();
+    server.wait_until("both nodes are online", Duration::from_secs(60), || {
+        let nodes = server.nodes().unwrap();
+        nodes.len() == 2 && nodes.iter().all(|node| node["online"] == true)
+    });
+    let pong = b.ping(&a.ipv4().unwrap()).unwrap();
+    assert!(pong.contains("pong"), "{pong}");
+}
