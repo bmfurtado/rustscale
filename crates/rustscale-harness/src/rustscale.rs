@@ -242,6 +242,16 @@ impl RustscaleProcess {
         &self.socket
     }
 
+    /// The server's config file.
+    pub fn config_file(&self) -> &Path {
+        &self.config_path
+    }
+
+    /// The server's SQLite database.
+    pub fn database(&self) -> PathBuf {
+        self.config_path.with_file_name("db.sqlite")
+    }
+
     /// Approve the node waiting at `login_url` and give it to `user`.
     pub fn register_node(&self, user: &str, login_url: &str) -> anyhow::Result<serde_json::Value> {
         let key = login_url.rsplit('/').next().unwrap_or_default();

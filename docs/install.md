@@ -100,6 +100,40 @@ docker exec rustscale rustscale preauthkeys create --user alice
 A command that reads a file, such as `policy set --file`, needs the file
 inside the container: mount it, or copy it in with `docker cp`.
 
+## When the server refuses its stored policy
+
+A server that cannot enforce the policy in its database does not start,
+which can happen after moving to another version. The log says what is
+wrong with it. Stop the server, so that it is not restarted in between,
+and mend the policy:
+
+```sh
+sudo systemctl stop rustscale
+sudo rustscale policy get --offline > policy.hujson
+# edit policy.hujson
+sudo rustscale policy set --offline --file policy.hujson
+sudo systemctl start rustscale
+```
+
+With Docker, run the commands in a container of their own, with the
+server's volumes and its own image: another version could take a policy
+the server refuses, and would move the database to its own version.
+
+```sh
+docker stop rustscale
+image=$(docker inspect -f '{{.Image}}' rustscale)
+docker run --rm --volumes-from rustscale "$image" \
+  policy get --offline > policy.hujson
+# edit policy.hujson
+docker run --rm --volumes-from rustscale \
+  -v ./policy.hujson:/policy.hujson:ro "$image" \
+  policy set --offline --file /policy.hujson
+docker start rustscale
+```
+
+Both commands refuse to work while a server runs on the database, in
+whichever container.
+
 ## Debian and Ubuntu package
 
 Each release has a package per architecture, `rustscale_<version>_amd64.deb`
@@ -448,6 +482,25 @@ adds. Connected nodes are told as soon as the policy is set.
 
 A node whose relay is removed while it is connected can take a few
 minutes to settle on another.
+
+## DNS zones
+
+Devices can be grouped under subdomains of `dns.base_domain`, for example
+one per site. Each zone has its own names, so there can be a `nas` in
+both:
+
+```sh
+rustscale zones create lisbon
+rustscale zones create porto
+rustscale nodes set-zone --identifier 3 lisbon   # nas.lisbon.<base domain>
+rustscale nodes set-zone --identifier 7 porto    # nas.porto.<base domain>
+```
+
+Devices find those in their own zone, and those in none, by the bare
+name. Use the full name for a device in another zone, and always with
+`tailscale ssh`: given a bare name, that command can pick a device of the
+same name in another zone. `nodes set-zone --none` takes a device out of
+its zone.
 
 ## First node
 

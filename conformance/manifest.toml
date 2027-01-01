@@ -528,6 +528,7 @@ source = "headscale"
 description = "Print the current policy"
 status = "partial"
 tests = [
+    "rustscale-server::a_policy_that_keeps_the_server_from_starting_is_replaced_offline",
     "rustscale-server::admin_policy_get_and_set",
     "rustscale-server::the_policy_decides_who_reaches_what",
 ]
@@ -539,6 +540,7 @@ source = "headscale"
 description = "Replace the policy"
 status = "partial"
 tests = [
+    "rustscale-server::a_policy_that_keeps_the_server_from_starting_is_replaced_offline",
     "rustscale-server::admin_policy_get_and_set",
     "rustscale-server::the_policy_decides_who_reaches_what",
     "rustscale-server::the_stored_policy_is_enforced_from_startup",
@@ -1112,10 +1114,11 @@ tests = [
 id = "dns.node-certificates"
 area = "dns"
 source = "headscale"
-description = "HTTPS certificates for nodes (`tailscale cert`, `tailscale serve` over HTTPS): `/machine/set-dns`, `DNSConfig.CertDomains`, the `https` capability; records published through RFC 2136 only. Checked with official clients; not yet compared with Headscale, whose pinned release lacks it (#136)"
+description = "HTTPS certificates for nodes (`tailscale cert`, `tailscale serve` over HTTPS): `/machine/set-dns`, `DNSConfig.CertDomains`, the `https` capability; records published through RFC 2136 only. Checked with official clients, and against Headscale 0.30 beta"
 status = "implemented"
 tests = [
     "rustscale-server::a_node_gets_a_certificate_for_its_name_and_serves_https_with_it",
+    "rustscale-server::a_node_gets_the_same_certificate_as_on_headscale",
     "rustscale-server::a_nameserver_that_refuses_the_update_fails_the_certificate",
     "rustscale-server::published_records_are_removed_when_the_server_stops",
     "rustscale-server::a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it",
@@ -1664,6 +1667,26 @@ tests = [
 ]
 
 [[feature]]
+id = "ext.dns-zones"
+area = "dns"
+source = "rustscale"
+description = "DNS zones: devices placed in subdomains of the base domain, with names unique in each (docs/decisions/0039)"
+# Administered from the command line. Auth keys, the API, the console and
+# the policy do not know zones yet (#33).
+status = "partial"
+tests = [
+    "rustscale-server::clients_find_each_other_by_the_dns_zones_they_are_in",
+    "rustscale-server::admin_zones_are_managed_and_nodes_placed_in_them",
+    "rustscale-core::each_zone_has_names_of_its_own",
+    "rustscale-core::a_chosen_name_moves_to_a_zone_or_the_move_is_refused",
+    "rustscale-core::a_node_in_a_zone_is_told_of_its_zone_first_and_answers_for_the_rest",
+    "rustscale-core::zones_are_created_and_deleted",
+    "rustscale-core::names_in_a_zone_keep_clear_of_its_dns_records",
+    "rustscale-core::a_zone_has_no_nameservers",
+    "rustscale-store-sqlite::given_names_are_unique",
+]
+
+[[feature]]
 id = "ext.mullvad-exit-nodes"
 area = "exit-providers"
 source = "rustscale"
@@ -1676,3 +1699,21 @@ area = "posture"
 source = "rustscale"
 description = "Device posture conditions in policy"
 status = "planned"
+
+[[feature]]
+id = "ext.own-plugins"
+area = "plugins"
+source = "rustscale"
+description = "Plugins from outside rustscale, compiled into a build of one's own: logins, credentials for devices, relays and DNS providers (docs/plugins.md)"
+status = "implemented"
+tests = [
+    "rustscale-example::official_clients_get_the_relays_of_a_plugin",
+    "rustscale-example::official_clients_join_with_the_credential_of_a_plugin",
+    "rustscale-example::official_clients_log_in_through_a_plugin",
+    "rustscale-example::official_clients_get_certificates_through_the_dns_provider_of_a_plugin",
+    "rustscale-example::a_build_with_a_plugin_names_it_and_checks_its_settings",
+    "rustscale-server::what_a_plugin_adds_reaches_the_server_once_it_is_configured",
+    "rustscale-server::devices_join_through_a_plugins_login_and_with_its_credential",
+    "rustscale-server::a_plugin_can_write_the_dns_records_of_certificates",
+    "rustscale-server::plugins_that_cannot_be_told_apart_or_are_missing_stop_the_start",
+]

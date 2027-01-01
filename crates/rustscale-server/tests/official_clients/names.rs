@@ -178,7 +178,7 @@ fn clients_resolve_each_other_by_magic_dns_name() {
 fn without_magic_dns_clients_are_told_it_is_off() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!("[dns]\nmagic_dns = false\n{}", relay.rustscale_config());
     let server = RustscaleProcess::start(bin, &config).unwrap();
@@ -219,7 +219,7 @@ fn but_for_the_exit_node_filter(mut dns: serde_json::Value) -> serde_json::Value
 fn clients_report_the_same_dns_settings_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     // Headscale in the harness uses this base domain.
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
@@ -285,7 +285,7 @@ fn clients_report_the_same_dns_settings_as_under_headscale() {
 fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     // Two nameservers that disagree about one name, so that the answer
     // shows which of them was asked.
     let everything = Nameserver::start(
@@ -390,7 +390,7 @@ fn clients_ask_the_configured_nameservers_and_answer_extra_records() {
 fn clients_answer_records_from_a_file_and_follow_its_changes() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records.json");
     let write = |addr: &str| {
@@ -431,7 +431,7 @@ fn clients_answer_records_from_a_file_and_follow_its_changes() {
 fn clients_report_the_same_records_from_a_file_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     // One file for both servers, with keys in the case Headscale's
     // documentation uses, in the case a Go program writes, and with a
     // key neither server knows.
@@ -497,7 +497,7 @@ fn clients_report_the_same_records_from_a_file_as_under_headscale() {
 fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Once with nameservers that replace the device's own, once with
     // nameservers that only stand in for missing ones.
@@ -590,7 +590,7 @@ fn clients_report_the_same_nameservers_and_records_as_under_headscale() {
 fn clients_ask_nextdns_as_the_policy_says_and_as_under_headscale() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let ours = r#"
         [dns]
@@ -677,4 +677,108 @@ fn clients_ask_nextdns_as_the_policy_says_and_as_under_headscale() {
                 .ok_or_else(|| format!("with {attributes} the client holds {dns:#}"))
         });
     }
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_find_each_other_by_the_dns_zones_they_are_in() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    for zone in ["lisbon", "porto"] {
+        server.admin(&["zones", "create", zone]).unwrap();
+    }
+    // Two devices call themselves `nas`, one at each site. The desk in
+    // Porto uses its client as people do, for the whole device.
+    let join = |node: TailscaleNode, zone: Option<&str>| {
+        server.join(&node, &key);
+        let nodes = server.nodes().unwrap();
+        let last = nodes.iter().filter_map(|n| n["id"].as_u64()).max().unwrap();
+        if let Some(zone) = zone {
+            let id = last.to_string();
+            server
+                .admin(&["nodes", "set-zone", "--identifier", &id, zone])
+                .unwrap();
+        }
+        (node, last.to_string())
+    };
+    let (laptop, _) = join(TailscaleNode::start(&net, "laptop").unwrap(), None);
+    let (lisbon, lisbon_id) = join(TailscaleNode::start(&net, "nas").unwrap(), Some("lisbon"));
+    let (porto, _) = join(TailscaleNode::start(&net, "nas").unwrap(), Some("porto"));
+    let desk = TailscaleNode::start_for_whole_device(&net, "desk").unwrap();
+    let (desk, _) = join(desk, Some("porto"));
+    let wait = Duration::from_secs(30);
+    for node in [&laptop, &lisbon, &porto, &desk] {
+        node.wait_for_peers(3, wait).unwrap();
+    }
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        server.eventually(wait, || done().then_some(()).ok_or(what.to_owned()));
+    };
+    until("the desk does not learn its zone", &|| {
+        desk.status().unwrap()["Self"]["DNSName"] == "desk.porto.rustscale.internal."
+    });
+
+    // Every client resolves every full name, in whatever zone it is, and
+    // knows which names nobody has.
+    let ip = |node: &TailscaleNode| node.ipv4().unwrap();
+    for node in [&laptop, &lisbon, &desk] {
+        for (name, address) in [
+            ("laptop", ip(&laptop)),
+            ("nas.lisbon", ip(&lisbon)),
+            ("nas.porto", ip(&porto)),
+            ("desk.porto", ip(&desk)),
+        ] {
+            let full = format!("{name}.rustscale.internal");
+            server.eventually(wait, || match node.resolve(&full) {
+                Ok(found) if found == [address.clone()] => Ok(()),
+                other => Err(format!(
+                    "{} finds {other:?} for {full}, not {address}; its DNS settings: {:#}",
+                    node.hostname(),
+                    node.dns_status().unwrap_or_default()
+                )),
+            });
+        }
+        for name in ["nas", "nobody", "nobody.lisbon", "nobody.porto"] {
+            let full = format!("{name}.rustscale.internal");
+            assert_eq!(node.resolve(&full).unwrap(), [] as [&str; 0], "{full}");
+        }
+    }
+
+    // A program on the desk finds its own zone's `nas` by the bare name,
+    // and so the devices in no zone. Another zone's it names in full:
+    // whether `nas.lisbon` is tried under the search domains differs
+    // between operating systems, and the one here does not.
+    let program = |name: &str| desk.resolve_as_program(name).unwrap();
+    assert_eq!(program("nas"), Some(ip(&porto)));
+    let other_zone = "nas.lisbon.rustscale.internal";
+    assert_eq!(program(other_zone), Some(ip(&lisbon)));
+    assert_eq!(program("laptop"), Some(ip(&laptop)));
+    lisbon.serve_greeting(8080, "lisbon").unwrap();
+    porto.serve_greeting(8080, "porto").unwrap();
+    let greeting = |name: &str| desk.read_greeting(name, 8080, wait).unwrap();
+    assert_eq!(greeting("nas.porto.rustscale.internal"), "porto");
+    assert_eq!(greeting("nas.lisbon.rustscale.internal"), "lisbon");
+
+    // Moved, a device is found in its new zone and no longer in the old.
+    let moved = server
+        .admin(&["nodes", "set-zone", "--identifier", &lisbon_id, "porto"])
+        .unwrap();
+    assert_eq!(
+        (&moved["name"], &moved["zone"]),
+        (&"nas-1".into(), &"porto".into())
+    );
+    until("the moved device is not found", &|| {
+        program("nas-1") == Some(ip(&lisbon))
+    });
+    assert_eq!(program(other_zone), None);
+    server
+        .admin(&["nodes", "set-zone", "--identifier", &lisbon_id, "--none"])
+        .unwrap();
+    until("the device is not found outside zones", &|| {
+        desk.resolve("nas.rustscale.internal")
+            .is_ok_and(|found| found == [ip(&lisbon)])
+    });
+    // Its own zone comes first.
+    assert_eq!(program("nas"), Some(ip(&porto)));
 }

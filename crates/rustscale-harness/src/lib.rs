@@ -14,6 +14,8 @@
 //! Environment variables:
 //! - `RUSTSCALE_TS_VERSION`: Tailscale image tag (default `stable`).
 //! - `RUSTSCALE_HEADSCALE_IMAGE`: reference Headscale image.
+//! - `RUSTSCALE_HEADSCALE_BETA_IMAGE`: the one for features only 0.30 has,
+//!   configured as that version wants it.
 //! - `RUSTSCALE_DEX_IMAGE`: the Dex identity provider image.
 //! - `RUSTSCALE_COREDNS_IMAGE`: the CoreDNS image for test nameservers.
 //! - `RUSTSCALE_BIND_IMAGE`: the BIND image for zones that take updates.
@@ -48,10 +50,10 @@ pub use acme::{AcmeServer, UpdatableZone};
 pub use apiclient::{ApiClient, Refusal};
 pub use browser::{Browser, Page};
 pub use certs::{IssuedCert, TestCa};
-pub use derp::{DerpMapServer, DerpRelay, EmbeddedRelay};
+pub use derp::{DerpMapServer, DerpRelay, EmbeddedRelay, Relay};
 pub use dex::Dex;
 pub use docker::{Container, Network, docker_missing, unique_name};
-pub use headscale::{Headscale, HeadscaleSetup};
+pub use headscale::{Headscale, HeadscaleCertificates, HeadscaleSetup};
 pub use kind::KindCluster;
 pub use logsink::LogSink;
 pub use nameserver::Nameserver;

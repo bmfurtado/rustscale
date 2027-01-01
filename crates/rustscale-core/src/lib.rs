@@ -27,6 +27,7 @@ mod source;
 mod ssh_check;
 mod users;
 mod web_session;
+mod zones;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};

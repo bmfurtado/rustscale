@@ -1,7 +1,7 @@
 //! The settings of the tailnet.
 
+use crate::admin;
 use clap::Subcommand;
-use rustscale_server::admin;
 
 use super::{Output, print_table};
 

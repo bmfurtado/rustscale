@@ -314,6 +314,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         &snapshot.dns,
         &extra_records,
     )
+    .placed_in(node.zone.as_deref(), &snapshot.zones, &config.base_domain)
     .asked_by(&node, policy.attributes(id));
     dns.cert_domains = cert_domain.into_iter().collect();
     Ok(Some(NetMap {

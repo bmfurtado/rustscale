@@ -78,6 +78,10 @@ pub struct Config {
     pub api: Api,
     #[serde(default)]
     pub web: Web,
+    /// The settings of plugins this build of rustscale was given, by
+    /// name; see `docs/plugins.md`. A plugin without a section is off.
+    #[serde(default)]
+    pub plugins: BTreeMap<String, rustscale_plugin_api::Settings>,
     /// How long one operation (a registration, a policy change, ...) may
     /// take before it is abandoned and undone, so that a stuck one
     /// cannot stall the others.
@@ -379,6 +383,11 @@ impl OidcConfig {
             }
             None => issuer.to_owned(),
         }
+    }
+
+    /// What the provider is called in its callback address.
+    pub(crate) fn login_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(OIDC)
     }
 
     /// The client secret, from the config or from its file.
@@ -777,7 +786,9 @@ impl Certificates {
         self.zone.as_deref().unwrap_or(base_domain)
     }
 
-    fn validate(&self, magic_dns: bool, base_domain: &str) -> anyhow::Result<()> {
+    /// `plugins` is whether the config has any: one may be the provider,
+    /// which shows when they are built.
+    fn validate(&self, magic_dns: bool, base_domain: &str, plugins: bool) -> anyhow::Result<()> {
         if !self.enabled {
             return Ok(());
         }
@@ -787,7 +798,7 @@ impl Certificates {
              node's MagicDNS name"
         );
         anyhow::ensure!(
-            self.provider.is_some(),
+            self.provider.is_some() || plugins,
             "dns.certificates is enabled without a [dns.certificates.provider]: the server \
              needs one to publish the DNS records that prove a node holds its name"
         );
@@ -932,7 +943,7 @@ pub fn extra_records_from_json(text: &str) -> anyhow::Result<Vec<DnsRecord>> {
 }
 
 impl Dns {
-    fn validate(&self, server_url: &str) -> anyhow::Result<()> {
+    fn validate(&self, server_url: &str, plugins: bool) -> anyhow::Result<()> {
         let domain = &self.base_domain;
         // A node name is a label of up to 63 bytes and a dot in front of
         // the domain, and a full name may not exceed 253.
@@ -943,7 +954,8 @@ impl Dns {
         );
         self.choices()?;
         self.records()?;
-        self.certificates.validate(self.may_be_on(), domain)?;
+        self.certificates
+            .validate(self.may_be_on(), domain, plugins)?;
         if !self.may_be_on() {
             return Ok(());
         }
@@ -1402,7 +1414,9 @@ impl Config {
         let config: Self = toml::from_str(text)?;
         check_server_url(&config.server_url)?;
         config.prefixes.validate()?;
-        config.dns.validate(&config.server_url)?;
+        config
+            .dns
+            .validate(&config.server_url, !config.plugins.is_empty())?;
         config.validate_login_providers()?;
         config.derp.validate(&config.server_url)?;
         config.auto_update.validate()?;

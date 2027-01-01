@@ -1,18 +1,23 @@
 //! A reference Headscale in a container, for differential tests.
 
+use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
+use crate::certs::TestCa;
 use crate::docker::{Container, Network, docker, unique_name};
 use crate::rustscale::free_port;
 
 /// Pinned so differential results don't move under us; bump deliberately.
 pub(crate) const DEFAULT_IMAGE: &str = "headscale/headscale:0.29.8";
 
+/// Pinned likewise. For features [`DEFAULT_IMAGE`] does not have yet.
+const BETA_IMAGE: &str = "headscale/headscale:0.30.0-beta.1";
+
 const CONFIG: &str = r#"
-server_url: http://@HOST@:@PORT@
+server_url: @URL@
 listen_addr: 0.0.0.0:@PORT@
 metrics_listen_addr: 127.0.0.1:9090
 grpc_listen_addr: 127.0.0.1:50443
@@ -40,7 +45,7 @@ database:
     path: /var/lib/headscale/db.sqlite
 dns:
   magic_dns: true
-  base_domain: ts.test
+  base_domain: @BASE@
 @DNS@
 unix_socket: /var/run/headscale/headscale.sock
 unix_socket_permission: "0770"
@@ -53,21 +58,47 @@ policy:
 /// nameservers, search domains or records.
 const PLAIN_DNS: &str = "  override_local_dns: false\n  nameservers:\n    global: []";
 
+const BASE_DOMAIN: &str = "ts.test";
+
+/// The names of the certificate files in Headscale's config directory.
+const CA_FILE: &str = "ca.pem";
+const CERT_FILE: &str = "cert.pem";
+const KEY_FILE: &str = "key.pem";
+
 /// The policy file's name in Headscale's config directory.
 const POLICY_FILE: &str = "policy.hujson";
 
 /// The extra records file's name in Headscale's config directory.
 const EXTRA_RECORDS_FILE: &str = "extra-records.json";
 
+/// Makes Headscale serve HTTPS with the certificate in its config
+/// directory.
+const TLS: &str =
+    "tls:\n  cert_path: /etc/headscale/cert.pem\n  key_path: /etc/headscale/key.pem\n";
+
 /// Headscale config with `host` as its network alias. `verify_clients`
 /// limits the embedded relay to nodes registered with this Headscale.
 pub(crate) fn config(host: &str, verify_clients: bool) -> String {
-    config_on(host, 8080, verify_clients, PLAIN_DNS, false)
+    config_on(
+        &format!("http://{host}:8080"),
+        8080,
+        verify_clients,
+        BASE_DOMAIN,
+        PLAIN_DNS,
+        false,
+    )
 }
 
 /// `dns` is YAML for the `dns` section after `magic_dns` and
 /// `base_domain`, indented by two spaces.
-fn config_on(host: &str, port: u16, verify_clients: bool, dns: &str, policy: bool) -> String {
+fn config_on(
+    url: &str,
+    port: u16,
+    verify_clients: bool,
+    base_domain: &str,
+    dns: &str,
+    policy: bool,
+) -> String {
     let policy = if policy {
         format!("/etc/headscale/{POLICY_FILE}")
     } else {
@@ -75,10 +106,27 @@ fn config_on(host: &str, port: u16, verify_clients: bool, dns: &str, policy: boo
     };
     CONFIG
         .replace("@POLICY@", &policy)
-        .replace("@HOST@", host)
+        .replace("@URL@", url)
         .replace("@PORT@", &port.to_string())
         .replace("@VERIFY@", &verify_clients.to_string())
+        .replace("@BASE@", base_domain)
         .replace("@DNS@", dns.trim_end_matches('\n'))
+}
+
+/// `config` as the beta takes it, which refuses settings that 0.30
+/// renamed or dropped. Adds [`TLS`].
+fn for_beta(config: &str) -> String {
+    let mut config = config.replace(
+        "automatically_add_embedded_derp_region",
+        "add_region_to_map",
+    );
+    for dropped in [
+        "grpc_listen_addr: 127.0.0.1:50443\n",
+        "  auto_update_enabled: false\n",
+    ] {
+        config = config.replace(dropped, "");
+    }
+    config + TLS
 }
 
 pub(crate) fn wait_ready(container: &Container) -> anyhow::Result<()> {
@@ -107,12 +155,74 @@ pub struct HeadscaleSetup<'a> {
     pub policy: Option<&'a str>,
     /// `node.expiry`, as for [`Headscale::start_with_node_expiry`].
     pub node_expiry: Option<&'a str>,
+    /// Have nodes get certificates for names under a domain in a zone,
+    /// and serve HTTPS, without which clients do not ask for any:
+    /// they have to trust [`Headscale::ca_file`].
+    /// Runs the 0.30 beta, the first version that can.
+    pub certificates: Option<HeadscaleCertificates<'a>>,
+}
+
+/// `dns.certificates` of a Headscale that writes to `zone`.
+#[derive(Debug, Clone, Copy)]
+pub struct HeadscaleCertificates<'a> {
+    /// The base domain of node names, in `zone`.
+    pub base_domain: &'a str,
+    pub zone: &'a crate::UpdatableZone,
+}
+
+impl HeadscaleCertificates<'_> {
+    /// More lines for the `dns` section.
+    fn dns(&self) -> anyhow::Result<String> {
+        let key = std::fs::read_to_string(self.zone.key_file())?;
+        Ok(format!(
+            "\n  certificates:\n    enabled: true\n    zone: {zone}\n  \
+             challenge:\n    resolvers: [\"{ip}:53\"]\n    provider:\n      \
+             name: rfc2136\n      server: \"{ip}:53\"\n      key_name: {name}\n      \
+             key_alg: hmac-sha256\n      key: \"{key}\"",
+            zone = self.zone.zone(),
+            ip = self.zone.ip(),
+            name = crate::UpdatableZone::KEY_NAME,
+            key = key.trim(),
+        ))
+    }
+}
+
+/// How one Headscale is run; the default is [`Headscale::start`]'s.
+struct Run<'a> {
+    port: u16,
+    base_domain: &'a str,
+    /// As [`config_on`] takes it.
+    dns: &'a str,
+    /// Sections after those of [`CONFIG`].
+    extra_config: &'a str,
+    docker_args: &'a [&'a str],
+    extra_records: Option<&'a str>,
+    policy: Option<&'a str>,
+    /// Run [`BETA_IMAGE`], serving HTTPS.
+    beta: bool,
+}
+
+impl Default for Run<'_> {
+    fn default() -> Self {
+        Self {
+            port: 8080,
+            base_domain: BASE_DOMAIN,
+            dns: PLAIN_DNS,
+            extra_config: "",
+            docker_args: &[],
+            extra_records: None,
+            policy: None,
+            beta: false,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Headscale {
     container: Container,
     port: u16,
+    /// Runs [`BETA_IMAGE`], whose command line differs, over HTTPS.
+    beta: bool,
     _config_dir: tempfile::TempDir,
 }
 
@@ -123,14 +233,20 @@ impl Headscale {
     /// Start Headscale on `net`, reachable by other containers as
     /// `http://headscale:8080`.
     pub fn start(net: &Network) -> anyhow::Result<Self> {
-        Self::run(net, 8080, PLAIN_DNS, "", &[], None)
+        Self::run(net, &Run::default())
     }
 
     /// Start a Headscale whose `dns` section, after `magic_dns: true`
     /// and `base_domain: ts.test`, is `dns`: YAML indented by two
     /// spaces, such as `"  search_domains: [corp.test]"`.
     pub fn start_with_dns(net: &Network, dns: &str) -> anyhow::Result<Self> {
-        Self::run(net, 8080, dns, "", &[], None)
+        Self::run(
+            net,
+            &Run {
+                dns,
+                ..Run::default()
+            },
+        )
     }
 
     /// Start a Headscale with several of its settings chosen at once.
@@ -139,8 +255,18 @@ impl Headscale {
             Some(expiry) => format!("node:\n  expiry: {expiry}\n"),
             None => String::new(),
         };
-        let dns = setup.dns.unwrap_or(PLAIN_DNS);
-        Self::run_with_policy(net, 8080, dns, &extra, &[], None, setup.policy)
+        let mut dns = setup.dns.unwrap_or(PLAIN_DNS).to_owned();
+        let mut run = Run {
+            extra_config: &extra,
+            policy: setup.policy,
+            ..Run::default()
+        };
+        if let Some(certificates) = &setup.certificates {
+            dns += &certificates.dns()?;
+            run.beta = true;
+            run.base_domain = certificates.base_domain;
+        }
+        Self::run(net, &Run { dns: &dns, ..run })
     }
 
     /// Start a Headscale that reads its extra DNS records from a file
@@ -150,7 +276,14 @@ impl Headscale {
             "  override_local_dns: false\n  nameservers:\n    global: []\n  \
              extra_records_path: /etc/headscale/{EXTRA_RECORDS_FILE}"
         );
-        Self::run(net, 8080, &dns, "", &[], Some(records))
+        Self::run(
+            net,
+            &Run {
+                dns: &dns,
+                extra_records: Some(records),
+                ..Run::default()
+            },
+        )
     }
 
     /// Like [`start`](Self::start), with Headscale's `node.expiry` set to
@@ -158,11 +291,10 @@ impl Headscale {
     pub fn start_with_node_expiry(net: &Network, expiry: &str) -> anyhow::Result<Self> {
         Self::run(
             net,
-            8080,
-            PLAIN_DNS,
-            &format!("node:\n  expiry: {expiry}\n"),
-            &[],
-            None,
+            &Run {
+                extra_config: &format!("node:\n  expiry: {expiry}\n"),
+                ..Run::default()
+            },
         )
     }
 
@@ -193,7 +325,16 @@ impl Headscale {
             crate::Dex::CLIENT_SECRET,
         );
         let publish = format!("127.0.0.1:{port}:{port}");
-        Self::run_with_policy(net, port, PLAIN_DNS, &oidc, &["-p", &publish], None, policy)
+        Self::run(
+            net,
+            &Run {
+                port,
+                extra_config: &oidc,
+                docker_args: &["-p", &publish],
+                policy,
+                ..Run::default()
+            },
+        )
     }
 
     /// A port for [`start_with_oidc`](Self::start_with_oidc). Headscale
@@ -209,58 +350,49 @@ impl Headscale {
         format!("http://{}:{port}/oidc/callback", Self::ALIAS)
     }
 
-    fn run(
-        net: &Network,
-        port: u16,
-        dns: &str,
-        extra_config: &str,
-        docker_args: &[&str],
-        extra_records: Option<&str>,
-    ) -> anyhow::Result<Self> {
-        Self::run_with_policy(
-            net,
-            port,
-            dns,
-            extra_config,
-            docker_args,
-            extra_records,
-            None,
-        )
-    }
-
-    fn run_with_policy(
-        net: &Network,
-        port: u16,
-        dns: &str,
-        extra_config: &str,
-        docker_args: &[&str],
-        extra_records: Option<&str>,
-        policy: Option<&str>,
-    ) -> anyhow::Result<Self> {
-        let image =
-            std::env::var("RUSTSCALE_HEADSCALE_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
+    fn run(net: &Network, run: &Run<'_>) -> anyhow::Result<Self> {
+        let (variable, default) = if run.beta {
+            ("RUSTSCALE_HEADSCALE_BETA_IMAGE", BETA_IMAGE)
+        } else {
+            ("RUSTSCALE_HEADSCALE_IMAGE", DEFAULT_IMAGE)
+        };
+        let image = std::env::var(variable).unwrap_or_else(|_| default.into());
         let config_dir = tempfile::tempdir()?;
-        std::fs::write(
-            config_dir.path().join("config.yaml"),
-            format!(
-                "{}{extra_config}",
-                config_on(Self::ALIAS, port, true, dns, policy.is_some())
-            ),
-        )?;
-        if let Some(policy) = policy {
+        let mut config = config_on(
+            &Self::url(run.port, run.beta),
+            run.port,
+            true,
+            run.base_domain,
+            run.dns,
+            run.policy.is_some(),
+        );
+        config += run.extra_config;
+        if run.beta {
+            config = for_beta(&config);
+        }
+        std::fs::write(config_dir.path().join("config.yaml"), config)?;
+        if let Some(policy) = run.policy {
             std::fs::write(config_dir.path().join(POLICY_FILE), policy)?;
         }
-        if let Some(records) = extra_records {
+        if let Some(records) = run.extra_records {
             std::fs::write(config_dir.path().join(EXTRA_RECORDS_FILE), records)?;
+        }
+        if run.beta {
+            let ca = TestCa::new()?;
+            let issued = ca.issue(&[Self::ALIAS])?;
+            std::fs::write(config_dir.path().join(CA_FILE), ca.ca_pem())?;
+            std::fs::write(config_dir.path().join(CERT_FILE), issued.cert_pem)?;
+            std::fs::write(config_dir.path().join(KEY_FILE), issued.key_pem)?;
         }
         let mount = format!("{}:/etc/headscale:ro", config_dir.path().display());
         let mut args = vec!["--network", net.name(), "--network-alias", Self::ALIAS];
-        args.extend_from_slice(docker_args);
+        args.extend_from_slice(run.docker_args);
         args.extend_from_slice(&["-v", &mount, &image, "serve"]);
         let container = Container::run(unique_name("headscale"), &args)?;
         let hs = Self {
             container,
-            port,
+            port: run.port,
+            beta: run.beta,
             _config_dir: config_dir,
         };
         wait_ready(&hs.container)?;
@@ -270,15 +402,7 @@ impl Headscale {
     /// Put Headscale on `net` as well, under the same name as on the
     /// network it was started on.
     pub fn join_network(&self, net: &Network) -> anyhow::Result<()> {
-        docker([
-            "network",
-            "connect",
-            "--alias",
-            Self::ALIAS,
-            net.name(),
-            self.container.name(),
-        ])
-        .map(drop)
+        net.connect(&self.container, Self::ALIAS)
     }
 
     /// Replace the policy file of a Headscale started with a policy,
@@ -291,7 +415,17 @@ impl Headscale {
     }
 
     pub fn login_server(&self) -> String {
-        format!("http://{}:{}", Self::ALIAS, self.port)
+        Self::url(self.port, self.beta)
+    }
+
+    fn url(port: u16, tls: bool) -> String {
+        let scheme = if tls { "https" } else { "http" };
+        format!("{scheme}://{}:{port}", Self::ALIAS)
+    }
+
+    /// The root certificate (PEM) clients must trust, when serving HTTPS.
+    pub fn ca_file(&self) -> Option<PathBuf> {
+        self.beta.then(|| self._config_dir.path().join(CA_FILE))
     }
 
     /// Press the button on Headscale's "Confirm node registration" page.
@@ -352,7 +486,8 @@ impl Headscale {
         users
             .as_array()
             .and_then(|a| a.iter().find(|u| u["name"] == name))
-            .and_then(|u| u["id"].as_u64())
+            // The beta prints ids as strings.
+            .and_then(|u| u["id"].as_u64().or_else(|| u["id"].as_str()?.parse().ok()))
             .context("new user not listed")
     }
 
@@ -375,19 +510,19 @@ impl Headscale {
     fn create_key(&self, user_id: u64, options: &[&str], tags: &[&str]) -> anyhow::Result<String> {
         let user = user_id.to_string();
         let tags = tags.join(",");
-        let mut args = vec![
-            "headscale",
-            "preauthkeys",
-            "create",
-            "--user",
-            &user,
-            "--expiration",
-            "1h",
-        ];
-        args.extend_from_slice(options);
-        if !tags.is_empty() {
-            args.extend_from_slice(&["--tags", &tags]);
+        let mut args = vec!["headscale"];
+        if self.beta {
+            // A key is a user's or for tags, not both.
+            let owner = if tags.is_empty() { &user } else { &tags };
+            args.extend_from_slice(&["auth", "keys", "create", owner, "--expiry", "1h"]);
+        } else {
+            args.extend_from_slice(&["preauthkeys", "create", "--user", &user]);
+            args.extend_from_slice(&["--expiration", "1h"]);
+            if !tags.is_empty() {
+                args.extend_from_slice(&["--tags", &tags]);
+            }
         }
+        args.extend_from_slice(options);
         let out = self.container.exec_ok(&args)?;
         out.lines()
             .last()

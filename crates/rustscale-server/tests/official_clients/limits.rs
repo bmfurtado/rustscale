@@ -84,7 +84,7 @@ async fn noise_key(port: u16) -> [u8; 32] {
 fn an_official_client_over_the_limit_on_logins_is_told_to_wait() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
         "trusted_proxies = [\"127.0.0.1\"]\n{}",

@@ -1,6 +1,20 @@
 //! DERP relays and peer relays.
 
 use super::*;
+#[cfg(feature = "derp-url")]
+use rustscale_harness::DerpRelay;
+#[cfg(feature = "derp-server")]
+use rustscale_harness::EmbeddedRelay;
+
+/// A network, and a rustscale server that relays for its nodes itself.
+#[cfg(feature = "derp-server")]
+fn setup_with_embedded_relay() -> (Network, EmbeddedRelay, RustscaleProcess) {
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
+    let server = RustscaleProcess::start(bin, &relay.rustscale_config()).unwrap();
+    (net, relay, server)
+}
 
 #[test]
 #[cfg(feature = "derp-url")]
@@ -50,6 +64,7 @@ fn clients_use_relays_from_a_fetched_derp_map_and_follow_its_changes() {
 }
 
 /// What two clients that may only talk through a relay report.
+#[cfg(feature = "derp-server")]
 #[derive(Debug, PartialEq, Eq)]
 struct Relayed {
     /// The relay each client calls home is the server's own.
@@ -66,6 +81,7 @@ struct Relayed {
 
 /// Join two clients that never talk directly and see what they make of
 /// the relay with region `id` and `code`.
+#[cfg(feature = "derp-server")]
 fn relayed(net: &Network, id: u32, code: &str, join: &dyn Fn(&TailscaleNode)) -> Relayed {
     let a = TailscaleNode::start_relay_only(net, "node-a").unwrap();
     let b = TailscaleNode::start_relay_only(net, "node-b").unwrap();
@@ -115,6 +131,7 @@ fn relayed(net: &Network, id: u32, code: &str, join: &dyn Fn(&TailscaleNode)) ->
 /// relay the way they use any relay outside tests: over TLS, checking the
 /// certificate.
 #[test]
+#[cfg(feature = "derp-server")]
 #[ignore = "needs docker; run in the integration CI job"]
 fn clients_use_the_embedded_relay_through_a_reverse_proxy() {
     require_docker!();
@@ -176,10 +193,11 @@ fn clients_use_the_embedded_relay_through_a_reverse_proxy() {
 /// address, make the relay their home, and reach each other through it,
 /// exactly as two nodes of a Headscale with its embedded relay do.
 #[test]
+#[cfg(feature = "derp-server")]
 #[ignore = "needs docker; run in the integration CI job"]
 fn nodes_reach_each_other_through_the_embedded_relay_as_under_headscale() {
     require_docker!();
-    let (net, relay, server) = setup();
+    let (net, relay, server) = setup_with_embedded_relay();
     server.create_user("alice").unwrap();
     let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
     let ours = relayed(
@@ -314,8 +332,10 @@ fn peer_relay_as_clients_see_it(
 #[ignore = "needs docker; run in the integration CI job"]
 fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
     require_docker!();
-    let (left, _relay, server) = setup();
+    // Before the relay, so that it is removed after it.
     let right = Network::create().unwrap();
+    let (left, relay, server) = setup();
+    relay.join_network(&right).unwrap();
     server.create_user("alice").unwrap();
     server.create_user("bob").unwrap();
     server.set_policy(&relay_policy("")).unwrap();
@@ -370,10 +390,11 @@ fn devices_connect_through_a_peer_relay_the_policy_grants_them() {
 /// its own: clients make that their relay and reach each other through
 /// it, and follow when the policy changes the region.
 #[test]
+#[cfg(feature = "derp-server")]
 #[ignore = "needs docker; run in the integration CI job"]
 fn clients_use_the_relays_the_policy_sets() {
     require_docker!();
-    let (net, relay, server) = setup();
+    let (net, relay, server) = setup_with_embedded_relay();
     server.create_user("alice").unwrap();
     let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
 

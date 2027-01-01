@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::admin;
+use crate::config::{Config, DEFAULT_ADMIN_SOCKET};
 use clap::ValueEnum;
-use rustscale_server::admin;
-use rustscale_server::config::{Config, DEFAULT_ADMIN_SOCKET};
 
 pub(crate) mod api_tokens;
 pub(crate) mod nodes;
@@ -15,6 +15,7 @@ pub(crate) mod settings;
 pub(crate) mod ssh_checks;
 pub(crate) mod users;
 pub(crate) mod web;
+pub(crate) mod zones;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Output {

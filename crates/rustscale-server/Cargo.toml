@@ -72,6 +72,7 @@ prometheus-client = "0.26"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"], optional = true }
 
 [dev-dependencies]
+futures-util = { workspace = true, features = ["async-await-macro"] }
 jsonschema = { version = "0.68", default-features = false }
 serde_norway = "0.9"
 rustscale-derp-server = { workspace = true, features = ["test-client"] }
