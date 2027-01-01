@@ -52,6 +52,8 @@ pub struct Case {
     pub policy: Value,
     /// One for each of [`USERS`].
     roles: Vec<Role>,
+    /// Which of [`USERS`] exist on this server only.
+    local: Vec<bool>,
     nodes: Vec<Node>,
 }
 
@@ -84,7 +86,7 @@ fn source() -> impl Strategy<Value = String> {
         3 => one_of(TAGS),
         2 => one_of(GROUPS),
         2 => one_of(&["autogroup:member", "autogroup:tagged"]),
-        1 => one_of(&["*", "user:*@example.com"]),
+        1 => one_of(&["*", "user:*@example.com", "autogroup:danger-all"]),
         1 => one_of(ADDRESSES),
         1 => host(),
     ]
@@ -352,7 +354,41 @@ pub fn case() -> impl Strategy<Value = Case> {
     (policy(), roles, nodes).prop_map(|(policy, roles, nodes)| Case {
         policy,
         roles,
+        local: vec![false; USERS.len()],
         nodes,
+    })
+}
+
+/// The same with what Headscale has no like for: users of this server,
+/// and sources and destinations that go by role.
+pub fn case_with_own_users() -> impl Strategy<Value = Case> {
+    let local = prop::collection::vec(prop::bool::weighted(0.3), USERS.len());
+    let role = one_of(&[
+        "autogroup:owner",
+        "autogroup:admin",
+        "autogroup:it-admin",
+        "autogroup:auditor",
+    ]);
+    let domain = one_of(&["user:*@example.com", "user:*@local"]);
+    (case(), local, prop::option::of(role), domain).prop_map(|(case, local, role, domain)| {
+        let sections = case.policy.as_object().unwrap();
+        let policy = sections.iter().map(|(section, value)| {
+            let mut text = value.to_string().replace("user:*@example.com", &domain);
+            if let Some(role) = role.as_ref().filter(|_| section != "groups") {
+                // In the place of one of the users.
+                text = text.replace("carol@example.org", role);
+            }
+            for (email, _) in USERS.iter().zip(&local).filter(|(_, local)| **local) {
+                let name = email.split('@').next().unwrap();
+                text = text.replace(email, &format!("{name}@local"));
+            }
+            (section.clone(), serde_json::from_str(&text).unwrap())
+        });
+        Case {
+            policy: Value::Object(policy.collect()),
+            local,
+            ..case
+        }
     })
 }
 
@@ -361,8 +397,8 @@ impl Case {
         let user = |(index, email): (usize, &&str)| PolicyUser {
             id: index as u64 + 1,
             name: email.split('@').next().unwrap().to_owned(),
-            local: false,
-            email: Some((*email).to_owned()),
+            local: self.local[index],
+            email: (!self.local[index]).then(|| (*email).to_owned()),
             role: self.roles[index],
         };
         USERS.iter().enumerate().map(user).collect()
@@ -427,7 +463,7 @@ impl std::fmt::Debug for Case {
                 write!(f, "\n  {section}: {value}")?;
             }
         }
-        write!(f, "\n  roles {:?}", self.roles)?;
+        write!(f, "\n  roles {:?}, local {:?}", self.roles, self.local)?;
         for node in self.nodes() {
             let routes: Vec<String> = node
                 .approved_routes

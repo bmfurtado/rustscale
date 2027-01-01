@@ -28,7 +28,7 @@ mod captures;
 mod cases;
 mod wire;
 use captures::CapturedRoutes;
-use cases::{Case, case};
+use cases::{Case, case_with_own_users};
 
 /// What devices were sent, by device. One that is not listed is not
 /// judged.
@@ -560,7 +560,7 @@ fn the_engine_does_what_the_specification_says() {
         failure_persistence: None,
         ..Config::default()
     });
-    let result = runner.run(&case(), |case| {
+    let result = runner.run(&case_with_own_users(), |case| {
         let text = case.policy.to_string();
         let Ok(policy) = Policy::parse(&text) else {
             return Ok(());
