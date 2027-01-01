@@ -744,11 +744,15 @@ fn a_marked_global_nameserver_is_asked_from_behind_an_exit_node() {
     let net = Network::create().unwrap();
     let relay = start_relay!(&net).unwrap();
     let global = Nameserver::start(&net, &[("db.corp.test", "10.1.1.1")]).unwrap();
+    // Asked for one domain, and not marked.
+    let lab = Nameserver::start(&net, &[("db.lab.test", "10.1.1.2")]).unwrap();
     let config = format!(
         "[dns]\nbase_domain = \"ts.test\"\noverride_local_dns = true\n\
          [dns.nameservers]\n\
-         global = [{{ address = \"{}\", use_with_exit_node = true }}]\n{}",
+         global = [{{ address = \"{}\", use_with_exit_node = true }}]\n\
+         split = {{ \"lab.test\" = [\"{}\"] }}\n{}",
         global.ip(),
+        lab.ip(),
         relay.rustscale_config()
     );
     let server =
@@ -761,18 +765,21 @@ fn a_marked_global_nameserver_is_asked_from_behind_an_exit_node() {
     server.join(&client, &key);
     // The exit node looks names up as its own machine does.
     router.set(&["--accept-dns=false"]).unwrap();
-    let asked = || {
-        server.eventually(Duration::from_secs(30), || {
-            match client.resolve("db.corp.test") {
-                Ok(found) if found == ["10.1.1.1"] => Ok(()),
-                other => Err(format!("{other:?}")),
-            }
-        });
-    };
-    asked();
+    let found = |name: &str| client.resolve(name).unwrap_or_default();
+    server.wait_until("both are asked", Duration::from_secs(30), || {
+        found("db.corp.test") == ["10.1.1.1"] && found("db.lab.test") == ["10.1.1.2"]
+    });
     use_as_exit_node(&server, &net, &router, &client);
 
-    asked();
+    server.wait_until(
+        "the unmarked one is not asked any more",
+        Duration::from_secs(30),
+        || found("db.lab.test").is_empty(),
+    );
+    server.wait_until("the marked one is", Duration::from_secs(30), || {
+        found("db.corp.test") == ["10.1.1.1"]
+    });
+    assert!(found("db.lab.test").is_empty());
 }
 
 #[test]
