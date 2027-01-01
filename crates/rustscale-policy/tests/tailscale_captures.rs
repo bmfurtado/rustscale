@@ -180,6 +180,7 @@ fn tailnet<D>(capture: &Capture<D>) -> (Vec<PolicyUser>, Vec<PolicyNode>, BTreeM
                 .filter(|route| node.routable_ips.contains(route))
                 .copied()
                 .collect(),
+            zone: None,
         });
     }
     (users, nodes, ids)

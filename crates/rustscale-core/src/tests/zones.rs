@@ -393,3 +393,25 @@ async fn a_key_has_a_zone_only_its_creator_may_place_devices_in() {
         assert!(net.delete_zone("lisbon").await.unwrap());
     }
 }
+
+#[tokio::test]
+async fn a_zone_the_policy_names_is_not_deleted() {
+    for store in both_stores() {
+        let net = Setup::on(store)
+            .policy(Arc::new(WordPolicy::default()))
+            .config(config())
+            .build();
+        let refused = net.set_policy("lisbon").await;
+        assert!(
+            matches!(&refused, Err(CoreError::Plugin(PluginError::Invalid(_)))),
+            "{refused:?}"
+        );
+        assert!(net.create_zone("lisbon").await.unwrap());
+        assert!(net.create_zone("porto").await.unwrap());
+        net.set_policy("lisbon").await.unwrap();
+        conflict(net.delete_zone("lisbon").await, "policy");
+        assert!(net.delete_zone("porto").await.unwrap());
+        net.set_policy("open").await.unwrap();
+        assert!(net.delete_zone("lisbon").await.unwrap());
+    }
+}

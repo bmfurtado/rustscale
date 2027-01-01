@@ -356,6 +356,71 @@ fn ssh_rules_decide_who_logs_in_as_whom() {
     refused(&laptop, "root");
 }
 
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn an_ssh_rule_opens_a_dns_zone_but_nobodys_own_device_to_others() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    for zone in ["lisbon", "porto"] {
+        server.admin(&["zones", "create", zone]).unwrap();
+    }
+    // Every port is open to everyone, so that SSH rules alone decide.
+    server
+        .set_policy(
+            r#"{
+                "tagOwners": {"tag:web": []},
+                "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+                "ssh": [{"action": "accept", "src": ["zone:lisbon"],
+                         "dst": ["zone:lisbon"], "users": ["root"]}],
+            }"#,
+        )
+        .unwrap();
+    let join = |user: &str, name: &str, options: &[&str]| {
+        let key = server.create_auth_key(user, options).unwrap();
+        let node = TailscaleNode::start_with_ssh(&net, name).unwrap();
+        server.join(&node, &key);
+        node
+    };
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let laptop = join("alice", "laptop", &["--zone", "lisbon"]);
+    let desk = join("alice", "desk", &["--zone", "lisbon"]);
+    let phone = join("bob", "phone", &["--zone", "lisbon"]);
+    let away = join("bob", "away", &["--zone", "porto"]);
+    let web = join("alice", "web", &["--zone", "lisbon", "--tag", "tag:web"]);
+    let wait = Duration::from_secs(30);
+    for node in [&desk, &web] {
+        node.enable_ssh()
+            .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    }
+    for node in [&laptop, &phone, &away] {
+        node.wait_for_peers(4, wait).unwrap();
+    }
+
+    let login = |from: &TailscaleNode, to: &TailscaleNode| {
+        let context = || format!("Server log:\n{}\n{}", server.logs(), to.container().logs());
+        let address = to.ipv4().unwrap();
+        eventually(wait, context, || {
+            from.ssh("root", &address, "whoami", Duration::from_secs(20))
+                .map_err(|e| e.to_string())
+        })
+    };
+    let root = SshLogin::In("root".to_owned());
+    for from in [&laptop, &phone] {
+        assert_eq!(login(from, &web), root, "{}", from.hostname());
+    }
+    assert_eq!(login(&laptop, &desk), root);
+    for (from, to) in [(&phone, &desk), (&away, &desk), (&away, &web)] {
+        let ended = login(from, to);
+        assert!(
+            matches!(ended, SshLogin::Refused(_)),
+            "{} to {}: {ended:?}",
+            from.hostname(),
+            to.hostname()
+        );
+    }
+}
+
 /// Check rules hold the same logins on each server, and the answer an
 /// administrator gives decides them the same way.
 #[test]

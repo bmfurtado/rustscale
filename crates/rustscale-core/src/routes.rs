@@ -233,9 +233,11 @@ impl Tailnet {
             Some(stored) => *stored = node.clone(),
             None => nodes.push(node.clone()),
         }
+        let zones = state.tailnet_settings().await?.zones;
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &zones,
         };
         let mut approved = node.approved_routes.clone();
         approved.extend(engine.auto_approved_routes(ctx, view, node.id)?);

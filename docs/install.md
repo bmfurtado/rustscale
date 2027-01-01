@@ -472,6 +472,15 @@ A key can place the devices that join with it:
 rustscale preauthkeys create --user alice --zone lisbon
 ```
 
+The policy can name a zone as a source or a destination:
+
+```json
+{"action": "accept", "src": ["zone:lisbon"], "dst": ["zone:lisbon:445"]}
+```
+
+In an SSH rule a zone as the destination means its tagged devices. A
+person's own device there opens to nobody but that person.
+
 The admin console has all of this too, for Owners, Admins and Network
 admins: zones are on the DNS page, and each machine's page changes its
 zone.

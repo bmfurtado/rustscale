@@ -58,6 +58,8 @@ pub struct PolicyNode {
     /// tags.
     pub user: Option<u64>,
     pub tags: BTreeSet<String>,
+    /// The DNS zone the device is in, if any.
+    pub zone: Option<String>,
     /// The device's tailnet addresses.
     pub ips: Vec<IpAddr>,
     /// Routes the device advertises that have been approved, including the
@@ -107,6 +109,14 @@ const RANDOMIZE_CLIENT_PORT: &str = "randomize-client-port";
 pub struct Tailnet<'a> {
     pub users: &'a [PolicyUser],
     pub nodes: &'a [PolicyNode],
+}
+
+impl<'a> Tailnet<'a> {
+    /// The devices in the DNS zone `zone`.
+    pub(crate) fn in_zone(self, zone: &str) -> impl Iterator<Item = &'a PolicyNode> {
+        let nodes = self.nodes.iter();
+        nodes.filter(move |node| node.zone.as_deref() == Some(zone))
+    }
 }
 
 fn net(text: &str) -> IpNet {
@@ -400,6 +410,11 @@ impl Policy {
             }
             Alias::Tag(tag) => {
                 for node in tailnet.nodes.iter().filter(|n| n.tags.contains(tag)) {
+                    node.add_ips_to(&mut set);
+                }
+            }
+            Alias::Zone(zone) => {
+                for node in tailnet.in_zone(zone) {
                     node.add_ips_to(&mut set);
                 }
             }
@@ -1901,6 +1916,7 @@ mod tests {
                 format!("fd7a:115c:a1e0::{id}").parse().unwrap(),
             ],
             approved_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
+            zone: None,
         }
     }
 

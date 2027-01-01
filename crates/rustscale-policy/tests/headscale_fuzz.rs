@@ -262,6 +262,7 @@ impl Case {
                 tags: node.tags.iter().map(|tag| (*tag).to_owned()).collect(),
                 ips: ips.iter().map(|ip| ip.parse::<IpAddr>().unwrap()).collect(),
                 approved_routes: node.routes.clone(),
+                zone: None,
             }
         };
         self.nodes.iter().enumerate().map(node).collect()

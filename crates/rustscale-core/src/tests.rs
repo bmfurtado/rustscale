@@ -299,9 +299,11 @@ impl PolicyEngine for WordPolicy {
         "test-word"
     }
 
-    fn check(&self, _: &Ctx, _: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
+    fn check(&self, _: &Ctx, view: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
         match text {
             "open" | "closed" | "checking" => Ok(()),
+            // Open too, for a tailnet that has the zone.
+            "lisbon" if view.is_none_or(|view| view.zones.contains("lisbon")) => Ok(()),
             other => Err(PluginError::Invalid(format!("unknown word {other:?}"))),
         }
     }

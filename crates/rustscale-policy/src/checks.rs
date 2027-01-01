@@ -111,9 +111,9 @@ fn host_and_port(dst: &str) -> Result<(&str, u16), String> {
             (host, port, false)
         }
     };
-    // Tags and groups carry a colon of their own; nothing else may, which
+    // Tags, groups and zones carry a colon of their own; nothing else may, which
     // also keeps autogroups out: none of them names one host.
-    let prefixed = ["tag:", "group:", "user:"]
+    let prefixed = ["tag:", "group:", "user:", "zone:"]
         .iter()
         .any(|prefix| host.starts_with(prefix));
     if !bracketed && !prefixed && host.contains(':') {
@@ -324,7 +324,8 @@ impl Policy {
 impl Policy {
     /// A tailnet made up from the policy alone, to run its tests in when
     /// the real one is out of reach: every user the policy names, with one
-    /// device each, and one device for every tag. Their addresses are in
+    /// device each, and one device for every tag and for every DNS zone it
+    /// names. Their addresses are in
     /// no range the policy writes out, unless that range takes in the
     /// whole tailnet or the policy leaves too few others.
     ///
@@ -333,46 +334,13 @@ impl Policy {
     pub fn stand_in_tailnet(&self) -> (Vec<PolicyUser>, Vec<PolicyNode>) {
         let mut names = BTreeSet::new();
         let mut written: Vec<IpNet> = Vec::new();
-        {
-            let mut see = |alias: &Alias| match alias {
-                Alias::User(name) => {
-                    names.insert(name.clone());
-                }
-                Alias::Prefix(net) => written.push(*net),
-                _ => {}
-            };
-            for acl in &self.acls {
-                acl.sources.iter().for_each(&mut see);
-                acl.destinations.iter().for_each(|dst| see(&dst.alias));
+        self.each_alias(&mut |alias| match alias {
+            Alias::User(name) => {
+                names.insert(name.clone());
             }
-            for grant in &self.grants {
-                grant.sources.iter().for_each(&mut see);
-                grant.destinations.iter().for_each(&mut see);
-            }
-            for rule in &self.ssh {
-                rule.sources.iter().for_each(&mut see);
-                rule.destinations.iter().for_each(&mut see);
-            }
-            for test in &self.ssh_tests {
-                for written in std::iter::once(&test.src).chain(&test.dst) {
-                    if let Ok(alias) = Alias::parse(written) {
-                        see(&alias);
-                    }
-                }
-            }
-            for test in &self.tests {
-                if let Ok(alias) = Alias::parse(test.src.trim()) {
-                    see(&alias);
-                }
-                for dst in test.accept.iter().chain(&test.deny) {
-                    if let Ok((host, _)) = host_and_port(dst)
-                        && let Ok(alias) = Alias::parse(host)
-                    {
-                        see(&alias);
-                    }
-                }
-            }
-        }
+            Alias::Prefix(net) => written.push(*net),
+            _ => {}
+        });
         names.extend(self.groups.values().flatten().cloned());
         for owner in self.tag_owners.values().flatten() {
             if let Owner::User(name) = owner {
@@ -430,6 +398,7 @@ impl Policy {
                 id: nodes.len() as u64 + 1,
                 user: Some(user.id),
                 tags: BTreeSet::new(),
+                zone: None,
                 ips: addresses(),
                 approved_routes: Vec::new(),
             });
@@ -439,11 +408,73 @@ impl Policy {
                 id: nodes.len() as u64 + 1,
                 user: None,
                 tags: BTreeSet::from([tag.clone()]),
+                zone: None,
+                ips: addresses(),
+                approved_routes: Vec::new(),
+            });
+        }
+        for zone in self.zones() {
+            nodes.push(PolicyNode {
+                id: nodes.len() as u64 + 1,
+                user: None,
+                // A tag no policy can name. SSH rules open only the
+                // tagged devices of a zone to everyone they let in.
+                tags: BTreeSet::from(["tag:".to_owned()]),
+                zone: Some(zone),
                 ips: addresses(),
                 approved_routes: Vec::new(),
             });
         }
         (users, nodes)
+    }
+
+    /// The DNS zones the policy names, in its rules, attributes and tests.
+    pub fn zones(&self) -> BTreeSet<String> {
+        let mut zones = BTreeSet::new();
+        let mut see = |alias: &Alias| {
+            if let Alias::Zone(zone) = alias {
+                zones.insert(zone.clone());
+            }
+        };
+        self.each_alias(&mut see);
+        let attributes = self.node_attrs.iter();
+        attributes.flat_map(|entry| &entry.targets).for_each(see);
+        zones
+    }
+
+    /// Shows `see` whatever the rules and the policy's tests name.
+    fn each_alias(&self, see: &mut dyn FnMut(&Alias)) {
+        for acl in &self.acls {
+            acl.sources.iter().for_each(&mut *see);
+            acl.destinations.iter().for_each(|dst| see(&dst.alias));
+        }
+        for grant in &self.grants {
+            grant.sources.iter().for_each(&mut *see);
+            grant.destinations.iter().for_each(&mut *see);
+        }
+        for rule in &self.ssh {
+            rule.sources.iter().for_each(&mut *see);
+            rule.destinations.iter().for_each(&mut *see);
+        }
+        for test in &self.ssh_tests {
+            for written in std::iter::once(&test.src).chain(&test.dst) {
+                if let Ok(alias) = Alias::parse(written) {
+                    see(&alias);
+                }
+            }
+        }
+        for test in &self.tests {
+            if let Ok(alias) = Alias::parse(test.src.trim()) {
+                see(&alias);
+            }
+            for dst in test.accept.iter().chain(&test.deny) {
+                if let Ok((host, _)) = host_and_port(dst)
+                    && let Ok(alias) = Alias::parse(host)
+                {
+                    see(&alias);
+                }
+            }
+        }
     }
 }
 
@@ -541,6 +572,7 @@ mod tests {
                 format!("fd7a:115c:a1e0::{id}").parse().unwrap(),
             ],
             approved_routes: Vec::new(),
+            zone: None,
         }
     }
 

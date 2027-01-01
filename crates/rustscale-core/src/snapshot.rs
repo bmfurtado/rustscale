@@ -54,6 +54,7 @@ impl Snapshot {
         TailnetView {
             users: &self.users,
             nodes: &self.nodes,
+            zones: &self.zones,
         }
     }
 }
