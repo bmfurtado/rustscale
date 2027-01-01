@@ -1,6 +1,6 @@
 # 0035: When devices and users were last seen
 
-Status: proposed (2027-01-01). Follows Tailscale's service, as the
+Status: accepted by the maintainer (2027-01-01). Follows Tailscale's service, as the
 maintainer asks for where its behaviour is known.
 
 ## Context
