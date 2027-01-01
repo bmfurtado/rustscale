@@ -14,6 +14,47 @@ import { base, inBrowser, need, picture, signIn } from "./browser.mjs";
 const login = need("CONSOLE_LOGIN");
 const role = need("CONSOLE_ROLE");
 
+/**
+ * An open page refreshes itself without passing for a person, and a
+ * person at it is told of although they ask the server for nothing.
+ */
+const useIsTold = async (page) => {
+  await page.clock.install();
+  await page.goto(`${base}/admin/machines`);
+  await page.getByRole("heading", { name: "Machines" }).waitFor();
+  await page.waitForLoadState("networkidle");
+  const asked = [];
+  page.on("request", (request) => {
+    const background = "x-rustscale-background" in request.headers();
+    asked.push(`${new URL(request.url()).pathname} ${background ? "by itself" : "for a person"}`);
+  });
+  const passes = async (ms) => {
+    asked.length = 0;
+    await page.clock.runFor(ms);
+    await page.waitForLoadState("networkidle");
+  };
+  const refresh = "/api/v2/tailnet/-/devices by itself";
+  const report = "/admin/api/session for a person";
+
+  await page.mouse.move(100, 100);
+  await passes(61_000);
+  assert.deepEqual(asked, [refresh, refresh, refresh, refresh]);
+  // The pointer is where it was: the page alone may have moved.
+  await page.mouse.move(100, 100);
+  assert.ok(!asked.includes(report), asked.join("\n"));
+
+  for (const input of [() => page.mouse.move(120, 100), () => page.keyboard.press("Shift")]) {
+    asked.length = 0;
+    const told = page.waitForRequest(`${base}/admin/api/session`);
+    await input();
+    await input();
+    await told;
+    assert.deepEqual(asked, [report]);
+    await passes(61_000);
+    assert.ok(!asked.includes(report), asked.join("\n"));
+  }
+};
+
 // Expected: asking who is signed in while nobody is.
 await inBrowser(/401/, async (page, context) => {
   // Nobody is signed in: the console says so and offers the way in.
@@ -51,6 +92,8 @@ await inBrowser(/401/, async (page, context) => {
   assert.equal(page.url(), `${base}/admin`);
   await page.reload();
   await page.getByRole("heading", { name: "Overview" }).waitFor();
+
+  await useIsTold(page);
 
   // Signing out is a request that changes something: the browser must
   // send what the server asks of such a request.

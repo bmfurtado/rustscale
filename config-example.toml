@@ -153,8 +153,8 @@ enabled = false
 enabled = true
 # How long a sign-in lasts.
 session_lifetime = "30d"
-# End a session that has not been used for this long. Left out, a session
-# runs for its whole lifetime.
+# End a session that nobody has used for this long; a page left open is not
+# use. Left out, a session runs for its whole lifetime.
 # session_idle_timeout = "1h"
 
 [taildrop]

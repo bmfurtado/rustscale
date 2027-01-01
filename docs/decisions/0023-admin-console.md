@@ -49,7 +49,11 @@ ready components).
 4. **A session lasts 30 days**, as on Tailscale. `[web]
    session_lifetime` changes it. `session_idle_timeout`, off by default,
    ends a session that goes unused, as Tailscale's optional setting
-   does (5 minutes at least).
+   does (5 minutes at least). Tailscale does not document what counts
+   as use. Here it is what a person does: requests they cause, and
+   typing or moving the pointer, of which the console tells the server
+   once a minute at most. An open page that refreshes itself does not
+   count.
 5. **The role is read at every request.** A session records who, never
    what they may do. Losing the role or being removed ends the session
    at the next request, and regaining the role does not bring it back.

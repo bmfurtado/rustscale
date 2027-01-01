@@ -4,7 +4,7 @@
 //! `tests/interactive_login.rs`.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -12,7 +12,7 @@ use rustscale_types::{NodeId, Role, User};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::{CSRF_HEADER, SessionInfo};
+use super::{BACKGROUND_HEADER, CSRF_HEADER, SessionInfo};
 use crate::login::tests::{Page, Site, StubProvider, site};
 
 /// A provider that gives alice the role of an admin and has no word on
@@ -754,6 +754,40 @@ async fn the_console_page_answers_its_addresses_and_loads_only_from_this_server(
         page.body
     );
     assert!(page.body.contains("href=\"/admin/login\""), "{}", page.body);
+}
+
+/// The console's own refreshes are answered and are not use of the
+/// session; a request that changes something is, whatever it says.
+#[tokio::test]
+async fn a_page_left_open_does_not_keep_its_session_in_use() {
+    let site = site("https://rs.example", None);
+    site.local_user("erin", Role::NetworkAdmin).await;
+    let (cookie, csrf) = site.console_of("erin").await;
+    let store = &site.state.tailnet.plugins().store;
+    let id = store.list_web_sessions().await.unwrap()[0].id;
+    let before = SystemTime::now() - Duration::from_secs(600);
+    let validate = ("POST", "/api/v2/tailnet/-/acl/validate");
+    for ((method, path), background, counts) in [
+        (DEVICES, true, false),
+        (("GET", "/admin/api/session"), true, false),
+        (DEVICES, false, true),
+        (validate, true, true),
+    ] {
+        store.touch_web_session(id, before).await.unwrap();
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, &cookie)
+            .header(CSRF_HEADER, &csrf);
+        if background {
+            req = req.header(BACKGROUND_HEADER, "1");
+        }
+        let req = req.body(Body::from("{}")).unwrap();
+        let res = site.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{method} {path}");
+        let seen = store.list_web_sessions().await.unwrap()[0].last_seen;
+        assert_eq!(seen > before, counts, "{method} {path}");
+    }
 }
 
 const DEVICES: (&str, &str) = ("GET", "/api/v2/tailnet/-/devices");
