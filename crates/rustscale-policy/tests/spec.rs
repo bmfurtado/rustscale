@@ -5,7 +5,8 @@
 //! policy, a tailnet and the packet filter of every device, it looks for
 //! a packet that a filter treats otherwise than the policy means. It
 //! tries every combination that can make a difference, so finding none
-//! settles it for that policy and tailnet.
+//! settles it for that policy and tailnet. It also says which peers each
+//! device is told about.
 //!
 //! Run with: cargo test -p rustscale-policy --test spec -- --ignored
 
@@ -73,7 +74,8 @@ impl Spec {
     }
 
     /// The packets `filters` treat otherwise than `policy` means, one for
-    /// each device that has any.
+    /// each device that has any, and the `peers` a device is told about
+    /// or not told about by mistake.
     ///
     /// A case that ends the program fails, and the program is started
     /// again: otherwise every later case would fail too.
@@ -83,6 +85,7 @@ impl Spec {
         users: &[PolicyUser],
         nodes: &[PolicyNode],
         filters: &BTreeMap<u64, Value>,
+        peers: &BTreeMap<u64, Vec<u64>>,
     ) -> Result<Vec<Value>, TestCaseError> {
         let policy: Value = serde_json::from_str(&hujson::to_json(policy).unwrap()).unwrap();
         let users: Vec<Value> = users
@@ -103,8 +106,7 @@ impl Spec {
                 })
             })
             .collect();
-        let question =
-            json!({"policy": policy, "users": users, "nodes": nodes, "filters": filters});
+        let question = json!({"policy": policy, "users": users, "nodes": nodes, "filters": filters, "peers": peers});
         let mut line = String::new();
         let asked =
             writeln!(self.questions, "{question}").and_then(|()| self.answers.read_line(&mut line));
@@ -165,7 +167,8 @@ fn from_env<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 /// The specification describes what Tailscale does: every filter
-/// Tailscale sent lets in what the specification says, and no more.
+/// Tailscale sent lets in what the specification says and no more, and
+/// every device was told about the peers it names.
 #[test]
 #[ignore = "needs Lean"]
 fn the_specification_describes_tailscale() {
@@ -179,13 +182,23 @@ fn the_specification_describes_tailscale() {
             }
             let (users, nodes, ids) = captures::tailnet(&capture);
             let mut filters: BTreeMap<u64, Value> = BTreeMap::new();
+            let mut peers: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
             for (name, device) in &capture.devices {
                 let rules = device.get("packet_filter_rules").cloned();
+                let told = device.get("peers").and_then(Value::as_array);
+                let told = told
+                    .into_iter()
+                    .flatten()
+                    .map(|peer| ids[peer.as_str().unwrap()]);
+                let pair = (capture.test_id.as_str(), name.as_str());
+                if !captures::PEERS_NOT_COMPARED.contains(&pair) {
+                    peers.insert(ids[name], told.collect());
+                }
                 filters.insert(ids[name], rules.unwrap_or_else(|| json!([])));
             }
             policies += 1;
             devices += filters.len();
-            let found = spec.wrong(&capture.policy, &users, &nodes, &filters);
+            let found = spec.wrong(&capture.policy, &users, &nodes, &filters, &peers);
             for packet in found.unwrap_or_else(|e| panic!("{}: {e}", capture.test_id)) {
                 wrong.push(format!("{}: {packet}", capture.test_id));
             }
@@ -214,8 +227,16 @@ fn the_engine_does_what_the_specification_says() {
         };
         judged.set(judged.get() + 1);
         let (users, nodes) = (Case::users(), case.nodes());
+        let evaluation = policy.evaluate(Tailnet {
+            users: &users,
+            nodes: &nodes,
+        });
+        let ids = nodes.iter().map(|node| node.id);
+        let peers = ids.map(|id| (id, evaluation.peers(id).collect())).collect();
         let filters = filters(&policy, &users, &nodes);
-        let wrong = spec.borrow_mut().wrong(&text, &users, &nodes, &filters)?;
+        let wrong = spec
+            .borrow_mut()
+            .wrong(&text, &users, &nodes, &filters, &peers)?;
         prop_assert!(
             wrong.is_empty(),
             "the engine and the specification differ: {wrong:?}"

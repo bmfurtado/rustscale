@@ -34,6 +34,10 @@ language for both programs and proofs. Its centre is one definition,
 - **A change of meaning starts in the specification**, in the same pull
   request as the engine's.
 
+- **Three one-sided peer rules are described, not explained.** Tailscale
+  tells a device about another that is not told about it in three cases
+  that only the captures show. `PolicySpec/Peers.lean` names them.
+
 Lean is needed to run these checks and not to build or run the server.
 
 ## Alternatives
@@ -51,7 +55,7 @@ Lean is needed to run these checks and not to build or run the server.
 Answers to what a device itself began, which the client lets in whatever
 the policy says.
 
-Peer lists, routes devices are told of, capabilities (`app`), SSH rules,
+The routes devices are told of, capabilities (`app`), SSH rules,
 `nodeAttrs`, `autoApprovers`, who may give a tag, and which policies are
 refused. That trying the chosen addresses and ports tries everything is
 argued in a comment, not proved.

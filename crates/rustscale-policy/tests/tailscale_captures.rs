@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 
 mod captures;
 mod wire;
-use captures::{Capture, load, tailnet};
+use captures::{Capture, PEERS_NOT_COMPARED, load, tailnet};
 use wire::{Normal, WireRule};
 
 #[derive(Debug, Deserialize)]
@@ -359,46 +359,6 @@ const SSH_TEST_GAPS: &[(&str, &str)] = &[];
 fn ssh_tests_pass_and_fail_as_on_tailscale() {
     check_against_known_gaps(test_failures::<SshDevice>("sshtest", 53), SSH_TEST_GAPS);
 }
-
-/// Peer lists left out of the comparison, as capture and device.
-/// In these captures routers that overlap the tailnet's own address
-/// range were sent every device as a peer, whatever the policy says,
-/// which Tailscale's answer elsewhere contradicts. Headscale leaves the
-/// same ones out of its own comparison for that reason. The test fails
-/// once one of them matches.
-const PEERS_NOT_COMPARED: &[(&str, &str)] = &[
-    ("routes-t1-auto-v4-default", "ovl-r-ctrl"),
-    ("routes-t1-auto-v4-default", "ovl-r-host4"),
-    ("routes-t1-auto-v4-default", "ovl-r-host6"),
-    ("routes-t1-auto-v4-default", "ovl-r-mapped"),
-    ("routes-t1-auto-v4-default", "ovl-r-narrow"),
-    ("routes-t1-auto-v4-default", "ovl-r-via"),
-    ("routes-t1-auto-v4-default", "ovl-r-wide-in"),
-    ("routes-t2-auto-v6-default", "ovl-r-ctrl"),
-    ("routes-t2-auto-v6-default", "ovl-r-host4"),
-    ("routes-t2-auto-v6-default", "ovl-r-host6"),
-    ("routes-t2-auto-v6-default", "ovl-r-mapped"),
-    ("routes-t2-auto-v6-default", "ovl-r-narrow"),
-    ("routes-t2-auto-v6-default", "ovl-r-via"),
-    ("routes-t3-auto-narrow-keys", "ovl-r-ctrl"),
-    ("routes-t3-auto-narrow-keys", "ovl-r-host4"),
-    ("routes-t3-auto-narrow-keys", "ovl-r-host6"),
-    ("routes-t3-auto-narrow-keys", "ovl-r-mapped"),
-    ("routes-t3-auto-narrow-keys", "ovl-r-narrow"),
-    ("routes-t3-auto-narrow-keys", "ovl-r-via"),
-    ("routes-t4-admin", "ovl-r-ctrl"),
-    ("routes-t4-admin", "ovl-r-host4"),
-    ("routes-t4-admin", "ovl-r-host6"),
-    ("routes-t4-admin", "ovl-r-mapped"),
-    ("routes-t4-admin", "ovl-r-narrow"),
-    ("routes-t4-admin", "ovl-r-via"),
-    ("routes-t5-oauth-routes-scope", "ovl-r-ctrl"),
-    ("routes-t5-oauth-routes-scope", "ovl-r-host4"),
-    ("routes-t5-oauth-routes-scope", "ovl-r-host6"),
-    ("routes-t5-oauth-routes-scope", "ovl-r-mapped"),
-    ("routes-t5-oauth-routes-scope", "ovl-r-narrow"),
-    ("routes-t5-oauth-routes-scope", "ovl-r-via"),
-];
 
 #[test]
 fn route_packet_filters_match_tailscale() {

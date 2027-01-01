@@ -28,6 +28,15 @@ def judge (line : String) : Except String Json := do
       wrong := wrong.push <| Json.mkObj [
         ("device", d.id), ("src", showAddr k.src), ("dst", showAddr k.dst),
         ("proto", k.proto), ("port", k.port), ("allowed", allows p t d k)]
+  if let .ok told := j.getObjVal? "peers" then
+    let points := points p t
+    for d in devices do
+      let .ok peers := told.getObjValAs? (List Nat) (toString d.id) | continue
+      for other in devices do
+        let should := sees p t points d other
+        if should != peers.contains other.id then
+          wrong := wrong.push <| Json.mkObj [
+            ("device", d.id), ("peer", other.id), ("sees", should)]
   return Json.mkObj [("wrong", .arr wrong)]
 
 partial def main : IO Unit := do

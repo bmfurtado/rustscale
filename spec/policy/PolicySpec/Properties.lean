@@ -1,4 +1,4 @@
-import PolicySpec.Meaning
+import PolicySpec.Peers
 
 /-! What holds for every policy, every tailnet and every packet. -/
 
@@ -77,5 +77,18 @@ theorem wildcard_is_the_tailnet (p : Policy) (t : Tailnet) (a : Addr)
     (h : isSource p t .wildcard a = true) :
     isTailnet a = true ∨ ∃ d ∈ t.devices, d.routesSubnet a = true := by
   simpa [isSource] using h
+
+/-- Devices of which one may send to the other are told about each
+other, both ways. -/
+theorem whoever_may_send_is_seen (p : Policy) (t : Tailnet) (points : List Addr) (a b : Device)
+    (hne : a.id ≠ b.id) (h : maySend p t points a b = true) :
+    sees p t points a b = true ∧ sees p t points b a = true := by
+  simp [sees, h, hne, Ne.symm hne]
+
+/-- One user's untagged devices are told about each other whatever the
+rules say. -/
+theorem own_devices_are_seen (p : Policy) (t : Tailnet) (points : List Addr) (a b : Device)
+    (hne : a.id ≠ b.id) (h : sameUser a b = true) : sees p t points a b = true := by
+  simp [sees, h, hne]
 
 end PolicySpec
