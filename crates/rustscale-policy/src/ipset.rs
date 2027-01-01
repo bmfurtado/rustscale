@@ -511,4 +511,30 @@ mod tests {
         assert_eq!(net_string("fd7a::1/128".parse().unwrap()), "fd7a::1");
         assert_eq!(net_string("10.0.0.0/8".parse().unwrap()), "10.0.0.0/8");
     }
+
+    #[test]
+    fn a_range_runs_upwards_in_one_family() {
+        for refused in [
+            "10.0.0.2-10.0.0.1",
+            "10.0.0.1-fd7a::1",
+            "10.0.0.1-",
+            "10.0.0.1",
+        ] {
+            let read = IpSet::parse(refused);
+            assert_eq!(read.is_some(), !refused.contains('-'), "{refused}");
+        }
+        assert_eq!(IpSet::parse("10.0.0.1-10.0.0.1"), IpSet::parse("10.0.0.1"));
+    }
+
+    #[test]
+    fn the_first_free_address_may_be_below_what_is_taken() {
+        let net = "10.0.0.0/29".parse().unwrap();
+        let free = |taken: &[&str]| set(taken).first_free_in(net).map(|ip| ip.to_string());
+        assert_eq!(free(&["10.0.0.3"]).as_deref(), Some("10.0.0.1"));
+        assert_eq!(
+            free(&["10.0.0.0/31", "10.0.0.3"]).as_deref(),
+            Some("10.0.0.2")
+        );
+        assert_eq!(free(&["10.0.0.0/29"]), None);
+    }
 }
