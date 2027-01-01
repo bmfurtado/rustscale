@@ -254,6 +254,8 @@ struct WordPolicy {
     checking: Mutex<bool>,
     /// How often it was asked what its policy means.
     asked: Mutex<usize>,
+    /// A tailnet that loses its zone `lisbon` right after the next check.
+    loses_lisbon: Mutex<Option<Tailnet>>,
 }
 
 /// What a [`WordPolicy`] that is not closed means for a tailnet.
@@ -300,12 +302,24 @@ impl PolicyEngine for WordPolicy {
     }
 
     fn check(&self, _: &Ctx, view: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
-        match text {
+        let judged = match text {
             "open" | "closed" | "checking" => Ok(()),
             // Open too, for a tailnet that has the zone.
             "lisbon" if view.is_none_or(|view| view.zones.contains("lisbon")) => Ok(()),
             other => Err(PluginError::Invalid(format!("unknown word {other:?}"))),
+        };
+        let net = self.loses_lisbon.lock().unwrap().take();
+        if let Some(net) = net {
+            let deleted = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(net.delete_zone("lisbon"))
+            });
+            assert!(deleted.join().unwrap().unwrap());
         }
+        judged
     }
 
     fn set_policy(&self, ctx: &Ctx, text: Option<&str>) -> PluginResult<()> {
