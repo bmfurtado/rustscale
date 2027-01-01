@@ -3,7 +3,8 @@
 //
 //   CONSOLE_LOGIN  the login name of the user the link signs in
 //   CONSOLE_STEP   what to do there:
-//     read   see the file and be offered no change
+//     read   be told that the editor cannot be loaded, and then see the
+//            file and be offered no change
 //     write  be refused a file with a mistake and one that changed
 //            meanwhile, and save one that lets no machine reach another
 //     again  sign in again when the session ends under unsaved changes,
@@ -74,6 +75,21 @@ const save = async (page) => {
 
 const steps = {
   async read(page) {
+    // The editor is a file of its own, which an upgraded server no longer
+    // has for a console opened before. The rest goes on working.
+    const file = "**/assets/editor-*.js";
+    await page.route(file, (route) => route.fulfill({ status: 404 }));
+    await page.getByRole("link", { name: "Access policy" }).click();
+    const sorry = page.getByRole("heading", { name: "This page could not be shown" });
+    await sorry.waitFor();
+    await picture(page, "page-failed");
+    await page.getByRole("link", { name: "Machines" }).click();
+    await page.getByRole("heading", { name: "Machines" }).waitFor();
+    await page.getByRole("link", { name: "Access policy" }).click();
+    await sorry.waitFor();
+    await page.unroute(file);
+    await press(page, "Load again");
+
     const editor = await open(page);
     await page.getByText("Your role lets you read it").waitFor();
     await editor.click();
@@ -113,6 +129,11 @@ const steps = {
     await press(page, "Check");
     await page.getByText("The file is valid and its tests pass.").waitFor();
     await picture(page, "policy");
+
+    // A file that starts with many comments is checked as fast as others.
+    await write(editor, "/* note */\n".repeat(200) + POLICY);
+    await press(page, "Check");
+    await page.getByText("The file is valid and its tests pass.").waitFor();
 
     // The server would take a list of tests for one to run against the
     // file in force, and say nothing about what is in the editor.
@@ -235,9 +256,14 @@ const steps = {
   },
 };
 
-// Expected: the refusals of a file with a mistake, of one that has
-// changed, and of requests after the session has ended.
-await inBrowser(step === "again" ? /401/ : /400|412/, async (page, context) => {
+// Expected: what each step has the server refuse, and React's word on the
+// page that could not be shown.
+const expected = {
+  read: /404|assets\/editor-/,
+  write: /400|412/,
+  again: /401/,
+};
+await inBrowser(expected[step], async (page, context) => {
   page.setDefaultTimeout(15_000);
   await signIn(page, need("CONSOLE_LOGIN"));
   await steps[step](page, context);

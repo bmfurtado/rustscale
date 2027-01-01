@@ -14,9 +14,11 @@ const HUJSON = "application/hujson";
 
 /**
  * A list, after any comments. The server takes one for tests to run
- * against the file in force, and answers about that file.
+ * against the file in force, and answers about that file. A comment can
+ * match in one way only: with more, the time this takes doubles with each
+ * comment the file starts with.
  */
-const LIST = /^(?:\s|\/\/[^\n]*\n|\/\*[^]*?\*\/)*\[/;
+const LIST = /^(?:\s|\/\/[^\n]*\n|\/\*(?:[^*]|\*(?!\/))*\*\/)*\[/;
 
 /** The policy file as it was read, and what has been made of it. */
 export interface PolicyDraft {
