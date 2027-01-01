@@ -53,7 +53,20 @@ a rejected policy the same error message. A capture that does not match
 has to be listed in `KNOWN_GAPS` (or its SSH counterparts) with the
 reason, and the test fails once a listed capture matches, so the lists
 only ever shrink. Behaviour the captures do not reach is unit-tested
-next to the code and says so.
+next to the code and says so. Three more lists in that file name what a
+capture cannot be held against us for, with the reasons:
+
+- `PEERS_NOT_COMPARED`: the peer lists and routes of 31 pairs of a
+  capture and a device. Those routers were sent every device as a peer
+  whatever the policy says. The test fails once a listed peer list
+  matches.
+- `APPROVED_BY_HAND`: three captures whose routes the capture tool
+  approved itself, so they do not show what `autoApprovers` does, also
+  where the two agree. The test fails if one of them is gone.
+- `NOT_FROM_NODE_ATTRS`: capabilities Tailscale gives devices for other
+  reasons than `nodeAttrs`, such as the role of their owner. They are
+  left out on both sides, so these captures do not say whether rustscale
+  sends them. Nothing notices when an entry is no longer needed.
 
 The network map a client holds (`tailscale debug netmap`) is everything
 its control server told it: itself, its peers, the packet filter, DNS
@@ -80,6 +93,12 @@ as under Headscale. To see every difference of a run, set
 `RUSTSCALE_SHOW_NETMAP_DIFFERENCES=1` and pass `--nocapture`: the test
 then runs to the end and prints them all before it fails for the
 unlisted ones.
+
+That comparison needs a client of version 1.100 or newer. Older ones
+print the last whole map they were sent, without what changed about peers
+since, so with them the test returns early and passes: the CI job with
+the oldest supported client compares no maps. What that client does with
+its map is covered by the other scenarios, which run with it too.
 
 Plugins of the same kind are held to one behaviour by shared suites in
 `rustscale_plugin_api::testing`. A plugin crate runs the suite of its
@@ -138,6 +157,10 @@ so that the answer a client gets shows which nameserver it asked.
 Whether a client uploads its logs to Tailscale is tested with `LogSink`,
 which stands in for Tailscale's log server: a client started with
 `LogSink::client_env` sends its uploads there, and the test counts them.
+It does not count those of the first 10 seconds after the client has
+joined: what the client logged before its first map, which is what tells
+it to stop, may still be on its way. Uploads from before that map are not
+ours to prevent.
 
 HTTPS is tested with a certificate authority made for the test
 (`TestCa`). `RustscaleProcess::start_with_tls` serves a certificate from
