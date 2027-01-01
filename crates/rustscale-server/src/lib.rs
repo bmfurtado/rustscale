@@ -439,7 +439,11 @@ fn configured_dns_provider(
         key_path,
     }) = &certificates.provider
     else {
-        anyhow::bail!("dns.certificates is enabled without a [dns.certificates.provider]");
+        anyhow::bail!(
+            "dns.certificates is enabled without a [dns.certificates.provider], and no plugin \
+             is one: the server needs one to publish the DNS records that prove a node holds \
+             its name"
+        );
     };
     let setting = "dns.certificates.provider";
     let algorithm = key_algorithm
