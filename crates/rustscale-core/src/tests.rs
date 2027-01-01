@@ -1,13 +1,19 @@
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustscale_plugin_api::testing::policy_engine::{Differs, Permissive};
 use rustscale_plugin_api::{
-    Grant, NewWebSession, StaticDerpSource, TagGiver, TailnetView, WebSession, async_trait,
+    AuthDecision, Grant, Identity, LocalProfile, NewWebSession, RegistrationId,
+    RegistrationRequest, RouterRoutes, StateCtx, StaticDerpSource, StoreOps, TagGiver,
+    TailnetPolicy, TailnetView, WebSession, async_trait,
 };
 use rustscale_store_memory::MemoryStore;
-use rustscale_types::{DerpRegion, MachineKey, NodeKey, ProviderIdentity, UserId, UserProfile};
+use rustscale_types::{
+    Actor, DerpMap, DerpRegion, MachineKey, Node, NodeKey, ProviderIdentity, Role, User, UserId,
+    UserProfile,
+};
 
 use super::*;
 

@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime};
 use rustscale_plugin_api::{Identity, NewWebSession, PluginError, WebSession, WebSessionId};
 use rustscale_types::{User, UserId};
 
-use crate::{CoreResult, Tailnet, keeps_email, within};
+use crate::users::keeps_email;
+use crate::{CoreResult, Tailnet, within};
 
 /// How often, at most, the use of a session is written down. An idle
 /// timeout is exact to within this.

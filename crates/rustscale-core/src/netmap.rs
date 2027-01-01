@@ -345,3 +345,18 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         peer_capabilities,
     }))
 }
+
+impl Tailnet {
+    /// The nodes whose IPv4 address is switched off by the policy's
+    /// `disable-ipv4` attribute: each keeps the address, unused, and
+    /// gets it back when the attribute goes.
+    pub async fn nodes_without_ipv4(&self) -> CoreResult<BTreeSet<NodeId>> {
+        without_ipv4(self).await
+    }
+
+    /// Everything node `id` should currently be told, or `None` if the
+    /// node no longer exists.
+    pub async fn netmap(&self, id: NodeId) -> CoreResult<Option<NetMap>> {
+        build(self, id).await
+    }
+}

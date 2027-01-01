@@ -1,0 +1,67 @@
+//! The policy file.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use clap::Subcommand;
+use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
+use rustscale_policy::AclPolicyEngine;
+use rustscale_server::admin;
+
+use super::{Output, client};
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PolicyCommand {
+    /// Print the policy in force.
+    Get,
+    /// Replace the policy. Connected nodes are updated at once; a file
+    /// with errors is refused and changes nothing.
+    Set {
+        /// Policy file in Tailscale's HuJSON format.
+        #[arg(short, long)]
+        file: PathBuf,
+    },
+    /// Check a policy file without a running server.
+    Check {
+        #[arg(short, long)]
+        file: PathBuf,
+    },
+}
+
+fn read_policy_file(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+pub(crate) async fn run(
+    config: &Path,
+    socket: Option<PathBuf>,
+    output: Output,
+    cmd: PolicyCommand,
+) -> anyhow::Result<()> {
+    match cmd {
+        PolicyCommand::Get => {
+            let current: admin::Policy = client(config, socket)?.get("/v1/policy").await?;
+            output.show(current, |current| match current.policy {
+                Some(text) => print!("{text}"),
+                None => eprintln!("no policy is set: the server's [policy] default applies"),
+            })?;
+        }
+        PolicyCommand::Set { file } => {
+            let text = read_policy_file(&file)?;
+            client(config, socket)?
+                .put("/v1/policy", &admin::Policy { policy: Some(text) })
+                .await
+                .context("the policy was not changed")?;
+            output.say("policy updated");
+        }
+        // Needs no server: the file is checked by the same engine the
+        // server runs.
+        PolicyCommand::Check { file } => {
+            AclPolicyEngine::new()
+                .check(&Ctx::start(RequestId(0)), None, &read_policy_file(&file)?)
+                .with_context(|| format!("{} is not a valid policy", file.display()))?;
+            output.say("policy ok");
+        }
+    }
+    Ok(())
+}

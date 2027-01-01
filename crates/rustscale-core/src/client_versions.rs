@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 
 use rustscale_types::Node;
 
-use crate::client_version;
+use crate::{Tailnet, client_version};
 
 /// The newest stable Tailscale client of each kind of package, as
 /// Tailscale's package server lists them. An empty version is one the
@@ -87,6 +87,27 @@ fn compare(a: &str, b: &str) -> Ordering {
             return order;
         }
         (a, b) = (a_rest, b_rest);
+    }
+}
+
+impl Tailnet {
+    /// Tell the tailnet which Tailscale clients are the newest, for
+    /// [`update_available`](Self::update_available). Kept in memory.
+    pub fn set_newest_clients(&self, newest: NewestClients) {
+        let slot = self.inner.newest_clients.write();
+        *slot.unwrap_or_else(|e| e.into_inner()) = Some(newest);
+    }
+
+    /// Whether a newer Tailscale client exists than the one `node`
+    /// reports. False whenever that is not known: the tailnet was not
+    /// told which clients are newest, the node reports no version, or
+    /// nobody lists a client for its kind of device, as for phones.
+    pub fn update_available(&self, node: &Node) -> bool {
+        let newest = self.inner.newest_clients.read();
+        let newest = newest.unwrap_or_else(|e| e.into_inner());
+        newest
+            .as_ref()
+            .is_some_and(|newest| newest.newer_than(node))
     }
 }
 
