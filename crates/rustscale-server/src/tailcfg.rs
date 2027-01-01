@@ -264,6 +264,8 @@ impl PeerChange {
         } else if self.online == Some(true) {
             // The client keeps the time it has, which no longer says
             // anything: it is told a new one when the peer goes offline.
+            // Should the peer's key expire instead, which gives it no time,
+            // `expired` changes too and the peer is sent whole.
             node.last_seen = None;
         }
         if self.key_expiry.is_some() {
