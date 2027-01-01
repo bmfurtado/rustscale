@@ -94,10 +94,8 @@ fn random_or_lowest() -> u128 {
 const RANDOM_PICKS: usize = 64;
 
 /// Random bits from the operating system.
-fn os_random() -> Result<u128, getrandom::Error> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes)?;
-    Ok(u128::from_be_bytes(bytes))
+fn os_random() -> Result<u128, rustscale_secrets::NoRandomness> {
+    Ok(u128::from_be_bytes(rustscale_secrets::random()?))
 }
 
 /// A free IPv4 address in `prefix` picked with `random`, under the rules

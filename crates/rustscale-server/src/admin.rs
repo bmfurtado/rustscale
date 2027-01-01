@@ -1589,8 +1589,7 @@ pub async fn bind(path: &Path, mode: SocketMode) -> anyhow::Result<tokio::net::U
     let hidden = if name_len >= 4 { "." } else { "" };
     let mut attempts = 0;
     let private = loop {
-        let mut random = [0u8; 2];
-        getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+        let random = rustscale_secrets::random()?;
         let name = format!("{:03x}", u16::from_be_bytes(random) & 0xfff);
         let private = dir.join(format!("{hidden}{}", &name[..digits]));
         match std::fs::DirBuilder::new().mode(0o700).create(&private) {

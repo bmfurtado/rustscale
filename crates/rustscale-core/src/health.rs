@@ -148,9 +148,9 @@ impl Health {
 /// A name for a probe that nobody can guess: 128 random bits in hex, or
 /// `None` where the operating system gives no randomness.
 pub(crate) fn probe_id() -> Option<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).ok()?;
-    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Some(rustscale_types::hex(
+        &rustscale_secrets::random::<16>().ok()?,
+    ))
 }
 
 #[cfg(test)]

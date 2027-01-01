@@ -2794,12 +2794,10 @@ dependencies = [
 name = "rustscale-auth-preauth"
 version = "0.0.1"
 dependencies = [
- "getrandom 0.3.4",
  "rustscale-plugin-api",
+ "rustscale-secrets",
  "rustscale-store-memory",
  "rustscale-types",
- "sha2 0.11.3",
- "subtle",
  "tokio",
 ]
 
@@ -2808,10 +2806,10 @@ name = "rustscale-core"
 version = "0.0.1"
 dependencies = [
  "form_urlencoded",
- "getrandom 0.3.4",
  "httparse",
  "ipnet",
  "rustscale-plugin-api",
+ "rustscale-secrets",
  "rustscale-store-memory",
  "rustscale-store-sqlite",
  "rustscale-types",
@@ -2828,8 +2826,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "crc32fast",
- "getrandom 0.3.4",
  "poly1305",
+ "rustscale-secrets",
  "rustscale-types",
  "salsa20",
  "serde",
@@ -2902,8 +2900,8 @@ version = "0.0.1"
 dependencies = [
  "blake2",
  "chacha20poly1305",
- "getrandom 0.3.4",
  "hmac 0.13.0",
+ "rustscale-secrets",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2938,6 +2936,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustscale-secrets"
+version = "0.0.1"
+dependencies = [
+ "getrandom 0.3.4",
+ "rustscale-types",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "rustscale-server"
 version = "0.0.1"
 dependencies = [
@@ -2948,7 +2959,6 @@ dependencies = [
  "clap",
  "form_urlencoded",
  "futures-util",
- "getrandom 0.3.4",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2968,6 +2978,7 @@ dependencies = [
  "rustscale-noise",
  "rustscale-plugin-api",
  "rustscale-policy",
+ "rustscale-secrets",
  "rustscale-store-memory",
  "rustscale-store-sqlite",
  "rustscale-types",
@@ -2978,7 +2989,6 @@ dependencies = [
  "serde_norway",
  "sha2 0.10.9",
  "socket2",
- "subtle",
  "tempfile",
  "time",
  "tokio",

@@ -113,7 +113,7 @@ impl RegistrationId {
 
     /// An id from 32 random bytes.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes.iter().map(|b| format!("{b:02x}")).collect())
+        Self(rustscale_types::hex(&bytes))
     }
 
     /// Parse the text form: exactly 64 lowercase hex digits.

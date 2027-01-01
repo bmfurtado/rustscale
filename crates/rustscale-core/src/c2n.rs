@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use rustscale_plugin_api::PluginError;
 use rustscale_types::{MachineKey, Node, NodeId};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
@@ -132,29 +131,31 @@ fn allows_update(node: &Node) -> bool {
     allows.and_then(serde_json::Value::as_bool) == Some(true)
 }
 
-/// The URL a client posts the answer to request `id` to. Written as the
-/// client itself names this server, with `https` for `http`: a client
-/// answers only over Noise, dials Noise only for an `https` URL, and
-/// uses the connection it has when the host and port are the ones it
-/// logged in at.
-fn answer_url(server_url: &str, id: &str) -> String {
+/// `server_url` as a device names this server in its own requests over
+/// Noise: with `https` for `http`, and no trailing slash.
+///
+/// A device dials Noise only for an `https` URL, and keeps those
+/// connections by the host and port they are for. A URL it is given to
+/// call is written the same way, so that the call travels on the
+/// connection the device already has.
+pub fn as_devices_name_it(server_url: &str) -> String {
     let base = match server_url.strip_prefix("http:") {
         Some(rest) => format!("https:{rest}"),
         None => server_url.to_owned(),
     };
-    format!("{}{ANSWER_PATH}?id={id}", base.trim_end_matches('/'))
+    base.trim_end_matches('/').to_owned()
+}
+
+/// The URL a client posts the answer to request `id` to.
+fn answer_url(server_url: &str, id: &str) -> String {
+    format!("{}{ANSWER_PATH}?id={id}", as_devices_name_it(server_url))
 }
 
 /// The path of [`Tailnet::answer_c2n`] on the Noise router.
 pub const ANSWER_PATH: &str = "/machine/c2n-response";
 
 fn new_id() -> CoreResult<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {
-        plugin: "core",
-        source: e.to_string().into(),
-    })?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(rustscale_types::hex(&crate::random::<16>()?))
 }
 
 impl Tailnet {

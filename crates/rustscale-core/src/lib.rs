@@ -39,7 +39,7 @@ use tokio::sync::watch;
 
 pub use c2n::{
     ANSWER_PATH as C2N_ANSWER_PATH, ClientUpdate, MAX_ANSWER_BYTES as MAX_C2N_ANSWER_BYTES,
-    UPDATE_WINDOW as CLIENT_UPDATE_WINDOW, clean_client_text, client_version,
+    UPDATE_WINDOW as CLIENT_UPDATE_WINDOW, as_devices_name_it, clean_client_text, client_version,
 };
 pub use certificates::{ACME_CHALLENGE_PREFIX, CertificateSettings, ChallengeError};
 pub use client_versions::NewestClients;
@@ -279,6 +279,14 @@ fn invalid_reason(e: PluginError) -> String {
         PluginError::Invalid(reason) => reason,
         other => other.to_string(),
     }
+}
+
+/// `N` random bytes from the operating system.
+fn random<const N: usize>() -> PluginResult<[u8; N]> {
+    rustscale_secrets::random().map_err(|e| PluginError::Backend {
+        plugin: "core",
+        source: e.into(),
+    })
 }
 
 /// Run the steps of an operation up to its commit, giving up at the

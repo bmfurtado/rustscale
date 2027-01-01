@@ -17,7 +17,7 @@ pub use derp::{DerpMap, DerpNode, DerpRegion};
 pub use dns::{DnsChoices, Resolver};
 pub use hostinfo::{MalformedHostinfo, check_hostinfo};
 pub use ipnet::IpNet;
-pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey};
+pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey, hex, unhex32};
 pub use node::{
     Actor, ApiToken, AuthKey, AuthKeyId, Node, NodeId, OAuthClient, OAuthClientId, PersonalToken,
     ProviderIdentity, Role, UnknownRole, User, UserId, UserProfile, is_exit_route, without_local,

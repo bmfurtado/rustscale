@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use rustscale_plugin_api::{PluginError, PluginResult, RegistrationId};
+use rustscale_plugin_api::{PluginResult, RegistrationId};
 use rustscale_types::{MachineKey, NodeKey};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -138,12 +138,7 @@ impl Pending {
             request_tags: requested.tags,
             request_tags_cut: requested.cut,
         };
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {
-            plugin: "core",
-            source: e.to_string().into(),
-        })?;
-        let id = RegistrationId::from_bytes(bytes);
+        let id = RegistrationId::from_bytes(crate::random()?);
 
         let mut entries = self.lock();
         if let Some((held, entry)) = entries

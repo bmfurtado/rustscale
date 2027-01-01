@@ -21,7 +21,7 @@ mod transport;
 pub use handshake::{Accepted, HandshakeError, accept};
 #[cfg(any(test, feature = "test-client"))]
 pub use handshake::{ClientHandshake, client_initiate};
-pub use keys::{ControlKey, KeyError};
+pub use keys::ControlKey;
 pub use transport::{CipherState, MAX_PLAINTEXT, TransportError, error_frame, spawn_transport};
 
 /// Header carrying the base64 handshake initiation on the upgrade request.

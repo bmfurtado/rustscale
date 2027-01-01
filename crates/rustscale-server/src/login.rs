@@ -39,9 +39,8 @@ use rustscale_plugin_api::{
     Identity, InteractiveAuth, LoginAnswer, LoginOutcome, LoginPurpose, LoginRequest, PluginError,
     RegistrationId,
 };
+use rustscale_secrets::{hash, matches};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::time::Instant;
 
 use self::progress::{LOGIN_LIFETIME, Login, Refused};
@@ -204,17 +203,11 @@ impl Confirmations {
 }
 
 pub(crate) fn random_token() -> Option<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).ok()?;
-    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-pub(crate) fn hash(secret: &str) -> [u8; 32] {
-    Sha256::digest(secret.as_bytes()).into()
+    rustscale_secrets::random_token().ok()
 }
 
 pub(crate) fn same(a: &str, b: &str) -> bool {
-    bool::from(hash(a).ct_eq(&hash(b)))
+    matches(a, &hash(b))
 }
 
 pub(crate) fn is_token(text: &str) -> bool {
@@ -829,7 +822,7 @@ fn holds_confirmation(
     id: &RegistrationId,
 ) -> bool {
     cookie(headers, &confirm_cookie_name(id))
-        .is_some_and(|value| bool::from(hash(value).ct_eq(&confirmation.cookie_hash)))
+        .is_some_and(|value| matches(value, &confirmation.cookie_hash))
 }
 
 /// `GET /register/{id}/confirm`: show the signed-in user the device.

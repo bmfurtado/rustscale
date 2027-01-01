@@ -12,12 +12,11 @@ use rustscale_plugin_api::{
     AuthDecision, AuthProvider, Grant, NewAuthKey, PluginError, PluginResult, RegistrationRequest,
     StateCtx, async_trait,
 };
+use rustscale_secrets::Credential;
 use rustscale_types::{Actor, UserId};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 const KEY_PREFIX: &str = "rskey-auth-";
-const PREFIX_LEN: usize = 12;
+const ID_BYTES: usize = 6;
 
 /// Options for a new key.
 #[derive(Debug, Clone, Default)]
@@ -46,11 +45,13 @@ pub fn make_key(
     description: String,
     created_at: SystemTime,
 ) -> PluginResult<(String, NewAuthKey)> {
-    let prefix = random_hex(PREFIX_LEN / 2)?;
-    let secret = random_hex(32)?;
+    let made = Credential::make::<ID_BYTES>(KEY_PREFIX).map_err(|e| PluginError::Backend {
+        plugin: "preauth",
+        source: e.into(),
+    })?;
     let record = NewAuthKey {
-        prefix: prefix.clone(),
-        secret_hash: hash(&secret),
+        prefix: made.id,
+        secret_hash: made.secret_hash,
         user,
         created_by,
         reusable: opts.reusable,
@@ -61,7 +62,7 @@ pub fn make_key(
         preapproved: opts.preapproved,
         description,
     };
-    Ok((format!("{KEY_PREFIX}{prefix}-{secret}"), record))
+    Ok((made.text, record))
 }
 
 /// The pre-auth key [`AuthProvider`]. It keeps no state of its own: keys
@@ -86,7 +87,8 @@ impl AuthProvider for PreAuthKeys {
         ctx: &StateCtx<'_>,
         request: &RegistrationRequest,
     ) -> PluginResult<AuthDecision> {
-        let Some((prefix, secret)) = request.auth_key.as_deref().and_then(parse) else {
+        let parts = |text| rustscale_secrets::parts::<ID_BYTES>(text, KEY_PREFIX);
+        let Some((prefix, secret)) = request.auth_key.as_deref().and_then(parts) else {
             return Ok(AuthDecision::NotHandled);
         };
         let deny = |reason: &str| {
@@ -99,7 +101,7 @@ impl AuthProvider for PreAuthKeys {
         let Some(key) = store.auth_key_by_prefix(prefix).await? else {
             return deny("invalid auth key");
         };
-        if !bool::from(hash(secret).ct_eq(&key.secret_hash)) {
+        if !rustscale_secrets::matches(secret, &key.secret_hash) {
             return deny("invalid auth key");
         }
         if key.expires_at.is_some_and(|t| t <= ctx.base().now()) {
@@ -130,25 +132,6 @@ impl AuthProvider for PreAuthKeys {
             approves_device: key.preapproved,
         }))
     }
-}
-
-fn parse(text: &str) -> Option<(&str, &str)> {
-    let rest = text.strip_prefix(KEY_PREFIX)?;
-    let (prefix, secret) = rest.split_once('-')?;
-    (prefix.len() == PREFIX_LEN && !secret.is_empty()).then_some((prefix, secret))
-}
-
-fn hash(secret: &str) -> [u8; 32] {
-    Sha256::digest(secret.as_bytes()).into()
-}
-
-fn random_hex(bytes: usize) -> PluginResult<String> {
-    let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).map_err(|e| PluginError::Backend {
-        plugin: "preauth",
-        source: e.to_string().into(),
-    })?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]

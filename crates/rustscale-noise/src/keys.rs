@@ -1,17 +1,8 @@
 use std::fmt;
 use std::path::Path;
 
+use rustscale_secrets::{KeyFileError, NoRandomness, hex, random};
 use x25519_dalek::{PublicKey, StaticSecret};
-
-#[derive(Debug, thiserror::Error)]
-pub enum KeyError {
-    #[error("reading or writing key file: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("key file must contain \"privkey:\" followed by 64 hex characters")]
-    Format,
-    #[error("no randomness available: {0}")]
-    Random(String),
-}
 
 /// The server's long-lived Noise static key. Clients learn its public half
 /// from `GET /key` and pin it for the handshake.
@@ -25,10 +16,8 @@ impl fmt::Debug for ControlKey {
 }
 
 impl ControlKey {
-    const PREFIX: &'static str = "privkey:";
-
-    pub fn generate() -> Result<Self, KeyError> {
-        Ok(Self(StaticSecret::from(random32()?)))
+    pub fn generate() -> Result<Self, NoRandomness> {
+        Ok(Self(StaticSecret::from(random()?)))
     }
 
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -44,62 +33,9 @@ impl ControlKey {
     }
 
     /// Load the key from `path`, creating it with mode 0600 if missing.
-    pub fn load_or_create(path: &Path) -> Result<Self, KeyError> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(text.trim()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let key = Self::generate()?;
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                write_private(path, &key.to_text())?;
-                Ok(key)
-            }
-            Err(e) => Err(e.into()),
-        }
+    pub fn load_or_create(path: &Path) -> Result<Self, KeyFileError> {
+        Ok(Self::from_bytes(*rustscale_secrets::load_or_create(path)?))
     }
-
-    fn parse(text: &str) -> Result<Self, KeyError> {
-        let hexpart = text.strip_prefix(Self::PREFIX).ok_or(KeyError::Format)?;
-        Ok(Self::from_bytes(unhex32(hexpart).ok_or(KeyError::Format)?))
-    }
-
-    fn to_text(&self) -> String {
-        format!("{}{}", Self::PREFIX, hex(self.0.as_bytes()))
-    }
-}
-
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)?.write_all(contents.as_bytes())
-}
-
-pub(crate) fn random32() -> Result<[u8; 32], KeyError> {
-    let mut out = [0u8; 32];
-    getrandom::fill(&mut out).map_err(|e| KeyError::Random(e.to_string()))?;
-    Ok(out)
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, pair) in s.as_bytes().chunks_exact(2).enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -123,14 +59,5 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn malformed_key_text_is_rejected() {
-        assert!(matches!(ControlKey::parse("nope"), Err(KeyError::Format)));
-        assert!(matches!(
-            ControlKey::parse("privkey:zz"),
-            Err(KeyError::Format)
-        ));
     }
 }

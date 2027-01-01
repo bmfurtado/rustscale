@@ -31,9 +31,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rustscale_core::{ConsoleSignIn, CoreError, SessionUse};
 use rustscale_plugin_api::{Identity, LoginPurpose, RegistrationId, WebSession};
+use rustscale_secrets::{hash, hex};
 use rustscale_types::{NodeId, Role, User, UserId};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::AppState;
@@ -41,7 +41,7 @@ use crate::admin::update_refusal;
 use crate::api::auth::{Action, Caller, create_personal_token};
 use crate::api::{ApiError, ApiJson, ApiResult, allow};
 use crate::login::{
-    Choice, HOW_TO_APPROVE_A_DEVICE, account_of, begin_login, chosen, cookie, escape, failed, hash,
+    Choice, HOW_TO_APPROVE_A_DEVICE, account_of, begin_login, chosen, cookie, escape, failed,
     is_token, message, page, provider_silent, random_token, redirect, same, with_cookie,
 };
 use crate::tailcfg::format_time;
@@ -127,11 +127,7 @@ impl SignIns {
             .map(|(id, _)| id.clone());
         let id = match oldest {
             Some(oldest) if logins.len() >= max => oldest,
-            _ => {
-                let mut bytes = [0u8; 32];
-                getrandom::fill(&mut bytes).ok()?;
-                RegistrationId::from_bytes(bytes)
-            }
+            _ => RegistrationId::from_bytes(rustscale_secrets::random().ok()?),
         };
         logins.insert(id.clone(), now + LOGIN_LIFETIME);
         Some(id)
@@ -211,11 +207,9 @@ fn session_cookie(state: &AppState, token: &str, max_age: Duration) -> String {
 /// needs no storing, and one way, so a page that leaks it leaks no
 /// session.
 fn csrf_of(token: &str) -> String {
-    let digest = Sha256::new()
-        .chain_update(b"rustscale console anti-forgery token\0")
-        .chain_update(token.as_bytes())
-        .finalize();
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    hex(&hash(&format!(
+        "rustscale console anti-forgery token\0{token}"
+    )))
 }
 
 fn token_hash(token: &str) -> [u8; 32] {
