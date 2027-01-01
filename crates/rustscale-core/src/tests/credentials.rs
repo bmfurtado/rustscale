@@ -42,7 +42,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 
 /// A tailnet on `store` with alice, who may create credentials.
 async fn with_alice(store: &Arc<dyn Store>) -> (Tailnet, UserId) {
-    let net = Tailnet::new(Plugins::with_store(Arc::clone(store)));
+    let net = Setup::on(Arc::clone(store)).build();
     let alice = store.create_user("alice").await.unwrap().id;
     store.set_user_role(alice, Role::ItAdmin).await.unwrap();
     (net, alice)
@@ -255,9 +255,9 @@ async fn a_key_gives_only_tags_its_creator_and_the_caller_may_give() {
             description: String::new(),
             created_at: SystemTime::now(),
         };
-        let mut plugins = Plugins::with_store(Arc::clone(&store));
-        plugins.policy = Some(Arc::new(WordPolicy::default()));
-        let net = Tailnet::new(plugins);
+        let net = Setup::on(Arc::clone(&store))
+            .policy(Arc::new(WordPolicy::default()))
+            .build();
         let malformed = NewOAuthClient {
             tags: set(&["ci"]),
             ..client.clone()

@@ -40,6 +40,7 @@ pub mod netmap;
 mod rustscale;
 mod tailscale;
 mod terraform;
+mod wait;
 
 pub use acme::{AcmeServer, UpdatableZone};
 pub use apiclient::{ApiClient, Refusal};
@@ -58,6 +59,7 @@ pub use tailscale::{
     tailscale_version,
 };
 pub use terraform::provider_acceptance_tests;
+pub use wait::eventually;
 
 /// Skip a test with a message when Docker is not reachable, or fail it
 /// where `RUSTSCALE_REQUIRE_DOCKER` is set, as it is in CI: a skipped test

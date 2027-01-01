@@ -99,7 +99,7 @@ fn personal_token(prefix: &str, user: UserId) -> PersonalToken {
 
 /// A tailnet with what [`Known`] lists. The store is one that really
 /// suspends.
-async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<RouteApprover>) {
+async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<Permissive<RouteApprover>>) {
     let store: Arc<dyn Store> = Arc::new(SqliteStore::in_memory().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
     let idle_user = store.create_user("erin").await.unwrap().id;
@@ -108,7 +108,7 @@ async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<RouteApprover>) {
     let oauth_client = oauth_client.unwrap().id;
     let token = personal_token("stored", user);
     store.create_personal_token(token).await.unwrap();
-    let engine = Arc::new(RouteApprover::default());
+    let engine = Arc::new(Permissive(RouteApprover::default()));
     let mut plugins = Plugins::with_store(store);
     plugins.policy = Some(engine.clone());
     plugins.auth.push(Arc::new(KeyAuth {
@@ -377,7 +377,7 @@ async fn a_stored_policy_takes_effect_when_the_caller_goes_away() {
                 .await
                 .expect("map streams are woken")
                 .unwrap();
-            assert!(*engine.exits.lock().unwrap(), "after {polls} polls");
+            assert!(*engine.0.exits.lock().unwrap(), "after {polls} polls");
             let node = net.store().get_node(known.node).await.unwrap().unwrap();
             assert_eq!(node.approved_routes.len(), 2, "after {polls} polls");
         }

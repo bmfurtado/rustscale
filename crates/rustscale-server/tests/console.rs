@@ -283,19 +283,15 @@ fn an_administrator_manages_machines_in_a_browser() {
         let peers = status["Peer"].as_object().cloned().unwrap_or_default();
         peers.into_values().next().unwrap_or_default()
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+    server.eventually(Duration::from_secs(30), || {
         let peer = peer();
         let name = peer["DNSName"].as_str().unwrap_or_default();
-        if name.starts_with("office-router.")
+        (name.starts_with("office-router.")
             && peer["PrimaryRoutes"] == json!(["10.33.0.0/16"])
-            && peer["KeyExpiry"].is_null()
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{peer}\n{}", server.logs());
-        std::thread::sleep(Duration::from_millis(500));
-    }
+            && peer["KeyExpiry"].is_null())
+        .then_some(())
+        .ok_or_else(|| peer.to_string())
+    });
 
     let remove = [("CONSOLE_STEP", "remove")];
     let erin = link(&server, "erin");
@@ -596,12 +592,11 @@ fn a_network_admin_changes_dns_settings_in_a_browser() {
         drive(&server, "dns.mjs", &login, &link, &env)
     };
     let wait = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !done() {
-            let status = laptop.dns_status().unwrap();
-            assert!(Instant::now() < deadline, "not {what}: {status:#}");
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        server.eventually(Duration::from_secs(30), || {
+            done()
+                .then_some(())
+                .ok_or_else(|| format!("not {what}: {:#}", laptop.dns_status().unwrap()))
+        });
     };
     let resolves = |name: &str, address: &str| {
         let found = laptop.resolve(name);

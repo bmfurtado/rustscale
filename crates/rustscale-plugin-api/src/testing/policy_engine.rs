@@ -1,10 +1,11 @@
 //! What every [`PolicyEngine`] must do, whatever its policies look like.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use rustscale_types::{FilterRule, Node, NodeId, User, UserId};
+use rustscale_types::{FilterRule, IpNet, Node, NodeId, User, UserId};
 
 use super::store::new_node;
 use crate::{
@@ -40,13 +41,38 @@ macro_rules! policy_engine_tests {
     };
 }
 
-/// An engine for tests that need one and are not about policies: it
-/// accepts every policy and every tag, and lets every node reach every
-/// other.
+/// An engine for tests that are not about its policies: it accepts every
+/// policy and every tag, and lets every node reach every other, except
+/// where `T` has it [do otherwise](Differs). `Permissive(())` never does.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Permissive;
+pub struct Permissive<T>(pub T);
 
-impl PolicyEngine for Permissive {
+/// What a [`Permissive`] engine does differently, if anything. The methods
+/// are those of [`PolicyEngine`].
+pub trait Differs: fmt::Debug + Send + Sync {
+    fn set_policy(&self, _policy: Option<&str>) {}
+
+    fn check_tags(
+        &self,
+        _users: &[User],
+        _by: TagGiver<'_>,
+        _tags: &BTreeSet<String>,
+    ) -> PluginResult<()> {
+        Ok(())
+    }
+
+    fn auto_approved_routes(&self, _tailnet: TailnetView<'_>, _node: NodeId) -> Vec<IpNet> {
+        Vec::new()
+    }
+
+    fn evaluate(&self, tailnet: TailnetView<'_>) -> Arc<dyn TailnetPolicy> {
+        Arc::new(AllowAll::new(tailnet))
+    }
+}
+
+impl Differs for () {}
+
+impl<T: Differs> PolicyEngine for Permissive<T> {
     fn name(&self) -> &'static str {
         "permissive"
     }
@@ -55,22 +81,32 @@ impl PolicyEngine for Permissive {
         Ok(())
     }
 
-    fn set_policy(&self, _: &Ctx, _: Option<&str>) -> PluginResult<()> {
+    fn set_policy(&self, _: &Ctx, policy: Option<&str>) -> PluginResult<()> {
+        self.0.set_policy(policy);
         Ok(())
     }
 
     fn check_tags(
         &self,
         _: &Ctx,
-        _: &[User],
-        _: TagGiver<'_>,
-        _: &BTreeSet<String>,
+        users: &[User],
+        by: TagGiver<'_>,
+        tags: &BTreeSet<String>,
     ) -> PluginResult<()> {
-        Ok(())
+        self.0.check_tags(users, by, tags)
     }
 
-    fn evaluate(&self, _: &Ctx, view: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
-        Ok(Arc::new(AllowAll::new(view)))
+    fn auto_approved_routes(
+        &self,
+        _: &Ctx,
+        tailnet: TailnetView<'_>,
+        node: NodeId,
+    ) -> PluginResult<Vec<IpNet>> {
+        Ok(self.0.auto_approved_routes(tailnet, node))
+    }
+
+    fn evaluate(&self, _: &Ctx, tailnet: TailnetView<'_>) -> PluginResult<Arc<dyn TailnetPolicy>> {
+        Ok(self.0.evaluate(tailnet))
     }
 }
 

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use rustscale_harness::netmap::{Difference, comparable, differences};
 use rustscale_harness::{
-    DerpRelay, Headscale, HeadscaleSetup, Network, RustscaleProcess, TailscaleNode, require_docker,
-    tailscale_is_at_least,
+    DerpRelay, Headscale, HeadscaleSetup, Network, RustscaleProcess, TailscaleNode, eventually,
+    require_docker, tailscale_is_at_least,
 };
 use serde_json::{Value, json};
 
@@ -413,17 +413,12 @@ fn clients_hold_the_same_network_map_as_under_headscale() {
             .iter()
             .any(|n| n[field].as_array().is_some_and(|r| r.len() == 3))
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !(advertised(server.nodes().unwrap(), "advertised_routes")
-        && advertised(headscale.nodes().unwrap(), "available_routes"))
-    {
-        assert!(
-            Instant::now() < deadline,
-            "routes not advertised\n{}",
-            logs()
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    eventually(Duration::from_secs(30), logs, || {
+        (advertised(server.nodes().unwrap(), "advertised_routes")
+            && advertised(headscale.nodes().unwrap(), "available_routes"))
+        .then_some(())
+        .ok_or("routes not advertised".to_owned())
+    });
     server.approve_routes(node_id("router"), &routes).unwrap();
     let their_router = headscale.node_id("router").unwrap();
     headscale.approve_routes(their_router, &routes).unwrap();

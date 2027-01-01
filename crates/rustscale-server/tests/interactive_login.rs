@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rustscale_harness::{
     Browser, Dex, EmbeddedRelay, Headscale, Network, Page, RustscaleProcess, TailscaleNode,
-    free_port, require_docker,
+    eventually, free_port, require_docker,
 };
 
 struct Setup {
@@ -418,18 +418,12 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
     // stays up.
     b.wait_for_state("NeedsLogin", Duration::from_secs(65))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", s.server.logs()));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+    s.server.eventually(Duration::from_secs(30), || {
         let peer = a.peer("node-b").unwrap().expect("node-b is listed");
-        if peer["Expired"] == true && peer["Online"] != true {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "node-a still lists the expired peer as usable: {peer:#}"
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+        (peer["Expired"] == true && peer["Online"] != true)
+            .then_some(())
+            .ok_or_else(|| format!("node-a still lists the expired peer as usable: {peer:#}"))
+    });
     assert_eq!(a.backend_state().unwrap(), "Running");
 
     // Logging in again brings back the same node with the same address
@@ -693,23 +687,17 @@ fn an_ssh_check_answered_at_the_provider_ends_as_on_headscale() {
             // The desk's SSH server may not be up yet, or not have its
             // rules: then the login ends by itself, neither held nor
             // let in, and is tried again.
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let login = loop {
+            let login = eventually(Duration::from_secs(60), context, || {
                 let login = laptop
                     .ssh_held("root", "desk", "whoami", Duration::from_secs(60), &|link| {
                         decide(link, allow)
                     })
                     .unwrap_or_else(|e| panic!("{e}\n{}", context()));
                 if login.link.is_some() || login.success {
-                    break login;
+                    return Ok(login);
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "the desk never held the login: {login:?}\n{}",
-                    context()
-                );
-                std::thread::sleep(Duration::from_millis(500));
-            };
+                Err(format!("the desk never held the login: {login:?}"))
+            });
             seen.push((
                 allow,
                 (

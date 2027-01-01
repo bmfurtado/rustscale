@@ -47,7 +47,7 @@ async fn ask(
     credential: Option<&str>,
 ) -> AuthDecision {
     let base = Ctx::start(RequestId(0));
-    let ctx = StateCtx::new(&base, state, Some(&Permissive));
+    let ctx = StateCtx::new(&base, state, Some(&Permissive(())));
     let request = RegistrationRequest {
         machine_key: MachineKey::from_bytes([1; 32]),
         node_key: NodeKey::from_bytes([2; 32]),

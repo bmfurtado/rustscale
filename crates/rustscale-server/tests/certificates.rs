@@ -10,10 +10,10 @@
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustscale_harness::{
-    AcmeServer, EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, UpdatableZone,
+    AcmeServer, EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, UpdatableZone, eventually,
     require_docker,
 };
 
@@ -91,13 +91,6 @@ impl Setup {
         )
     }
 
-    fn join(&self, node: &TailscaleNode, key: &str) {
-        let up = node
-            .up(&self.server.login_server(), key, Duration::from_secs(60))
-            .unwrap();
-        assert!(up.success, "{}\n{}", up.output, self.logs(node));
-    }
-
     /// A client that asks this setup's certificate authority.
     fn client(&self, hostname: &str) -> TailscaleNode {
         TailscaleNode::start_with_acme(
@@ -173,7 +166,7 @@ fn a_node_gets_a_certificate_for_its_name_and_serves_https_with_it() {
     let desktop = setup.client("desktop");
     let phone = setup.visitor("phone");
     for node in [&laptop, &desktop, &phone] {
-        setup.join(node, &key);
+        setup.server.join(node, &key);
     }
     laptop.wait_for_peers(2, Duration::from_secs(30)).unwrap();
 
@@ -249,16 +242,11 @@ fn a_node_gets_a_certificate_for_its_name_and_serves_https_with_it() {
         ])
         .unwrap();
     let url = format!("https://{}/", name_of("desktop"));
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let page = loop {
-        match fetch(&phone, &setup.acme, &url) {
-            Ok(page) => break page,
-            Err(e) if Instant::now() > deadline => {
-                panic!("fetching {url}: {e}\n{}", setup.logs(&desktop))
-            }
-            Err(_) => std::thread::sleep(Duration::from_secs(2)),
-        }
-    };
+    let page = eventually(
+        Duration::from_secs(180),
+        || setup.logs(&desktop),
+        || fetch(&phone, &setup.acme, &url).map_err(|e| format!("fetching {url}: {e}")),
+    );
     assert_eq!(page, "hello from desktop");
     // By its address the certificate does not fit, and the visitor
     // turns away.
@@ -284,7 +272,7 @@ fn a_nameserver_that_refuses_the_update_fails_the_certificate() {
     setup.server.create_user("alice").unwrap();
     let key = setup.server.create_auth_key("alice", &[]).unwrap();
     let laptop = setup.client("laptop");
-    setup.join(&laptop, &key);
+    setup.server.join(&laptop, &key);
 
     let said = get_certificate(&laptop, "laptop").expect_err("no record, no certificate");
     let challenge = format!("_acme-challenge.{}", name_of("laptop"));
@@ -312,7 +300,7 @@ fn published_records_are_removed_when_the_server_stops() {
     setup.server.create_user("alice").unwrap();
     let key = setup.server.create_auth_key("alice", &[]).unwrap();
     let laptop = setup.client("laptop");
-    setup.join(&laptop, &key);
+    setup.server.join(&laptop, &key);
 
     if let Err(said) = get_certificate(&laptop, "laptop") {
         panic!("tailscale cert failed: {said}\n{}", setup.logs(&laptop));
@@ -354,7 +342,7 @@ fn a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it() {
     let nas = setup.client("nas");
     let free = setup.client("laptop");
     for node in [&www, &mail, &apps, &nas, &free] {
-        setup.join(node, &key);
+        setup.server.join(node, &key);
     }
 
     for (node, hostname) in [
