@@ -200,7 +200,7 @@ fn grants_open_ports_and_hand_out_capabilities() {
 fn a_deny_all_default_isolates_nodes_until_a_policy_is_set() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!(
         "{}\n[policy]\ndefault = \"deny-all\"\n",

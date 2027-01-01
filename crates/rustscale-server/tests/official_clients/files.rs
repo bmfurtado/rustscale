@@ -68,7 +68,7 @@ fn a_node_sends_files_to_its_users_other_nodes_with_taildrop() {
 fn with_taildrop_turned_off_no_node_can_send_files() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let config = format!("[taildrop]\nenabled = false\n{}", relay.rustscale_config());
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start(bin, &config).unwrap();

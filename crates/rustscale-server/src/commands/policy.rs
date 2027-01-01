@@ -3,8 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::admin;
+use crate::config::Config;
+use crate::offline::{DatabaseInUse, stopped_tailnet};
 use anyhow::Context;
 use clap::Subcommand;
+use rustscale_core::Tailnet;
 use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
 
@@ -13,13 +16,24 @@ use super::{Output, client};
 #[derive(Debug, Subcommand)]
 pub(crate) enum PolicyCommand {
     /// Print the policy in force.
-    Get,
+    Get {
+        /// Read it from the database the config file names, while the
+        /// server is stopped.
+        #[arg(long)]
+        offline: bool,
+    },
     /// Replace the policy. Connected nodes are updated at once; a file
     /// with errors is refused and changes nothing.
     Set {
         /// Policy file in Tailscale's HuJSON format.
         #[arg(short, long)]
         file: PathBuf,
+        /// Store it in the database the config file names, while the
+        /// server is stopped. This is the way out for a server that does
+        /// not start because it refuses the policy stored for it. Run it
+        /// as the user the server runs as, or as root.
+        #[arg(long)]
+        offline: bool,
     },
     /// Check a policy file without a running server.
     Check {
@@ -32,6 +46,12 @@ fn read_policy_file(path: &Path) -> anyhow::Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }
 
+/// The tailnet of the server the config file is for, which has to be
+/// stopped.
+fn stopped(config: &Path) -> anyhow::Result<(Tailnet, DatabaseInUse)> {
+    stopped_tailnet(&Config::load(config)?)
+}
+
 pub(crate) async fn run(
     config: &Path,
     socket: Option<PathBuf>,
@@ -39,19 +59,30 @@ pub(crate) async fn run(
     cmd: PolicyCommand,
 ) -> anyhow::Result<()> {
     match cmd {
-        PolicyCommand::Get => {
-            let current: admin::Policy = client(config, socket)?.get("/v1/policy").await?;
+        PolicyCommand::Get { offline } => {
+            let current: admin::Policy = if offline {
+                let (tailnet, _database) = stopped(config)?;
+                let policy = tailnet.policy().await?;
+                admin::Policy { policy }
+            } else {
+                client(config, socket)?.get("/v1/policy").await?
+            };
             output.show(current, |current| match current.policy {
                 Some(text) => print!("{text}"),
                 None => eprintln!("no policy is set: the server's [policy] default applies"),
             })?;
         }
-        PolicyCommand::Set { file } => {
+        PolicyCommand::Set { file, offline } => {
             let text = read_policy_file(&file)?;
-            client(config, socket)?
-                .put("/v1/policy", &admin::Policy { policy: Some(text) })
-                .await
-                .context("the policy was not changed")?;
+            let set = async {
+                if offline {
+                    let (tailnet, _database) = stopped(config)?;
+                    return Ok(tailnet.set_policy(&text).await?);
+                }
+                let policy = admin::Policy { policy: Some(text) };
+                client(config, socket)?.put("/v1/policy", &policy).await
+            };
+            set.await.context("the policy was not changed")?;
             output.say("policy updated");
         }
         // Needs no server: the file is checked by the same engine the

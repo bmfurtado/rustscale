@@ -121,11 +121,17 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   log, and are refused by `policy set` and `policy check`. That is no
   promise for every new refusal: while nobody runs a server, a form
   refused from now on may be refused in a stored policy too
-  (maintainer, 2027-01-01). There is no command yet to
-  replace the policy of a server that does not start (#62). It never
-  falls back to the default,
+  (maintainer, 2027-01-01). It never falls back to the default,
   not even a `deny-all` one: the operator set rules, and starting with
-  different ones would hide that they are gone.
+  different ones would hide that they are gone. The way out
+  (maintainer, 2027-01-01) is
+  `rustscale policy set --offline`, which checks a policy as the running
+  server would and stores it in the database of a server that is
+  stopped; `policy get --offline` shows the one it refuses. Both refuse
+  to work beside a running server, whose clients would go on with the old
+  policy. Starting the server with only its admin socket until the
+  policy is mended was the alternative: one more way for a server to
+  look up while no device can connect.
 - **A tag has to be defined to be handed out.** With a policy in force,
   a pre-auth key can only carry tags that `tagOwners` defines. This is
   checked when the key is created and again when it registers a node, so

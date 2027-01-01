@@ -12,14 +12,13 @@
 //! Run with: cargo test -p rustscale-server --test console -- --ignored
 
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{
-    EmbeddedRelay, Nameserver, Network, RustscaleProcess, TailscaleNode, require_docker,
+    Nameserver, Network, RustscaleProcess, TailscaleNode, require_docker, start_relay,
 };
 use serde_json::json;
 
@@ -29,6 +28,9 @@ fn web_dir() -> PathBuf {
 
 /// Why the browser test cannot run here, if it cannot.
 fn missing() -> Option<String> {
+    if !cfg!(feature = "web-ui") {
+        return Some("rustscale is built without the `web-ui` feature".into());
+    }
     // The binary embeds `web/dist` as it is when cargo builds it.
     if !web_dir().join("dist/index.html").is_file() {
         return Some("the console is not built: run `npm ci && npm run build` in web/".into());
@@ -192,8 +194,12 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
 /// site and so without the cookie that tells the browser is the one that
 /// started the login.
 #[test]
+#[cfg(feature = "oidc")]
 #[ignore = "needs docker, node and a browser; run in the integration CI job"]
 fn a_person_signs_in_through_a_provider_that_posts_its_answer() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
     require!(missing());
     let _turn = alone();
     require_docker!();
@@ -241,7 +247,7 @@ fn an_administrator_manages_machines_in_a_browser() {
     let _turn = alone();
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start_behind_https(bin, &relay.rustscale_config()).unwrap();
     for (name, role) in [("alice", "member"), ("erin", "admin"), ("ann", "auditor")] {
@@ -346,7 +352,7 @@ fn an_administrator_edits_the_policy_in_a_browser() {
     let _turn = alone();
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start_behind_https(bin, &relay.rustscale_config()).unwrap();
     for (name, role) in [
@@ -432,7 +438,7 @@ fn an_administrator_makes_and_revokes_keys_in_a_browser() {
     let _turn = alone();
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start_behind_https(bin, &relay.rustscale_config()).unwrap();
     server.create_user("erin").unwrap();
@@ -521,7 +527,7 @@ fn an_administrator_switches_device_approval_in_a_browser() {
     let _turn = alone();
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let server = RustscaleProcess::start_behind_https(bin, &relay.rustscale_config()).unwrap();
     for (name, role) in [("erin", "it-admin"), ("nora", "network-admin")] {
@@ -562,7 +568,7 @@ fn a_network_admin_changes_dns_settings_in_a_browser() {
     let _turn = alone();
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let names = |corp| {
         let records = [("www.example.test", "10.1.1.1"), ("db.corp.test", corp)];
         Nameserver::start(&net, &records).unwrap()

@@ -4,8 +4,7 @@
 //!
 //! Run with: cargo test -p rustscale-server -- --ignored
 
-// The clients relay through the server's own relay.
-#![cfg(all(feature = "derp-server", feature = "certificates"))]
+#![cfg(feature = "certificates")]
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -13,8 +12,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use rustscale_harness::{
-    AcmeServer, EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, UpdatableZone, eventually,
-    require_docker,
+    AcmeServer, Headscale, HeadscaleCertificates, HeadscaleSetup, Network, Relay, RustscaleProcess,
+    TailscaleNode, UpdatableZone, eventually, require_docker, start_relay,
 };
 
 const ZONE: &str = "example.test";
@@ -24,7 +23,7 @@ struct Setup {
     /// The authorities clients trust for HTTPS: the control server's and
     /// the one behind the certificate authority's own web address.
     roots: tempfile::NamedTempFile,
-    _relay: EmbeddedRelay,
+    _relay: Relay,
     zone: UpdatableZone,
     acme: AcmeServer,
     server: RustscaleProcess,
@@ -38,7 +37,7 @@ struct Setup {
 /// zone takes. The zone also holds `records`, lines of a zone file.
 fn setup(key_file: Option<&Path>, records: &str) -> Setup {
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let zone = UpdatableZone::start_with(&net, ZONE, records).unwrap();
     let acme = AcmeServer::start(&net, zone.ip()).unwrap();
     let config = format!(
@@ -62,13 +61,7 @@ fn setup(key_file: Option<&Path>, records: &str) -> Setup {
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // Over HTTPS, as a server that hands out certificates would run.
     let server = RustscaleProcess::start_behind_https(bin, &config).unwrap();
-    let mut roots = tempfile::NamedTempFile::new().unwrap();
-    for file in [server.ca_file().unwrap(), acme.ca_file()] {
-        roots.write_all(&std::fs::read(file).unwrap()).unwrap();
-    }
-    roots.flush().unwrap();
-    let readable = std::fs::Permissions::from_mode(0o644);
-    std::fs::set_permissions(roots.path(), readable).unwrap();
+    let roots = trusted([server.ca_file().unwrap(), acme.ca_file()]);
     Setup {
         roots,
         _relay: relay,
@@ -77,6 +70,18 @@ fn setup(key_file: Option<&Path>, records: &str) -> Setup {
         server,
         net,
     }
+}
+
+/// A file with the root certificates in `files`, for clients to trust.
+fn trusted(files: [&Path; 2]) -> tempfile::NamedTempFile {
+    let mut roots = tempfile::NamedTempFile::new().unwrap();
+    for file in files {
+        roots.write_all(&std::fs::read(file).unwrap()).unwrap();
+    }
+    roots.flush().unwrap();
+    let readable = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(roots.path(), readable).unwrap();
+    roots
 }
 
 impl Setup {
@@ -368,4 +373,126 @@ fn a_node_named_like_a_host_of_the_zone_gets_no_certificate_for_it() {
     if let Err(said) = get_certificate(&free, "laptop") {
         panic!("tailscale cert failed: {said}\n{}", setup.logs(&free));
     }
+}
+
+/// What a client makes of the certificates its server offers.
+#[derive(Debug, PartialEq, Eq)]
+struct Certificates {
+    /// The names the client is told it can have one for.
+    domains: serde_json::Value,
+    /// The values of its `https` capability, if it has that.
+    https: Option<serde_json::Value>,
+    /// The names in the certificate `tailscale cert` wrote.
+    names: String,
+    /// How many records were published to get it, and their length.
+    records: Vec<usize>,
+}
+
+/// Join `laptop`, a client of the certificate authority that looks at
+/// `zone`, and have it get a certificate.
+fn certificates(
+    laptop: &TailscaleNode,
+    zone: &UpdatableZone,
+    join: &dyn Fn(&TailscaleNode),
+    logs: &dyn Fn() -> String,
+) -> Certificates {
+    join(laptop);
+    let status = laptop.status().unwrap();
+    if let Err(said) = get_certificate(laptop, "laptop") {
+        panic!("tailscale cert failed: {said}\n{}", logs());
+    }
+    let pem = laptop
+        .container()
+        .exec_ok(&["cat", "/tmp/node.crt"])
+        .unwrap();
+    let published = zone
+        .txt(&format!("_acme-challenge.{}", name_of("laptop")))
+        .unwrap();
+    Certificates {
+        domains: status["CertDomains"].clone(),
+        https: status["Self"]["CapMap"].get("https").cloned(),
+        names: names_in(&pem),
+        records: published.iter().map(String::len).collect(),
+    }
+}
+
+/// The names a certificate in PEM is for, as OpenSSL prints them.
+fn names_in(pem: &str) -> String {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), pem).unwrap();
+    let out = std::process::Command::new("openssl")
+        .args(["x509", "-noout", "-ext", "subjectAltName", "-in"])
+        .arg(file.path())
+        .output()
+        .expect("this test needs the `openssl` command on the host");
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.lines().skip(1).map(str::trim).collect()
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_node_gets_the_same_certificate_as_on_headscale() {
+    require_docker!();
+    let ours = {
+        let setup = setup(None, "");
+        setup.server.create_user("alice").unwrap();
+        let key = setup.server.create_auth_key("alice", &[]).unwrap();
+        let laptop = setup.client("laptop");
+        certificates(
+            &laptop,
+            &setup.zone,
+            &|node| setup.server.join(node, &key),
+            &|| setup.logs(&laptop),
+        )
+    };
+    let theirs = {
+        let net = Network::create().unwrap();
+        let zone = UpdatableZone::start(&net, ZONE).unwrap();
+        let acme = AcmeServer::start(&net, zone.ip()).unwrap();
+        let headscale = Headscale::start_with(
+            &net,
+            &HeadscaleSetup {
+                certificates: Some(HeadscaleCertificates {
+                    base_domain: BASE_DOMAIN,
+                    zone: &zone,
+                }),
+                ..HeadscaleSetup::default()
+            },
+        )
+        .unwrap();
+        let user = headscale.create_user("alice").unwrap();
+        let key = headscale.create_auth_key(user).unwrap();
+        let roots = trusted([&headscale.ca_file().unwrap(), acme.ca_file()]);
+        let laptop =
+            TailscaleNode::start_with_acme(&net, "laptop", acme.directory_url(), roots.path())
+                .unwrap();
+        let logs = || {
+            format!(
+                "Headscale log:\n{}\nNameserver log:\n{}\nClient log:\n{}",
+                headscale.logs(),
+                zone.logs(),
+                laptop.container().logs()
+            )
+        };
+        certificates(
+            &laptop,
+            &zone,
+            &|node| {
+                let up = node
+                    .up(&headscale.login_server(), &key, Duration::from_secs(60))
+                    .unwrap();
+                assert!(up.success, "{}\n{}", up.output, logs());
+            },
+            &logs,
+        )
+    };
+    assert_eq!(
+        ours, theirs,
+        "rustscale (left) and Headscale (right) differ"
+    );
+    assert_eq!(ours.domains, serde_json::json!([name_of("laptop")]));
+    assert_eq!(ours.names, format!("DNS:{}", name_of("laptop")));
+    assert_eq!(ours.records, [43]);
+    assert!(ours.https.is_some());
 }
