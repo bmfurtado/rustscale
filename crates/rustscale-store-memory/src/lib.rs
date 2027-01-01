@@ -415,6 +415,12 @@ impl<A: Access> StoreOps for Memory<A> {
         Ok(self.lock().await.auth_keys.remove(&id).is_some())
     }
 
+    async fn revoke_auth_key(&self, id: AuthKeyId, at: SystemTime) -> PluginResult<bool> {
+        let mut s = self.lock().await;
+        let key = s.auth_keys.get_mut(&id);
+        Ok(key.map(|key| key.revoked_at.get_or_insert(at)).is_some())
+    }
+
     async fn delete_auth_keys_dead_by(&self, at: SystemTime) -> PluginResult<u64> {
         let mut s = self.lock().await;
         let before = s.auth_keys.len();

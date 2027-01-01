@@ -49,6 +49,7 @@ macro_rules! store_tests {
             node_ids_are_never_reused,
             auth_key_lifecycle,
             auth_keys_are_expired_and_deleted,
+            auth_keys_are_revoked_once,
             auth_keys_dead_for_long_are_cleared,
             personal_tokens_are_found_by_prefix_and_go_with_their_user,
             web_sessions_are_found_by_token_and_go_with_their_user,
@@ -1216,6 +1217,24 @@ pub async fn auth_keys_are_expired_and_deleted(store: Arc<dyn Store>) {
     assert!(next.id > key.id);
 }
 
+pub async fn auth_keys_are_revoked_once(store: Arc<dyn Store>) {
+    let alice = store.create_user("alice").await.unwrap();
+    let new = |prefix| store.create_auth_key(new_key(alice.id, prefix));
+    let kept = new("abc").await.unwrap();
+    let key = new("def").await.unwrap();
+    let at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 7);
+    let later = at + Duration::from_secs(1);
+    assert!(store.revoke_auth_key(key.id, at).await.unwrap());
+    // Again is no failure, and the time stays.
+    assert!(store.revoke_auth_key(key.id, later).await.unwrap());
+    assert!(!store.revoke_auth_key(AuthKeyId(99), at).await.unwrap());
+    let revoked = AuthKey {
+        revoked_at: Some(at),
+        ..key
+    };
+    assert_eq!(store.list_auth_keys().await.unwrap(), vec![kept, revoked]);
+}
+
 pub async fn auth_keys_dead_for_long_are_cleared(store: Arc<dyn Store>) {
     let alice = store.create_user("alice").await.unwrap();
     let node = store.create_node(new_node(alice.id, 1)).await.unwrap();
@@ -1241,12 +1260,26 @@ pub async fn auth_keys_dead_for_long_are_cleared(store: Arc<dyn Store>) {
     add("spent later", false, None, Some(after)).await;
     // A key for many devices is not spent by one of them.
     add("reusable", true, None, Some(at)).await;
+    for (prefix, revoked_at) in [("revoked", at), ("revoked later", after)] {
+        add(prefix, true, None, None).await;
+        let key = store.auth_key_by_prefix(prefix).await.unwrap().unwrap();
+        assert!(store.revoke_auth_key(key.id, revoked_at).await.unwrap());
+    }
 
-    assert_eq!(store.delete_auth_keys_dead_by(at).await.unwrap(), 4);
+    assert_eq!(store.delete_auth_keys_dead_by(at).await.unwrap(), 5);
     assert_eq!(store.delete_auth_keys_dead_by(at).await.unwrap(), 0);
     let left = store.list_auth_keys().await.unwrap();
     let left: Vec<_> = left.iter().map(|key| key.prefix.as_str()).collect();
-    assert_eq!(left, ["unused", "expires later", "spent later", "reusable"]);
+    assert_eq!(
+        left,
+        [
+            "unused",
+            "expires later",
+            "spent later",
+            "reusable",
+            "revoked later"
+        ]
+    );
     assert_eq!(store.list_nodes().await.unwrap(), vec![node]);
 }
 

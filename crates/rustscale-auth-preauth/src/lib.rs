@@ -104,6 +104,9 @@ impl AuthProvider for PreAuthKeys {
         if !rustscale_secrets::matches(secret, &key.secret_hash) {
             return deny("invalid auth key");
         }
+        if key.revoked_at.is_some() {
+            return deny("auth key revoked");
+        }
         if key.expires_at.is_some_and(|t| t <= ctx.base().now()) {
             return deny("auth key expired");
         }
@@ -423,6 +426,22 @@ mod tests {
             auth.authenticate(&request(Some(&forged))).await.unwrap(),
             AuthDecision::Denied { .. }
         ));
+
+        let opts = KeyOptions {
+            reusable: true,
+            ..Default::default()
+        };
+        let (revoked, key) = create_key(&*store, Some(user), Actor::Admin, opts)
+            .await
+            .unwrap();
+        let now = SystemTime::now();
+        assert!(store.revoke_auth_key(key.id, now).await.unwrap());
+        assert_eq!(
+            auth.authenticate(&request(Some(&revoked))).await.unwrap(),
+            AuthDecision::Denied {
+                reason: "auth key revoked".into()
+            }
+        );
 
         let past = SystemTime::now() - Duration::from_secs(1);
         let opts = KeyOptions {

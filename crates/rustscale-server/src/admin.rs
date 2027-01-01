@@ -271,6 +271,9 @@ pub struct PreAuthKey {
     pub reusable: bool,
     pub ephemeral: bool,
     pub used: bool,
+    /// Someone revoked it, in the console or through the API.
+    #[serde(default)]
+    pub revoked: bool,
     pub tags: Vec<String>,
     pub created_at: String,
     pub expires_at: Option<String>,
@@ -806,6 +809,7 @@ fn key_view(
         reusable: key.reusable,
         ephemeral: key.ephemeral,
         used: key.used_at.is_some(),
+        revoked: key.revoked_at.is_some(),
         tags: key.tags.into_iter().collect(),
         created_at: format_time(key.created_at),
         expires_at: key.expires_at.map(format_time),

@@ -1351,6 +1351,7 @@ status = "implemented"
 tests = [
     "rustscale-server::a_client_creates_keys_for_its_tags_and_those_they_own",
     "rustscale-server::a_clients_key_joins_nothing_once_the_policy_takes_its_tag_away",
+    "rustscale-server::a_key_that_ended_is_read_by_its_id_and_not_listed",
     "rustscale-server::the_tailnet_is_named_by_a_dash_or_the_base_domain",
     "rustscale-policy::a_holder_of_tags_hands_out_those_and_the_tags_they_own",
     "rustscale-server::tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device",

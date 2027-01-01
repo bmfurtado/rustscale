@@ -337,6 +337,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "ALTER TABLE auth_keys ADD COLUMN used_at INTEGER;
     UPDATE auth_keys SET used_at = created_at WHERE used = 1;
     ALTER TABLE auth_keys DROP COLUMN used;",
+    // 23: when a key was revoked.
+    "ALTER TABLE auth_keys ADD COLUMN revoked_at INTEGER;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.

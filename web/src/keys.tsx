@@ -18,7 +18,7 @@ interface Key {
   description: string;
   created: string;
   expires?: string;
-  /** It expired, or was for one machine and has joined it. */
+  /** It expired, was revoked, or was for one machine and has joined it. */
   invalid: boolean;
   userId?: string;
   capabilities?: {
@@ -37,7 +37,7 @@ interface Made {
 export function Keys({ user }: { user: SessionUser }) {
   const { may, remove } = useServer();
   const [everyone, setEveryone] = useState(false);
-  const { data, problem, reload } = useLoaded<{ keys: Key[] }>(everyone ? `${PATH}?all=true` : PATH);
+  const { data, problem, reload } = useLoaded<{ keys: Key[] }>(`${PATH}?all=${everyone}&invalid=true`);
   // Keys name their users by number only.
   const users = useLoaded<{ users: User[] }>(USERS_PATH).data?.users ?? [];
   const [asking, setAsking] = useState<"auth" | "api" | null>(null);
@@ -202,7 +202,7 @@ function KeyTable({ keys, loading, none, user, users, onRevoke }: KeyTableProps)
               <td>{day(key.created)}</td>
               <td>{key.expires ? day(key.expires) : "Never"}</td>
               <td>
-                {onRevoke && (
+                {onRevoke && !key.invalid && (
                   <button type="button" className="danger" onClick={() => onRevoke(key)}>
                     Revoke
                   </button>

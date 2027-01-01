@@ -749,8 +749,11 @@ async fn a_persons_token_ends_with_its_days_and_with_its_user() {
         let (status, _) = call(&app, Some(token), "GET", keys, None).await;
         assert_eq!(status.as_u16(), expected);
     }
-    // One that is over is still listed, as over.
+    // One that is over is listed only to who asks for those too, as over.
     let (_, listed) = call(&app, Some(&token), "GET", keys, None).await;
+    assert_eq!(listed["keys"].as_array().unwrap().len(), 2, "{listed}");
+    let path = format!("{keys}?invalid=true");
+    let (_, listed) = call(&app, Some(&token), "GET", &path, None).await;
     let invalid = |key: &Value| key["invalid"].as_bool().unwrap();
     let listed: Vec<bool> = listed["keys"]
         .as_array()
@@ -862,6 +865,85 @@ async fn a_person_lists_their_own_keys_or_all_and_revokes_tokens() {
     let store = &state.tailnet.plugins().store;
     assert_eq!(store.list_personal_tokens().await.unwrap(), []);
     assert!(store.get_user(alice.id).await.unwrap().is_some());
+}
+
+/// As Headscale recorded of Tailscale's service: what joins no more
+/// devices is left out of the list and can be read by its id, and a key
+/// for one device is revoked by joining it (reauth-wake.hujson,
+/// ephemeral-lifecycle.hujson).
+#[tokio::test]
+async fn a_key_that_ended_is_read_by_its_id_and_not_listed() {
+    let state = state().await;
+    let app = router(state.clone());
+    let store = &state.tailnet.plugins().store;
+    let (_, token) = person(&state, "alice", Role::Admin).await;
+    let keys = "/api/v2/tailnet/-/keys";
+    let create = async |reusable: bool| {
+        let mut request = key_request(&[]);
+        request["capabilities"]["devices"]["create"]["reusable"] = json!(reusable);
+        let (status, key) = call(&app, Some(&token), "POST", keys, Some(request)).await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+        assert_eq!(key["invalid"], false);
+        assert!(key.get("revoked").is_none(), "{key}");
+        let text = |name: &str| key[name].as_str().unwrap().to_owned();
+        (text("id"), text("key"))
+    };
+    let (good, good_key) = create(true).await;
+    let (spent, spent_key) = create(false).await;
+    let (revoked, revoked_key) = create(true).await;
+    let (expired, _) = create(true).await;
+
+    join(&state, 1, &good_key).await.unwrap();
+    join(&state, 2, &spent_key).await.unwrap();
+    join(&state, 3, &revoked_key).await.unwrap();
+    let path = format!("{keys}/{revoked}");
+    let read = async |id: &str| {
+        let (status, key) = call(&app, Some(&token), "GET", &format!("{keys}/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+        key
+    };
+    let mut first = Value::Null;
+    for _ in 0..2 {
+        // Again is no failure, and changes nothing.
+        let (status, _) = call(&app, Some(&token), "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let key = read(&revoked).await;
+        assert!(first.is_null() || first == key, "{first} {key}");
+        first = key;
+    }
+    let id = rustscale_types::AuthKeyId(expired.parse().unwrap());
+    let past = SystemTime::now() - Duration::from_secs(1);
+    assert!(store.set_auth_key_expiry(id, past).await.unwrap());
+
+    for (id, invalid, has_time) in [
+        (&good, false, false),
+        (&spent, true, true),
+        (&revoked, true, true),
+        (&expired, true, false),
+    ] {
+        let key = read(id).await;
+        assert_eq!(key["invalid"], invalid, "{key}");
+        assert_eq!(key["revoked"].is_string(), has_time, "{key}");
+    }
+    let listed = async |query: &str| -> Vec<String> {
+        let path = format!("{keys}{query}");
+        let (_, body) = call(&app, Some(&token), "GET", &path, None).await;
+        let keys = body["keys"].as_array().unwrap().iter();
+        let keys = keys.filter(|key| key["keyType"] == "auth");
+        keys.map(|key| key["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    for query in ["", "?all=true"] {
+        assert_eq!(listed(query).await, std::slice::from_ref(&good));
+    }
+    assert_eq!(
+        listed("?all=true&invalid=true").await,
+        [good, spent, revoked, expired]
+    );
+    // The device it joined stays, and no other joins.
+    let refused = join(&state, 4, &revoked_key).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(store.list_nodes().await.unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -1258,7 +1340,7 @@ async fn a_client_creates_keys_for_its_tags_and_those_they_own() {
     assert_eq!(one["invalid"], true);
     assert!(join(&state, 2, text).await.is_err());
 
-    // Deleted, a key joins nothing more and is not found again.
+    // Deleted, a key joins nothing more.
     let default_id = default["id"].as_str().unwrap();
     let path = format!("{keys}/{default_id}");
     let (status, _) = call(&app, Some(&token), "DELETE", &path, None).await;
@@ -1269,11 +1351,7 @@ async fn a_client_creates_keys_for_its_tags_and_those_they_own() {
             .is_err()
     );
     for method in ["GET", "DELETE"] {
-        for path in [
-            path.as_str(),
-            "/api/v2/tailnet/-/keys/999",
-            "/api/v2/tailnet/-/keys/kABC",
-        ] {
+        for path in ["/api/v2/tailnet/-/keys/999", "/api/v2/tailnet/-/keys/kABC"] {
             let (status, _) = call(&app, Some(&token), method, path, None).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
         }

@@ -770,11 +770,24 @@ impl<A: Access> StoreOps for Sqlite<A> {
         .await
     }
 
+    async fn revoke_auth_key(&self, id: AuthKeyId, at: SystemTime) -> PluginResult<bool> {
+        self.with(move |conn| {
+            conn.execute(
+                "UPDATE auth_keys SET revoked_at = ifnull(revoked_at, ?2) WHERE id = ?1",
+                params![id.0 as i64, to_nanos(at)?],
+            )
+            .map(|changed| changed > 0)
+            .map_err(backend)
+        })
+        .await
+    }
+
     async fn delete_auth_keys_dead_by(&self, at: SystemTime) -> PluginResult<u64> {
         self.with(move |conn| {
             conn.execute(
                 "DELETE FROM auth_keys \
-                 WHERE expires_at <= ?1 OR (reusable = 0 AND used_at <= ?1)",
+                 WHERE expires_at <= ?1 OR revoked_at <= ?1 \
+                 OR (reusable = 0 AND used_at <= ?1)",
                 [to_nanos(at)?],
             )
             .map(|deleted| deleted as u64)

@@ -151,6 +151,7 @@ timed_store! {
     mark_auth_key_used(id: AuthKeyId, at: SystemTime) -> bool;
     set_auth_key_expiry(id: AuthKeyId, expires_at: SystemTime) -> bool;
     delete_auth_key(id: AuthKeyId) -> bool;
+    revoke_auth_key(id: AuthKeyId, at: SystemTime) -> bool;
     delete_auth_keys_dead_by(at: SystemTime) -> u64;
     create_oauth_client(client: NewOAuthClient) -> OAuthClient;
     get_oauth_client(id: OAuthClientId) -> Option<OAuthClient>;
