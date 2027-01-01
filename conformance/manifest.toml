@@ -246,9 +246,9 @@ description = "Delete a user"
 status = "partial"
 tests = [
     "rustscale-server::a_deleted_user_leaves_their_tagged_devices_as_on_headscale",
-    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_destroyed_one_goes_with_their_devices",
     "rustscale-server::admin_users_rename_and_destroy",
-    "rustscale-core::a_user_is_deleted_with_their_keys_once_their_nodes_are_gone",
+    "rustscale-core::a_user_is_deleted_with_their_devices_and_keys_but_not_tagged_nodes",
     "rustscale-store-sqlite::users_are_renamed_and_deleted",
 ]
 
@@ -272,7 +272,7 @@ source = "rustscale"
 description = "Users an administrator created are known as `<name>@local` to clients, in listings and in the policy, as Tailscale writes `alice@github`; `<name>@` still names them in a policy"
 status = "implemented"
 tests = [
-    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_destroyed_one_goes_with_their_devices",
     "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
     "rustscale-server::admin_requests_name_a_local_user_with_or_without_local",
     "rustscale-policy::a_local_user_is_named_with_or_without_local",
@@ -320,7 +320,7 @@ source = "headscale"
 description = "Rename a user"
 status = "partial"
 tests = [
-    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed",
+    "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_destroyed_one_goes_with_their_devices",
     "rustscale-server::admin_users_rename_and_destroy",
     "rustscale-core::renaming_a_user_renames_them_to_their_peers",
     "rustscale-store-sqlite::users_are_renamed_and_deleted",

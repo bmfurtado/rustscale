@@ -98,7 +98,7 @@ async fn renaming_a_user_renames_them_to_their_peers() {
 }
 
 #[tokio::test]
-async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
+async fn a_user_is_deleted_with_their_devices_and_keys_but_not_tagged_nodes() {
     for store in both_stores() {
         let alice = store.create_user("alice").await.unwrap().id;
         let bob = store.create_user("bob").await.unwrap().id;
@@ -144,25 +144,6 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
         woken.mark_unchanged();
         let before = store.generation().await.unwrap();
 
-        // While the user has a node of their own, nothing of theirs is
-        // removed. The tagged one does not count.
-        let refused = net.delete_user(alice).await.unwrap_err();
-        assert!(
-            matches!(&refused, CoreError::Plugin(PluginError::Conflict(why)) if why.contains("1 node")),
-            "{refused}"
-        );
-        assert_eq!(store.list_auth_keys().await.unwrap().len(), 4);
-        assert!(store.get_user(alice).await.unwrap().is_some());
-        assert_eq!(
-            store.get_node(tagged.id).await.unwrap().unwrap().user,
-            Some(alice)
-        );
-        assert_eq!(store.generation().await.unwrap(), before);
-        assert!(!woken.has_changed().unwrap());
-
-        assert!(net.delete_node(node.id).await.unwrap());
-        woken.mark_unchanged();
-        let before = store.generation().await.unwrap();
         assert!(net.delete_user(alice).await.unwrap());
         assert!(store.get_user(alice).await.unwrap().is_none());
         // Their keys went with them, the one they made for bob
@@ -178,7 +159,10 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
                 .iter()
                 .any(|u| u.id == alice)
         );
-        // The tagged node stays as it was, but for its user.
+        // So did their device. The tagged node stays as it was, but for
+        // its user.
+        assert!(store.get_node(node.id).await.unwrap().is_none());
+        assert!(net.netmap(node.id).await.unwrap().is_none());
         let kept = store.get_node(tagged.id).await.unwrap().unwrap();
         assert_eq!(
             kept,
