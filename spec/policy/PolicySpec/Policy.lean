@@ -59,6 +59,12 @@ structure Rule where
   sources : List Selector
   destination : Selector
   services : List Service
+  /-- Whether it also gives the sources capabilities towards the
+  destination (`app`). Those say nothing about packets. -/
+  capable : Bool := false
+  /-- Whether one of them is Taildrive's or the peer relay's. Those come
+  in pairs: the destination holds the other one towards the sources. -/
+  paired : Bool := false
   /-- Tags of the routers the traffic has to go through, if any. -/
   via : List String
 deriving Repr, Inhabited

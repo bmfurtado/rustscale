@@ -160,7 +160,8 @@ def Service.has (s : Service) (k : Packet) : Bool :=
 /-- The rules in force. A policy that states none has one: everything in
 the tailnet may reach everything. -/
 def Policy.inForce (p : Policy) : List Rule :=
-  p.rules.getD [⟨[.wildcard], .wildcard, [⟨none, 0, 65535⟩], []⟩]
+  p.rules.getD [{ sources := [.wildcard], destination := .wildcard,
+                  services := [⟨none, 0, 65535⟩], via := [] }]
 
 /-- **The specification.** The device `at_` lets the packet in exactly if
 it receives packets for that address and some rule allows it. -/

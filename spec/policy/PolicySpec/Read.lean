@@ -148,7 +148,9 @@ def acl (j : Json) : Result (List Rule) := do
     -- brackets.
     let parts := dst.splitOn ":"
     let name := (":".intercalate parts.dropLast).replace "[" "" |>.replace "]" ""
-    return ⟨sources, ← selector name, ← ports proto (parts.getLastD ""), []⟩
+    return {
+      sources, destination := ← selector name
+      services := ← ports proto (parts.getLastD ""), via := [] }
 
 def grant (j : Json) : Result (List Rule) := do
   let o ← fields j
@@ -159,7 +161,13 @@ def grant (j : Json) : Result (List Rule) := do
     | [proto, n] => do ports (← protocol proto) n
     | _ => .error s!"cannot read {ip}"
   let via ← texts o ["via"]
-  (← texts o ["dst"]).mapM fun dst => return ⟨sources, ← selector dst, services.flatten, via⟩
+  let capable := match o.lookup "app" with
+    | none | some .null => false
+    | some caps => caps.getObj?.toOption.any (!·.isEmpty)
+  let paired := ["tailscale.com/cap/drive", "tailscale.com/cap/relay"].any fun name =>
+    ((o.lookup "app").bind fun caps => (caps.getObjVal? name).toOption).isSome
+  (← texts o ["dst"]).mapM fun dst => return {
+    sources, destination := ← selector dst, services := services.flatten, via, capable, paired }
 
 def policy (j : Json) : Result Policy := do
   let o ← fields j
@@ -191,13 +199,16 @@ def user (j : Json) : Result User := do
     email := (j.getObjValAs? String "email").toOption
     role := ← j.getObjValAs? String "role" }
 
+def prefixes (j : Json) (name : String) : Result (List Prefix) := do
+  (← j.getObjValAs? (List String) name).mapM fun s => orFail s (prefix? s)
+
 def device (j : Json) : Result Device := do
   return {
     id := ← j.getObjValAs? Nat "id"
     user := (j.getObjValAs? Nat "user").toOption
     tags := ← j.getObjValAs? (List String) "tags"
     ips := ← (← j.getObjValAs? (List String) "ips").mapM fun s => orFail s (addr? s)
-    routes := ← (← j.getObjValAs? (List String) "routes").mapM fun s => orFail s (prefix? s) }
+    routes := ← prefixes j "routes" }
 
 /-- A filter rule as it is sent to clients. One that grants capabilities
 is not about traffic. -/

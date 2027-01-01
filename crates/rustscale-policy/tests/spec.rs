@@ -5,26 +5,40 @@
 //! policy, a tailnet and the packet filter of every device, it looks for
 //! a packet that a filter treats otherwise than the policy means. It
 //! tries every combination that can make a difference, so finding none
-//! settles it for that policy and tailnet.
+//! settles it for that policy and tailnet. It also says which peers each
+//! device is told about, and which of their routes.
 //!
 //! Run with: cargo test -p rustscale-policy --test spec -- --ignored
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
+use ipnet::IpNet;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
-use rustscale_policy::{Policy, PolicyNode, PolicyUser, Tailnet, hujson};
+use rustscale_policy::{Policy, PolicyNode, PolicyUser, Router, Tailnet, hujson};
 use rustscale_types::FilterRule;
 use serde_json::{Value, json};
 
 mod captures;
 mod cases;
 mod wire;
+use captures::CapturedRoutes;
 use cases::{Case, case};
+
+/// What devices were sent, by device. One that is not listed is not
+/// judged.
+struct Answers {
+    filters: BTreeMap<u64, Value>,
+    peers: BTreeMap<u64, Vec<u64>>,
+    /// What the routers handed out, and by device and router the routes
+    /// the device was told of.
+    routers: Vec<Router>,
+    routes: BTreeMap<u64, BTreeMap<u64, Vec<IpNet>>>,
+}
 
 struct Spec {
     program: PathBuf,
@@ -73,7 +87,8 @@ impl Spec {
     }
 
     /// The packets `filters` treat otherwise than `policy` means, one for
-    /// each device that has any.
+    /// each device that has any, and the `peers` a device is told about
+    /// or not told about by mistake, and the routes likewise.
     ///
     /// A case that ends the program fails, and the program is started
     /// again: otherwise every later case would fail too.
@@ -82,7 +97,7 @@ impl Spec {
         policy: &str,
         users: &[PolicyUser],
         nodes: &[PolicyNode],
-        filters: &BTreeMap<u64, Value>,
+        answers: &Answers,
     ) -> Result<Vec<Value>, TestCaseError> {
         let policy: Value = serde_json::from_str(&hujson::to_json(policy).unwrap()).unwrap();
         let users: Vec<Value> = users
@@ -103,8 +118,13 @@ impl Spec {
                 })
             })
             .collect();
-        let question =
-            json!({"policy": policy, "users": users, "nodes": nodes, "filters": filters});
+        let routers: Vec<Value> = answers
+            .routers
+            .iter()
+            .map(|r| json!({"id": r.id, "serving": r.serving, "standby": r.standby}))
+            .collect();
+        let question = json!({"policy": policy, "users": users, "nodes": nodes, "filters": answers.filters, "peers": answers.peers,
+                "routers": routers, "routes": answers.routes});
         let mut line = String::new();
         let asked =
             writeln!(self.questions, "{question}").and_then(|()| self.answers.read_line(&mut line));
@@ -165,12 +185,14 @@ fn from_env<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 /// The specification describes what Tailscale does: every filter
-/// Tailscale sent lets in what the specification says, and no more.
+/// Tailscale sent lets in what the specification says and no more, and
+/// every device was told about the peers and routes it names.
 #[test]
 #[ignore = "needs Lean"]
 fn the_specification_describes_tailscale() {
     let mut spec = Spec::start();
     let mut wrong = Vec::new();
+    let mut left_out = BTreeSet::new();
     for category in ["acl", "grant", "routes"] {
         let (mut policies, mut devices) = (0, 0);
         for capture in captures::load::<Value>(category) {
@@ -179,20 +201,150 @@ fn the_specification_describes_tailscale() {
             }
             let (users, nodes, ids) = captures::tailnet(&capture);
             let mut filters: BTreeMap<u64, Value> = BTreeMap::new();
+            let mut peers: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
             for (name, device) in &capture.devices {
                 let rules = device.get("packet_filter_rules").cloned();
+                let told = device.get("peers").and_then(Value::as_array);
+                let told = told
+                    .into_iter()
+                    .flatten()
+                    .map(|peer| ids[peer.as_str().unwrap()]);
+                peers.insert(ids[name], told.collect());
                 filters.insert(ids[name], rules.unwrap_or_else(|| json!([])));
             }
+            let told_by: BTreeMap<&String, BTreeMap<String, CapturedRoutes>> = capture
+                .devices
+                .iter()
+                .map(|(name, device)| {
+                    let told = device.get("peer_routes").cloned();
+                    let told = told.map(|told| serde_json::from_value(told).unwrap());
+                    (name, told.unwrap_or_default())
+                })
+                .collect();
+            let told = told_by.iter().map(|(name, told)| (*name, told)).collect();
+            let routers = captures::routers(&nodes, &ids, &told);
+            // For every device, what it was told of every other. Of one
+            // that is not its peer it was told nothing.
+            let name_of = |id: &u64| ids.iter().find(|(_, of)| *of == id).unwrap().0;
+            let routes = (peers.keys())
+                .map(|id| {
+                    let told = &told_by[name_of(id)];
+                    let of_other = |other: &u64| {
+                        let routes = told.get(name_of(other)).map(|routes| &routes.allowed);
+                        (*other, routes.into_iter().flatten().copied().collect())
+                    };
+                    let others = ids.values().filter(|other| *other != id);
+                    (*id, others.map(of_other).collect())
+                })
+                .collect();
             policies += 1;
             devices += filters.len();
-            let found = spec.wrong(&capture.policy, &users, &nodes, &filters);
+            let answers = Answers {
+                filters,
+                peers,
+                routers,
+                routes,
+            };
+            let found = spec.wrong(&capture.policy, &users, &nodes, &answers);
             for packet in found.unwrap_or_else(|e| panic!("{}: {e}", capture.test_id)) {
+                if packet.get("peer").is_some() || packet.get("router").is_some() {
+                    let name = name_of(&packet["device"].as_u64().unwrap());
+                    let listed = (captures::PEERS_NOT_COMPARED.iter())
+                        .find(|pair| **pair == (&*capture.test_id, name));
+                    if let Some(listed) = listed {
+                        left_out.insert(listed);
+                        continue;
+                    }
+                }
                 wrong.push(format!("{}: {packet}", capture.test_id));
             }
         }
         println!("{category}: {policies} policies, {devices} filters judged");
     }
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    let now_match: Vec<_> = (captures::PEERS_NOT_COMPARED.iter())
+        .filter(|pair| !left_out.contains(pair))
+        .collect();
+    assert!(now_match.is_empty(), "no longer differ: {now_match:?}");
+}
+
+/// Fails where the engine does otherwise than the specification says.
+fn hold_engine_against(
+    spec: &mut Spec,
+    text: &str,
+    policy: &Policy,
+    users: &[PolicyUser],
+    nodes: &[PolicyNode],
+    routers: Vec<Router>,
+) -> Result<(), TestCaseError> {
+    let evaluation = policy.evaluate(Tailnet { users, nodes });
+    let ids = nodes.iter().map(|node| node.id);
+    let peers = ids.map(|id| (id, evaluation.peers(id).collect())).collect();
+    // Of a device that is left out, or is not its peer, it is told no
+    // route: the core only looks up the routes of peers.
+    let routes = nodes
+        .iter()
+        .map(|node| {
+            let mut told = evaluation.peer_routes(node.id, &routers);
+            told.retain(|router, _| evaluation.peers(node.id).any(|peer| peer == *router));
+            for router in routers.iter().filter(|router| router.id != node.id) {
+                told.entry(router.id).or_default();
+            }
+            (node.id, told)
+        })
+        .collect();
+    let filters = filters(policy, users, nodes);
+    let answers = Answers {
+        filters,
+        peers,
+        routers,
+        routes,
+    };
+    let wrong = spec.wrong(text, users, nodes, &answers)?;
+    prop_assert!(
+        wrong.is_empty(),
+        "the engine and the specification differ: {wrong:?}"
+    );
+    Ok(())
+}
+
+/// A case random policies hardly ever reach. A grant sends `tag:b` to the
+/// office through `tag:a`, and another router serves the office. The
+/// office may use the drives of `tag:b`, so `tag:b` holds the other half
+/// of that capability towards it, and is told of the route after all.
+#[test]
+#[ignore = "needs Lean"]
+fn half_a_pair_of_capabilities_leads_to_a_route() {
+    let text = json!({
+        "tagOwners": {"tag:a": [], "tag:b": [], "tag:c": []},
+        "grants": [
+            {"src": ["tag:b"], "dst": ["10.33.0.0/16"], "ip": ["*"], "via": ["tag:a"]},
+            {"src": ["10.33.0.0/16"], "dst": ["tag:b"],
+             "app": {"tailscale.com/cap/drive": [{"shares": ["*"], "access": "rw"}]}},
+        ],
+    })
+    .to_string();
+    let office: IpNet = "10.33.0.0/16".parse().unwrap();
+    let node = |id: u64, tag: &str, approved_routes| PolicyNode {
+        id,
+        user: None,
+        tags: [tag.to_owned()].into(),
+        ips: vec![format!("100.64.0.{id}").parse().unwrap()],
+        approved_routes,
+    };
+    let nodes = [node(1, "tag:b", vec![]), node(2, "tag:c", vec![office])];
+    let routers = vec![Router {
+        id: 2,
+        serving: vec![office],
+        standby: vec![],
+    }];
+    let policy = Policy::parse(&text).unwrap();
+    let told = policy.evaluate(Tailnet {
+        users: &[],
+        nodes: &nodes,
+    });
+    assert_eq!(told.peer_routes(1, &routers)[&2], [office]);
+    hold_engine_against(&mut Spec::start(), &text, &policy, &[], &nodes, routers).unwrap();
 }
 
 #[test]
@@ -214,13 +366,14 @@ fn the_engine_does_what_the_specification_says() {
         };
         judged.set(judged.get() + 1);
         let (users, nodes) = (Case::users(), case.nodes());
-        let filters = filters(&policy, &users, &nodes);
-        let wrong = spec.borrow_mut().wrong(&text, &users, &nodes, &filters)?;
-        prop_assert!(
-            wrong.is_empty(),
-            "the engine and the specification differ: {wrong:?}"
-        );
-        Ok(())
+        hold_engine_against(
+            &mut spec.borrow_mut(),
+            &text,
+            &policy,
+            &users,
+            &nodes,
+            case.routers(),
+        )
     });
     println!("{} of {cases} policies judged", judged.get());
     if let Err(e) = result {
