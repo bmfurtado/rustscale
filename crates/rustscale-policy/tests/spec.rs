@@ -844,8 +844,14 @@ fn the_engine_refuses_what_the_specification_refuses() {
         refused.set(refused.get() + u32::from(is_refused));
         Ok(())
     });
-    println!("{} of {cases} policies refused", refused.get());
+    let refused = refused.get();
+    println!("{refused} of {cases} policies refused");
     if let Err(e) = result {
         panic!("{e}");
     }
+    // About a quarter are refused with every name left in its place.
+    assert!(
+        refused * 5 >= cases * 2 && refused * 4 <= cases * 3,
+        "{refused} of {cases} policies refused, so one side is hardly tried"
+    );
 }
