@@ -173,20 +173,34 @@ pub enum Owner {
     User(String),
     Group(String),
     Tag(String),
-    /// `autogroup:member`, `autogroup:admin` and the other role groups.
-    AutoGroup(String),
+    /// `autogroup:member`, `autogroup:tagged` or the group of a role.
+    AutoGroup(AutoGroup),
 }
 
 impl Owner {
+    /// Refuses what could be written here but names nobody who can own
+    /// anything: the author would not learn why no tag is given and no
+    /// route approved.
     fn parse(text: &str) -> Result<Self, PolicyError> {
-        if text.contains('@') {
-            Ok(Self::User(user_name(text)))
+        if text.starts_with("user:") || text.starts_with("localpart:") {
+            invalid(format!(
+                "invalid owner {text:?}: name a user by their login name, or a group"
+            ))
         } else if text.starts_with("group:") {
             Ok(Self::Group(text.to_owned()))
         } else if text.starts_with("tag:") {
             Ok(Self::Tag(text.to_owned()))
         } else if text.starts_with("autogroup:") {
-            Ok(Self::AutoGroup(text.to_owned()))
+            match AutoGroup::parse(text)? {
+                group @ (AutoGroup::Member | AutoGroup::Tagged | AutoGroup::Role(_)) => {
+                    Ok(Self::AutoGroup(group))
+                }
+                AutoGroup::Internet | AutoGroup::SelfDevices | AutoGroup::DangerAll => {
+                    invalid(format!("{text:?} not valid as an owner"))
+                }
+            }
+        } else if text.contains('@') {
+            Ok(Self::User(user_name(text)))
         } else {
             invalid(format!(
                 "invalid owner {text:?}: must be a user, group, tag or autogroup"
@@ -954,7 +968,10 @@ fn parse_hosts(value: &Value) -> Result<BTreeMap<String, IpNet>, PolicyError> {
 fn parse_owners(value: &Value, at: &str) -> Result<Vec<Owner>, PolicyError> {
     array(value, at)?
         .iter()
-        .map(|owner| Owner::parse(string(owner, &format!("an entry of {at}"))?))
+        .map(|owner| {
+            let owner = string(owner, &format!("an entry of {at}"))?;
+            Owner::parse(owner).map_err(|e| PolicyError::Invalid(format!("{at}: {e}")))
+        })
         .collect()
 }
 
@@ -1454,7 +1471,7 @@ mod tests {
             parsed.tag_owners["tag:ci"],
             [
                 Owner::Tag("tag:web".into()),
-                Owner::AutoGroup("autogroup:admin".into())
+                Owner::AutoGroup(AutoGroup::Role(Role::Admin))
             ]
         );
     }
@@ -1535,6 +1552,71 @@ mod tests {
         assert!(err.to_string().contains("does not exist"), "{err}");
         let err = Policy::parse(r#"{"tagOwners": {"tag:a": ["web"]}}"#).unwrap_err();
         assert!(err.to_string().contains("invalid owner"), "{err}");
+    }
+
+    /// Who Tailscale's documentation lets own a tag and approve a route,
+    /// and no one else: an owner that can never match is a mistake.
+    #[test]
+    fn owners_that_can_never_match_are_refused_by_name() {
+        let places = [
+            ("tagOwners[\"tag:a\"]", r#""tagOwners": {"tag:a": [OWNER]}"#),
+            (
+                "autoApprovers.routes[\"10.0.0.0/8\"]",
+                r#""autoApprovers": {"routes": {"10.0.0.0/8": [OWNER]}}"#,
+            ),
+            (
+                "autoApprovers.exitNode",
+                r#""autoApprovers": {"exitNode": [OWNER]}"#,
+            ),
+        ];
+        let parse = |section: &str, owner: &str| {
+            let section = section.replace("OWNER", &format!("{owner:?}"));
+            Policy::parse(&format!(r#"{{"groups": {{"group:ops": []}}, {section}}}"#))
+        };
+        for (at, section) in places {
+            for owner in [
+                "alice@",
+                "alice@example.com",
+                "https://idp.example#alice@example.com",
+                "group:ops",
+                "autogroup:member",
+                "autogroup:tagged",
+                "autogroup:owner",
+                "autogroup:admin",
+                "autogroup:network-admin",
+                "autogroup:it-admin",
+                "autogroup:billing-admin",
+                "autogroup:auditor",
+            ] {
+                assert!(parse(section, owner).is_ok(), "{at}: {owner}");
+            }
+            for (owner, why) in [
+                ("autogroup:admins", "unknown autogroup \"autogroup:admins\""),
+                ("autogroup:self", "\"autogroup:self\" not valid as an owner"),
+                (
+                    "autogroup:internet",
+                    "\"autogroup:internet\" not valid as an owner",
+                ),
+                (
+                    "autogroup:danger-all",
+                    "\"autogroup:danger-all\" not valid as an owner",
+                ),
+                (
+                    "user:*@example.com",
+                    "invalid owner \"user:*@example.com\": name a user by their login name, or \
+                     a group",
+                ),
+                (
+                    "*",
+                    "invalid owner \"*\": must be a user, group, tag or autogroup",
+                ),
+            ] {
+                assert_eq!(
+                    parse(section, owner),
+                    Err(PolicyError::Invalid(format!("{at}: {why}"))),
+                );
+            }
+        }
     }
 
     #[test]

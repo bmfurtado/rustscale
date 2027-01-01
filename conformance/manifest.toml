@@ -754,6 +754,10 @@ description = "Tag owners and tagged nodes"
 status = "partial"
 tests = [
     "rustscale-policy::dangling_owners_are_rejected",
+    "rustscale-policy::owners_that_can_never_match_are_refused_by_name",
+    "rustscale-policy::a_holder_of_tags_hands_out_those_and_the_tags_they_own",
+    "rustscale-server::clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale",
+    "rustscale-policy::a_tag_is_given_only_by_its_owners",
     "rustscale-policy::a_tagged_device_does_not_count_as_its_users",
     "rustscale-policy::tags_must_be_defined_by_the_policy_in_force",
     "rustscale-server::admin_preauthkey_tags_must_be_defined_by_the_policy",
