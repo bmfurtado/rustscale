@@ -4,12 +4,13 @@
 
 use std::collections::BTreeSet;
 
-use rustscale_plugin_api::PluginError;
-use rustscale_types::{Node, NodeId};
+use rustscale_plugin_api::{PluginError, StoreOps};
+use rustscale_types::{Actor, Node, NodeId, Role};
 
+use crate::credentials::still_may;
 use crate::dns::{self, DnsSettings};
 use crate::nodes::refuse_taken_name;
-use crate::{CoreResult, Tailnet, within};
+use crate::{CoreError, CoreResult, Tailnet, within};
 
 /// The longest domain nodes can be named under. Every label of 63
 /// characters then still makes a name the DNS can carry.
@@ -32,6 +33,29 @@ fn check_zone_name(name: &str, base_domain: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether a credential `by` made may place devices in `zone`: there is
+/// such a zone, and `by` may place devices. Fails with
+/// [`PluginError::Invalid`] if not. `store` is the caller's transaction.
+pub(crate) async fn check_placing(
+    store: &dyn StoreOps,
+    by: Actor,
+    zone: Option<&str>,
+) -> CoreResult<()> {
+    let Some(zone) = zone else {
+        return Ok(());
+    };
+    if !store.tailnet_settings().await?.zones.contains(zone) {
+        return Err(PluginError::Invalid(format!("there is no DNS zone {zone:?}")).into());
+    }
+    match still_may(store, by, Role::places_devices).await {
+        Err(CoreError::NotAllowed) => Err(PluginError::Invalid(format!(
+            "the creator of the auth key may not place devices in the DNS zone {zone:?}"
+        ))
+        .into()),
+        other => other,
+    }
 }
 
 impl Tailnet {
@@ -95,9 +119,11 @@ impl Tailnet {
     }
 
     /// Remove the DNS zone `name`. Returns whether there was one. Fails
-    /// with [`PluginError::Conflict`] while a device is in it.
+    /// with [`PluginError::Conflict`] while a device is in it or an auth
+    /// key that still works places devices there.
     pub async fn delete_zone(&self, name: &str) -> CoreResult<bool> {
-        let deleted = within(&self.ctx(), async {
+        let ctx = self.ctx();
+        let deleted = within(&ctx, async {
             let tx = self.store().begin().await?;
             let mut settings = tx.tailnet_settings().await?;
             if !settings.zones.remove(name) {
@@ -111,6 +137,17 @@ impl Tailnet {
             if inside > 0 {
                 return Err(PluginError::Conflict(format!(
                     "{inside} nodes are in the DNS zone {name:?}: move them out first"
+                ))
+                .into());
+            }
+            let keys = tx.list_auth_keys().await?;
+            if let Some(key) = keys.iter().find(|key| {
+                key.zone.as_deref() == Some(name)
+                    && key.dead_since().is_none_or(|at| at > ctx.now())
+            }) {
+                return Err(PluginError::Conflict(format!(
+                    "auth key {} places devices in the DNS zone {name:?}: revoke it first",
+                    key.id.0
                 ))
                 .into());
             }

@@ -1659,12 +1659,15 @@ id = "ext.dns-zones"
 area = "dns"
 source = "rustscale"
 description = "DNS zones: devices placed in subdomains of the base domain, with names unique in each (docs/decisions/0039)"
-# Administered from the command line. Auth keys, the API, the console and
-# the policy do not know zones yet (#33).
+# The policy does not know zones yet (#33).
 status = "partial"
 tests = [
     "rustscale-server::clients_find_each_other_by_the_dns_zones_they_are_in",
     "rustscale-server::admin_zones_are_managed_and_nodes_placed_in_them",
+    "rustscale-server::devices_are_placed_in_dns_zones",
+    "rustscale-server::a_network_admin_changes_dns_settings_in_a_browser",
+    "rustscale-core::a_key_places_the_devices_that_join_with_it",
+    "rustscale-core::a_key_has_a_zone_only_its_creator_may_place_devices_in",
     "rustscale-core::each_zone_has_names_of_its_own",
     "rustscale-core::a_chosen_name_moves_to_a_zone_or_the_move_is_refused",
     "rustscale-core::a_node_in_a_zone_is_told_of_its_zone_first_and_answers_for_the_rest",

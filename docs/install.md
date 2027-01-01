@@ -466,6 +466,16 @@ name. Use the full name for a device in another zone, and always with
 same name in another zone. `nodes set-zone --none` takes a device out of
 its zone.
 
+A key can place the devices that join with it:
+
+```sh
+rustscale preauthkeys create --user alice --zone lisbon
+```
+
+The admin console has all of this too, for Owners, Admins and Network
+admins: zones are on the DNS page, and each machine's page changes its
+zone.
+
 ## First node
 
 ```sh

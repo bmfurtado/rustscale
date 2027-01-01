@@ -129,6 +129,12 @@ impl Role {
         )
     }
 
+    /// Whether holders may define DNS zones and place devices in them:
+    /// those who may change the DNS settings.
+    pub const fn places_devices(self) -> bool {
+        matches!(self, Role::Owner | Role::Admin | Role::NetworkAdmin)
+    }
+
     /// Whether holders may apply any tag the policy defines, without
     /// being one of its owners.
     pub const fn applies_any_tag(self) -> bool {
@@ -502,6 +508,12 @@ pub struct AuthKey {
     /// What its creator wrote about the key, for people to read.
     #[serde(default)]
     pub description: String,
+    /// The DNS zone a device that joins with the key is placed in. A key
+    /// without one leaves a device that is in a zone where it is. Like
+    /// its tags it is its creator's to give or not, each time the key is
+    /// used.
+    #[serde(default)]
+    pub zone: Option<String>,
 }
 
 impl AuthKey {

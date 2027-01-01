@@ -4,6 +4,7 @@ import { type ReactNode, useState } from "react";
 import { ApiError } from "./api";
 import { Dialog } from "./dialog";
 import { useLoaded, useServer } from "./server";
+import { ZONES_PATH, type Zones } from "./zones";
 
 const PATH = "/api/v2/tailnet/-/dns";
 
@@ -40,7 +41,9 @@ type Asking =
   | { about: "nameservers" }
   | { about: "search-domains" }
   | { about: "split"; domain: string | null }
-  | { about: "split-removal"; domain: string };
+  | { about: "split-removal"; domain: string }
+  | { about: "zone" }
+  | { about: "zone-removal"; zone: string };
 
 const addresses = (list: Address[]) => list.map(({ address }) => address);
 
@@ -51,8 +54,9 @@ export function Dns() {
   const { may } = useServer();
   const { data, problem, reload } = useLoaded<Configuration>(`${PATH}/configuration`);
   const around = useLoaded<Surroundings>("/admin/api/dns");
+  const zones = useLoaded<Zones>(ZONES_PATH);
   const [asking, setAsking] = useState<Asking | null>(null);
-  const failed = problem ?? around.problem;
+  const failed = problem ?? around.problem ?? zones.problem;
 
   return (
     <>
@@ -62,16 +66,24 @@ export function Dns() {
           {failed.message}
         </p>
       )}
-      {!(data && around.data) && !failed && <p className="quiet">Loading…</p>}
-      {data && around.data && (
+      {!(data && around.data && zones.data) && !failed && <p className="quiet">Loading…</p>}
+      {data && around.data && zones.data && (
         <Sections
           settings={data}
           around={around.data}
+          zones={zones.data.zones}
           onAsk={may("write-dns") ? setAsking : null}
         />
       )}
       {data && asking && (
-        <Change asking={asking} settings={data} onDone={reload} onClose={() => setAsking(null)} />
+        <Change
+          asking={asking}
+          settings={data}
+          onDone={async () => {
+            await Promise.all([reload(), zones.reload()]);
+          }}
+          onClose={() => setAsking(null)}
+        />
       )}
     </>
   );
@@ -80,11 +92,12 @@ export function Dns() {
 interface SectionsProps {
   settings: Configuration;
   around: Surroundings;
+  zones: string[];
   /** `null` for a person who may only look. */
   onAsk: ((asking: Asking) => void) | null;
 }
 
-function Sections({ settings, around, onAsk }: SectionsProps) {
+function Sections({ settings, around, zones, onAsk }: SectionsProps) {
   const { magicDNS, overrideLocalDNS } = settings.preferences;
   const split = Object.entries(settings.splitDNS).sort(([a], [b]) => a.localeCompare(b));
   /** The buttons that change `setting`, or why there are none. */
@@ -117,6 +130,47 @@ function Sections({ settings, around, onAsk }: SectionsProps) {
             on: !magicDNS,
           }),
         )}
+      </section>
+
+      <section aria-labelledby="zones">
+        <h2 id="zones">DNS zones</h2>
+        <p className="quiet">
+          Groups of machines with names of their own, such as one per site. A machine in the zone{" "}
+          <code>lisbon</code> is called <code>laptop.lisbon.{around.base_domain}</code>. Place
+          machines on their own pages, or with an auth key.
+        </p>
+        {zones.length === 0 && <p>None.</p>}
+        {zones.length > 0 && (
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Zone</th>
+                  <th scope="col">Domain</th>
+                  {onAsk && (
+                    <th scope="col">
+                      <span className="hidden">Actions</span>
+                    </th>
+                  )}
+                </tr>
+              </thead>
+              <tbody>
+                {zones.map((zone) => (
+                  <tr key={zone}>
+                    <td className="name">{zone}</td>
+                    <td>
+                      <code>
+                        {zone}.{around.base_domain}
+                      </code>
+                    </td>
+                    {onAsk && <td>{button("Remove", { about: "zone-removal", zone })}</td>}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {onAsk && <div className="buttons start">{button("Add zone", { about: "zone" })}</div>}
       </section>
 
       <section aria-labelledby="nameservers">
@@ -255,7 +309,7 @@ interface ChangeProps {
 }
 
 function Change({ asking, settings, onDone, onClose }: ChangeProps) {
-  const { get, post, patch } = useServer();
+  const { get, post, patch, remove } = useServer();
   const [domain, setDomain] = useState("");
   const [text, setText] = useState(() => {
     switch (asking.about) {
@@ -385,6 +439,32 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
         </>,
       );
     }
+    case "zone":
+      return dialog(
+        "Add a DNS zone",
+        "Add zone",
+        () => post(ZONES_PATH, { name: domain.trim() }),
+        <label className="field">
+          Name
+          <input
+            type="text"
+            value={domain}
+            required
+            spellCheck={false}
+            autoCapitalize="none"
+            placeholder="lisbon"
+            onChange={(event) => setDomain(event.target.value)}
+          />
+        </label>,
+      );
+    case "zone-removal":
+      return dialog(
+        `Remove the DNS zone ${asking.zone}?`,
+        "Remove",
+        () => remove(`${ZONES_PATH}/${encodeURIComponent(asking.zone)}`),
+        <p>This works once no machine is in it and no auth key places machines there.</p>,
+        true,
+      );
     case "split-removal":
       return dialog(
         `Remove ${asking.domain}?`,

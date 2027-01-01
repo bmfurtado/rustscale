@@ -426,6 +426,7 @@ async fn tags_a_key_may_give_replace_the_keys_own_when_asked_for() {
             tags_by: Actor::Admin,
             ephemeral: false,
             approves_device: false,
+            zone: None,
         },
     }));
     // A key for `ops` made by another user.

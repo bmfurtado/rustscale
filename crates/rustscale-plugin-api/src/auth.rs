@@ -38,9 +38,13 @@ pub struct Grant {
     pub user: Option<UserId>,
     /// ACL tags the node receives, e.g. from a tagged pre-auth key.
     pub tags: BTreeSet<String>,
-    /// On whose authority the node gets `tags`, such as the creator of
-    /// the pre-auth key. The core refuses the registration unless the
-    /// policy lets them hand out every one of the tags.
+    /// The DNS zone the node is placed in. Without one a new node is in
+    /// none, and a node the machine already has stays where it is.
+    pub zone: Option<String>,
+    /// On whose authority the node gets `tags` and `zone`, such as the
+    /// creator of the pre-auth key. The core refuses the registration
+    /// unless the policy lets them hand out every one of the tags and
+    /// their role lets them place devices.
     pub tags_by: Actor,
     /// Remove the node once it disconnects.
     pub ephemeral: bool,
@@ -55,6 +59,7 @@ impl Grant {
         Self {
             user: Some(user),
             tags: BTreeSet::new(),
+            zone: None,
             tags_by: Actor::User(user),
             ephemeral: false,
             approves_device: false,

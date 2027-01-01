@@ -18,6 +18,7 @@ use rustscale_types::{
 };
 
 use crate::nodes::check_tag_names;
+use crate::zones::check_placing;
 use crate::{CoreError, CoreResult, Ctx, Tailnet, within};
 
 /// How long a pre-auth key that was spent, revoked or expired, and a personal
@@ -31,7 +32,11 @@ const DEAD_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
 ///
 /// An OAuth client is held to its scopes by the front end, which knows
 /// them; here it only has to exist still.
-async fn still_may(store: &dyn StoreOps, by: Actor, suffices: fn(Role) -> bool) -> CoreResult<()> {
+pub(crate) async fn still_may(
+    store: &dyn StoreOps,
+    by: Actor,
+    suffices: fn(Role) -> bool,
+) -> CoreResult<()> {
     let may = match by {
         Actor::Admin => true,
         Actor::User(id) => store
@@ -51,7 +56,7 @@ impl Tailnet {
     /// Its creator is asked for the tags it gives, as each time the key
     /// is used, so a key that could never register a node is refused:
     /// with [`PluginError::Invalid`], as is one with a tag that does not
-    /// look like one. `held` are the tags `by` may give or that own what
+    /// look like one, and so is the DNS zone it places devices in. `held` are the tags `by` may give or that own what
     /// it may give, where that is less than the creator could: an OAuth
     /// client's token can carry fewer than the client holds.
     pub async fn create_auth_key(
@@ -72,6 +77,7 @@ impl Tailnet {
             StateCtx::new(&ctx, &*tx, self.plugins.policy.as_deref())
                 .check_tags(key.created_by, &key.tags)
                 .await?;
+            check_placing(&*tx, key.created_by, key.zone.as_deref()).await?;
             if let Some(cut_off) = key.created_at.checked_sub(DEAD_KEPT) {
                 tx.delete_auth_keys_dead_by(cut_off).await?;
             }
@@ -86,6 +92,7 @@ impl Tailnet {
                 created_by = ?key.created_by,
                 user = ?key.user,
                 tags = ?key.tags,
+                zone = ?key.zone,
                 "pre-auth key created"
             );
             key
