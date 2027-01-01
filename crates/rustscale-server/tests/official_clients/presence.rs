@@ -70,6 +70,81 @@ fn peer_goes_offline_and_ephemeral_node_is_removed() {
     assert_eq!(nodes.len(), 1, "{nodes:?}");
 }
 
+/// A client shows when a peer that is offline was last connected, also
+/// after the server has restarted, and whether the peer left or the
+/// server stopped under it.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn clients_show_when_a_peer_was_last_seen() {
+    require_docker!();
+    let (net, _relay, mut server) = setup();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let watcher = TailscaleNode::start(&net, "watcher").unwrap();
+    let leaver = TailscaleNode::start(&net, "leaver").unwrap();
+    let stayer = TailscaleNode::start(&net, "stayer").unwrap();
+    for node in [&watcher, &leaver, &stayer] {
+        server.join_by_address(node, &key);
+    }
+    watcher.wait_for_peers(2, Duration::from_secs(30)).unwrap();
+    let time = |text: &serde_json::Value| {
+        let text = text.as_str().unwrap_or_default();
+        rustscale_server::tailcfg::parse_time(text)
+    };
+    // When the watcher's client says it last saw `name`, once that is
+    // offline.
+    let wait_for_last_seen = |server: &RustscaleProcess, name: &str| {
+        let mut seen = None;
+        server.wait_until(
+            "the watcher sees the peer offline",
+            Duration::from_secs(90),
+            || {
+                let status = watcher.status().unwrap();
+                let peers = status["Peer"].as_object().cloned().unwrap_or_default();
+                let peer = peers.values().find(|peer| peer["HostName"] == name);
+                let peer = peer.filter(|peer| peer["Online"] == false);
+                seen = peer.and_then(|peer| time(&peer["LastSeen"]));
+                seen.is_some()
+            },
+        );
+        seen.unwrap()
+    };
+
+    // Older clients get the time, but leave it out of this text.
+    let text = if tailscale_is_at_least(90) {
+        "offline, last seen"
+    } else {
+        "offline"
+    };
+    let before = SystemTime::now();
+    drop(leaver);
+    let left = wait_for_last_seen(&server, "leaver");
+    assert!(left >= before && left <= SystemTime::now(), "{left:?}");
+    let shown = watcher.status_text().unwrap();
+    let line = shown.lines().find(|line| line.contains("leaver")).unwrap();
+    assert!(line.contains(text), "{shown}");
+    let listed_at = |server: &RustscaleProcess, name: &str| {
+        let node = listed(server, name).unwrap();
+        (node["online"].clone(), time(&node["last_seen"]))
+    };
+    assert_eq!(listed_at(&server, "leaver"), (false.into(), Some(left)));
+    assert_eq!(listed_at(&server, "stayer"), (true.into(), None));
+
+    // The watcher is frozen across the restart, so that it does not dial
+    // while the server is down.
+    watcher.container().pause().unwrap();
+    let before = SystemTime::now();
+    server.stop().unwrap();
+    let stopped = SystemTime::now();
+    drop(stayer);
+    server.restart().unwrap();
+    watcher.container().unpause().unwrap();
+    let seen = wait_for_last_seen(&server, "stayer");
+    assert!(seen >= before && seen <= stopped, "{seen:?}");
+    assert_eq!(wait_for_last_seen(&server, "leaver"), left);
+    assert_eq!(listed_at(&server, "leaver"), (false.into(), Some(left)));
+}
+
 /// A suspended client: its machine still answers for the connection, so
 /// only the client's own silence shows that it is gone.
 #[test]

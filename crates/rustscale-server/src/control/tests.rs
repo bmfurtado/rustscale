@@ -402,6 +402,7 @@ impl MapStream {
                 ("Key", "Key"),
                 ("DiscoKey", "DiscoKey"),
                 ("Online", "Online"),
+                ("LastSeen", "LastSeen"),
                 ("KeyExpiry", "KeyExpiry"),
                 ("Cap", "Cap"),
             ] {

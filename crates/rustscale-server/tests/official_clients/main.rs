@@ -3,7 +3,7 @@
 //! Run with: cargo test -p rustscale-server -- --ignored
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustscale_harness::{
     Browser, GreetingHost, Headscale, HeadscaleSetup, LogSink, Nameserver, Network, Relay,

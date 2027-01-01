@@ -17,7 +17,7 @@ use base64::Engine;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustscale_core::{
-    ChallengeError, CoreResult, NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer,
+    ChallengeError, CoreResult, NetMap, Presence, RegisterInput, RegisterOutcome, SshCheckAnswer,
     SshCheckRefusal, SshConnection, as_devices_name_it, key_expired,
 };
 use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
@@ -1010,7 +1010,7 @@ fn map_response(netmap: &NetMap, server_url: &str, written: &WrittenPeers) -> ta
         &netmap.own_routes,
         routes_of(netmap, netmap.node.id),
         // The node asking is connected, or it would not be asking.
-        Some(true),
+        Presence::ONLINE,
         now,
     );
     node.cap_map = netmap.capabilities.clone();
@@ -1250,7 +1250,7 @@ fn ts_node(
     fqdn: String,
     allowed: &[IpNet],
     serving: &[IpNet],
-    online: Option<bool>,
+    presence: Presence,
     now: SystemTime,
 ) -> tailcfg::Node {
     let expired = key_expired(&node, now);
@@ -1296,7 +1296,8 @@ fn ts_node(
         hostinfo: node.hostinfo,
         created: Some(node.created_at),
         tags: node.tags.into_iter().collect(),
-        online,
+        online: Some(presence.online),
+        last_seen: presence.last_seen,
         // Of a peer this is always so: a device that waits for approval
         // is nobody's peer.
         machine_authorized: node.approved,

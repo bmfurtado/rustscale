@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { type Device, badges, matches, owner, shortName, shortVersion } from "./device";
 import { Link } from "./router";
 import { useLoaded } from "./server";
+import { Time } from "./time";
 
 export function Badges({ device }: { device: Device }) {
   return badges(device).map(({ text, attention }) => (
@@ -17,6 +18,24 @@ export function Connection({ device }: { device: Device }) {
   return (
     <span className={device.connectedToControl ? "state on" : "state"}>
       {device.connectedToControl ? "Connected" : "Offline"}
+    </span>
+  );
+}
+
+/** When a machine that is not connected last was. */
+export function LastSeen({ device }: { device: Device }) {
+  if (device.connectedToControl) {
+    return null;
+  }
+  return (
+    <span className="quiet">
+      {device.lastSeen ? (
+        <>
+          Last seen <Time at={device.lastSeen} />
+        </>
+      ) : (
+        "Never connected"
+      )}
     </span>
   );
 }
@@ -96,6 +115,9 @@ export function Machines() {
                     </td>
                     <td>
                       <Connection device={device} />
+                      <div>
+                        <LastSeen device={device} />
+                      </div>
                     </td>
                   </tr>
                 ))}

@@ -325,7 +325,7 @@ fn user_exists(conn: &Connection, id: UserId) -> PluginResult<bool> {
 }
 
 const USER_COLUMNS: &str =
-    "id, name, issuer, subject, display_name, email, profile_pic_url, role, created_at";
+    "id, name, issuer, subject, display_name, email, profile_pic_url, role, created_at, last_seen";
 
 /// What is wrong with whom a node or a pre-auth key is to belong to:
 /// a user who does not exist, or neither a user nor tags.
@@ -368,6 +368,7 @@ fn user_from(row: &Row<'_>) -> rusqlite::Result<User> {
             })?
         },
         created_at: row.get::<_, Option<i64>>(8)?.map(from_nanos),
+        last_seen: row.get::<_, Option<i64>>(9)?.map(from_nanos),
     })
 }
 
@@ -667,6 +668,34 @@ impl<A: Access> StoreOps for Sqlite<A> {
             conn.execute("DELETE FROM nodes WHERE id = ?1", [id.0 as i64])
                 .map(|deleted| deleted > 0)
                 .map_err(backend)
+        })
+        .await
+    }
+
+    async fn mark_seen(
+        &self,
+        nodes: &[NodeId],
+        users: &[UserId],
+        at: SystemTime,
+    ) -> PluginResult<()> {
+        let nodes: Vec<u64> = nodes.iter().map(|id| id.0).collect();
+        let users: Vec<u64> = users.iter().map(|id| id.0).collect();
+        self.with(move |conn| {
+            let at = to_nanos(at)?;
+            // A savepoint, not a transaction: this may run inside one.
+            let tx = conn.savepoint().map_err(backend)?;
+            for (table, ids) in [("nodes", nodes), ("users", users)] {
+                let mut mark = tx
+                    .prepare_cached(&format!(
+                        "UPDATE {table} SET last_seen = ?2 \
+                         WHERE id = ?1 AND (last_seen IS NULL OR last_seen < ?2)"
+                    ))
+                    .map_err(backend)?;
+                for id in ids {
+                    mark.execute(params![id as i64, at]).map_err(backend)?;
+                }
+            }
+            tx.commit().map_err(backend)
         })
         .await
     }

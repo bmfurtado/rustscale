@@ -30,6 +30,7 @@ mod netmaps;
 mod operations;
 mod pings;
 mod policy;
+mod presence;
 mod registration;
 mod relays;
 mod routes;
@@ -210,9 +211,9 @@ async fn expired_peers_of(net: &Tailnet, observer: NodeId) -> Vec<NodeId> {
     assert_eq!(netmap.peers.len(), 1, "{:?}", netmap.peers);
     let now = SystemTime::now();
     let mut expired = Vec::new();
-    for (peer, online) in &netmap.peers {
+    for (peer, presence) in &netmap.peers {
         if crate::key_expired(peer, now) {
-            assert!(!online, "an expired peer is shown online");
+            assert!(!presence.online, "an expired peer is shown online");
             expired.push(peer.id);
         }
     }

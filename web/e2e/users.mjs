@@ -36,6 +36,9 @@ const steps = {
     assert.deepEqual(await changeable(page), []);
     await rowOf(page, "ann").getByText("(you)").waitFor();
     await rowOf(page, "olga").getByText("Owner").waitFor();
+    // She is here herself, which is a time; ivan never was.
+    await rowOf(page, "ann").getByRole("time").waitFor();
+    await rowOf(page, "ivan").getByText("Never").waitFor();
     await page.getByRole("searchbox").fill("member");
     await page.getByRole("status").getByText("1 of 4 users").waitFor();
     await rowOf(page, "ivan").waitFor();

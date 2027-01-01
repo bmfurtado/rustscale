@@ -10,7 +10,7 @@ use rustscale_types::{
 };
 
 use crate::snapshot::PolicyAnswer;
-use crate::{CoreResult, DnsConfig, Snapshot, Tailnet, dns};
+use crate::{CoreResult, DnsConfig, Presence, Snapshot, Tailnet, dns};
 
 /// The prefix of the capabilities the server decides itself, such as
 /// file sharing. A policy's node attributes never name one.
@@ -53,9 +53,10 @@ pub struct NetMap {
     pub node: Node,
     /// The user the node belongs to, if it has one; see [`Node::user`].
     pub user: Option<User>,
-    /// Peers this node may see, each with whether it is currently online.
-    /// The nodes are shared with the maps of the other nodes.
-    pub peers: Vec<(Arc<Node>, bool)>,
+    /// Peers this node may see, each with whether it is currently online
+    /// and when it last was. The nodes are shared with the maps of the
+    /// other nodes.
+    pub peers: Vec<(Arc<Node>, Presence)>,
     /// Every user owning this node or one of its peers.
     pub users: Vec<User>,
     /// What each of `users` is known by to peers; see
@@ -222,11 +223,19 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     // expiry that makes their clients stop talking to it, so that it
     // shows as expired rather than vanishing; it is never online to them.
     let self_expired = crate::key_expired(&node, now);
-    let peers: Vec<(Arc<Node>, bool)> = {
-        let online = tailnet.online();
-        told.iter()
-            .filter(|n| !self_expired && n.id != id && visible(&n.id))
-            .map(|n| (Arc::clone(n), !crate::key_expired(n, now) && online(n.id)))
+    let peers: Vec<(Arc<Node>, Presence)> = {
+        let presence_of = tailnet.presences();
+        nodes
+            .iter()
+            .zip(told.iter())
+            .filter(|(n, _)| !self_expired && n.id != id && visible(&n.id))
+            .map(|(n, told)| {
+                let mut presence = presence_of(n);
+                // One that is connected with an expired key is shown
+                // offline, but not as having gone: it gets no time.
+                presence.online &= !crate::key_expired(n, now);
+                (Arc::clone(told), presence)
+            })
             .collect()
     };
 
