@@ -60,7 +60,7 @@ def givesAnyTag (role : String) : Bool := ["owner", "admin", "network-admin"].co
 stands for what carries that tag, never for the people who own it. -/
 def isOwner (u : User) : Selector → Bool
   | .user n => userNamed t n == some u.id
-  | .group n => ((p.groups.lookup n).getD []).any fun m => userNamed t m == some u.id
+  | .group n => (p.members n).any fun m => userNamed t m == some u.id
   | .member => true
   | .role r => holdsRole u r
   | _ => false

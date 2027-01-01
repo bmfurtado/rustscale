@@ -103,6 +103,11 @@ treated differently, so they say nothing of how a filter is written, and
 compare which peers, and which of their routes, each device is told
 about, which capabilities and attributes it is told of, which of its
 routes are approved, who may open an SSH session and who may give a tag.
+`PolicySpec/Placement.lean` says which names may stand where. It finds
+fault with no captured policy Tailscale accepted, and with each one it
+refused, except for the reasons `REFUSED_FOR_ELSE` in the test lists,
+which the specification does not describe. Random policies with names out
+of place are refused by the engine exactly when it finds fault with them.
 See [decision 0044](decisions/0044-policy-specification.md).
 
 The network map a client holds (`tailscale debug netmap`) is everything

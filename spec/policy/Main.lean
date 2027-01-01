@@ -2,7 +2,8 @@ import PolicySpec
 
 /-! Judges answers of a policy engine. Each line of the input is a policy,
 a tailnet and the filter an engine sends each device; each line of the
-output says whether those filters do what the policy means. -/
+output says whether those filters do what the policy means. Of a policy
+that is to be refused it says why, and nothing else. -/
 
 open PolicySpec Lean
 
@@ -14,7 +15,13 @@ def showAddr (a : Addr) : String :=
 
 def judge (line : String) : Except String Json := do
   let j ← Json.parse line
-  let p ← Read.policy (← j.getObjVal? "policy")
+  let text ← j.getObjVal? "policy"
+  let p ← Read.policy text
+  let g ← Read.given text
+  let sshRules ← Read.sshRules text
+  let zones ← j.getObjValAs? (List String) "zones"
+  let faults := faults p g zones sshRules
+  if !faults.isEmpty then return Json.mkObj [("faults", .arr (faults.toArray.map .str))]
   let users ← (← (← j.getObjVal? "users").getArr?).toList.mapM Read.user
   let devices ← (← (← j.getObjVal? "nodes").getArr?).toList.mapM Read.device
   let t : Tailnet := ⟨users, devices⟩
@@ -61,17 +68,15 @@ def judge (line : String) : Except String Json := do
               ("device", d.id), ("router", r.device.id), ("told", should),
               ("route", s!"{showAddr route.addr}/{route.length}")]
   if let .ok sent := j.getObjVal? "ssh" then
-    let rules ← Read.sshRules (← j.getObjVal? "policy")
     for d in devices do
       let .ok own := sent.getObjVal? (toString d.id) | continue
       let own ← (← own.getArr?).toList.mapM Read.sentSshRule
-      if let some (src, login) := sshDisagreement p t rules d own then
+      if let some (src, login) := sshDisagreement p t sshRules d own then
         wrong := wrong.push <| Json.mkObj [
           ("device", d.id), ("src", showAddr src), ("login", login),
           ("ssh", reprStr (sentSsh own src login)),
           ("should", reprStr (t.devices.filterMap fun f =>
-            if f.ips.contains src then ssh p t rules f d login else none))]
-  let g ← Read.given (← j.getObjVal? "policy")
+            if f.ips.contains src then ssh p t sshRules f d login else none))]
   if let .ok told := j.getObjVal? "attributes" then
     for d in devices do
       let .ok own := told.getObjValAs? (List String) (toString d.id) | continue
