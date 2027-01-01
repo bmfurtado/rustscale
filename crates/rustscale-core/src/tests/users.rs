@@ -114,6 +114,7 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
             expires_at: None,
             preapproved: false,
             description: String::new(),
+            zone: None,
         };
         store.create_auth_key(key(alice, "a1")).await.unwrap();
         store.create_auth_key(key(alice, "a2")).await.unwrap();

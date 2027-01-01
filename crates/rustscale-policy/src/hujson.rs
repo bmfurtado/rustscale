@@ -406,4 +406,21 @@ mod tests {
         );
         assert_eq!(to_json(r#"{"a"#), Err(HujsonError::UnterminatedString(1)));
     }
+
+    #[test]
+    fn only_a_whole_comment_is_taken_out() {
+        assert_eq!(
+            parse("[1, /* a * b / c ** */ 2]"),
+            serde_json::json!([1, 2])
+        );
+        // The star that opens a comment does not close it too.
+        for open in ["[1, /*/ 2]", "[1, /* *", "/*"] {
+            assert!(
+                matches!(to_json(open), Err(HujsonError::UnterminatedComment(_))),
+                "{open}"
+            );
+        }
+        // A slash that opens none stays, and is then no JSON.
+        assert_eq!(to_json("[6 / 2 */ 3]").unwrap(), "[6 / 2 */ 3]");
+    }
 }

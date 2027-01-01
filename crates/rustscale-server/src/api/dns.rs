@@ -4,7 +4,7 @@
 //! What the configuration file gives cannot be given another value here;
 //! see `docs/decisions/0026-dns-settings.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -364,4 +364,59 @@ pub(super) async fn set_configuration(
     let choices = request.choices()?;
     let now = change(&state, &caller, |_| choices).await?;
     Ok(Json(Configuration::of(&now)))
+}
+
+/// The DNS zones devices can be placed in. Ours, not Tailscale's.
+#[derive(Debug, Serialize)]
+pub(super) struct Zones {
+    zones: BTreeSet<String>,
+}
+
+/// `GET /api/v2/tailnet/{tailnet}/dns/zones`
+pub(super) async fn zones(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+) -> ApiResult<Json<Zones>> {
+    check_tailnet(&state, &tailnet)?;
+    allow(&caller, Action::ReadDns)?;
+    let zones = state.tailnet.zones().await?;
+    Ok(Json(Zones { zones }))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateZone {
+    name: String,
+}
+
+/// `POST /api/v2/tailnet/{tailnet}/dns/zones`: define a zone, and answer
+/// with all of them. One that is there already is no failure.
+pub(super) async fn create_zone(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(tailnet): Path<String>,
+    ApiJson(request): ApiJson<CreateZone>,
+) -> ApiResult<Json<Zones>> {
+    may_change(&state, &caller, &tailnet)?;
+    if state.tailnet.create_zone(&request.name).await? {
+        tracing::info!(zone = request.name, by = ?caller.actor(), "DNS zone created through the API");
+    }
+    let zones = state.tailnet.zones().await?;
+    Ok(Json(Zones { zones }))
+}
+
+/// `DELETE /api/v2/tailnet/{tailnet}/dns/zones/{name}`
+pub(super) async fn delete_zone(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((tailnet, name)): Path<(String, String)>,
+) -> ApiResult<()> {
+    may_change(&state, &caller, &tailnet)?;
+    match state.tailnet.delete_zone(&name).await? {
+        true => {
+            tracing::info!(zone = name, by = ?caller.actor(), "DNS zone deleted through the API");
+            Ok(())
+        }
+        false => Err(ApiError::not_found("DNS zone")),
+    }
 }

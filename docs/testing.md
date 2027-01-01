@@ -41,8 +41,17 @@ equivalent. Five layers check this.
    CLI command, config key and endpoint. `cargo xtask conformance` fails if a
    feature marked `partial` or `implemented` has no test, or names one that
    doesn't exist. CI publishes the table in the job summary.
-5. **Test quality.** `cargo-mutants` on core and policy crates, so tests
-   written alongside the code are shown to check behaviour. Planned (#7).
+5. **Test quality.** [`cargo-mutants`](https://mutants.rs) breaks the core
+   and policy crates in one small way at a time and runs the tests, so
+   that tests written alongside the code are shown to check behaviour.
+   `.github/workflows/mutants.yml` does this every Sunday for all of
+   both crates, and for what a pull request changes when it has the label
+   `mutants`. The run's summary lists the changes no test noticed. They
+   do not fail the run: some change nothing that can be observed, and the
+   rest say where a test is missing. For one file, run
+   `cargo mutants -p rustscale-policy -f crates/rustscale-policy/src/checks.rs`;
+   for the core add `--test-package rustscale-core,rustscale-server`,
+   since much of it is tested through the server.
 
 The policy engine has a stronger reference than Headscale: captures from
 Tailscale's hosted control plane, in

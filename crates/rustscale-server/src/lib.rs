@@ -2493,6 +2493,17 @@ mod tests {
         assert_eq!(zones, json!([listed(1)]));
         let (status, _) = place(json!({"zone": "porto"})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        for (zone, expected) in [
+            ("lisbon", StatusCode::OK),
+            ("porto", StatusCode::BAD_REQUEST),
+        ] {
+            let key = json!({"user": "alice", "expires_in_secs": 0, "zone": zone});
+            let (status, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
+            assert_eq!(status, expected, "{key}");
+            if expected == StatusCode::OK {
+                assert_eq!(key["zone"], zone);
+            }
+        }
         // Only an explicit null takes a node out of its zone.
         let (status, _) = place(json!({})).await;
         assert!(status.is_client_error(), "{status}");

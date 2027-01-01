@@ -7,6 +7,9 @@
 //            another, which machines without their own use
 //     look   see them, and be offered no change
 //     clear  turn MagicDNS off and take corp.test away
+//     zones  make the zones lisbon and porto, place the machine `laptop` in
+//            lisbon, and take porto away but not lisbon
+//     place  as an IT admin, be offered no way to place `laptop`
 //   GLOBAL, CORP   the two nameservers' addresses
 //
 // and what browser.mjs asks for. The server's configuration file has the
@@ -73,6 +76,70 @@ const steps = {
     assert.deepEqual(await page.getByRole("button").allTextContents(), ["Sign out"]);
   },
 
+  async zones(page) {
+    const dialog = page.getByRole("dialog");
+    const zones = section(page, "DNS zones");
+    await zones.getByText("None.", { exact: true }).waitFor();
+    await button(zones, "Add zone").click();
+    // A name that cannot be one is refused, and can be corrected.
+    await dialog.getByLabel("Name").fill("Lis bon");
+    await button(dialog, "Add zone").click();
+    await dialog.getByRole("alert").getByText("cannot be a DNS zone").waitFor();
+    await dialog.getByLabel("Name").fill("lisbon");
+    await button(dialog, "Add zone").click();
+    const row = (zone) => zones.getByRole("row").filter({ hasText: zone });
+    await row("lisbon").waitFor();
+    await button(zones, "Add zone").click();
+    await dialog.getByLabel("Name").fill("porto");
+    await button(dialog, "Add zone").click();
+    await row("porto").waitFor();
+    await dialog.waitFor({ state: "detached" });
+    await picture(page, "dns-zones");
+
+    await page.getByRole("link", { name: "Machines" }).click();
+    await page.getByRole("link", { name: "laptop", exact: true }).click();
+    await button(page, "Change DNS zone").click();
+    await dialog.getByLabel("DNS zone").selectOption("lisbon");
+    await button(dialog, "Save zone").click();
+    await page.getByRole("heading", { name: "laptop.lisbon", level: 1 }).waitFor();
+    await dialog.waitFor({ state: "detached" });
+    await picture(page, "machine-in-zone");
+
+    await page.getByRole("link", { name: "Keys" }).click();
+    await button(page, "Create auth key").click();
+    await dialog.getByLabel("Description").fill("for porto");
+    await dialog.getByLabel("DNS zone").selectOption("porto");
+    await button(dialog, "Create key").click();
+    const key = page.getByRole("row").filter({ hasText: "for porto" });
+    await key.getByText("DNS zone porto").waitFor();
+    await button(key, "Revoke").click();
+    await button(dialog, "Revoke").click();
+    await key.getByText("No longer valid").waitFor();
+
+    await page.getByRole("link", { name: "DNS" }).click();
+    await button(row("lisbon"), "Remove").click();
+    await button(dialog, "Remove").click();
+    await dialog.getByRole("alert").getByText("move them out first").waitFor();
+    await button(dialog, "Cancel").click();
+    await button(row("porto"), "Remove").click();
+    await button(dialog, "Remove").click();
+    await row("porto").waitFor({ state: "detached" });
+    await row("lisbon").waitFor();
+  },
+
+  async place(page) {
+    await page.getByRole("link", { name: "Keys" }).click();
+    await button(page, "Create auth key").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Tags").waitFor();
+    await button(dialog, "Cancel").click();
+    await page.getByRole("link", { name: "Machines" }).click();
+    await page.getByRole("link", { name: "laptop.lisbon", exact: true }).click();
+    await button(page, "Rename").waitFor();
+    await page.getByText("lisbon", { exact: true }).waitFor();
+    assert.equal(await button(page, "Change DNS zone").count(), 0);
+  },
+
   async clear(page) {
     const dialog = page.getByRole("dialog");
     const magic = section(page, "MagicDNS");
@@ -87,9 +154,12 @@ const steps = {
   },
 };
 
-// The nameserver that is refused.
-const refused = /the server responded with a status of 400/;
-await inBrowser(step === "set" ? refused : /^$/, async (page) => {
+// The nameserver or the zone that is refused, and the zone in use.
+const refused = {
+  set: /the server responded with a status of 400/,
+  zones: /the server responded with a status of 4(00|09)/,
+};
+await inBrowser(refused[step] ?? /^$/, async (page) => {
   page.setDefaultTimeout(15_000);
   await signIn(page, need("CONSOLE_LOGIN"));
   await page.getByRole("link", { name: "DNS" }).click();

@@ -221,6 +221,10 @@ pub enum CoreError {
          first, or log in without asking for tags"
     )]
     MachineTaggedByAnother,
+    /// A credential places the machine's node in a DNS zone that has no
+    /// room for the name an administrator chose for it.
+    #[error("the auth key places this machine in the DNS zone {zone:?}, and {reason}")]
+    NameTakenInZone { zone: String, reason: String },
     /// A setting of the configuration file, by its name there.
     #[error("{0} is set in the server's configuration file and can only be changed there")]
     FixedInConfig(&'static str),

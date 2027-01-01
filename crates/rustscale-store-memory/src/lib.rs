@@ -280,7 +280,7 @@ impl<A: Access> StoreOps for Memory<A> {
         check_owner("node", new.user, &new.tags, &s.users)?;
         if s.nodes
             .values()
-            .any(|n| n.zone.is_none() && n.given_name == new.given_name)
+            .any(|n| n.zone == new.zone && n.given_name == new.given_name)
         {
             return Err(name_taken(&new.given_name));
         }

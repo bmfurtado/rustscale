@@ -71,6 +71,7 @@ fn auth_key(prefix: &str) -> NewAuthKey {
         expires_at: None,
         preapproved: false,
         description: String::new(),
+        zone: None,
     }
 }
 

@@ -1,6 +1,6 @@
 //! Config options seen from outside the server process. No Docker needed.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -162,14 +162,11 @@ fn a_proxy_that_is_not_listed_is_named_in_the_log() {
     assert_eq!(told(&server), Vec::<String>::new());
 }
 
-/// Run `rustscale serve` with a config of its own that listens on `port`
-/// and `socket`, and return what it said when it failed to start. Its
-/// database is `db`, or a new one, which it must not have made.
-fn fails_to_start(port: u16, socket: &Path, db: Option<&Path>) -> String {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
-    let (key, new_db) = (dir.path().join("noise.key"), dir.path().join("db.sqlite"));
-    let db = db.unwrap_or(&new_db);
+/// `rustscale serve` with a config of its own in `dir` that listens on
+/// `port` and `socket` and uses the database `db`.
+fn serve_in(dir: &Path, port: u16, socket: &Path, db: &Path) -> Command {
+    let config = dir.join("config.toml");
+    let key = dir.join("noise.key");
     let text = format!(
         "server_url = \"http://localhost\"\nlisten_addr = \"0.0.0.0:{port}\"\n\
          noise_private_key_path = {key:?}\nadmin_socket = {socket:?}\n{NO_RELAYS}\
@@ -177,10 +174,58 @@ fn fails_to_start(port: u16, socket: &Path, db: Option<&Path>) -> String {
          [store]\nbackend = \"sqlite\"\npath = {db:?}\n"
     );
     std::fs::write(&config, text).unwrap();
-    let mut second = Command::new(bin())
-        .arg("--config")
-        .arg(&config)
-        .arg("serve")
+    let mut serve = Command::new(bin());
+    serve.arg("--config").arg(&config).arg("serve");
+    serve
+}
+
+/// What reads the log can go away first, as at the end of a pipe. Every
+/// line logged from then on is lost, and nothing else is.
+#[test]
+fn a_server_whose_log_nobody_reads_any_more_still_stops_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let (log, output) = std::io::pipe().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let mut server = serve_in(dir.path(), free_port().unwrap(), &socket, &db)
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
+        .spawn()
+        .unwrap();
+    let mut log = std::io::BufReader::new(log).lines();
+    assert!(log.any(|line| line.unwrap().contains("listening")));
+    drop(log);
+
+    let pid = server.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = server.kill();
+            panic!("the server did not stop");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+    assert!(!socket.exists());
+}
+
+/// Run `rustscale serve` with a config of its own that listens on `port`
+/// and `socket`, and return what it said when it failed to start. Its
+/// database is `db`, or a new one, which it must not have made.
+fn fails_to_start(port: u16, socket: &Path, db: Option<&Path>) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, new_db) = (dir.path().join("noise.key"), dir.path().join("db.sqlite"));
+    let mut second = serve_in(dir.path(), port, socket, db.unwrap_or(&new_db))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

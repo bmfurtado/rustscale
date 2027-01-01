@@ -65,6 +65,7 @@ async fn an_ssh_check_rule_never_lets_in_a_node_without_a_user() {
                 tags_by: Actor::Admin,
                 ephemeral: false,
                 approves_device: false,
+                zone: None,
             },
         )
         .policy(Arc::new(WordPolicy::default()))

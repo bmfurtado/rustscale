@@ -60,6 +60,7 @@ async fn a_tagged_node_needs_no_user() {
         tags_by: Actor::Admin,
         ephemeral: false,
         approves_device: false,
+        zone: None,
     };
     let net = Setup::on(store)
         .key("tagged", nobodys(&tags))

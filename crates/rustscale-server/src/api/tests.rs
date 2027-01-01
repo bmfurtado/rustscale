@@ -379,6 +379,30 @@ fn calls() -> Vec<Call> {
             json!({"preferences": {"magicDNS": true}}),
             &["dns"],
         ),
+        (
+            "GET",
+            "/api/v2/tailnet/{tailnet}/dns/zones",
+            Value::Null,
+            &["all:read", "dns", "dns:read"],
+        ),
+        (
+            "POST",
+            "/api/v2/tailnet/{tailnet}/dns/zones",
+            json!({"name": "lisbon"}),
+            &["dns"],
+        ),
+        (
+            "DELETE",
+            "/api/v2/tailnet/{tailnet}/dns/zones/{name}",
+            Value::Null,
+            &["dns"],
+        ),
+        (
+            "POST",
+            "/api/v2/device/{id}/zone",
+            json!({"zone": null}),
+            &["dns"],
+        ),
     ];
     let mut listed: Vec<_> = calls
         .iter()
@@ -2637,4 +2661,102 @@ async fn a_former_administrators_key_still_approves_devices() {
     let nodes = state.tailnet.plugins().store.list_nodes().await.unwrap();
     let approved: Vec<bool> = nodes.iter().map(|node| node.approved).collect();
     assert_eq!(approved, [true, true]);
+}
+
+/// DNS zones are defined, given to keys and to devices by whoever may
+/// change DNS settings, and by nobody else.
+#[tokio::test]
+async fn devices_are_placed_in_dns_zones() {
+    let state = state().await;
+    let app = router(state.clone());
+    let (_, nora) = person(&state, "nora", Role::NetworkAdmin).await;
+    let (_, erin) = person(&state, "erin", Role::ItAdmin).await;
+    let client = token(&state, &["auth_keys", "devices:core"], &["tag:ci"]).await;
+    const ZONES: &str = "/api/v2/tailnet/-/dns/zones";
+    const KEYS: &str = "/api/v2/tailnet/-/keys";
+    let ask = async |who: &str, method: &str, path: &str, body: Value| {
+        let body = (!body.is_null()).then_some(body);
+        call(&app, Some(who), method, path, body).await
+    };
+
+    let lisbon = json!({"zones": ["lisbon"]});
+    for _ in 0..2 {
+        let made = ask(&nora, "POST", ZONES, json!({"name": "lisbon"})).await;
+        assert_eq!(made, (StatusCode::OK, lisbon.clone()));
+    }
+    let listed = ask(&erin, "GET", ZONES, Value::Null).await;
+    assert_eq!(listed, (StatusCode::OK, lisbon));
+    for (who, name, expected) in [
+        (&nora, "not.one", StatusCode::BAD_REQUEST),
+        (&erin, "porto", StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = ask(who, "POST", ZONES, json!({"name": name})).await;
+        assert_eq!(status, expected, "{body}");
+    }
+
+    // A key places devices, if its creator may.
+    let mut request = key_request(&["tag:ci"]);
+    request["capabilities"]["devices"]["create"]["zone"] = json!("lisbon");
+    for who in [&erin, &client] {
+        let (status, body) = ask(who, "POST", KEYS, request.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, key) = ask(&nora, "POST", KEYS, request).await;
+    assert_eq!(status, StatusCode::OK, "{key}");
+    assert_eq!(key["capabilities"]["devices"]["create"]["zone"], "lisbon");
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let device = async || {
+        let (_, device) = ask(&nora, "GET", "/api/v2/device/1", Value::Null).await;
+        (device["name"].clone(), device["zone"].clone())
+    };
+    let base = &state.tailnet.config().base_domain;
+    let named = |name: &str| json!(format!("{name}.{base}"));
+    assert_eq!(device().await, (named("device-1.lisbon"), json!("lisbon")));
+
+    // The full name is taken apart where the device is.
+    let name = json!({"name": format!("nas.lisbon.{base}")});
+    let (status, body) = ask(&erin, "POST", "/api/v2/device/1/name", name).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(device().await, (named("nas.lisbon"), json!("lisbon")));
+
+    let place = "/api/v2/device/1/zone";
+    for (who, path, body, expected) in [
+        (&erin, place, json!({"zone": null}), StatusCode::FORBIDDEN),
+        (&client, place, json!({"zone": null}), StatusCode::FORBIDDEN),
+        (&nora, place, json!({}), StatusCode::BAD_REQUEST),
+        (
+            &nora,
+            place,
+            json!({"zone": "porto"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            &nora,
+            "/api/v2/device/99/zone",
+            json!({"zone": null}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, answer) = ask(who, "POST", path, body).await;
+        assert_eq!(status, expected, "{answer}");
+    }
+    let one = format!("{ZONES}/lisbon");
+    let (status, body) = ask(&nora, "DELETE", &one, Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = ask(&nora, "POST", place, json!({"zone": null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(device().await, (named("nas"), Value::Null));
+
+    // The key still names the zone, until it is revoked.
+    let (status, body) = ask(&nora, "DELETE", &one, Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let revoke = format!("{KEYS}/{}", key["id"].as_str().unwrap());
+    assert_eq!(
+        ask(&nora, "DELETE", &revoke, Value::Null).await.0,
+        StatusCode::OK
+    );
+    for expected in [StatusCode::OK, StatusCode::NOT_FOUND] {
+        let (status, body) = ask(&nora, "DELETE", &one, Value::Null).await;
+        assert_eq!(status, expected, "{body}");
+    }
 }
