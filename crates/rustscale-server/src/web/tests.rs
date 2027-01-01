@@ -658,16 +658,16 @@ fn the_origin_is_the_server_url_as_browsers_write_it() {
 #[test]
 fn sign_ins_under_way_take_a_bounded_share_of_the_logins_in_progress() {
     let sign_ins = super::SignIns::default();
-    let first = sign_ins.login_id(3).unwrap();
-    let second = sign_ins.login_id(3).unwrap();
-    let third = sign_ins.login_id(3).unwrap();
+    let first = sign_ins.login_id(None, 3, 3).unwrap();
+    let second = sign_ins.login_id(None, 3, 3).unwrap();
+    let third = sign_ins.login_id(None, 3, 3).unwrap();
     assert!(first != second && second != third && first != third);
     // A fourth takes the name of one of those waiting. One login is kept
     // per name, so there are never more than three for the console
     // however many are started.
     let mut seen = std::collections::HashSet::from([first, second, third]);
     for _ in 0..50 {
-        assert!(!seen.insert(sign_ins.login_id(3).unwrap()));
+        assert!(!seen.insert(sign_ins.login_id(None, 3, 3).unwrap()));
     }
     // Each is still a sign-in to the console, once.
     for id in &seen {
@@ -675,7 +675,47 @@ fn sign_ins_under_way_take_a_bounded_share_of_the_logins_in_progress() {
         assert!(!sign_ins.take_login(id));
     }
     // With room again, a new sign-in gets a name of its own.
-    assert!(seen.insert(sign_ins.login_id(3).unwrap()));
+    assert!(seen.insert(sign_ins.login_id(None, 3, 3).unwrap()));
+}
+
+/// Someone who starts sign-ins without end pushes out their own, not
+/// those of an administrator somewhere else.
+#[tokio::test]
+async fn a_flood_of_sign_ins_from_one_address_leaves_the_others_alone() {
+    let mut site = site("https://rs.example", Some(provider()));
+    site.state = (site.state.clone()).with_trusted_proxies(vec!["127.0.0.1/32".parse().unwrap()]);
+    site.app = crate::router(site.state.clone());
+    let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+    let start = async |address: &str| {
+        let req = Request::get("/admin/login")
+            .header("x-forwarded-for", address)
+            .extension(axum::extract::ConnectInfo(peer))
+            .body(Body::empty())
+            .unwrap();
+        let res = site.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+        Page {
+            status: res.status(),
+            headers: res.headers().clone(),
+            body: String::new(),
+        }
+    };
+    let finish = async |start: &Page| {
+        let state = start.location().rsplit('=').next().unwrap().to_owned();
+        let path = format!("/login/stub/callback?state={state}&code=alice");
+        site.get(&path, &start.cookie()).await.status
+    };
+    let administrator = start("192.0.2.1").await;
+    let first_of_flood = start("192.0.2.2").await;
+    for _ in 0..super::MAX_LOGINS + 1 {
+        start("192.0.2.2").await;
+    }
+    let last_of_flood = start("192.0.2.2").await;
+    assert_eq!(finish(&administrator).await, StatusCode::SEE_OTHER);
+    assert_ne!(finish(&first_of_flood).await, StatusCode::SEE_OTHER);
+    assert_eq!(finish(&last_of_flood).await, StatusCode::SEE_OTHER);
+    let waiting = site.state.console.logins.lock().unwrap().len();
+    assert_eq!(waiting, super::MAX_LOGINS_PER_SOURCE - 1);
 }
 
 /// The console's page is served for every address under `/admin` that

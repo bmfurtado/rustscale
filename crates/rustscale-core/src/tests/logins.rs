@@ -130,7 +130,7 @@ async fn pending_registrations_are_bounded() {
         request.machine_key = MachineKey::from_bytes(key);
         last = Some(net.register(request).await.unwrap());
     }
-    assert!(matches!(last, Some(RegisterOutcome::Denied { .. })));
+    assert_eq!(last, Some(RegisterOutcome::Busy));
 }
 
 #[tokio::test]
@@ -287,7 +287,7 @@ async fn credentials_are_judged_after_the_wait_for_a_login_not_before() {
     let id = net
         .inner
         .pending
-        .insert(&input(1, 1, None))
+        .insert(&input(1, 1, None), None)
         .unwrap()
         .unwrap();
     let waiter = tokio::spawn({
@@ -315,4 +315,53 @@ async fn credentials_are_judged_after_the_wait_for_a_login_not_before() {
         asked_at >= wait_ended,
         "the key was judged at a time from before the wait"
     );
+}
+
+/// One address can neither take every place there is for a login nor
+/// get in the way of anyone else's.
+#[tokio::test]
+async fn logins_waiting_at_one_address_are_limited() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let source = |text: &str| Some(Source::from(text.parse::<std::net::IpAddr>().unwrap()));
+    let (flood, other) = (source("192.0.2.1"), source("192.0.2.2"));
+    let machine = |n: usize| {
+        let mut input = input(0, 1, None);
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&n.to_be_bytes());
+        input.machine_key = MachineKey::from_bytes(key);
+        input.node_key = NodeKey::from_bytes(key);
+        input
+    };
+    let limit = crate::pending::MAX_PENDING_PER_SOURCE;
+    let first = pending(net.register_from(machine(0), flood).await.unwrap());
+    let second = pending(net.register_from(machine(1), flood).await.unwrap());
+    for n in 2..limit {
+        pending(net.register_from(machine(n), flood).await.unwrap());
+    }
+    let refused = net.register_from(machine(limit), flood).await.unwrap();
+    assert_eq!(refused, RegisterOutcome::Busy);
+    // A machine that waits already keeps its place, also when it asks for
+    // other tags and so gets a new login page.
+    let again = net.register_from(machine(0), flood).await.unwrap();
+    assert_eq!(pending(again), first);
+    let tagged = RegisterInput {
+        hostinfo: asking_for(&["tag:a"], 1, 1, None).hostinfo,
+        ..machine(0)
+    };
+    let replaced = pending(net.register_from(tagged, other).await.unwrap());
+    assert_ne!(replaced, first);
+    let refused = net.register_from(machine(limit), flood).await.unwrap();
+    assert_eq!(refused, RegisterOutcome::Busy);
+
+    // Others are not held to it, nor those nobody can tell apart.
+    pending(net.register_from(machine(limit), other).await.unwrap());
+    for n in limit + 1..2 * limit + 2 {
+        pending(net.register(machine(n)).await.unwrap());
+    }
+    // A place is free again once a login is done.
+    let user = net.create_user("bob", Default::default()).await.unwrap();
+    net.complete_registration(&second, Approval::Admin(user.id))
+        .await
+        .unwrap();
+    pending(net.register_from(machine(3 * limit), flood).await.unwrap());
 }

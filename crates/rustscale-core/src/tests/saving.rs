@@ -131,7 +131,11 @@ async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<Permissive<RouteAppr
         ready.create_zone(zone).await.unwrap();
     }
     // A node that holds its user's login, to log out.
-    let login = ready.inner.pending.insert(&input(4, 4, None)).unwrap();
+    let login = ready
+        .inner
+        .pending
+        .insert(&input(4, 4, None), None)
+        .unwrap();
     ready
         .complete_registration(&login.unwrap(), Approval::Admin(user))
         .await
@@ -146,7 +150,7 @@ async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<Permissive<RouteAppr
         ..CoreConfig::default()
     };
     let net = Tailnet::with_config(plugins, config);
-    let waiting = net.inner.pending.insert(&input(2, 2, None)).unwrap();
+    let waiting = net.inner.pending.insert(&input(2, 2, None), None).unwrap();
     let waiting = waiting.unwrap();
     (
         net,

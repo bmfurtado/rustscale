@@ -16,7 +16,7 @@ use crate::pending::Wait;
 use crate::users::{keeps_email, user_of};
 use crate::zones::check_placing;
 use crate::{
-    CoreConfig, CoreError, CoreResult, PendingRegistration, Tailnet, dns, invalid_reason,
+    CoreConfig, CoreError, CoreResult, PendingRegistration, Source, Tailnet, dns, invalid_reason,
     key_expired, pending, within,
 };
 
@@ -95,6 +95,10 @@ pub enum RegisterOutcome {
     Denied {
         reason: String,
     },
+    /// Too many clients wait for a login, here or at the address this
+    /// one is at. Nothing is wrong with the request: the client may ask
+    /// again later.
+    Busy,
     LoggedOut,
 }
 
@@ -143,8 +147,18 @@ impl Tailnet {
         Ok(None)
     }
 
-    /// Handle a registration request.
+    /// Handle a registration request whose sender's address is not known.
     pub async fn register(&self, input: RegisterInput) -> CoreResult<RegisterOutcome> {
+        self.register_from(input, None).await
+    }
+
+    /// Handle a registration request that came from `source`. Clients at
+    /// one address can only have so many logins waiting.
+    pub async fn register_from(
+        &self,
+        input: RegisterInput,
+        source: Option<Source>,
+    ) -> CoreResult<RegisterOutcome> {
         let store = self.store();
 
         if input.expiry.is_some_and(|t| t <= SystemTime::now()) {
@@ -205,11 +219,9 @@ impl Tailnet {
             Registered::Refused(outcome) => Ok(outcome),
             Registered::NeedsLogin => {
                 drop(tx);
-                Ok(match self.inner.pending.insert(&input)? {
+                Ok(match self.inner.pending.insert(&input, source)? {
                     Some(registration) => RegisterOutcome::Pending { registration },
-                    None => RegisterOutcome::Denied {
-                        reason: "too many logins are in progress; try again later".into(),
-                    },
+                    None => RegisterOutcome::Busy,
                 })
             }
         }

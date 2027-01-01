@@ -15,9 +15,11 @@ use rustscale_derp_server::testing::{Client, Frame};
 use rustscale_derp_server::{PeerGone, Relay, RelayKey, stun};
 use rustscale_noise::ControlKey;
 use rustscale_types::{MachineKey, Node, NodeKey};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use crate::config::Config;
+use crate::places::Places;
 use crate::{AppState, build_tailnet, router};
 
 struct Server {
@@ -25,6 +27,7 @@ struct Server {
     stun: SocketAddr,
     tailnet: Tailnet,
     relay: Arc<Relay>,
+    handshakes: Arc<Places>,
     _dir: tempfile::TempDir,
 }
 
@@ -53,15 +56,20 @@ async fn server(extra: &str) -> Server {
         Arc::new(ControlKey::generate().unwrap()),
         &config.server_url,
     )
-    .with_relay(Some(Arc::clone(&relay)));
+    .with_relay(Some(Arc::clone(&relay)))
+    // With a proxy elsewhere, what connects from here is a client.
+    .with_trusted_proxies(vec!["192.0.2.1/32".parse().unwrap()]);
+    let handshakes = Arc::clone(&state.relay_handshakes);
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         addr,
         stun,
         tailnet,
         relay,
+        handshakes,
         _dir: dir,
     }
 }
@@ -349,6 +357,7 @@ async fn a_server_without_the_relay_has_no_relay_endpoints() {
             RelayKey::generate().unwrap(),
             Arc::new(rustscale_derp_server::AdmitAll),
         ),
+        handshakes: super::limit_handshakes(),
         _dir: tempfile::tempdir().unwrap(),
     };
     for path in ["/derp", "/derp/probe", "/derp/latency-check"] {
@@ -374,4 +383,54 @@ async fn the_relay_is_announced_to_nodes_at_the_servers_address() {
     assert_eq!(node.stun_port, Some(server.stun.port()));
     assert_eq!(node.ipv4, Some("203.0.113.9".parse().unwrap()));
     assert!(!node.stun_only);
+}
+
+/// Clients that connect and prove nothing keep nobody else out: the
+/// oldest of them is closed for a new one. A node that has proven its key
+/// is connected for good and has no place to lose.
+#[tokio::test]
+async fn relay_connections_that_prove_nothing_are_limited_by_address() {
+    let server = server("").await;
+    let here = Some(server.addr.ip().into());
+    let taken = async |wanted: usize| {
+        let taken = async {
+            while server.handshakes.taken() != wanted {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), taken)
+            .await
+            .unwrap();
+    };
+    let first = RelayKey::generate().unwrap();
+    server.register(1, &first).await;
+    let _first = server.connect(&first).await.unwrap();
+    taken(0).await;
+
+    let mut silent = server.upgrade().await;
+    let held: Vec<_> = (1..super::MAX_HANDSHAKES_PER_SOURCE)
+        .map(|_| server.handshakes.take(here))
+        .collect();
+    taken(super::MAX_HANDSHAKES_PER_SOURCE).await;
+
+    // Another node gets in, and the one that said nothing is closed well
+    // before its time to prove its key is over.
+    let second = RelayKey::generate().unwrap();
+    server.register(2, &second).await;
+    let _second = server.connect(&second).await.unwrap();
+    let mut rest = Vec::new();
+    let closed = silent.read_to_end(&mut rest);
+    let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+    assert!(closed.is_ok(), "the silent connection is still open");
+    taken(held.len()).await;
+    assert!(
+        server
+            .relay
+            .is_connected(&NodeKey::from_bytes(first.public()))
+    );
+    assert!(
+        server
+            .relay
+            .is_connected(&NodeKey::from_bytes(second.public()))
+    );
 }

@@ -40,7 +40,8 @@ impl TestClient {
     async fn dial_through(relay: &Arc<Relay>, pipe: usize) -> (Self, NodeKey) {
         let (io, server_io) = tokio::io::duplex(pipe);
         let relay = Arc::clone(relay);
-        let served = tokio::spawn(async move { relay.serve(server_io).await });
+        let served =
+            tokio::spawn(async move { relay.serve(server_io, std::future::pending()).await });
         let (client, relay_key) = Client::dial(io, RelayKey::generate().unwrap())
             .await
             .unwrap();

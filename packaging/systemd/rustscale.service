@@ -10,6 +10,10 @@ ExecStart=/usr/local/bin/rustscale serve
 Restart=on-failure
 RestartSec=5
 
+# Every connection takes a file descriptor, and the usual limit of 1024
+# is less than the server lets clients open.
+LimitNOFILE=65536
+
 # /var/lib/rustscale for the database and the Noise key, /run/rustscale
 # for the admin socket. Members of the rustscale group can use the socket.
 StateDirectory=rustscale

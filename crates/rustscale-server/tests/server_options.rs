@@ -125,6 +125,43 @@ fn a_second_signal_stops_the_server_at_once() {
     assert_eq!(status.code(), Some(1), "{}", server.logs());
 }
 
+/// Whoever forgets to name their reverse proxy learns its address from
+/// the log, once.
+#[test]
+fn a_proxy_that_is_not_listed_is_named_in_the_log() {
+    let pass_on = |server: &RustscaleProcess| {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        let request =
+            "GET /health HTTP/1.0\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n";
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.contains("200 OK"), "{answer}");
+    };
+    let told = |server: &RustscaleProcess| {
+        let log = server.logs();
+        let lines = log.lines().filter(|line| line.contains("trusted_proxies"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    pass_on(&server);
+    wait_for_log(&server, "trusted_proxies");
+    pass_on(&server);
+    // Logged after the two requests, so both have been dealt with.
+    server.ask_to_stop().unwrap();
+    wait_for_log(&server, "stopping");
+    let lines = told(&server);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("127.0.0.1"), "{lines:?}");
+
+    let config = format!("trusted_proxies = [\"127.0.0.1\"]\n{NO_RELAYS}");
+    let server = RustscaleProcess::start(bin(), &config).unwrap();
+    pass_on(&server);
+    server.ask_to_stop().unwrap();
+    wait_for_log(&server, "stopping");
+    assert_eq!(told(&server), Vec::<String>::new());
+}
+
 /// `rustscale serve` with a config of its own in `dir` that listens on
 /// `port` and `socket` and uses the database `db`.
 fn serve_in(dir: &Path, port: u16, socket: &Path, db: &Path) -> Command {

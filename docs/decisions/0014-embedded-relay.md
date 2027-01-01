@@ -62,7 +62,7 @@ Headscale can serve both itself (`derp.server`); so can rustscale now.
   asks of it. With an `http://` server URL the relay cannot be used by
   real clients and the server says so at startup.
 - **Behind a proxy the relay sees the proxy's address,** not the
-  client's. Nothing depends on it today; per-address limits would.
+  client's, unless the proxy is one of `trusted_proxies` (note 0034).
 - **No rate limits.** A node can push as much through the relay as the
   server's link carries. `derper` can limit bytes per client; this does
   not yet. Each client's queue is bounded and a client that does not

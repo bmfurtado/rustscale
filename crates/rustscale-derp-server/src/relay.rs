@@ -87,6 +87,8 @@ pub enum RelayError {
     Io(#[from] std::io::Error),
     #[error("the client did not finish the handshake in time")]
     HandshakeTimeout,
+    #[error("the client had not finished the handshake when its place was needed")]
+    GivenUp,
     #[error("the client did not read for {WRITE_TIMEOUT:?}")]
     WriteTimeout,
     #[error("protocol: {0}")]
@@ -283,7 +285,16 @@ impl Relay {
     /// Serve one client on `io`, a connection already upgraded to DERP,
     /// until it ends. The error says why it ended; a client hanging up is
     /// an error like any other.
-    pub async fn serve<S>(self: &Arc<Self>, io: S) -> RelayError
+    ///
+    /// `given_up` ends the connection if it completes before the client
+    /// has proven its key and is admitted. It is dropped then, or when the
+    /// client has failed to: whoever bounds the connections of clients
+    /// nobody knows yet counts this one until then.
+    pub async fn serve<S>(
+        self: &Arc<Self>,
+        io: S,
+        given_up: impl Future<Output = ()> + Send + Unpin,
+    ) -> RelayError
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
@@ -293,7 +304,14 @@ impl Relay {
         let mut reader = BufReader::with_capacity(1 << 10, reader);
         let mut writer = BufWriter::with_capacity(16 << 10, writer);
 
-        let key = match timeout(HANDSHAKE_TIMEOUT, self.handshake(&mut reader, &mut writer)).await {
+        let handshake = timeout(HANDSHAKE_TIMEOUT, self.handshake(&mut reader, &mut writer));
+        let mut given_up = given_up;
+        let proven = tokio::select! {
+            biased;
+            proven = handshake => proven,
+            () = &mut given_up => Ok(Err(RelayError::GivenUp)),
+        };
+        let key = match proven {
             Ok(Ok(key)) => key,
             Ok(Err(e)) => {
                 self.counters.refused.fetch_add(1, Ordering::Relaxed);
@@ -304,6 +322,7 @@ impl Relay {
                 return RelayError::HandshakeTimeout;
             }
         };
+        drop(given_up);
         self.counters.accepted.fetch_add(1, Ordering::Relaxed);
 
         let client = Arc::new(Client {
