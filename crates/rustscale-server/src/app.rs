@@ -1,5 +1,6 @@
 //! The `rustscale` program: its command line, and the server it runs.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -146,7 +147,8 @@ impl App {
         match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("Error: {error:?}");
+                // `eprintln!` would panic where nobody reads it any more.
+                let _ = writeln!(std::io::stderr(), "Error: {error:?}");
                 ExitCode::FAILURE
             }
         }
