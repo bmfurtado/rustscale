@@ -16,7 +16,8 @@ pub enum KeyParseError {
     BadHex,
 }
 
-fn parse_hex32(s: &str) -> Result<[u8; 32], KeyParseError> {
+/// The 32 bytes that `s` writes as 64 hex digits of either case.
+pub fn unhex32(s: &str) -> Result<[u8; 32], KeyParseError> {
     if s.len() != 64 {
         return Err(KeyParseError::BadLength(s.len()));
     }
@@ -38,14 +39,31 @@ fn hex_val(c: u8) -> Result<u8, KeyParseError> {
     }
 }
 
+const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn digits(byte: u8) -> [u8; 2] {
+    [
+        DIGITS[usize::from(byte >> 4)],
+        DIGITS[usize::from(byte & 15)],
+    ]
+}
+
+/// `bytes` in lower-case hex. The text is never moved while it grows, so
+/// that whoever wipes it wipes all there is of it.
+pub fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        text.extend(digits(*byte).map(char::from));
+    }
+    text
+}
+
 /// `key` in lower-case hex. Written in one go: every key of every peer is
 /// written out for each network map.
 fn hex32(key: &[u8; 32]) -> [u8; 64] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = [0; 64];
     for (pair, byte) in out.chunks_exact_mut(2).zip(key) {
-        pair[0] = DIGITS[usize::from(byte >> 4)];
-        pair[1] = DIGITS[usize::from(byte & 15)];
+        pair.copy_from_slice(&digits(*byte));
     }
     out
 }
@@ -96,7 +114,7 @@ macro_rules! public_key {
                 let hex = s
                     .strip_prefix(Self::PREFIX)
                     .ok_or(KeyParseError::MissingPrefix { expected: Self::PREFIX })?;
-                parse_hex32(hex).map(Self)
+                unhex32(hex).map(Self)
             }
         }
 
@@ -137,6 +155,21 @@ public_key!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_are_written_as_hex_and_read_back() {
+        assert_eq!(hex(&[]), "");
+        assert_eq!(hex(&[0, 0x0f, 0xa0, 0xff]), "000fa0ff");
+        let bytes: [u8; 32] = std::array::from_fn(|i| i as u8 * 8);
+        let text = hex(&bytes);
+        assert_eq!(text.capacity(), 64);
+        assert_eq!(unhex32(&text), Ok(bytes));
+        assert_eq!(unhex32(&text.to_uppercase()), Ok(bytes));
+        assert_eq!(unhex32(&text[1..]), Err(KeyParseError::BadLength(63)));
+        // A sign is no digit, though Rust's own number parser takes one.
+        let signed = format!("+f{}", &text[2..]);
+        assert_eq!(unhex32(&signed), Err(KeyParseError::BadHex));
+    }
 
     const HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 

@@ -186,12 +186,7 @@ impl SshChecks {
         holder: Holder,
         period: Option<Duration>,
     ) -> PluginResult<Option<RegistrationId>> {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|e| PluginError::Backend {
-            plugin: "core",
-            source: e.to_string().into(),
-        })?;
-        let id = RegistrationId::from_bytes(bytes);
+        let id = RegistrationId::from_bytes(crate::random()?);
         let mut waiting = self.waiting();
         let same_pair = |c: &SshConnection| {
             c.source == connection.source && c.destination == connection.destination

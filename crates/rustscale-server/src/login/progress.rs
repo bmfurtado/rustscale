@@ -9,10 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rustscale_plugin_api::{InteractiveAuth, LoginRequest, RegistrationId};
-use subtle::ConstantTimeEq;
+use rustscale_secrets::{hash, matches};
 use tokio::time::Instant;
-
-use super::hash;
 
 /// How long a user has to finish logging in at the provider. The cookie
 /// that ties the login to their browser lives as long.
@@ -107,8 +105,8 @@ impl LoginsInProgress {
             return Err(Refused::Unknown);
         }
         let found = logins.remove(state).ok_or(Refused::Unknown)?;
-        let same_browser = browser_secret
-            .is_some_and(|secret| bool::from(hash(secret).ct_eq(&found.browser_secret_hash)));
+        let same_browser =
+            browser_secret.is_some_and(|secret| matches(secret, &found.browser_secret_hash));
         match same_browser {
             true => Ok(found.login),
             false => {

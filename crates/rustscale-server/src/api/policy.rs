@@ -13,7 +13,6 @@ use rustscale_core::CoreError;
 use rustscale_plugin_api::PluginError;
 use rustscale_policy::hujson;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::auth::{Action, Caller};
 use super::{ApiError, ApiResult, allow, check_tailnet};
@@ -58,10 +57,7 @@ fn default_file(state: &AppState) -> &'static str {
 /// The file's version: a hash of its text.
 fn etag(policy: Option<&str>) -> String {
     match policy {
-        Some(text) => Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        Some(text) => rustscale_secrets::hex(&rustscale_secrets::hash(text)),
         None => UNSET_ETAG.to_owned(),
     }
 }

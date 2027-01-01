@@ -18,7 +18,7 @@ default = ["certificates", "client-versions", "derp-server", "derp-url", "oidc",
 certificates = ["dep:rustscale-dns-propagation", "dep:rustscale-dns-rfc2136"]
 # The newest Tailscale clients read from Tailscale's package server, to
 # tell which devices could be updated.
-client-versions = ["dep:reqwest"]
+client-versions = ["dep:reqwest", "dep:rustscale-derp-url"]
 # A DERP relay and STUN server inside rustscale.
 derp-server = ["dep:rustscale-derp-server"]
 # DERP maps fetched from URLs, such as Tailscale's public relay list.
@@ -51,6 +51,7 @@ rustscale-dns-rfc2136 = { workspace = true, optional = true }
 rustscale-noise.workspace = true
 rustscale-plugin-api.workspace = true
 rustscale-policy.workspace = true
+rustscale-secrets.workspace = true
 rustscale-store-memory.workspace = true
 rustscale-store-sqlite.workspace = true
 rustscale-types.workspace = true
@@ -60,8 +61,6 @@ ruzstd.workspace = true
 sha2 = "0.10"
 # TCP keep-alive, which neither std nor tokio can switch on.
 socket2 = { version = "0.6", features = ["all"] }
-subtle = "2"
-getrandom = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true

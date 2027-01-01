@@ -138,6 +138,7 @@ them.
 | `crates/rustscale-plugin-api` | Every trait the core calls through; what plugin authors depend on |
 | `crates/rustscale-core` | Tailnet state: registration, address allocation, netmap building |
 | `crates/rustscale-noise` | Server side of the TS2021 Noise transport |
+| `crates/rustscale-secrets` | Random secrets, the keys and tokens made of them, and the files that hold the server's private keys |
 | `crates/rustscale-store-sqlite` | SQLite `Store` plugin, the default |
 | `crates/rustscale-store-memory` | In-memory `Store` plugin, for tests |
 | `crates/rustscale-auth-preauth` | Pre-auth key `AuthProvider` plugin |

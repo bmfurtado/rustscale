@@ -17,7 +17,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rustscale_core::{
     ChallengeError, NetMap, RegisterInput, RegisterOutcome, SshCheckAnswer, SshCheckRefusal,
-    SshConnection,
+    SshConnection, as_devices_name_it,
 };
 use rustscale_noise::{ControlKey, HANDSHAKE_HEADER, UPGRADE_PROTOCOL};
 use rustscale_plugin_api::RegistrationId;
@@ -165,7 +165,7 @@ where
     // which nothing here verifies yet, but Tailscale's server always sends one.
     let challenge = ControlKey::generate()?.public();
     let early = serde_json::to_vec(&tailcfg::EarlyNoise {
-        node_key_challenge: format!("chalpub:{}", hex(&challenge)),
+        node_key_challenge: format!("chalpub:{}", rustscale_types::hex(&challenge)),
     })?;
     app.write_all(&rustscale_noise::early_payload(&early))
         .await?;
@@ -255,16 +255,6 @@ const SSH_ACTION_PATH: &str = "/machine/ssh/action";
 /// over plain HTTP does not answer.
 fn ssh_action_url(server_url: &str) -> String {
     format!("{}{SSH_ACTION_PATH}", as_devices_name_it(server_url))
-}
-
-/// `server_url` as a device names this server in its own requests over
-/// Noise: with `https` for `http`, and no trailing slash.
-fn as_devices_name_it(server_url: &str) -> String {
-    let base = match server_url.strip_prefix("http:") {
-        Some(rest) => format!("https:{rest}"),
-        None => server_url.to_owned(),
-    };
-    base.trim_end_matches('/').to_owned()
 }
 
 /// Where a router answers a probe of whether it is still there.
@@ -1277,10 +1267,6 @@ fn filter_rule(rule: &rustscale_types::FilterRule) -> tailcfg::FilterRule {
             })
             .collect(),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

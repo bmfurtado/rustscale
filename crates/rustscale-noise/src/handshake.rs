@@ -7,7 +7,7 @@ use hmac::{Mac, SimpleHmac};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
-use crate::keys::{ControlKey, random32};
+use crate::keys::ControlKey;
 use crate::transport::CipherState;
 
 const PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s";
@@ -186,7 +186,8 @@ pub fn accept(control: &ControlKey, init: &[u8]) -> Result<Accepted, HandshakeEr
     s.decrypt_and_hash(&k, tag)?;
 
     // <- e, ee, se
-    let ephemeral = StaticSecret::from(random32().map_err(|_| HandshakeError::Random)?);
+    let ephemeral =
+        StaticSecret::from(rustscale_secrets::random().map_err(|_| HandshakeError::Random)?);
     let ephemeral_pub = PublicKey::from(&ephemeral).to_bytes();
     s.mix_hash(&ephemeral_pub);
     s.mix_dh(&ephemeral, &machine_ephemeral)?;
@@ -234,7 +235,7 @@ pub fn client_initiate(
     let mut s = SymmetricState::initialize();
     s.mix_hash(&prologue(version));
     s.mix_hash(control_pub);
-    let ephemeral = StaticSecret::from(random32().expect("randomness"));
+    let ephemeral = StaticSecret::from(rustscale_secrets::random().expect("randomness"));
     let ephemeral_pub = PublicKey::from(&ephemeral).to_bytes();
     s.mix_hash(&ephemeral_pub);
     let k = s.mix_dh(&ephemeral, control_pub).expect("valid key");

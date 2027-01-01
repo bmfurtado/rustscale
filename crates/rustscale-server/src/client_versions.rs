@@ -37,26 +37,9 @@ struct Listed {
     gafs: String,
 }
 
-/// Check that `url` is one the list can be read from: `https`, or
-/// `http` on this machine only, so that what is read cannot be changed
-/// on the way.
-pub fn check_url(url: &str) -> anyhow::Result<()> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("{url:?}: {e}"))?;
-    let host = parsed.host_str().unwrap_or_default();
-    let loopback = host == "localhost"
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    match parsed.scheme() {
-        "https" => {}
-        "http" if loopback => {}
-        "http" => anyhow::bail!("{url:?}: plain http is only read from this machine"),
-        _ => anyhow::bail!("{url:?}: not an http or https URL"),
-    }
-    anyhow::ensure!(!host.is_empty(), "{url:?}: names no host");
-    Ok(())
-}
+/// Check that `url` is one the list can be read from: as strict as for a
+/// list of relays, so that what is read cannot be changed on the way.
+pub use rustscale_derp_url::check_url;
 
 /// The versions in a list, read from its text. A version that is not
 /// made like one is left out, as if the list did not name it.
@@ -83,9 +66,16 @@ fn parse(body: &[u8]) -> anyhow::Result<NewestClients> {
 
 /// Read the list at `url` once.
 pub async fn fetch(client: &reqwest::Client, url: &str) -> anyhow::Result<NewestClients> {
-    let mut response = client.get(url).send().await?.error_for_status()?;
+    // An error's own text repeats the URL, whose query may hold a token.
+    let response = client.get(url).send().await;
+    let response = response.and_then(reqwest::Response::error_for_status);
+    let mut response = response.map_err(reqwest::Error::without_url)?;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         anyhow::ensure!(
             body.len() + chunk.len() <= MAX_BYTES,
             "the list is too long"
@@ -186,10 +176,13 @@ mod tests {
             "http://pkgs.example.com/list",
             "ftp://example.com/x",
             "pkgs.example.com",
+            "https://user:secret@pkgs.example.com/list",
             "",
         ] {
             assert!(check_url(url).is_err(), "{url}");
         }
+        let refused = check_url("ftp://example.com/x?token=secret").unwrap_err();
+        assert!(!refused.to_string().contains("secret"), "{refused}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -240,7 +233,9 @@ mod tests {
         assert_eq!(fetch(&client, &url).await.unwrap().tarballs, "1.92.3");
 
         let url = serve(r#"{"TarballsVersion": "1.92.3"}"#, 503).await;
-        assert!(fetch(&client, &url).await.is_err());
+        let refused = fetch(&client, &url).await.unwrap_err().to_string();
+        assert!(refused.contains("503"), "{refused}");
+        assert!(!refused.contains("mode=json"), "{refused}");
 
         let long: &'static str = Box::leak(" ".repeat(MAX_BYTES + 1).into_boxed_str());
         let url = serve(long, 200).await;

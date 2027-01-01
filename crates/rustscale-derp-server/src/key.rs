@@ -11,6 +11,7 @@ use std::path::Path;
 
 use poly1305::Poly1305;
 use poly1305::universal_hash::KeyInit;
+use rustscale_secrets::{KeyFileError, NoRandomness, hex, random};
 use rustscale_types::NodeKey;
 use salsa20::XSalsa20;
 use salsa20::cipher::consts::U10;
@@ -26,12 +27,10 @@ pub const TAG_LEN: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
-    #[error("reading or writing key file: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("key file must contain \"privkey:\" followed by 64 hex characters")]
-    Format,
-    #[error("no randomness available: {0}")]
-    Random(String),
+    #[error(transparent)]
+    File(#[from] KeyFileError),
+    #[error(transparent)]
+    Random(#[from] NoRandomness),
     #[error("peer key is not a valid public key")]
     InvalidPeer,
 }
@@ -48,8 +47,6 @@ impl fmt::Debug for RelayKey {
 }
 
 impl RelayKey {
-    const PREFIX: &'static str = "privkey:";
-
     pub fn generate() -> Result<Self, KeyError> {
         Ok(Self(StaticSecret::from(random::<32>()?)))
     }
@@ -70,24 +67,7 @@ impl RelayKey {
 
     /// Load the key from `path`, creating it with mode 0600 if missing.
     pub fn load_or_create(path: &Path) -> Result<Self, KeyError> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(text.trim()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let key = Self::generate()?;
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                let text = Zeroizing::new(format!("{}{}", Self::PREFIX, hex(key.0.as_bytes())));
-                write_private(path, &text)?;
-                Ok(key)
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn parse(text: &str) -> Result<Self, KeyError> {
-        let hexpart = text.strip_prefix(Self::PREFIX).ok_or(KeyError::Format)?;
-        Ok(Self::from_bytes(unhex32(hexpart).ok_or(KeyError::Format)?))
+        Ok(Self::from_bytes(*rustscale_secrets::load_or_create(path)?))
     }
 
     /// The secretbox key shared with `peer`, or `None` if `peer` is not a
@@ -157,39 +137,6 @@ fn open(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
     let mut message = ciphertext.to_vec();
     cipher.apply_keystream(&mut message);
     Some(message)
-}
-
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)?.write_all(contents.as_bytes())
-}
-
-fn random<const N: usize>() -> Result<[u8; N], KeyError> {
-    let mut out = [0u8; N];
-    getrandom::fill(&mut out).map_err(|e| KeyError::Random(e.to_string()))?;
-    Ok(out)
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, pair) in s.as_bytes().chunks_exact(2).enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -315,7 +262,7 @@ mod tests {
         std::fs::write(&path, "nope").unwrap();
         assert!(matches!(
             RelayKey::load_or_create(&path),
-            Err(KeyError::Format)
+            Err(KeyError::File(KeyFileError::Format))
         ));
         std::fs::remove_dir_all(dir).unwrap();
         // The private half never shows in debug output.

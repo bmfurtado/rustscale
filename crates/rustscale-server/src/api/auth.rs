@@ -25,10 +25,9 @@ use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use rustscale_core::{CoreResult, Tailnet};
 use rustscale_plugin_api::{NewOAuthClient, PluginError, PluginResult, Store};
+use rustscale_secrets::{Credential, matches, parts};
 use rustscale_types::{Actor, ApiToken, OAuthClient, OAuthClientId, PersonalToken, Role, UserId};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 use super::ApiError;
 use crate::AppState;
@@ -40,8 +39,8 @@ pub const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
 
 const CLIENT_SECRET_PREFIX: &str = "tskey-client-";
 const TOKEN_PREFIX: &str = "tskey-api-";
-const CLIENT_ID_LEN: usize = 16;
-const TOKEN_PREFIX_LEN: usize = 16;
+/// How long the public part of either is.
+const ID_BYTES: usize = 8;
 
 /// The scopes a client can hold, by Tailscale's names: each names a
 /// part of the API, with `:read` for reading it only.
@@ -225,24 +224,12 @@ impl Caller {
     }
 }
 
-fn hash(secret: &str) -> [u8; 32] {
-    Sha256::digest(secret.as_bytes()).into()
-}
-
-fn random_hex(bytes: usize) -> PluginResult<String> {
-    let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).map_err(|e| PluginError::Backend {
+/// A new credential whose text starts with `kind`.
+fn make(kind: &str) -> PluginResult<Credential> {
+    Credential::make::<ID_BYTES>(kind).map_err(|e| PluginError::Backend {
         plugin: "api",
-        source: e.to_string().into(),
-    })?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// The public and the secret part of `text`, which starts with `prefix`
-/// and whose public part is `public_len` characters long.
-fn parts<'a>(text: &'a str, prefix: &str, public_len: usize) -> Option<(&'a str, &'a str)> {
-    let (public, secret) = text.strip_prefix(prefix)?.split_once('-')?;
-    (public.len() == public_len && !secret.is_empty()).then_some((public, secret))
+        source: e.into(),
+    })
 }
 
 /// Create an OAuth client. Returns its secret, which is shown once and
@@ -284,22 +271,18 @@ pub async fn create_client(
         )
         .into());
     }
-    let client_id = random_hex(CLIENT_ID_LEN / 2)?;
-    let secret = random_hex(32)?;
+    let made = make(CLIENT_SECRET_PREFIX)?;
     let client = tailnet
         .create_oauth_client(NewOAuthClient {
-            client_id: client_id.clone(),
-            secret_hash: hash(&secret),
+            client_id: made.id,
+            secret_hash: made.secret_hash,
             scopes,
             tags,
             description,
             created_at: SystemTime::now(),
         })
         .await?;
-    Ok((
-        format!("{CLIENT_SECRET_PREFIX}{client_id}-{secret}"),
-        client,
-    ))
+    Ok((made.text, client))
 }
 
 /// The client `secret` is the secret of, if it is one.
@@ -307,11 +290,11 @@ pub async fn client_for_secret(
     store: &dyn Store,
     secret: &str,
 ) -> PluginResult<Option<OAuthClient>> {
-    let Some((client_id, secret)) = parts(secret, CLIENT_SECRET_PREFIX, CLIENT_ID_LEN) else {
+    let Some((client_id, secret)) = parts::<ID_BYTES>(secret, CLIENT_SECRET_PREFIX) else {
         return Ok(None);
     };
     let client = store.oauth_client_by_client_id(client_id).await?;
-    Ok(client.filter(|client| bool::from(hash(secret).ct_eq(&client.secret_hash))))
+    Ok(client.filter(|client| matches(secret, &client.secret_hash)))
 }
 
 /// An access token for `client` that carries `scopes` and `tags`, good
@@ -325,12 +308,11 @@ pub async fn issue_token(
     scopes: BTreeSet<String>,
     tags: BTreeSet<String>,
 ) -> CoreResult<String> {
-    let prefix = random_hex(TOKEN_PREFIX_LEN / 2)?;
-    let secret = random_hex(32)?;
+    let made = make(TOKEN_PREFIX)?;
     tailnet
         .create_api_token(ApiToken {
-            prefix: prefix.clone(),
-            secret_hash: hash(&secret),
+            prefix: made.id,
+            secret_hash: made.secret_hash,
             client,
             scopes,
             tags,
@@ -338,7 +320,7 @@ pub async fn issue_token(
             expires_at: now + TOKEN_LIFETIME,
         })
         .await?;
-    Ok(format!("{TOKEN_PREFIX}{prefix}-{secret}"))
+    Ok(made.text)
 }
 
 /// How long a personal access token can last, in days, as on Tailscale.
@@ -374,18 +356,17 @@ pub async fn create_personal_token(
         ))
         .into());
     }
-    let prefix = random_hex(TOKEN_PREFIX_LEN / 2)?;
-    let secret = random_hex(32)?;
+    let made = make(TOKEN_PREFIX)?;
     let token = PersonalToken {
-        prefix: prefix.clone(),
-        secret_hash: hash(&secret),
+        prefix: made.id,
+        secret_hash: made.secret_hash,
         user,
         description,
         created_at: now,
         expires_at: now + Duration::from_secs(days * 24 * 3600),
     };
     tailnet.create_personal_token(by, token.clone()).await?;
-    Ok((format!("{TOKEN_PREFIX}{prefix}-{secret}"), token))
+    Ok((made.text, token))
 }
 
 /// The person a personal access token speaks for at `now`, with the role
@@ -399,7 +380,7 @@ async fn person_for_token(
     let Some(stored) = store.personal_token_by_prefix(prefix).await? else {
         return Ok(None);
     };
-    if !bool::from(hash(secret).ct_eq(&stored.secret_hash)) || stored.expires_at <= now {
+    if !matches(secret, &stored.secret_hash) || stored.expires_at <= now {
         return Ok(None);
     }
     // A store deletes a user's tokens with the user; one asked in
@@ -420,13 +401,13 @@ pub async fn caller_for_token(
     now: SystemTime,
     token: &str,
 ) -> PluginResult<Option<Caller>> {
-    let Some((prefix, secret)) = parts(token, TOKEN_PREFIX, TOKEN_PREFIX_LEN) else {
+    let Some((prefix, secret)) = parts::<ID_BYTES>(token, TOKEN_PREFIX) else {
         return Ok(None);
     };
     let Some(stored) = store.api_token_by_prefix(prefix).await? else {
         return person_for_token(store, now, prefix, secret).await;
     };
-    if !bool::from(hash(secret).ct_eq(&stored.secret_hash)) || stored.expires_at <= now {
+    if !matches(secret, &stored.secret_hash) || stored.expires_at <= now {
         return Ok(None);
     }
     // Deleting a client deletes its tokens; this covers a store that
@@ -757,7 +738,7 @@ mod tests {
         assert_eq!(caller(last, &token).await, Some(expected));
         assert_eq!(caller(now + TOKEN_LIFETIME, &token).await, None);
 
-        let (prefix, secret) = parts(&token, TOKEN_PREFIX, TOKEN_PREFIX_LEN).unwrap();
+        let (prefix, secret) = parts::<ID_BYTES>(&token, TOKEN_PREFIX).unwrap();
         for wrong in [
             String::new(),
             prefix.to_owned(),
