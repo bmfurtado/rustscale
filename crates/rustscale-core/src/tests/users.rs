@@ -1,0 +1,292 @@
+//! Users and their roles.
+
+use super::*;
+
+#[tokio::test]
+async fn a_user_created_through_the_core_is_seen_at_once() {
+    let (net, _) = tailnet_with_user(Grant::user).await;
+    let before = net.snapshot().await.unwrap();
+    let bob = net
+        .create_user("bob", LocalProfile::default())
+        .await
+        .unwrap();
+    let after = net.snapshot().await.unwrap();
+    assert!(after.generation > before.generation);
+    assert!(after.users.contains(&bob));
+    // A name that is taken changes nothing.
+    assert!(matches!(
+        net.create_user("bob", LocalProfile::default()).await,
+        Err(CoreError::Plugin(PluginError::Conflict(_)))
+    ));
+    assert!(Arc::ptr_eq(&after, &net.snapshot().await.unwrap()));
+}
+
+#[tokio::test]
+async fn renaming_a_user_renames_them_to_their_peers() {
+    for store in both_stores() {
+        let alice = store.create_user("alice").await.unwrap().id;
+        let net = Setup::on(Arc::clone(&store))
+            .key("good", Grant::user(alice))
+            .build();
+        let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let known_as = async || {
+            let map = net.netmap(node.id).await.unwrap().unwrap();
+            (
+                map.user.unwrap().name.clone(),
+                map.login_names[&alice].clone(),
+            )
+        };
+        assert_eq!(known_as().await, ("alice".into(), "alice@local".into()));
+        let mut woken = net.subscribe();
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+
+        let renamed = net.rename_user(alice, "alicia").await.unwrap();
+        assert_eq!(renamed.name, "alicia");
+        assert!(store.generation().await.unwrap() > before);
+        assert!(woken.has_changed().unwrap());
+        assert_eq!(known_as().await, ("alicia".into(), "alicia@local".into()));
+
+        // Refusals change nothing and wake nobody.
+        net.create_user("bob", LocalProfile::default())
+            .await
+            .unwrap();
+        let carol = store
+            .upsert_provider_user(UserProfile {
+                identity: ProviderIdentity::new("https://idp.example", "sub-1"),
+                name: "carol".into(),
+                display_name: None,
+                email: None,
+                profile_pic_url: None,
+            })
+            .await
+            .unwrap();
+        let before = store.generation().await.unwrap();
+        woken.mark_unchanged();
+        assert!(matches!(
+            net.rename_user(alice, "bob").await,
+            Err(CoreError::Plugin(PluginError::Conflict(_)))
+        ));
+        assert!(matches!(
+            net.rename_user(carol.id, "caroline").await,
+            Err(CoreError::Plugin(PluginError::Invalid(_)))
+        ));
+        assert!(matches!(
+            net.rename_user(UserId(99), "nobody").await,
+            Err(CoreError::Plugin(PluginError::NotFound(_)))
+        ));
+        assert_eq!(store.generation().await.unwrap(), before);
+        assert!(!woken.has_changed().unwrap());
+        assert_eq!(known_as().await.0, "alicia");
+
+        // A user from before names were limited is called what a user
+        // "dave" would be known by: that name waits until they give it up.
+        let old = store.create_user("dave@local").await.unwrap();
+        for refused in [
+            net.create_user("dave", LocalProfile::default()).await,
+            net.rename_user(alice, "dave").await,
+        ] {
+            assert!(matches!(
+                refused,
+                Err(CoreError::Plugin(PluginError::Conflict(_)))
+            ));
+        }
+        // They may take it themselves.
+        let renamed = net.rename_user(old.id, "dave").await.unwrap();
+        assert_eq!(renamed.name, "dave");
+    }
+}
+
+#[tokio::test]
+async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
+    for store in both_stores() {
+        let alice = store.create_user("alice").await.unwrap().id;
+        let bob = store.create_user("bob").await.unwrap().id;
+        let key = |user, prefix: &str| rustscale_plugin_api::NewAuthKey {
+            prefix: prefix.into(),
+            secret_hash: [0; 32],
+            user: Some(user),
+            created_by: Actor::Admin,
+            reusable: true,
+            ephemeral: false,
+            tags: BTreeSet::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            expires_at: None,
+            preapproved: false,
+            description: String::new(),
+        };
+        store.create_auth_key(key(alice, "a1")).await.unwrap();
+        store.create_auth_key(key(alice, "a2")).await.unwrap();
+        let bobs = store.create_auth_key(key(bob, "b1")).await.unwrap();
+        // A key alice made for bob's nodes: it carries her right to its
+        // tags, so it goes when she does.
+        let by_alice = rustscale_plugin_api::NewAuthKey {
+            created_by: Actor::User(alice),
+            ..key(bob, "b2")
+        };
+        store.create_auth_key(by_alice).await.unwrap();
+        let net = Setup::on(Arc::clone(&store))
+            // A tagged node: it still belongs to the user who registered it.
+            .key(
+                "good",
+                Grant {
+                    tags: ["tag:server".to_owned()].into(),
+                    tags_by: Actor::Admin,
+                    ..Grant::user(alice)
+                },
+            )
+            .build();
+        let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let mut woken = net.subscribe();
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+
+        // While the user has a node, nothing of theirs is removed.
+        let refused = net.delete_user(alice).await.unwrap_err();
+        assert!(
+            matches!(&refused, CoreError::Plugin(PluginError::Conflict(why)) if why.contains("1 node")),
+            "{refused}"
+        );
+        assert_eq!(store.list_auth_keys().await.unwrap().len(), 4);
+        assert!(store.get_user(alice).await.unwrap().is_some());
+        assert_eq!(store.generation().await.unwrap(), before);
+        assert!(!woken.has_changed().unwrap());
+
+        assert!(net.delete_node(node.id).await.unwrap());
+        woken.mark_unchanged();
+        let before = store.generation().await.unwrap();
+        assert!(net.delete_user(alice).await.unwrap());
+        assert!(store.get_user(alice).await.unwrap().is_none());
+        // Their keys went with them, the one they made for bob
+        // included; nobody else's did.
+        assert_eq!(store.list_auth_keys().await.unwrap(), vec![bobs]);
+        assert!(store.generation().await.unwrap() > before);
+        assert!(woken.has_changed().unwrap());
+        assert!(
+            !net.snapshot()
+                .await
+                .unwrap()
+                .users
+                .iter()
+                .any(|u| u.id == alice)
+        );
+
+        // Deleting a user who is gone changes nothing.
+        let before = store.generation().await.unwrap();
+        assert!(!net.delete_user(alice).await.unwrap());
+        assert_eq!(store.generation().await.unwrap(), before);
+    }
+}
+
+/// A role decides who is in the policy's role autogroups, so changing
+/// one is a change every node has to hear about.
+#[tokio::test]
+async fn changing_a_role_moves_the_generation_and_wakes_map_streams() {
+    let store = Arc::new(MemoryStore::new());
+    let net = Setup::on(store.clone()).build();
+    let alice = net
+        .create_user("alice", LocalProfile::default())
+        .await
+        .unwrap();
+    assert_eq!(alice.role, Role::Member);
+    let before = store.generation().await.unwrap();
+    let mut rx = net.subscribe();
+
+    net.set_user_role(alice.id, Role::Admin).await.unwrap();
+    assert_eq!(
+        store.get_user(alice.id).await.unwrap().unwrap().role,
+        Role::Admin
+    );
+    assert!(store.generation().await.unwrap() > before);
+    assert!(rx.has_changed().unwrap());
+    rx.borrow_and_update();
+
+    // A user who does not exist changes nothing and wakes nobody.
+    let before = store.generation().await.unwrap();
+    assert!(net.set_user_role(UserId(42), Role::Admin).await.is_err());
+    assert_eq!(store.generation().await.unwrap(), before);
+    assert!(!rx.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn only_an_owner_changes_who_is_one_and_nobody_changes_themselves() {
+    let store = Arc::new(MemoryStore::new());
+    let net = Setup::on(store.clone()).build();
+    let user = async |name, role| {
+        let user = net.create_user(name, LocalProfile::default()).await;
+        let id = user.unwrap().id;
+        net.set_user_role(id, role).await.unwrap();
+        id
+    };
+    let olga = user("olga", Role::Owner).await;
+    let adam = user("adam", Role::Admin).await;
+    let bob = user("bob", Role::Member).await;
+    let set = async |by, user, role| net.set_user_role_by(by, user, role).await;
+
+    let client = Actor::OAuthClient(rustscale_types::OAuthClientId(1));
+    for by in [Actor::User(adam), client] {
+        set(by, bob, Role::Auditor).await.unwrap();
+        for (user, role) in [(bob, Role::Owner), (olga, Role::Member)] {
+            let refused = set(by, user, role).await;
+            assert!(matches!(refused, Err(CoreError::NotAnOwner)), "{by:?}");
+        }
+    }
+    for own in [olga, adam] {
+        let refused = set(Actor::User(own), own, Role::Member).await;
+        assert!(matches!(refused, Err(CoreError::OwnRole)));
+    }
+    let missing = set(Actor::User(adam), UserId(99), Role::Admin).await;
+    assert!(matches!(
+        missing,
+        Err(CoreError::Plugin(PluginError::NotFound(_)))
+    ));
+
+    // It is who is an Owner now that counts, not who was when the
+    // request came in.
+    set(Actor::User(olga), adam, Role::Owner).await.unwrap();
+    set(Actor::User(adam), olga, Role::Admin).await.unwrap();
+    let refused = set(Actor::User(olga), adam, Role::Member).await;
+    assert!(matches!(refused, Err(CoreError::NotAnOwner)));
+    let adam = store.get_user(adam).await.unwrap().unwrap();
+    assert_eq!(adam.role, Role::Owner);
+}
+
+/// Where the identity provider decides roles, each login sets the role
+/// in the transaction that admits the node; where it does not, a login
+/// leaves the role an administrator set.
+#[tokio::test]
+async fn a_login_sets_the_role_the_provider_gives_and_otherwise_keeps_it() {
+    for store in both_stores() {
+        let net = Setup::on(Arc::clone(&store)).build();
+        let role = async || store.list_users().await.unwrap()[0].role;
+        let log_in = async |node_key: u8, role: Option<Role>| {
+            let id = pending(net.register(input(1, node_key, None)).await.unwrap());
+            let identity = Identity {
+                role,
+                ..identity("sub-1", "alice")
+            };
+            let (_, user) = net
+                .complete_registration(&id, Approval::Login(identity))
+                .await
+                .unwrap();
+            user
+        };
+
+        // A first login without a word on the role: a member.
+        assert_eq!(log_in(1, None).await.role, Role::Member);
+        // The provider's word is stored, and the answer to the client
+        // already carries it.
+        assert_eq!(log_in(2, Some(Role::Admin)).await.role, Role::Admin);
+        assert_eq!(role().await, Role::Admin);
+        // No word: what is stored stays, as it does for a role set by hand.
+        assert_eq!(log_in(3, None).await.role, Role::Admin);
+        let user = store.list_users().await.unwrap()[0].id;
+        net.set_user_role(user, Role::Auditor).await.unwrap();
+        assert_eq!(log_in(4, None).await.role, Role::Auditor);
+        // The provider's word replaces a role set by hand, and takes a
+        // role away by saying member.
+        assert_eq!(log_in(5, Some(Role::Member)).await.role, Role::Member);
+        assert_eq!(role().await, Role::Member);
+        assert_eq!(store.list_users().await.unwrap().len(), 1);
+    }
+}

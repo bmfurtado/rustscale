@@ -1,6 +1,6 @@
 //! The relay as the server serves it: over a real socket, through the
 //! HTTP upgrade, for the nodes of the tailnet. What official clients
-//! make of it is checked in `tests/official_clients.rs`.
+//! make of it is checked in `tests/official_clients/`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
