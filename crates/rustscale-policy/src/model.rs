@@ -1805,6 +1805,24 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_names_only_groups_the_policy_defines() {
+        for ends in [
+            r#""src": ["group:gone"], "dst": ["*"]"#,
+            r#""src": ["*"], "dst": ["group:gone"]"#,
+        ] {
+            let policy = format!(r#"{{"grants": [{{{ends}, "ip": ["*"]}}]}}"#);
+            let refused = Policy::parse(&policy).unwrap_err().to_string();
+            assert!(refused.contains("group:gone"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_policy_may_name_its_json_schema() {
+        let named = r#"{"$schema": "https://example.com/policy.json", "acls": []}"#;
+        assert!(Policy::parse(named).is_ok());
+    }
+
+    #[test]
     fn the_older_field_names_of_acls_and_tests_are_taken() {
         assert_eq!(
             Policy::parse(
