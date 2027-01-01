@@ -14,6 +14,7 @@ import { Badges, Connection } from "./machines";
 import { Link, navigate } from "./router";
 import { useLoaded, useServer } from "./server";
 import { parseTags } from "./tags";
+import { Time } from "./time";
 
 type Asking =
   | "rename"
@@ -118,6 +119,9 @@ function Machine({ device, reload }: MachineProps) {
             {device.keyExpiryDisabled ? "Disabled" : <Time at={device.expires} />}
             {keyExpired(device) && " (expired: someone has to log in on the machine again)"}
           </Fact>
+          <Fact name="Last seen">
+            {device.connectedToControl ? "Now" : device.lastSeen ? <Time at={device.lastSeen} /> : "Never"}
+          </Fact>
           <Fact name="Added">
             <Time at={device.created} />
           </Fact>
@@ -193,10 +197,6 @@ function Fact({ name, children }: { name: string; children: ReactNode }) {
       <dd>{children}</dd>
     </>
   );
-}
-
-function Time({ at }: { at: string }) {
-  return <time dateTime={at}>{new Date(at).toLocaleString()}</time>;
 }
 
 interface AskProps {

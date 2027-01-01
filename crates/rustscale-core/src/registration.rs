@@ -415,6 +415,7 @@ impl Tailnet {
                         .await?;
                     keeps_email(before.as_ref(), &identity)?;
                     let user = state.upsert_provider_user(identity.profile).await?;
+                    state.mark_seen(&[], &[user.id], ctx.now()).await?;
                     // The provider's word on the role, where it has one,
                     // replaces what was stored: in the same transaction,
                     // so the node is never admitted under the old role.

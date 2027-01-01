@@ -60,6 +60,7 @@ impl NewNode {
             approved_routes: self.approved_routes,
             cap_version: None,
             approved: self.approved,
+            last_seen: None,
         }
     }
 }
@@ -290,6 +291,18 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     async fn list_nodes(&self) -> PluginResult<Vec<Node>>;
     /// Returns whether a node was deleted.
     async fn delete_node(&self, id: NodeId) -> PluginResult<bool>;
+
+    /// Write down, all together, that these nodes were connected and
+    /// these users were here at `at` ([`Node::last_seen`] and
+    /// [`User::last_seen`]). One last seen later keeps its time, so calls
+    /// may arrive in any order, and one that does not exist is passed
+    /// over.
+    async fn mark_seen(
+        &self,
+        nodes: &[NodeId],
+        users: &[UserId],
+        at: SystemTime,
+    ) -> PluginResult<()>;
 
     /// Fails with [`crate::PluginError::Conflict`] if the prefix is
     /// taken, with [`crate::PluginError::Invalid`] for a key with

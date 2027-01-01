@@ -155,6 +155,23 @@ tests = [
 ]
 
 [[feature]]
+id = "protocol.last-seen"
+area = "protocol"
+source = "tailscale-client"
+description = "When a peer that is offline was last connected (`offline, last seen ...` in `tailscale status`), kept across restarts of the server"
+status = "implemented"
+tests = [
+    "rustscale-server::clients_show_when_a_peer_was_last_seen",
+    "rustscale-server::an_open_stream_is_sent_only_what_changed",
+    "rustscale-server::a_patch_sets_fields_and_cannot_clear_them",
+    "rustscale-core::a_node_that_disconnects_is_last_seen_then",
+    "rustscale-core::connected_nodes_are_noted_as_seen_while_they_are",
+    "rustscale-core::a_connected_node_with_an_expired_key_has_no_last_seen_time",
+    "rustscale-core::users_are_seen_with_their_own_nodes_only",
+    "rustscale-store-sqlite::nodes_and_users_are_marked_seen",
+]
+
+[[feature]]
 id = "protocol.ephemeral"
 area = "protocol"
 source = "headscale"
@@ -1365,7 +1382,7 @@ tests = [
 id = "api.users"
 area = "api-v2"
 source = "tailscale-api"
-description = "List and read users and give them roles (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`); without `lastSeen`, and without a `status` unless it is known to be `active`; a role given lasts until the next login where `[oidc] role_groups` is set; approving, suspending, restoring and deleting users are not served"
+description = "List and read users and give them roles (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`), with when each was last seen and whether that makes them `active` or `idle`; `created` is left out for users from before the store kept it; a role given lasts until the next login where `[oidc] role_groups` is set; approving, suspending, restoring and deleting users are not served"
 status = "partial"
 tests = [
     "rustscale-server::users_are_listed_and_read",
@@ -1378,7 +1395,7 @@ tests = [
 id = "api.devices.list"
 area = "api-v2"
 source = "tailscale-api"
-description = "List and read devices (`GET /api/v2/tailnet/{tailnet}/devices`, `GET /api/v2/device/{id}`); `lastSeen` is not reported"
+description = "List and read devices (`GET /api/v2/tailnet/{tailnet}/devices`, `GET /api/v2/device/{id}`)"
 status = "partial"
 tests = [
     "rustscale-server::devices_are_listed_tagged_and_deleted",

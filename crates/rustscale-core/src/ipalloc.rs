@@ -173,6 +173,7 @@ mod tests {
             tags_given: false,
             approved: true,
             cap_version: None,
+            last_seen: None,
         }
     }
 

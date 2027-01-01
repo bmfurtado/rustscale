@@ -393,6 +393,7 @@ async fn tailnet_from(
         .remove_inactive_ephemeral_nodes()
         .await
         .context("reading the stored nodes")?;
+    note_connected_nodes(tailnet.clone());
     if let Some((interval, timeout)) = config.node.routes.ha.enabled() {
         tracing::info!(?interval, ?timeout, "probing routers that share a subnet");
         probe_routers(tailnet.clone(), &config.server_url, interval, timeout);
@@ -483,6 +484,22 @@ fn dns_plugins(
         "dns.certificates is enabled, but this build of rustscale leaves certificates out \
          (the `certificates` feature)"
     )
+}
+
+/// How often it is written down which nodes are connected: after a crash,
+/// those that do not come back are shown as last seen up to this much too
+/// early.
+const NOTE_CONNECTED_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+fn note_connected_nodes(tailnet: Tailnet) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(NOTE_CONNECTED_INTERVAL).await;
+            if let Err(e) = tailnet.note_connected_nodes().await {
+                tracing::warn!(error = %e, "noting which nodes are connected");
+            }
+        }
+    });
 }
 
 /// Every `interval`, for as long as the process runs, ask the routers
@@ -2092,6 +2109,17 @@ mod tests {
         assert_eq!(nodes[0]["user"], "alice@local");
         assert_eq!(nodes[0]["ipv4"], "100.64.0.1");
         assert_eq!(nodes[0]["online"], false);
+        assert!(nodes[0].get("last_seen").is_none());
+
+        // One that is connected has no time it was last seen, one that
+        // left has.
+        let online = state.tailnet.connect(rustscale_types::NodeId(1));
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0]["online"], true);
+        assert!(nodes[0].get("last_seen").is_none());
+        drop(online);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert!(nodes[0]["last_seen"].is_string());
 
         let (status, _) = call(&app, "DELETE", "/v1/nodes/1", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);

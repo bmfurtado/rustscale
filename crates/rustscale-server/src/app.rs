@@ -357,10 +357,22 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
     // that take their time must not take it from the provider.
     let cleanup = async {
         stopped(shutdown_rx.clone()).await;
-        let closing = tokio::time::timeout(CHALLENGE_CLEANUP, tailnet.close_challenges());
-        if closing.await.is_err() {
-            tracing::warn!("some certificate challenge records were left in the DNS zone");
-        }
+        // The streams still open end with the process. It writes to the
+        // store under the deadline every operation has.
+        let noting = async {
+            if let Err(e) = tailnet.note_connected_nodes().await {
+                tracing::warn!(error = %e, "noting which nodes were connected");
+            }
+        };
+        let closing = async {
+            let closing = tokio::time::timeout(CHALLENGE_CLEANUP, tailnet.close_challenges());
+            if closing.await.is_err() {
+                tracing::warn!("some certificate challenge records were left in the DNS zone");
+            }
+        };
+        // No longer than that either.
+        let noting = tokio::time::timeout(CHALLENGE_CLEANUP, noting);
+        let _ = tokio::join!(closing, noting);
     };
     let (result, ()) = tokio::join!(serving, cleanup);
     result?;

@@ -68,6 +68,7 @@ impl Tailnet {
                 return Ok((tx, None, None));
             }
             let mut user = tx.upsert_provider_user(identity.profile).await?;
+            tx.mark_seen(&[], &[user.id], ctx.now()).await?;
             if user.role != role {
                 tx.set_user_role(user.id, role).await?;
                 tracing::info!(user = user.id.0, from = %user.role, to = %role,
@@ -139,6 +140,7 @@ impl Tailnet {
                     expires_at,
                 })
                 .await?;
+            tx.mark_seen(&[], &[user.id], ctx.now()).await?;
             Ok(Some((tx, session, user)))
         })
         .await?;
@@ -185,6 +187,7 @@ impl Tailnet {
             };
             if by == SessionUse::Person && unused_for(&session, now) >= TOUCH_INTERVAL {
                 store.touch_web_session(session.id, now).await?;
+                store.mark_seen(&[], &[user.id], now).await?;
                 session.last_seen = now;
             }
             Ok(Some((session, user)))

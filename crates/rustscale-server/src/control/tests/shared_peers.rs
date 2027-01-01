@@ -61,7 +61,15 @@ async fn a_change_to_one_node_rewrites_only_that_peer() {
     let online = tailnet.connect(NodeId(3));
     assert_eq!(peer(&server.whole_map(1).await, 3).online, Some(true));
     drop(online);
-    assert_eq!(peer(&server.whole_map(1).await, 3).online, Some(false));
+    let left = [server.whole_map(1).await, server.whole_map(2).await];
+    assert_eq!(peer(&left[0], 3).online, Some(false));
+    assert!(Arc::ptr_eq(peer(&left[0], 3), peer(&left[1], 3)));
+    // Gone again, it was last seen later. That is all there is to tell
+    // from before, and it is told.
+    drop(tailnet.connect(NodeId(3)));
+    let again = server.whole_map(1).await;
+    assert!(peer(&again, 3).last_seen > peer(&left[0], 3).last_seen);
+    assert!(peer(&left[0], 3).last_seen.is_some());
 }
 
 #[tokio::test]
