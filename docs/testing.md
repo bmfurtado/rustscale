@@ -93,6 +93,15 @@ Headscale does not have, and `0.0.0.0/0` as a destination, which
 Tailscale refuses and Headscale does not. Routes offered to peers, SSH
 rules and the policy's own tests are not compared there.
 
+What a policy means is also specified, in Lean, in `spec/policy`: start
+at `PolicySpec/Meaning.lean`, whose `allows` says which packets a device
+lets in. `PolicySpec/Properties.lean` proves what holds for every policy.
+`crates/rustscale-policy/tests/spec.rs` holds the specification against
+the filters Tailscale sent in the captures, and the engine's filters for
+random policies against the specification. Both look for a packet that is
+treated differently, so they say nothing of how a filter is written. See
+[decision 0044](decisions/0044-policy-specification.md).
+
 The network map a client holds (`tailscale debug netmap`) is everything
 its control server told it: itself, its peers, the packet filter, DNS
 settings, relays and user profiles.
