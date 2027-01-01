@@ -58,9 +58,9 @@ rustscale is stricter than Headscale:
 - **The base domain cannot be given to a nameserver while MagicDNS is
   on.** Clients answer for it themselves.
 - **A split domain needs at least one nameserver.** To clients a domain
-  with none means "answer this one yourself", which is how zones would
-  be announced (below), so the config does not get to say it by
-  accident.
+  with none means "answer this one yourself", which is how a
+  device in a zone is told of the base domain (note 0039), so the config
+  does not get to say it by accident.
 
 - **A record's name is not given to a node.** Clients answer a name
   that a record and a node share with the addresses of both, and users
@@ -140,20 +140,8 @@ own service.
   fallback and split. Tailscale does not offer NextDNS for split DNS;
   here it works the same in all three places, as in Headscale.
 
-## Room for zones
+## Zones
 
-rustscale is meant to diverge from Tailscale here: zones, subdomains of
-the base domain that devices and services are placed in (#33). Nothing
-of that is built, but two choices were made with it in mind. Every name
-is computed in `rustscale_core::dns`, and the front ends ask the netmap
-for a node's full name instead of joining labels themselves. And the
-given name is unique across the tailnet, which remains valid whether
-zones later require uniqueness per zone or overall.
-
-Official clients appear able to support zones unmodified: they answer
-for a peer by its full name whatever it is, and although a client takes
-over only the suffix of its own name, the server can name further
-suffixes for it to answer in `DNSConfig.Routes`. The core already builds
-the DNS settings per node (`DnsConfig::for_node`), with the routes as a
-map zones can add to. #33 has the details and
-the open questions; it needs its own decision note before code.
+Devices can also be placed in zones, subdomains of the base domain. Note
+0039 has the rules; where this note says that a name is unique among all
+nodes, it is unique within a zone.

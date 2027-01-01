@@ -42,6 +42,7 @@ impl NewNode {
             user: self.user,
             hostname: self.hostname,
             given_name: self.given_name,
+            zone: None,
             name_chosen: false,
             tags_given: false,
             machine_key: self.machine_key,
@@ -267,8 +268,9 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     /// user's console sessions go with them.
     async fn delete_user(&self, id: UserId) -> PluginResult<bool>;
 
-    /// Fails with [`crate::PluginError::Conflict`] if another node has
-    /// the given name or one of the addresses, with
+    /// Fails with [`crate::PluginError::Conflict`] if another node of the
+    /// same zone (or, for a node in none, another in none) has the given
+    /// name, if any other has one of the addresses, with
     /// [`crate::PluginError::NotFound`] if its user does not exist, and
     /// with [`crate::PluginError::Invalid`] for a node with neither a
     /// user nor tags. The node stored is [`NewNode::into_node`]. A

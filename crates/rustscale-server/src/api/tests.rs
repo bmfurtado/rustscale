@@ -1772,6 +1772,33 @@ async fn a_device_is_renamed_and_its_name_reset() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// The name a device in a DNS zone is listed with can be sent back.
+#[tokio::test]
+async fn a_device_in_a_dns_zone_is_renamed_by_its_full_name() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["auth_keys", "devices:core"], &["tag:ci"]).await;
+    let token = Some(token.as_str());
+    let request = Some(key_request(&["tag:ci"]));
+    let (_, key) = call(&app, token, "POST", "/api/v2/tailnet/-/keys", request).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    state.tailnet.create_zone("lisbon").await.unwrap();
+    let placed = state.tailnet.set_node_zone(NodeId(1), Some("lisbon")).await;
+    assert!(placed.unwrap().is_some());
+
+    let device = async || call(&app, token, "GET", "/api/v2/device/1", None).await.1;
+    let domain = format!("lisbon.{}", state.tailnet.config().base_domain);
+    let listed = device().await["name"].clone();
+    assert_eq!(listed, format!("device-1.{domain}"));
+    let nas = json!(format!("nas.{domain}"));
+    for (sent, now) in [(listed.clone(), &listed), (nas.clone(), &nas)] {
+        let body = Some(json!({"name": sent}));
+        let (status, answer) = call(&app, token, "POST", "/api/v2/device/1/name", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(device().await["name"], *now);
+    }
+}
+
 /// A device's key is expired at once, and its expiry switched off and on
 /// again, each time as the device then says it.
 #[tokio::test]

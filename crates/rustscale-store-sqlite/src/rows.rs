@@ -93,6 +93,9 @@ pub(crate) fn node_columns(node: &Node) -> PluginResult<Columns> {
         ("user_id", node.user.map(|user| user.0 as i64).into()),
         ("hostname", node.hostname.clone().into()),
         ("given_name", node.given_name.clone().into()),
+        // No zone is the empty text, which no zone is called: a unique
+        // index takes every NULL for a different value.
+        ("zone", node.zone.clone().unwrap_or_default().into()),
         ("name_chosen", node.name_chosen.into()),
         ("tags_given", node.tags_given.into()),
         ("machine_key", blob(node.machine_key.as_bytes())),
@@ -132,6 +135,7 @@ fn node(row: &Record<'_>) -> PluginResult<Node> {
         user: get_optional_id(row, "user_id")?.map(UserId),
         hostname: get(row, "hostname")?,
         given_name: get(row, "given_name")?,
+        zone: Some(get::<String>(row, "zone")?).filter(|zone| !zone.is_empty()),
         name_chosen: get(row, "name_chosen")?,
         tags_given: get(row, "tags_given")?,
         machine_key: MachineKey::from_bytes(get_bytes(row, "machine_key")?),

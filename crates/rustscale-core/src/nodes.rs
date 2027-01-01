@@ -282,8 +282,10 @@ impl Tailnet {
                 && hostname != current.hostname
             {
                 let taken = tx.list_nodes().await?;
+                let zone = current.zone.as_deref();
+                let reserved = self.reserved_names(&*tx, zone).await?;
                 current.given_name =
-                    dns::given_name_for(&hostname, Some(&current), &taken, &self.reserved_names());
+                    dns::given_name_for(&hostname, zone, Some(&current), &taken, &reserved);
                 current.hostname = hostname;
                 tracing::info!(node = node.0, name = %current.given_name, "node renamed");
             }
@@ -335,46 +337,39 @@ impl Tailnet {
     ///
     /// A chosen name is taken exactly or refused: with
     /// [`PluginError::Invalid`] if it is not a name the DNS can carry,
-    /// with [`PluginError::Conflict`] if another node or an extra DNS
-    /// record has it. It then stays when the device changes its
-    /// hostname, until an administrator hands the name back to the
-    /// device.
+    /// with [`PluginError::Conflict`] if another node of its zone, an
+    /// extra DNS record or a DNS zone has it. It then stays when the
+    /// device changes its hostname, until an administrator hands the
+    /// name back to the device.
     pub async fn rename_node(&self, id: NodeId, name: Option<&str>) -> CoreResult<Option<Node>> {
-        if let Some(name) = name {
-            dns::check_given_name(name, &self.inner.config.base_domain)
-                .map_err(PluginError::Invalid)?;
-        }
         let renamed = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             let Some(mut node) = tx.get_node(id).await? else {
                 return Ok(None);
             };
             let before = (node.given_name.clone(), node.name_chosen);
-            let reserved = self.reserved_names();
+            let zone = node.zone.as_deref();
+            if let Some(name) = name {
+                let domain = dns::zone_domain(zone, &self.inner.config.base_domain);
+                dns::check_given_name(name, &domain).map_err(PluginError::Invalid)?;
+            }
+            let reserved = self.reserved_names(&*tx, zone).await?;
             let mut others = tx.list_nodes().await?;
             others.retain(|n| n.id != id);
             match name {
                 Some(name) => {
                     // A node sharing a record's name would be sent part
                     // of what was meant for the record.
-                    if name != node.given_name && reserved.iter().any(|r| r == name) {
-                        return Err(PluginError::Conflict(format!(
-                            "{name:?} is the name of an extra DNS record"
-                        ))
-                        .into());
-                    }
-                    if others.iter().any(|n| n.given_name == name) {
-                        return Err(PluginError::Conflict(format!(
-                            "another node is named {name:?}"
-                        ))
-                        .into());
+                    if name != node.given_name {
+                        refuse_taken_name(name, zone, &others, &reserved)?;
                     }
                     name.clone_into(&mut node.given_name);
                     node.name_chosen = true;
                 }
                 None if node.name_chosen => {
                     node.name_chosen = false;
-                    node.given_name = dns::given_name_for(&node.hostname, None, &others, &reserved);
+                    node.given_name =
+                        dns::given_name_for(&node.hostname, zone, None, &others, &reserved);
                 }
                 None => {}
             }
@@ -546,6 +541,28 @@ impl Tailnet {
 pub fn is_tag(tag: &str) -> bool {
     tag.strip_prefix("tag:")
         .is_some_and(|name| !name.is_empty())
+}
+
+/// Refuse `name` for a node in `zone` that one of `others` or something
+/// `reserved` has there.
+pub(crate) fn refuse_taken_name(
+    name: &str,
+    zone: Option<&str>,
+    others: &[Node],
+    reserved: &[String],
+) -> PluginResult<()> {
+    if reserved.iter().any(|r| r == name) {
+        return Err(PluginError::Conflict(format!(
+            "{name:?} is the name of an extra DNS record or a DNS zone"
+        )));
+    }
+    let within = |n: &Node| n.zone.as_deref() == zone;
+    if others.iter().any(|n| within(n) && n.given_name == name) {
+        return Err(PluginError::Conflict(format!(
+            "another node is named {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 /// Fails with [`PluginError::Invalid`] if one of `tags` does not have the

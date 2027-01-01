@@ -1,7 +1,7 @@
 //! The tailnet as of one moment, read once and shared by every netmap
 //! built from it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rustscale_plugin_api::{AllowAll, Ctx, PluginResult, TailnetPolicy, TailnetView};
@@ -27,6 +27,8 @@ pub(crate) struct Snapshot {
     pub(crate) login_names: BTreeMap<UserId, String>,
     /// The DNS settings in force.
     pub(crate) dns: DnsSettings,
+    /// The DNS zones there are.
+    pub(crate) zones: BTreeSet<String>,
     /// What the policy engine last answered for this tailnet; see
     /// [`Tailnet::policy_for`].
     policy: tokio::sync::Mutex<Option<PolicyAnswer>>,
@@ -106,6 +108,7 @@ impl Tailnet {
         // A device that waits for approval is not part of the tailnet.
         let (nodes, waiting) = nodes.into_iter().partition(|node| node.approved);
         let users = tx.list_users().await?;
+        let settings = tx.tailnet_settings().await?;
         let snapshot = Arc::new(Snapshot {
             generation: tx.generation().await?,
             nodes,
@@ -115,11 +118,8 @@ impl Tailnet {
                 .map(|user| (user.id, user.login_name(&users).into_owned()))
                 .collect(),
             users,
-            dns: DnsSettings::in_force(
-                &config.dns,
-                &tx.tailnet_settings().await?.dns,
-                &config.base_domain,
-            ),
+            dns: DnsSettings::in_force(&config.dns, &settings.dns, &config.base_domain),
+            zones: settings.zones,
             policy: tokio::sync::Mutex::new(None),
         });
         drop(tx);

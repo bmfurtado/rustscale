@@ -103,7 +103,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         addresses: (node.ipv4.map(|a| a.to_string()).into_iter())
             .chain(node.ipv6.map(|a| a.to_string()))
             .collect(),
-        name: format!("{}.{}", node.given_name, state.tailnet.config().base_domain),
+        name: rustscale_core::dns::fqdn(&node, &state.tailnet.config().base_domain),
         id: node.id.0.to_string(),
         node_id: node.id.0.to_string(),
         authorized: node.approved,
@@ -194,7 +194,7 @@ pub(super) async fn delete(
 
 #[derive(Debug, Deserialize)]
 pub(super) struct SetName {
-    /// Alone or with the base domain. Without one, or with an empty one,
+    /// Alone or with the domain it is in. Without one, or with an empty one,
     /// the device's name follows its hostname again.
     #[serde(default)]
     name: Option<String>,
@@ -210,12 +210,15 @@ pub(super) async fn set_name(
 ) -> ApiResult<()> {
     allow(&caller, Action::WriteDevices)?;
     let id = device_id(&id)?;
+    let node = state.tailnet.plugins().store.get_node(id).await?;
+    let node = node.ok_or_else(|| ApiError::not_found("device"))?;
     let base_domain = &state.tailnet.config().base_domain;
-    // Asked before the base domain is taken off: a full name with
-    // nothing in front of the domain is a mistake, not a reset.
+    let domain = rustscale_core::dns::zone_domain(node.zone.as_deref(), base_domain);
+    // Asked before the domain is taken off: a full name with nothing in
+    // front of the domain is a mistake, not a reset.
     let name = request.name.as_deref().filter(|name| !name.is_empty());
     let name = name.map(|name| {
-        name.strip_suffix(base_domain.as_str())
+        name.strip_suffix(domain.as_str())
             .and_then(|name| name.strip_suffix('.'))
             .unwrap_or(name)
     });

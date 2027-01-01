@@ -2338,6 +2338,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_zones_are_managed_and_nodes_placed_in_them() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        let store = &state.tailnet.plugins().store;
+        let user = store.create_user("alice").await.unwrap();
+        let (key, _) = crate::create_test_key(
+            &**store,
+            Some(user.id),
+            rustscale_types::Actor::Admin,
+            rustscale_auth_preauth::KeyOptions::default(),
+        )
+        .await
+        .unwrap();
+        let input = rustscale_core::RegisterInput {
+            machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
+            node_key: rustscale_types::NodeKey::from_bytes([1; 32]),
+            hostname: "nas".into(),
+            hostinfo: None,
+            auth_key: Some(key),
+            expiry: None,
+            followup: None,
+        };
+        state.tailnet.register(input).await.unwrap();
+
+        let (status, zone) = call(&app, "POST", "/v1/zones", Some(json!({"name": "lisbon"}))).await;
+        assert_eq!(status, StatusCode::OK, "{zone}");
+        let domain = format!("lisbon.{}", state.tailnet.config().base_domain);
+        let listed = |nodes: u64| json!({"name": "lisbon", "domain": domain, "nodes": nodes});
+        assert_eq!(zone, listed(0));
+        for (body, expected) in [
+            (json!({"name": "Lis bon"}), StatusCode::BAD_REQUEST),
+            (json!({"name": "nas"}), StatusCode::CONFLICT),
+        ] {
+            let (status, answer) = call(&app, "POST", "/v1/zones", Some(body)).await;
+            assert_eq!(status, expected, "{answer}");
+        }
+
+        let place = async |body| call(&app, "PUT", "/v1/nodes/1/zone", Some(body)).await;
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0].get("zone"), None);
+        let (status, node) = place(json!({"zone": "lisbon"})).await;
+        assert_eq!(status, StatusCode::OK, "{node}");
+        assert_eq!(
+            (&node["name"], &node["zone"]),
+            (&json!("nas"), &json!("lisbon"))
+        );
+        let (_, zones) = call(&app, "GET", "/v1/zones", None).await;
+        assert_eq!(zones, json!([listed(1)]));
+        let (status, _) = place(json!({"zone": "porto"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Only an explicit null takes a node out of its zone.
+        let (status, _) = place(json!({})).await;
+        assert!(status.is_client_error(), "{status}");
+
+        let (status, _) = call(&app, "DELETE", "/v1/zones/lisbon", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, node) = place(json!({"zone": null})).await;
+        assert_eq!((status, node.get("zone")), (StatusCode::OK, None));
+        let (status, _) = call(&app, "DELETE", "/v1/zones/lisbon", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "DELETE", "/v1/zones/lisbon", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn admin_nodes_rename_and_tag() {
         let state = state().await;
         let app = admin_router(state.clone());

@@ -655,8 +655,10 @@ impl Tailnet {
         let taken = store.list_nodes().await?;
         let node = match existing {
             Some(mut node) => {
+                let zone = node.zone.as_deref();
+                let reserved = self.reserved_names(store, zone).await?;
                 node.given_name =
-                    dns::given_name_for(&hostname, Some(&node), &taken, &self.reserved_names());
+                    dns::given_name_for(&hostname, zone, Some(&node), &taken, &reserved);
                 // Routes were approved for the node as it was: under
                 // another user or other tags it starts with none.
                 if node.user != grant.user || node.tags != grant.tags {
@@ -690,8 +692,9 @@ impl Tailnet {
                         given_name: dns::given_name_for(
                             &hostname,
                             None,
+                            None,
                             &taken,
-                            &self.reserved_names(),
+                            &self.reserved_names(store, None).await?,
                         ),
                         hostname,
                         machine_key,

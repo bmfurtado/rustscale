@@ -112,8 +112,12 @@ pub struct RenameUser {
 pub struct Node {
     pub id: u64,
     pub hostname: String,
-    /// The node's name in MagicDNS, under the base domain.
+    /// The node's name in MagicDNS, under its zone or, in none, under the
+    /// base domain.
     pub name: String,
+    /// The DNS zone the node is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
     /// Whether an administrator chose the name. If not, it is made from
     /// the hostname and follows it.
     #[serde(default)]
@@ -217,6 +221,44 @@ pub struct ApproveRoutes {
 pub struct RenameNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_name: Option<String>,
+}
+
+/// The DNS zone a node is to be in, for `/v1/nodes/{id}/zone`. `null`
+/// takes it out of its zone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceNode {
+    // Without this, a request that leaves the field out would be one to
+    // take the node out of its zone.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub zone: Option<String>,
+}
+
+impl Node {
+    /// The node's name under the base domain, with its zone.
+    pub fn short_name(&self) -> String {
+        match &self.zone {
+            Some(zone) => format!("{}.{zone}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// A DNS zone: a subdomain of the base domain that nodes are placed in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Zone {
+    pub name: String,
+    /// The domain its nodes are named under.
+    pub domain: String,
+    /// How many nodes are in it.
+    pub nodes: usize,
+}
+
+/// The DNS zone to create.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateZone {
+    pub name: String,
 }
 
 /// The tags a node is to carry from now on, in place of those it has.
@@ -465,6 +507,9 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/backfillips", post(backfill_ips))
         .route("/v1/nodes/{id}/rename", post(rename_node))
         .route("/v1/nodes/{id}/tags", post(tag_node))
+        .route("/v1/nodes/{id}/zone", put(place_node))
+        .route("/v1/zones", get(list_zones).post(create_zone))
+        .route("/v1/zones/{name}", delete(delete_zone))
         .route("/v1/nodes/{id}", delete(delete_node))
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
@@ -1069,8 +1114,8 @@ async fn list_ssh_checks(State(state): State<AppState>) -> ApiResult<Vec<SshChec
                 .login_name(&check.user)
                 .await
                 .map_err(core_error)?,
-            source: check.source.given_name,
-            destination: check.destination.given_name,
+            source: check.source.short_name(),
+            destination: check.destination.short_name(),
             ssh_user: check.ssh_user,
             local_user: check.local_user,
         });
@@ -1210,6 +1255,7 @@ fn node_view(
         expired,
         key_expiry: n.key_expiry.map(format_time),
         name: n.given_name,
+        zone: n.zone,
         name_chosen: n.name_chosen,
         hostname: n.hostname,
         approved: n.approved,
@@ -1295,6 +1341,67 @@ async fn rename_node(
         .rename_node(NodeId(id), req.new_name.as_deref())
         .await;
     changed_node(&state, id, result).await
+}
+
+/// Place a node in a DNS zone, or take it out of the one it is in.
+async fn place_node(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<u64>,
+    Json(req): Json<PlaceNode>,
+) -> ApiResult<Node> {
+    let result = state
+        .tailnet
+        .set_node_zone(NodeId(id), req.zone.as_deref())
+        .await;
+    changed_node(&state, id, result).await
+}
+
+async fn list_zones(State(state): State<AppState>) -> ApiResult<Vec<Zone>> {
+    let zones = state.tailnet.zones().await.map_err(core_error)?;
+    let nodes = state.tailnet.plugins().store.list_nodes().await?;
+    let base_domain = &state.tailnet.config().base_domain;
+    let zones = zones.into_iter().map(|name| Zone {
+        domain: format!("{name}.{base_domain}"),
+        nodes: nodes
+            .iter()
+            .filter(|n| n.zone.as_ref() == Some(&name))
+            .count(),
+        name,
+    });
+    Ok(Json(zones.collect()))
+}
+
+/// Create a DNS zone. Creating one there already is changes nothing.
+async fn create_zone(
+    State(state): State<AppState>,
+    Json(req): Json<CreateZone>,
+) -> ApiResult<Zone> {
+    state
+        .tailnet
+        .create_zone(&req.name)
+        .await
+        .map_err(core_error)?;
+    let Json(zones) = list_zones(State(state)).await?;
+    let zone = zones.into_iter().find(|zone| zone.name == req.name);
+    zone.map(Json).ok_or_else(|| {
+        ApiError(
+            StatusCode::CONFLICT,
+            format!("the DNS zone {:?} was deleted again", req.name),
+        )
+    })
+}
+
+async fn delete_zone(
+    State(state): State<AppState>,
+    UrlPath(name): UrlPath<String>,
+) -> Result<StatusCode, ApiError> {
+    match state.tailnet.delete_zone(&name).await.map_err(core_error)? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no DNS zone {name:?}"),
+        )),
+    }
 }
 
 /// Replace a node's tags.

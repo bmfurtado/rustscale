@@ -1163,6 +1163,23 @@ pub async fn given_names_are_unique(store: Arc<dyn Store>) {
         "a refused update changes nothing"
     );
 
+    // A name is unique within its zone: another zone may have it too.
+    second.zone = Some("lisbon".into());
+    store.update_node(second.clone()).await.unwrap();
+    assert_eq!(
+        store.get_node(second.id).await.unwrap().as_ref(),
+        Some(&second)
+    );
+    let mut moved = third.clone();
+    moved.given_name = second.given_name.clone();
+    moved.zone = Some("lisbon".into());
+    assert!(matches!(
+        store.update_node(moved.clone()).await,
+        Err(PluginError::Conflict(_))
+    ));
+    moved.zone = Some("porto".into());
+    store.update_node(moved).await.unwrap();
+
     // Keeping its own name is not a clash, and a deleted node's name is free.
     first.endpoints = vec!["192.0.2.1:1".parse().unwrap()];
     store.update_node(first.clone()).await.unwrap();
@@ -1996,6 +2013,7 @@ pub async fn tailnet_settings_are_kept(store: Arc<dyn Store>) {
             ),
             search_domains: Some(Vec::new()),
         },
+        zones: ["lisbon".to_owned(), "porto".to_owned()].into(),
     };
     store.set_tailnet_settings(&waiting).await.unwrap();
     assert_eq!(store.tailnet_settings().await.unwrap(), waiting);

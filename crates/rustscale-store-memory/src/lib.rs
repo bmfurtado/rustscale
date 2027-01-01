@@ -278,7 +278,10 @@ impl<A: Access> StoreOps for Memory<A> {
     async fn create_node(&self, new: NewNode) -> PluginResult<Node> {
         let mut s = self.lock().await;
         check_owner("node", new.user, &new.tags, &s.users)?;
-        if s.nodes.values().any(|n| n.given_name == new.given_name) {
+        if s.nodes
+            .values()
+            .any(|n| n.zone.is_none() && n.given_name == new.given_name)
+        {
             return Err(name_taken(&new.given_name));
         }
         if s.nodes
@@ -298,7 +301,8 @@ impl<A: Access> StoreOps for Memory<A> {
         if s.nodes.contains_key(&node.id) {
             check_owner("node", node.user, &node.tags, &s.users)?;
         }
-        let taken = |n: &Node| n.id != node.id && n.given_name == node.given_name;
+        let taken =
+            |n: &Node| n.id != node.id && n.zone == node.zone && n.given_name == node.given_name;
         if s.nodes.contains_key(&node.id) && s.nodes.values().any(taken) {
             return Err(name_taken(&node.given_name));
         }
