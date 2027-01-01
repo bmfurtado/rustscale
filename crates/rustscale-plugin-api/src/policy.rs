@@ -33,7 +33,7 @@ pub enum TagGiver<'a> {
     User(UserId),
     /// Someone who holds these tags and is nobody else, such as an
     /// OAuth client of the API: they may give the tags they hold and
-    /// the tags the policy lets one of those own.
+    /// the tags the policy lets one of those, or any tag, own.
     Holding(&'a BTreeSet<String>),
 }
 

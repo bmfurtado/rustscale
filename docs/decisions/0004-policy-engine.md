@@ -85,6 +85,15 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   refuses a repeated key. A stored policy with one keeps
   loading with the meaning it had, and a warning: the last one counts,
   or for a route in two spellings the one that sorts last as text.
+- **An owner that can never match is refused.** In `tagOwners` and
+  `autoApprovers` a policy names users, groups, tags,
+  `autogroup:member`, `autogroup:tagged` and the autogroups of roles, as
+  Tailscale's documentation has it. Anything else, such as
+  `autogroup:admins`, `autogroup:self` or `user:*@example.com`, is an
+  error that names it: nobody would own the tag or get the route
+  approved, and nothing would say why. This holds for a stored policy
+  too: nobody runs a server yet whose policy would stop loading
+  (maintainer, 2027-01-01).
 - **Node attributes go to the client as written, except those that
   cannot work here.** (Accepted by the maintainer, 2026-12-30.) An
   attribute in `nodeAttrs` is a name the client interprets, such as
@@ -289,7 +298,7 @@ keeps the user as the one who tagged it and its key does not expire.
   that asks for any other tag gets the tags it asked for in place of the
   key's, when the key may give every one of them, and is refused
   otherwise. A key with tags may give those tags and the tags whose
-  owners name one of them, one step and no further; what its user owns
+  owners name one of them or `autogroup:tagged`, one step and no further; what its user owns
   does not count. A key without tags may give the tags its user owns; one that
   another user made gives only the tags that user owns too.
   Tags a user's key gives this way are the user's choice, as at a

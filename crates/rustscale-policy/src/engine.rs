@@ -769,7 +769,16 @@ mod tests {
         assert_eq!(seen_by_web("alice@local", &users), [1]);
         let users = [User::local(UserId(1), "bob"), posing];
         assert!(seen_by_web("alice@local", &users).is_empty());
-        assert!(seen_by_web("user:*@local@", &users).is_empty());
+        // Everyone in the domain is no owner, and in a group nobody.
+        let engine = AclPolicyEngine::new();
+        let owner = r#"{"tagOwners": {"tag:web": ["user:*@local@"]}}"#;
+        assert!(engine.set_policy(&ctx(), Some(owner)).is_err());
+        let member = r#"{"groups": {"group:g": ["user:*@local@"]}, "tagOwners": {"tag:web": []},
+            "acls": [{"action": "accept", "src": ["group:g"], "dst": ["tag:web:*"]}]}"#;
+        engine.set_policy(&ctx(), Some(member)).unwrap();
+        let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
+        let (users, nodes): (&[User], &[Node]) = (&users, &nodes);
+        assert!(peers(&engine, TailnetView { users, nodes }, 3).is_empty());
 
         // From before names were limited: a user called what alice is
         // known by. Alone, the policy that names them still does. With

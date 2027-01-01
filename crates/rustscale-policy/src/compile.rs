@@ -20,7 +20,7 @@ use rustscale_types::{
 };
 
 use crate::ipset::{IpSet, net_string};
-use crate::model::{Acl, Alias, AutoGroup, Grant, Owner, Policy, role_autogroup};
+use crate::model::{Acl, Alias, AutoGroup, Grant, Owner, Policy};
 
 /// A user as the policy sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,19 +231,23 @@ impl Policy {
 
     /// Whether someone who holds the tags `held`, and is nobody else,
     /// may give a device `tags`: each has to be one they hold or one
-    /// whose `tagOwners` entry lists a tag they hold, and each has to
-    /// be defined. That is how Tailscale judges an OAuth client.
+    /// whose `tagOwners` entry lists a tag they hold or
+    /// `autogroup:tagged`, which is any tag, and each has to be defined. That is how Tailscale judges an OAuth client.
     pub fn check_tags_held(
         &self,
         held: &BTreeSet<String>,
         tags: &BTreeSet<String>,
     ) -> Result<(), TagsRefused> {
+        // A tag the policy no longer defines makes its holder nobody.
+        let tagged = held.iter().any(|tag| self.tag_owners.contains_key(tag));
         let gives = |tag: &String| {
             self.tag_owners.get(tag).is_some_and(|owners| {
                 held.contains(tag)
-                    || owners
-                        .iter()
-                        .any(|owner| matches!(owner, Owner::Tag(by) if held.contains(by)))
+                    || owners.iter().any(|owner| match owner {
+                        Owner::Tag(by) => held.contains(by),
+                        Owner::AutoGroup(AutoGroup::Tagged) => tagged,
+                        _ => false,
+                    })
             })
         };
         let refused: Vec<String> = tags.iter().filter(|tag| !gives(tag)).cloned().collect();
@@ -259,7 +263,8 @@ impl Policy {
     /// A tag listed as an owner stands for the devices carrying it, not
     /// for the people who own it: owning `tag:ci` does not give a user
     /// the tags `tag:ci` owns. That is how Tailscale reads it, and
-    /// Headscale after it.
+    /// Headscale after it. `autogroup:tagged` stands for every tag, so
+    /// it gives a user nothing either.
     fn owns_tag(&self, users: &[PolicyUser], user: &PolicyUser, tag: &str) -> bool {
         let tailnet = Tailnet { users, nodes: &[] };
         let is_user = |name: &str| self.user_id(tailnet, name) == Some(user.id);
@@ -276,11 +281,9 @@ impl Policy {
                     .flatten()
                     .any(|member| is_user(member)),
                 Owner::Tag(_) => false,
-                Owner::AutoGroup(group) => {
-                    group == "autogroup:member"
-                        || role_autogroup(group)
-                            .is_some_and(|group| in_role_group(group, user.role))
-                }
+                Owner::AutoGroup(AutoGroup::Member) => true,
+                Owner::AutoGroup(AutoGroup::Role(group)) => in_role_group(*group, user.role),
+                Owner::AutoGroup(_) => false,
             })
     }
 
@@ -332,18 +335,18 @@ impl Policy {
             Owner::User(name) => is_user(name),
             Owner::Group(group) => self.groups.get(group).into_iter().flatten().any(is_user),
             Owner::Tag(tag) => node.tags.contains(tag),
-            Owner::AutoGroup(group) => match group.as_str() {
-                "autogroup:member" => !node.is_tagged(),
-                "autogroup:tagged" => node.is_tagged(),
-                // The groups by role: the devices of the users who are
-                // in that group today.
-                group => role_autogroup(group).is_some_and(|group| {
-                    let user = |id| tailnet.users.iter().find(|user| user.id == id);
-                    node.owner()
-                        .and_then(user)
-                        .is_some_and(|user| in_role_group(group, user.role))
-                }),
-            },
+            Owner::AutoGroup(AutoGroup::Member) => !node.is_tagged(),
+            Owner::AutoGroup(AutoGroup::Tagged) => node.is_tagged(),
+            // The groups by role: the devices of the users who are in
+            // that group today.
+            Owner::AutoGroup(AutoGroup::Role(group)) => {
+                let user = |id| tailnet.users.iter().find(|user| user.id == id);
+                node.owner()
+                    .and_then(user)
+                    .is_some_and(|user| in_role_group(*group, user.role))
+            }
+            // Refused when the policy is read.
+            Owner::AutoGroup(_) => false,
         }
     }
 
@@ -2455,13 +2458,19 @@ mod tests {
                 .collect()
         };
         assert!(gives(&[]).is_empty());
-        assert_eq!(gives(&["tag:ops"]), ["mixed", "ops", "via-ops"]);
+        // `autogroup:tagged` owns `tag:devices`, and is whoever holds any
+        // tag that the policy defines.
+        assert!(gives(&["tag:undefined"]).is_empty());
+        assert_eq!(gives(&["tag:ops"]), ["devices", "mixed", "ops", "via-ops"]);
         // Owning is not passed on: what `tag:via-ops` would own is not
         // given by a holder of `tag:ops`.
-        assert_eq!(gives(&["tag:via-ops"]), ["via-ops"]);
-        assert_eq!(gives(&["tag:alice", "tag:nobody"]), ["alice", "nobody"]);
-        // Not what every member owns, nor what tagged devices own.
-        assert_eq!(gives(&["tag:it"]), ["it"]);
+        assert_eq!(gives(&["tag:via-ops"]), ["devices", "via-ops"]);
+        assert_eq!(
+            gives(&["tag:alice", "tag:nobody"]),
+            ["alice", "devices", "nobody"]
+        );
+        // Not what every member owns.
+        assert_eq!(gives(&["tag:it"]), ["devices", "it"]);
         // A tag the policy does not define is given by nobody, not even
         // by one who holds it.
         let undefined = tags(&["tag:undefined"]);
