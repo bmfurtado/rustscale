@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustscale_harness::{RustscaleProcess, free_port};
+use rustscale_plugin_api::StoreOps;
 
 /// No relays and nothing fetched: these tests run no clients.
 const NO_RELAYS: &str = "[derp]\nurls = []\n";
@@ -125,12 +126,13 @@ fn a_second_signal_stops_the_server_at_once() {
 }
 
 /// Run `rustscale serve` with a config of its own that listens on `port`
-/// and `socket`, and return what it said when it failed to start. It must
-/// not have touched its database.
-fn fails_to_start(port: u16, socket: &Path) -> String {
+/// and `socket`, and return what it said when it failed to start. Its
+/// database is `db`, or a new one, which it must not have made.
+fn fails_to_start(port: u16, socket: &Path, db: Option<&Path>) -> String {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    let (key, db) = (dir.path().join("noise.key"), dir.path().join("db.sqlite"));
+    let (key, new_db) = (dir.path().join("noise.key"), dir.path().join("db.sqlite"));
+    let db = db.unwrap_or(&new_db);
     let text = format!(
         "server_url = \"http://localhost\"\nlisten_addr = \"0.0.0.0:{port}\"\n\
          noise_private_key_path = {key:?}\nadmin_socket = {socket:?}\n{NO_RELAYS}\
@@ -158,7 +160,7 @@ fn fails_to_start(port: u16, socket: &Path) -> String {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(!status.success());
-    assert!(!db.exists() && !key.exists());
+    assert!(!new_db.exists() && !key.exists());
     let mut said = String::new();
     second.stderr.unwrap().read_to_string(&mut said).unwrap();
     said
@@ -170,16 +172,112 @@ fn a_second_server_leaves_the_running_one_alone() {
     server.create_user("alice").unwrap();
 
     // The same port, then another port with the same admin socket.
-    let said = fails_to_start(server.port(), server.admin_socket());
+    let said = fails_to_start(server.port(), server.admin_socket(), None);
     assert!(said.contains("binding 0.0.0.0"), "{said}");
     assert_eq!(server.users().unwrap().len(), 1);
-    let said = fails_to_start(free_port().unwrap(), server.admin_socket());
+    let said = fails_to_start(free_port().unwrap(), server.admin_socket(), None);
     assert!(said.contains("already running"), "{said}");
+    assert_eq!(server.users().unwrap().len(), 1);
+    // Nothing but the database in common, as from another container.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let said = fails_to_start(free_port().unwrap(), &socket, Some(&server.database()));
+    assert!(
+        said.contains("a server is running on the database"),
+        "{said}"
+    );
     assert_eq!(server.users().unwrap().len(), 1);
 
     // The socket a killed server left behind is no obstacle.
     server.restart().unwrap();
     assert_eq!(server.users().unwrap().len(), 1);
+}
+
+/// Run `policy <command> --offline` with `config`; `set` is given a file
+/// in `dir` that holds `text`. Gives what it printed, or how it failed.
+fn offline_policy(config: &Path, dir: &Path, command: &str, text: &str) -> Result<String, String> {
+    let mut cli = Command::new(bin());
+    cli.arg("--config").arg(config);
+    cli.args(["policy", command, "--offline"]);
+    if command == "set" {
+        let file = dir.join("policy.hujson");
+        std::fs::write(&file, text).unwrap();
+        cli.arg("--file").arg(&file);
+    }
+    let out = cli.output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    match out.status.success() {
+        true => Ok(text(&out.stdout)),
+        false => Err(text(&out.stderr)),
+    }
+}
+
+/// A version that refuses the stored policy does not start; the policy is
+/// then read and replaced in the database itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_that_keeps_the_server_from_starting_is_replaced_offline() {
+    const REFUSED: &str = r#"{"postures": {"posture:linux": ["node:os == 'linux'"]}}"#;
+    const MENDED: &str = r#"{"tagOwners": {"tag:web": ["alice@"]}, "acls": []}"#;
+    let mut server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    server.create_user("alice").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let policy = |server: &RustscaleProcess, command: &str, text: &str| {
+        offline_policy(server.config_file(), dir.path(), command, text)
+    };
+
+    // Not beside a running server, which would not notice, also when its
+    // admin socket is out of sight, as from another container.
+    let elsewhere = dir.path().join("elsewhere.toml");
+    let text = std::fs::read_to_string(server.config_file()).unwrap();
+    let socket = server.admin_socket().to_str().unwrap();
+    assert!(text.contains(socket));
+    std::fs::write(&elsewhere, text.replace(socket, "/nowhere/admin.sock")).unwrap();
+    for (config, command) in [
+        (server.config_file(), "get"),
+        (server.config_file(), "set"),
+        (&elsewhere, "get"),
+        (&elsewhere, "set"),
+    ] {
+        let refused = offline_policy(config, dir.path(), command, MENDED).unwrap_err();
+        assert!(
+            refused.contains("for a server that is stopped"),
+            "{refused}"
+        );
+    }
+    assert_eq!(server.policy().unwrap(), None);
+
+    server.ask_to_stop().unwrap();
+    let stopped = server.wait_stopped(Duration::from_secs(30)).unwrap();
+    assert!(stopped.success(), "{stopped}");
+    // As an earlier version would have left it.
+    let store = rustscale_store_sqlite::SqliteStore::open(&server.database()).unwrap();
+    store.set_policy(Some(REFUSED)).await.unwrap();
+    drop(store);
+    let said = server.restart().unwrap_err().to_string();
+    assert!(said.contains("\"postures\" is not supported"), "{said}");
+    assert!(said.contains("policy set --offline"), "{said}");
+
+    assert_eq!(policy(&server, "get", "").unwrap(), REFUSED);
+    // A policy the server would refuse too is not stored.
+    let refused = policy(&server, "set", r#"{"acls": ["#).unwrap_err();
+    assert!(refused.contains("the policy was not changed"), "{refused}");
+    assert_eq!(policy(&server, "get", "").unwrap(), REFUSED);
+
+    // A restored database comes without the file that is locked.
+    let lock = server.database().with_file_name("db.sqlite.lock");
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(policy(&server, "set", MENDED).unwrap(), "policy updated\n");
+    assert!(lock.exists());
+    server.restart().unwrap();
+    assert_eq!(server.policy().unwrap().as_deref(), Some(MENDED));
+    assert_eq!(server.users().unwrap().len(), 1);
+
+    // A wrong path is not taken for an empty database.
+    server.stop().unwrap();
+    std::fs::remove_file(server.database()).unwrap();
+    let refused = policy(&server, "get", "").unwrap_err();
+    assert!(refused.contains("there is no database at"), "{refused}");
+    assert!(!server.database().exists());
 }
 
 /// The harness tells a server that is up from one that is not.

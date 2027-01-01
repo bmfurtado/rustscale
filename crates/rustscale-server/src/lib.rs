@@ -16,6 +16,7 @@ mod control;
 pub mod derp;
 mod login;
 pub mod metrics;
+pub mod offline;
 pub mod tailcfg;
 pub mod tcp;
 mod web;
@@ -201,8 +202,8 @@ pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
     tailnet_from(config, None).await
 }
 
-async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow::Result<Tailnet> {
-    let store: Arc<dyn Store> = match &config.store {
+fn open_store(config: &StoreConfig) -> anyhow::Result<Arc<dyn Store>> {
+    Ok(match config {
         StoreConfig::Sqlite { path } => Arc::new(
             SqliteStore::open(path)
                 .with_context(|| format!("opening database {}", path.display()))?,
@@ -211,7 +212,49 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             tracing::warn!("using the in-memory store: all state is lost on restart");
             Arc::new(MemoryStore::new())
         }
+    })
+}
+
+fn policy_engine(config: &Config) -> Arc<AclPolicyEngine> {
+    let default = match config.policy.default {
+        config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
+        config::DefaultPolicy::DenyAll => rustscale_policy::DefaultPolicy::DenyAll,
     };
+    Arc::new(AclPolicyEngine::with_default(default))
+}
+
+fn core_config(config: &Config) -> anyhow::Result<CoreConfig> {
+    let certificates = &config.dns.certificates;
+    Ok(CoreConfig {
+        server_url: config.server_url.clone(),
+        ipv4_prefix: config.prefixes.v4,
+        ipv6_prefix: config.prefixes.v6,
+        ip_allocation: match config.prefixes.allocation {
+            config::Allocation::Sequential => rustscale_core::IpAllocation::Sequential,
+            config::Allocation::Random => rustscale_core::IpAllocation::Random,
+        },
+        base_domain: config.dns.base_domain.clone(),
+        node_expiry: config.node.expiry.0,
+        dns: config.dns.choices()?,
+        extra_records: config.dns.records()?,
+        client_log_upload: config.logtail.enabled,
+        taildrop: config.taildrop.enabled,
+        auto_update: config.auto_update.enabled,
+        operation_timeout: config.operation_timeout,
+        ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
+        certificates: certificates
+            .enabled
+            .then(|| rustscale_core::CertificateSettings {
+                zone: certificates.zone(&config.dns.base_domain).to_owned(),
+                propagation_timeout: certificates.propagation_timeout,
+            }),
+        web_session_lifetime: config.web.session_lifetime,
+        web_session_idle_timeout: config.web.session_idle_timeout,
+    })
+}
+
+async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow::Result<Tailnet> {
+    let store = open_store(&config.store)?;
     let store = match metrics {
         Some(metrics) => metrics.timed_store(store),
         None => store,
@@ -245,15 +288,10 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         }
     }
     login::check_providers(&config.server_url, &plugins.interactive)?;
-    let default = match config.policy.default {
-        config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
-        config::DefaultPolicy::DenyAll => rustscale_policy::DefaultPolicy::DenyAll,
-    };
-    let policy = Arc::new(AclPolicyEngine::with_default(default));
     // The key provider asks the policy about a key's tags before spending
     // the key; the core refuses the registration either way.
     plugins.auth.push(Arc::new(PreAuthKeys::new()));
-    plugins.policy = Some(policy);
+    plugins.policy = Some(policy_engine(config));
     // Fetched maps first, so a region written in the config replaces a
     // fetched one with the same id.
     #[cfg(feature = "derp-url")]
@@ -301,38 +339,13 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             );
         }
     }
-    let core = CoreConfig {
-        server_url: config.server_url.clone(),
-        ipv4_prefix: config.prefixes.v4,
-        ipv6_prefix: config.prefixes.v6,
-        ip_allocation: match config.prefixes.allocation {
-            config::Allocation::Sequential => rustscale_core::IpAllocation::Sequential,
-            config::Allocation::Random => rustscale_core::IpAllocation::Random,
-        },
-        base_domain: config.dns.base_domain.clone(),
-        node_expiry: config.node.expiry.0,
-        dns: config.dns.choices()?,
-        extra_records: config.dns.records()?,
-        client_log_upload: config.logtail.enabled,
-        taildrop: config.taildrop.enabled,
-        auto_update: config.auto_update.enabled,
-        operation_timeout: config.operation_timeout,
-        ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
-        certificates: certificates
-            .enabled
-            .then(|| rustscale_core::CertificateSettings {
-                zone: certificates.zone(&config.dns.base_domain).to_owned(),
-                propagation_timeout: certificates.propagation_timeout,
-            }),
-        web_session_lifetime: config.web.session_lifetime,
-        web_session_idle_timeout: config.web.session_idle_timeout,
-    };
+    let core = core_config(config)?;
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
     // starting; running without it would open the tailnet to everyone.
     tailnet.load_policy().await.context(
-        "loading the stored policy (replace it with `rustscale policy set` \
-         using a version of rustscale that accepts it)",
+        "loading the stored policy (read it with `rustscale policy get --offline` \
+         and replace it with `rustscale policy set --offline`)",
     )?;
     warn_of_names_that_fit_two_users(&tailnet.plugins().store.list_users().await?);
     // Like any other setting, records that cannot be read at start stop
