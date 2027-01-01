@@ -1,6 +1,8 @@
 //! Settings of the tailnet that an administrator changes while the
 //! server runs.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::DnsChoices;
@@ -18,4 +20,8 @@ pub struct TailnetSettings {
     /// The DNS settings chosen while the server runs. One the
     /// configuration file gives as well is kept here but not used.
     pub dns: DnsChoices,
+    /// The DNS zones devices can be placed in (`Node::zone`), each a DNS
+    /// label: the subdomain of the base domain its devices are named
+    /// under.
+    pub zones: BTreeSet<String>,
 }

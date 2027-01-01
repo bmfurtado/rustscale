@@ -126,6 +126,9 @@ async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<Permissive<RouteAppr
         ..input(1, 1, Some("good"))
     };
     let node = authorized(ready.register(router).await.unwrap()).id;
+    for zone in ["lisbon", "porto"] {
+        ready.create_zone(zone).await.unwrap();
+    }
     // A node that holds its user's login, to log out.
     let login = ready.inner.pending.insert(&input(4, 4, None)).unwrap();
     ready
@@ -276,6 +279,15 @@ const OPERATIONS: &[(&str, Operation)] = &[
     }),
     ("rename_node", |net, known| {
         Box::pin(async { net.rename_node(known.node, Some("router")).await.map(drop) })
+    }),
+    ("create_zone", |net, _| {
+        Box::pin(async { net.create_zone("faro").await.map(drop) })
+    }),
+    ("delete_zone", |net, _| {
+        Box::pin(async { net.delete_zone("lisbon").await.map(drop) })
+    }),
+    ("set_node_zone", |net, known| {
+        Box::pin(async { net.set_node_zone(known.node, Some("porto")).await.map(drop) })
     }),
     ("set_node_tags", |net, known| {
         Box::pin(async {

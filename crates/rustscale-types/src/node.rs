@@ -331,10 +331,16 @@ pub struct Node {
     /// Several nodes may share one.
     pub hostname: String,
     /// The DNS label this node is known by: its name in MagicDNS is
-    /// `<given_name>.<base domain>`. Unique among all nodes. Follows
-    /// `hostname`, with a numeric suffix when another node has the name,
-    /// unless `name_chosen` is set.
+    /// `<given_name>.<base domain>`, or `<given_name>.<zone>.<base
+    /// domain>` in a zone. Unique among the nodes of one zone, and among
+    /// those in none. Follows `hostname`, with a numeric suffix when
+    /// another node has the name, unless `name_chosen` is set.
     pub given_name: String,
+    /// The DNS zone an administrator placed the node in: one of
+    /// `TailnetSettings::zones`. A node in none is named directly under
+    /// the base domain.
+    #[serde(default)]
+    pub zone: Option<String>,
     /// Whether an administrator chose `given_name`. A chosen name stays
     /// when the device reports another hostname.
     #[serde(default)]
@@ -401,6 +407,15 @@ pub fn is_exit_route(route: &IpNet) -> bool {
 }
 
 impl Node {
+    /// The node's name under the base domain: `nas`, or `nas.lisbon` in
+    /// the zone `lisbon`. No two nodes share one.
+    pub fn short_name(&self) -> String {
+        match &self.zone {
+            Some(zone) => format!("{}.{zone}", self.given_name),
+            None => self.given_name.clone(),
+        }
+    }
+
     /// The routes the device offers to serve, as it last reported them
     /// in `Hostinfo.RoutableIPs`: subnets behind it, and the two exit
     /// routes if it offers to be an exit node. Sorted, without
