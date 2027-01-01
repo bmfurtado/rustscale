@@ -337,7 +337,7 @@ What one address (for IPv6, one /64) can hold at once:
 | --- | --- | --- | --- |
 | Connections of machines that are not in the tailnet | 500 | 5,000 | refused; devices of the tailnet still get in |
 | Devices waiting for someone to log them in | 200 | 10,000 | told to ask again after a minute; auth keys still work |
-| Connections to the built-in relay that have not proven their key | 200 | 2,000 | refused |
+| Connections to the built-in relay that have not proven their key | 200 | 2,000 | the oldest one gives way |
 | Sign-ins to the admin console | 100 | 1,000 | the oldest one gives way |
 
 Proxies and tunnels that only pass WebSocket upgrades, Cloudflare's among

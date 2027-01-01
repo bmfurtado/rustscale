@@ -134,8 +134,8 @@ pub(crate) async fn identify(
     next.run(request).await
 }
 
-/// How often the log says that a [`Limit`] is reached.
-const SAY_AGAIN: Duration = Duration::from_secs(60);
+/// How often the log says that a limit is reached.
+pub(crate) const SAY_AGAIN: Duration = Duration::from_secs(60);
 
 /// A limit on how many of something are held at once, in all and for
 /// clients at one address.

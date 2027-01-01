@@ -49,8 +49,11 @@ they would all be locked out by the first that misbehaves.
    gets `429` with `Retry-After`. Tailscale's clients know that answer to
    a registration: since 1.98 they tell the user that it is rate limited,
    and wait. An auth key needs no login page, so it works meanwhile.
-7. **Console sign-ins are not refused.** A new one takes the place of the
-   oldest from the same address, as it already did of the oldest of all.
+7. **Relay connections and console sign-ins are not refused.** A new one
+   takes the place of the oldest from the same address, or of the oldest
+   of all. The relay cannot know a device of the tailnet before its
+   handshake is over. That takes a moment, so a device that connects is
+   not the oldest, however many connections others hold open.
 8. **A control connection on which nothing is asked for 30 seconds after
    it opened is closed.**
 

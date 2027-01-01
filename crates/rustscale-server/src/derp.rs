@@ -21,8 +21,11 @@ use rustscale_derp_server::{
 };
 use rustscale_types::NodeKey;
 
+pub(crate) mod places;
+
+use self::places::Places;
 use crate::AppState;
-use crate::clients::{CameFrom, Limit};
+use crate::clients::CameFrom;
 use crate::config::{Config, DerpServer};
 
 /// Connections that may be proving their key to the relay at once, in all
@@ -30,8 +33,8 @@ use crate::config::{Config, DerpServer};
 const MAX_HANDSHAKES: usize = 2_000;
 const MAX_HANDSHAKES_PER_SOURCE: usize = 200;
 
-pub(crate) fn limit_handshakes() -> Arc<Limit> {
-    Limit::new(
+pub(crate) fn limit_handshakes() -> Arc<Places> {
+    Places::new(
         "connections to the relay that have not proven their key",
         MAX_HANDSHAKES,
         MAX_HANDSHAKES_PER_SOURCE,
@@ -85,21 +88,23 @@ async fn upgrade(
             .into_response();
     }
 
-    let handshaking = match state.relay_handshakes.take(source) {
-        Ok(slot) => slot,
-        Err(full) => return full.into_response(),
-    };
+    let place = state.relay_handshakes.take(source);
     let on_upgrade = hyper::upgrade::on(&mut req);
     let served = Arc::clone(&relay);
     tokio::spawn(async move {
-        let io = match on_upgrade.await {
+        let mut given_up = Box::pin(async move { place.lost().await });
+        let upgraded = tokio::select! {
+            upgraded = on_upgrade => upgraded,
+            () = &mut given_up => return,
+        };
+        let io = match upgraded {
             Ok(upgraded) => TokioIo::new(upgraded),
             Err(e) => {
                 tracing::debug!(error = %e, "DERP upgrade failed");
                 return;
             }
         };
-        let ended = served.serve(io, handshaking).await;
+        let ended = served.serve(io, given_up).await;
         tracing::debug!(reason = %ended, "DERP connection ended");
     });
 

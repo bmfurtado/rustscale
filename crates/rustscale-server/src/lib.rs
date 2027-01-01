@@ -77,7 +77,7 @@ pub struct AppState {
     strangers: Arc<clients::Limit>,
     /// Connections to the relay that have not proven their key.
     #[cfg(feature = "derp-server")]
-    relay_handshakes: Arc<clients::Limit>,
+    relay_handshakes: Arc<derp::places::Places>,
     /// The relay this server runs itself, if any.
     #[cfg(feature = "derp-server")]
     relay: Option<Arc<rustscale_derp_server::Relay>>,
