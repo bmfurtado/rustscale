@@ -729,48 +729,50 @@ fn a_marked_nameserver_is_asked_from_behind_an_exit_node() {
 }
 
 /// A nameserver for every name is asked from behind an exit node where it
-/// is marked and replaces the device's own. One that only stands in for
-/// them is not asked: clients do not look at its mark.
+/// is marked. It has to replace the device's own: clients do not look at
+/// the mark of one that only stands in for them, which the clients here
+/// cannot show, since they have a nameserver and never ask such a one.
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
-fn a_marked_global_nameserver_is_asked_from_behind_an_exit_node_if_it_replaces_the_devices_own() {
+fn a_marked_global_nameserver_is_asked_from_behind_an_exit_node() {
     require_docker!();
     // Older clients do not know the mark.
     if !tailscale_is_at_least(88) {
         eprintln!("skipped: this client is older than v1.88");
         return;
     }
-    for replaces in [true, false] {
-        let net = Network::create().unwrap();
-        let relay = start_relay!(&net).unwrap();
-        let global = Nameserver::start(&net, &[("db.corp.test", "10.1.1.1")]).unwrap();
-        let config = format!(
-            "[dns]\nbase_domain = \"ts.test\"\noverride_local_dns = {replaces}\n\
-             [dns.nameservers]\n\
-             global = [{{ address = \"{}\", use_with_exit_node = true }}]\n{}",
-            global.ip(),
-            relay.rustscale_config()
-        );
-        let server =
-            RustscaleProcess::start(Path::new(env!("CARGO_BIN_EXE_rustscale")), &config).unwrap();
-        server.create_user("alice").unwrap();
-        let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
-        let router = TailscaleNode::start(&net, "router").unwrap();
-        let client = TailscaleNode::start(&net, "client").unwrap();
-        server.join(&router, &key);
-        server.join(&client, &key);
-        // The exit node looks names up as its own machine does.
-        router.set(&["--accept-dns=false"]).unwrap();
-        use_as_exit_node(&server, &net, &router, &client);
-
+    let net = Network::create().unwrap();
+    let relay = start_relay!(&net).unwrap();
+    let global = Nameserver::start(&net, &[("db.corp.test", "10.1.1.1")]).unwrap();
+    let config = format!(
+        "[dns]\nbase_domain = \"ts.test\"\noverride_local_dns = true\n\
+         [dns.nameservers]\n\
+         global = [{{ address = \"{}\", use_with_exit_node = true }}]\n{}",
+        global.ip(),
+        relay.rustscale_config()
+    );
+    let server =
+        RustscaleProcess::start(Path::new(env!("CARGO_BIN_EXE_rustscale")), &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let router = TailscaleNode::start(&net, "router").unwrap();
+    let client = TailscaleNode::start(&net, "client").unwrap();
+    server.join(&router, &key);
+    server.join(&client, &key);
+    // The exit node looks names up as its own machine does.
+    router.set(&["--accept-dns=false"]).unwrap();
+    let asked = || {
         server.eventually(Duration::from_secs(30), || {
-            let found = client.resolve("db.corp.test").unwrap_or_default();
-            let asked = found == ["10.1.1.1"];
-            (asked == replaces)
-                .then_some(())
-                .ok_or(format!("replaces: {replaces}, found: {found:?}"))
+            match client.resolve("db.corp.test") {
+                Ok(found) if found == ["10.1.1.1"] => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
         });
-    }
+    };
+    asked();
+    use_as_exit_node(&server, &net, &router, &client);
+
+    asked();
 }
 
 #[test]
