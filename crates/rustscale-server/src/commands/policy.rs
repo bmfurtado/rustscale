@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::admin;
 use anyhow::Context;
 use clap::Subcommand;
 use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId};
 use rustscale_policy::AclPolicyEngine;
-use rustscale_server::admin;
 
 use super::{Output, client};
 

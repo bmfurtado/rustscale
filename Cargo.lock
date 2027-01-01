@@ -2882,6 +2882,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustscale-example"
+version = "0.0.1"
+dependencies = [
+ "rustscale-harness",
+ "rustscale-plugin-api",
+ "rustscale-server",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "rustscale-harness"
 version = "0.0.1"
 dependencies = [

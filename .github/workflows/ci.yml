@@ -87,7 +87,7 @@ jobs:
       # The Kubernetes operator's test runs in the job below, with a
       # cluster and a machine to itself.
       - name: Official clients against reference Headscale and against rustscale
-        run: cargo test -p rustscale-harness -p rustscale-server -- --ignored --test-threads=2 --skip tailscales_kubernetes_operator
+        run: cargo test -p rustscale-harness -p rustscale-server -p rustscale-example -- --ignored --test-threads=2 --skip tailscales_kubernetes_operator
 
   kubernetes:
     name: kubernetes operator (tailscale ${{ matrix.tailscale }})

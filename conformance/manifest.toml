@@ -1655,3 +1655,17 @@ area = "posture"
 source = "rustscale"
 description = "Device posture conditions in policy"
 status = "planned"
+
+[[feature]]
+id = "ext.own-plugins"
+area = "plugins"
+source = "rustscale"
+description = "Plugins from outside rustscale, compiled into a build of one's own: logins, credentials for devices, relays and DNS providers (docs/plugins.md)"
+status = "implemented"
+tests = [
+    "rustscale-example::official_clients_get_the_relays_of_a_plugin",
+    "rustscale-example::a_build_with_a_plugin_names_it_and_checks_its_settings",
+    "rustscale-server::what_a_plugin_adds_reaches_the_server_once_it_is_configured",
+    "rustscale-server::a_plugin_can_write_the_dns_records_of_certificates",
+    "rustscale-server::plugins_that_cannot_be_told_apart_or_are_missing_stop_the_start",
+]

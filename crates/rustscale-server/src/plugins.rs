@@ -1,0 +1,326 @@
+//! Plugins from outside rustscale that a build was given: which of them
+//! the configuration file switches on, and what they add to the server.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use anyhow::Context;
+use rustscale_plugin_api::{
+    AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, Plugin,
+};
+
+use crate::config::Config;
+use crate::login::{check_providers, is_provider_name};
+
+/// What the plugins of the configuration file add to the server.
+#[derive(Debug, Default)]
+pub(crate) struct Extensions {
+    pub login: Vec<Arc<dyn InteractiveAuth>>,
+    pub registration: Vec<Arc<dyn AuthProvider>>,
+    pub relays: Vec<Arc<dyn DerpSource>>,
+    pub dns: Option<Arc<dyn DnsProvider>>,
+}
+
+impl Extensions {
+    /// Build the plugins that `config` has a section for, in the order
+    /// the program lists them. `available` are the ones in this build.
+    pub(crate) fn build(config: &Config, available: &[Arc<dyn Plugin>]) -> anyhow::Result<Self> {
+        let mut names = BTreeSet::new();
+        for plugin in available {
+            let name = plugin.name();
+            anyhow::ensure!(
+                is_provider_name(name),
+                "a plugin in this build is called {name:?}; a name has only lower-case \
+                 letters, digits and `-`"
+            );
+            anyhow::ensure!(
+                names.insert(name),
+                "two plugins in this build are called {name:?}"
+            );
+        }
+        if let Some(missing) = config.plugins.keys().find(|k| !names.contains(k.as_str())) {
+            let has = match names.is_empty() {
+                true => "no plugins".to_owned(),
+                false => Vec::from_iter(names).join(", "),
+            };
+            anyhow::bail!(
+                "the configuration has [plugins.{missing}], but this build of rustscale has \
+                 no plugin of that name (it has {has}); see docs/plugins.md"
+            );
+        }
+
+        let mut all = Self::default();
+        let mut dns_from = None;
+        for plugin in available {
+            let name = plugin.name();
+            let Some(settings) = config.plugins.get(name) else {
+                continue;
+            };
+            let added = plugin
+                .build(settings)
+                .with_context(|| format!("[plugins.{name}]"))?;
+            for extension in added {
+                match extension {
+                    Extension::Login(provider) => all.login.push(provider),
+                    Extension::Registration(provider) => all.registration.push(provider),
+                    Extension::Relays(source) => all.relays.push(source),
+                    Extension::Dns(provider) => {
+                        if let Some(other) = dns_from.replace(name) {
+                            anyhow::bail!(
+                                "[plugins.{other}] and [plugins.{name}] both write DNS records, \
+                                 and a server has one DNS provider"
+                            );
+                        }
+                        all.dns = Some(provider);
+                    }
+                    other => anyhow::bail!(
+                        "[plugins.{name}] adds something this version of rustscale does not \
+                         know: {other:?}"
+                    ),
+                }
+            }
+        }
+        if let Some(name) = dns_from {
+            anyhow::ensure!(
+                config.dns.certificates.provider.is_none(),
+                "[plugins.{name}] writes DNS records, and so does \
+                 [dns.certificates.provider]; leave one of them out"
+            );
+            if !config.dns.certificates.enabled {
+                tracing::warn!(
+                    "[plugins.{name}] writes DNS records for certificates, but \
+                     dns.certificates is not enabled"
+                );
+            }
+        }
+        check_providers(&config.server_url, &all.login)?;
+        for provider in &all.login {
+            let name = provider.name();
+            anyhow::ensure!(
+                config
+                    .login_providers()
+                    .all(|oidc| oidc.login_name() != name),
+                "a plugin's login provider is called {name:?}, as is one of the \
+                 configuration's own"
+            );
+        }
+        Ok(all)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustscale_noise::ControlKey;
+    use rustscale_plugin_api::types::{MachineKey, NodeKey, ProviderIdentity};
+    use rustscale_plugin_api::{
+        AuthDecision, Ctx, LoginAnswer, LoginOutcome, LoginRequest, LoginStart, PluginResult,
+        RegistrationRequest, Settings, StateCtx, StaticDerpSource, TxtRecord, async_trait,
+    };
+
+    use super::*;
+    use crate::{AppState, check_config};
+
+    /// Adds `adds` and takes any settings.
+    #[derive(Debug)]
+    struct Fake {
+        name: &'static str,
+        adds: Vec<Extension>,
+    }
+
+    impl Plugin for Fake {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn version(&self) -> &'static str {
+            "1"
+        }
+        fn build(&self, _: &Settings) -> PluginResult<Vec<Extension>> {
+            Ok(self.adds.clone())
+        }
+    }
+
+    fn fake(name: &'static str, adds: Vec<Extension>) -> Arc<dyn Plugin> {
+        Arc::new(Fake { name, adds })
+    }
+
+    /// Every kind of provider, which does nothing but refuse by name.
+    #[derive(Debug)]
+    struct Provider(&'static str);
+
+    #[async_trait]
+    impl InteractiveAuth for Provider {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn vouches_for(&self, _: &ProviderIdentity) -> bool {
+            false
+        }
+        async fn begin(&self, _: &Ctx, _: &LoginRequest) -> PluginResult<LoginStart> {
+            unreachable!("no test logs in")
+        }
+        async fn finish(&self, _: &Ctx, _: LoginAnswer) -> PluginResult<LoginOutcome> {
+            unreachable!("no test logs in")
+        }
+    }
+
+    #[async_trait]
+    impl AuthProvider for Provider {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        async fn authenticate(
+            &self,
+            _: &StateCtx<'_>,
+            request: &RegistrationRequest,
+        ) -> PluginResult<AuthDecision> {
+            let key = request.auth_key.as_deref().unwrap_or("nothing");
+            Ok(AuthDecision::Denied {
+                reason: format!("{} was shown {key}", self.0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl DnsProvider for Provider {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        async fn add_txt(&self, _: &Ctx, _: &TxtRecord) -> PluginResult<()> {
+            unreachable!("no test writes records")
+        }
+        async fn remove_txt(&self, _: &Ctx, _: &TxtRecord) -> PluginResult<()> {
+            unreachable!("no test writes records")
+        }
+    }
+
+    fn login(name: &'static str) -> Extension {
+        Extension::Login(Arc::new(Provider(name)))
+    }
+
+    fn dns() -> Extension {
+        Extension::Dns(Arc::new(Provider("dns")))
+    }
+
+    fn config(extra: &str) -> Config {
+        let text = format!(
+            "server_url = \"https://rs.example.com\"\n{extra}\n[store]\nbackend = \"memory\"\n\
+             [derp]\nurls = []\n"
+        );
+        Config::from_toml(&text).unwrap()
+    }
+
+    const CERTIFICATES: &str = "[dns]\nbase_domain = \"ts.example.com\"\n\
+        [dns.certificates]\nenabled = true\nresolvers = [\"192.0.2.1\"]\n";
+
+    async fn start(config: &Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<AppState> {
+        let dir = tempfile::tempdir()?;
+        let key = ControlKey::load_or_create(&dir.path().join("noise.key"))?;
+        AppState::build(config, Arc::new(key), plugins).await
+    }
+
+    #[tokio::test]
+    async fn what_a_plugin_adds_reaches_the_server_once_it_is_configured() {
+        let relay = serde_json::from_value(serde_json::json!({"regions": [{
+            "id": 900, "code": "home", "name": "Home",
+            "nodes": [{"name": "900a", "host_name": "derp.example.com", "derp_port": 443}],
+        }]}))
+        .unwrap();
+        let plugins = [fake(
+            "all",
+            vec![
+                login("acme"),
+                Extension::Registration(Arc::new(Provider("badge"))),
+                Extension::Relays(Arc::new(StaticDerpSource(relay))),
+            ],
+        )];
+
+        let off = start(&config(""), &plugins).await.unwrap().tailnet;
+        assert!(off.plugins().interactive.is_empty());
+        assert!(off.derp_map().await.unwrap().regions.is_empty());
+
+        let on = start(&config("[plugins.all]"), &plugins)
+            .await
+            .unwrap()
+            .tailnet;
+        assert_eq!(on.plugins().interactive[0].name(), "acme");
+        assert_eq!(on.derp_map().await.unwrap().regions[0].id, 900);
+        let reason = async |key: &str| {
+            let request = RegistrationRequest {
+                machine_key: MachineKey::from_bytes([1; 32]),
+                node_key: NodeKey::from_bytes([2; 32]),
+                hostname: "laptop".into(),
+                auth_key: Some(key.into()),
+            };
+            match on.authenticate(&request).await.unwrap() {
+                AuthDecision::Denied { reason } => reason,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(reason("badge-1").await, "badge was shown badge-1");
+        // rustscale's own keys never reach a plugin.
+        let own = format!("rskey-auth-{}-{}", "a".repeat(12), "b".repeat(64));
+        assert_eq!(reason(&own).await, "invalid auth key");
+    }
+
+    #[cfg(feature = "certificates")]
+    #[tokio::test]
+    async fn a_plugin_can_write_the_dns_records_of_certificates() {
+        let plugins = [fake("dns", vec![dns()]), fake("other", vec![dns()])];
+        let on = config(&format!("{CERTIFICATES}[plugins.dns]"));
+        check_config(&on, &plugins).unwrap();
+        let tailnet = start(&on, &plugins).await.unwrap().tailnet;
+        assert_eq!(tailnet.plugins().dns.as_ref().unwrap().name(), "dns");
+        assert!(tailnet.plugins().dns_propagation.is_some());
+
+        let own = "[dns.certificates.provider]\nname = \"rfc2136\"\nserver = \"192.0.2.1\"\n\
+                   key_name = \"k\"\nkey_path = \"/none\"\n";
+        for (extra, why) in [
+            ("[plugins.dns]\n[plugins.other]".to_owned(), "both write"),
+            (format!("{own}[plugins.dns]"), "leave one of them out"),
+        ] {
+            let error = check_config(&config(&format!("{CERTIFICATES}{extra}")), &plugins);
+            let error = format!("{:#}", error.unwrap_err());
+            assert!(error.contains(why), "{error}");
+        }
+        // Another plugin does not make up for the missing provider.
+        let without = config(&format!("{CERTIFICATES}[plugins.login]"));
+        let error = check_config(&without, &[fake("login", vec![login("acme")])]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("without a [dns.certificates.provider]"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plugins_that_cannot_be_told_apart_or_are_missing_stop_the_start() {
+        let oidc = "[oidc]\nissuer = \"https://idp.example.com\"\nclient_id = \"c\"\n\
+                    client_secret = \"s\"\n";
+        let a = "[plugins.a]";
+        for (extra, plugins, why) in [
+            (a, vec![], "it has no plugins"),
+            (a, vec![fake("b", vec![])], "it has b"),
+            (
+                "",
+                vec![fake("a", vec![]), fake("a", vec![])],
+                "two plugins",
+            ),
+            ("", vec![fake("Not a name", vec![])], "lower-case"),
+            (
+                a,
+                vec![fake("a", vec![login("x"), login("x")])],
+                "two login providers",
+            ),
+            (
+                &format!("{oidc}{a}"),
+                vec![fake("a", vec![login("oidc")])],
+                "as is one of the configuration's own",
+            ),
+        ] {
+            let config = config(extra);
+            let error = format!("{:#}", check_config(&config, &plugins).unwrap_err());
+            assert!(error.contains(why), "{error}");
+            let error = format!("{:#}", start(&config, &plugins).await.unwrap_err());
+            assert!(error.contains(why), "{error}");
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! Nodes: what they are called, who they belong to, what they may do.
 
+use crate::admin;
 use clap::Subcommand;
-use rustscale_server::admin;
 
 use super::{Output, owner, print_table, query_value, yes_no};
 

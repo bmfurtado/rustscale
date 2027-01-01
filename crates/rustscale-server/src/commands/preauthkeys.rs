@@ -1,9 +1,9 @@
 //! Pre-auth keys.
 
+use crate::admin;
+use crate::config::parse_duration_secs;
 use anyhow::Context;
 use clap::{Args, Subcommand};
-use rustscale_server::admin;
-use rustscale_server::config::parse_duration_secs;
 
 use super::{Output, owner, print_table, yes_no};
 

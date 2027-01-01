@@ -149,6 +149,7 @@ them.
 | `crates/rustscale-dns-propagation` | `DnsPropagation` plugin: waits until a record shows on every nameserver of its zone |
 | `crates/rustscale-policy` | Policy file parser and packet-filter compiler, and the `PolicyEngine` plugin built on them |
 | `crates/rustscale-server` | The `rustscale` binary: control protocol, admin API and CLI |
+| `crates/rustscale-example` | An example plugin, and a rustscale built with it |
 | `crates/rustscale-web-ui` | The admin console's built files, embedded for the server to serve |
 | `web` | The admin console: a TypeScript and React app, built with Vite |
 | `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a relay that is not rustscale's, a Dex identity provider, a BIND nameserver and Let's Encrypt's test certificate authority in Docker |
@@ -156,6 +157,7 @@ them.
 | `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
 | `Dockerfile`, `packaging` | The container image, the systemd unit, the Debian package, and the checks that the image and the package work |
 | `docs/install.md` | How to install and run it |
+| `docs/plugins.md` | How to build rustscale with plugins of your own, and how to write one |
 | `docs/decisions` | Design decisions and their reasons |
 | `AGENTS.md` | Rules for coding agents writing or reviewing changes |
 
@@ -165,7 +167,7 @@ them.
 (cd web && npm ci && npm run build)    # the admin console, which the server embeds
 cargo test --workspace                 # unit tests
 cargo xtask conformance                # coverage manifest summary
-cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker, Go, kind, kubectl, helm
+cargo test -p rustscale-harness -p rustscale-server -p rustscale-example -- --ignored   # needs Docker, Go, kind, kubectl, helm
 ```
 
 Building the console needs Node 22 or newer, and is optional: without

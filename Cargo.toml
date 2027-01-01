@@ -26,6 +26,7 @@ rustscale-policy = { path = "crates/rustscale-policy", version = "0.0.1" }
 rustscale-core = { path = "crates/rustscale-core", version = "0.0.1" }
 rustscale-harness = { path = "crates/rustscale-harness", version = "0.0.1" }
 rustscale-web-ui = { path = "crates/rustscale-web-ui", version = "0.0.1" }
+rustscale-server = { path = "crates/rustscale-server", version = "0.0.1" }
 
 anyhow = "1"
 async-trait = "0.1"

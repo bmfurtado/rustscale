@@ -1,7 +1,7 @@
 //! The personal access tokens of the API.
 
+use crate::admin;
 use clap::Subcommand;
-use rustscale_server::admin;
 
 use super::{Output, print_table};
 
