@@ -7,6 +7,7 @@
 //! from Tailscale's hosted control plane. Error texts are Tailscale's
 //! where the captures record them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -160,6 +161,54 @@ pub(crate) fn parse_ssh(value: &Value) -> Result<Ssh, PolicyError> {
     })
 }
 
+impl Ssh {
+    /// Devices that belong to nobody have no business on a user's own
+    /// devices. Tailscale takes a rule that puts `autogroup:tagged` among
+    /// the sources of one, and sends no device anything for it, not even
+    /// for its other destinations.
+    fn opens_nothing(&self) -> bool {
+        let from_tagged = self
+            .sources
+            .iter()
+            .any(|source| matches!(source, Alias::Tag(_) | Alias::AutoGroup(AutoGroup::Tagged)));
+        let to_a_users_own = self.destinations.iter().any(|destination| {
+            matches!(
+                destination,
+                Alias::User(_) | Alias::AutoGroup(AutoGroup::SelfDevices)
+            )
+        });
+        from_tagged && to_a_users_own
+    }
+
+    /// Writes out `autogroup:self-zone`: a rule for each of `zones`, from
+    /// its devices among the sources to all of it, next to what else the
+    /// rule opens. With each comes the zone its sources are to be in.
+    fn for_each_zone<'z>(&self, zones: &'z [Alias]) -> Vec<(Cow<'_, Ssh>, Option<&'z str>)> {
+        let own_zone = Alias::AutoGroup(AutoGroup::SelfZone);
+        if !self.destinations.contains(&own_zone) {
+            return vec![(Cow::Borrowed(self), None)];
+        }
+        let to = |destinations: Vec<Alias>| {
+            Cow::Owned(Ssh {
+                destinations,
+                ..self.clone()
+            })
+        };
+        let mut others = self.destinations.clone();
+        others.retain(|alias| *alias != own_zone);
+        let mut all = Vec::new();
+        if !others.is_empty() {
+            all.push((to(others), None));
+        }
+        for alias in zones {
+            if let Alias::Zone(zone) = alias {
+                all.push((to(vec![alias.clone()]), Some(zone.as_str())));
+            }
+        }
+        all
+    }
+}
+
 fn parse_check_period(text: &str) -> Result<CheckPeriod, PolicyError> {
     let nanos = go_duration::parse(text).map_err(PolicyError::Invalid)?;
     if nanos < 0 {
@@ -250,7 +299,10 @@ impl Policy {
 
         for destination in &rule.destinations {
             match destination {
-                Alias::User(_) | Alias::AutoGroup(AutoGroup::Tagged | AutoGroup::SelfDevices) => {}
+                Alias::User(_)
+                | Alias::AutoGroup(
+                    AutoGroup::Tagged | AutoGroup::SelfDevices | AutoGroup::SelfZone,
+                ) => {}
                 Alias::Tag(tag) if !self.tag_owners.contains_key(tag) => {
                     return invalid(format!("tag not found: {tag:?}"));
                 }
@@ -302,15 +354,18 @@ impl Policy {
     /// server tries them. A device no rule opens has no entry.
     pub(crate) fn compile_ssh(&self, tailnet: Tailnet<'_>) -> BTreeMap<u64, Vec<SshRule>> {
         let mut rules: BTreeMap<u64, Vec<SshRule>> = BTreeMap::new();
-        for rule in &self.ssh {
-            let Some(compiled) = CompiledSsh::new(self, tailnet, rule) else {
-                continue;
-            };
-            for node in tailnet.nodes {
-                let mut emitted = Vec::new();
-                compiled.rules_for(node, &mut emitted);
-                if !emitted.is_empty() {
-                    rules.entry(node.id).or_default().extend(emitted);
+        let zones = tailnet.zones();
+        for rule in self.ssh.iter().filter(|rule| !rule.opens_nothing()) {
+            for (rule, within) in rule.for_each_zone(&zones) {
+                let Some(compiled) = CompiledSsh::new(self, tailnet, &rule, within) else {
+                    continue;
+                };
+                for node in tailnet.nodes {
+                    let mut emitted = Vec::new();
+                    compiled.rules_for(node, &mut emitted);
+                    if !emitted.is_empty() {
+                        rules.entry(node.id).or_default().extend(emitted);
+                    }
                 }
             }
         }
@@ -352,27 +407,14 @@ struct CompiledSsh<'p> {
 }
 
 impl<'p> CompiledSsh<'p> {
-    /// `None` when the rule opens nothing: its sources have no devices,
-    /// or it is one Tailscale accepts and then leaves without effect.
-    fn new(policy: &Policy, tailnet: Tailnet<'_>, rule: &'p Ssh) -> Option<Self> {
-        // Devices that belong to nobody have no business on a user's own
-        // devices. Tailscale takes a rule that puts `autogroup:tagged`
-        // among the sources of one, and sends no device anything for it,
-        // not even for its other destinations.
-        let from_tagged = rule
-            .sources
-            .iter()
-            .any(|source| matches!(source, Alias::Tag(_) | Alias::AutoGroup(AutoGroup::Tagged)));
-        let to_a_users_own = rule.destinations.iter().any(|destination| {
-            matches!(
-                destination,
-                Alias::User(_) | Alias::AutoGroup(AutoGroup::SelfDevices)
-            )
-        });
-        if from_tagged && to_a_users_own {
-            return None;
-        }
-
+    /// `None` when the sources have no devices. `within`: only those in
+    /// this DNS zone count.
+    fn new(
+        policy: &Policy,
+        tailnet: Tailnet<'_>,
+        rule: &'p Ssh,
+        within: Option<&str>,
+    ) -> Option<Self> {
         let mut sources = IpSet::new();
         for alias in &rule.sources {
             match alias {
@@ -386,6 +428,13 @@ impl<'p> CompiledSsh<'p> {
                 }
                 _ => sources.add_set(&policy.resolve(tailnet, alias).set),
             }
+        }
+        if let Some(zone) = within {
+            let mut inside = IpSet::new();
+            for node in tailnet.in_zone(zone).filter(|node| node.in_set(&sources)) {
+                node.add_ips_to(&mut inside);
+            }
+            sources = inside;
         }
         if sources.is_empty() {
             return None;
@@ -1189,6 +1238,37 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_to_the_sources_own_zone_stays_in_each_zone() {
+        // As `zone:lisbon` from Lisbon and `zone:porto` from Porto. The
+        // server in no zone gets in nowhere and lets nobody in.
+        let own_zone = r#""autogroup:self-zone""#;
+        let everyone = r#""autogroup:member", "autogroup:tagged""#;
+        assert_eq!(
+            let_in(&rule(everyone, own_zone)),
+            [vec![1], vec![2], vec![1, 2, 3], vec![4], vec![]]
+        );
+        assert_eq!(
+            let_in(&rule(r#""tag:web""#, own_zone)),
+            [vec![], vec![], vec![3], vec![], vec![]]
+        );
+        // Beside another destination each keeps its own sources.
+        assert_eq!(
+            let_in(&rule(
+                r#""autogroup:member""#,
+                r#""tag:web", "autogroup:self-zone""#
+            )),
+            [vec![1], vec![2], vec![1, 2, 4], vec![4], vec![1, 2, 4]]
+        );
+        let own_names = r#"{"action": "check", "src": ["autogroup:member"],
+            "dst": ["autogroup:self-zone"], "users": ["localpart:*@example.com"]}"#;
+        assert_eq!(
+            let_in(own_names),
+            [vec![1], vec![2], vec![1, 2], vec![4], vec![]]
+        );
+        assert!(rejected(&rule(own_zone, r#""tag:web""#)).contains("is not allowed in src"));
+    }
+
+    #[test]
     fn a_check_from_a_zone_is_for_its_people_alone() {
         let check = r#"{"action": "check", "src": ["zone:lisbon"], "dst": ["tag:web"],
             "users": ["root"]}"#;
@@ -1376,6 +1456,10 @@ mod go_duration {
                 ("1.5ms", "1.5ms"),
                 ("2us", "2µs"),
                 ("7ns", "7ns"),
+                ("1us", "1µs"),
+                ("1ms", "1ms"),
+                ("1s", "1s"),
+                ("9223372036854775807ns", "2562047h47m16.854775807s"),
                 (".5h", "30m0s"),
                 ("+2h", "2h0m0s"),
             ] {
@@ -1398,6 +1482,10 @@ mod go_duration {
                     "time: invalid duration \"99999999999999999999h\"",
                 ),
                 ("3000000h", "time: invalid duration \"3000000h\""),
+                (
+                    "9223372036854775808ns",
+                    "time: invalid duration \"9223372036854775808ns\"",
+                ),
             ] {
                 assert_eq!(parse(text).unwrap_err(), message, "{text}");
             }

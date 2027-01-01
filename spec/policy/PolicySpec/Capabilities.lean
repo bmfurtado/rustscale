@@ -19,6 +19,7 @@ def Capability.holdings (c : Capability) : List Holding :=
 take a router, so `via` has no say in it. -/
 def Rule.grants (p : Policy) (t : Tailnet) (r : Rule) (src dst : Addr) : Bool :=
   if r.destination = .self then toSelf p t r.sources src dst
+  else if r.destination = .selfZone then toSelfZone p t r.sources src dst
   else r.sources.any (isSource p t · src) && isDestination p t r.destination dst
 
 /-- The rule gives something to `dst` towards `src`, so that `src` may

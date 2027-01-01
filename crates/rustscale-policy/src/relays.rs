@@ -437,18 +437,21 @@ mod tests {
         // policy may add in, and one that does not exist.
         let removing = relays(r#"{"Regions": {"1": null, "7": null}}"#).unwrap();
         assert_eq!(ids(&removing.apply(configured())), [2, 900]);
+        assert!(!removing.is_empty());
 
         // An added region takes the place of a configured one with its id.
         let adding = relays(&format!(r#"{{"Regions": {{{OWN}, "2": null}}}}"#)).unwrap();
         let map = adding.apply(configured());
         assert_eq!(ids(&map), [1, 900]);
         assert_eq!(map.regions[1].code, "own");
+        assert!(!adding.is_empty());
 
         // OmitDefaultRegions leaves only what the policy adds.
         let only = relays(&format!(
             r#"{{"OmitDefaultRegions": true, "Regions": {{{OWN}}}}}"#
         ))
         .unwrap();
+        assert!(!only.is_empty());
         let map = only.apply(configured());
         assert_eq!(ids(&map), [900]);
         assert_eq!(map.regions[0].code, "own");
@@ -489,6 +492,20 @@ mod tests {
         assert_eq!(b.ipv4, Some("192.0.2.1".parse().unwrap()));
         assert!(b.no_ipv6 && !b.no_ipv4 && b.can_port_80);
 
+        // A null is a field left out, as in Go.
+        let nulls = self::relays(
+            r#"{"Regions": {"950": {
+                "RegionID": 950, "RegionCode": "own", "RegionName": null, "Avoid": null,
+                "Latitude": null,
+                "Nodes": [{"Name": "a", "RegionID": 950, "HostName": "a.example.com",
+                           "CertName": null, "IPv4": null, "IPv6": null, "STUNPort": null,
+                           "STUNOnly": null}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(nulls.added[0].nodes[0], region.nodes[0]);
+        assert_eq!(nulls.added[0].name, "");
+        assert!(!nulls.added[0].avoid);
+
         // Field names match whatever their case, as in Go.
         let c = &region.nodes[2];
         assert_eq!(
@@ -515,6 +532,14 @@ mod tests {
         assert_eq!(
             rejected(r#"{"Regions": {"900": {"RegionID": 900}}}"#),
             "must specify at least one node in DERP Region 900"
+        );
+        assert_eq!(
+            rejected(r#"{"Regions": {"900": {"RegionID": 900, "Nodes": null}}}"#),
+            "must specify at least one node in DERP Region 900"
+        );
+        assert!(
+            rejected(r#"{"Regions": {"900": {"RegionID": 900, "Latitude": "north"}}}"#)
+                .ends_with("must be a number")
         );
         assert_eq!(rejected(&with_node("null")), "null node in DERP Region 900");
         assert_eq!(

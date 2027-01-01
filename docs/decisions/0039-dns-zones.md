@@ -4,8 +4,8 @@ Status: accepted. The maintainer chose zones that are set on each device
 (2027-01-01), from a proposal in which auth keys can carry a zone and the
 roles that may change the DNS settings define zones and place devices. On
 the same day the maintainer confirmed the rules for such keys, 10 to 12,
-chose to have zones in SSH rules too, and chose the scope
-`devices:zones` in 9.
+chose to have zones in SSH rules too, and `autogroup:self-zone`, and chose
+the scope `devices:zones` in 9.
 
 ## Context
 
@@ -94,6 +94,19 @@ everyone to:
   and they have none.
 - It is no source for a user's own devices, named by the user or as
   `autogroup:self`.
+
+`autogroup:self-zone` is the zone of the source, so that one rule lets
+every site reach its own devices, those of zones to come included:
+
+```json
+{"action": "accept", "src": ["*"], "dst": ["autogroup:self-zone:*"]}
+```
+
+- It is the same as a rule for each zone, from the sources in it to all of
+  it. Any source can stand beside it, tagged devices included.
+- It is a destination only, of `acls`, `grants` and `ssh`.
+- **Devices in no zone get nothing from it.** They are not a zone of their
+  own: otherwise every device nobody placed yet could reach the others.
 
 ## In the API and the console
 

@@ -19,6 +19,8 @@ const TAGS: &[&str] = &["tag:a", "tag:b", "tag:c"];
 const GROUPS: &[&str] = &["group:x", "group:y"];
 /// Only we have these, so they are left out where Headscale is asked.
 const ZONES: &[&str] = &["zone:lisbon", "zone:porto"];
+/// A zone as a destination, by name or as the source's own.
+const ZONES_TO: &[&str] = &["zone:lisbon", "zone:porto", "autogroup:self-zone"];
 /// Names in `hosts`: a device's address, an address of no device, a
 /// subnet and a part of it.
 const HOSTS: &[(&str, &str)] = &[
@@ -42,6 +44,8 @@ const ROUTES: &[&[&str]] = &[
     &["10.33.0.0/16"],
     &["10.33.1.0/24"],
     &["fd00:33::/64"],
+    // The address of the first device, whose traffic it then carries.
+    &["100.64.0.1/32"],
     &["0.0.0.0/0", "::/0"],
 ];
 
@@ -117,7 +121,7 @@ fn destination(zones: bool) -> impl Strategy<Value = String> {
         1 => one_of(&["*", "user:*@example.com", "autogroup:internet"]),
         3 => one_of(ADDRESSES),
         3 => host(),
-        of_zones(zones) => one_of(ZONES),
+        of_zones(zones) => one_of(ZONES_TO),
     ]
 }
 
@@ -211,7 +215,7 @@ fn ssh(zones: bool) -> impl Strategy<Value = Value> {
     let devices = || {
         prop_oneof![
             3 => one_of(&["tag:a", "tag:b", "autogroup:tagged"]),
-            of_zones(zones) => one_of(ZONES),
+            of_zones(zones) => one_of(ZONES_TO),
         ]
     };
     let accept = (
