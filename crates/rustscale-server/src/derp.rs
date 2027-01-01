@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use anyhow::Context;
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
@@ -22,7 +22,22 @@ use rustscale_derp_server::{
 use rustscale_types::NodeKey;
 
 use crate::AppState;
+use crate::clients::CameFrom;
 use crate::config::{Config, DerpServer};
+use crate::places::Places;
+
+/// Connections that may be proving their key to the relay at once, in all
+/// and from one address. Each takes a moment, and ten seconds at most.
+const MAX_HANDSHAKES: usize = 2_000;
+const MAX_HANDSHAKES_PER_SOURCE: usize = 200;
+
+pub(crate) fn limit_handshakes() -> Arc<Places> {
+    Places::new(
+        "connections to the relay that have not proven their key",
+        MAX_HANDSHAKES,
+        MAX_HANDSHAKES_PER_SOURCE,
+    )
+}
 
 /// Routes of the relay. They answer 404 on a server that runs none.
 pub fn routes() -> Router<AppState> {
@@ -42,7 +57,11 @@ async fn probe(State(state): State<AppState>) -> Response {
     ([(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], StatusCode::OK).into_response()
 }
 
-async fn upgrade(State(state): State<AppState>, mut req: Request) -> Response {
+async fn upgrade(
+    State(state): State<AppState>,
+    Extension(CameFrom(source)): Extension<CameFrom>,
+    mut req: Request,
+) -> Response {
     let Some(relay) = state.relay.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -67,17 +86,23 @@ async fn upgrade(State(state): State<AppState>, mut req: Request) -> Response {
             .into_response();
     }
 
+    let place = state.relay_handshakes.take(source);
     let on_upgrade = hyper::upgrade::on(&mut req);
     let served = Arc::clone(&relay);
     tokio::spawn(async move {
-        let io = match on_upgrade.await {
+        let mut given_up = Box::pin(async move { place.lost().await });
+        let upgraded = tokio::select! {
+            upgraded = on_upgrade => upgraded,
+            () = &mut given_up => return,
+        };
+        let io = match upgraded {
             Ok(upgraded) => TokioIo::new(upgraded),
             Err(e) => {
                 tracing::debug!(error = %e, "DERP upgrade failed");
                 return;
             }
         };
-        let ended = served.serve(io).await;
+        let ended = served.serve(io, given_up).await;
         tracing::debug!(reason = %ended, "DERP connection ended");
     });
 

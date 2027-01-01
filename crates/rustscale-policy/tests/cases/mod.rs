@@ -1,12 +1,15 @@
 //! Policies and tailnets made up at random.
 
+// Each test that uses this module needs another part of it.
+#![allow(dead_code)]
+
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use ipnet::IpNet;
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
-use rustscale_policy::{PolicyNode, PolicyUser};
+use rustscale_policy::{PolicyNode, PolicyUser, Router};
 use serde_json::{Value, json};
 
 /// Login names of the tailnet's users; their ids count from 1.
@@ -250,6 +253,30 @@ impl Case {
             }
         };
         self.nodes.iter().enumerate().map(node).collect()
+    }
+}
+
+impl Case {
+    /// What the routers hand out: each subnet by the last that has it,
+    /// so that the one serving it is not simply the first.
+    pub fn routers(&self) -> Vec<Router> {
+        let nodes = self.nodes();
+        let serves = |id, route: &IpNet| {
+            let last = nodes.iter().rfind(|n| n.approved_routes.contains(route));
+            route.prefix_len() == 0 || last.is_some_and(|last| last.id == id)
+        };
+        nodes
+            .iter()
+            .map(|node| {
+                let routes = node.approved_routes.iter().copied();
+                let (serving, standby) = routes.partition(|route| serves(node.id, route));
+                Router {
+                    id: node.id,
+                    serving,
+                    standby,
+                }
+            })
+            .collect()
     }
 }
 

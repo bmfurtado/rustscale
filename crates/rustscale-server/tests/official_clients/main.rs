@@ -14,6 +14,7 @@ use rustscale_harness::{
 mod expiry;
 mod files;
 mod joining;
+mod limits;
 mod names;
 mod policy;
 mod presence;

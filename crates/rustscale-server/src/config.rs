@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_core::{DOMAIN_RULES, DnsChoices, DnsRecord, Resolver, is_domain};
 use rustscale_types::{DerpNode, DerpRegion};
 use serde::Deserialize;
@@ -24,6 +24,11 @@ pub struct Config {
     pub server_url: String,
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
+    /// Addresses, or ranges of them, of the reverse proxies in front of
+    /// the server. Only they are believed when they say, in
+    /// `X-Forwarded-For`, which address a request comes from.
+    #[serde(default, deserialize_with = "addresses_and_ranges")]
+    pub trusted_proxies: Vec<IpNet>,
     /// The server's Noise private key. Created on first start. Clients pin
     /// the matching public key, so losing it forces every node to log in again.
     #[serde(default = "default_noise_key_path")]
@@ -1281,6 +1286,27 @@ impl Derp {
     }
 }
 
+/// Ranges such as `10.0.0.0/24`, and single addresses.
+fn addresses_and_ranges<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<IpNet>, D::Error> {
+    let invalid = |text: &str, why| serde::de::Error::custom(format!("{text:?} {why}"));
+    (Vec::<String>::deserialize(d)?.iter())
+        .map(|text| {
+            let net = (text.parse::<IpNet>())
+                .or_else(|_| text.parse::<IpAddr>().map(IpNet::from))
+                .map_err(|_| {
+                    invalid(text, "is not an IP address or a range such as 10.0.0.0/24")
+                })?;
+            if net.prefix_len() == 0 {
+                return Err(invalid(
+                    text,
+                    "would have every client believed to be a proxy",
+                ));
+            }
+            Ok(net.trunc())
+        })
+        .collect()
+}
+
 fn optional_duration<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Duration>, D::Error> {
@@ -2412,6 +2438,7 @@ mod tests {
             assert!(dns.certificates.enabled && dns.certificates.provider.is_some());
             assert!(dns.nameservers.global.is_some() && dns.nameservers.split.is_some());
             assert!(config.metrics_listen_addr.is_some());
+            assert_eq!(config.trusted_proxies.len(), 2);
             assert!(config.node.routes.ha.enabled().is_some());
             assert!(config.web.session_idle_timeout.is_some());
             assert_eq!(config.login_providers().count(), 2);
@@ -2708,6 +2735,26 @@ mod tests {
             "\"+660\"",
         ] {
             assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_are_addresses_and_ranges() {
+        let with = |list: &str| {
+            Config::from_toml(&format!(
+                "server_url = \"https://rs.example.com\"\ntrusted_proxies = {list}"
+            ))
+            .map(|config| config.trusted_proxies)
+        };
+        let nets =
+            |list: &[&str]| -> Vec<IpNet> { list.iter().map(|net| net.parse().unwrap()).collect() };
+        assert_eq!(
+            with(r#"["127.0.0.1", "::1", "10.1.2.3/16"]"#).unwrap(),
+            nets(&["127.0.0.1/32", "::1/128", "10.1.0.0/16"])
+        );
+        for bad in ["proxy.example", "10.0.0.0/33", "0.0.0.0/0", "::/0", ""] {
+            let error = with(&format!("[{bad:?}]")).unwrap_err().to_string();
+            assert!(error.contains(&format!("{bad:?}")), "{error}");
         }
     }
 

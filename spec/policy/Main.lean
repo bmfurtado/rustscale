@@ -28,6 +28,33 @@ def judge (line : String) : Except String Json := do
       wrong := wrong.push <| Json.mkObj [
         ("device", d.id), ("src", showAddr k.src), ("dst", showAddr k.dst),
         ("proto", k.proto), ("port", k.port), ("allowed", allows p t d k)]
+  if let .ok told := j.getObjVal? "peers" then
+    let points := points p t
+    for d in devices do
+      let .ok peers := told.getObjValAs? (List Nat) (toString d.id) | continue
+      for other in devices do
+        let should := sees p t points d other
+        if should != peers.contains other.id then
+          wrong := wrong.push <| Json.mkObj [
+            ("device", d.id), ("peer", other.id), ("sees", should)]
+  if let .ok offers := j.getObjVal? "routers" then
+    let points := points p t
+    let told ← j.getObjVal? "routes"
+    let routers ← (← offers.getArr?).toList.mapM fun o => do
+      let id ← o.getObjValAs? Nat "id"
+      let some d := devices.find? (·.id == id) | throw s!"no device {id}"
+      return Router.mk d (← Read.prefixes o "serving") (← Read.prefixes o "standby")
+    for d in devices do
+      let .ok ofPeers := told.getObjVal? (toString d.id) | continue
+      for r in routers do
+        let .ok _ := ofPeers.getObjVal? (toString r.device.id) | continue
+        let got ← Read.prefixes ofPeers (toString r.device.id)
+        for route in (r.serving ++ r.standby ++ got).eraseDups do
+          let should := toldOf p t points routers d r route
+          if should != got.contains route then
+            wrong := wrong.push <| Json.mkObj [
+              ("device", d.id), ("router", r.device.id), ("told", should),
+              ("route", s!"{showAddr route.addr}/{route.length}")]
   return Json.mkObj [("wrong", .arr wrong)]
 
 partial def main : IO Unit := do

@@ -94,9 +94,10 @@ ready components).
 - Starting a sign-in needs no credential, and the provider's table of
   logins in progress is shared with devices joining and SSH checks. The
   console keeps to 1,000 of them: past that, a new sign-in takes the
-  place of the oldest one still waiting, at the provider too. A flood
-  of sign-in attempts can so delay other console sign-ins, never a
-  device.
+  place of the oldest one still waiting, at the provider too. One
+  address keeps to 100 of them in the same way (note 0034), so a flood
+  from one address delays only sign-ins from there. One from many
+  addresses can delay other console sign-ins, never a device.
 - Sign-ins, refusals and sign-outs are logged with the user and the
   session's number, never a token.
 

@@ -328,7 +328,7 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
             .with_graceful_shutdown(stopped(shutdown_rx.clone()))
     });
     let tailnet = state.tailnet.clone();
-    let router = crate::router(state);
+    let router = crate::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let stop_public = stopped(shutdown_rx.clone());
     let public = axum::serve(listener.tap_io(|stream| keep_alive(stream)), router)
         .with_graceful_shutdown(stop_public);
