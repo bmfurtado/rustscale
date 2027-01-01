@@ -4,7 +4,8 @@ Status: accepted. The maintainer chose zones that are set on each device
 (2027-01-01), from a proposal in which auth keys can carry a zone and the
 roles that may change the DNS settings define zones and place devices. On
 the same day the maintainer confirmed the rules for such keys, 10 to 12,
-and chose to have zones in SSH rules too.
+and chose to have zones in SSH rules too. The scope
+`devices:zones` in 9 is proposed.
 
 ## Context
 
@@ -34,10 +35,12 @@ that split: the zone is kept with the device, and the policy may read it.
 7. A zone with devices in it cannot be deleted.
 8. A pre-auth key can have a zone, and places the devices that join with
    it there, as it gives them its tags.
-9. Whoever may change the DNS settings defines zones and places devices:
-   Owners, Admins, Network admins, and OAuth clients with the scope `dns`.
-   An IT admin makes keys, but none with a zone. The policy can name a
-   zone, so placing a device can widen what it reaches.
+9. Whoever may change the DNS settings defines zones: Owners, Admins,
+   Network admins, and OAuth clients with the scope `dns`. The same people
+   place devices. An IT admin makes keys, but none with a zone. The policy
+   can name a zone, so placing a device can widen what it reaches, and a
+   client needs a scope of its own for it, `devices:zones`. Tailscale does
+   so for posture attributes, which its policy can test.
 10. A key with a zone also moves a device the tailnet already has, when
    the device logs in anew with it, as with the key's tags. A restart is no
    new login, and a key without a zone moves nothing. The login is refused

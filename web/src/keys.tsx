@@ -292,7 +292,7 @@ function CreateAuthKey({ onDone, onClose }: CreateProps) {
         placeholder="tag:server"
         onChange={setTags}
       />
-      {may("write-dns") && zones.length > 0 && (
+      {may("place-devices") && zones.length > 0 && (
         <ZoneField zones={zones} value={zone} none="Not set by the key" onChange={setZone} />
       )}
       <Check checked={reusable} onChange={setReusable}>

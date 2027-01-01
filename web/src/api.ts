@@ -35,6 +35,7 @@ export type Action =
   | "write-settings"
   | "read-dns"
   | "write-dns"
+  | "place-devices"
   | "read-users"
   | "write-users";
 
