@@ -94,6 +94,7 @@ impl NewAuthKey {
             reusable: self.reusable,
             ephemeral: self.ephemeral,
             used_at: None,
+            revoked_at: None,
             tags: self.tags,
             created_at: self.created_at,
             expires_at: self.expires_at,
@@ -310,6 +311,9 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     ) -> PluginResult<bool>;
     /// Returns whether a key was deleted. Nodes registered with it stay.
     async fn delete_auth_key(&self, id: AuthKeyId) -> PluginResult<bool>;
+    /// Mark a key revoked at `at`. One that was revoked before keeps its
+    /// time. Returns whether there is such a key.
+    async fn revoke_auth_key(&self, id: AuthKeyId, at: SystemTime) -> PluginResult<bool>;
     /// Delete the keys that stopped working at or before `at`
     /// ([`AuthKey::dead_since`]), and say how many went. Nodes registered
     /// with them stay.

@@ -19,7 +19,7 @@ use rustscale_types::{
 
 use crate::{CoreError, CoreResult, Ctx, Tailnet, check_tag_names, within};
 
-/// How long a pre-auth key that was spent or expired, and a personal
+/// How long a pre-auth key that was spent, revoked or expired, and a personal
 /// access token that expired, can still be seen. Creating another clears
 /// away those dead for longer, so they do not pile up.
 const DEAD_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -122,8 +122,29 @@ impl Tailnet {
         Ok(true)
     }
 
-    /// Remove a pre-auth key. The nodes it registered stay. Returns
-    /// whether the key existed.
+    /// End a pre-auth key for good. The nodes it registered stay, and so
+    /// does the key, for people to see, until those dead for long are
+    /// cleared away. Returns whether there is such a key.
+    pub async fn revoke_auth_key(&self, by: Actor, id: AuthKeyId) -> CoreResult<bool> {
+        let ctx = self.ctx();
+        let revoked = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            still_may(&*tx, by, Role::creates_auth_keys).await?;
+            Ok(tx.revoke_auth_key(id, ctx.now()).await?.then_some(tx))
+        })
+        .await?;
+        let Some(tx) = revoked else {
+            return Ok(false);
+        };
+        self.save_unseen(tx, async move {
+            tracing::info!(key = id.0, ?by, "pre-auth key revoked");
+            true
+        })
+        .await
+    }
+
+    /// Remove a pre-auth key at once, so that nothing is left to see of
+    /// it. The nodes it registered stay. Returns whether the key existed.
     pub async fn delete_auth_key(&self, by: Actor, id: AuthKeyId) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;

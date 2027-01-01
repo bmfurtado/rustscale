@@ -72,7 +72,13 @@ const steps = {
       const row = page.getByRole("row").filter({ hasText: name });
       await row.getByRole("button", { name: "Revoke" }).click();
       await page.getByRole("dialog").getByRole("button", { name: "Revoke" }).click();
-      await row.waitFor({ state: "detached" });
+      // A revoked auth key can be seen for a while, a token cannot.
+      if (name === "web servers") {
+        await row.getByText("No longer valid").waitFor();
+        await row.getByRole("button", { name: "Revoke" }).waitFor({ state: "detached" });
+      } else {
+        await row.waitFor({ state: "detached" });
+      }
     }
     assert.equal(await callWith(page, api), 401);
   },

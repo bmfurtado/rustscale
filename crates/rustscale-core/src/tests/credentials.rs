@@ -198,6 +198,7 @@ async fn a_role_taken_away_meanwhile_revokes_no_credentials() {
                 tokio::join!(
                     net.expire_auth_key(by, made.id),
                     net.delete_auth_key(by, made.id),
+                    net.revoke_auth_key(by, made.id),
                     net.delete_personal_token(by, "token"),
                 )
             }
@@ -205,13 +206,13 @@ async fn a_role_taken_away_meanwhile_revokes_no_credentials() {
         tokio::task::yield_now().await;
         demotion.commit().await.unwrap();
 
-        let (expired, deleted, revoked) = revocations.await.unwrap();
-        for refused in [expired, deleted, revoked] {
+        let (expired, deleted, ended, revoked) = revocations.await.unwrap();
+        for refused in [expired, deleted, ended, revoked] {
             assert!(matches!(refused, Err(CoreError::NotAllowed)), "{refused:?}");
         }
         assert_eq!(store.list_personal_tokens().await.unwrap().len(), 1);
         let keys = store.list_auth_keys().await.unwrap();
-        assert_eq!(keys[0].expires_at, None);
+        assert_eq!((keys[0].expires_at, keys[0].revoked_at), (None, None));
     }
 }
 

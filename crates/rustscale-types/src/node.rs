@@ -455,6 +455,8 @@ pub struct AuthKey {
     /// When a single-use key joined its device, after which it joins no
     /// other. A reusable key is never marked.
     pub used_at: Option<SystemTime>,
+    /// When someone revoked the key. It joins no more devices since.
+    pub revoked_at: Option<SystemTime>,
     pub tags: BTreeSet<String>,
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
@@ -469,11 +471,18 @@ pub struct AuthKey {
 }
 
 impl AuthKey {
-    /// Since when the key joins no more devices: it expired, or it was
-    /// for one device and has joined it. May lie ahead.
+    /// Since when the key joins no more devices: it expired, was revoked,
+    /// or was for one device and has joined it. May lie ahead.
     pub fn dead_since(&self) -> Option<SystemTime> {
+        let ended = self.ended_at().into_iter();
+        ended.chain(self.expires_at).min()
+    }
+
+    /// When the key was ended before its time: by someone who revoked it
+    /// or, if it was for one device, by joining that.
+    pub fn ended_at(&self) -> Option<SystemTime> {
         let spent = self.used_at.filter(|_| !self.reusable);
-        spent.into_iter().chain(self.expires_at).min()
+        spent.into_iter().chain(self.revoked_at).min()
     }
 }
 

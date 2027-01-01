@@ -76,8 +76,12 @@ pub(super) struct Key {
     created: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires: Option<String>,
-    /// Whether the key can no longer join a device: it expired, or it
-    /// was for one device and has joined it.
+    /// When the key was revoked. As on Tailscale a key for one device is
+    /// revoked by joining it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked: Option<String>,
+    /// Whether the key can no longer join a device: it expired or was
+    /// revoked.
     invalid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     capabilities: Option<Capabilities>,
@@ -92,8 +96,13 @@ pub(super) struct Keys {
     keys: Vec<Key>,
 }
 
+fn is_dead(key: &AuthKey, now: SystemTime) -> bool {
+    key.dead_since().is_some_and(|at| at <= now)
+}
+
 fn view(key: AuthKey, text: Option<String>, now: SystemTime) -> Key {
-    let invalid = key.dead_since().is_some_and(|at| at <= now);
+    let invalid = is_dead(&key, now);
+    let revoked = key.ended_at().map(format_time);
     Key {
         id: key.id.0.to_string(),
         key_type: "auth",
@@ -102,6 +111,7 @@ fn view(key: AuthKey, text: Option<String>, now: SystemTime) -> Key {
         expiry_seconds: key.expires_at.map(|at| lifetime(key.created_at, at)),
         created: format_time(key.created_at),
         expires: key.expires_at.map(format_time),
+        revoked,
         invalid,
         capabilities: Some(Capabilities {
             devices: Devices {
@@ -131,6 +141,7 @@ fn token_view(token: PersonalToken, now: SystemTime) -> Key {
         expiry_seconds: Some(lifetime(token.created_at, token.expires_at)),
         created: format_time(token.created_at),
         expires: Some(format_time(token.expires_at)),
+        revoked: None,
         invalid: token.expires_at <= now,
         capabilities: None,
         user_id: Some(token.user.0.to_string()),
@@ -225,11 +236,17 @@ pub(super) async fn create(
 pub(super) struct Which {
     #[serde(default)]
     all: bool,
+    /// Ours, not Tailscale's: list those that are no longer valid too.
+    #[serde(default)]
+    invalid: bool,
 }
 
 /// `GET /api/v2/tailnet/{tailnet}/keys`: the pre-auth keys and personal
 /// access tokens, each kind if the caller may see it, without the keys
 /// themselves. A person is shown their own unless they ask for all.
+///
+/// As on Tailscale the list leaves out what is no longer valid, which
+/// can still be read by its id. The console asks for those too.
 pub(super) async fn list(
     State(state): State<AppState>,
     caller: Caller,
@@ -252,6 +269,7 @@ pub(super) async fn list(
         if let Some(id) = only {
             auth_keys.retain(|key| key.user == Some(id) || key.created_by == Actor::User(id));
         }
+        auth_keys.retain(|key| which.invalid || !is_dead(key, now));
         keys.extend(auth_keys.into_iter().map(|key| view(key, None, now)));
     }
     if caller.may(Action::ReadTokens) {
@@ -259,6 +277,7 @@ pub(super) async fn list(
         if let Some(id) = only {
             tokens.retain(|token| token.user == id);
         }
+        tokens.retain(|token| which.invalid || token.expires_at > now);
         keys.extend(tokens.into_iter().map(|token| token_view(token, now)));
     }
     Ok(Json(Keys { keys }))
@@ -294,6 +313,7 @@ pub(super) async fn get(
 
 /// `DELETE /api/v2/tailnet/{tailnet}/keys/{id}`: the key joins no more
 /// devices, and those it joined stay; a token calls the API no more.
+/// As on Tailscale the key can still be read, as one that was revoked.
 pub(super) async fn delete(
     State(state): State<AppState>,
     caller: Caller,
@@ -305,7 +325,7 @@ pub(super) async fn delete(
         return Ok(());
     }
     allow_keys(&caller, Action::WriteKeys)?;
-    match state.tailnet.delete_auth_key(by, key_id(&id)?).await? {
+    match state.tailnet.revoke_auth_key(by, key_id(&id)?).await? {
         true => Ok(()),
         false => Err(ApiError::not_found("key")),
     }

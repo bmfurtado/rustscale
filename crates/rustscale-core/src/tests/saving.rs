@@ -450,6 +450,12 @@ async fn an_operation_that_timed_out_stored_nothing() {
                 Ok(())
             })
         }),
+        ("revoke_auth_key", |net, known| {
+            Box::pin(async {
+                assert!(net.revoke_auth_key(Actor::Admin, known.auth_key).await?);
+                Ok(())
+            })
+        }),
         ("delete_auth_key", |net, known| {
             Box::pin(async {
                 assert!(net.delete_auth_key(Actor::Admin, known.auth_key).await?);

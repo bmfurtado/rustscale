@@ -74,6 +74,8 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     server.set_policy(POLICY).unwrap();
     server.create_user("alice").unwrap();
     let alices_key = server.create_auth_key("alice", &[]).unwrap();
+    // Nobody joins with this one.
+    server.create_auth_key("alice", &[]).unwrap();
 
     let scopes = ["auth_keys", "devices:core"];
     let (id, secret) = server
@@ -88,13 +90,13 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
         let refused = api.call(&args).unwrap().unwrap_err();
         assert_eq!(refused.status, 400, "{tags:?}: {refused:?}");
     }
-    // Nothing was created; the administrator's key for alice is listed.
+    // Nothing was created; the administrator's keys for alice are listed.
     let ids = |keys: Value| -> Vec<Value> {
         let keys = keys.as_array().unwrap();
         keys.iter().map(|key| key["id"].clone()).collect()
     };
     let before = ids(api.ok(&["keys"]).unwrap());
-    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before.len(), 2, "{before:?}");
     let key = api.ok(&["create-key", "tag:k8s"]).unwrap();
     let key_id = key["id"].as_str().unwrap();
     let key_text = key["key"].as_str().unwrap();
@@ -227,9 +229,12 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     }
 
     api.ok(&["delete-key", key_id]).unwrap();
-    assert_eq!(ids(api.ok(&["keys"]).unwrap()), before);
-    let refused = api.call(&["get-key", key_id]).unwrap().unwrap_err();
-    assert_eq!(refused.status, 404);
+    // Those the devices joined with are left out as well.
+    assert_eq!(ids(api.ok(&["keys"]).unwrap()), before[1..]);
+    // As on Tailscale it can still be read.
+    let deleted = api.ok(&["get-key", key_id]).unwrap();
+    assert_eq!(deleted["invalid"], true, "{deleted}");
+    assert_eq!(deleted["revoked"], spent["revoked"], "{deleted}");
 }
 
 /// Device approval, managed as a program using Tailscale's library does:
@@ -480,6 +485,7 @@ fn a_person_calls_the_api_with_their_own_access_token() {
     let api = ApiClient::with_token(server.port(), made["token"].as_str().unwrap()).unwrap();
 
     let key = api.ok(&["create-key"]).unwrap();
+    let unused = api.ok(&["create-key"]).unwrap();
     let laptop = TailscaleNode::start(&net, "laptop").unwrap();
     join(&server, &laptop, key["key"].as_str().unwrap());
     let devices = api.ok(&["devices"]).unwrap();
@@ -510,11 +516,14 @@ fn a_person_calls_the_api_with_their_own_access_token() {
     let own = api.ok(&["own-keys"]).unwrap();
     let kinds: Vec<_> = own.as_array().unwrap().iter().collect();
     assert_eq!(kinds.len(), 2, "{own}");
-    assert_eq!(kinds[0]["id"], key["id"]);
+    assert_eq!(kinds[0]["id"], unused["id"]);
     assert_eq!(kinds[1]["id"], token_id);
     assert_eq!(kinds[1]["keyType"], "api");
     let all = api.ok(&["keys"]).unwrap();
     assert_eq!(all.as_array().unwrap().len(), 3, "bob's too: {all}");
+    // The one the laptop joined with is over, and only read by its id.
+    let spent = api.ok(&["get-key", key["id"].as_str().unwrap()]).unwrap();
+    assert_eq!(spent["invalid"], true, "{spent}");
 
     server
         .admin(&["api-tokens", "delete", "--id", token_id])
