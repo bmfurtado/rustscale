@@ -264,10 +264,28 @@ async fn an_open_stream_is_sent_only_what_changed() {
     drop(b);
     let offline = stream_a.raw().await.unwrap();
     assert_eq!(fields(&offline), ["PeersChangedPatch"], "{offline:#}");
+    let patch = offline["PeersChangedPatch"][0].as_object().unwrap();
     assert_eq!(
-        offline["PeersChangedPatch"],
-        json!([{"NodeID": 2, "Online": false}])
+        patch.keys().collect::<Vec<_>>(),
+        ["LastSeen", "NodeID", "Online"]
     );
+    assert_eq!(patch["Online"], false);
+    let seen = crate::tailcfg::parse_time(patch["LastSeen"].as_str().unwrap()).unwrap();
+    assert!(
+        seen.elapsed().unwrap() < Duration::from_secs(60),
+        "{patch:?}"
+    );
+
+    // It comes back: that is all its peer is told, which keeps the time.
+    let again = server.state.tailnet.connect(NodeId(2));
+    let online = stream_a.raw().await.unwrap();
+    assert_eq!(
+        online["PeersChangedPatch"],
+        json!([{"NodeID": 2, "Online": true}])
+    );
+    drop(again);
+    let offline = stream_a.raw().await.unwrap();
+    assert!(offline["PeersChangedPatch"][0]["LastSeen"].is_string());
 
     // The policy changes: the filter is sent, and the peers are not.
     let policy = r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:22"]}]}"#;

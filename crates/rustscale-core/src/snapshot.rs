@@ -71,6 +71,7 @@ impl Tailnet {
         // generation, the nodes and the users are of one moment.
         let tx = store.begin().await?;
         let mut nodes = tx.list_nodes().await?;
+        self.forget_deleted(&nodes);
         // An approved route that is never served (see `routes::is_served`)
         // is no route of the node's to anything built from the snapshot:
         // the policy engine must not count it either, or the node would

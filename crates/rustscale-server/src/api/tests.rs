@@ -9,7 +9,7 @@ use base64::Engine;
 use rustscale_noise::ControlKey;
 use rustscale_plugin_api::StoreOps as _;
 use rustscale_store_sqlite::SqliteStore;
-use rustscale_types::{Actor, MachineKey, NodeId, NodeKey, Role, User};
+use rustscale_types::{Actor, MachineKey, Node, NodeId, NodeKey, Role, User};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -1025,19 +1025,35 @@ async fn users_are_listed_and_read() {
         assert_eq!(list(wrong).await.0, StatusCode::BAD_REQUEST, "{wrong}");
     }
 
-    // Whoever used the console within 28 days is active.
-    for (days, status) in [(29, Value::Null), (27, json!("active"))] {
+    // Whoever was here within 28 days is active.
+    for (days, status) in [(29, "idle"), (27, "active")] {
         let at = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
-        let session = rustscale_plugin_api::NewWebSession {
-            user: bob.id,
-            token_hash: [days as u8; 32],
-            created_at: at,
-            expires_at: at + Duration::from_secs(30 * 24 * 3600),
-        };
-        store.create_web_session(session).await.unwrap();
+        store.mark_seen(&[], &[bob.id], at).await.unwrap();
         let (_, body) = call(&app, Some(&alices), "GET", &one, None).await;
         assert_eq!(body["status"], status, "{days} days ago");
+        assert_eq!(body["lastSeen"], crate::tailcfg::format_time(at));
     }
+    // So is whoever has a device that is connected, or was.
+    let hers = format!("/api/v2/users/{}", alice.id.0);
+    let mut online = Some(state.tailnet.connect(NodeId(1)));
+    for connected in [true, false] {
+        if !connected {
+            online.take();
+        }
+        let before = SystemTime::now() - Duration::from_secs(60);
+        let (_, body) = call(&app, Some(&alices), "GET", &hers, None).await;
+        assert_eq!(body["currentlyConnected"], connected);
+        assert_eq!(body["status"], "active");
+        let seen = crate::tailcfg::parse_time(body["lastSeen"].as_str().unwrap());
+        assert!(seen.unwrap() > before, "{body}");
+    }
+    // A tagged device is nobody's, whoever made its key.
+    let tags = ["tag:k8s".to_owned()].into();
+    let node = store.get_node(NodeId(1)).await.unwrap().unwrap();
+    let tagged = Node { tags, ..node };
+    store.update_node(tagged).await.unwrap();
+    let (_, body) = call(&app, Some(&alices), "GET", &hers, None).await;
+    assert_eq!(body["deviceCount"], 0);
 }
 
 #[tokio::test]
@@ -1459,6 +1475,7 @@ async fn devices_are_listed_tagged_and_deleted() {
     assert_eq!(first["os"], "linux");
     assert_eq!(first["clientVersion"], "1.90.0");
     assert_eq!(first["connectedToControl"], false);
+    assert!(first.get("lastSeen").is_none(), "never connected: {first}");
     assert_eq!(first["nodeKey"], nodes[0].node_key.to_string());
     assert_eq!(first["machineKey"], nodes[0].machine_key.to_string());
     assert_eq!(first["addresses"][0], nodes[0].ipv4.unwrap().to_string());
@@ -1468,6 +1485,19 @@ async fn devices_are_listed_tagged_and_deleted() {
     let (status, one) = call(&app, Some(&token), "GET", &path, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&one, first);
+    // A connected device was last seen now, one that left when it did.
+    let online = state.tailnet.connect(nodes[0].id);
+    let seen = async |connected: bool| {
+        let (_, one) = call(&app, Some(&token), "GET", &path, None).await;
+        assert_eq!(one["connectedToControl"], connected);
+        crate::tailcfg::parse_time(one["lastSeen"].as_str().unwrap()).unwrap()
+    };
+    let (first_look, second_look) = (seen(true).await, seen(true).await);
+    assert!(first_look < second_look && second_look <= SystemTime::now());
+    drop(online);
+    let left = seen(false).await;
+    assert!(left >= second_look);
+    assert_eq!(seen(false).await, left);
     let (_, all) = call(
         &app,
         Some(&token),

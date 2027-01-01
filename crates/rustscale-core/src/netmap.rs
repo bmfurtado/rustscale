@@ -52,6 +52,7 @@ pub struct NetMap {
     /// The user the node belongs to, if it has one; see [`Node::user`].
     pub user: Option<User>,
     /// Peers this node may see, each with whether it is currently online.
+    /// One that is not says when it last was in [`Node::last_seen`].
     pub peers: Vec<(Node, bool)>,
     /// Every user owning this node or one of its peers.
     pub users: Vec<User>,
@@ -231,8 +232,12 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
         .iter()
         .filter(|n| !self_expired && n.id != id && visible.contains(&n.id))
         .map(|n| {
-            let online = !crate::key_expired(n, now) && tailnet.is_online(n.id);
-            (as_told(n), online)
+            let presence = tailnet.presence(n);
+            let mut peer = as_told(n);
+            // None for one that is connected with an expired key: it is
+            // shown offline, but not as having gone.
+            peer.last_seen = presence.last_seen;
+            (peer, presence.online && !crate::key_expired(n, now))
         })
         .collect();
 

@@ -131,7 +131,15 @@ fn tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_devic
     assert!(!version.is_empty(), "{device}");
     assert_eq!(named(&devices, "laptop")["user"], "alice@local");
     assert_eq!(named(&devices, "laptop")["tags"], Value::Null);
-    assert_eq!(&api.ok(&["device", &device_id]).unwrap(), device);
+    // Asked for alone it is the same, but for the time it was last seen:
+    // it is connected, so that is the time of each answer.
+    let mut alone = api.ok(&["device", &device_id]).unwrap();
+    assert!(
+        alone["lastSeen"].as_str().unwrap() > device["lastSeen"].as_str().unwrap(),
+        "{alone}"
+    );
+    alone["lastSeen"] = device["lastSeen"].clone();
+    assert_eq!(&alone, device);
 
     // Tags: what the client holds or owns, and the device is told.
     let refused = api.call(&["set-tags", &device_id, "tag:other"]).unwrap();

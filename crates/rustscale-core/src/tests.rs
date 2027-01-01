@@ -30,6 +30,7 @@ mod netmaps;
 mod operations;
 mod pings;
 mod policy;
+mod presence;
 mod registration;
 mod relays;
 mod routes;

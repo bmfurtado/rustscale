@@ -56,6 +56,11 @@ pub struct User {
     /// login. Not known of a user from before this was kept.
     #[serde(default)]
     pub created_at: Option<SystemTime>,
+    /// When the user was last here, as last written down: the later of
+    /// when a device of theirs was last connected and when they last
+    /// signed in or used the admin console. `None` if never.
+    #[serde(default)]
+    pub last_seen: Option<SystemTime>,
 }
 
 /// A user's role, with Tailscale's names and meanings.
@@ -178,6 +183,7 @@ impl User {
             profile_pic_url: None,
             role: Role::Member,
             created_at: None,
+            last_seen: None,
         }
     }
 
@@ -386,6 +392,13 @@ pub struct Node {
     /// machine has the same.
     #[serde(default = "approved_by_default")]
     pub approved: bool,
+    /// When the node was last connected, as last written down: when its
+    /// last map stream ended, or now and then while it is connected.
+    /// `None` if it never was. Writing it down does not move the
+    /// tailnet's generation, so a node read earlier may hold an older
+    /// time.
+    #[serde(default)]
+    pub last_seen: Option<SystemTime>,
 }
 
 /// A node written down before devices could wait for approval was part
@@ -401,6 +414,12 @@ pub fn is_exit_route(route: &IpNet) -> bool {
 }
 
 impl Node {
+    /// The user whose device this is. A tagged node is nobody's, whoever
+    /// was behind its credential.
+    pub fn person(&self) -> Option<UserId> {
+        self.user.filter(|_| self.tags.is_empty())
+    }
+
     /// The routes the device offers to serve, as it last reported them
     /// in `Hostinfo.RoutableIPs`: subnets behind it, and the two exit
     /// routes if it offers to be an exit node. Sorted, without

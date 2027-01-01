@@ -1,8 +1,41 @@
-//! Which nodes have a map stream open.
+//! Which nodes have a map stream open, and when the others last had.
 
-use rustscale_types::NodeId;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::MutexGuard;
+use std::time::SystemTime;
 
-use crate::{Ping, Tailnet, ping};
+use rustscale_types::{Node, NodeId, UserId};
+
+use crate::{CoreResult, Ping, Tailnet, ping, within};
+
+/// The map streams of one node.
+#[derive(Debug, Default)]
+pub(crate) struct Streams {
+    open: usize,
+    /// When the last one ended. Ahead of what the store holds while that
+    /// is being written, and of what was read from the store before.
+    ended: Option<SystemTime>,
+}
+
+/// Whether a node is connected, and if not since when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presence {
+    pub online: bool,
+    /// When a node that is not connected last was; `None` if it never
+    /// was, and for one that is connected, which is seen now.
+    pub last_seen: Option<SystemTime>,
+}
+
+impl Presence {
+    /// When the node was last connected, which is `now` while it is.
+    pub fn seen_by(self, now: SystemTime) -> Option<SystemTime> {
+        if self.online {
+            Some(now)
+        } else {
+            self.last_seen
+        }
+    }
+}
 
 /// Keeps a node marked online; dropping it marks the stream closed.
 #[derive(Debug)]
@@ -29,15 +62,14 @@ impl Drop for Connection {
 }
 
 impl Tailnet {
+    fn connections(&self) -> MutexGuard<'_, HashMap<NodeId, Streams>> {
+        let connections = self.inner.connections.lock();
+        connections.unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Mark a node connected for as long as the returned guard lives.
     pub fn connect(&self, node: NodeId) -> Connection {
-        *self
-            .inner
-            .connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(node)
-            .or_default() += 1;
+        self.connections().entry(node).or_default().open += 1;
         self.health().connected(node);
         self.stop_inactivity_timeout(node);
         let pings = self.inner.pings.add(node);
@@ -60,39 +92,41 @@ impl Tailnet {
     }
 
     pub fn is_online(&self, node: NodeId) -> bool {
-        self.inner
-            .connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&node)
-            .is_some_and(|n| *n > 0)
+        self.connections().get(&node).is_some_and(|s| s.open > 0)
+    }
+
+    /// Whether `node` is connected, and if not when it last was. Right
+    /// also for a node read from the store a while ago.
+    pub fn presence(&self, node: &Node) -> Presence {
+        match self.connections().get(&node.id) {
+            Some(streams) if streams.open > 0 => Presence {
+                online: true,
+                last_seen: None,
+            },
+            streams => Presence {
+                online: false,
+                last_seen: streams.and_then(|s| s.ended).max(node.last_seen),
+            },
+        }
     }
 
     /// How many nodes have a map stream open.
     pub fn connected_nodes(&self) -> usize {
-        self.inner
-            .connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.connections().values().filter(|s| s.open > 0).count()
     }
 
     fn disconnect(&self, node: NodeId) {
         let now_offline = {
-            let mut conns = self
-                .inner
-                .connections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let count = conns.entry(node).or_default();
-            *count = count.saturating_sub(1);
-            let offline = *count == 0;
-            if offline {
-                conns.remove(&node);
-            }
-            offline
+            let mut connections = self.connections();
+            let streams = connections.entry(node).or_default();
+            streams.open = streams.open.saturating_sub(1);
+            (streams.open == 0).then(|| {
+                let now = SystemTime::now();
+                streams.ended = Some(now);
+                now
+            })
         };
-        if now_offline {
+        if let Some(at) = now_offline {
             {
                 // Checked under the lock `connect` starts the session
                 // under, so a node that connected in the meantime keeps
@@ -103,7 +137,53 @@ impl Tailnet {
                 }
             }
             self.start_inactivity_timeout(node, self.inner.config.ephemeral_inactivity_timeout);
+            let tailnet = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = tailnet.mark_nodes_seen(&[node], at).await {
+                    tracing::warn!(node = node.0, error = %e, "noting when a node was last seen");
+                }
+            });
         }
         self.notify_changed();
+    }
+
+    /// Write down that the nodes connected now are. When a node
+    /// disconnects that is written at once; this is for a server that
+    /// stops with nodes connected, whether it is asked to or not.
+    pub async fn note_connected_nodes(&self) -> CoreResult<()> {
+        let connected: Vec<NodeId> = {
+            let connections = self.connections();
+            let open = connections.iter().filter(|(_, s)| s.open > 0);
+            open.map(|(id, _)| *id).collect()
+        };
+        if connected.is_empty() {
+            return Ok(());
+        }
+        self.mark_nodes_seen(&connected, SystemTime::now()).await
+    }
+
+    /// Write down that `nodes` were connected at `at`, and with them the
+    /// users they belong to. No generation is bumped: whoever needs the
+    /// time asks [`Self::presence`].
+    async fn mark_nodes_seen(&self, nodes: &[NodeId], at: SystemTime) -> CoreResult<()> {
+        let snapshot = self.snapshot().await?;
+        let nodes: BTreeSet<NodeId> = nodes.iter().copied().collect();
+        let users: BTreeSet<UserId> = (snapshot.nodes.iter().chain(&snapshot.waiting))
+            .filter(|node| nodes.contains(&node.id))
+            .filter_map(Node::person)
+            .collect();
+        let (nodes, users) = (Vec::from_iter(nodes), Vec::from_iter(users));
+        within(&self.ctx(), async {
+            Ok(self.store().mark_seen(&nodes, &users, at).await?)
+        })
+        .await
+    }
+
+    /// Forget the nodes that are neither connected nor among `nodes`, all
+    /// there are.
+    pub(crate) fn forget_deleted(&self, nodes: &[Node]) {
+        let stored: BTreeSet<NodeId> = nodes.iter().map(|node| node.id).collect();
+        let mut connections = self.connections();
+        connections.retain(|id, streams| streams.open > 0 || stored.contains(id));
     }
 }

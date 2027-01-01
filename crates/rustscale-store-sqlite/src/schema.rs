@@ -339,6 +339,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE auth_keys DROP COLUMN used;",
     // 23: when a key was revoked.
     "ALTER TABLE auth_keys ADD COLUMN revoked_at INTEGER;",
+    // 24: when a node was last connected and a user last here. Not known
+    // from before.
+    "ALTER TABLE nodes ADD COLUMN last_seen INTEGER;
+    ALTER TABLE users ADD COLUMN last_seen INTEGER;",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.

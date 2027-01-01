@@ -181,9 +181,12 @@ impl<A: Access> StoreOps for Memory<A> {
             .values()
             .find(|u| u.provider == profile.identity)
             .map(|u| u.id);
-        let (role, created_at) = existing.map_or_else(
-            || (Role::Member, Some(SystemTime::now())),
-            |id| (s.users[&id].role, s.users[&id].created_at),
+        let (role, created_at, last_seen) = existing.map_or_else(
+            || (Role::Member, Some(SystemTime::now()), None),
+            |id| {
+                let user = &s.users[&id];
+                (user.role, user.created_at, user.last_seen)
+            },
         );
         let id = existing.unwrap_or_else(|| {
             s.next_user += 1;
@@ -198,6 +201,7 @@ impl<A: Access> StoreOps for Memory<A> {
             profile_pic_url: profile.profile_pic_url,
             role,
             created_at,
+            last_seen,
         };
         s.users.insert(id, user.clone());
         Ok(user)
@@ -347,6 +351,26 @@ impl<A: Access> StoreOps for Memory<A> {
         s.ssh_check_proofs
             .retain(|(source, destination), _| *source != id && *destination != id);
         Ok(s.nodes.remove(&id).is_some())
+    }
+
+    async fn mark_seen(
+        &self,
+        nodes: &[NodeId],
+        users: &[UserId],
+        at: SystemTime,
+    ) -> PluginResult<()> {
+        let mut s = self.lock().await;
+        for id in nodes {
+            if let Some(node) = s.nodes.get_mut(id) {
+                node.last_seen = node.last_seen.max(Some(at));
+            }
+        }
+        for id in users {
+            if let Some(user) = s.users.get_mut(id) {
+                user.last_seen = user.last_seen.max(Some(at));
+            }
+        }
+        Ok(())
     }
 
     async fn create_auth_key(&self, new: NewAuthKey) -> PluginResult<AuthKey> {

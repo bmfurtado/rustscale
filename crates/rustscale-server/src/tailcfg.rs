@@ -207,6 +207,12 @@ pub struct PeerChange {
     pub disco_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
+    /// Comes with `online: false`.
+    #[serde(
+        serialize_with = "go_time_out",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_seen: Option<SystemTime>,
     #[serde(
         serialize_with = "go_time_out",
         skip_serializing_if = "Option::is_none"
@@ -230,6 +236,7 @@ impl PeerChange {
             key: changed(old.key != new.key).map(|()| new.key.clone()),
             disco_key: changed(old.disco_key != new.disco_key).and(new.disco_key.clone()),
             online: changed(old.online != new.online).and(new.online),
+            last_seen: changed(old.last_seen != new.last_seen).and(new.last_seen),
             key_expiry: changed(old.key_expiry != new.key_expiry).and(new.key_expiry),
             cap: if old.cap != new.cap { new.cap } else { 0 },
         };
@@ -250,6 +257,13 @@ impl PeerChange {
         }
         if self.online.is_some() {
             node.online = self.online;
+        }
+        if self.last_seen.is_some() {
+            node.last_seen = self.last_seen;
+        } else if self.online == Some(true) {
+            // The client keeps the time it has, which no longer says
+            // anything: it is told a new one when the peer goes offline.
+            node.last_seen = None;
         }
         if self.key_expiry.is_some() {
             node.key_expiry = self.key_expiry;
@@ -362,6 +376,13 @@ pub struct Node {
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
+    /// When a peer that is offline was last connected. Never there for
+    /// one that is online, as on Tailscale, nor for the node itself.
+    #[serde(
+        serialize_with = "go_time_out",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_seen: Option<SystemTime>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub machine_authorized: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -699,6 +720,28 @@ mod tests {
                 "KeyExpiry": "1970-01-01T00:00:01Z",
             })
         );
+
+        // A peer that is online has no time it was last seen: the client
+        // keeps the one it had.
+        let seen = Node {
+            last_seen: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            ..old.clone()
+        };
+        let online = Node {
+            online: Some(true),
+            ..old.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(PeerChange::between(&seen, &online)).unwrap(),
+            serde_json::json!({"NodeID": 2, "Online": true})
+        );
+        assert_eq!(
+            serde_json::to_value(PeerChange::between(&online, &seen)).unwrap(),
+            serde_json::json!({
+                "NodeID": 2, "Online": false, "LastSeen": "1970-01-01T00:00:01Z",
+            })
+        );
+        assert_eq!(PeerChange::between(&seen, &old), None);
 
         // The version of the peer's client, once it is heard or changes.
         let new = Node {

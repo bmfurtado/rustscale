@@ -1186,6 +1186,7 @@ fn ts_node(
         created: Some(node.created_at),
         tags: node.tags.into_iter().collect(),
         online,
+        last_seen: node.last_seen.filter(|_| online == Some(false)),
         // Of a peer this is always so: a device that waits for approval
         // is nobody's peer.
         machine_authorized: node.approved,
