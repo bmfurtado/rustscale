@@ -55,7 +55,11 @@ Lean is needed to run these checks and not to build or run the server.
 Answers to what a device itself began, which the client lets in whatever
 the policy says.
 
-How long an SSH check lasts, and which policies are refused. No capture
+How long an SSH check lasts. Of the policies that are refused, those
+refused over how something is written (a port, a time, a capability's
+name) or over the policy's own tests: the specification only says which
+names may stand where, and that they have to be defined. A rule without
+destinations is no rule to it, whatever it has as sources. No capture
 shows what Tailscale says to someone who asks for a tag, so who may give
 one is only compared with the engine. That trying the chosen addresses
 and ports tries everything is argued in a comment, not proved.

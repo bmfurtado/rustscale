@@ -81,6 +81,8 @@ structure Rule where
   capabilities : List Capability := []
   /-- Tags of the routers the traffic has to go through, if any. -/
   via : List String
+  /-- Whether it comes from `grants`, which is stricter than `acls`. -/
+  isGrant : Bool := false
 deriving Repr, Inhabited
 
 def Rule.capable (r : Rule) : Bool := !r.capabilities.isEmpty
@@ -88,10 +90,15 @@ def Rule.capable (r : Rule) : Bool := !r.capabilities.isEmpty
 def Rule.paired (r : Rule) : Bool := r.capabilities.any (companion ·.name |>.isSome)
 
 structure Policy where
-  groups : List (String × List String)
+  /-- The members of each group: users, or the policy is refused. -/
+  groups : List (String × List Selector)
   hosts : List (String × Prefix)
   /-- `none` when the file has neither `acls` nor `grants`. -/
   rules : Option (List Rule)
 deriving Repr, Inhabited
+
+/-- The names of the users in a group. -/
+def Policy.members (p : Policy) (group : String) : List String :=
+  ((p.groups.lookup group).getD []).filterMap fun | .user n => some n | _ => none
 
 end PolicySpec

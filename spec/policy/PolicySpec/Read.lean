@@ -5,8 +5,9 @@ import PolicySpec.Ssh
 import PolicySpec.Capabilities
 
 /-! Reads policies, tailnets and filters from JSON. A policy comes as the
-text an administrator wrote, without comments, and is one that was
-accepted: what is refused, and with what words, is not described here. -/
+text an administrator wrote, without comments. What is written in a way
+this cannot read ends in an error; whether the service reads it is not
+described here. -/
 
 namespace PolicySpec.Read
 
@@ -177,7 +178,8 @@ def grant (j : Json) : Result (List Rule) := do
     | none | some .null => pure []
     | some app => capabilities app
   (← texts o ["dst"]).mapM fun dst => return {
-    sources, destination := ← selector dst, services := services.flatten, via, capabilities }
+    sources, destination := ← selector dst, services := services.flatten, via, capabilities,
+    isGrant := true }
 
 def policy (j : Json) : Result Policy := do
   let o ← fields j
@@ -190,18 +192,12 @@ def policy (j : Json) : Result Policy := do
     | none | some .null => .ok none
     | some j => do return some (← (← j.getArr?).toList.mapM read).flatten
   let groups ← (← entries "groups").mapM fun (name, members) => do
-    let members ← (← members.getArr?).toList.mapM Json.getStr?
-    return (name, members.map fun m => if m.endsWith "@" then (m.dropEnd 1).toString else m)
+    return (name, ← (← members.getArr?).toList.mapM fun m => do selector (← m.getStr?))
   let hosts ← (← entries "hosts").mapM fun (name, at_) => do
     return (name, ← orFail s!"host {name}" (prefix? (← at_.getStr?)))
   let rules ← match ← section? "grants" grant, ← section? "acls" acl with
     | none, none => pure none
     | a, b => pure (some (a.getD [] ++ b.getD []))
-  -- A kind of selector this does not know would look like a host.
-  for rule in rules.getD [] do
-    for s in rule.destination :: rule.sources do
-      if let .host name := s then
-        if (hosts.lookup name).isNone then throw s!"no host {name}"
   return ⟨groups, hosts, rules⟩
 
 /-- The sections `nodeAttrs`, `autoApprovers` and `tagOwners`. The

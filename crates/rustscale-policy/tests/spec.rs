@@ -19,7 +19,8 @@ use std::sync::Mutex;
 use ipnet::IpNet;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
-use rustscale_policy::{Policy, PolicyNode, PolicyUser, Router, Tailnet, hujson};
+use rustscale_plugin_api::{Ctx, PolicyEngine, RequestId, TailnetView};
+use rustscale_policy::{AclPolicyEngine, Policy, PolicyNode, PolicyUser, Router, Tailnet, hujson};
 use rustscale_types::{FilterRule, SshAction, SshRule};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -28,7 +29,7 @@ mod captures;
 mod cases;
 mod wire;
 use captures::CapturedRoutes;
-use cases::{Case, case_with_own_users};
+use cases::{Case, case_with_own_users, misplaced};
 
 /// What devices were sent, by device. One that is not listed is not
 /// judged.
@@ -138,9 +139,37 @@ impl Spec {
             .iter()
             .map(|r| json!({"id": r.id, "serving": r.serving, "standby": r.standby}))
             .collect();
-        let question = json!({"policy": policy, "users": users, "nodes": nodes, "filters": answers.filters, "peers": answers.peers,
+        let question = json!({"policy": policy, "zones": cases::zones(), "users": users, "nodes": nodes, "filters": answers.filters, "peers": answers.peers,
                 "routers": routers, "routes": answers.routes, "ssh": answers.ssh, "attributes": answers.attributes,
                 "approvals": answers.approvals, "tagging": answers.tagging});
+        let answer = self.ask(&question)?;
+        match answer["wrong"].as_array() {
+            Some(wrong) => Ok(wrong.clone()),
+            None => Err(TestCaseError::fail(format!(
+                "the specification does not take the policy: {answer}"
+            ))),
+        }
+    }
+
+    /// Why `policy` is to be refused: what it puts where it may not
+    /// stand, or names without defining it. An error if the
+    /// specification cannot read it.
+    fn faults(&mut self, policy: &str) -> Result<Result<Vec<String>, String>, TestCaseError> {
+        let Ok(policy) = hujson::to_json(policy) else {
+            return Ok(Err("no JSON".to_owned()));
+        };
+        let policy: Value = serde_json::from_str(&policy).unwrap();
+        let answer = self.ask(&json!({
+            "policy": policy, "zones": cases::zones(), "users": [], "nodes": [],
+        }))?;
+        if let Some(error) = answer["error"].as_str() {
+            return Ok(Err(error.to_owned()));
+        }
+        let faults = answer.get("faults").cloned().unwrap_or_else(|| json!([]));
+        Ok(Ok(serde_json::from_value(faults).unwrap()))
+    }
+
+    fn ask(&mut self, question: &Value) -> Result<Value, TestCaseError> {
         let mut line = String::new();
         let asked =
             writeln!(self.questions, "{question}").and_then(|()| self.answers.read_line(&mut line));
@@ -152,15 +181,8 @@ impl Spec {
                 "the specification ended instead of answering: {status:?}"
             )));
         }
-        let answer: Value = serde_json::from_str(&line)
-            .unwrap_or_else(|e| panic!("the specification answered {line:?}: {e}"));
-        match answer["wrong"].as_array() {
-            Some(wrong) => Ok(wrong.clone()),
-            None => Err(TestCaseError::fail(format!(
-                "the specification cannot read the case: {}",
-                answer["error"]
-            ))),
-        }
+        Ok(serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("the specification answered {line:?}: {e}")))
     }
 }
 
@@ -532,6 +554,78 @@ const WITH_FUNNEL: &[&str] = &[
     "https://tailscale.com/cap/warn-funnel-no-https",
 ];
 
+/// Parts of what Tailscale answers to policies the specification has
+/// nothing against, because of how something in them is written or of a
+/// part of the policy that is not described.
+const REFUSED_FOR_ELSE: &[&str] = &[
+    // The policy's own tests.
+    "test(s) failed",
+    "SSH tests ",
+    // `derpMap`, `ipPool` and fields that do not exist.
+    "derpMap",
+    "DERP",
+    "region ID",
+    "IPPool",
+    "json: unknown field",
+    // How names, ports, prefixes, actions, times and logins are written.
+    "action must be specified",
+    "is not a valid action",
+    "action=\"deny\" is not supported",
+    "port range",
+    "has non-address bits set",
+    "capability name must",
+    "tag names must start with a letter",
+    "acceptEnv values cannot be empty",
+    "checkPeriod",
+    "time: invalid duration",
+    "user \"\" is not valid",
+    "user \"*\" is not valid",
+    // Tailscale knows which e-mail domains belong to a tailnet.
+    "is not a domain associated with your organization",
+];
+
+/// The specification has something against every policy Tailscale refused
+/// over what it names where, and nothing against those it accepted.
+#[test]
+#[ignore = "needs Lean"]
+fn the_specification_refuses_what_tailscale_refuses() {
+    let mut spec = Spec::start();
+    let mut wrong = Vec::new();
+    let (mut accepted, mut refused) = (0, 0);
+    for category in [
+        "acl",
+        "grant",
+        "routes",
+        "nodeattrs",
+        "ssh",
+        "ssh-forwarding",
+        "policytest",
+        "sshtest",
+    ] {
+        for capture in captures::load::<Value>(category) {
+            let faults = spec.faults(&capture.policy).unwrap();
+            let Some(error) = &capture.error else {
+                accepted += 1;
+                if faults != Ok(vec![]) {
+                    wrong.push(format!("{}: accepted, but {faults:?}", capture.test_id));
+                }
+                continue;
+            };
+            let for_else = REFUSED_FOR_ELSE.iter().any(|part| error.contains(part));
+            let found = faults != Ok(vec![]);
+            refused += usize::from(found);
+            // A policy can have more than one thing wrong with it, and
+            // Tailscale names the first it comes to.
+            if !found && !for_else {
+                wrong.push(format!("{}: {error:?}, but {faults:?}", capture.test_id));
+            }
+        }
+    }
+    println!("{accepted} accepted policies and {refused} refused ones judged");
+    assert!(accepted >= 800 && refused >= 80, "{accepted}, {refused}");
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// What the engine says to everyone who could ask for tags, for each tag
 /// and for some two at once.
 fn tagging(policy: &Policy, users: &[PolicyUser]) -> Vec<Value> {
@@ -629,6 +723,26 @@ fn hold_engine_against(
     Ok(())
 }
 
+/// Fails where the engine refuses a policy and the specification does
+/// not, or the other way around. Returns whether both do.
+fn hold_refusal_against(spec: &mut Spec, text: &str) -> Result<bool, TestCaseError> {
+    // As the server asks, which knows what DNS zones there are.
+    let view = TailnetView {
+        users: &[],
+        nodes: &[],
+        zones: &cases::zones(),
+    };
+    let refused = AclPolicyEngine::new()
+        .check(&Ctx::start(RequestId(0)), Some(view), text)
+        .err();
+    let faults = spec.faults(text)?.map_err(TestCaseError::fail)?;
+    prop_assert!(
+        refused.is_some() != faults.is_empty(),
+        "the engine says {refused:?}, the specification {faults:?}"
+    );
+    Ok(refused.is_some())
+}
+
 /// A case random policies hardly ever reach. A grant sends `tag:b` to the
 /// office through `tag:a`, and another router serves the office. The
 /// office may use the drives of `tag:b`, so `tag:b` holds the other half
@@ -683,8 +797,9 @@ fn the_engine_does_what_the_specification_says() {
     });
     let result = runner.run(&case_with_own_users(), |case| {
         let text = case.policy.to_string();
-        let Ok(policy) = Policy::parse(&text) else {
-            return Ok(());
+        let policy = match Policy::parse(&text) {
+            Ok(policy) => policy,
+            Err(_) => return hold_refusal_against(&mut spec.borrow_mut(), &text).map(|_| ()),
         };
         judged.set(judged.get() + 1);
         let (users, nodes) = (case.users(), case.nodes());
@@ -698,6 +813,32 @@ fn the_engine_does_what_the_specification_says() {
         )
     });
     println!("{} of {cases} policies judged", judged.get());
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+}
+
+/// Random policies in which names stand where they may not, or are not
+/// defined, are refused when the specification says so and only then.
+#[test]
+#[ignore = "needs Lean"]
+fn the_engine_refuses_what_the_specification_refuses() {
+    let spec = std::cell::RefCell::new(Spec::start());
+    let cases = from_env("RUSTSCALE_FUZZ_CASES", 3000) * 3;
+    let refused = std::cell::Cell::new(0);
+    let mut runner = TestRunner::new(Config {
+        cases,
+        rng_seed: RngSeed::Fixed(from_env("RUSTSCALE_FUZZ_SEED", 6)),
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let result = runner.run(&misplaced(), |case| {
+        let text = case.policy.to_string();
+        let is_refused = hold_refusal_against(&mut spec.borrow_mut(), &text)?;
+        refused.set(refused.get() + u32::from(is_refused));
+        Ok(())
+    });
+    println!("{} of {cases} policies refused", refused.get());
     if let Err(e) = result {
         panic!("{e}");
     }

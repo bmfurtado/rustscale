@@ -3,7 +3,7 @@
 // Each test that uses this module needs another part of it.
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use ipnet::IpNet;
@@ -82,6 +82,12 @@ fn some_of(names: &[&'static str]) -> impl Strategy<Value = Vec<&'static str>> +
 
 fn host() -> BoxedStrategy<String> {
     select(HOSTS).prop_map(|(name, _)| name.to_owned()).boxed()
+}
+
+/// The DNS zones of the tailnet, by their names alone.
+pub fn zones() -> BTreeSet<String> {
+    let names = ZONES.iter().map(|zone| zone["zone:".len()..].to_owned());
+    names.collect()
 }
 
 /// How often a zone is named, next to the weights of the other names.
@@ -424,6 +430,94 @@ pub fn case_with_own_users() -> impl Strategy<Value = Case> {
             }
         },
     )
+}
+
+/// Everything a policy can name, some of it defined nowhere.
+const NAMES: &[&str] = &[
+    "alice@example.com",
+    "bob@example.com",
+    "user:*@example.com",
+    "group:x",
+    "group:undefined",
+    "tag:a",
+    "tag:undefined",
+    "zone:lisbon",
+    "zone:undefined",
+    "office",
+    "first",
+    "undefined",
+    "*",
+    "10.33.0.0/16",
+    "100.64.0.2",
+    "fd7a:115c:a1e0:b1a::/96",
+    "0.0.0.0/0",
+    "::/0",
+    "autogroup:member",
+    "autogroup:tagged",
+    "autogroup:admin",
+    "autogroup:self",
+    "autogroup:internet",
+    "autogroup:danger-all",
+];
+
+/// The same with some names in `policy` replaced by others, whether or not
+/// those may stand there, and now and then a grant that gives nothing.
+pub fn misplaced() -> impl Strategy<Value = Case> {
+    let change = (any::<prop::sample::Index>(), one_of(NAMES));
+    let changes = prop::collection::vec(change, 0..3);
+    let empty = prop::bool::weighted(0.05);
+    (case_with_own_users(), changes, empty).prop_map(|(mut case, changes, empty)| {
+        for (index, name) in changes {
+            let mut places = Vec::new();
+            for (section, value) in case.policy.as_object_mut().unwrap() {
+                places_of_names(section, value, &mut places);
+            }
+            if places.is_empty() {
+                continue;
+            }
+            let (ports, place) = places.swap_remove(index.index(places.len()));
+            let old = place.as_str().unwrap();
+            *place = match old.rsplit_once(':').filter(|_| ports) {
+                Some((_, ports)) => format!("{name}:{ports}").into(),
+                None => name.into(),
+            };
+        }
+        if empty && let Some(Value::Array(grants)) = case.policy.get_mut("grants") {
+            for grant in grants {
+                grant.as_object_mut().unwrap().remove("ip");
+            }
+        }
+        case
+    })
+}
+
+/// Where in `value` names stand, and whether ports follow them there.
+fn places_of_names<'a>(field: &str, value: &'a mut Value, into: &mut Vec<(bool, &'a mut Value)>) {
+    match value {
+        Value::String(_) => into.push((field == "dst:", value)),
+        Value::Array(list) => {
+            for entry in list {
+                let Value::Object(rule) = entry else {
+                    places_of_names(field, entry, into);
+                    continue;
+                };
+                for (key, value) in rule {
+                    match key.as_str() {
+                        "dst" if field == "acls" => places_of_names("dst:", value, into),
+                        "src" | "dst" | "via" | "target" => places_of_names(key, value, into),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // `groups`, `tagOwners` and `autoApprovers`.
+        Value::Object(entries) if field != "hosts" => {
+            for (key, value) in entries {
+                places_of_names(key, value, into);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Case {
