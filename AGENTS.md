@@ -20,11 +20,13 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo xtask conformance
+cargo test -p rustscale-policy -- --ignored   # needs Go
 cargo test -p rustscale-harness -p rustscale-server -- --ignored   # needs Docker, Go, kind, kubectl, helm
 ```
 
-Run the first four before every push, and the Docker tests when you touch
-anything a Tailscale client can observe. When you touch the admin console
+Run the first four before every push, the fifth when you touch the policy
+engine, and the Docker tests when you touch anything a Tailscale client
+can observe. When you touch the admin console
 (`web/`, `crates/rustscale-web-ui`, the server's `/admin` routes), build
 it first with `npm ci && npm run build` in `web/` and run
 `cargo test -p rustscale-server --test console -- --ignored`, which drives

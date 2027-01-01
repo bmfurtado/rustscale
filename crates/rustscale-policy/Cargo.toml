@@ -17,8 +17,12 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Makes up the policies compared with Headscale's engine, and cuts one
+# that differs down to what matters.
+proptest = { version = "1", default-features = false, features = ["std"] }
 rustscale-plugin-api = { workspace = true, features = ["testing"] }
 ruzstd.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

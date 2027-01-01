@@ -651,6 +651,7 @@ source = "headscale"
 description = "ACL rules compiled to packet filters"
 status = "partial"
 tests = [
+    "rustscale-policy::policies_mean_the_same_as_on_headscale",
     "rustscale-policy::acl_packet_filters_match_tailscale",
     "rustscale-policy::acl_peer_visibility_matches_tailscale",
     "rustscale-policy::acl_policies_tailscale_rejects_are_rejected_with_its_message",
@@ -701,6 +702,7 @@ description = "Grants syntax"
 # the routers it names, checked against Tailscale's captures.
 status = "partial"
 tests = [
+    "rustscale-policy::policies_mean_the_same_as_on_headscale",
     "rustscale-policy::grant_packet_filters_match_tailscale",
     "rustscale-policy::grant_peer_visibility_matches_tailscale",
     "rustscale-policy::grants_steer_routes_to_the_routers_tailscale_steers_them_to",

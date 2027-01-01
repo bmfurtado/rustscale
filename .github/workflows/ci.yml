@@ -105,6 +105,23 @@ jobs:
       - name: Official clients against reference Headscale and against rustscale
         run: cargo test -p rustscale-harness -p rustscale-server -- --ignored --test-threads=2 --skip tailscales_kubernetes_operator
 
+  policies:
+    name: random policies against Headscale's engine
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-policies-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Headscale's policy engine is a Go library.
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: crates/rustscale-policy/policyoracle/go.mod
+          cache-dependency-path: crates/rustscale-policy/policyoracle/go.sum
+      - run: cargo test -p rustscale-policy --test headscale_fuzz -- --ignored --nocapture
+
   kubernetes:
     name: kubernetes operator (tailscale ${{ matrix.tailscale }})
     runs-on: ubuntu-latest
@@ -133,7 +150,7 @@ jobs:
   # other job belongs in `needs`. Cancelled jobs count as failed.
   passed:
     name: CI passed
-    needs: [check, deny, integration, kubernetes]
+    needs: [check, deny, integration, policies, kubernetes]
     # Without this the job is skipped when one of the others fails, and
     # GitHub takes a skipped check for a passed one.
     if: always()
