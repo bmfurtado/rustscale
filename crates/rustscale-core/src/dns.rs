@@ -592,7 +592,7 @@ pub fn fqdn(node: &Node, base_domain: &str) -> String {
 
 /// The domain the nodes of `zone` are named directly under: the base
 /// domain for those in none.
-pub(crate) fn zone_domain(zone: Option<&str>, base_domain: &str) -> String {
+pub fn zone_domain(zone: Option<&str>, base_domain: &str) -> String {
     match zone {
         Some(zone) => format!("{zone}.{base_domain}"),
         None => base_domain.to_owned(),
