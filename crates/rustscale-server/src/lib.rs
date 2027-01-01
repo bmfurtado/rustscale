@@ -5,11 +5,15 @@
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
 //! on a Unix socket. [`metrics_router`] serves Prometheus metrics, on a
 //! listener of its own.
+//! [`App`] is the whole program, for people who build their own with more
+//! plugins (`docs/plugins.md`).
 
 pub mod admin;
 pub mod api;
+mod app;
 #[cfg(feature = "client-versions")]
 pub mod client_versions;
+mod commands;
 pub mod config;
 mod control;
 #[cfg(feature = "derp-server")]
@@ -17,6 +21,7 @@ pub mod derp;
 mod login;
 pub mod metrics;
 pub mod offline;
+mod plugins;
 pub mod tailcfg;
 pub mod tcp;
 mod web;
@@ -31,7 +36,7 @@ use axum::routing::get;
 use rustscale_auth_preauth::PreAuthKeys;
 use rustscale_core::{CoreConfig, Plugins, Tailnet};
 use rustscale_noise::ControlKey;
-use rustscale_plugin_api::{StaticDerpSource, Store};
+use rustscale_plugin_api::{DnsProvider, Plugin, StaticDerpSource, Store};
 use rustscale_policy::AclPolicyEngine;
 use rustscale_store_memory::MemoryStore;
 use rustscale_store_sqlite::SqliteStore;
@@ -39,6 +44,9 @@ use rustscale_types::DerpMap;
 
 use crate::config::{Config, StoreConfig};
 use crate::metrics::Metrics;
+use crate::plugins::Extensions;
+
+pub use crate::app::App;
 
 /// What every request handler needs.
 #[derive(Debug, Clone)]
@@ -109,10 +117,15 @@ impl AppState {
     }
 
     /// The state of a server run from `config`: [`build_tailnet`], with
-    /// the store's calls timed in the state's metrics.
-    pub async fn build(config: &Config, control_key: Arc<ControlKey>) -> anyhow::Result<Self> {
+    /// the store's calls timed in the state's metrics. `plugins` are the
+    /// ones of this build that `config` may have sections for.
+    pub async fn build(
+        config: &Config,
+        control_key: Arc<ControlKey>,
+        plugins: &[Arc<dyn Plugin>],
+    ) -> anyhow::Result<Self> {
         let metrics = Arc::new(Metrics::new());
-        let tailnet = tailnet_from(config, Some(&metrics)).await?;
+        let tailnet = tailnet_from(config, plugins, Some(&metrics)).await?;
         let mut state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
         state.api_enabled = config.api.enabled;
         state.default_policy = config.policy.default;
@@ -162,13 +175,14 @@ fn names_that_fit_two_users(
 ///
 /// Not part of [`Config::load`]: commands that only talk to a running
 /// server read the config too, and must work without that access.
-pub fn check_config(config: &Config) -> anyhow::Result<()> {
+pub fn check_config(config: &Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()> {
+    let extensions = Extensions::build(config, plugins)?;
     for oidc in config.login_providers() {
         let settings = oidc_settings(oidc).with_context(|| oidc.section())?;
         settings.check().with_context(|| oidc.section())?;
     }
     if config.dns.certificates.enabled {
-        dns_plugins(&config.dns.certificates)?;
+        dns_plugins(&config.dns.certificates, extensions.dns)?;
     }
     #[cfg(feature = "derp-url")]
     if !config.derp.urls.is_empty() {
@@ -197,9 +211,10 @@ fn is_there(path: &std::path::Path) -> anyhow::Result<bool> {
 
 /// Build the tailnet from config by instantiating the selected plugins,
 /// and put the stored policy in force. With OIDC configured this contacts
-/// the provider, and fails if it cannot be reached.
+/// the provider, and fails if it cannot be reached. Takes no plugins but
+/// rustscale's own; see [`AppState::build`].
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
-    tailnet_from(config, None).await
+    tailnet_from(config, &[], None).await
 }
 
 fn open_store(config: &StoreConfig) -> anyhow::Result<Arc<dyn Store>> {
@@ -253,7 +268,17 @@ fn core_config(config: &Config) -> anyhow::Result<CoreConfig> {
     })
 }
 
-async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow::Result<Tailnet> {
+async fn tailnet_from(
+    config: &Config,
+    plugins: &[Arc<dyn Plugin>],
+    metrics: Option<&Arc<Metrics>>,
+) -> anyhow::Result<Tailnet> {
+    // First, so that a mistake in their settings is found before the
+    // database is touched.
+    let extensions = Extensions::build(config, plugins)?;
+    for name in config.plugins.keys() {
+        tracing::info!(plugin = name, "plugin enabled");
+    }
     let store = open_store(&config.store)?;
     let store = match metrics {
         Some(metrics) => metrics.timed_store(store),
@@ -287,10 +312,15 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             Err(error) => return Err(error.context(section)),
         }
     }
+    plugins.interactive.extend(extensions.login);
     login::check_providers(&config.server_url, &plugins.interactive)?;
     // The key provider asks the policy about a key's tags before spending
     // the key; the core refuses the registration either way.
     plugins.auth.push(Arc::new(PreAuthKeys::new()));
+    if !extensions.registration.is_empty() {
+        plugins.auth.push(Arc::new(plugins::OwnCredentials));
+        plugins.auth.extend(extensions.registration);
+    }
     plugins.policy = Some(policy_engine(config));
     // Fetched maps first, so a region written in the config replaces a
     // fetched one with the same id.
@@ -309,6 +339,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             Some(source)
         }
     };
+    plugins.derp.extend(extensions.relays);
     // The server's own relay is announced with the relays written in the
     // config; the two never share an id.
     let mut own_regions = config.derp.regions.clone();
@@ -323,7 +354,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
     }
     let certificates = &config.dns.certificates;
     if certificates.enabled {
-        let (provider, propagation) = dns_plugins(certificates)?;
+        let (provider, propagation) = dns_plugins(certificates, extensions.dns)?;
         plugins.dns = Some(provider);
         plugins.dns_propagation = propagation;
         tracing::info!(
@@ -382,12 +413,36 @@ type DnsPlugins = (
     Option<Arc<dyn rustscale_plugin_api::DnsPropagation>>,
 );
 
-/// The DNS provider the config names, and what tells when its records
-/// can be seen.
+/// The DNS provider, `from_plugin` or the one the config names, and what
+/// tells when its records can be seen.
 #[cfg(feature = "certificates")]
-fn dns_plugins(certificates: &config::Certificates) -> anyhow::Result<DnsPlugins> {
-    use base64::Engine;
+fn dns_plugins(
+    certificates: &config::Certificates,
+    from_plugin: Option<Arc<dyn DnsProvider>>,
+) -> anyhow::Result<DnsPlugins> {
     use rustscale_dns_propagation::AuthoritativeCheck;
+
+    let provider = match from_plugin {
+        Some(provider) => provider,
+        None => configured_dns_provider(certificates)?,
+    };
+    // Also with no wait for records to show: it is what tells whether
+    // a node's name is in use already.
+    let check = if certificates.resolvers.is_empty() {
+        AuthoritativeCheck::with_system_resolvers()
+            .context("finding resolvers for dns.certificates (set dns.certificates.resolvers)")?
+    } else {
+        AuthoritativeCheck::new(&certificates.resolvers).context("dns.certificates.resolvers")?
+    };
+    Ok((provider, Some(Arc::new(check))))
+}
+
+/// The DNS provider of `[dns.certificates.provider]`.
+#[cfg(feature = "certificates")]
+fn configured_dns_provider(
+    certificates: &config::Certificates,
+) -> anyhow::Result<Arc<dyn DnsProvider>> {
+    use base64::Engine;
     use rustscale_dns_rfc2136::Rfc2136;
 
     let Some(config::DnsProviderConfig::Rfc2136 {
@@ -397,7 +452,11 @@ fn dns_plugins(certificates: &config::Certificates) -> anyhow::Result<DnsPlugins
         key_path,
     }) = &certificates.provider
     else {
-        anyhow::bail!("dns.certificates is enabled without a [dns.certificates.provider]");
+        anyhow::bail!(
+            "dns.certificates is enabled without a [dns.certificates.provider], and no plugin \
+             is one: the server needs one to publish the DNS records that prove a node holds \
+             its name"
+        );
     };
     let setting = "dns.certificates.provider";
     let algorithm = key_algorithm
@@ -412,24 +471,14 @@ fn dns_plugins(certificates: &config::Certificates) -> anyhow::Result<DnsPlugins
         .with_context(|| format!("{setting}.key_path {} is not base64", key_path.display()))?;
     let provider =
         Rfc2136::new(server, key_name, algorithm, key).with_context(|| setting.to_owned())?;
-    // Also with no wait for records to show: it is what tells whether
-    // a node's name is in use already.
-    let propagation: Option<Arc<dyn rustscale_plugin_api::DnsPropagation>> =
-        if certificates.resolvers.is_empty() {
-            let check = AuthoritativeCheck::with_system_resolvers().context(
-                "finding resolvers for dns.certificates (set dns.certificates.resolvers)",
-            )?;
-            Some(Arc::new(check))
-        } else {
-            let check = AuthoritativeCheck::new(&certificates.resolvers)
-                .context("dns.certificates.resolvers")?;
-            Some(Arc::new(check))
-        };
-    Ok((Arc::new(provider), propagation))
+    Ok(Arc::new(provider))
 }
 
 #[cfg(not(feature = "certificates"))]
-fn dns_plugins(_: &config::Certificates) -> anyhow::Result<DnsPlugins> {
+fn dns_plugins(
+    _: &config::Certificates,
+    _: Option<Arc<dyn DnsProvider>>,
+) -> anyhow::Result<DnsPlugins> {
     anyhow::bail!(
         "dns.certificates is enabled, but this build of rustscale leaves certificates out \
          (the `certificates` feature)"
@@ -519,7 +568,7 @@ fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: St
 #[cfg(feature = "oidc")]
 fn oidc_settings(oidc: &config::OidcConfig) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
     Ok(rustscale_auth_oidc::OidcConfig {
-        name: oidc.name.as_deref().unwrap_or(login::OIDC).to_owned(),
+        name: oidc.login_name().to_owned(),
         title: oidc.title.clone(),
         issuer: oidc.issuer.clone(),
         client_id: oidc.client_id.clone(),
@@ -894,7 +943,7 @@ mod tests {
         let cfg =
             Config::from_toml(&format!("{NO_FETCHING}[store]\nbackend = \"memory\"")).unwrap();
         let key = Arc::new(ControlKey::generate().unwrap());
-        let state = AppState::build(&cfg, key).await.unwrap();
+        let state = AppState::build(&cfg, key, &[]).await.unwrap();
         let app = admin_router(state.clone());
         let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
         assert_eq!(status, StatusCode::OK);
