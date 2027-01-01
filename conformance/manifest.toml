@@ -1565,7 +1565,7 @@ tests = [
 id = "api.terraform-provider"
 area = "api-v2"
 source = "tailscale-api"
-description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes`, `tailscale_device_tags`, `tailscale_dns_nameservers`, `tailscale_dns_preferences`, `tailscale_dns_search_paths`, `tailscale_dns_split_nameservers` and `tailscale_tailnet_key` resources; the rest need endpoints not served, but for the one of the users, which names Terraform resources by user id and so takes no id that starts with a digit"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes`, `tailscale_device_tags`, `tailscale_dns_configuration`, `tailscale_dns_nameservers`, `tailscale_dns_preferences`, `tailscale_dns_search_paths`, `tailscale_dns_split_nameservers` and `tailscale_tailnet_key` resources; the rest need endpoints not served, but for the one of the users, which names Terraform resources by user id and so takes no id that starts with a digit"
 status = "partial"
 tests = [
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
