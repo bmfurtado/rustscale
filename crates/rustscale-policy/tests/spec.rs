@@ -584,6 +584,11 @@ const REFUSED_FOR_ELSE: &[&str] = &[
     "is not a domain associated with your organization",
 ];
 
+/// A capture with two things wrong with it. Tailscale names the SSH rule
+/// without `users`; the specification cannot read the other one, whose
+/// action is empty.
+const UNREADABLE: &str = "ssh-reject-two-rules-invalid";
+
 /// The specification has something against every policy Tailscale refused
 /// over what it names where, and nothing against those it accepted.
 #[test]
@@ -612,11 +617,12 @@ fn the_specification_refuses_what_tailscale_refuses() {
                 continue;
             };
             let for_else = REFUSED_FOR_ELSE.iter().any(|part| error.contains(part));
-            let found = faults != Ok(vec![]);
+            let found = faults.as_ref().is_ok_and(|faults| !faults.is_empty());
             refused += usize::from(found);
             // A policy can have more than one thing wrong with it, and
             // Tailscale names the first it comes to.
-            if !found && !for_else {
+            let unreadable = capture.test_id == UNREADABLE && faults.is_err();
+            if !found && !for_else && !unreadable {
                 wrong.push(format!("{}: {error:?}, but {faults:?}", capture.test_id));
             }
         }
