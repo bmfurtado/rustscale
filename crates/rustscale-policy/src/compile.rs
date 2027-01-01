@@ -2658,7 +2658,7 @@ mod tests {
                 "autoApprovers": {
                     "routes": {
                         "10.0.0.0/8": ["tag:router"],
-                        "192.168.0.0/16": ["group:net", "bob@"],
+                        "192.168.0.0/16": ["group:net", "bob@", "gone@"],
                         "0.0.0.0/0": ["autogroup:member"],
                     },
                     "exitNode": ["tag:exit"],
@@ -2686,7 +2686,8 @@ mod tests {
         assert!(approves(4, "10.0.0.0/8") && approves(4, "10.1.2.0/24"));
         assert!(!approves(4, "8.0.0.0/6") && !approves(4, "11.0.0.0/8"));
         // By tag, by group and by user. A tagged device is not its
-        // user's: alice's tagged router gets nothing as alice.
+        // user's: alice's tagged router gets nothing as alice, nor as
+        // `gone@`, who is no user just as the router has none.
         assert!(approves(1, "192.168.1.0/24") && approves(2, "192.168.1.0/24"));
         assert!(!approves(4, "192.168.1.0/24") && !approves(5, "192.168.1.0/24"));
         // An entry for everything approves any IPv4 subnet, for carol too,

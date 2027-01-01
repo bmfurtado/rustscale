@@ -1,0 +1,114 @@
+# Mutation testing: breaks the code in one small way at a time and checks
+# that a test fails. What no test notices is listed in the run's summary.
+# See "Test quality" in docs/testing.md.
+name: Mutation tests
+
+on:
+  schedule:
+    # Sunday night, when nobody waits for the runners.
+    - cron: "17 1 * * 0"
+  workflow_dispatch:
+  # With the label `mutants`: only what the pull request changes.
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: ${{ matrix.part }}
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mutants')
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      # Leaves runners free for pull requests.
+      max-parallel: 6
+      matrix:
+        part:
+          - rustscale-core 0/12
+          - rustscale-core 1/12
+          - rustscale-core 2/12
+          - rustscale-core 3/12
+          - rustscale-core 4/12
+          - rustscale-core 5/12
+          - rustscale-core 6/12
+          - rustscale-core 7/12
+          - rustscale-core 8/12
+          - rustscale-core 9/12
+          - rustscale-core 10/12
+          - rustscale-core 11/12
+          - rustscale-policy 0/2
+          - rustscale-policy 1/2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Test the mutants
+        env:
+          PART: ${{ matrix.part }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          read -r package shard <<< "$PART"
+          tests=$package
+          if [ "$package" = rustscale-core ]; then
+            # Much of what the core does is tested through the server.
+            tests=rustscale-core,rustscale-server
+          fi
+          args=(--package "$package" --test-package "$tests" --shard "$shard" --jobs 2)
+          if [ -n "$BASE" ]; then
+            git diff "$BASE...HEAD" > "$RUNNER_TEMP/changes.diff"
+            args+=(--in-diff "$RUNNER_TEMP/changes.diff")
+          fi
+          status=0
+          cargo mutants "${args[@]}" --output "$RUNNER_TEMP" || status=$?
+          # 2: some were missed; 3: some ran into the time limit, which
+          # counts as noticed. Anything else means the run says nothing.
+          case $status in 0|2|3) ;; *) exit "$status" ;; esac
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/mutants.out/*.txt
+          if-no-files-found: ignore
+
+  survivors:
+    name: survivors
+    needs: mutants
+    if: ${{ !cancelled() && needs.mutants.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mutants-*
+          path: shards
+      - name: List the changes no test notices
+        run: |
+          mkdir -p shards
+          for kind in caught timeout missed; do
+            find shards -name "$kind.txt" -exec cat {} + | sort > "$kind.txt"
+          done
+          {
+            echo "$(wc -l < missed.txt) changes to the code went unnoticed by every test;" \
+              "$(cat caught.txt timeout.txt | wc -l) were noticed."
+            echo
+            echo '```'
+            head -c 900000 missed.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: survivors
+          path: missed.txt

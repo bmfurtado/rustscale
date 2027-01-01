@@ -1297,12 +1297,17 @@ mod tests {
 
     #[test]
     fn auto_approvers_approve_advertised_routes_of_the_policy_in_force() {
+        let advertises = |routes: &[&str]| Some(serde_json::json!({"RoutableIPs": routes}));
         let mut router = node(3, 1, &["tag:web"]);
-        router.hostinfo = Some(serde_json::json!({
-            "RoutableIPs": ["10.1.0.0/16", "192.168.0.0/24", "0.0.0.0/0", "::/0"],
-        }));
+        router.hostinfo = advertises(&[
+            "10.1.0.0/16",
+            "10.2.0.0/16",
+            "192.168.0.0/24",
+            "0.0.0.0/0",
+            "::/0",
+        ]);
         let mut laptop = node(1, 1, &[]);
-        laptop.hostinfo = router.hostinfo.clone();
+        laptop.hostinfo = advertises(&["10.1.0.0/16", "192.168.0.0/24", "0.0.0.0/0", "::/0"]);
         let (users, nodes) = (users(), [laptop, router]);
         let view = TailnetView {
             users: &users,
@@ -1332,12 +1337,96 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert_eq!(approved(&engine, 3), ["0.0.0.0/0", "10.1.0.0/16", "::/0"]);
+        assert_eq!(
+            approved(&engine, 3),
+            ["0.0.0.0/0", "10.1.0.0/16", "10.2.0.0/16", "::/0"]
+        );
         assert_eq!(approved(&engine, 1), ["192.168.0.0/24"]);
         // A node that is not in the tailnet is approved nothing.
         assert!(approved(&engine, 9).is_empty());
 
         engine.set_policy(&ctx(), None).unwrap();
         assert!(approved(&engine, 3).is_empty());
+    }
+
+    #[test]
+    fn what_the_policy_says_of_routes_attributes_and_relays_is_passed_on() {
+        let (users, mut nodes) = (users(), [node(1, 1, &[]), node(2, 2, &[]), node(3, 2, &[])]);
+        let route: IpNet = "10.1.0.0/16".parse().unwrap();
+        nodes[2].hostinfo = Some(serde_json::json!({"RoutableIPs": [route]}));
+        nodes[2].approved_routes = vec![route];
+        let engine = AclPolicyEngine::new();
+        engine
+            .set_policy(
+                &ctx(),
+                Some(
+                    r#"{
+                        "acls": [{"action": "accept", "src": ["alice@"], "dst": ["10.1.0.0/16:*"]}],
+                        "nodeAttrs": [{"target": ["alice@"], "attr": ["drive:share"]}],
+                        "derpMap": {"Regions": {"1": null}},
+                    }"#,
+                ),
+            )
+            .unwrap();
+        let policy = engine
+            .evaluate(
+                &ctx(),
+                TailnetView {
+                    users: &users,
+                    nodes: &nodes,
+                },
+            )
+            .unwrap();
+
+        let router = RouterRoutes {
+            node: NodeId(3),
+            serving: vec![route],
+            standby: Vec::new(),
+        };
+        assert_eq!(
+            policy.peer_routes(NodeId(1), std::slice::from_ref(&router)),
+            BTreeMap::from([(NodeId(3), vec![route])])
+        );
+
+        let given = |node| {
+            let given = policy.attributes(NodeId(node)).into_iter().flatten();
+            given.cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(given(1), ["drive:share"]);
+        assert!(given(2).is_empty());
+
+        let region = |id| rustscale_types::DerpRegion {
+            id,
+            code: format!("r{id}"),
+            name: String::new(),
+            avoid: false,
+            no_measure_no_home: false,
+            nodes: Vec::new(),
+        };
+        let configured = DerpMap {
+            regions: vec![region(1), region(2)],
+        };
+        assert_eq!(policy.derp_map(configured).regions, [region(2)]);
+    }
+
+    #[test]
+    fn without_a_policy_only_someone_known_by_their_tags_is_refused_others() {
+        let engine = AclPolicyEngine::new();
+        let tags = |tags: &[&str]| tags.iter().map(|tag| (*tag).to_owned()).collect();
+        let (held, more): (BTreeSet<String>, _) = (tags(&["tag:a", "tag:b"]), tags(&["tag:c"]));
+        let holding = TagGiver::Holding(&held);
+        assert!(engine.check_tags(&ctx(), &[], holding, &held).is_ok());
+        assert!(
+            engine
+                .check_tags(&ctx(), &[], holding, &tags(&["tag:a"]))
+                .is_ok()
+        );
+        let refused = engine.check_tags(&ctx(), &[], holding, &more);
+        assert!(refused.unwrap_err().to_string().contains("tag:c"));
+        assert!(
+            engine
+                .check_tags(&ctx(), &[], TagGiver::Admin, &more)
+                .is_ok()
+        );
     }
 }

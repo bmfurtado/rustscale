@@ -969,4 +969,22 @@ mod tests {
             assert_eq!(policy.run_tests(tailnet), Ok(()), "{whole}");
         }
     }
+
+    #[test]
+    fn a_test_can_be_about_sctp() {
+        let sctp = r#""acls": [{"action": "accept", "proto": "sctp", "src": ["alice@"], "dst": ["tag:web:5060"]}]"#;
+        let tests = r#"[
+            {"src": "alice@", "proto": "sctp", "accept": ["tag:web:5060"]},
+            {"src": "alice@", "deny": ["tag:web:5060"]},
+        ]"#;
+        assert_eq!(run(sctp, tests), []);
+    }
+
+    #[test]
+    fn a_port_is_written_in_digits_alone() {
+        assert_eq!(host_and_port("db:80"), Ok(("db", 80)));
+        for refused in ["db:+80", "db:", "db:x", "db:65536"] {
+            assert!(host_and_port(refused).is_err(), "{refused}");
+        }
+    }
 }
