@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 const USERS: &[&str] = &["alice@example.com", "bob@example.com", "carol@example.org"];
 const TAGS: &[&str] = &["tag:a", "tag:b", "tag:c"];
 const GROUPS: &[&str] = &["group:x", "group:y"];
+/// Only we have these, so they are left out where Headscale is asked.
+const ZONES: &[&str] = &["zone:lisbon", "zone:porto"];
 /// Names in `hosts`: a device's address, an address of no device, a
 /// subnet and a part of it.
 const HOSTS: &[(&str, &str)] = &[
@@ -55,6 +57,8 @@ pub struct Node {
     /// An index into [`USERS`], of the owner if it has no tags.
     user: usize,
     tags: Vec<&'static str>,
+    /// As the policy names it, one of [`ZONES`].
+    zone: Option<&'static str>,
     routes: Vec<IpNet>,
 }
 
@@ -72,7 +76,12 @@ fn host() -> BoxedStrategy<String> {
     select(HOSTS).prop_map(|(name, _)| name.to_owned()).boxed()
 }
 
-fn source() -> impl Strategy<Value = String> {
+/// How often a zone is named, next to the weights of the other names.
+fn of_zones(zones: bool) -> u32 {
+    if zones { 3 } else { 0 }
+}
+
+fn source(zones: bool) -> impl Strategy<Value = String> {
     prop_oneof![
         3 => one_of(USERS),
         3 => one_of(TAGS),
@@ -81,10 +90,11 @@ fn source() -> impl Strategy<Value = String> {
         1 => one_of(&["*", "user:*@example.com"]),
         1 => one_of(ADDRESSES),
         1 => host(),
+        of_zones(zones) => one_of(ZONES),
     ]
 }
 
-fn destination() -> impl Strategy<Value = String> {
+fn destination(zones: bool) -> impl Strategy<Value = String> {
     prop_oneof![
         2 => one_of(USERS),
         3 => one_of(TAGS),
@@ -93,11 +103,12 @@ fn destination() -> impl Strategy<Value = String> {
         1 => one_of(&["*", "user:*@example.com", "autogroup:internet"]),
         3 => one_of(ADDRESSES),
         3 => host(),
+        of_zones(zones) => one_of(ZONES),
     ]
 }
 
-fn sources() -> impl Strategy<Value = Vec<String>> {
-    prop::collection::vec(source(), 1..4)
+fn sources(zones: bool) -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(source(zones), 1..4)
 }
 
 /// `autogroup:self` takes only people and `*` as sources.
@@ -111,10 +122,10 @@ fn people() -> impl Strategy<Value = Vec<String>> {
 }
 
 /// The sources and destinations of a rule.
-fn ends() -> impl Strategy<Value = (Vec<String>, Vec<String>)> {
-    let destinations = || prop::collection::vec(destination(), 1..4);
+fn ends(zones: bool) -> impl Strategy<Value = (Vec<String>, Vec<String>)> {
+    let destinations = || prop::collection::vec(destination(zones), 1..4);
     prop_oneof![
-        8 => (sources(), destinations()),
+        8 => (sources(zones), destinations()),
         1 => (people(), destinations()).prop_map(|(from, mut to)| {
             to.push("autogroup:self".to_owned());
             (from, to)
@@ -123,7 +134,7 @@ fn ends() -> impl Strategy<Value = (Vec<String>, Vec<String>)> {
 }
 
 /// An entry of `acls`.
-fn acl() -> impl Strategy<Value = Value> {
+fn acl(zones: bool) -> impl Strategy<Value = Value> {
     let ports = prop_oneof![
         3 => one_of(&["*"]),
         3 => one_of(&["22", "80,443", "8000-8100", "53,8000-8100"]),
@@ -133,7 +144,7 @@ fn acl() -> impl Strategy<Value = Value> {
         2 => one_of(&["tcp", "udp", "6"]).prop_map(Some),
         1 => one_of(&["icmp", "sctp", "gre", "47"]).prop_map(Some),
     ];
-    (ends(), ports, proto).prop_map(|((src, dst), ports, proto)| {
+    (ends(zones), ports, proto).prop_map(|((src, dst), ports, proto)| {
         let dst: Vec<String> = dst.iter().map(|dst| format!("{dst}:{ports}")).collect();
         let mut acl = json!({"action": "accept", "src": src, "dst": dst});
         if let Some(proto) = proto {
@@ -144,7 +155,7 @@ fn acl() -> impl Strategy<Value = Value> {
 }
 
 /// An entry of `grants`.
-fn grant() -> impl Strategy<Value = Value> {
+fn grant(zones: bool) -> impl Strategy<Value = Value> {
     let ip = prop::collection::vec(
         one_of(&[
             "*", "22", "80-443", "tcp:443", "udp:53", "tcp:*", "icmp:*", "sctp:*",
@@ -166,7 +177,7 @@ fn grant() -> impl Strategy<Value = Value> {
         6 => Just(vec![]),
         1 => subsequence(TAGS.to_vec(), 1..=2),
     ];
-    (ends(), what, via).prop_map(|((src, dst), (ip, app), via)| {
+    (ends(zones), what, via).prop_map(|((src, dst), (ip, app), via)| {
         let mut grant = json!({"src": src, "dst": dst});
         if let Some(ip) = ip {
             grant["ip"] = ip.into();
@@ -181,11 +192,11 @@ fn grant() -> impl Strategy<Value = Value> {
     })
 }
 
-fn policy() -> impl Strategy<Value = Value> {
+fn policy(zones: bool) -> impl Strategy<Value = Value> {
     let members = || prop::collection::vec(one_of(USERS), 0..3);
     let rules = (
-        prop::option::weighted(0.8, prop::collection::vec(acl(), 0..5)),
-        prop::option::weighted(0.5, prop::collection::vec(grant(), 0..4)),
+        prop::option::weighted(0.8, prop::collection::vec(acl(zones), 0..5)),
+        prop::option::weighted(0.5, prop::collection::vec(grant(zones), 0..4)),
     );
     (members(), members(), rules).prop_map(|(x, y, (acls, grants))| {
         let hosts: BTreeMap<_, _> = HOSTS.iter().copied().collect();
@@ -205,15 +216,22 @@ fn policy() -> impl Strategy<Value = Value> {
     })
 }
 
-fn node() -> impl Strategy<Value = Node> {
+fn node(zones: bool) -> impl Strategy<Value = Node> {
     let tags = prop_oneof![Just(vec![]), some_of(TAGS)];
     let routes = prop_oneof![
         2 => Just(vec![]),
         1 => subsequence(ROUTES.to_vec(), 1..=2),
     ];
-    (0..USERS.len(), tags, routes).prop_map(|(user, tags, routes)| Node {
+    let zone = if zones {
+        prop::option::of(select(ZONES)).boxed()
+    } else {
+        Just(None).boxed()
+    };
+    let parts = (0..USERS.len(), tags, routes, zone);
+    parts.prop_map(|(user, tags, routes, zone)| Node {
         user,
         tags,
+        zone,
         routes: routes
             .concat()
             .iter()
@@ -222,8 +240,9 @@ fn node() -> impl Strategy<Value = Node> {
     })
 }
 
-pub fn case() -> impl Strategy<Value = Case> {
-    (policy(), prop::collection::vec(node(), 1..7))
+/// With DNS zones if `zones`.
+pub fn case(zones: bool) -> impl Strategy<Value = Case> {
+    (policy(zones), prop::collection::vec(node(zones), 1..7))
         .prop_map(|(policy, nodes)| Case { policy, nodes })
 }
 
@@ -249,7 +268,7 @@ impl Case {
                 tags: node.tags.iter().map(|tag| (*tag).to_owned()).collect(),
                 ips: ips.iter().map(|ip| ip.parse::<IpAddr>().unwrap()).collect(),
                 approved_routes: node.routes.clone(),
-                zone: None,
+                zone: node.zone.map(|zone| zone["zone:".len()..].to_owned()),
             }
         };
         self.nodes.iter().enumerate().map(node).collect()
@@ -297,8 +316,8 @@ impl std::fmt::Debug for Case {
                 .collect();
             write!(
                 f,
-                "\n  node {}: user {:?}, {:?}, routes {routes:?}",
-                node.id, node.user, node.tags
+                "\n  node {}: user {:?}, {:?}, zone {:?}, routes {routes:?}",
+                node.id, node.user, node.tags, node.zone
             )?;
         }
         Ok(())

@@ -198,7 +198,7 @@ fn policies_mean_the_same_as_on_headscale() {
         failure_persistence: None,
         ..Config::default()
     });
-    let result = runner.run(&case(), |case| {
+    let result = runner.run(&case(false), |case| {
         let (ours, theirs) = match (ours(&case), headscale.borrow_mut().ask(&case)?) {
             (Ok(ours), Ok(theirs)) => (ours, theirs),
             (Err(_), Err(_)) => return Ok(()),

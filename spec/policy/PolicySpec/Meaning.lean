@@ -66,6 +66,7 @@ def names (p : Policy) (t : Tailnet) (s : Selector) (d : Device) : Bool :=
   | .domain n => ownerIs t d (inDomain · n)
   | .group g => ((p.groups.lookup g).getD []).any (belongsTo t d)
   | .tag n => d.tags.contains n
+  | .zone z => d.zone == some z
   | .member => !d.isTagged
   | .tagged => d.isTagged
   | .role r => ownerIs t d (holdsRole · r)

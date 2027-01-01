@@ -114,6 +114,7 @@ impl Spec {
             .map(|node| {
                 json!({
                     "id": node.id, "user": node.user, "tags": node.tags,
+                    "zone": node.zone,
                     "ips": node.ips, "routes": node.approved_routes,
                 })
             })
@@ -360,7 +361,7 @@ fn the_engine_does_what_the_specification_says() {
         failure_persistence: None,
         ..Config::default()
     });
-    let result = runner.run(&case(), |case| {
+    let result = runner.run(&case(true), |case| {
         let text = case.policy.to_string();
         let Ok(policy) = Policy::parse(&text) else {
             return Ok(());

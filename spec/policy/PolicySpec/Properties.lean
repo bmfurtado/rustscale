@@ -49,6 +49,18 @@ theorem tagged_devices_belong_to_no_user (p : Policy) (t : Tailnet) (d : Device)
   have ho : d.owner = none := by simp [Device.owner, h]
   simp [names, belongsTo, ownerIs, ho, h]
 
+/-- A rule for a DNS zone opens addresses of devices in that zone and no
+others: not the subnets they route. -/
+theorem zone_stays_in_the_zone (p : Policy) (t : Tailnet) (z : String) (a : Addr)
+    (h : isDestination p t (.zone z) a = true ∨ isSource p t (.zone z) a = true) :
+    ∃ d ∈ t.devices, d.zone = some z ∧ a ∈ d.ips := by
+  simpa [isDestination, isSource, deviceAddr, names] using h
+
+/-- A device in no zone is named by none. -/
+theorem no_zone_names_a_device_without_one (p : Policy) (t : Tailnet) (d : Device)
+    (h : d.zone = none) (z : String) : names p t (.zone z) d = false := by
+  simp [names, h]
+
 /-- `autogroup:self` only ever connects devices of one user, neither of
 them tagged. -/
 theorem self_stays_with_one_user (p : Policy) (t : Tailnet) (r : Rule) (d : Device)
