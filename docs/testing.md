@@ -100,7 +100,8 @@ lets in. `PolicySpec/Properties.lean` proves what holds for every policy.
 the filters Tailscale sent in the captures, and the engine's filters for
 random policies against the specification. Both look for a packet that is
 treated differently, so they say nothing of how a filter is written, and
-compare which peers each device is told about. See
+compare which peers, and which of their routes, each device is told
+about. See
 [decision 0044](decisions/0044-policy-specification.md).
 
 The network map a client holds (`tailscale debug netmap`) is everything

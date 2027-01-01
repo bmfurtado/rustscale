@@ -1,4 +1,4 @@
-import PolicySpec.Peers
+import PolicySpec.Routes
 
 /-! What holds for every policy, every tailnet and every packet. -/
 
@@ -90,5 +90,25 @@ rules say. -/
 theorem own_devices_are_seen (p : Policy) (t : Tailnet) (points : List Addr) (a b : Device)
     (hne : a.id ≠ b.id) (h : sameUser a b = true) : sees p t points a b = true := by
   simp [sees, h, hne]
+
+/-- No device is told of a route of one it is not told about. -/
+theorem told_routes_are_of_peers (p : Policy) (t : Tailnet) (points : List Addr)
+    (routers : List Router) (viewer : Device) (r : Router) (route : Prefix)
+    (h : toldOf p t points routers viewer r route = true) :
+    sees p t points viewer r.device = true := by
+  simp only [toldOf, Bool.and_eq_true] at h
+  exact h.2
+
+/-- No device is told of a route its peer does not have. -/
+theorem told_routes_exist (p : Policy) (t : Tailnet) (points : List Addr)
+    (routers : List Router) (viewer : Device) (r : Router) (route : Prefix)
+    (h : toldOf p t points routers viewer r route = true) : r.canServe route = true := by
+  have h : leadsTo p t points routers viewer r route = true := by
+    simp only [toldOf, Bool.and_eq_true] at h
+    exact h.1
+  by_cases hs : r.serving.contains route = true
+  · simp only [Router.canServe, hs, Bool.true_or]
+  · simp only [leadsTo, hs, Bool.false_eq_true, ite_false, Bool.and_eq_true] at h
+    simp only [Router.canServe, h.1.1.1, Bool.or_true]
 
 end PolicySpec

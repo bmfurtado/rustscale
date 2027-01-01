@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use ipnet::IpNet;
-use rustscale_policy::{PolicyNode, PolicyUser};
+use rustscale_policy::{PolicyNode, PolicyUser, Router};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -180,3 +180,81 @@ pub const PEERS_NOT_COMPARED: &[(&str, &str)] = &[
     ("routes-t5-oauth-routes-scope", "ovl-r-narrow"),
     ("routes-t5-oauth-routes-scope", "ovl-r-via"),
 ];
+
+#[derive(Debug, Deserialize)]
+pub struct CapturedRoutes {
+    /// What the peer's `AllowedIPs` held beyond its addresses.
+    pub allowed: BTreeSet<IpNet>,
+    /// The subnet routes the peer was serving at all.
+    pub primary: BTreeSet<IpNet>,
+}
+
+/// What every router handed out when the capture was taken, worked out
+/// from the routes each device was told its peers serve.
+pub fn routers(
+    nodes: &[PolicyNode],
+    ids: &BTreeMap<String, u64>,
+    told_by: &BTreeMap<&String, &BTreeMap<String, CapturedRoutes>>,
+) -> Vec<Router> {
+    // The router each subnet route was served by: the one some
+    // device was told serves it. One that every device is to be kept
+    // from is missed here, which the count of withheld routes
+    // guards. A grant with `via` shows its sources a router of its
+    // own choosing as the one serving a route, so where devices were
+    // told of several, the one serving it for everyone is the one a
+    // router standing by for the route was told of.
+    let mut seen_by: BTreeMap<IpNet, BTreeMap<&String, Vec<&String>>> = BTreeMap::new();
+    for (viewer, peer_routes) in told_by {
+        for (peer, routes) in *peer_routes {
+            for route in &routes.primary {
+                seen_by
+                    .entry(*route)
+                    .or_default()
+                    .entry(peer)
+                    .or_default()
+                    .push(viewer);
+            }
+        }
+    }
+    let mut serving: BTreeMap<&String, BTreeSet<IpNet>> = BTreeMap::new();
+    for (route, routers) in seen_by {
+        let routes_it = |name: &String| {
+            nodes[ids[name] as usize - 1]
+                .approved_routes
+                .contains(&route)
+        };
+        let by_router = routers
+            .iter()
+            .find(|(_, viewers)| viewers.iter().any(|viewer| routes_it(viewer)));
+        let (router, _) = match by_router {
+            Some(found) if routers.len() > 1 => found,
+            _ => routers.iter().next().expect("seen by someone"),
+        };
+        serving.entry(*router).or_default().insert(route);
+    }
+    ids.iter()
+        .map(|(name, id)| {
+            let node = &nodes[*id as usize - 1];
+            let primary = serving.remove(name).unwrap_or_default();
+            // An exit node is offered as one for both families or
+            // not at all.
+            let exit: Vec<IpNet> = node
+                .approved_routes
+                .iter()
+                .filter(|route| route.prefix_len() == 0)
+                .copied()
+                .collect();
+            let exit = exit.iter().filter(|_| exit.len() == 2).copied();
+            Router {
+                id: *id,
+                standby: node
+                    .approved_routes
+                    .iter()
+                    .filter(|route| route.prefix_len() != 0 && !primary.contains(route))
+                    .copied()
+                    .collect(),
+                serving: primary.into_iter().chain(exit).collect(),
+            }
+        })
+        .collect()
+}

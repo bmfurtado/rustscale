@@ -164,8 +164,10 @@ def grant (j : Json) : Result (List Rule) := do
   let capable := match o.lookup "app" with
     | none | some .null => false
     | some caps => caps.getObj?.toOption.any (!·.isEmpty)
+  let paired := ["tailscale.com/cap/drive", "tailscale.com/cap/relay"].any fun name =>
+    ((o.lookup "app").bind fun caps => (caps.getObjVal? name).toOption).isSome
   (← texts o ["dst"]).mapM fun dst => return {
-    sources, destination := ← selector dst, services := services.flatten, via, capable }
+    sources, destination := ← selector dst, services := services.flatten, via, capable, paired }
 
 def policy (j : Json) : Result Policy := do
   let o ← fields j
@@ -197,13 +199,16 @@ def user (j : Json) : Result User := do
     email := (j.getObjValAs? String "email").toOption
     role := ← j.getObjValAs? String "role" }
 
+def prefixes (j : Json) (name : String) : Result (List Prefix) := do
+  (← j.getObjValAs? (List String) name).mapM fun s => orFail s (prefix? s)
+
 def device (j : Json) : Result Device := do
   return {
     id := ← j.getObjValAs? Nat "id"
     user := (j.getObjValAs? Nat "user").toOption
     tags := ← j.getObjValAs? (List String) "tags"
     ips := ← (← j.getObjValAs? (List String) "ips").mapM fun s => orFail s (addr? s)
-    routes := ← (← j.getObjValAs? (List String) "routes").mapM fun s => orFail s (prefix? s) }
+    routes := ← prefixes j "routes" }
 
 /-- A filter rule as it is sent to clients. One that grants capabilities
 is not about traffic. -/

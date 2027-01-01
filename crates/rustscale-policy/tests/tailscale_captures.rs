@@ -10,14 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use ipnet::IpNet;
-use rustscale_policy::{Policy, Router, Tailnet};
+use rustscale_policy::{Policy, Tailnet};
 use rustscale_types::{SshAction, SshRule};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 mod captures;
 mod wire;
-use captures::{Capture, PEERS_NOT_COMPARED, load, tailnet};
+use captures::{Capture, CapturedRoutes, PEERS_NOT_COMPARED, load, routers, tailnet};
 use wire::{Normal, WireRule};
 
 #[derive(Debug, Deserialize)]
@@ -51,14 +51,6 @@ struct CapturedRelays {
     added: BTreeMap<String, serde_json::Value>,
     /// Whether the map came with `HomeParams`.
     home_params: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct CapturedRoutes {
-    /// What the peer's `AllowedIPs` held beyond its addresses.
-    allowed: BTreeSet<IpNet>,
-    /// The subnet routes the peer was serving at all.
-    primary: BTreeSet<IpNet>,
 }
 
 /// Captures of accepted policies the engine is known to answer
@@ -461,68 +453,10 @@ fn told_routes(category: &str) -> (BTreeMap<String, String>, usize, usize) {
             users: &users,
             nodes: &nodes,
         });
-        // The router each subnet route was served by: the one some
-        // device was told serves it. One that every device is to be kept
-        // from is missed here, which the count of withheld routes
-        // guards. A grant with `via` shows its sources a router of its
-        // own choosing as the one serving a route, so where devices were
-        // told of several, the one serving it for everyone is the one a
-        // router standing by for the route was told of.
-        let mut seen_by: BTreeMap<IpNet, BTreeMap<&String, Vec<&String>>> = BTreeMap::new();
-        for (viewer, device) in &capture.devices {
-            for (peer, routes) in &device.peer_routes {
-                for route in &routes.primary {
-                    seen_by
-                        .entry(*route)
-                        .or_default()
-                        .entry(peer)
-                        .or_default()
-                        .push(viewer);
-                }
-            }
-        }
-        let mut serving: BTreeMap<&String, BTreeSet<IpNet>> = BTreeMap::new();
-        for (route, routers) in seen_by {
-            let routes_it = |name: &String| {
-                nodes[ids[name] as usize - 1]
-                    .approved_routes
-                    .contains(&route)
-            };
-            let by_router = routers
-                .iter()
-                .find(|(_, viewers)| viewers.iter().any(|viewer| routes_it(viewer)));
-            let (router, _) = match by_router {
-                Some(found) if routers.len() > 1 => found,
-                _ => routers.iter().next().expect("seen by someone"),
-            };
-            serving.entry(*router).or_default().insert(route);
-        }
-        let routers: Vec<Router> = ids
-            .iter()
-            .map(|(name, id)| {
-                let node = &nodes[*id as usize - 1];
-                let primary = serving.remove(name).unwrap_or_default();
-                // An exit node is offered as one for both families or
-                // not at all.
-                let exit: Vec<IpNet> = node
-                    .approved_routes
-                    .iter()
-                    .filter(|route| route.prefix_len() == 0)
-                    .copied()
-                    .collect();
-                let exit = exit.iter().filter(|_| exit.len() == 2).copied();
-                Router {
-                    id: *id,
-                    standby: node
-                        .approved_routes
-                        .iter()
-                        .filter(|route| route.prefix_len() != 0 && !primary.contains(route))
-                        .copied()
-                        .collect(),
-                    serving: primary.into_iter().chain(exit).collect(),
-                }
-            })
+        let told_by: BTreeMap<&String, _> = (capture.devices.iter())
+            .map(|(name, device)| (name, &device.peer_routes))
             .collect();
+        let routers = routers(&nodes, &ids, &told_by);
         for (name, device) in &capture.devices {
             if PEERS_NOT_COMPARED.contains(&(capture.test_id.as_str(), name.as_str())) {
                 continue;
