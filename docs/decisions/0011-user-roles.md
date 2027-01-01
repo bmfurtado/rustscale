@@ -89,8 +89,7 @@ every pre-auth key a creator, and checks tags against the creator.
   and Headscale's `resolveTagOwners` follows it. `autogroup:tagged` as an
   owner stands for every tag the policy defines: a key or an OAuth client
   with any of them may give the tag, and a user gets nothing from it.
-  Owners, Admins
-  and Network admins may apply any defined tag, which is what
+  Owners, Admins and Network admins may apply any defined tag, which is what
   `"tag:x": []` relies on. The socket may too. A tag still has to be
   defined in `tagOwners`, for everyone. Without a policy nothing defines
   tags and none is refused, as before.

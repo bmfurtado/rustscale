@@ -113,13 +113,15 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   The alternative, a fixed list of allowed names, would have to follow
   every client release.
 - **Fail closed at startup.** If the stored policy is not one this version
-  can enforce, the server does not start. Upgrading must not turn a
-  working policy into such a one: forms an earlier version accepted and
-  this one refuses only because Tailscale does (`0.0.0.0/0` as a
-  destination, an `autoApprovers` route with host bits set,
-  `user:*@domain` as a group member) are still read from the stored
-  policy, with the meaning they had and a warning in the log, and are
-  refused by `policy set` and `policy check`. There is no command yet to
+  can enforce, the server does not start. Some forms
+  that an earlier version accepted and this one refuses only because
+  Tailscale does (`0.0.0.0/0` as a destination, an `autoApprovers` route
+  with host bits set, `user:*@domain` as a group member) are still read
+  from the stored policy, with the meaning they had and a warning in the
+  log, and are refused by `policy set` and `policy check`. That is no
+  promise for every new refusal: while nobody runs a server, a form
+  refused from now on may be refused in a stored policy too
+  (maintainer, 2027-01-01). There is no command yet to
   replace the policy of a server that does not start (#62). It never
   falls back to the default,
   not even a `deny-all` one: the operator set rules, and starting with
@@ -298,9 +300,10 @@ keeps the user as the one who tagged it and its key does not expire.
   that asks for any other tag gets the tags it asked for in place of the
   key's, when the key may give every one of them, and is refused
   otherwise. A key with tags may give those tags and the tags whose
-  owners name one of them or `autogroup:tagged`, one step and no further; what its user owns
-  does not count. A key without tags may give the tags its user owns; one that
-  another user made gives only the tags that user owns too.
+  owners name one of them or `autogroup:tagged`, one step and no further;
+  what its user owns does not count. A key without tags may give the tags
+  its user owns; one that another user made gives only the tags that user
+  owns too.
   Tags a user's key gives this way are the user's choice, as at a
   login: they never take over a tagged node someone else put on the
   machine.
