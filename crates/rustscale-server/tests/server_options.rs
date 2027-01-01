@@ -263,7 +263,11 @@ async fn a_policy_that_keeps_the_server_from_starting_is_replaced_offline() {
     assert!(refused.contains("the policy was not changed"), "{refused}");
     assert_eq!(policy(&server, "get", "").unwrap(), REFUSED);
 
+    // A restored database comes without the file that is locked.
+    let lock = server.database().with_file_name("db.sqlite.lock");
+    std::fs::remove_file(&lock).unwrap();
     assert_eq!(policy(&server, "set", MENDED).unwrap(), "policy updated\n");
+    assert!(lock.exists());
     server.restart().unwrap();
     assert_eq!(server.policy().unwrap().as_deref(), Some(MENDED));
     assert_eq!(server.users().unwrap().len(), 1);

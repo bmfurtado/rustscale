@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -30,28 +30,14 @@ impl DatabaseInUse {
         let StoreConfig::Sqlite { path } = &config.store else {
             return Ok(Self(None));
         };
-        let lock = lock_file(path);
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&lock)
-            .with_context(|| format!("opening {}", lock.display()))?;
+        let file = open_lock_file(path)?;
         let attempt = file.try_lock();
         Self::locked(file, attempt, path, |warning| tracing::warn!("{warning}"))
     }
 
     /// Take the database at `path` for a command.
     fn by_command(path: &Path) -> anyhow::Result<Self> {
-        let lock = lock_file(path);
-        // Without the file no server has run on this database. It is not
-        // made here: root's would be closed to the server's user.
-        let file = match OpenOptions::new().write(true).open(&lock) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self(None)),
-            Err(e) => return Err(e).with_context(|| format!("opening {}", lock.display())),
-        };
+        let file = open_lock_file(path)?;
         let attempt = file.try_lock();
         Self::locked(file, attempt, path, |warning| {
             eprintln!("warning: {warning}");
@@ -84,10 +70,28 @@ impl DatabaseInUse {
     }
 }
 
-fn lock_file(database: &Path) -> PathBuf {
-    let mut name = OsString::from(database);
-    name.push(".lock");
-    name.into()
+/// The file whose lock stands for `database`, made if it is missing. It
+/// gets the owner of the database, if there is one yet: root may run a
+/// command, and the server's user has to open the file afterwards.
+fn open_lock_file(database: &Path) -> anyhow::Result<File> {
+    let mut path = OsString::from(database);
+    path.push(".lock");
+    let path = PathBuf::from(path);
+    let open = || {
+        let mut options = OpenOptions::new();
+        options.write(true).mode(0o600);
+        match options.clone().create_new(true).open(&path) {
+            Ok(file) => {
+                if let Ok(owner) = std::fs::metadata(database) {
+                    fchown(&file, Some(owner.uid()), Some(owner.gid()))?;
+                }
+                Ok(file)
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => options.open(&path),
+            Err(e) => Err(e),
+        }
+    };
+    open().with_context(|| format!("opening {}", path.display()))
 }
 
 /// The tailnet of a server that is not running, to read and replace the
