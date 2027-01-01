@@ -2,9 +2,8 @@
 
 rustscale is one program, `rustscale`. It runs the control server
 (`rustscale serve`) and is also the admin tool that talks to a running
-server. It needs a config file, a directory to keep its state in, and
-either a TLS certificate of its own or a reverse proxy that terminates TLS
-in front of it.
+server. It needs a config file, a directory to keep its state in, and a
+reverse proxy in front of it that terminates TLS.
 
 There are four ways to get it:
 
@@ -227,21 +226,85 @@ binary the releases carry, build it in Docker:
 docker build --target binary --output type=local,dest=out .
 ```
 
-## HTTPS
+## Reverse proxy
 
 Clients need to reach the server over HTTPS with a certificate their
-devices trust. rustscale can serve it itself from a certificate and key
-on disk:
+devices trust. rustscale itself speaks plain HTTP only and leaves HTTPS
+and its certificate to a reverse proxy in front. The proxy must pass HTTP
+`Upgrade` requests through unchanged (clients upgrade `/ts2021` to
+Tailscale's own protocol, not to WebSocket) and must not cut connections
+that stay open for a long time.
 
-```toml
-listen_addr = "0.0.0.0:443"
-tls_cert_path = "/etc/rustscale/tls/fullchain.pem"
-tls_key_path = "/etc/rustscale/tls/privkey.pem"
+[Caddy](https://caddyserver.com) does both by default and gets the
+certificate by itself:
+
+```
+rustscale.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
 ```
 
-The files are read again every 10 seconds, so whatever renews the
-certificate only has to replace them. rustscale does not get certificates
-by itself.
+nginx needs to be told:
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name rustscale.example.com;
+    ssl_certificate     /etc/ssl/rustscale.example.com/fullchain.pem;
+    ssl_certificate_key /etc/ssl/rustscale.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_read_timeout 1d;
+    }
+}
+```
+
+Then tell rustscale the address the proxy connects from:
+
+```toml
+trusted_proxies = ["127.0.0.1", "::1"]
+```
+
+To rustscale every client behind a proxy has the proxy's address, and the
+proxy names the real one in `X-Forwarded-For`. Anyone can send that
+header, so rustscale reads it only from the addresses listed here. It
+needs to know because it limits what one address can hold of it, and one
+client could otherwise use up what there is for all. Without the setting
+the server works, and the log says that there seems to be a proxy.
+
+- Caddy and the nginx configuration above send the header. Another proxy
+  must set it or add to it. One that passes on what a client sent lets
+  clients choose their own address.
+- A proxy in a container or on another machine connects from an address of
+  its own, which the log names. A range such as `172.18.0.0/16` works too;
+  list only networks where nobody but the proxy can reach rustscale.
+
+What one address (for IPv6, one /64) can hold at once:
+
+| | One address | In all | Past that |
+| --- | --- | --- | --- |
+| Connections of machines that are not in the tailnet | 500 | 5,000 | refused; devices of the tailnet still get in |
+| Devices waiting for someone to log them in | 200 | 10,000 | told to ask again after a minute; auth keys still work |
+| Connections to the built-in relay that have not proven their key | 200 | 2,000 | refused |
+| Sign-ins to the admin console | 100 | 1,000 | the oldest one gives way |
+
+Proxies and tunnels that only pass WebSocket upgrades, Cloudflare's among
+them, do not work.
+
+`GET /health` answers `ok` while the server runs, for a proxy's or an
+orchestrator's health check.
 
 ## HTTPS certificates for nodes
 
@@ -328,84 +391,6 @@ What to expect:
 The decisions behind this are in
 [`decisions/0018-node-certificates.md`](decisions/0018-node-certificates.md).
 
-## Reverse proxy
-
-Without those two options rustscale serves plain HTTP and expects a
-reverse proxy to terminate TLS. The proxy must pass HTTP `Upgrade` requests through unchanged
-(clients upgrade `/ts2021` to Tailscale's own protocol, not to WebSocket)
-and must not cut connections that stay open for a long time.
-
-[Caddy](https://caddyserver.com) does both by default and gets the
-certificate by itself:
-
-```
-rustscale.example.com {
-    reverse_proxy 127.0.0.1:8080
-}
-```
-
-nginx needs to be told:
-
-```nginx
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-
-server {
-    listen 443 ssl;
-    server_name rustscale.example.com;
-    ssl_certificate     /etc/ssl/rustscale.example.com/fullchain.pem;
-    ssl_certificate_key /etc/ssl/rustscale.example.com/privkey.pem;
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_buffering off;
-        proxy_read_timeout 1d;
-    }
-}
-```
-
-Then tell rustscale the address the proxy connects from:
-
-```toml
-trusted_proxies = ["127.0.0.1", "::1"]
-```
-
-To rustscale every client behind a proxy has the proxy's address, and the
-proxy names the real one in `X-Forwarded-For`. Anyone can send that
-header, so rustscale reads it only from the addresses listed here. It
-needs to know because it limits what one address can hold of it, and one
-client could otherwise use up what there is for all. Without the setting
-the server works, and the log says that there seems to be a proxy.
-
-- Caddy and the nginx configuration above send the header. Another proxy
-  must set it or add to it. One that passes on what a client sent lets
-  clients choose their own address.
-- A proxy in a container or on another machine connects from an address of
-  its own, which the log names. A range such as `172.18.0.0/16` works too;
-  list only networks where nobody but the proxy can reach rustscale.
-
-What one address (for IPv6, one /64) can hold at once:
-
-| | One address | In all | Past that |
-| --- | --- | --- | --- |
-| Connections of machines that are not in the tailnet | 500 | 5,000 | refused; devices of the tailnet still get in |
-| Devices waiting for someone to log them in | 200 | 10,000 | told to ask again after a minute; auth keys still work |
-| Connections to the built-in relay that have not proven their key | 200 | 2,000 | refused |
-| Sign-ins to the admin console | 100 | 1,000 | the oldest one gives way |
-
-Proxies and tunnels that only pass WebSocket upgrades, Cloudflare's among
-them, do not work.
-
-`GET /health` answers `ok` while the server runs, for a proxy's or an
-orchestrator's health check.
-
 ## A relay of your own
 
 Nodes need a DERP relay to come up and to reach each other when no
@@ -419,8 +404,8 @@ enabled = true
 ```
 
 - Nodes reach the relay at the host and port of `server_url`, over HTTPS
-  only, so the server needs a certificate of its own or a proxy in front
-  that passes `Upgrade` requests through (clients upgrade `/derp` too).
+  only, so the proxy in front has to pass `Upgrade` requests through
+  (clients upgrade `/derp` too).
 - STUN listens on UDP port 3478 (`stun_listen_addr`); open it to the
   nodes. In a container, publish it: `-p 3478:3478/udp`.
 - Only this server's nodes can use the relay.

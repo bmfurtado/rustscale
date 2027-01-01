@@ -4,7 +4,7 @@
 //! which upgrades to the Noise channel carrying registration and map
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
 //! on a Unix socket. [`metrics_router`] serves Prometheus metrics, on a
-//! listener of its own. [`tls`] serves the public router over HTTPS.
+//! listener of its own.
 
 pub mod admin;
 pub mod api;
@@ -19,7 +19,6 @@ mod login;
 pub mod metrics;
 pub mod tailcfg;
 pub mod tcp;
-pub mod tls;
 mod web;
 
 use std::sync::Arc;
@@ -182,9 +181,6 @@ fn names_that_fit_two_users(
 /// Not part of [`Config::load`]: commands that only talk to a running
 /// server read the config too, and must work without that access.
 pub fn check_config(config: &Config) -> anyhow::Result<()> {
-    if let Some(files) = config.tls() {
-        files.check()?;
-    }
     for oidc in config.login_providers() {
         let settings = oidc_settings(oidc).with_context(|| oidc.section())?;
         settings.check().with_context(|| oidc.section())?;

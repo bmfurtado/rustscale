@@ -56,10 +56,8 @@ Headscale can serve both itself (`derp.server`); so can rustscale now.
 ## Trade-offs
 
 - **The relay is only as reachable as the server's HTTPS.** Tailscale
-  clients speak DERP over TLS and nothing else. rustscale serves TLS
-  itself when given a certificate (`tls_cert_path`), and the relay then
-  needs nothing in front of it; official clients are tested that way.
-  Behind a reverse proxy instead, the proxy has to pass the
+  clients speak DERP over TLS and nothing else. HTTPS is the reverse
+  proxy's (note 0037), which has to pass the
   `Upgrade: DERP` request through, which the control protocol already
   asks of it. With an `http://` server URL the relay cannot be used by
   real clients and the server says so at startup.

@@ -1,9 +1,10 @@
 //! The admin console in a real browser: Chromium, driven by the scripts
-//! in `web/e2e`, against the `rustscale` binary serving HTTPS. What is
+//! in `web/e2e`, against the `rustscale` binary behind a proxy that serves HTTPS. What is
 //! done to a machine there is checked on official Tailscale clients.
 //!
 //! It needs the console built into the binary (`npm ci && npm run build`
-//! in `web/` before `cargo build`), Node, and Playwright's Chromium.
+//! in `web/` before `cargo build`), Node, Playwright's Chromium, and
+//! Docker.
 //! Where one is missing the test is skipped with a message, unless
 //! `RUSTSCALE_REQUIRE_CONSOLE` is set, as it is in CI: there a missing
 //! piece is a failure.
@@ -153,13 +154,14 @@ fn outcome(server: &RustscaleProcess, out: &Output) -> Option<String> {
 }
 
 #[test]
-#[ignore = "needs node and a browser; run in the integration CI job"]
+#[ignore = "needs docker, node and a browser; run in the integration CI job"]
 fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
     require!(missing());
     let _turn = alone();
+    require_docker!();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // No clients here, so no relays to fetch.
-    let server = RustscaleProcess::start_with_tls(bin, "[derp]\nurls = []\n").unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, "[derp]\nurls = []\n").unwrap();
     let base = server.login_server();
     assert!(base.starts_with("https://"), "{base}");
 
@@ -190,10 +192,11 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
 /// site and so without the cookie that tells the browser is the one that
 /// started the login.
 #[test]
-#[ignore = "needs node and a browser; run in the integration CI job"]
+#[ignore = "needs docker, node and a browser; run in the integration CI job"]
 fn a_person_signs_in_through_a_provider_that_posts_its_answer() {
     require!(missing());
     let _turn = alone();
+    require_docker!();
     wait_for_a_quiet_network();
     // The provider, which the server asks about itself as it starts, and
     // the browser that uses both.
@@ -215,11 +218,13 @@ fn a_person_signs_in_through_a_provider_that_posts_its_answer() {
          client_secret = \"secret\"\nrole_groups = {{ admin = [\"netops\"] }}\n\
          extra_params = {{ response_mode = \"form_post\" }}\n"
     );
-    let server = RustscaleProcess::start_with_tls(bin, &config);
+    let server = RustscaleProcess::start_behind_https(bin, &config);
     if server.is_err() {
         script.kill().unwrap();
     }
     let server = server.unwrap();
+    // The server came with a container, its proxy's.
+    wait_for_a_quiet_network();
     let mut stdin = script.stdin.take().unwrap();
     writeln!(stdin, "{}", server.login_server()).unwrap();
     let out = script.wait_with_output().unwrap();
@@ -238,7 +243,7 @@ fn an_administrator_manages_machines_in_a_browser() {
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, &relay.rustscale_config()).unwrap();
     for (name, role) in [("alice", "member"), ("erin", "admin"), ("ann", "auditor")] {
         server.create_user(name).unwrap();
         server.admin(&["users", "set-role", name, role]).unwrap();
@@ -343,7 +348,7 @@ fn an_administrator_edits_the_policy_in_a_browser() {
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, &relay.rustscale_config()).unwrap();
     for (name, role) in [
         ("alice", "member"),
         ("bob", "member"),
@@ -388,13 +393,14 @@ fn an_administrator_edits_the_policy_in_a_browser() {
 /// person signs in again in another tab and saves them. Somebody else who
 /// signs in instead does not see them.
 #[test]
-#[ignore = "needs node and a browser; run in the integration CI job"]
+#[ignore = "needs docker, node and a browser; run in the integration CI job"]
 fn unsaved_policy_changes_outlive_the_session_in_a_browser() {
     require!(missing());
     let _turn = alone();
+    require_docker!();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     // No clients here, so no relays to fetch.
-    let server = RustscaleProcess::start_with_tls(bin, "[derp]\nurls = []\n").unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, "[derp]\nurls = []\n").unwrap();
     for name in ["nora", "olga"] {
         server.create_user(name).unwrap();
         server
@@ -428,7 +434,7 @@ fn an_administrator_makes_and_revokes_keys_in_a_browser() {
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, &relay.rustscale_config()).unwrap();
     server.create_user("erin").unwrap();
     server
         .admin(&["users", "set-role", "erin", "admin"])
@@ -470,12 +476,13 @@ fn an_administrator_makes_and_revokes_keys_in_a_browser() {
 /// Roles changed in the browser are the server's, and people are offered
 /// only the changes their own role lets them make.
 #[test]
-#[ignore = "needs node and a browser; run in the integration CI job"]
+#[ignore = "needs docker, node and a browser; run in the integration CI job"]
 fn roles_are_changed_in_a_browser_by_those_who_may() {
     require!(missing());
     let _turn = alone();
+    require_docker!();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let server = RustscaleProcess::start_with_tls(bin, "[derp]\nurls = []\n").unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, "[derp]\nurls = []\n").unwrap();
     for (name, role) in [
         ("olga", "owner"),
         ("erin", "admin"),
@@ -516,7 +523,7 @@ fn an_administrator_switches_device_approval_in_a_browser() {
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, &relay.rustscale_config()).unwrap();
     for (name, role) in [("erin", "it-admin"), ("nora", "network-admin")] {
         server.create_user(name).unwrap();
         server.admin(&["users", "set-role", name, role]).unwrap();
@@ -567,7 +574,7 @@ fn a_network_admin_changes_dns_settings_in_a_browser() {
          extra_records = [{{ name = \"wiki.test\", value = \"10.2.2.2\" }}]\n{}",
         relay.rustscale_config()
     );
-    let server = RustscaleProcess::start_with_tls(bin, &config).unwrap();
+    let server = RustscaleProcess::start_behind_https(bin, &config).unwrap();
     for (name, role) in [("erin", "it-admin"), ("nora", "network-admin")] {
         server.create_user(name).unwrap();
         server.admin(&["users", "set-role", name, role]).unwrap();

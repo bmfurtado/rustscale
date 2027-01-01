@@ -87,18 +87,23 @@ fn nodes_with_randomly_allocated_addresses_reach_each_other() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
-fn clients_register_and_ping_through_a_server_serving_https_itself() {
+fn clients_register_and_ping_through_a_reverse_proxy_that_serves_https() {
     require_docker!();
     let net = Network::create().unwrap();
     let relay = EmbeddedRelay::new().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    let server = RustscaleProcess::start_with_tls(bin, &relay.rustscale_config()).unwrap();
+    // Where Docker gives containers their addresses, the proxy among them.
+    let config = format!(
+        "trusted_proxies = [\"10.0.0.0/8\", \"172.16.0.0/12\", \"192.168.0.0/16\"]\n{}",
+        relay.rustscale_config()
+    );
+    let server = RustscaleProcess::start_behind_https(bin, &config).unwrap();
     assert!(server.login_server().starts_with("https://"));
     server.create_user("alice").unwrap();
     let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
 
-    // A client that does not know the server's certificate authority
-    // refuses to talk to it, so the ones below do check the certificate.
+    // A client that does not know the certificate authority refuses
+    // to talk to the server, so the ones below do check the certificate.
     let stranger = TailscaleNode::start(&net, "stranger").unwrap();
     let up = stranger
         .up(&server.login_server(), &key, Duration::from_secs(20))
@@ -120,6 +125,8 @@ fn clients_register_and_ping_through_a_server_serving_https_itself() {
     let nodes = server.nodes().unwrap();
     assert_eq!(nodes.len(), 2, "{nodes:?}");
     assert!(nodes.iter().all(|n| n["online"] == true), "{nodes:?}");
+    let logs = server.logs();
+    assert!(!logs.contains("not in trusted_proxies"), "{logs}");
 }
 
 #[test]
