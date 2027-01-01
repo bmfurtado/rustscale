@@ -55,7 +55,9 @@ async fn server(extra: &str) -> Server {
         Arc::new(ControlKey::generate().unwrap()),
         &config.server_url,
     )
-    .with_relay(Some(Arc::clone(&relay)));
+    .with_relay(Some(Arc::clone(&relay)))
+    // With a proxy elsewhere, what connects from here is a client.
+    .with_trusted_proxies(vec!["192.0.2.1/32".parse().unwrap()]);
     let handshakes = Arc::clone(&state.relay_handshakes);
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -58,18 +58,21 @@ impl Proxies {
         }
         // From the internet, such a header says nothing: any client can
         // send it. In a network of our own it is most likely a proxy
-        // that nobody named. All its clients share its address, and
+        // that nobody named, and so is what connects from this machine,
+        // with or without one. All its clients share its address, and
         // limiting them as one would let any of them lock out the rest.
-        if is_local(peer) && PROXY_HEADERS.iter().any(|name| headers.contains_key(*name)) {
+        let has_header = || PROXY_HEADERS.iter().any(|name| headers.contains_key(*name));
+        let none_named = self.trusted.is_empty();
+        if (none_named && peer.is_loopback()) || (is_local(peer) && has_header()) {
             if !self.told.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     %peer,
-                    "requests come through what looks like a reverse proxy that is not in \
-                     trusted_proxies; add its address there, so that limits can tell its \
-                     clients apart"
+                    "requests come from an address that looks like a reverse proxy's and is not \
+                     in trusted_proxies; if it is one, add it there and have it send \
+                     X-Forwarded-For, so that limits can tell its clients apart"
                 );
             }
-            if self.trusted.is_empty() {
+            if none_named {
                 return None;
             }
         }
@@ -317,8 +320,12 @@ mod tests {
             let peer = "198.51.100.1";
             assert_eq!(unnamed.source(address(peer), &sent), source(peer));
         }
-        // Nor is a local client without one a proxy.
+        // A proxy on this machine may send none of them.
         let none = headers(&[]);
+        for local in ["127.0.0.1", "::1"] {
+            assert_eq!(unnamed.source(address(local), &none), None);
+        }
+        // A client in a private network is no proxy without one.
         assert_eq!(
             unnamed.source(address("10.0.0.5"), &none),
             source("10.0.0.5")

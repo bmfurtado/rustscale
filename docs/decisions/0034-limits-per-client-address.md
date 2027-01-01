@@ -26,11 +26,11 @@ they would all be locked out by the first that misbehaves.
 2. **Only those are believed about a client's address**, and only in
    `X-Forwarded-For`. It is read from the end, past the trusted proxies.
    What a client put there itself comes before that and is not used.
-3. **A proxy nobody listed is not taken for one client.** When a request
-   from this machine or a private network carries a proxy's header and
-   the list is empty, its address counts as unknown. Only the limits in
-   all apply, and the log says once which address to add. From a public
-   address the header changes nothing.
+3. **A proxy nobody listed is not taken for one client.** While the list
+   is empty, a request counts as from an unknown address when it comes
+   from this machine, or from a private network with a proxy's header.
+   Only the limits in all apply, and the log says once which address to
+   add. From a public address the header changes nothing.
 4. **The limits are always on and fixed.** One address (one /64 for IPv6)
    can hold:
 
@@ -75,5 +75,7 @@ none of the three things above.
 - On a private network with no proxy listed, a client can send the header
   to escape the limit per address. It then gains what every client had
   before.
+- A proxy on another machine that is not listed and sends no such header
+  cannot be told from a client, and its clients share one address's limits.
 - The limit on connections starts at the upgrade request. A connection
   that never sends one is not counted (#268).

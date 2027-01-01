@@ -280,14 +280,19 @@ trusted_proxies = ["127.0.0.1", "::1"]
 To rustscale every client behind a proxy has the proxy's address, and the
 proxy names the real one in `X-Forwarded-For`. Anyone can send that
 header, so rustscale reads it only from the addresses listed here. List
-the proxies alone: a client at a listed address can claim any other. It
-needs to know because it limits what one address can hold of it, and one
-client could otherwise use up what there is for all. Without the setting
-the server works, and the log says that there seems to be a proxy.
+the proxies alone: a client at a listed address can claim any other.
+rustscale needs to know because it limits what one address can hold of it,
+and one client could otherwise use up what there is for all. Without the
+setting the server works. The log says that there seems to be a proxy when
+requests come from the same machine, or carry a proxy's header from a
+private network.
 
 - Caddy and the nginx configuration above send the header. Another proxy
   must set it or add to it. One that passes on what a client sent lets
   clients choose their own address.
+- List a proxy that only passes on TCP connections as well. It names no
+  client, so only the limits in all hold, instead of one address's share
+  for everyone.
 - A proxy in a container or on another machine connects from an address of
   its own, which the log names. A range such as `172.18.0.0/16` works too;
   list only networks where nobody but the proxy can reach rustscale.
