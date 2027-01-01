@@ -2884,6 +2884,8 @@ dependencies = [
 name = "rustscale-example"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
+ "rustscale-dns-rfc2136",
  "rustscale-harness",
  "rustscale-plugin-api",
  "rustscale-server",

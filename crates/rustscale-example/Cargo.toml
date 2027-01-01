@@ -12,7 +12,7 @@ publish = false
 name = "rustscale-example"
 path = "src/main.rs"
 
-# Only for this crate's tests: a plugin that lets devices in.
+# Only for this crate's tests: plugins for logins, credentials and DNS.
 [[bin]]
 name = "rustscale-badges"
 path = "test-server/main.rs"
@@ -24,6 +24,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# For `rustscale-badges` alone. Cargo has no dependencies of one program.
+base64.workspace = true
+rustscale-dns-rfc2136.workspace = true
 
 [dev-dependencies]
 rustscale-harness.workspace = true

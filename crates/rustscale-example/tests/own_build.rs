@@ -1,14 +1,24 @@
 //! A rustscale someone built with a plugin of their own, run as they
 //! would run it.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use rustscale_harness::{EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, require_docker};
+use rustscale_harness::{
+    AcmeServer, Browser, EmbeddedRelay, Network, RustscaleProcess, TailscaleNode, UpdatableZone,
+    require_docker,
+};
 
 fn bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_rustscale-example"))
+}
+
+/// The server the tests have for plugins that are no example to follow.
+fn badges() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_rustscale-badges"))
 }
 
 fn run(args: &[&str]) -> Output {
@@ -94,10 +104,9 @@ fn official_clients_get_the_relays_of_a_plugin() {
 #[ignore = "needs docker; run in the integration CI job"]
 fn official_clients_join_with_the_credential_of_a_plugin() {
     require_docker!();
-    let bin = Path::new(env!("CARGO_BIN_EXE_rustscale-badges"));
     let relay = EmbeddedRelay::new().unwrap();
     let config = format!("{}\n[plugins.badges]\n", relay.rustscale_config());
-    let server = RustscaleProcess::start(bin, &config).unwrap();
+    let server = RustscaleProcess::start(badges(), &config).unwrap();
     server.create_user("ops").unwrap();
     let net = Network::create().unwrap();
     let up = |node: &TailscaleNode, key: &str| {
@@ -129,4 +138,89 @@ fn official_clients_join_with_the_credential_of_a_plugin() {
     other.wait_for_peers(1, Duration::from_secs(30)).unwrap();
     let pong = other.ping(&node.ipv4().unwrap()).unwrap();
     assert!(pong.contains("pong"), "{pong}");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn official_clients_log_in_through_a_plugin() {
+    require_docker!();
+    let relay = EmbeddedRelay::new().unwrap();
+    let config = format!("{}\n[plugins.front-desk]\n", relay.rustscale_config());
+    let server = RustscaleProcess::start(badges(), &config).unwrap();
+    let net = Network::create().unwrap();
+    let node = TailscaleNode::start(&net, "laptop").unwrap();
+
+    // `tailscale up` prints an address; the browser goes from there to
+    // the plugin's provider and back, and asks whether to add the device.
+    let login_server = node.with_address(&server.login_server()).unwrap();
+    let url = node
+        .start_login(&login_server, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let browser = Browser::new(&["host.docker.internal"]).unwrap();
+    let page = browser.get(&url).unwrap();
+    assert!(page.body.contains("alice@example.com"), "{}", page.body);
+    assert!(server.nodes().unwrap().is_empty());
+    let done = browser.confirm_device(&page).unwrap();
+    assert_eq!(done.status, 200, "{}", done.body);
+    node.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let (login_name, _) = node.account().unwrap();
+    assert_eq!(login_name, "alice@example.com");
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn official_clients_get_certificates_through_the_dns_provider_of_a_plugin() {
+    require_docker!();
+    let net = Network::create().unwrap();
+    let relay = EmbeddedRelay::new().unwrap();
+    let zone = UpdatableZone::start(&net, "example.test").unwrap();
+    let acme = AcmeServer::start(&net, zone.ip()).unwrap();
+    let config = format!(
+        "{relay}\n\
+         [dns]\n\
+         base_domain = \"ts.example.test\"\n\
+         [dns.certificates]\n\
+         enabled = true\n\
+         zone = \"example.test\"\n\
+         resolvers = [\"{ip}\"]\n\
+         [plugins.nameserver]\n\
+         server = \"{ip}\"\n\
+         key_name = {key_name:?}\n\
+         key_path = {key_path:?}\n",
+        relay = relay.rustscale_config(),
+        ip = zone.ip(),
+        key_name = UpdatableZone::KEY_NAME,
+        key_path = zone.key_file(),
+    );
+    let server = RustscaleProcess::start_behind_https(badges(), &config).unwrap();
+    server.create_user("ops").unwrap();
+    let key = server.create_auth_key("ops", &[]).unwrap();
+    // The client has to trust both the server and the authority.
+    let roots = tempfile::NamedTempFile::new().unwrap();
+    let both = [server.ca_file().unwrap(), acme.ca_file()].map(|file| std::fs::read(file).unwrap());
+    std::fs::write(roots.path(), both.concat()).unwrap();
+    std::fs::set_permissions(roots.path(), Permissions::from_mode(0o644)).unwrap();
+    let node =
+        TailscaleNode::start_with_acme(&net, "laptop", acme.directory_url(), roots.path()).unwrap();
+    server.join(&node, &key);
+
+    let name = "laptop.ts.example.test";
+    let cert = [
+        "tailscale",
+        "cert",
+        "--cert-file=-",
+        "--key-file=/tmp/key",
+        name,
+    ];
+    let out = node.container().exec(&cert).unwrap();
+    assert!(
+        out.status.success() && out.stdout.starts_with(b"-----BEGIN CERTIFICATE-----"),
+        "{}\nServer log:\n{}\nAuthority log:\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        server.logs(),
+        acme.logs()
+    );
+    let published = zone.txt(&format!("_acme-challenge.{name}")).unwrap();
+    assert_eq!(published.len(), 1, "{published:?}");
 }
