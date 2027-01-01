@@ -292,6 +292,12 @@ inactivity_timeout = "30m"
 [policy]
 default = "allow-all"
 
+# Settings of a plugin that is not part of rustscale, in a build that has
+# it: docs/plugins.md shows how to make one. Each plugin says what it
+# takes.
+# [plugins.acme-login]
+# server = "https://login.example.com"
+
 # DERP relays. Clients need at least one: they relay through it until
 # they find a direct path, and do not come up without a home relay.
 [derp]

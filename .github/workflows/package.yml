@@ -19,6 +19,13 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request cancels the run for the commit it replaces. On
+# `main` and on a version tag the group is the run itself, so that a
+# release is never cancelled.
+concurrency:
+  group: package-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: image, archive and package (linux/${{ matrix.arch }})

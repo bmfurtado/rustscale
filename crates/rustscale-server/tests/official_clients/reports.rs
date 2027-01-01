@@ -26,7 +26,7 @@ fn log_uploads_after_joining(net: &Network, login_server: &str, key: &str) -> us
 fn clients_upload_no_logs_to_tailscale_unless_the_server_leaves_them_on() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let join_rustscale = |config: &str| {
         let config = format!("{config}\n{}", relay.rustscale_config());
@@ -61,7 +61,7 @@ fn sample(scrape: &str, series: &str) -> Option<f64> {
 fn metrics_show_what_official_clients_did() {
     require_docker!();
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let metrics_port = rustscale_harness::free_port().unwrap();
     let config = format!(
         "metrics_listen_addr = \"127.0.0.1:{metrics_port}\"\n{}",

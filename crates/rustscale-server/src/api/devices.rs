@@ -47,6 +47,11 @@ pub(super) struct Device {
     is_ephemeral: bool,
     is_external: bool,
     connected_to_control: bool,
+    /// Now for one that is connected, as Tailscale's service answers
+    /// (its documentation says it is left out then); left out for one
+    /// that never was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen: Option<String>,
     machine_key: String,
     node_key: String,
     os: String,
@@ -96,6 +101,7 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         None => TAGGED_DEVICES_LOGIN.to_owned(),
     };
     let advertised = node.advertised_routes();
+    let presence = state.tailnet.presence(&node);
     Device {
         addresses: (node.ipv4.map(|a| a.to_string()).into_iter())
             .chain(node.ipv6.map(|a| a.to_string()))
@@ -119,7 +125,8 @@ fn view(state: &AppState, users: &[User], node: Node, all: bool) -> Device {
         hostname: node.hostname.clone(),
         is_ephemeral: node.ephemeral,
         is_external: false,
-        connected_to_control: state.tailnet.is_online(node.id),
+        connected_to_control: presence.online,
+        last_seen: presence.seen_by(SystemTime::now()).map(format_time),
         machine_key: node.machine_key.to_string(),
         node_key: node.node_key.to_string(),
         os: text("OS"),

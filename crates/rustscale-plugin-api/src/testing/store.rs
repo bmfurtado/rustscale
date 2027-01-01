@@ -47,6 +47,7 @@ macro_rules! store_tests {
             addresses_are_unique,
             given_names_are_unique,
             node_ids_are_never_reused,
+            nodes_and_users_are_marked_seen,
             auth_key_lifecycle,
             auth_keys_are_expired_and_deleted,
             auth_keys_are_revoked_once,
@@ -702,6 +703,68 @@ pub async fn node_fields_round_trip(store: Arc<dyn Store>) {
             vec![named.clone()]
         );
     }
+}
+
+pub async fn nodes_and_users_are_marked_seen(store: Arc<dyn Store>) {
+    let alice = store.create_user("alice").await.unwrap();
+    let bob = store.create_user("bob").await.unwrap();
+    let first = store.create_node(new_node(alice.id, 1)).await.unwrap();
+    let second = store.create_node(new_node(alice.id, 2)).await.unwrap();
+    assert_eq!((alice.last_seen, first.last_seen), (None, None));
+    let seen = async || {
+        let nodes = store.list_nodes().await.unwrap();
+        let users = store.list_users().await.unwrap();
+        (
+            nodes.iter().map(|n| n.last_seen).collect::<Vec<_>>(),
+            users.iter().map(|u| u.last_seen).collect::<Vec<_>>(),
+        )
+    };
+
+    // Only those named are marked, and who does not exist is no error.
+    let at = SystemTime::UNIX_EPOCH + Duration::new(1_800_000_000, 123_456_789);
+    let nodes = [first.id, NodeId(99)];
+    let users = [UserId(99), alice.id];
+    store.mark_seen(&nodes, &users, at).await.unwrap();
+    assert_eq!(seen().await, (vec![Some(at), None], vec![Some(at), None]));
+    store.mark_seen(&[], &[], at).await.unwrap();
+
+    // An earlier time changes nothing, a later one does.
+    let (early, late) = (at - Duration::from_nanos(1), at + Duration::from_nanos(1));
+    let nodes = [first.id, second.id];
+    let users = [alice.id, bob.id];
+    store.mark_seen(&nodes, &users, early).await.unwrap();
+    let both = vec![Some(at), Some(early)];
+    assert_eq!(seen().await, (both.clone(), both));
+    store.mark_seen(&nodes, &users, late).await.unwrap();
+    assert_eq!(seen().await, (vec![Some(late); 2], vec![Some(late); 2]));
+
+    // The time is part of the node, and of the user: what else is
+    // changed on them leaves it.
+    let mut renamed = store.get_node(first.id).await.unwrap().unwrap();
+    assert_eq!(renamed.last_seen, Some(late));
+    renamed.given_name = "renamed".into();
+    store.update_node(renamed.clone()).await.unwrap();
+    assert_eq!(store.get_node(first.id).await.unwrap(), Some(renamed));
+    let bob = store.rename_user(bob.id, "robert").await.unwrap();
+    assert_eq!(bob.last_seen, Some(late));
+    let profile = |name: &str| UserProfile {
+        identity: ProviderIdentity::new("https://idp.example", "s"),
+        name: name.into(),
+        display_name: None,
+        email: None,
+        profile_pic_url: None,
+    };
+    let carol = store.upsert_provider_user(profile("carol")).await.unwrap();
+    store.mark_seen(&[], &[carol.id], late).await.unwrap();
+    let again = store.upsert_provider_user(profile("caroline")).await;
+    assert_eq!(again.unwrap().last_seen, Some(late));
+
+    // Undone with its transaction.
+    let tx = store.begin().await.unwrap();
+    let later = late + Duration::from_secs(1);
+    tx.mark_seen(&[first.id], &[alice.id], later).await.unwrap();
+    drop(tx);
+    assert_eq!(seen().await.0, [Some(late); 2]);
 }
 
 pub async fn node_creation_validates_user_and_name(store: Arc<dyn Store>) {

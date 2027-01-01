@@ -2,18 +2,13 @@
 //!
 //! Run with: cargo test -p rustscale-server -- --ignored
 
-// The clients relay through the server's own relay.
-#![cfg(feature = "derp-server")]
-
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustscale_harness::{
-    DerpRelay, EmbeddedRelay, GreetingHost, Headscale, HeadscaleSetup, LogSink, Nameserver,
-    Network, RustscaleProcess, SERVERS_OWN_ALLOCATION, SshLogin, TailscaleNode, UpOutcome,
-    eventually, require_docker, tailscale_is_at_least,
+    Browser, GreetingHost, Headscale, HeadscaleSetup, LogSink, Nameserver, Network, Relay,
+    RustscaleProcess, SERVERS_OWN_ALLOCATION, SshLogin, TailscaleNode, UpOutcome, eventually,
+    require_docker, start_relay, tailscale_is_at_least,
 };
 
 mod expiry;
@@ -30,10 +25,10 @@ mod tags;
 mod updates;
 mod users;
 
-/// A network, and a rustscale server that relays for its nodes itself.
-fn setup() -> (Network, EmbeddedRelay, RustscaleProcess) {
+/// A network, and a rustscale server with a relay for its nodes.
+fn setup() -> (Network, Relay, RustscaleProcess) {
     let net = Network::create().unwrap();
-    let relay = EmbeddedRelay::new().unwrap();
+    let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
     let config = format!("{}\n{}", nameserver_if_needed(), relay.rustscale_config());
     let server = RustscaleProcess::start(bin, &config).unwrap();

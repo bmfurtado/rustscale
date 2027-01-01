@@ -135,6 +135,9 @@ pub struct Node {
     pub tags: Vec<String>,
     pub ephemeral: bool,
     pub online: bool,
+    /// When a node that is not online last was; absent if it never was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
     pub created_at: String,
     /// When the node has to log in again; absent if never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1232,6 +1235,7 @@ fn node_view(
     user: Option<String>,
 ) -> Node {
     let expired = rustscale_core::key_expired(&n, SystemTime::now());
+    let presence = state.tailnet.presence(&n);
     Node {
         // Without the build the client adds after a hyphen.
         client_version: rustscale_core::client_version(&n)
@@ -1252,7 +1256,8 @@ fn node_view(
         ipv6: n.ipv6.map(|a| a.to_string()),
         tags: n.tags.into_iter().collect(),
         ephemeral: n.ephemeral,
-        online: state.tailnet.is_online(n.id),
+        online: presence.online,
+        last_seen: presence.last_seen.map(format_time),
         unresponsive: state.tailnet.unhealthy_routers().contains(&n.id),
         created_at: format_time(n.created_at),
         expired,

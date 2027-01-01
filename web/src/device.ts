@@ -17,6 +17,8 @@ export interface Device {
   expires: string;
   created: string;
   connectedToControl: boolean;
+  /** Left out for a machine that never was connected. */
+  lastSeen?: string;
   isEphemeral: boolean;
   blocksIncomingConnections: boolean;
   clientVersion: string;

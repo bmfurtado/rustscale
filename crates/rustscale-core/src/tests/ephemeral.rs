@@ -53,9 +53,15 @@ async fn an_ephemeral_node_that_reconnects_in_time_is_kept() {
     tokio::time::sleep(INACTIVITY / 2).await;
     let stream = net.connect(node.id);
     tokio::time::sleep(INACTIVITY * 2).await;
+    let kept = net.plugins().store.get_node(node.id).await.unwrap();
+    let kept = kept.unwrap();
+    let last_seen = kept.last_seen;
     assert_eq!(
-        net.plugins().store.get_node(node.id).await.unwrap(),
-        Some(node.clone())
+        kept,
+        Node {
+            last_seen,
+            ..node.clone()
+        }
     );
 
     // The next disconnection is given the whole timeout again; what was

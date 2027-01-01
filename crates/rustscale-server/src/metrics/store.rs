@@ -144,6 +144,7 @@ timed_store! {
     node_by_node_key(key: &NodeKey) -> Option<Node>;
     list_nodes() -> Vec<Node>;
     delete_node(id: NodeId) -> bool;
+    mark_seen(nodes: &[NodeId], users: &[UserId], at: SystemTime) -> ();
     create_auth_key(key: NewAuthKey) -> AuthKey;
     auth_key_by_prefix(prefix: &str) -> Option<AuthKey>;
     get_auth_key(id: AuthKeyId) -> Option<AuthKey>;

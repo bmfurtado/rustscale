@@ -5,17 +5,23 @@
 //! streaming. [`admin_router`] is the local admin API the CLI uses, served
 //! on a Unix socket. [`metrics_router`] serves Prometheus metrics, on a
 //! listener of its own.
+//! [`App`] is the whole program, for people who build their own with more
+//! plugins (`docs/plugins.md`).
 
 pub mod admin;
 pub mod api;
+mod app;
 #[cfg(feature = "client-versions")]
 pub mod client_versions;
+mod commands;
 pub mod config;
 mod control;
 #[cfg(feature = "derp-server")]
 pub mod derp;
 mod login;
 pub mod metrics;
+pub mod offline;
+mod plugins;
 pub mod tailcfg;
 pub mod tcp;
 mod web;
@@ -30,7 +36,7 @@ use axum::routing::get;
 use rustscale_auth_preauth::PreAuthKeys;
 use rustscale_core::{CoreConfig, Plugins, Tailnet};
 use rustscale_noise::ControlKey;
-use rustscale_plugin_api::{StaticDerpSource, Store};
+use rustscale_plugin_api::{DnsProvider, Plugin, StaticDerpSource, Store};
 use rustscale_policy::AclPolicyEngine;
 use rustscale_store_memory::MemoryStore;
 use rustscale_store_sqlite::SqliteStore;
@@ -38,6 +44,9 @@ use rustscale_types::DerpMap;
 
 use crate::config::{Config, StoreConfig};
 use crate::metrics::Metrics;
+use crate::plugins::Extensions;
+
+pub use crate::app::App;
 
 /// What every request handler needs.
 #[derive(Debug, Clone)]
@@ -108,10 +117,15 @@ impl AppState {
     }
 
     /// The state of a server run from `config`: [`build_tailnet`], with
-    /// the store's calls timed in the state's metrics.
-    pub async fn build(config: &Config, control_key: Arc<ControlKey>) -> anyhow::Result<Self> {
+    /// the store's calls timed in the state's metrics. `plugins` are the
+    /// ones of this build that `config` may have sections for.
+    pub async fn build(
+        config: &Config,
+        control_key: Arc<ControlKey>,
+        plugins: &[Arc<dyn Plugin>],
+    ) -> anyhow::Result<Self> {
         let metrics = Arc::new(Metrics::new());
-        let tailnet = tailnet_from(config, Some(&metrics)).await?;
+        let tailnet = tailnet_from(config, plugins, Some(&metrics)).await?;
         let mut state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
         state.api_enabled = config.api.enabled;
         state.default_policy = config.policy.default;
@@ -161,13 +175,14 @@ fn names_that_fit_two_users(
 ///
 /// Not part of [`Config::load`]: commands that only talk to a running
 /// server read the config too, and must work without that access.
-pub fn check_config(config: &Config) -> anyhow::Result<()> {
+pub fn check_config(config: &Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()> {
+    let extensions = Extensions::build(config, plugins)?;
     for oidc in config.login_providers() {
         let settings = oidc_settings(oidc).with_context(|| oidc.section())?;
         settings.check().with_context(|| oidc.section())?;
     }
     if config.dns.certificates.enabled {
-        dns_plugins(&config.dns.certificates)?;
+        dns_plugins(&config.dns.certificates, extensions.dns)?;
     }
     #[cfg(feature = "derp-url")]
     if !config.derp.urls.is_empty() {
@@ -196,13 +211,14 @@ fn is_there(path: &std::path::Path) -> anyhow::Result<bool> {
 
 /// Build the tailnet from config by instantiating the selected plugins,
 /// and put the stored policy in force. With OIDC configured this contacts
-/// the provider, and fails if it cannot be reached.
+/// the provider, and fails if it cannot be reached. Takes no plugins but
+/// rustscale's own; see [`AppState::build`].
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
-    tailnet_from(config, None).await
+    tailnet_from(config, &[], None).await
 }
 
-async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow::Result<Tailnet> {
-    let store: Arc<dyn Store> = match &config.store {
+fn open_store(config: &StoreConfig) -> anyhow::Result<Arc<dyn Store>> {
+    Ok(match config {
         StoreConfig::Sqlite { path } => Arc::new(
             SqliteStore::open(path)
                 .with_context(|| format!("opening database {}", path.display()))?,
@@ -211,7 +227,59 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             tracing::warn!("using the in-memory store: all state is lost on restart");
             Arc::new(MemoryStore::new())
         }
+    })
+}
+
+fn policy_engine(config: &Config) -> Arc<AclPolicyEngine> {
+    let default = match config.policy.default {
+        config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
+        config::DefaultPolicy::DenyAll => rustscale_policy::DefaultPolicy::DenyAll,
     };
+    Arc::new(AclPolicyEngine::with_default(default))
+}
+
+fn core_config(config: &Config) -> anyhow::Result<CoreConfig> {
+    let certificates = &config.dns.certificates;
+    Ok(CoreConfig {
+        server_url: config.server_url.clone(),
+        ipv4_prefix: config.prefixes.v4,
+        ipv6_prefix: config.prefixes.v6,
+        ip_allocation: match config.prefixes.allocation {
+            config::Allocation::Sequential => rustscale_core::IpAllocation::Sequential,
+            config::Allocation::Random => rustscale_core::IpAllocation::Random,
+        },
+        base_domain: config.dns.base_domain.clone(),
+        node_expiry: config.node.expiry.0,
+        dns: config.dns.choices()?,
+        extra_records: config.dns.records()?,
+        client_log_upload: config.logtail.enabled,
+        taildrop: config.taildrop.enabled,
+        auto_update: config.auto_update.enabled,
+        operation_timeout: config.operation_timeout,
+        ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
+        certificates: certificates
+            .enabled
+            .then(|| rustscale_core::CertificateSettings {
+                zone: certificates.zone(&config.dns.base_domain).to_owned(),
+                propagation_timeout: certificates.propagation_timeout,
+            }),
+        web_session_lifetime: config.web.session_lifetime,
+        web_session_idle_timeout: config.web.session_idle_timeout,
+    })
+}
+
+async fn tailnet_from(
+    config: &Config,
+    plugins: &[Arc<dyn Plugin>],
+    metrics: Option<&Arc<Metrics>>,
+) -> anyhow::Result<Tailnet> {
+    // First, so that a mistake in their settings is found before the
+    // database is touched.
+    let extensions = Extensions::build(config, plugins)?;
+    for name in config.plugins.keys() {
+        tracing::info!(plugin = name, "plugin enabled");
+    }
+    let store = open_store(&config.store)?;
     let store = match metrics {
         Some(metrics) => metrics.timed_store(store),
         None => store,
@@ -244,16 +312,16 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             Err(error) => return Err(error.context(section)),
         }
     }
+    plugins.interactive.extend(extensions.login);
     login::check_providers(&config.server_url, &plugins.interactive)?;
-    let default = match config.policy.default {
-        config::DefaultPolicy::AllowAll => rustscale_policy::DefaultPolicy::AllowAll,
-        config::DefaultPolicy::DenyAll => rustscale_policy::DefaultPolicy::DenyAll,
-    };
-    let policy = Arc::new(AclPolicyEngine::with_default(default));
     // The key provider asks the policy about a key's tags before spending
     // the key; the core refuses the registration either way.
     plugins.auth.push(Arc::new(PreAuthKeys::new()));
-    plugins.policy = Some(policy);
+    if !extensions.registration.is_empty() {
+        plugins.auth.push(Arc::new(plugins::OwnCredentials));
+        plugins.auth.extend(extensions.registration);
+    }
+    plugins.policy = Some(policy_engine(config));
     // Fetched maps first, so a region written in the config replaces a
     // fetched one with the same id.
     #[cfg(feature = "derp-url")]
@@ -271,6 +339,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             Some(source)
         }
     };
+    plugins.derp.extend(extensions.relays);
     // The server's own relay is announced with the relays written in the
     // config; the two never share an id.
     let mut own_regions = config.derp.regions.clone();
@@ -285,7 +354,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
     }
     let certificates = &config.dns.certificates;
     if certificates.enabled {
-        let (provider, propagation) = dns_plugins(certificates)?;
+        let (provider, propagation) = dns_plugins(certificates, extensions.dns)?;
         plugins.dns = Some(provider);
         plugins.dns_propagation = propagation;
         tracing::info!(
@@ -301,38 +370,13 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
             );
         }
     }
-    let core = CoreConfig {
-        server_url: config.server_url.clone(),
-        ipv4_prefix: config.prefixes.v4,
-        ipv6_prefix: config.prefixes.v6,
-        ip_allocation: match config.prefixes.allocation {
-            config::Allocation::Sequential => rustscale_core::IpAllocation::Sequential,
-            config::Allocation::Random => rustscale_core::IpAllocation::Random,
-        },
-        base_domain: config.dns.base_domain.clone(),
-        node_expiry: config.node.expiry.0,
-        dns: config.dns.choices()?,
-        extra_records: config.dns.records()?,
-        client_log_upload: config.logtail.enabled,
-        taildrop: config.taildrop.enabled,
-        auto_update: config.auto_update.enabled,
-        operation_timeout: config.operation_timeout,
-        ephemeral_inactivity_timeout: config.node.ephemeral.inactivity_timeout,
-        certificates: certificates
-            .enabled
-            .then(|| rustscale_core::CertificateSettings {
-                zone: certificates.zone(&config.dns.base_domain).to_owned(),
-                propagation_timeout: certificates.propagation_timeout,
-            }),
-        web_session_lifetime: config.web.session_lifetime,
-        web_session_idle_timeout: config.web.session_idle_timeout,
-    };
+    let core = core_config(config)?;
     let tailnet = Tailnet::with_config(plugins, core);
     // A stored policy that cannot be enforced stops the server from
     // starting; running without it would open the tailnet to everyone.
     tailnet.load_policy().await.context(
-        "loading the stored policy (replace it with `rustscale policy set` \
-         using a version of rustscale that accepts it)",
+        "loading the stored policy (read it with `rustscale policy get --offline` \
+         and replace it with `rustscale policy set --offline`)",
     )?;
     warn_of_names_that_fit_two_users(&tailnet.plugins().store.list_users().await?);
     // Like any other setting, records that cannot be read at start stop
@@ -349,6 +393,7 @@ async fn tailnet_from(config: &Config, metrics: Option<&Arc<Metrics>>) -> anyhow
         .remove_inactive_ephemeral_nodes()
         .await
         .context("reading the stored nodes")?;
+    note_connected_nodes(tailnet.clone());
     if let Some((interval, timeout)) = config.node.routes.ha.enabled() {
         tracing::info!(?interval, ?timeout, "probing routers that share a subnet");
         probe_routers(tailnet.clone(), &config.server_url, interval, timeout);
@@ -369,12 +414,36 @@ type DnsPlugins = (
     Option<Arc<dyn rustscale_plugin_api::DnsPropagation>>,
 );
 
-/// The DNS provider the config names, and what tells when its records
-/// can be seen.
+/// The DNS provider, `from_plugin` or the one the config names, and what
+/// tells when its records can be seen.
 #[cfg(feature = "certificates")]
-fn dns_plugins(certificates: &config::Certificates) -> anyhow::Result<DnsPlugins> {
-    use base64::Engine;
+fn dns_plugins(
+    certificates: &config::Certificates,
+    from_plugin: Option<Arc<dyn DnsProvider>>,
+) -> anyhow::Result<DnsPlugins> {
     use rustscale_dns_propagation::AuthoritativeCheck;
+
+    let provider = match from_plugin {
+        Some(provider) => provider,
+        None => configured_dns_provider(certificates)?,
+    };
+    // Also with no wait for records to show: it is what tells whether
+    // a node's name is in use already.
+    let check = if certificates.resolvers.is_empty() {
+        AuthoritativeCheck::with_system_resolvers()
+            .context("finding resolvers for dns.certificates (set dns.certificates.resolvers)")?
+    } else {
+        AuthoritativeCheck::new(&certificates.resolvers).context("dns.certificates.resolvers")?
+    };
+    Ok((provider, Some(Arc::new(check))))
+}
+
+/// The DNS provider of `[dns.certificates.provider]`.
+#[cfg(feature = "certificates")]
+fn configured_dns_provider(
+    certificates: &config::Certificates,
+) -> anyhow::Result<Arc<dyn DnsProvider>> {
+    use base64::Engine;
     use rustscale_dns_rfc2136::Rfc2136;
 
     let Some(config::DnsProviderConfig::Rfc2136 {
@@ -384,7 +453,11 @@ fn dns_plugins(certificates: &config::Certificates) -> anyhow::Result<DnsPlugins
         key_path,
     }) = &certificates.provider
     else {
-        anyhow::bail!("dns.certificates is enabled without a [dns.certificates.provider]");
+        anyhow::bail!(
+            "dns.certificates is enabled without a [dns.certificates.provider], and no plugin \
+             is one: the server needs one to publish the DNS records that prove a node holds \
+             its name"
+        );
     };
     let setting = "dns.certificates.provider";
     let algorithm = key_algorithm
@@ -399,28 +472,34 @@ fn dns_plugins(certificates: &config::Certificates) -> anyhow::Result<DnsPlugins
         .with_context(|| format!("{setting}.key_path {} is not base64", key_path.display()))?;
     let provider =
         Rfc2136::new(server, key_name, algorithm, key).with_context(|| setting.to_owned())?;
-    // Also with no wait for records to show: it is what tells whether
-    // a node's name is in use already.
-    let propagation: Option<Arc<dyn rustscale_plugin_api::DnsPropagation>> =
-        if certificates.resolvers.is_empty() {
-            let check = AuthoritativeCheck::with_system_resolvers().context(
-                "finding resolvers for dns.certificates (set dns.certificates.resolvers)",
-            )?;
-            Some(Arc::new(check))
-        } else {
-            let check = AuthoritativeCheck::new(&certificates.resolvers)
-                .context("dns.certificates.resolvers")?;
-            Some(Arc::new(check))
-        };
-    Ok((Arc::new(provider), propagation))
+    Ok(Arc::new(provider))
 }
 
 #[cfg(not(feature = "certificates"))]
-fn dns_plugins(_: &config::Certificates) -> anyhow::Result<DnsPlugins> {
+fn dns_plugins(
+    _: &config::Certificates,
+    _: Option<Arc<dyn DnsProvider>>,
+) -> anyhow::Result<DnsPlugins> {
     anyhow::bail!(
         "dns.certificates is enabled, but this build of rustscale leaves certificates out \
          (the `certificates` feature)"
     )
+}
+
+/// How often it is written down which nodes are connected: after a crash,
+/// those that do not come back are shown as last seen up to this much too
+/// early.
+const NOTE_CONNECTED_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+fn note_connected_nodes(tailnet: Tailnet) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(NOTE_CONNECTED_INTERVAL).await;
+            if let Err(e) = tailnet.note_connected_nodes().await {
+                tracing::warn!(error = %e, "noting which nodes are connected");
+            }
+        }
+    });
 }
 
 /// Every `interval`, for as long as the process runs, ask the routers
@@ -506,7 +585,7 @@ fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: St
 #[cfg(feature = "oidc")]
 fn oidc_settings(oidc: &config::OidcConfig) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
     Ok(rustscale_auth_oidc::OidcConfig {
-        name: oidc.name.as_deref().unwrap_or(login::OIDC).to_owned(),
+        name: oidc.login_name().to_owned(),
         title: oidc.title.clone(),
         issuer: oidc.issuer.clone(),
         client_id: oidc.client_id.clone(),
@@ -881,7 +960,7 @@ mod tests {
         let cfg =
             Config::from_toml(&format!("{NO_FETCHING}[store]\nbackend = \"memory\"")).unwrap();
         let key = Arc::new(ControlKey::generate().unwrap());
-        let state = AppState::build(&cfg, key).await.unwrap();
+        let state = AppState::build(&cfg, key, &[]).await.unwrap();
         let app = admin_router(state.clone());
         let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
         assert_eq!(status, StatusCode::OK);
@@ -2030,6 +2109,17 @@ mod tests {
         assert_eq!(nodes[0]["user"], "alice@local");
         assert_eq!(nodes[0]["ipv4"], "100.64.0.1");
         assert_eq!(nodes[0]["online"], false);
+        assert!(nodes[0].get("last_seen").is_none());
+
+        // One that is connected has no time it was last seen, one that
+        // left has.
+        let online = state.tailnet.connect(rustscale_types::NodeId(1));
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert_eq!(nodes[0]["online"], true);
+        assert!(nodes[0].get("last_seen").is_none());
+        drop(online);
+        let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
+        assert!(nodes[0]["last_seen"].is_string());
 
         let (status, _) = call(&app, "DELETE", "/v1/nodes/1", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);

@@ -14,10 +14,18 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# A push to a pull request cancels the jobs still queued or running for the
+# commit it replaces. On `main` and on a version tag the group is the run
+# itself, so nothing there is ever cancelled. The groups are set on each
+# job, not on the workflow: `CI passed` runs even in a cancelled run, and
+# the new run would wait for a runner to be free for it first.
 jobs:
   check:
     name: fmt, clippy, unit tests, conformance manifest
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-check-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v7
       # rust-toolchain.toml pins the version; this installs it with components.
@@ -35,6 +43,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy without the server's optional features
+        run: cargo clippy -p rustscale-server --no-default-features --all-targets -- -D warnings
       - run: cargo test --workspace
       - name: Coverage manifest (testing layer 4)
         run: cargo xtask conformance --markdown compatibility.md
@@ -43,6 +53,9 @@ jobs:
   deny:
     name: licenses and advisories
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-deny-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -50,6 +63,9 @@ jobs:
   integration:
     name: real clients (tailscale ${{ matrix.tailscale }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-clients-${{ matrix.tailscale }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     # Tailscale's unstable client may break at any time. Its job then shows
     # as failed, without holding up merges and releases.
     continue-on-error: ${{ matrix.tailscale == 'unstable' }}
@@ -87,11 +103,14 @@ jobs:
       # The Kubernetes operator's test runs in the job below, with a
       # cluster and a machine to itself.
       - name: Official clients against reference Headscale and against rustscale
-        run: cargo test -p rustscale-harness -p rustscale-server -- --ignored --test-threads=2 --skip tailscales_kubernetes_operator
+        run: cargo test -p rustscale-harness -p rustscale-server -p rustscale-example -- --ignored --test-threads=2 --skip tailscales_kubernetes_operator
 
   kubernetes:
     name: kubernetes operator (tailscale ${{ matrix.tailscale }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-kubernetes-${{ matrix.tailscale }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     continue-on-error: ${{ matrix.tailscale == 'unstable' }}
     strategy:
       fail-fast: false
@@ -111,7 +130,7 @@ jobs:
 
   # The one check that the rules on `main` require, so that they need no
   # change when a job is added or renamed or a client version moves. Every
-  # other job belongs in `needs`.
+  # other job belongs in `needs`. Cancelled jobs count as failed.
   passed:
     name: CI passed
     needs: [check, deny, integration, kubernetes]

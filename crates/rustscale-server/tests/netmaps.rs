@@ -157,6 +157,13 @@ const KNOWN: &[Known] = &[
         &["SelfNode", "PrimaryRoutes", "10.33.0.0/16"],
         OWN_SUBNET,
     ),
+    known(
+        "server",
+        &["Peers", "phone", "LastSeen"],
+        "The Headscale release compared with does not say when, in the update that says a \
+         peer went offline. Tailscale's service and Headscale's development branch do, as \
+         rustscale does.",
+    ),
 ];
 
 /// The login name both servers give the owner of tagged nodes.
@@ -313,6 +320,7 @@ fn clients_hold_the_same_network_map_as_under_headscale() {
             dns: Some(THEIR_DNS),
             policy: Some(POLICY),
             node_expiry: Some("180d"),
+            ..HeadscaleSetup::default()
         },
     )
     .unwrap();

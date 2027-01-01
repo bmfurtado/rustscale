@@ -345,7 +345,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE nodes ADD COLUMN zone TEXT NOT NULL DEFAULT '';
     DROP INDEX nodes_by_given_name;
     CREATE UNIQUE INDEX nodes_by_given_name ON nodes(zone, given_name);",
-    // 25: the DNS zone a key places its devices in, empty for none.
+    // 25: when a node was last connected and a user last here. Not known
+    // from before.
+    "ALTER TABLE nodes ADD COLUMN last_seen INTEGER;
+    ALTER TABLE users ADD COLUMN last_seen INTEGER;",
+    // 26: the DNS zone a key places its devices in, empty for none.
     "ALTER TABLE auth_keys ADD COLUMN zone TEXT NOT NULL DEFAULT '';",
 ];
 
