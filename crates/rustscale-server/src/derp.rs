@@ -145,11 +145,7 @@ pub async fn start(config: &Config, tailnet: &Tailnet) -> anyhow::Result<Option<
         .await
         .with_context(|| format!("binding STUN on UDP {}", server.stun_listen_addr))?;
     let stun_addr = socket.local_addr()?;
-    tokio::spawn(async move {
-        if let Err(e) = stun::serve(socket).await {
-            tracing::error!(error = %e, "the STUN server stopped");
-        }
-    });
+    tokio::spawn(stun::serve(socket));
 
     if config.server_url.starts_with("http://") {
         tracing::warn!(
