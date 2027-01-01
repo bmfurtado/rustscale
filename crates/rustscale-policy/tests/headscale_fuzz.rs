@@ -358,7 +358,19 @@ struct Headscale {
     child: Child,
     questions: ChildStdin,
     answers: BufReader<ChildStdout>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+}
+
+/// Starts the Go program built in `dir`.
+fn spawn(dir: &tempfile::TempDir) -> (Child, ChildStdin, BufReader<ChildStdout>) {
+    let mut child = Command::new(dir.path().join("policyoracle"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let questions = child.stdin.take().unwrap();
+    let answers = BufReader::new(child.stdout.take().unwrap());
+    (child, questions, answers)
 }
 
 impl Headscale {
@@ -377,40 +389,48 @@ impl Headscale {
             "building policyoracle failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let mut child = Command::new(&bin)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let (child, questions, answers) = spawn(&dir);
         Self {
-            questions: child.stdin.take().unwrap(),
-            answers: BufReader::new(child.stdout.take().unwrap()),
             child,
-            _dir: dir,
+            questions,
+            answers,
+            dir,
         }
     }
 
-    fn ask(&mut self, case: &Case) -> Result<Meaning, String> {
-        writeln!(self.questions, "{}", case.question()).unwrap();
+    /// What Headscale makes of the policy, or why it refuses it. A case
+    /// that ends the program fails, and the program is started again:
+    /// otherwise every later case would fail too, and the one reported
+    /// would be the smallest there is instead of one that ends it.
+    fn ask(&mut self, case: &Case) -> Result<Result<Meaning, String>, TestCaseError> {
         let mut line = String::new();
-        self.answers.read_line(&mut line).unwrap();
+        let asked = writeln!(self.questions, "{}", case.question())
+            .and_then(|()| self.answers.read_line(&mut line));
+        if !matches!(asked, Ok(read) if read > 0) {
+            let _ = self.child.kill();
+            let status = self.child.wait();
+            (self.child, self.questions, self.answers) = spawn(&self.dir);
+            return Err(TestCaseError::fail(format!(
+                "policyoracle ended instead of answering: {status:?}"
+            )));
+        }
         let answer: Answer = serde_json::from_str(&line)
             .unwrap_or_else(|e| panic!("policyoracle answered {line:?}: {e}"));
         if let Some(why) = answer.refused {
-            return Err(why);
+            return Ok(Err(why));
         }
         let rules = |rules: Option<Vec<WireRule>>| {
             let rules = rules.unwrap_or_default();
             rules.iter().map(Normal::of_wire).collect()
         };
-        Ok(Meaning {
+        Ok(Ok(Meaning {
             filters: answer
                 .filters
                 .into_iter()
                 .map(|(id, filter)| (id, rules(filter)))
                 .collect(),
             peers: answer.peers,
-        })
+        }))
     }
 }
 
@@ -444,7 +464,7 @@ fn policies_mean_the_same_as_on_headscale() {
         ..Config::default()
     });
     let result = runner.run(&case(), |case| {
-        let (ours, theirs) = match (case.ours(), headscale.borrow_mut().ask(&case)) {
+        let (ours, theirs) = match (case.ours(), headscale.borrow_mut().ask(&case)?) {
             (Ok(ours), Ok(theirs)) => (ours, theirs),
             (Err(_), Err(_)) => return Ok(()),
             (ours, theirs) => {
