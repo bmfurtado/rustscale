@@ -271,7 +271,13 @@ mod tests {
         // was waited for: here a `begin` behind an open transaction.
         let held = store.begin().await.unwrap();
         let waited = Duration::from_millis(50);
-        assert!(tokio::time::timeout(waited, store.begin()).await.is_err());
+        // The wait is measured from after the call has started: a timeout
+        // set before could run out a little sooner than the call is old.
+        let mut call = store.begin();
+        assert!(futures_util::poll!(&mut call).is_pending());
+        tokio::time::sleep(waited).await;
+        assert!(futures_util::poll!(&mut call).is_pending());
+        drop(call);
         assert_eq!(count(&timings, "begin"), 3);
         assert!(sum(&timings, "begin") >= waited.as_secs_f64());
         drop(held);
