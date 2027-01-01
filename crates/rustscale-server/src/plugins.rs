@@ -165,14 +165,11 @@ fn claimed_issuer<'a>(config: &'a Config, provider: &dyn InteractiveAuth) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use rustscale_core::{RegisterInput, RegisterOutcome};
     use rustscale_noise::ControlKey;
     use rustscale_plugin_api::types::{MachineKey, NodeKey};
     use rustscale_plugin_api::{
-        Ctx, Grant, LoginAnswer, LoginOutcome, LoginRequest, LoginStart, Settings,
-        StaticDerpSource, TxtRecord,
+        Ctx, Grant, LoginAnswer, LoginOutcome, LoginRequest, LoginStart, Settings, StaticDerpSource,
     };
 
     use super::*;
@@ -240,19 +237,29 @@ mod tests {
     }
 
     /// A DNS zone in memory.
+    #[cfg(feature = "certificates")]
     #[derive(Debug, Default)]
-    struct Zone(Mutex<Vec<TxtRecord>>);
+    struct Zone(std::sync::Mutex<Vec<rustscale_plugin_api::TxtRecord>>);
 
+    #[cfg(feature = "certificates")]
     #[async_trait]
     impl DnsProvider for Zone {
         fn name(&self) -> &'static str {
             "zone"
         }
-        async fn add_txt(&self, _: &Ctx, record: &TxtRecord) -> PluginResult<()> {
+        async fn add_txt(
+            &self,
+            _: &Ctx,
+            record: &rustscale_plugin_api::TxtRecord,
+        ) -> PluginResult<()> {
             self.0.lock().unwrap().push(record.clone());
             Ok(())
         }
-        async fn remove_txt(&self, _: &Ctx, record: &TxtRecord) -> PluginResult<()> {
+        async fn remove_txt(
+            &self,
+            _: &Ctx,
+            record: &rustscale_plugin_api::TxtRecord,
+        ) -> PluginResult<()> {
             self.0.lock().unwrap().retain(|held| held != record);
             Ok(())
         }
@@ -333,6 +340,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "certificates")]
     fn dns() -> Extension {
         Extension::Dns(Arc::<Zone>::default())
     }
@@ -345,6 +353,7 @@ mod tests {
         Config::from_toml(&text).unwrap()
     }
 
+    #[cfg(feature = "certificates")]
     const CERTIFICATES: &str = "[dns]\nbase_domain = \"ts.example.com\"\n\
         [dns.certificates]\nenabled = true\nresolvers = [\"192.0.2.1\"]\n";
 
