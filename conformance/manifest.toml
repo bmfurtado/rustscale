@@ -668,6 +668,7 @@ source = "headscale"
 description = "ACL rules compiled to packet filters"
 status = "partial"
 tests = [
+    "rustscale-policy::policies_mean_the_same_as_on_headscale",
     "rustscale-policy::acl_packet_filters_match_tailscale",
     "rustscale-policy::acl_peer_visibility_matches_tailscale",
     "rustscale-policy::acl_policies_tailscale_rejects_are_rejected_with_its_message",
@@ -718,6 +719,7 @@ description = "Grants syntax"
 # the routers it names, checked against Tailscale's captures.
 status = "partial"
 tests = [
+    "rustscale-policy::policies_mean_the_same_as_on_headscale",
     "rustscale-policy::grant_packet_filters_match_tailscale",
     "rustscale-policy::grant_peer_visibility_matches_tailscale",
     "rustscale-policy::grants_steer_routes_to_the_routers_tailscale_steers_them_to",
@@ -1721,16 +1723,19 @@ status = "planned"
 id = "ext.own-plugins"
 area = "plugins"
 source = "rustscale"
-description = "Plugins from outside rustscale, compiled into a build of one's own: logins, credentials for devices, relays and DNS providers (docs/plugins.md)"
+description = "Plugins from outside rustscale, compiled into a build of one's own: logins, credentials for devices, relays, DNS providers and databases (docs/plugins.md)"
 status = "implemented"
 tests = [
     "rustscale-example::official_clients_get_the_relays_of_a_plugin",
     "rustscale-example::official_clients_join_with_the_credential_of_a_plugin",
     "rustscale-example::official_clients_log_in_through_a_plugin",
     "rustscale-example::official_clients_get_certificates_through_the_dns_provider_of_a_plugin",
+    "rustscale-example::official_clients_stay_joined_to_a_server_with_the_database_of_a_plugin",
+    "rustscale-example::a_server_keeps_everything_in_the_database_of_a_plugin",
     "rustscale-example::a_build_with_a_plugin_names_it_and_checks_its_settings",
     "rustscale-server::what_a_plugin_adds_reaches_the_server_once_it_is_configured",
     "rustscale-server::devices_join_through_a_plugins_login_and_with_its_credential",
     "rustscale-server::a_plugin_can_write_the_dns_records_of_certificates",
+    "rustscale-server::a_plugin_can_be_the_database",
     "rustscale-server::plugins_that_cannot_be_told_apart_or_are_missing_stop_the_start",
 ]
