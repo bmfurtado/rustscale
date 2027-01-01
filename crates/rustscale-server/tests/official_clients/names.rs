@@ -730,13 +730,14 @@ fn clients_find_each_other_by_the_dns_zones_they_are_in() {
             ("desk.porto", ip(&desk)),
         ] {
             let full = format!("{name}.rustscale.internal");
-            until(
-                &format!("{} does not find {full}", node.hostname()),
-                &|| {
-                    node.resolve(&full)
-                        .is_ok_and(|found| found == [address.clone()])
-                },
-            );
+            server.eventually(wait, || match node.resolve(&full) {
+                Ok(found) if found == [address.clone()] => Ok(()),
+                other => Err(format!(
+                    "{} finds {other:?} for {full}, not {address}; its DNS settings: {:#}",
+                    node.hostname(),
+                    node.dns_status().unwrap_or_default()
+                )),
+            });
         }
         for name in ["nas", "nobody", "nobody.lisbon", "nobody.porto"] {
             let full = format!("{name}.rustscale.internal");

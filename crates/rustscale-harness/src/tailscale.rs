@@ -328,9 +328,13 @@ impl TailscaleNode {
     pub fn start_for_whole_device(net: &Network, hostname: &str) -> anyhow::Result<Self> {
         let image = format!("tailscale/tailscale:{}", tailscale_version());
         let docker = ["--cap-add=NET_ADMIN", "--device=/dev/net/tun"];
+        // The image's own `iptables` needs kernel tables that newer hosts
+        // no longer load. Without them clients of the oldest supported
+        // version leave the device's DNS alone too (tailscale/tailscale#20447).
+        let env = ["TS_DEBUG_FIREWALL_MODE=nftables"];
         // Of two values for one option, `tailscaled` takes the last.
         let daemon = ["--tun=tailscale0"];
-        Self::start_daemon(&[net], hostname, &image, &[], &docker, true, &daemon)
+        Self::start_daemon(&[net], hostname, &image, &env, &docker, true, &daemon)
     }
 
     /// The address a program on the device gets for `name`, or `None` if
