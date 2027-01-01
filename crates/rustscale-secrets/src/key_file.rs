@@ -54,8 +54,9 @@ fn create(path: &Path, key: &[u8; 32]) -> Result<(), KeyFileError> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
     let dir = dir.unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    // A name of its own, so that nobody else writes to it. One left
-    // behind by a process that was killed holds a key nobody uses.
+    // A name of its own, so that nobody else writes to it. A process that
+    // is killed on the way can leave it behind, as private as the key
+    // file: a key nobody uses, or a second name of the one in use.
     let staged = dir.join(format!(".new-key-{}", hex(&random::<8>()?)));
     let placed = write(&staged, key).and_then(|()| place(&staged, path));
     // Gone already where it was renamed.
