@@ -158,6 +158,99 @@ fn a_renamed_user_is_renamed_on_clients_and_a_user_with_nodes_is_not_destroyed()
     assert_eq!(a.account().unwrap().0, "alicia@local");
 }
 
+/// Bob registers a tagged device with his key and is then deleted with
+/// `delete_bob`. Alice's phone, which joins only then, connects to the
+/// device. Returns the accounts her laptop showed the device under
+/// before, and her phone after. `None` if one never learns the account,
+/// which happens under Headscale now and then (see
+/// `accounts_with_a_tagged_node_on_headscale`).
+fn a_tagged_device_outlives_bob(
+    net: &Network,
+    login_server: &str,
+    alice_key: &str,
+    bob_tagged_key: &str,
+    delete_bob: &dyn Fn(),
+) -> Option<[String; 2]> {
+    let join = |name: &str, key: &str| {
+        let node = TailscaleNode::start(net, name).unwrap();
+        let up = node.up(login_server, key, Duration::from_secs(60)).unwrap();
+        assert!(up.success, "{}", up.output);
+        node
+    };
+    // A client can know a peer for a moment before the peer's account.
+    let account_of_web = |node: &TailscaleNode| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let accounts = node.peer_accounts().unwrap();
+            match accounts.get("web") {
+                Some(account) if !account.is_empty() => return Some(account.clone()),
+                _ if Instant::now() >= deadline => return None,
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+    let web = join("web", bob_tagged_key);
+    let laptop = join("laptop", alice_key);
+    let before = account_of_web(&laptop)?;
+
+    delete_bob();
+
+    let phone = join("phone", alice_key);
+    let after = account_of_web(&phone)?;
+    for node in [&laptop, &phone] {
+        let out = node.ping(&web.ipv4().unwrap()).unwrap();
+        assert!(out.contains("pong"), "{out}");
+    }
+    Some([before, after])
+}
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_deleted_user_leaves_their_tagged_devices_as_on_headscale() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    server.create_user("alice").unwrap();
+    server.create_user("bob").unwrap();
+    let alice = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let tagged = server
+        .create_auth_key("bob", &["--tag", "tag:web"])
+        .unwrap();
+    let ours = a_tagged_device_outlives_bob(&net, &server.login_server(), &alice, &tagged, &|| {
+        server
+            .admin(&["users", "destroy", "--name", "bob", "--force"])
+            .unwrap();
+    })
+    .expect("rustscale never told a client its tagged peer's account");
+    let users = server.users().unwrap();
+    let names: Vec<_> = users.iter().map(|u| u["name"].clone()).collect();
+    assert_eq!(names, ["alice"], "{users:?}");
+    let nodes = server.nodes().unwrap();
+    let web = nodes.iter().find(|n| n["hostname"] == "web").unwrap();
+    assert_eq!(web["user"], serde_json::Value::Null, "{web}");
+
+    let on_headscale = || {
+        let net = Network::create().unwrap();
+        let hs = Headscale::start(&net).unwrap();
+        let alice = hs.create_user("alice").unwrap();
+        let bob = hs.create_user("bob").unwrap();
+        let alice_key = hs.create_auth_key(alice).unwrap();
+        let tagged = hs.create_tagged_auth_key(bob, &["tag:web"]).unwrap();
+        let shown =
+            a_tagged_device_outlives_bob(&net, &hs.login_server(), &alice_key, &tagged, &|| {
+                hs.delete_user(bob).unwrap();
+            })?;
+        assert_eq!(hs.users().unwrap().len(), 1);
+        Some(shown)
+    };
+    let theirs = (0..3)
+        .find_map(|_| on_headscale())
+        .expect("three Headscales in a row never told a client its tagged peer's account");
+
+    assert_eq!(ours, theirs);
+    assert_eq!(ours, ["tagged-devices", "tagged-devices"]);
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn role_autogroups_follow_the_roles_users_hold() {
