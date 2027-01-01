@@ -144,18 +144,19 @@ def sentSsh (rules : List SentSshRule) (src : Addr) (login : String) : Option Ss
   (rules.find? (·.opens src login)).map (·.action)
 
 /-- A session the device would treat otherwise than the policy means.
-Logins nobody names are all alike, so one stands for them. -/
+Logins nobody names are all alike, so one stands for them. No session may
+come from an address that is no device's. -/
 def sshDisagreement (p : Policy) (t : Tailnet) (rules : List SshRule) (to : Device)
     (sent : List SentSshRule) : Option (Addr × String) := Id.run do
   let spelled := rules.flatMap (·.logins.filterMap fun | .name n => some n | _ => none)
   let locals := t.users.filterMap fun u => (u.email.bind splitEmail).map (·.1)
   let logins := (rootNames ++ ["toor", "nobody-names-me"] ++ spelled ++ locals ++
     sent.flatMap (·.logins.map (·.1))).filter (· != "*") |>.eraseDups
-  for from_ in t.devices do
-    for src in from_.ips do
-      for login in logins do
-        if sentSsh sent src login != ssh p t rules from_ to login then
-          return some (src, login)
+  for src in (t.devices.flatMap (·.ips) ++ sent.flatMap (·.sources)).eraseDups do
+    let from_ := t.devices.find? (·.ips.contains src)
+    for login in logins do
+      if sentSsh sent src login != from_.bind (ssh p t rules · to login) then
+        return some (src, login)
   return none
 
 end PolicySpec

@@ -456,6 +456,36 @@ fn the_specification_describes_tailscale_ssh() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// A device that would also let in an address of no device is found out.
+#[test]
+#[ignore = "needs Lean"]
+fn ssh_rules_let_in_devices_alone() {
+    let captures = captures::load::<Value>("ssh");
+    let opened = captures.iter().filter(|capture| capture.accepted);
+    let (capture, name, mut rules) = opened
+        .flat_map(|capture| {
+            (capture.devices.iter()).map(move |(name, device)| (capture, name, device))
+        })
+        .map(|(capture, name, device)| (capture, name, device["ssh_rules"].clone()))
+        .find(|(_, _, rules)| rules[0]["principals"][0].is_object())
+        .unwrap();
+    let (users, nodes, ids) = captures::tailnet(capture);
+    let mut spec = Spec::start();
+    let mut wrong = |rules: &Value| {
+        let answers = Answers {
+            ssh: [(ids[name], rules.clone())].into(),
+            ..Answers::default()
+        };
+        spec.wrong(&capture.policy, &users, &nodes, &answers)
+            .unwrap()
+    };
+    assert_eq!(wrong(&rules), [] as [Value; 0]);
+    let principals = rules[0]["principals"].as_array_mut().unwrap();
+    principals.push(json!({"nodeIP": "100.64.99.99"}));
+    let found = wrong(&rules);
+    assert_eq!(found[0]["src"], "100.64.99.99", "{found:?}");
+}
+
 /// The same for the attributes `nodeAttrs` gives.
 #[test]
 #[ignore = "needs Lean"]
