@@ -43,7 +43,8 @@ pub(crate) enum UsersCommand {
     },
     /// Remove a user, their pre-auth keys, and the keys they created
     /// for other users (`--as`), which stop registering nodes. A user
-    /// who still has nodes is not removed: delete the nodes first.
+    /// who still has nodes without tags is not removed: delete those
+    /// nodes first. Tagged nodes stay and belong to their tags alone.
     #[command(visible_alias = "delete")]
     Destroy {
         #[command(flatten)]

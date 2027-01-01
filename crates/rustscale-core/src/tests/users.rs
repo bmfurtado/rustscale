@@ -126,9 +126,9 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
         };
         store.create_auth_key(by_alice).await.unwrap();
         let net = Setup::on(Arc::clone(&store))
-            // A tagged node: it still belongs to the user who registered it.
+            .key("good", Grant::user(alice))
             .key(
-                "good",
+                "tagged",
                 Grant {
                     tags: ["tag:server".to_owned()].into(),
                     tags_by: Actor::Admin,
@@ -137,11 +137,14 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
             )
             .build();
         let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        let tagged = authorized(net.register(input(2, 2, Some("tagged"))).await.unwrap());
+        assert_eq!(tagged.user, Some(alice));
         let mut woken = net.subscribe();
         woken.mark_unchanged();
         let before = store.generation().await.unwrap();
 
-        // While the user has a node, nothing of theirs is removed.
+        // While the user has a node of their own, nothing of theirs is
+        // removed. The tagged one does not count.
         let refused = net.delete_user(alice).await.unwrap_err();
         assert!(
             matches!(&refused, CoreError::Plugin(PluginError::Conflict(why)) if why.contains("1 node")),
@@ -149,6 +152,10 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
         );
         assert_eq!(store.list_auth_keys().await.unwrap().len(), 4);
         assert!(store.get_user(alice).await.unwrap().is_some());
+        assert_eq!(
+            store.get_node(tagged.id).await.unwrap().unwrap().user,
+            Some(alice)
+        );
         assert_eq!(store.generation().await.unwrap(), before);
         assert!(!woken.has_changed().unwrap());
 
@@ -170,6 +177,16 @@ async fn a_user_is_deleted_with_their_keys_once_their_nodes_are_gone() {
                 .iter()
                 .any(|u| u.id == alice)
         );
+        // The tagged node stays as it was, but for its user.
+        let kept = store.get_node(tagged.id).await.unwrap().unwrap();
+        assert_eq!(
+            kept,
+            rustscale_types::Node {
+                user: None,
+                ..tagged
+            }
+        );
+        assert!(net.netmap(kept.id).await.unwrap().is_some());
 
         // Deleting a user who is gone changes nothing.
         let before = store.generation().await.unwrap();
