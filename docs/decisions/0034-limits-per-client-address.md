@@ -1,7 +1,7 @@
 # 0034: Limits per client address, behind a reverse proxy
 
-Status: proposed. The maintainer chose to have the limits on by default
-(2027-01-01).
+Status: accepted. The maintainer chose to have the limits on by default,
+and to read `X-Forwarded-For` only from trusted proxies (2027-01-01).
 
 ## The problem
 
