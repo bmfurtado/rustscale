@@ -47,6 +47,8 @@ inductive Selector where
   | role (name : String)
   | internet
   | self
+  /-- The DNS zone of the source, whichever it is. -/
+  | selfZone
   | dangerAll
 deriving DecidableEq, Repr, Inhabited
 

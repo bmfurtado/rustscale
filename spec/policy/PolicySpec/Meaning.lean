@@ -85,18 +85,19 @@ def isSource (p : Policy) (t : Tailnet) (s : Selector) (a : Addr) : Bool :=
   | .dangerAll => true
   | .host h => ((p.hosts.lookup h).map (·.contains a)).getD false
   | .range r => r.contains a
-  | .internet | .self => false
+  | .internet | .self | .selfZone => false
   | s => deviceAddr p t s a
 
 /-- Whether a packet to `a` goes to the destination `s`. Who sent it
-matters to `autogroup:self` alone, which is not decided here. -/
+matters to `autogroup:self` and `autogroup:self-zone` alone, which are not
+decided here. -/
 def isDestination (p : Policy) (t : Tailnet) (s : Selector) (a : Addr) : Bool :=
   match s with
   | .wildcard => true
   | .internet => isInternet a
   | .host h => ((p.hosts.lookup h).map (·.contains a)).getD false
   | .range r => r.contains a
-  | .self | .dangerAll => false
+  | .self | .selfZone | .dangerAll => false
   | s => deviceAddr p t s a
 
 /-- `autogroup:self`: both addresses are of untagged devices of one user,
@@ -105,6 +106,14 @@ def toSelf (p : Policy) (t : Tailnet) (sources : List Selector) (src dst : Addr)
   t.devices.any fun a => a.ips.contains src && a.owner.isSome &&
     sources.any (fun s => a.ips.any (isSource p t s)) &&
     t.devices.any fun b => b.ips.contains dst && b.owner == a.owner
+
+/-- `autogroup:self-zone`: both addresses are of devices in one DNS zone,
+and the sending one is a source of the rule. It is the same as a rule for
+each zone, from the sources in it to all of it. -/
+def toSelfZone (p : Policy) (t : Tailnet) (sources : List Selector) (src dst : Addr) : Bool :=
+  sources.any (isSource p t · src) &&
+    t.devices.any fun a => a.ips.contains src && a.zone.isSome &&
+      t.devices.any fun b => b.ips.contains dst && b.zone == a.zone
 
 /-- Traffic that has to go through certain routers arrives at a device
 only if it carries one of their tags and routes the address. Traffic to
@@ -119,6 +128,7 @@ on the services it lists. -/
 def Rule.connects (p : Policy) (t : Tailnet) (r : Rule) (at_ : Device) (src dst : Addr) : Bool :=
   carries at_ r dst &&
     if r.destination = .self then toSelf p t r.sources src dst
+    else if r.destination = .selfZone then toSelfZone p t r.sources src dst
     else r.sources.any (isSource p t · src) && isDestination p t r.destination dst
 
 /-! ## The decision -/

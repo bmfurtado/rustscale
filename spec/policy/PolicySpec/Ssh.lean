@@ -94,6 +94,7 @@ def reaches (p : Policy) (t : Tailnet) (r : SshRule) (from_ to : Device) : Bool 
     | .user n => names p t (.user n) to && sameOwner from_ to
     | .tag n => to.tags.contains n
     | .tagged => to.isTagged
+    | .selfZone => to.zone.isSome && to.zone == from_.zone && (to.isTagged || sameOwner from_ to)
     | .zone z => to.zone == some z && (to.isTagged || sameOwner from_ to)
     | _ => false
 where
@@ -110,9 +111,10 @@ def isFrom (p : Policy) (t : Tailnet) (r : SshRule) (d : Device) : Bool :=
 
 /-- With a `localpart:` entry, Tailscale also opens the source devices
 themselves: each to the devices of the same user, a tagged one to
-itself. A rule to `autogroup:self` alone does not do this. -/
+itself. A rule to `autogroup:self` or `autogroup:self-zone` alone does not
+do this. -/
 def reachesBack (p : Policy) (t : Tailnet) (r : SshRule) (from_ to : Device) : Bool :=
-  r.hasLocalpart && r.destinations.any (· != .self) &&
+  r.hasLocalpart && (r.destinations.any fun | .self | .selfZone => false | _ => true) &&
   r.isFrom p t to &&
   if to.isTagged then from_.id == to.id
   else to.owner.isSome && from_.owner == to.owner

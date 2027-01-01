@@ -380,8 +380,25 @@ fn a_policy_gives_access_by_dns_zone() {
     });
     assert!(reach(&desk).is_err());
 
-    // The zone cannot be taken from under the policy.
+    // One rule for all zones: each reaches its own devices alone.
+    server
+        .set_policy(
+            r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["autogroup:self-zone:8080"]}]}"#,
+        )
+        .unwrap();
+    laptop.wait_for_peer_names(&["nas"], wait).unwrap();
+    desk.wait_for_peer_names(&[], wait).unwrap();
     place("nas", "porto");
+    desk.wait_for_peer_names(&["nas"], wait).unwrap();
+    laptop.wait_for_peer_names(&[], wait).unwrap();
+    server.eventually(wait, || match reach(&desk) {
+        Ok(greeting) if greeting == "lisbon" => Ok(()),
+        other => Err(format!("{other:?}")),
+    });
+    assert!(reach(&laptop).is_err());
+    server.set_policy(&policy("lisbon")).unwrap();
+
+    // The zone cannot be taken from under the policy.
     place("laptop", "porto");
     let refused = server.admin(&["zones", "delete", "lisbon"]).unwrap_err();
     assert!(refused.to_string().contains("policy"), "{refused}");
