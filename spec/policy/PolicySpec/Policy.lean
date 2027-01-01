@@ -57,21 +57,35 @@ structure Service where
   last : Nat
 deriving DecidableEq, Repr, Inhabited
 
+/-- A capability given with `app`, each of its values as JSON text. What
+the values mean is up to the software that reads them. -/
+structure Capability where
+  name : String
+  values : List String
+deriving DecidableEq, Repr, Inhabited
+
+/-- Taildrive's and the peer relay's capabilities come in pairs: the
+destination holds the other one towards the sources. -/
+def companion (name : String) : Option String :=
+  [("tailscale.com/cap/drive", "tailscale.com/cap/drive-sharer"),
+   ("tailscale.com/cap/relay", "tailscale.com/cap/relay-target")].lookup name
+
 /-- One way in: any of `sources` may use `services` of `destination`.
 An entry of `acls` or `grants` is one of these per destination. -/
 structure Rule where
   sources : List Selector
   destination : Selector
   services : List Service
-  /-- Whether it also gives the sources capabilities towards the
-  destination (`app`). Those say nothing about packets. -/
-  capable : Bool := false
-  /-- Whether one of them is Taildrive's or the peer relay's. Those come
-  in pairs: the destination holds the other one towards the sources. -/
-  paired : Bool := false
+  /-- What it gives the sources towards the destination besides. Those
+  say nothing about packets. -/
+  capabilities : List Capability := []
   /-- Tags of the routers the traffic has to go through, if any. -/
   via : List String
 deriving Repr, Inhabited
+
+def Rule.capable (r : Rule) : Bool := !r.capabilities.isEmpty
+
+def Rule.paired (r : Rule) : Bool := r.capabilities.any (companion ·.name |>.isSome)
 
 structure Policy where
   groups : List (String × List String)
