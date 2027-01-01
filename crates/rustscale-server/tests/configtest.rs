@@ -77,19 +77,11 @@ fn configtest_refuses_what_serve_could_not_run_with() {
 
     refused("server_url = \"rs.example.com\"\n", "server_url");
 
-    // HTTPS with files that are missing, then with good ones.
-    let (cert, key) = (file("cert.pem"), file("key.pem"));
-    let tls = format!("{url}tls_cert_path = {cert:?}\ntls_key_path = {key:?}\n");
-    refused(&tls, "tls_cert_path");
-    let issued = rustscale_harness::TestCa::new()
-        .unwrap()
-        .issue(&["rs.example.com"])
-        .unwrap();
-    std::fs::write(&cert, issued.cert_pem).unwrap();
-    std::fs::write(&key, "not a key").unwrap();
-    refused(&tls, "no usable private key");
-    std::fs::write(&key, issued.key_pem).unwrap();
-    accepted(&tls);
+    // Nobody may think that the server serves HTTPS when it does not.
+    refused(
+        &format!("{url}tls_cert_path = \"/cert.pem\"\n"),
+        "unknown field `tls_cert_path`",
+    );
 
     // Keys the server made itself are looked at if they are there, and
     // not made here.

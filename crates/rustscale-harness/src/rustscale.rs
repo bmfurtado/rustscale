@@ -1,7 +1,7 @@
 //! rustscale running as a local process, reachable from client containers
 //! via `host.docker.internal`.
 
-use crate::certs::TestCa;
+use crate::proxy::TlsProxy;
 use crate::tailscale::TailscaleNode;
 use crate::wait::eventually;
 
@@ -58,8 +58,8 @@ pub struct RustscaleProcess {
     port: u16,
     /// The URL clients are told to reach the server at.
     url: String,
-    /// The root certificate clients must trust, when serving HTTPS.
-    ca_file: Option<PathBuf>,
+    /// What serves HTTPS in front of it, if anything does.
+    proxy: Option<TlsProxy>,
     log: Arc<Mutex<String>>,
     /// The threads that copy what the running process says to `log`.
     readers: Vec<JoinHandle<()>>,
@@ -90,10 +90,10 @@ impl RustscaleProcess {
         Self::start_inner(bin, free_port()?, extra_config, false, Some(host))
     }
 
-    /// Like [`start`](Self::start), serving HTTPS itself with a certificate
-    /// for `host.docker.internal` from a certificate authority made for
-    /// this server. Clients have to trust [`ca_file`](Self::ca_file).
-    pub fn start_with_tls(bin: &Path, extra_config: &str) -> anyhow::Result<Self> {
+    /// Like [`start`](Self::start), behind a reverse proxy that serves
+    /// HTTPS for it, as it runs outside tests. Clients have to trust
+    /// [`ca_file`](Self::ca_file).
+    pub fn start_behind_https(bin: &Path, extra_config: &str) -> anyhow::Result<Self> {
         Self::start_inner(bin, free_port()?, extra_config, true, None)
     }
 
@@ -101,7 +101,7 @@ impl RustscaleProcess {
         bin: &Path,
         port: u16,
         extra_config: &str,
-        tls: bool,
+        https: bool,
         host: Option<&str>,
     ) -> anyhow::Result<Self> {
         let config_dir = tempfile::tempdir()?;
@@ -111,22 +111,11 @@ impl RustscaleProcess {
             Some(host) => format!("http://{host}:{port}"),
             None => server_url(port),
         };
-        let mut tls_config = String::new();
-        let mut ca_file = None;
-        if tls {
-            let ca = TestCa::new()?;
-            let issued = ca.issue(&["host.docker.internal"])?;
-            let path = |name: &str| config_dir.path().join(name);
-            std::fs::write(path("ca.pem"), ca.ca_pem())?;
-            std::fs::write(path("cert.pem"), issued.cert_pem)?;
-            std::fs::write(path("key.pem"), issued.key_pem)?;
-            url = format!("https://host.docker.internal:{port}");
-            tls_config = format!(
-                "tls_cert_path = {:?}\ntls_key_path = {:?}\n",
-                path("cert.pem"),
-                path("key.pem")
-            );
-            ca_file = Some(path("ca.pem"));
+        let mut proxy = None;
+        if https {
+            let public = free_port()?;
+            url = format!("https://host.docker.internal:{public}");
+            proxy = Some(TlsProxy::start(public, port)?);
         }
         let extra_config = with_test_defaults(extra_config);
         std::fs::write(
@@ -136,7 +125,6 @@ impl RustscaleProcess {
                  listen_addr = \"0.0.0.0:{port}\"\n\
                  noise_private_key_path = {key:?}\n\
                  admin_socket = {socket:?}\n\
-                 {tls_config}\
                  {extra_config}\n\
                  [store]\n\
                  backend = \"sqlite\"\n\
@@ -155,7 +143,7 @@ impl RustscaleProcess {
             socket,
             port,
             url,
-            ca_file,
+            proxy,
             log,
             readers,
             earlier_log: 0,
@@ -213,7 +201,7 @@ impl RustscaleProcess {
     }
 
     /// Wait until the server has said that it listens, which it does once
-    /// it holds its ports and has loaded its certificate, and answers.
+    /// it holds its ports, and answers.
     /// That it says so itself matters: what answers on the port may be
     /// another server, which this one is about to fail over.
     fn wait_healthy(&mut self) -> anyhow::Result<()> {
@@ -224,10 +212,7 @@ impl RustscaleProcess {
                 bail!("rustscale stopped at start, {status}:\n{}", self.logs());
             }
             let listens = self.logs()[self.earlier_log..].contains("listening");
-            // HTTPS is left to the clients of the test to speak.
-            let answers =
-                || self.ca_file.is_some() || http_get_status(self.port, "/health") == Some(200);
-            if listens && answers() {
+            if listens && http_get_status(self.port, "/health") == Some(200) {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));
@@ -235,7 +220,8 @@ impl RustscaleProcess {
         bail!("rustscale did not become healthy:\n{}", self.logs())
     }
 
-    /// The port of this machine the server listens on for clients.
+    /// The port of this machine the server itself listens on, over plain
+    /// HTTP also where clients reach it over HTTPS.
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -246,9 +232,9 @@ impl RustscaleProcess {
     }
 
     /// The root certificate (PEM file) of a server started with
-    /// [`start_with_tls`](Self::start_with_tls).
+    /// [`start_behind_https`](Self::start_behind_https).
     pub fn ca_file(&self) -> Option<&Path> {
-        self.ca_file.as_deref()
+        self.proxy.as_ref().map(TlsProxy::ca_file)
     }
 
     /// The admin socket's path.
