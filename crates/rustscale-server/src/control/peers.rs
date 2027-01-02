@@ -139,8 +139,8 @@ impl WrittenPeers {
         netmap: &NetMap,
         now: SystemTime,
     ) -> Arc<tailcfg::Node> {
-        // Every node is read from the store anew after a change, also
-        // the ones that did not change.
+        // After the tailnet is read in full every node is a new one,
+        // also the ones that did not change.
         if let Some(written) = written.get_mut(&seen.node.id)
             && seen.is_around(written)
             && (Arc::ptr_eq(seen.node, &written.node) || *seen.node == written.node)
