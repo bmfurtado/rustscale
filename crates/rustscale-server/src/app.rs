@@ -271,8 +271,14 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
         crate::client_versions::follow(state.tailnet.clone(), url)?;
     }
 
-    // Last of what can keep the server from starting, so that a plugin
-    // that has started is also told when the server stops.
+    let metrics_addr = match &metrics_listener {
+        Some(listener) => listener.local_addr()?.to_string(),
+        None => "off".to_owned(),
+    };
+    let mut signals = StopSignals::new().context("listening for signals")?;
+
+    // After everything else that can keep the server from starting, so
+    // that a plugin that has started is also told when the server stops.
     state.start_services().await?;
 
     // The stored policy can take relays away too; that is said apart
@@ -280,10 +286,22 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
     // can mend.
     state.tailnet.warn_if_policy_leaves_no_relays().await;
     // Relays the policy adds are relays too: only a server that sends
-    // its nodes none has something to mend in its configuration.
-    let configured = state.tailnet.configured_derp_map().await?;
-    let sent = state.tailnet.derp_map().await?;
-    if configured.regions.is_empty() && sent.regions.is_empty() {
+    // its nodes none has something to mend in its configuration. Asked
+    // once the services run, since fetched relays come with them.
+    let relays = async {
+        let configured = state.tailnet.configured_derp_map().await?;
+        let sent = state.tailnet.derp_map().await?;
+        anyhow::Ok(configured.regions.is_empty() && sent.regions.is_empty())
+    };
+    let without_relays = match relays.await {
+        Ok(without) => without,
+        Err(error) => {
+            // The server does not run after all.
+            state.stop_services(CLEANUP).await;
+            return Err(error);
+        }
+    };
+    if without_relays {
         if config.derp.urls.is_empty() {
             tracing::warn!(
                 "no DERP relays configured: clients need one to finish connecting. \
@@ -298,10 +316,6 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
         }
     }
 
-    let metrics_addr = match &metrics_listener {
-        Some(listener) => listener.local_addr()?.to_string(),
-        None => "off".to_owned(),
-    };
     tracing::info!(
         %addr,
         server_url = %config.server_url,
@@ -311,7 +325,6 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut signals = StopSignals::new().context("listening for signals")?;
     let on_signal = shutdown_tx.clone();
     tokio::spawn(async move {
         signals.next().await;
