@@ -1,6 +1,9 @@
 # 0005: Browser login through OpenID Connect
 
-Status: proposed (2026-12-24)
+Status: accepted (2027-01-02). The maintainer agreed to the choices on
+2026-12-24. The login trait it describes was widened by
+[0033](0033-login-providers.md), which also lets several providers be
+offered at once, and local users are in [0024](0024-local-users.md).
 
 ## Decision
 

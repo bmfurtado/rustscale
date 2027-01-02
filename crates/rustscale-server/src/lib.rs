@@ -437,7 +437,7 @@ async fn tailnet_from(
         "loading the stored policy (read it with `rustscale policy get --offline` \
          and replace it with `rustscale policy set --offline`)",
     )?;
-    warn_of_names_that_fit_two_users(&tailnet.plugins().store.list_users().await?);
+    warn_of_names_that_fit_two_users(&tailnet.users().await?);
     // Like any other setting, records that cannot be read at start stop
     // the server; a file that goes bad later does not.
     if let (Some(path), Some((text, records))) =
@@ -1353,13 +1353,12 @@ mod tests {
         );
 
         // The secret is the client's, until the client is deleted.
-        let store = &state.tailnet.plugins().store;
-        let found = api::auth::client_for_secret(&**store, secret).await;
+        let found = state.tailnet.oauth_client_for_secret(secret).await;
         assert_eq!(found.unwrap().unwrap().client_id, client_id);
         let one = format!("{path}/{}", made["id"]);
         let (status, _) = call(&app, "DELETE", &one, None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let found = api::auth::client_for_secret(&**store, secret).await;
+        let found = state.tailnet.oauth_client_for_secret(secret).await;
         assert_eq!(found.unwrap(), None);
         let (status, _) = call(&app, "DELETE", &one, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1400,9 +1399,9 @@ mod tests {
         let token = made["token"].as_str().unwrap();
         assert!(token.starts_with(&format!("tskey-api-{id}-")), "{token}");
         let now = std::time::SystemTime::now();
-        let caller = api::auth::caller_for_token(&**store, now, token).await;
+        let holder = state.tailnet.token_holder(now, token).await;
         assert_eq!(
-            caller.unwrap(),
+            holder.unwrap().map(api::auth::Caller::from),
             Some(api::auth::Caller::User {
                 id: alice,
                 role: rustscale_types::Role::Admin
@@ -1417,8 +1416,8 @@ mod tests {
         let one = format!("{path}/{id}");
         let (status, _) = call(&app, "DELETE", &one, None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let caller = api::auth::caller_for_token(&**store, now, token).await;
-        assert_eq!(caller.unwrap(), None);
+        let holder = state.tailnet.token_holder(now, token).await;
+        assert_eq!(holder.unwrap(), None);
         let (status, _) = call(&app, "DELETE", &one, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -2932,11 +2931,13 @@ mod tests {
         ];
         advertise(&tailnet, 1, &theirs).await;
         let approved: Vec<_> = theirs.iter().map(|r| r.parse().unwrap()).collect();
-        let stored = tailnet
-            .set_approved_routes(rustscale_types::NodeId(1), &approved)
-            .await
-            .unwrap();
-        assert_eq!(stored.approved_routes.len(), 4);
+        let router = rustscale_types::NodeId(1);
+        let shown = tailnet.set_approved_routes(router, &approved).await;
+        // They are stored, and are no routes of the router's to anyone
+        // who is shown it.
+        let stored = tailnet.plugins().store.get_node(router).await.unwrap();
+        assert_eq!(stored.unwrap().approved_routes.len(), 4);
+        assert!(shown.unwrap().approved_routes.is_empty());
 
         // Nothing changed for anyone: the router gained no peer and no
         // rule, and the server is sent the same filter.

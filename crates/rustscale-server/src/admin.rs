@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
-use rustscale_core::{Approval, ClientUpdate, CoreError};
+use rustscale_core::{Approval, ClientUpdate, CoreError, Members};
 use rustscale_plugin_api::{LocalProfile, PluginError, RegistrationId};
 use rustscale_types::{Actor, AuthKeyId, IpNet, NodeId, Role};
 use serde::de::DeserializeOwned;
@@ -600,6 +600,12 @@ async fn delete_web_session(
     }
 }
 
+impl From<CoreError> for ApiError {
+    fn from(e: CoreError) -> Self {
+        core_error(e)
+    }
+}
+
 fn core_error(e: CoreError) -> ApiError {
     match e {
         CoreError::Plugin(e) => e.into(),
@@ -670,7 +676,7 @@ async fn create_user(
 
 /// `user` as listings show them, among the users there are now.
 async fn shown(state: &AppState, user: rustscale_types::User) -> ApiResult<User> {
-    let everyone = state.tailnet.plugins().store.list_users().await?;
+    let everyone = state.tailnet.users().await?;
     Ok(Json(User::view(user, &everyone)))
 }
 
@@ -730,7 +736,7 @@ async fn list_users(
     State(state): State<AppState>,
     Query(filter): Query<UserFilter>,
 ) -> ApiResult<Vec<User>> {
-    let users = state.tailnet.plugins().store.list_users().await?;
+    let users = state.tailnet.users().await?;
     let wanted = |u: &rustscale_types::User| {
         filter.id.is_none_or(|id| u.id.0 == id)
             && filter
@@ -765,7 +771,7 @@ fn is_known_by(
 /// from an identity provider chose there, which must not decide who is
 /// given a role or whose rights a key carries.
 async fn user_by_login(state: &AppState, login: &str) -> Result<rustscale_types::User, ApiError> {
-    let users = state.tailnet.plugins().store.list_users().await?;
+    let users = state.tailnet.users().await?;
     only_user(
         users.iter().filter(|user| is_known_by(user, &users, login)),
         login,
@@ -812,7 +818,7 @@ async fn set_role(State(state): State<AppState>, Json(req): Json<SetRole>) -> Ap
         .await
         .map_err(core_error)?;
     tracing::info!(user = user.id.0, %role, "user role changed");
-    let everyone = state.tailnet.plugins().store.list_users().await?;
+    let everyone = state.tailnet.users().await?;
     let user = everyone.iter().find(|u| u.id == user.id).cloned();
     let user = user.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "the user is gone".into()))?;
     Ok(Json(User::view(user, &everyone)))
@@ -826,14 +832,20 @@ async fn set_role(State(state): State<AppState>, Json(req): Json<SetRole>) -> Ap
 async fn user_names(
     state: &AppState,
 ) -> Result<impl Fn(Option<rustscale_types::UserId>) -> Option<String>, ApiError> {
-    let users = state.tailnet.plugins().store.list_users().await?;
-    Ok(move |id: Option<rustscale_types::UserId>| {
+    Ok(names_among(state.tailnet.users().await?))
+}
+
+/// [`user_names`], among `users`.
+fn names_among(
+    users: Vec<rustscale_types::User>,
+) -> impl Fn(Option<rustscale_types::UserId>) -> Option<String> {
+    move |id: Option<rustscale_types::UserId>| {
         let id = id?;
         Some(users.iter().find(|u| u.id == id).map_or_else(
             || format!("#{}", id.0),
             |u| u.login_name(&users).into_owned(),
         ))
-    })
+    }
 }
 
 fn key_view(
@@ -876,7 +888,7 @@ fn key_view(
 /// here count: a name that came from an identity provider was chosen by
 /// its user, and must not decide who is handed a key or a node.
 async fn local_user(state: &AppState, name: &str) -> Result<rustscale_types::User, ApiError> {
-    let users = state.tailnet.plugins().store.list_users().await?;
+    let users = state.tailnet.users().await?;
     let named = users.iter().filter(|user| user.is_local_user_named(name));
     only_user(named, name)?.ok_or_else(|| {
         ApiError(
@@ -930,19 +942,19 @@ async fn create_key(
         }
         e => core_error(e),
     })?;
-    let name_of = user_names(&state).await?;
-    let clients = state.tailnet.plugins().store.list_oauth_clients().await?;
-    Ok(Json(key_view(key, name_of, &clients, Some(text))))
+    let listed = state.tailnet.credentials().await?;
+    let name_of = names_among(listed.users);
+    let clients = &listed.oauth_clients;
+    Ok(Json(key_view(key, name_of, clients, Some(text))))
 }
 
 async fn list_keys(State(state): State<AppState>) -> ApiResult<Vec<PreAuthKey>> {
-    let name_of = user_names(&state).await?;
-    let store = &state.tailnet.plugins().store;
-    let keys = store.list_auth_keys().await?;
-    let clients = store.list_oauth_clients().await?;
+    let listed = state.tailnet.credentials().await?;
+    let name_of = names_among(listed.users);
+    let clients = &listed.oauth_clients;
     Ok(Json(
-        keys.into_iter()
-            .map(|k| key_view(k, &name_of, &clients, None))
+        (listed.auth_keys.into_iter())
+            .map(|k| key_view(k, &name_of, clients, None))
             .collect(),
     ))
 }
@@ -1015,7 +1027,7 @@ async fn create_oauth_client(
 }
 
 async fn list_oauth_clients(State(state): State<AppState>) -> ApiResult<Vec<OAuthClient>> {
-    let clients = state.tailnet.plugins().store.list_oauth_clients().await?;
+    let clients = state.tailnet.oauth_clients().await?;
     Ok(Json(
         clients
             .into_iter()
@@ -1074,13 +1086,13 @@ async fn create_personal_token(
 }
 
 async fn list_personal_tokens(State(state): State<AppState>) -> ApiResult<Vec<PersonalToken>> {
-    let store = &state.tailnet.plugins().store;
-    let users = store.list_users().await?;
+    let listed = state.tailnet.credentials().await?;
+    let users = listed.users;
     let login = |id| {
         let user = users.iter().find(|user| user.id == id);
         user.map(|user| user.login_name(&users).into_owned())
     };
-    let tokens = store.list_personal_tokens().await?;
+    let tokens = listed.personal_tokens;
     Ok(Json(
         tokens
             .into_iter()
@@ -1183,21 +1195,15 @@ async fn list_nodes(
     State(state): State<AppState>,
     Query(filter): Query<NodeFilter>,
 ) -> ApiResult<Vec<Node>> {
-    let name_of = user_names(&state).await?;
-    let nodes = state.tailnet.plugins().store.list_nodes().await?;
+    let Members { users, nodes } = state.tailnet.members().await?;
     // The users the filter fits.
-    let owners: Option<BTreeSet<_>> = match &filter.user {
-        Some(login) => {
-            let users = state.tailnet.plugins().store.list_users().await?;
-            Some(
-                (users.iter())
-                    .filter(|user| is_known_by(user, &users, login))
-                    .map(|user| user.id)
-                    .collect(),
-            )
-        }
-        None => None,
-    };
+    let owners: Option<BTreeSet<_>> = filter.user.as_ref().map(|login| {
+        (users.iter())
+            .filter(|user| is_known_by(user, &users, login))
+            .map(|user| user.id)
+            .collect()
+    });
+    let name_of = names_among(users);
     let serving = state.tailnet.serving_routes().await.map_err(core_error)?;
     let without_ipv4 = state
         .tailnet
@@ -1366,7 +1372,7 @@ async fn place_node(
 
 async fn list_zones(State(state): State<AppState>) -> ApiResult<Vec<Zone>> {
     let zones = state.tailnet.zones().await.map_err(core_error)?;
-    let nodes = state.tailnet.plugins().store.list_nodes().await?;
+    let nodes = state.tailnet.nodes().await?;
     let base_domain = &state.tailnet.config().base_domain;
     let zones = zones.into_iter().map(|name| Zone {
         domain: format!("{name}.{base_domain}"),
@@ -1550,7 +1556,7 @@ async fn update_client(
         .await
         .map_err(core_error)?;
     let outcome = outcome.ok_or_else(no_such_node)?;
-    let node = tailnet.plugins().store.get_node(NodeId(id)).await?;
+    let node = tailnet.node(NodeId(id)).await?;
     let node = node.ok_or_else(no_such_node)?;
     match update_refusal(&node, outcome) {
         Some((status, why)) => Err(ApiError(status, why)),

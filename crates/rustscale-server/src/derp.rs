@@ -126,7 +126,7 @@ pub struct NodesOnly(pub Tailnet);
 #[async_trait]
 impl Admission for NodesOnly {
     async fn admits(&self, key: &NodeKey) -> bool {
-        match self.0.plugins().store.node_by_node_key(key).await {
+        match self.0.node_by_key(key).await {
             Ok(Some(node)) => node.approved && !key_expired(&node, SystemTime::now()),
             Ok(None) => false,
             Err(e) => {

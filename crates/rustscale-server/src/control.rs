@@ -121,9 +121,8 @@ impl Session {
 /// Whether the tailnet has a device on the machine with `key`. No, if the
 /// store does not say within [`LOOKUP_TIMEOUT`].
 async fn is_in_tailnet(state: &AppState, key: &MachineKey) -> bool {
-    let store = &state.tailnet.plugins().store;
-    match tokio::time::timeout(LOOKUP_TIMEOUT, store.nodes_by_machine_key(key)).await {
-        Ok(Ok(nodes)) => !nodes.is_empty(),
+    match tokio::time::timeout(LOOKUP_TIMEOUT, state.tailnet.has_machine(key)).await {
+        Ok(Ok(known)) => known,
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "looking up a client's machine key");
             false
