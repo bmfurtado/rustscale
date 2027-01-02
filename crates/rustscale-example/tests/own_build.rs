@@ -159,7 +159,7 @@ fn a_plugin_is_started_by_a_server_that_serves_and_stopped_with_it() {
     let slow = slow.replace(lease, &format!("{lease}hang_at_start = true\n"));
     std::fs::write(&file, slow).unwrap();
     let mut starting = Command::new(badges());
-    let mut starting = starting.arg("--config").arg(&file).arg("serve");
+    let starting = starting.arg("--config").arg(&file).arg("serve");
     let mut starting = starting
         .stderr(std::process::Stdio::null())
         .spawn()
