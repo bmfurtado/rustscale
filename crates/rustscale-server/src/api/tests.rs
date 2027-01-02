@@ -326,6 +326,31 @@ fn calls() -> Vec<Call> {
             json!({"role": "auditor"}),
             &["users"],
         ),
+        (
+            "GET",
+            "/api/rustscale/v1/keys",
+            Value::Null,
+            &["all:read", "auth_keys:read", "auth_keys"],
+        ),
+        // Only the administrator at the socket: no scope opens it.
+        (
+            "POST",
+            "/api/rustscale/v1/keys",
+            key_request(&["tag:ci"]),
+            &[],
+        ),
+        (
+            "POST",
+            "/api/rustscale/v1/keys/{id}/expire",
+            Value::Null,
+            &["auth_keys"],
+        ),
+        (
+            "DELETE",
+            "/api/rustscale/v1/keys/{id}",
+            Value::Null,
+            &["auth_keys"],
+        ),
         ("POST", "/api/v2/users/{id}/delete", Value::Null, &["users"]),
         (
             "GET",
@@ -1391,6 +1416,163 @@ async fn local_users_are_created_renamed_and_listed_under_the_own_prefix() {
             ("user.create".to_owned(), Actor::User(admin.id)),
             ("user.rename".to_owned(), Actor::User(admin.id)),
             ("user.rename".to_owned(), Actor::User(owner.id)),
+        ]
+    );
+}
+
+/// Under the own prefix keys are listed with what they begin with, who
+/// made them and whether they were used, expired and removed for good by
+/// those who manage keys, and created for another user by nobody but the
+/// administrator at the server's socket.
+#[tokio::test]
+async fn keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix() {
+    let state = state().await;
+    let app = router(state.clone());
+    let socket = crate::admin_router(state.clone());
+    let store = &state.tailnet.plugins().store;
+    let (owner, owners) = person(&state, "olga", Role::Owner).await;
+    let bob = store.create_user("bob").await.unwrap();
+    let client = token(&state, &["auth_keys"], &["tag:ci"]).await;
+    let readers = token(&state, &["auth_keys:read"], &[]).await;
+    let others = token(&state, &["users"], &[]).await;
+    let keys = "/api/rustscale/v1/keys";
+
+    // A key for someone else joins devices as them: over the network
+    // nobody makes one, whatever their role or scope, not even for
+    // themselves or for tags alone.
+    let for_bob = json!({"user": "bob"});
+    let on_behalf = json!({"createdBy": "bob@local", "capabilities":
+        {"devices": {"create": {"tags": ["tag:ci"]}}}});
+    for token in [&owners, &client, &readers] {
+        for request in [&for_bob, &on_behalf, &key_request(&["tag:ci"]), &json!({})] {
+            let body = Some(request.clone());
+            let (status, answer) = call(&app, Some(token), "POST", keys, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{request}: {answer}");
+        }
+    }
+    assert_eq!(store.list_auth_keys().await.unwrap(), []);
+
+    // At the socket: for a user created here, without an end, and on a
+    // user's behalf.
+    let (status, bobs) = call(&socket, None, "POST", keys, Some(for_bob)).await;
+    assert_eq!(status, StatusCode::OK, "{bobs}");
+    assert_eq!(
+        (&bobs["user"], &bobs["userId"], &bobs["keyType"]),
+        (
+            &json!("bob@local"),
+            &json!(bob.id.0.to_string()),
+            &json!("auth")
+        )
+    );
+    assert!(bobs.get("expires").is_none() && bobs.get("createdBy").is_none());
+    assert_eq!(bobs["used"], false);
+    let text = bobs["key"].as_str().unwrap();
+    assert!(text.contains(bobs["prefix"].as_str().unwrap()), "{bobs}");
+    let lasting = json!({"user": "bob", "expirySeconds": 365 * 24 * 3600, "description": "lab",
+        "createdBy": "olga", "capabilities": {"devices": {"create": {"reusable": true}}}});
+    let (status, long) = call(&socket, None, "POST", keys, Some(lasting)).await;
+    assert_eq!(status, StatusCode::OK, "{long}");
+    assert_eq!(
+        (
+            &long["createdBy"],
+            &long["expirySeconds"],
+            &long["description"]
+        ),
+        (&json!("olga@local"), &json!(365 * 24 * 3600), &json!("lab"))
+    );
+    for (bad, status) in [
+        (json!({}), StatusCode::BAD_REQUEST),
+        (json!({"user": "nobody"}), StatusCode::NOT_FOUND),
+        (
+            json!({"user": "bob", "createdBy": "nobody"}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"user": "bob", "expirySeconds": u64::MAX}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"user": "bob", "description": "x".repeat(51)}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (answered, body) = call(&socket, None, "POST", keys, Some(bad.clone())).await;
+        assert_eq!(answered, status, "{bad}: {body}");
+        assert!(body["message"].is_string(), "{bad}: {body}");
+    }
+    join(&state, 1, text).await.unwrap();
+
+    // Whoever reads keys reads the list, with what Tailscale's has no
+    // place for and never the key itself.
+    let (status, _) = call(&app, Some(&others), "GET", keys, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for token in [&owners, &client, &readers] {
+        let (status, listed) = call(&app, Some(token), "GET", keys, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            (
+                &listed[0]["prefix"],
+                &listed[0]["used"],
+                &listed[0]["invalid"]
+            ),
+            (&bobs["prefix"], &json!(true), &json!(true))
+        );
+        assert_eq!(listed[1]["createdBy"], "olga@local");
+        assert!(listed.iter().all(|key| key.get("key").is_none()));
+    }
+
+    // Whoever manages keys ends one and removes one; who only reads
+    // them does neither.
+    let (first, second) = (bobs["id"].as_str().unwrap(), long["id"].as_str().unwrap());
+    let expire = format!("{keys}/{second}/expire");
+    let remove = format!("{keys}/{first}");
+    for token in [&readers, &others] {
+        for (method, path) in [("POST", &expire), ("DELETE", &remove)] {
+            let (status, _) = call(&app, Some(token), method, path, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
+    let (status, _) = call(&app, Some(&client), "POST", &expire, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, Some(&owners), "DELETE", &remove, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, Some(&owners), "DELETE", &remove, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, listed) = call(&app, Some(&owners), "GET", keys, None).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["invalid"], true);
+    for path in [format!("{keys}/x"), format!("{keys}/99/expire")] {
+        let method = if path.ends_with("expire") {
+            "POST"
+        } else {
+            "DELETE"
+        };
+        let (status, _) = call(&app, Some(&owners), method, &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // The log names who did what.
+    let far = SystemTime::now() + Duration::from_secs(60);
+    let log = state.tailnet.audit_log(SystemTime::UNIX_EPOCH, far).await;
+    let by: Vec<_> = (log.unwrap().into_iter())
+        .filter(|record| record.action.starts_with("auth-key."))
+        .map(|record| (record.action, record.actor))
+        .collect();
+    let by_client = by[2].1;
+    assert!(matches!(by_client, Actor::OAuthClient(_)), "{by:?}");
+    let actions: Vec<_> = by
+        .iter()
+        .map(|(action, by)| (action.as_str(), *by))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("auth-key.create", Actor::Admin),
+            ("auth-key.create", Actor::Admin),
+            ("auth-key.expire", by_client),
+            ("auth-key.delete", Actor::User(owner.id)),
         ]
     );
 }

@@ -2,6 +2,11 @@
 //! pre-auth keys and people's personal access tokens. A pre-auth key is
 //! named by its number and a token by its prefix, which is longer than
 //! any such number.
+//!
+//! Under `/api/rustscale/v1/keys` is what Tailscale's keys have no place
+//! for: a key for a user created here or on a user's behalf, one that
+//! does not expire, a list that tells what each key begins with and
+//! whether it was used, and removing a key for good.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
@@ -9,12 +14,13 @@ use std::time::{Duration, SystemTime};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use rustscale_auth_preauth::KeyOptions;
-use rustscale_types::{Actor, AuthKey, AuthKeyId, PersonalToken, Role};
+use rustscale_types::{Actor, AuthKey, AuthKeyId, OAuthClient, PersonalToken, Role, User};
 use serde::{Deserialize, Serialize};
 
 use super::auth::{Action, Caller, MAX_DESCRIPTION};
 use super::{ApiError, ApiJson, ApiResult, allow, check_tailnet};
 use crate::AppState;
+use crate::admin;
 use crate::tailcfg::format_time;
 
 /// How long a key lasts unless the request says, and the longest it can
@@ -23,17 +29,17 @@ const MAX_EXPIRY: Duration = Duration::from_secs(90 * 24 * 3600);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Create {
-    reusable: bool,
-    ephemeral: bool,
-    preauthorized: bool,
+pub(crate) struct Create {
+    pub(crate) reusable: bool,
+    pub(crate) ephemeral: bool,
+    pub(crate) preauthorized: bool,
     /// `null` is how Tailscale's Go library sends no tags.
     #[serde(deserialize_with = "list_or_null")]
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
     /// Ours, not Tailscale's: the DNS zone the key's devices are placed
     /// in.
     #[serde(skip_serializing_if = "Option::is_none")]
-    zone: Option<String>,
+    pub(crate) zone: Option<String>,
 }
 
 fn list_or_null<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
@@ -42,14 +48,14 @@ fn list_or_null<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Devices {
-    create: Create,
+pub(crate) struct Devices {
+    pub(crate) create: Create,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Capabilities {
-    devices: Devices,
+pub(crate) struct Capabilities {
+    pub(crate) devices: Devices,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,34 +71,35 @@ pub(super) struct CreateKey {
     description: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Key {
-    id: String,
-    key_type: &'static str,
+pub(crate) struct Key {
+    pub(crate) id: String,
+    key_type: String,
     /// The key itself: only in the answer that creates it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    key: Option<String>,
-    description: String,
+    pub(crate) key: Option<String>,
+    #[serde(default)]
+    pub(crate) description: String,
     /// How long the key lasts from its creation, if it expires.
     #[serde(skip_serializing_if = "Option::is_none")]
-    expiry_seconds: Option<u64>,
-    created: String,
+    pub(crate) expiry_seconds: Option<u64>,
+    pub(crate) created: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    expires: Option<String>,
+    pub(crate) expires: Option<String>,
     /// When the key was revoked. As on Tailscale a key for one device is
     /// revoked by joining it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    revoked: Option<String>,
+    pub(crate) revoked: Option<String>,
     /// Whether the key can no longer join a device: it expired or was
     /// revoked.
-    invalid: bool,
+    pub(crate) invalid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    capabilities: Option<Capabilities>,
+    pub(crate) capabilities: Option<Capabilities>,
     /// The user the key's devices belong to, if any, or whose token it
     /// is.
     #[serde(skip_serializing_if = "Option::is_none")]
-    user_id: Option<String>,
+    pub(crate) user_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,7 +116,7 @@ fn view(key: AuthKey, text: Option<String>, now: SystemTime) -> Key {
     let revoked = key.ended_at().map(format_time);
     Key {
         id: key.id.0.to_string(),
-        key_type: "auth",
+        key_type: "auth".into(),
         key: text,
         description: key.description,
         expiry_seconds: key.expires_at.map(|at| lifetime(key.created_at, at)),
@@ -140,7 +147,7 @@ fn lifetime(created: SystemTime, expires: SystemTime) -> u64 {
 fn token_view(token: PersonalToken, now: SystemTime) -> Key {
     Key {
         id: token.prefix,
-        key_type: "api",
+        key_type: "api".into(),
         key: None,
         description: token.description,
         expiry_seconds: Some(lifetime(token.created_at, token.expires_at)),
@@ -347,6 +354,232 @@ pub(super) async fn delete(
     }
     allow_keys(&caller, Action::WriteKeys)?;
     match state.tailnet.revoke_auth_key(by, key_id(&id)?).await? {
+        true => Ok(()),
+        false => Err(ApiError::not_found("key")),
+    }
+}
+
+/// A pre-auth key as rustscale's own list tells it: Tailscale's key, and
+/// what that has no place for.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OwnKey {
+    #[serde(flatten)]
+    pub(crate) key: Key,
+    /// What the key begins with, to tell keys apart by.
+    pub(crate) prefix: String,
+    /// The login name of the user the key's devices belong to. Left out
+    /// for a key whose devices belong to their tags alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) user: Option<String>,
+    /// The login name of the user the key was made by or on behalf of,
+    /// or `oauth-client:<client id>`; left out for the administrator's
+    /// own key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) created_by: Option<String>,
+    /// Whether a device joined with it.
+    pub(crate) used: bool,
+}
+
+fn own_view(
+    key: AuthKey,
+    users: &[User],
+    clients: &[OAuthClient],
+    text: Option<String>,
+    now: SystemTime,
+) -> OwnKey {
+    let login = |id| match users.iter().find(|user: &&User| user.id == id) {
+        Some(user) => user.login_name(users).into_owned(),
+        None => format!("#{}", id.0),
+    };
+    OwnKey {
+        prefix: key.prefix.clone(),
+        user: key.user.map(login),
+        created_by: match key.created_by {
+            Actor::Admin => None,
+            Actor::User(creator) => Some(login(creator)),
+            Actor::OAuthClient(creator) => {
+                Some(match clients.iter().find(|client| client.id == creator) {
+                    Some(client) => format!("oauth-client:{}", client.client_id),
+                    None => format!("oauth-client:#{}", creator.0),
+                })
+            }
+        },
+        used: key.used_at.is_some(),
+        key: view(key, text, now),
+    }
+}
+
+/// `GET /api/rustscale/v1/keys`: every pre-auth key, those that are no
+/// longer valid too, without the keys themselves.
+pub(super) async fn list_own(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> ApiResult<Json<Vec<OwnKey>>> {
+    allow_keys(&caller, Action::ReadKeys)?;
+    let now = SystemTime::now();
+    let listed = state.tailnet.credentials().await?;
+    let (users, clients) = (&listed.users, &listed.oauth_clients);
+    let keys = listed.auth_keys.into_iter();
+    Ok(Json(
+        keys.map(|key| own_view(key, users, clients, None, now))
+            .collect(),
+    ))
+}
+
+/// A key as the administrator at the server's socket creates one.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct CreateOwnKey {
+    /// The name of the user, one created here, the key's devices belong
+    /// to. A key that gives tags may name none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) user: Option<String>,
+    /// The login name of the user the key is made on behalf of: it may
+    /// only carry tags that user may apply, now and whenever it is used.
+    /// Left out, the key is the administrator's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) created_by: Option<String>,
+    pub(crate) capabilities: Capabilities,
+    /// Left out, the key does not expire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) expiry_seconds: Option<u64>,
+    pub(crate) description: String,
+}
+
+/// The one user among `found`, whom `name` names; none if it fits
+/// several. A local user from before names were limited can be called
+/// what another one is known by, and a name that fits two names neither:
+/// a key is not handed to whoever happens to be listed first.
+fn the_one<'a>(
+    mut found: impl Iterator<Item = &'a User>,
+    name: &str,
+) -> ApiResult<Option<&'a User>> {
+    match (found.next(), found.next()) {
+        (Some(_), Some(_)) => Err(ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            format!(
+                "several users are known as {name:?}; rename the local one with `users rename`"
+            ),
+        )),
+        (user, _) => Ok(user),
+    }
+}
+
+/// `POST /api/rustscale/v1/keys`: create a key for a user created here,
+/// on a user's behalf, or one that does not expire.
+///
+/// Only for the administrator at the server's socket: a key for someone
+/// else joins devices as them, which Tailscale's API lets nobody do
+/// (decision 0051). Everyone else creates their own keys through
+/// Tailscale's endpoint.
+pub(super) async fn create_own(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiJson(request): ApiJson<CreateOwnKey>,
+) -> ApiResult<Json<OwnKey>> {
+    if !matches!(caller, Caller::Admin) {
+        return Err(ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "calling actor does not have enough permissions to perform this function: a key \
+             for another user is created at the server's admin socket",
+        ));
+    }
+    if request.description.chars().count() > MAX_DESCRIPTION {
+        return Err(ApiError::bad_request(format!(
+            "description must be at most {MAX_DESCRIPTION} characters"
+        )));
+    }
+    let create = request.capabilities.devices.create;
+    let users = state.tailnet.users().await?;
+    // Only users created here count: a name that came from a login
+    // provider was chosen by its user, and must not decide who is handed
+    // a key.
+    let user = match &request.user {
+        Some(name) => {
+            let named = users.iter().filter(|user| user.is_local_user_named(name));
+            let user = the_one(named, name)?.ok_or_else(|| {
+                let none = format!("no local user named {name:?}; create one with `users create`");
+                ApiError::new(axum::http::StatusCode::NOT_FOUND, none)
+            })?;
+            Some(user.id)
+        }
+        None => None,
+    };
+    if user.is_none() && create.tags.is_empty() {
+        return Err(ApiError::bad_request(
+            "a key without tags needs a user: name one with --user",
+        ));
+    }
+    let by = match &request.created_by {
+        Some(login) => {
+            let known = (users.iter()).filter(|user| admin::is_known_by(user, &users, login));
+            let user = the_one(known, login)?.ok_or_else(|| {
+                let none =
+                    format!("no user is known as {login:?}; see the LOGIN column of `users list`");
+                ApiError::new(axum::http::StatusCode::NOT_FOUND, none)
+            })?;
+            Actor::User(user.id)
+        }
+        None => Actor::Admin,
+    };
+    let now = SystemTime::now();
+    let expires_at = match request.expiry_seconds {
+        Some(seconds) => Some(
+            now.checked_add(Duration::from_secs(seconds))
+                .ok_or_else(|| ApiError::bad_request("expiration too far in the future"))?,
+        ),
+        None => None,
+    };
+    let opts = KeyOptions {
+        reusable: create.reusable,
+        ephemeral: create.ephemeral,
+        tags: create.tags.into_iter().collect(),
+        expires_at,
+        preapproved: create.preauthorized,
+        zone: create.zone,
+    };
+    let (text, key) = rustscale_auth_preauth::make_key(user, by, opts, request.description, now)?;
+    let key = state.tailnet.create_auth_key(caller.actor(), None, key);
+    let key = key.await?;
+    let listed = state.tailnet.credentials().await?;
+    let (users, clients) = (&listed.users, &listed.oauth_clients);
+    Ok(Json(own_view(key, users, clients, Some(text), now)))
+}
+
+/// `POST /api/rustscale/v1/keys/{id}/expire`: the key joins no more
+/// devices from now on. It stays listed, and the devices it joined
+/// stay.
+pub(super) async fn expire(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<()> {
+    allow_keys(&caller, Action::WriteKeys)?;
+    match state
+        .tailnet
+        .expire_auth_key(caller.actor(), key_id(&id)?)
+        .await?
+    {
+        true => Ok(()),
+        false => Err(ApiError::not_found("key")),
+    }
+}
+
+/// `DELETE /api/rustscale/v1/keys/{id}`: remove the key at once, so
+/// that nothing is left to see of it. Tailscale's `DELETE` revokes one
+/// and keeps it to be read. The devices it joined stay.
+pub(super) async fn remove(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<()> {
+    allow_keys(&caller, Action::WriteKeys)?;
+    match state
+        .tailnet
+        .delete_auth_key(caller.actor(), key_id(&id)?)
+        .await?
+    {
         true => Ok(()),
         false => Err(ApiError::not_found("key")),
     }

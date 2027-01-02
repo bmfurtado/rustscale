@@ -273,7 +273,7 @@ fn expired_and_deleted_keys_register_nothing_more() {
         let listed = keys.as_array().unwrap().iter();
         let prefix = key.trim_start_matches("rskey-auth-").split('-').next();
         let found = listed.clone().find(|k| k["prefix"].as_str() == prefix);
-        found.unwrap()["id"].to_string()
+        found.unwrap()["id"].as_str().unwrap().to_owned()
     };
     server
         .admin(&["preauthkeys", "expire", "--id", &id_of(&to_expire)])

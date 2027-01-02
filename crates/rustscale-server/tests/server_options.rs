@@ -294,6 +294,64 @@ fn the_users_command_creates_renames_and_removes_users() {
     }
 }
 
+/// `rustscale preauthkeys` asks rustscale's own part of the API at the
+/// socket, where alone a key is made for another user.
+#[test]
+fn the_preauthkeys_command_creates_lists_expires_and_deletes_keys() {
+    let server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    server.admin_text(&["users", "create", "alice"]).unwrap();
+    let create = ["preauthkeys", "create", "--user", "alice", "--reusable"];
+    let made = server.admin(&create).unwrap();
+    let text = made["key"].as_str().unwrap();
+    assert!(text.starts_with("rskey-auth-"), "{made}");
+    assert_eq!(
+        (&made["id"], &made["user"], &made["expirySeconds"]),
+        (&"1".into(), &"alice@local".into(), &3600.into())
+    );
+    assert_eq!(
+        made["capabilities"]["devices"]["create"],
+        serde_json::json!({"reusable": true, "ephemeral": false, "preauthorized": false, "tags": []})
+    );
+    // As text, the key alone, to be piped into `tailscale up`.
+    let lasting = ["preauthkeys", "create", "--user", "alice", "-e", "never"];
+    let only_key = server.admin_text(&lasting).unwrap();
+    assert!(only_key.starts_with("rskey-auth-") && only_key.ends_with('\n'));
+    assert_eq!(only_key.lines().count(), 1);
+    let nobody = ["preauthkeys", "create", "--user", "carol"];
+    let nobody = server.admin_text(&nobody).unwrap_err().to_string();
+    assert!(nobody.contains("no local user named \"carol\""), "{nobody}");
+    let untagged = server.admin_text(&["preauthkeys", "create"]).unwrap_err();
+    assert!(untagged.to_string().contains("--user"), "{untagged}");
+
+    let listed = server.admin_text(&["preauthkeys", "list"]).unwrap();
+    let rows: Vec<Vec<&str>> = (listed.lines())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    let prefix = made["prefix"].as_str().unwrap();
+    assert_eq!(rows[0][..4], ["ID", "PREFIX", "USER", "CREATED"]);
+    assert_eq!(rows[1][..3], ["1", prefix, "alice@local"]);
+    assert_eq!(
+        rows[2][..3],
+        ["2", &only_key[11..11 + prefix.len()], "alice@local"]
+    );
+    assert!(rows[2].contains(&"never"), "{listed}");
+    assert!(!listed.contains(text), "{listed}");
+
+    let expired = server.admin_text(&["preauthkeys", "expire", "--id", "1"]);
+    assert_eq!(expired.unwrap(), "key 1 expired\n");
+    let deleted = server.admin_text(&["preauthkeys", "delete", "--id", "2"]);
+    assert_eq!(deleted.unwrap(), "key 2 deleted\n");
+    let gone = server.admin_text(&["preauthkeys", "delete", "--id", "2"]);
+    assert!(gone.unwrap_err().to_string().contains("key not found"));
+    let left = server.admin(&["preauthkeys", "list"]).unwrap();
+    let left = left.as_array().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        (&left[0]["id"], &left[0]["invalid"]),
+        (&"1".into(), &true.into())
+    );
+}
+
 #[test]
 fn version_command_prints_the_version_without_a_server_or_config() {
     let run = |args: &[&str]| {

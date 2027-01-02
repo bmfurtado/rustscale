@@ -13,7 +13,7 @@ pub mod auth;
 mod contract;
 mod devices;
 mod dns;
-mod keys;
+pub(crate) mod keys;
 mod logs;
 mod policy;
 mod settings;
@@ -194,6 +194,14 @@ fn endpoints() -> Vec<Endpoint> {
             dns::delete_zone,
         ),
         endpoint(Method::POST, "/api/v2/users/{id}/delete", users::delete),
+        endpoint(Method::GET, "/api/rustscale/v1/keys", keys::list_own),
+        endpoint(Method::POST, "/api/rustscale/v1/keys", keys::create_own),
+        endpoint(
+            Method::POST,
+            "/api/rustscale/v1/keys/{id}/expire",
+            keys::expire,
+        ),
+        endpoint(Method::DELETE, "/api/rustscale/v1/keys/{id}", keys::remove),
         endpoint(Method::GET, "/api/rustscale/v1/users", users::list_own),
         endpoint(Method::POST, "/api/rustscale/v1/users", users::create),
         endpoint(

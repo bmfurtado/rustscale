@@ -1,6 +1,7 @@
-//! Pre-auth keys.
+//! Pre-auth keys, through rustscale's own part of the API at the socket.
 
 use crate::admin;
+use crate::api::keys::{Capabilities, Create, CreateOwnKey, Devices, OwnKey};
 use crate::config::parse_duration_secs;
 use anyhow::Context;
 use clap::{Args, Subcommand};
@@ -61,6 +62,10 @@ pub(crate) struct CreateKey {
     zone: Option<String>,
 }
 
+/// rustscale's own keys: for a user, and listed with more than
+/// Tailscale's.
+const KEYS: &str = "/api/rustscale/v1/keys";
+
 pub(crate) async fn run(
     client: &admin::Client,
     output: Output,
@@ -76,51 +81,56 @@ pub(crate) async fn run(
                     )
                 })?),
             };
-            let req = admin::CreatePreAuthKey {
-                user: args.user,
+            let create = Create {
                 reusable: args.reusable,
                 ephemeral: args.ephemeral,
+                preauthorized: args.preapproved,
                 tags: args.tags,
-                expires_in_secs,
-                created_by: args.created_by,
-                preapproved: args.preapproved,
                 zone: args.zone,
             };
-            let key: admin::PreAuthKey = client.post("/v1/preauthkeys", &req).await?;
+            let req = CreateOwnKey {
+                user: args.user,
+                created_by: args.created_by,
+                capabilities: Capabilities {
+                    devices: Devices { create },
+                },
+                expiry_seconds: expires_in_secs,
+                description: String::new(),
+            };
+            let key: OwnKey = client.post(KEYS, &req).await?;
             output.show(key, |key| {
                 // Only the key itself, so the output can be piped into `tailscale up`.
-                println!("{}", key.key.unwrap_or_default());
+                println!("{}", key.key.key.unwrap_or_default());
             })?;
         }
         KeysCommand::Expire { id } => {
-            client
-                .post_empty(&format!("/v1/preauthkeys/{id}/expire"))
-                .await?;
+            client.post_empty(&format!("{KEYS}/{id}/expire")).await?;
             output.say(format_args!("key {id} expired"));
         }
         KeysCommand::Delete { id } => {
-            client.delete(&format!("/v1/preauthkeys/{id}")).await?;
+            client.delete(&format!("{KEYS}/{id}")).await?;
             output.say(format_args!("key {id} deleted"));
         }
         KeysCommand::List => {
-            let keys: Vec<admin::PreAuthKey> = client.get("/v1/preauthkeys").await?;
+            let keys: Vec<OwnKey> = client.get(KEYS).await?;
             output.show(keys, |keys| {
                 let rows: Vec<_> = keys
                     .into_iter()
                     .map(|k| {
+                        let gives = k.key.capabilities.unwrap_or_default().devices.create;
                         vec![
-                            k.id.to_string(),
+                            k.key.id,
                             k.prefix,
                             owner(k.user),
                             k.created_by.unwrap_or_else(|| "-".into()),
-                            yes_no(k.reusable),
-                            yes_no(k.ephemeral),
+                            yes_no(gives.reusable),
+                            yes_no(gives.ephemeral),
                             yes_no(k.used),
-                            yes_no(k.revoked),
-                            yes_no(k.preapproved),
-                            k.expires_at.unwrap_or_else(|| "never".into()),
-                            k.tags.join(","),
-                            k.zone.unwrap_or_else(|| "-".into()),
+                            yes_no(k.key.revoked.is_some()),
+                            yes_no(gives.preauthorized),
+                            k.key.expires.unwrap_or_else(|| "never".into()),
+                            gives.tags.join(","),
+                            gives.zone.unwrap_or_else(|| "-".into()),
                         ]
                     })
                     .collect();

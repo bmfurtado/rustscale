@@ -201,7 +201,7 @@ pub(crate) async fn run(
         }
         UsersCommand::Destroy { user, force } => {
             let user = user.find(client).await?;
-            let keys: Vec<admin::PreAuthKey> = client.get("/v1/preauthkeys").await?;
+            let keys: Vec<crate::api::keys::OwnKey> = client.get("/api/rustscale/v1/keys").await?;
             let for_others = keys
                 .iter()
                 .filter(|k| {

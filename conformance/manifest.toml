@@ -1500,10 +1500,23 @@ tests = [
 ]
 
 [[feature]]
+id = "api.own-keys"
+area = "api-v2"
+source = "rustscale"
+description = "Under rustscale's own prefix, what Tailscale's keys have no place for (`/api/rustscale/v1/keys`): a list of every pre-auth key with what it begins with, who made it and whether it was used, expiring a key and removing one for good, for the callers and scopes of Tailscale's key endpoints; and creating a key for a user created here, on a user's behalf or without an end, which only the administrator at the server's socket may (docs/decisions/0051)"
+status = "implemented"
+tests = [
+    "rustscale-server::keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix",
+    "rustscale-server::each_scope_opens_its_part_of_the_api_and_no_other",
+    "rustscale-server::nothing_is_served_without_a_valid_token",
+    "rustscale-server::the_preauthkeys_command_creates_lists_expires_and_deletes_keys",
+]
+
+[[feature]]
 id = "api.at-the-admin-socket"
 area = "api-v2"
 source = "rustscale"
-description = "The admin socket serves the API to the server's administrator, with no token and whether or not the API is turned on for the network, and records what is changed there as the administrator's; the `settings`, `audit`, `policy`, `zones` and `users` commands call it (docs/decisions/0049)"
+description = "The admin socket serves the API to the server's administrator, with no token and whether or not the API is turned on for the network, and records what is changed there as the administrator's; the `settings`, `audit`, `policy`, `zones`, `users` and `preauthkeys` commands call it (docs/decisions/0049)"
 status = "partial"
 missing = "The other commands still call the socket's own `/v1` routes, and the console's `/admin/api` has not moved under the API's own prefix (#289)"
 tests = [
@@ -1520,6 +1533,9 @@ tests = [
     "rustscale-server::admin_users_rename_and_destroy",
     "rustscale-server::admin_users_set_role_and_list_it",
     "rustscale-server::the_users_command_creates_renames_and_removes_users",
+    "rustscale-server::admin_preauthkeys_create_and_list",
+    "rustscale-server::admin_preauthkeys_expire_and_delete",
+    "rustscale-server::the_preauthkeys_command_creates_lists_expires_and_deletes_keys",
     "rustscale-server::the_audit_command_shows_what_was_changed",
 ]
 

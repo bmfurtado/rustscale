@@ -57,6 +57,7 @@ another status.
 | [0048](0048-stored-audit-log.md) | The audit log is stored with each change and served as Tailscale's is | accepted |
 | [0049](0049-the-command-line-calls-the-api.md) | The command line calls the API | accepted |
 | [0050](0050-rustscales-own-api.md) | The shape of rustscale's own part of the API | accepted |
+| [0051](0051-keys-for-other-users.md) | Keys for other users are made at the server | proposed |
 
 ## Numbers without a note
 

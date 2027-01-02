@@ -181,7 +181,7 @@ fn a_key_carries_a_tag_only_while_its_creator_may_apply_it() {
     let key = server.create_auth_key("bob", &flags).unwrap();
     let keys = server.admin(&["preauthkeys", "list"]).unwrap();
     assert_eq!(keys[0]["user"], "bob@local");
-    assert_eq!(keys[0]["created_by"], "alice@local");
+    assert_eq!(keys[0]["createdBy"], "alice@local");
 
     let first = TailscaleNode::start(&net, "first").unwrap();
     server.join(&first, &key);
