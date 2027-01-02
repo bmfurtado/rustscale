@@ -24,9 +24,14 @@ pub enum PluginError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
     /// The service the plugin asks cannot be asked now, and may be
-    /// later: it is down, or does not answer as itself. Nothing was
-    /// changed. Where a person waits for the outcome, they are told to
-    /// try again later and not that something went wrong.
+    /// later: it is down, or does not answer as itself. Where a person
+    /// waits for the outcome, they are told to try again later and not
+    /// that something went wrong.
+    ///
+    /// This says nothing about whether the failed call made its change:
+    /// like after [`Backend`](Self::Backend), it may have. A call that
+    /// changes something and certainly did not fails with
+    /// [`Unchanged`](Self::Unchanged), whatever the reason.
     #[error("{plugin}: {source}")]
     Unavailable {
         plugin: &'static str,
