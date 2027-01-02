@@ -379,6 +379,9 @@ pub(crate) struct OwnKey {
     pub(crate) created_by: Option<String>,
     /// Whether a device joined with it.
     pub(crate) used: bool,
+    /// Whether someone revoked it. Tailscale's `revoked` is also set
+    /// when a key for one device has joined it.
+    pub(crate) withdrawn: bool,
 }
 
 fn own_view(
@@ -406,6 +409,7 @@ fn own_view(
             }
         },
         used: key.used_at.is_some(),
+        withdrawn: key.revoked_at.is_some(),
         key: view(key, text, now),
     }
 }

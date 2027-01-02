@@ -30,7 +30,8 @@ endpoint the network is served too could give it to more.
 
 - `GET /api/rustscale/v1/keys` lists every pre-auth key as Tailscale's
   key object, with `prefix`, `user` and `createdBy` (login names, or
-  `oauth-client:<id>`) and `used` beside it. For whoever reads keys
+  `oauth-client:<id>`), `used` and `withdrawn` (someone revoked it;
+  Tailscale's `revoked` is also set by a one-off key's use) beside it. For whoever reads keys
   through Tailscale's endpoint (scope `auth_keys:read`).
 - `POST /api/rustscale/v1/keys/{id}/expire` and
   `DELETE /api/rustscale/v1/keys/{id}`, for whoever manages keys

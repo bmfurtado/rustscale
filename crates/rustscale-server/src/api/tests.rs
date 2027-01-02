@@ -1521,6 +1521,10 @@ async fn keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix(
         );
         assert_eq!(listed[1]["createdBy"], "olga@local");
         assert!(listed.iter().all(|key| key.get("key").is_none()));
+        // A key for one device that joined it is over, as Tailscale
+        // tells it, but nobody withdrew it.
+        assert!(listed[0]["revoked"].is_string(), "{listed:?}");
+        assert_eq!(listed[0]["withdrawn"], false);
     }
 
     // Whoever manages keys ends one and removes one; who only reads
@@ -1542,7 +1546,15 @@ async fn keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix(
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (_, listed) = call(&app, Some(&owners), "GET", keys, None).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
-    assert_eq!(listed[0]["invalid"], true);
+    assert_eq!(
+        (&listed[0]["invalid"], &listed[0]["withdrawn"]),
+        (&json!(true), &json!(false))
+    );
+    let revoke = format!("/api/v2/tailnet/-/keys/{second}");
+    let (status, _) = call(&app, Some(&owners), "DELETE", &revoke, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, listed) = call(&app, Some(&owners), "GET", keys, None).await;
+    assert_eq!(listed[0]["withdrawn"], true);
     for path in [format!("{keys}/x"), format!("{keys}/99/expire")] {
         let method = if path.ends_with("expire") {
             "POST"
@@ -1573,6 +1585,7 @@ async fn keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix(
             ("auth-key.create", Actor::Admin),
             ("auth-key.expire", by_client),
             ("auth-key.delete", Actor::User(owner.id)),
+            ("auth-key.revoke", Actor::User(owner.id)),
         ]
     );
 }

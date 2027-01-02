@@ -126,7 +126,7 @@ pub(crate) async fn run(
                             yes_no(gives.reusable),
                             yes_no(gives.ephemeral),
                             yes_no(k.used),
-                            yes_no(k.key.revoked.is_some()),
+                            yes_no(k.withdrawn),
                             yes_no(gives.preauthorized),
                             k.key.expires.unwrap_or_else(|| "never".into()),
                             gives.tags.join(","),

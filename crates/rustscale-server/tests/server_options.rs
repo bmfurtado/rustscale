@@ -335,6 +335,9 @@ fn the_preauthkeys_command_creates_lists_expires_and_deletes_keys() {
         ["2", &only_key[11..11 + prefix.len()], "alice@local"]
     );
     assert!(rows[2].contains(&"never"), "{listed}");
+    // USED and REVOKED: neither key joined a device or was revoked.
+    assert_eq!((rows[0][7], rows[0][8]), ("USED", "REVOKED"), "{listed}");
+    assert_eq!(rows[1][6..8], ["no", "no"], "{listed}");
     assert!(!listed.contains(text), "{listed}");
 
     let expired = server.admin_text(&["preauthkeys", "expire", "--id", "1"]);
