@@ -551,20 +551,28 @@ mod tests {
     /// A public DNS with nothing at any name, which shows what is written
     /// at once.
     #[cfg(feature = "certificates")]
-    #[derive(Debug)]
-    struct Empty;
+    #[derive(Debug, Default)]
+    struct Empty {
+        /// The records it was asked to wait for, and the names it was
+        /// asked about.
+        waited_for: std::sync::Mutex<Vec<(String, String)>>,
+        looked_at: std::sync::Mutex<Vec<String>>,
+    }
 
     #[cfg(feature = "certificates")]
     #[async_trait]
     impl rustscale_plugin_api::DnsPropagation for Empty {
-        async fn wait_for_txt(&self, _: &Ctx, _: &str, _: &str) -> PluginResult<()> {
+        async fn wait_for_txt(&self, _: &Ctx, name: &str, value: &str) -> PluginResult<()> {
+            let asked = (name.to_owned(), value.to_owned());
+            self.waited_for.lock().unwrap().push(asked);
             Ok(())
         }
         async fn records_at(
             &self,
             _: &Ctx,
-            _: &str,
+            name: &str,
         ) -> PluginResult<Vec<rustscale_plugin_api::PublicRecord>> {
+            self.looked_at.lock().unwrap().push(name.to_owned());
             Ok(Vec::new())
         }
     }
@@ -748,17 +756,17 @@ mod tests {
             Extension::Dns(zone.clone()),
             Extension::Registration(Arc::new(Badges)),
         ];
-        let plugins = [fake("dns", adds), fake("other", vec![dns()])];
-        let on = config(&format!("{CERTIFICATES}[plugins.dns]"));
+        // Another plugin tells when a record can be seen, in place of
+        // rustscale's look at the zone's real nameservers.
+        let public = Arc::new(Empty::default());
+        let plugins = [
+            fake("dns", adds),
+            fake("other", vec![dns()]),
+            fake("look", vec![Extension::DnsPropagation(public.clone())]),
+        ];
+        let on = config(&format!("{CERTIFICATES}[plugins.dns]\n[plugins.look]"));
         check_config(&on, &plugins).unwrap();
         let tailnet = start(&on, &plugins).await.unwrap().tailnet;
-        assert!(tailnet.plugins().dns_propagation.is_some());
-
-        // The same server, but for the look at the real DNS.
-        let mut with_empty_dns = tailnet.plugins().clone();
-        with_empty_dns.dns_propagation = Some(Arc::new(Empty));
-        let tailnet =
-            rustscale_core::Tailnet::with_config(with_empty_dns, tailnet.config().clone());
         let profile = Default::default();
         tailnet.create_user("alice", profile).await.unwrap();
         let outcome = tailnet.register(device(1, "badge")).await.unwrap();
@@ -770,6 +778,14 @@ mod tests {
             .publish_challenge(&device.machine_key, &device.node_key, name, "TXT", &value)
             .await
             .unwrap();
+        // The server asked the plugin whether the name is in use, and
+        // then waited for the record until the plugin saw it.
+        assert_eq!(
+            *public.looked_at.lock().unwrap(),
+            ["printer.ts.example.com"]
+        );
+        let waited_for = public.waited_for.lock().unwrap().clone();
+        assert_eq!(waited_for, [(name.to_owned(), value.clone())]);
         let written = zone.0.lock().unwrap().clone();
         assert_eq!(written.len(), 1, "{written:?}");
         assert_eq!(written[0].name, name);
@@ -790,7 +806,10 @@ mod tests {
         // A plugin's own way to tell when a record can be seen takes the
         // place of rustscale's look at the zone's nameservers. A server
         // has one.
-        let looks = |name| fake(name, vec![Extension::DnsPropagation(Arc::new(Empty))]);
+        let looks = |name| {
+            let look = Extension::DnsPropagation(Arc::new(Empty::default()));
+            fake(name, vec![look])
+        };
         let with = |extra: &str, more: &[Arc<dyn Plugin>]| {
             let config = config(&format!("{CERTIFICATES}[plugins.dns]\n{extra}"));
             let mut all = vec![plugins[0].clone()];
@@ -803,7 +822,8 @@ mod tests {
             "{ours:?}"
         );
         let theirs = with("[plugins.look]", &[looks("look")]).unwrap();
-        assert_eq!(format!("{:?}", theirs.dns_propagation.unwrap()), "Empty");
+        let theirs = format!("{:?}", theirs.dns_propagation.unwrap());
+        assert!(theirs.starts_with("Empty"), "{theirs}");
         let two = "[plugins.look]\n[plugins.look-too]";
         let error = with(two, &[looks("look"), looks("look-too")]).unwrap_err();
         assert!(error.to_string().contains("both tell when"), "{error}");

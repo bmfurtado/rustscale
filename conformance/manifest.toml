@@ -1766,7 +1766,7 @@ missing = "All of it; a decision note comes first (#300)"
 id = "ext.own-plugins"
 area = "plugins"
 source = "rustscale"
-description = "Plugins from outside rustscale, compiled into a build of one's own: logins, credentials for devices, relays, DNS providers, databases, and services that start and stop with the server and tell it of changes (docs/plugins.md)"
+description = "Plugins from outside rustscale, compiled into a build of one's own: logins, credentials for devices, relays, DNS providers and what tells when their records can be seen, databases, and services that start and stop with the server and tell it of changes (docs/plugins.md)"
 status = "implemented"
 tests = [
     "rustscale-example::official_clients_get_the_relays_of_a_plugin",
