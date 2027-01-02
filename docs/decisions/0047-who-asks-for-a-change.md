@@ -50,6 +50,8 @@ core itself took who asks only for keys, tokens and tags (#288). So:
   are decided by the key, the provider and the policy, not by a role.
   Ending a console session does take one: anyone ends their own,
   as signing out does, and ending another's is managing users.
+  Asking a device to update its client stores nothing, so it is
+  checked when it is asked.
   A test reads the core's sources and fails on an operation that
   stores a change and is neither told who asks nor on that short list.
 

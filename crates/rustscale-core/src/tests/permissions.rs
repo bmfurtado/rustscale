@@ -241,8 +241,11 @@ async fn the_administrator_is_refused_nothing_and_someone_who_is_gone_everything
     }
 }
 
-/// A role is asked for in the transaction that stores the change, not
-/// when the request came in.
+/// The role that counts is the one held when the change is made, not
+/// one held at an earlier request. That it is read in the transaction
+/// that stores the change is what
+/// `every_operation_that_stores_a_change_is_told_who_asks` holds every
+/// operation to.
 #[tokio::test]
 async fn a_role_taken_away_meanwhile_no_longer_counts() {
     let (net, store, node, users) = tailnet_with_every_role().await;
@@ -259,7 +262,8 @@ async fn a_role_taken_away_meanwhile_no_longer_counts() {
 /// An operation of the core that stores a change names who asked for
 /// it, so that it can ask whether they may and say who did it. One added
 /// without `by: Actor` fails here, unless it is among those below, which
-/// are not an administrator's doing.
+/// are not an administrator's doing. So does one that does not ask
+/// whether they may of the transaction the change is stored in.
 #[test]
 fn every_operation_that_stores_a_change_is_told_who_asks() {
     /// Why each of these is told of no actor.
@@ -284,6 +288,7 @@ fn every_operation_that_stores_a_change_is_told_who_asks() {
     ];
     let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut without = Vec::new();
+    let mut unchecked = Vec::new();
     let mut seen = 0;
     for entry in std::fs::read_dir(sources).unwrap() {
         let path = entry.unwrap().path();
@@ -318,11 +323,19 @@ fn every_operation_that_stores_a_change_is_told_who_asks() {
             let name = operation.split(['(', '<']).next().unwrap();
             let signature = operation.split(" {\n").next().unwrap();
             let exempt = BY_NOBODY.iter().any(|(exempt, _)| *exempt == name);
-            if !signature.contains("by: Actor") && !exempt {
+            if exempt {
+                continue;
+            }
+            if !signature.contains("by: Actor") {
                 without.push(name.to_owned());
+            } else if !operation.contains("still_may(&*tx, by,") {
+                // Asked of the transaction that stores the change, so
+                // that a role taken away meanwhile no longer counts.
+                unchecked.push(name.to_owned());
             }
         }
     }
     assert!(seen > 25, "the operations were not found: {seen}");
     assert_eq!(without, Vec::<String>::new());
+    assert_eq!(unchecked, Vec::<String>::new());
 }
