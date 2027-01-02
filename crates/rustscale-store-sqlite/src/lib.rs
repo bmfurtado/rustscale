@@ -233,9 +233,25 @@ impl SqliteStore {
         create_private(path)?;
         let mut conn = Connection::open(path).map_err(backend)?;
         conn.busy_timeout(BUSY_TIMEOUT).map_err(backend)?;
-        // journal_mode returns the resulting mode as a row.
-        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        // journal_mode returns the mode the database is in afterwards,
+        // which is another one where SQLite cannot use WAL, as on some
+        // network file systems. Only in WAL mode does the reading
+        // connection see the last commit while a transaction is open; in
+        // any other the two would wait for each other's locks.
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
             .map_err(backend)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(PluginError::Backend {
+                plugin: PLUGIN,
+                source: format!(
+                    "the database at {} cannot be put in WAL mode (it is in {mode:?} mode); \
+                     keep it on a local disk",
+                    path.display()
+                )
+                .into(),
+            });
+        }
         // Nothing of a temporary database has to survive power loss, and
         // waiting for the disk at every commit would only slow tests.
         let synchronous = if directory.is_some() { "OFF" } else { "FULL" };
