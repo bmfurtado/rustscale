@@ -83,8 +83,10 @@ meant to be parts that can be left out.
 - **Our own plugins are `Plugin`s too**, and every server has them before
   the ones its build adds: the fetched relays of `derp.urls`, the DNS
   provider of `[dns.certificates.provider]`, the look at a zone's
-  nameservers, and the SQLite and in-memory databases of `[store]`. The
-  others follow one at a time.
+  nameservers, the SQLite and in-memory databases of `[store]`, and
+  the OIDC providers of `[oidc]` and `[[oidc_providers]]`. The policy
+  engine, pre-auth keys and the relay inside the server stay parts of
+  the server.
 - **The configuration file does not change.** A plugin can name the keys
   of the file it reads, in place of a section of its own
   (`Plugin::reads`), and gets those keys and no others. The server no
@@ -112,6 +114,17 @@ meant to be parts that can be left out.
   twice shares the lock. A command on a stopped server is told what is
   wrong with the settings of the database, and not with those of the
   other plugins of ours, which it does not use.
+- **A section that is a plugin's as a whole goes to that plugin
+  alone.** `[oidc]` and `[[oidc_providers]]` hold client secrets, so the
+  server gives them to the OIDC plugin and to no other of ours, whole
+  or in part. It reads from them itself only what the providers are
+  called and who issues their users, to tell whether a plugin's login
+  provider poses as one of them.
+- **An OIDC provider is asked whether it is there when the server
+  starts what runs beside it**, as a service of the plugin, after
+  everything else that can keep the server from starting. Before, it
+  was asked while the server put itself together. What
+  `only_start_if_oidc_is_available` means does not change.
 - **A Cargo feature still leaves a plugin out of a build.** A build
   without `derp-url` takes a file that asks for no fetched maps and
   refuses one that asks for some, as before.
