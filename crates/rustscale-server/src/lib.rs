@@ -767,8 +767,8 @@ mod tests {
             ("POST", "/api/v2/users/1/delete", None),
             (
                 "POST",
-                "/api/rustscale/v1/users/1/rename",
-                Some(json!({"new_name": "bob"})),
+                "/api/rustscale/v1/users/1/name",
+                Some(json!({"name": "bob"})),
             ),
             ("POST", "/v1/nodes/1/rename", Some(json!({"new_name": "a"}))),
             ("POST", "/v1/nodes/1/tags", Some(json!({"tags": ["tag:a"]}))),
@@ -805,12 +805,15 @@ mod tests {
             [] => return (StatusCode::NOT_FOUND, known),
             _ => return (StatusCode::CONFLICT, known),
         };
-        let path = format!("/api/v2/users/{}/role", user["id"]);
+        let path = format!("/api/v2/users/{}/role", user["id"].as_str().unwrap());
         let (status, body) = call(app, "POST", &path, Some(json!({"role": role}))).await;
         if status != StatusCode::OK {
             return (status, body);
         }
-        let now = format!("/api/rustscale/v1/users?id={}", user["id"]);
+        let now = format!(
+            "/api/rustscale/v1/users?id={}",
+            user["id"].as_str().unwrap()
+        );
         let (status, now) = call(app, "GET", &now, None).await;
         (status, now[0].clone())
     }
@@ -1206,7 +1209,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let alice = json!({"id": 1, "name": "alice", "login": "alice@local", "role": "member",
+        let alice = json!({"id": "1", "name": "alice", "loginName": "alice@local", "role": "member",
                            "provider": {"issuer": "local", "subject": "1"}});
         assert_eq!(user, alice);
         let (status, _) = call(
@@ -1235,21 +1238,21 @@ mod tests {
         let app = admin_router(state.clone());
         let full = json!({
             "name": "alice",
-            "display_name": " Alice Example ",
+            "displayName": " Alice Example ",
             "email": "alice@example.com",
-            "picture_url": "https://example.com/alice.png",
+            "profilePicUrl": "https://example.com/alice.png",
         });
         let (status, alice) = call(&app, "POST", "/api/rustscale/v1/users", Some(full)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             alice,
             json!({
-                "id": 1,
+                "id": "1",
                 "name": "alice",
-                "display_name": "Alice Example",
+                "displayName": "Alice Example",
                 "email": "alice@example.com",
-                "picture_url": "https://example.com/alice.png",
-                "login": "alice@local",
+                "profilePicUrl": "https://example.com/alice.png",
+                "loginName": "alice@local",
                 "provider": {"issuer": "local", "subject": "1"},
                 "role": "member",
             })
@@ -1264,10 +1267,10 @@ mod tests {
         assert_eq!(
             bob,
             json!({
-                "id": 2,
+                "id": "2",
                 "name": "bob",
                 "email": "bob@example.com",
-                "login": "bob@local",
+                "loginName": "bob@local",
                 "provider": {"issuer": "local", "subject": "2"},
                 "role": "member",
             })
@@ -1275,10 +1278,10 @@ mod tests {
         // Refused, and no user is left behind.
         for bad in [
             json!({"name": "carol", "email": " "}),
-            json!({"name": "carol", "display_name": ""}),
-            json!({"name": "carol", "picture_url": " "}),
-            json!({"name": "carol", "picture_url": "javascript:alert(1)"}),
-            json!({"name": "carol", "picture_url": "example.com/carol.png"}),
+            json!({"name": "carol", "displayName": ""}),
+            json!({"name": "carol", "profilePicUrl": " "}),
+            json!({"name": "carol", "profilePicUrl": "javascript:alert(1)"}),
+            json!({"name": "carol", "profilePicUrl": "example.com/carol.png"}),
         ] {
             let (status, body) =
                 call(&app, "POST", "/api/rustscale/v1/users", Some(bad.clone())).await;
@@ -1299,7 +1302,8 @@ mod tests {
             let (app, path) = (app.clone(), format!("/api/rustscale/v1/users{query}"));
             async move {
                 let (_, users) = call(&app, "GET", &path, None).await;
-                let ids = users.as_array().unwrap().iter().map(|u| u["id"].clone());
+                let ids = users.as_array().unwrap().iter();
+                let ids = ids.map(|u| u["id"].as_str().unwrap().parse::<u64>().unwrap());
                 ids.collect::<Vec<_>>()
             }
         };
@@ -1336,8 +1340,8 @@ mod tests {
             .await;
         }
         let rename = |id: u64, name: &str| {
-            let body = json!({"new_name": name});
-            let path = format!("/api/rustscale/v1/users/{id}/rename");
+            let body = json!({"name": name});
+            let path = format!("/api/rustscale/v1/users/{id}/name");
             let app = app.clone();
             async move { call(&app, "POST", &path, Some(body)).await }
         };
@@ -1346,7 +1350,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             user,
-            json!({"id": 1, "name": "alicia", "login": "alicia@local", "role": "member",
+            json!({"id": "1", "name": "alicia", "loginName": "alicia@local", "role": "member",
                    "provider": {"issuer": "local", "subject": "1"}})
         );
         let (status, _) = rename(1, "bob").await;
@@ -1354,7 +1358,7 @@ mod tests {
         // Letters are not only the ones English uses.
         let (status, user) = rename(1, "zoë").await;
         assert_eq!(
-            (status, &user["login"]),
+            (status, &user["loginName"]),
             (StatusCode::OK, &json!("zoë@local"))
         );
         assert_eq!(rename(1, "alicia").await.0, StatusCode::OK);
@@ -1449,7 +1453,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(user["id"], carol.id.0 + 1);
+        assert_eq!(user["id"], (carol.id.0 + 1).to_string());
         // A provider user can be removed too.
         let path = format!("/api/v2/users/{}/delete", carol.id.0);
         let (status, _) = call(&app, "POST", &path, None).await;
@@ -2102,14 +2106,14 @@ mod tests {
         let (_, users) = call(&app, "GET", "/api/rustscale/v1/users", None).await;
         assert_eq!(users[0]["role"], "member");
         assert_eq!(users[1]["role"], "member");
-        assert_eq!(users[1]["login"], "mallory@example.com");
+        assert_eq!(users[1]["loginName"], "mallory@example.com");
 
         // "alice" is the local user, never the one who chose that name.
         let (status, user) = set("alice", "network-admin").await;
         assert_eq!(status, StatusCode::OK, "{user}");
         assert_eq!(
             (&user["id"], &user["role"]),
-            (&json!(1), &json!("network-admin"))
+            (&json!("1"), &json!("network-admin"))
         );
         let (status, user) = set("mallory@example.com", "owner").await;
         assert_eq!(status, StatusCode::OK, "{user}");
@@ -3686,10 +3690,10 @@ mod tests {
         assert_eq!(
             users,
             json!([
-                {"id": 1, "name": "local", "login": "local@local", "role": "member",
+                {"id": "1", "name": "local", "loginName": "local@local", "role": "member",
                  "provider": {"issuer": "local", "subject": "1"}},
-                {"id": 2, "name": "alice", "display_name": "Alice",
-                 "login": "alice@example.com", "role": "member",
+                {"id": "2", "name": "alice", "displayName": "Alice",
+                 "loginName": "alice@example.com", "role": "member",
                  "email": "alice@example.com",
                  "provider": {"issuer": "https://idp.example", "subject": "alice"}},
             ])
@@ -3719,7 +3723,7 @@ mod tests {
             assert_eq!(key["created_by"], "alice@local");
             let (status, user) = set_role(&app, name, "auditor").await;
             assert_eq!(status, StatusCode::OK, "{user}");
-            assert_eq!(user["id"], 1);
+            assert_eq!(user["id"], "1");
             assert_eq!(user["role"], "auditor");
         }
         let key = json!({"user": "alice", "reusable": true});
@@ -3984,7 +3988,7 @@ mod tests {
                     name: "alice".into(),
                     display_name: Some("Alice".into()),
                     email: None,
-                    picture_url: None,
+                    profile_pic_url: None,
                 },
             )
             .await

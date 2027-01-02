@@ -80,7 +80,7 @@ impl WhichUser {
         let mut found = users
             .into_iter()
             .filter(|u| match (&self.identifier, &self.name) {
-                (Some(id), _) => u.id == *id,
+                (Some(id), _) => u.id == id.to_string(),
                 (None, name) => name.as_deref().is_some_and(|name| {
                     u.name == name
                         || u.provider.is_local()
@@ -122,8 +122,8 @@ fn print_users(users: Vec<admin::User>) {
         .into_iter()
         .map(|u| {
             vec![
-                u.id.to_string(),
-                u.login,
+                u.id,
+                u.login_name,
                 u.role.to_string(),
                 u.name,
                 u.email.unwrap_or_default(),
@@ -154,7 +154,7 @@ pub(crate) async fn run(
                 name,
                 display_name,
                 email,
-                picture_url,
+                profile_pic_url: picture_url,
             };
             let user: admin::User = client.post(USERS, &req).await?;
             output.show(user, |user| print_users(vec![user]))?;
@@ -180,7 +180,7 @@ pub(crate) async fn run(
             let known = format!("{USERS}?login={}", query_value(&user));
             let known: Vec<admin::User> = client.get(&known).await?;
             let id = match known.as_slice() {
-                [one] => one.id,
+                [one] => &one.id,
                 [] => anyhow::bail!(
                     "no user is known as {user:?}; see the LOGIN column of `users list`"
                 ),
@@ -205,14 +205,14 @@ pub(crate) async fn run(
             let for_others = keys
                 .iter()
                 .filter(|k| {
-                    k.created_by.as_ref() == Some(&user.login)
-                        && k.user.as_ref() != Some(&user.login)
+                    k.created_by.as_ref() == Some(&user.login_name)
+                        && k.user.as_ref() != Some(&user.login_name)
                 })
                 .count();
             let nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
             let devices: Vec<&str> = nodes
                 .iter()
-                .filter(|node| node.user.as_ref() == Some(&user.login) && node.tags.is_empty())
+                .filter(|node| node.user.as_ref() == Some(&user.login_name) && node.tags.is_empty())
                 .map(|node| node.name.as_str())
                 .collect();
             let mut question = format!("Remove user {:?} (id {}), ", user.name, user.id);
@@ -242,8 +242,8 @@ pub(crate) async fn run(
             let id = user.find(client).await?.id;
             let user: admin::User = client
                 .post(
-                    &format!("{USERS}/{id}/rename"),
-                    &admin::RenameUser { new_name },
+                    &format!("{USERS}/{id}/name"),
+                    &admin::RenameUser { name: new_name },
                 )
                 .await?;
             output.show(user, |user| print_users(vec![user]))?;

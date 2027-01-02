@@ -33,7 +33,7 @@ fn clients_show_the_profile_a_user_was_created_with() {
             picture,
         ])
         .unwrap();
-    assert_eq!(created["display_name"], "Alice Example");
+    assert_eq!(created["displayName"], "Alice Example");
     server.create_user("bob").unwrap();
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let b = TailscaleNode::start(&net, "node-b").unwrap();

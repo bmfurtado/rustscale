@@ -1490,7 +1490,7 @@ tests = [
 id = "api.own-users"
 area = "api-v2"
 source = "rustscale"
-description = "Under rustscale's own prefix, what Tailscale's API has no place for: creating and renaming users of the `local` provider, and a list of users with the name the policy knows each by and who they are to their login provider (`/api/rustscale/v1/users`, `/users/{id}/rename`), for the callers and scopes that read and manage users through Tailscale's endpoints (docs/decisions/0049)"
+description = "Under rustscale's own prefix, what Tailscale's API has no place for: creating and renaming users of the `local` provider, and a list of users with the name the policy knows each by and who they are to their login provider (`/api/rustscale/v1/users`, `/users/{id}/name`), in the style of Tailscale's API and for the callers and scopes that read and manage users through Tailscale's endpoints (docs/decisions/0049, 0050)"
 status = "implemented"
 tests = [
     "rustscale-server::local_users_are_created_renamed_and_listed_under_the_own_prefix",

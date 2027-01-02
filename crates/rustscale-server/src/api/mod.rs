@@ -198,7 +198,7 @@ fn endpoints() -> Vec<Endpoint> {
         endpoint(Method::POST, "/api/rustscale/v1/users", users::create),
         endpoint(
             Method::POST,
-            "/api/rustscale/v1/users/{id}/rename",
+            "/api/rustscale/v1/users/{id}/name",
             users::rename,
         ),
         endpoint(Method::POST, "/api/v2/device/{id}/zone", devices::set_zone),

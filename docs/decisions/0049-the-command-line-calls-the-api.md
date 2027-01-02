@@ -47,18 +47,8 @@ shapes to keep alike.
   network and the console, with the same callers and checks: creating
   local users, zones, keys for a user, approving a login. It comes
   with the first resource that needs it, and the console's
-  `/admin/api` moves there. Users are that resource:
-  `/api/rustscale/v1/users` creates and renames local users and lists
-  every user with the login the policy knows them by and their
-  provider's issuer and subject, none of which Tailscale's user object
-  has a place for. The `users` command reads and shows that list, in
-  the shape its `--output json` always had. Roles and removal go
-  through Tailscale's own `/api/v2/users/{id}/role` and
-  `/users/{id}/delete`; `users set-role` asks the server who a login
-  names (`?login=`) and then names the user by id. As on Tailscale,
-  where a person's access token cannot delete its own user, nobody
-  removes themselves; the administrator at the socket is no user and
-  removes anyone.
+  `/admin/api` moves there.
+  [0050](0050-rustscales-own-api.md) proposes what it looks like.
 - **A few things stay on the socket alone**, because whoever may do
   them must already administer the server: making a console sign-in
   link for a user, and giving addresses to devices that lack one.

@@ -83,7 +83,10 @@ fn the_audit_command_shows_what_was_changed() {
         .iter()
         .map(|line| columns(line)[1..].to_vec())
         .collect();
-    let user = server.users().unwrap()[0]["id"].to_string();
+    let user = server.users().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(
         told,
         [
@@ -224,11 +227,11 @@ fn the_users_command_creates_renames_and_removes_users() {
     let server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
     let create = ["users", "create", "alice", "--display-name", "Alice"];
     let alice = serde_json::json!({
-        "id": 1,
+        "id": "1",
         "name": "alice",
-        "display_name": "Alice",
+        "displayName": "Alice",
         "provider": {"issuer": "local", "subject": "1"},
-        "login": "alice@local",
+        "loginName": "alice@local",
         "role": "member",
     });
     assert_eq!(server.admin(&create).unwrap(), alice);
@@ -266,8 +269,8 @@ fn the_users_command_creates_renames_and_removes_users() {
     let renamed = ["users", "rename", "--name", "bob", "--new-name", "rob"];
     let renamed = server.admin(&renamed).unwrap();
     assert_eq!(
-        (&renamed["id"], &renamed["login"]),
-        (&2.into(), &"rob@local".into())
+        (&renamed["id"], &renamed["loginName"]),
+        (&"2".into(), &"rob@local".into())
     );
     let gone = ["users", "destroy", "--identifier", "2", "--force"];
     assert_eq!(

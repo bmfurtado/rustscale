@@ -28,22 +28,27 @@ use crate::AppState;
 use crate::config::SocketMode;
 use crate::tailcfg::{format_time, parse_time};
 
+/// A user as rustscale's own part of the API lists one
+/// (`/api/rustscale/v1/users`): in the names of Tailscale's user object,
+/// with what that has no place for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct User {
-    pub id: u64,
+    /// As everywhere in the API, a string.
+    pub id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub picture_url: Option<String>,
+    pub profile_pic_url: Option<String>,
     /// The provider's issuer and its subject for the user. For a user
     /// created here they are `local` and the user's id.
     pub provider: rustscale_types::ProviderIdentity,
     /// What the user is known by to peers, in the policy and in the
     /// commands that name a user.
-    pub login: String,
+    pub login_name: String,
     pub role: Role,
 }
 
@@ -51,12 +56,12 @@ impl User {
     /// `u` as shown among `everyone`, the users of the tailnet.
     pub(crate) fn view(u: rustscale_types::User, everyone: &[rustscale_types::User]) -> Self {
         Self {
-            id: u.id.0,
-            login: u.login_name(everyone).into_owned(),
+            id: u.id.0.to_string(),
+            login_name: u.login_name(everyone).into_owned(),
             name: u.name,
             display_name: u.display_name,
             email: u.email,
-            picture_url: u.profile_pic_url,
+            profile_pic_url: u.profile_pic_url,
             provider: u.provider,
             role: u.role,
         }
@@ -83,6 +88,7 @@ pub struct ExpireNode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateUser {
     pub name: String,
     /// How the user is shown to people, in place of the name.
@@ -93,12 +99,13 @@ pub struct CreateUser {
     pub email: Option<String>,
     /// Where clients fetch the user's picture; an `http(s)` URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub picture_url: Option<String>,
+    pub profile_pic_url: Option<String>,
 }
 
+/// The new name of a user, as Tailscale's API takes a device's.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenameUser {
-    pub new_name: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

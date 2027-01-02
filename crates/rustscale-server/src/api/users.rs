@@ -267,7 +267,7 @@ pub(super) async fn create(
     let profile = LocalProfile {
         display_name: given("display name", request.display_name)?,
         email: given("email", request.email)?,
-        profile_pic_url: given("picture URL", request.picture_url)?,
+        profile_pic_url: given("picture URL", request.profile_pic_url)?,
     };
     // Clients fetch the picture: nothing but a web address is passed on.
     if let Some(url) = &profile.profile_pic_url
@@ -281,7 +281,7 @@ pub(super) async fn create(
     shown(&state, created.await?).await
 }
 
-/// `POST /api/rustscale/v1/users/{id}/rename`: rename a user created
+/// `POST /api/rustscale/v1/users/{id}/name`: rename a user created
 /// here. A user from a login provider is named by the provider, and is
 /// refused.
 pub(super) async fn rename(
@@ -292,7 +292,7 @@ pub(super) async fn rename(
 ) -> ApiResult<Json<admin::User>> {
     allow(&caller, Action::WriteUsers)?;
     let id = user_id(&id)?;
-    let name = user_name(&request.new_name)?;
+    let name = user_name(&request.name)?;
     let renamed = state.tailnet.rename_user(caller.actor(), id, name);
     shown(&state, renamed.await?).await
 }

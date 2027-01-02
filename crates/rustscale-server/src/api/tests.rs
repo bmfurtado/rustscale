@@ -341,8 +341,8 @@ fn calls() -> Vec<Call> {
         ),
         (
             "POST",
-            "/api/rustscale/v1/users/{id}/rename",
-            json!({"new_name": "alicia"}),
+            "/api/rustscale/v1/users/{id}/name",
+            json!({"name": "alicia"}),
             &["users"],
         ),
         (
@@ -1260,7 +1260,7 @@ async fn local_users_are_created_renamed_and_listed_under_the_own_prefix() {
     // creates and renames.
     let (status, _) = call(&app, Some(&members), "GET", users, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let bob = json!({"name": " bob ", "display_name": "Bob", "email": "bob@example.com"});
+    let bob = json!({"name": " bob ", "displayName": "Bob", "email": "bob@example.com"});
     for token in [
         &auditors,
         &members,
@@ -1272,12 +1272,12 @@ async fn local_users_are_created_renamed_and_listed_under_the_own_prefix() {
     let (status, made) = call(&app, Some(&admins), "POST", users, Some(bob.clone())).await;
     assert_eq!(status, StatusCode::OK, "{made}");
     let expected = json!({
-        "id": 4,
+        "id": "4",
         "name": "bob",
-        "display_name": "Bob",
+        "displayName": "Bob",
         "email": "bob@example.com",
         "provider": {"issuer": "local", "subject": "4"},
-        "login": "bob@local",
+        "loginName": "bob@local",
         "role": "member",
     });
     assert_eq!(made, expected);
@@ -1293,7 +1293,7 @@ async fn local_users_are_created_renamed_and_listed_under_the_own_prefix() {
     for bad in [
         json!({"name": "  "}),
         json!({"name": "eve", "email": ""}),
-        json!({"name": "eve", "picture_url": "javascript:alert(1)"}),
+        json!({"name": "eve", "profilePicUrl": "javascript:alert(1)"}),
         json!({}),
     ] {
         let (status, body) = call(&app, Some(&admins), "POST", users, Some(bad.clone())).await;
@@ -1316,19 +1316,19 @@ async fn local_users_are_created_renamed_and_listed_under_the_own_prefix() {
         let path = format!("{users}{query}");
         let (_, listed) = call(&app, Some(&auditors), "GET", &path, None).await;
         let ids: Vec<_> = (listed.as_array().unwrap().iter())
-            .map(|user| user["id"].as_u64().unwrap())
+            .map(|user| user["id"].as_str().unwrap().parse::<u64>().unwrap())
             .collect();
         assert_eq!(ids, found, "{query}");
     }
 
     let rename = async |token: &str, id: u64, name: &str| {
-        let path = format!("{users}/{id}/rename");
+        let path = format!("{users}/{id}/name");
         call(
             &app,
             Some(token),
             "POST",
             &path,
-            Some(json!({"new_name": name})),
+            Some(json!({"name": name})),
         )
         .await
     };
@@ -1336,7 +1336,7 @@ async fn local_users_are_created_renamed_and_listed_under_the_own_prefix() {
     let (status, renamed) = rename(&admins, 4, " rob ").await;
     assert_eq!(status, StatusCode::OK, "{renamed}");
     assert_eq!(
-        (&renamed["name"], &renamed["login"]),
+        (&renamed["name"], &renamed["loginName"]),
         (&json!("rob"), &json!("rob@local"))
     );
     assert_eq!(rename(&admins, 4, "adam").await.0, StatusCode::CONFLICT);
