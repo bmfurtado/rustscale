@@ -182,14 +182,30 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
         }})
         .to_string()
     };
-    let served = Arc::new(std::sync::Mutex::new(upstream("nyc")));
+    // A second map, for the plugin that reads often: what `derp.urls`
+    // names is read by the plugin of the server's alone.
+    let second = |code: &str| {
+        json!({"Regions": {
+            "2": {"RegionID": 2, "RegionCode": code, "RegionName": "San Francisco",
+                  "Nodes": [{"Name": "2a", "RegionID": 2, "HostName": "derp2a.example.com"}]},
+        }})
+        .to_string()
+    };
+    let first_body = upstream("nyc");
+    let served = Arc::new(std::sync::Mutex::new(second("sfo")));
     let body = Arc::clone(&served);
-    let app = axum::Router::new().route(
-        "/derpmap/default",
-        axum::routing::get(move || async move { body.lock().unwrap().clone() }),
-    );
+    let app = axum::Router::new()
+        .route(
+            "/derpmap/default",
+            axum::routing::get(move || async move { first_body }),
+        )
+        .route(
+            "/often",
+            axum::routing::get(move || async move { body.lock().unwrap().clone() }),
+        );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/derpmap/default", listener.local_addr().unwrap());
+    let often = format!("http://{}/often", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let config = Config::from_toml(&format!(
@@ -216,7 +232,7 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
         "#
     ))
     .unwrap();
-    let server = started(config, &[Arc::new(Often(url))]).await;
+    let server = started(config, &[Arc::new(Often(often))]).await;
     let key = server.auth_key("alice", Default::default()).await;
     let mut client = server.connect(1).await;
     client.register(1, "node-a", Some(&key)).await;
@@ -232,6 +248,13 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
                     "Name": "1f", "RegionID": 1, "HostName": "derp1f.example.com",
                     "IPv4": "199.38.181.104", "IPv6": "none", "STUNPort": 3478, "DERPPort": 443,
                     "CanPort80": true,
+                }],
+            },
+            "2": {
+                "RegionID": 2, "RegionCode": "sfo", "RegionName": "San Francisco",
+                "Nodes": [{
+                    "Name": "2a", "RegionID": 2, "HostName": "derp2a.example.com",
+                    "STUNPort": 3478, "DERPPort": 443,
                 }],
             },
             // The region written in the config replaces the fetched one.
@@ -253,14 +276,16 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
         })
     );
 
-    // The map is read again by the plugin that reads it often: the one
-    // of `derp.urls` waits for an interval no shorter than a minute.
-    *served.lock().unwrap() = upstream("nyc-renamed");
+    // A fetched map that changes reaches the open stream. It is the
+    // map of the plugin that reads often: the one of `derp.urls` takes
+    // no interval under a minute.
+    *served.lock().unwrap() = second("sfo-renamed");
     let update = stream
         .until("the refreshed map", |m| {
-            m["DERPMap"]["Regions"]["1"]["RegionCode"] == "nyc-renamed"
+            m["DERPMap"]["Regions"]["2"]["RegionCode"] == "sfo-renamed"
         })
         .await;
+    assert_eq!(update["DERPMap"]["Regions"]["1"]["RegionCode"], "nyc");
     assert_eq!(update["DERPMap"]["Regions"]["900"]["RegionCode"], "own");
 }
 
