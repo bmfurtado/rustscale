@@ -316,3 +316,45 @@ async fn a_login_sets_the_role_the_provider_gives_and_otherwise_keeps_it() {
         assert_eq!(store.list_users().await.unwrap().len(), 1);
     }
 }
+
+/// Managing users does not reach an Owner: one is renamed and removed
+/// only by an Owner or the administrator, as their role is changed.
+#[tokio::test]
+async fn only_an_owner_renames_or_removes_an_owner() {
+    let store = Arc::new(MemoryStore::new());
+    let net = Setup::on(store.clone()).build();
+    let user = async |name, role| {
+        let user = net
+            .create_user(Actor::Admin, name, LocalProfile::default())
+            .await;
+        let id = user.unwrap().id;
+        net.set_user_role(Actor::Admin, id, role).await.unwrap();
+        id
+    };
+    let olga = user("olga", Role::Owner).await;
+    let otto = user("otto", Role::Owner).await;
+    let bob = user("bob", Role::Member).await;
+    let managers = [
+        user("adam", Role::Admin).await,
+        user("ida", Role::ItAdmin).await,
+    ];
+
+    for by in managers.map(Actor::User) {
+        let renamed = net.rename_user(by, olga, "olivia").await;
+        assert!(matches!(renamed, Err(CoreError::NotAnOwner)), "{by:?}");
+        let removed = net.delete_user(by, olga).await;
+        assert!(matches!(removed, Err(CoreError::NotAnOwner)), "{by:?}");
+    }
+    let stored = store.get_user(olga).await.unwrap().unwrap();
+    assert_eq!((stored.name.as_str(), stored.role), ("olga", Role::Owner));
+
+    // Anyone else is theirs to manage, and an Owner is another Owner's.
+    let by = Actor::User(managers[1]);
+    assert_eq!(net.rename_user(by, bob, "rob").await.unwrap().name, "rob");
+    assert!(net.delete_user(by, bob).await.unwrap());
+    let by = Actor::User(otto);
+    let renamed = net.rename_user(by, olga, "olivia").await.unwrap();
+    assert_eq!(renamed.name, "olivia");
+    assert!(net.delete_user(by, olga).await.unwrap());
+    assert!(net.delete_user(Actor::Admin, otto).await.unwrap());
+}

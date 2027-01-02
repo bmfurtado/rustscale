@@ -243,7 +243,7 @@ pub enum CoreError {
     ProviderSilent,
     #[error("you cannot change your own role")]
     OwnRole,
-    #[error("only an Owner can make someone an Owner or change an Owner's role")]
+    #[error("only an Owner can make someone an Owner, or change or remove an Owner")]
     NotAnOwner,
     /// Whoever asked may not do this: their role does not allow it, or
     /// no longer does, or they are gone.

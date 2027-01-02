@@ -29,6 +29,8 @@ core itself took who asks only for keys, tokens and tags (#288). So:
   client still exists, inside the transaction that makes the change,
   and answers `CoreError::NotAllowed` otherwise. The API answers that
   with 403.
+- **An Owner is renamed and removed only by an Owner** or the
+  administrator at the socket, as their role already was.
 - **Front ends keep their own check**, before the core is called. It
   answers sooner and it is the only place an OAuth token's scopes are
   known. A front end that forgets is now refused by the core for users;

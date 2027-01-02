@@ -86,6 +86,7 @@ impl Tailnet {
         let (tx, user) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             still_may(&*tx, by, Action::WriteUsers).await?;
+            spares_an_owner(&*tx, by, id).await?;
             check_new_local_name(&*tx, name, Some(id)).await?;
             let user = tx.rename_user(id, name).await?;
             Ok((tx, user))
@@ -109,6 +110,7 @@ impl Tailnet {
             if tx.get_user(id).await?.is_none() {
                 return Ok(None);
             }
+            spares_an_owner(&*tx, by, id).await?;
             let (mut deleted, mut kept) = (Vec::new(), 0);
             for mut node in tx.list_nodes().await? {
                 if node.user != Some(id) {
@@ -171,6 +173,25 @@ pub(crate) fn keeps_email(before: Option<&User>, identity: &Identity) -> CoreRes
         true => Err(CoreError::ProviderSilent),
         false => Ok(()),
     }
+}
+
+/// Refuse what `by` would do to the user `target` if that user is an
+/// Owner and `by` is not one: as with roles, an Owner is renamed and
+/// removed only by an Owner, or by the administrator at the socket.
+async fn spares_an_owner(store: &dyn StoreOps, by: Actor, target: UserId) -> CoreResult<()> {
+    let is_owner = async |id| -> CoreResult<bool> {
+        let user = store.get_user(id).await?;
+        Ok(user.is_some_and(|user| user.role == Role::Owner))
+    };
+    let by_owner = match by {
+        Actor::Admin => true,
+        Actor::User(id) => is_owner(id).await?,
+        Actor::OAuthClient(_) => false,
+    };
+    if !by_owner && is_owner(target).await? {
+        return Err(CoreError::NotAnOwner);
+    }
+    Ok(())
 }
 
 /// The user `node` belongs to; `None` for a tagged node that belongs
