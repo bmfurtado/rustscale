@@ -139,4 +139,18 @@ async fn a_change_is_logged_and_kept_once_with_who_made_it() {
             "zone.create"
         ]
     );
+
+    // A detail too long for a line, as a policy file is, is in the
+    // record alone.
+    let long = "x".repeat(201);
+    let named = net.create_user(Actor::Admin, &long, LocalProfile::default());
+    let named = named.await.unwrap().id;
+    let kept = net.audit_log(SystemTime::UNIX_EPOCH, now + DAY).await;
+    let record = kept.unwrap().pop().unwrap();
+    assert_eq!(record.details.get("name"), Some(&long));
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let line = text.lines().rfind(|line| line.contains("rustscale::audit"));
+    let line = line.unwrap();
+    assert!(line.contains(&format!("target=user:{}", named.0)), "{line}");
+    assert!(!line.contains("name="), "{line}");
 }

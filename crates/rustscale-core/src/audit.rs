@@ -63,6 +63,9 @@ impl fmt::Display for Target<'_> {
 /// configuration audit log.
 pub const AUDIT_LOG_KEPT: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
+/// The longest detail, in bytes, that the line in the log tells.
+const LONGEST_LOGGED: usize = 200;
+
 /// The record of one change, made by [`audit!`] before the change is
 /// saved. It is stored with the change, in its transaction, and
 /// written to the log once that is committed.
@@ -111,9 +114,11 @@ impl Entry {
         Ok(())
     }
 
-    /// Write the line of the change to the log.
+    /// Write the line of the change to the log. A detail too long for
+    /// a line, such as a policy file, is left to the stored record.
     pub(crate) fn log(&self) {
         let details: Vec<String> = (self.details.iter())
+            .filter(|(_, value)| value.len() <= LONGEST_LOGGED)
             .map(|(name, value)| format!("{name}={value}"))
             .collect();
         tracing::info!(
