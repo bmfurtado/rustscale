@@ -166,7 +166,8 @@ pub(crate) fn serving<'a>(
 
 impl Tailnet {
     /// Replace the routes `node` is approved to serve, and return the
-    /// node as stored. A route takes effect once the node advertises it;
+    /// node as listings show it: a route that is stored and never served
+    /// (see [`is_served`]) is not among its routes. A route takes effect once the node advertises it;
     /// approving one it does not advertise yet is allowed, and approvals
     /// of routes it stops advertising are kept. Approving either exit
     /// route approves both, because clients only treat a node as an exit
@@ -187,11 +188,15 @@ impl Tailnet {
         })
         .await?;
         let Some(tx) = changed else {
-            return Ok(stored);
+            let mut shown = stored;
+            self.as_served(&mut shown);
+            return Ok(shown);
         };
+        let mut shown = stored.clone();
+        self.as_served(&mut shown);
         self.save(tx, async move {
             tracing::info!(node = node.0, routes = ?stored.approved_routes, "approved routes set");
-            stored
+            shown
         })
         .await
     }
