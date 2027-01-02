@@ -277,6 +277,11 @@ fn every_operation_that_stores_a_change_is_told_who_asks() {
             "an OAuth client trades its own secret for a token",
         ),
     ];
+    /// How the store's methods that change something begin.
+    const WRITES: [&str; 11] = [
+        "create_", "set_", "delete_", "update_", "rename_", "upsert_", "put_", "mark_", "revoke_",
+        "touch_", "bump_",
+    ];
     let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut without = Vec::new();
     let mut seen = 0;
@@ -297,9 +302,15 @@ fn every_operation_that_stores_a_change_is_told_who_asks() {
                 .min()
                 .unwrap_or(operation.len());
             let operation = &operation[..end];
-            let stores = [".save(", ".save_unseen("]
+            // Through the helper that saves a change, or straight to
+            // the store.
+            let stores = [".save(", ".save_unseen(", "commit_change(", ".commit()"]
                 .iter()
-                .any(|save| operation.contains(save));
+                .any(|save| operation.contains(save))
+                || operation.split("self.store()").skip(1).any(|call| {
+                    let call = call.trim_start().trim_start_matches('.');
+                    WRITES.iter().any(|write| call.starts_with(write))
+                });
             if !stores {
                 continue;
             }

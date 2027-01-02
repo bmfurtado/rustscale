@@ -187,7 +187,13 @@ fn a_person_signs_in_to_the_console_and_out_again_in_a_browser() {
     assert_ne!(link(&server, "erin"), first);
     let log = server.logs();
     assert!(log.contains("signed in to the console"), "{log}");
-    assert!(log.contains("signed out of the console"), "{log}");
+    // Signing out is recorded as the person's own doing.
+    let signed_out = log.lines().any(|line| {
+        line.contains("rustscale::audit")
+            && line.contains("by=user:")
+            && line.contains("action=\"web-session.delete\"")
+    });
+    assert!(signed_out, "{log}");
 }
 
 /// A provider may have the browser post its answer, from the provider's

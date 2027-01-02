@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+use rustscale_plugin_api::WebSessionId;
 use rustscale_types::{Actor, AuthKeyId, NodeId, OAuthClientId, UserId};
 
 /// Who asked for a change, as an audit line names them.
@@ -36,6 +37,8 @@ pub(crate) enum Target<'a> {
     /// A personal access token, by its public part.
     Token(&'a str),
     Zone(&'a str),
+    /// A console session.
+    WebSession(WebSessionId),
 }
 
 impl fmt::Display for Target<'_> {
@@ -48,6 +51,7 @@ impl fmt::Display for Target<'_> {
             Target::OAuthClient(id) => write!(f, "oauth-client:{}", id.0),
             Target::Token(prefix) => write!(f, "api-token:{prefix}"),
             Target::Zone(name) => write!(f, "zone:{name}"),
+            Target::WebSession(id) => write!(f, "web-session:{}", id.0),
         }
     }
 }

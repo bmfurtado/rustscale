@@ -1402,6 +1402,7 @@ tests = [
     "rustscale-core::a_member_changes_nothing",
     "rustscale-core::the_administrator_is_refused_nothing_and_someone_who_is_gone_everything",
     "rustscale-core::a_role_taken_away_meanwhile_no_longer_counts",
+    "rustscale-core::a_console_session_is_ended_by_its_user_or_by_who_manages_users",
     "rustscale-core::every_operation_that_stores_a_change_is_told_who_asks",
     "rustscale-core::a_change_is_logged_once_with_who_made_it",
     "rustscale-core::actors_and_targets_are_named_by_kind_and_id",

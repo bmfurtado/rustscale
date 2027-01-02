@@ -32,7 +32,7 @@ use axum::{Json, Router};
 use rustscale_core::{ConsoleSignIn, CoreError, SessionUse, Source};
 use rustscale_plugin_api::{Identity, LoginPurpose, RegistrationId, WebSession};
 use rustscale_secrets::{hash, hex};
-use rustscale_types::{NodeId, Role, User, UserId};
+use rustscale_types::{Actor, NodeId, Role, User, UserId};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
@@ -809,15 +809,15 @@ async fn dns(State(state): State<AppState>, session: Session) -> ApiResult<Respo
 
 /// `POST /admin/logout`: end this browser's session.
 async fn logout(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(e) = state.tailnet.close_web_session(session.session.id).await {
+    let own = Actor::User(session.user.id);
+    if let Err(e) = state
+        .tailnet
+        .close_web_session(own, session.session.id)
+        .await
+    {
         tracing::error!(error = %e, "closing a console session failed");
         return NoSession::Failed.into_response();
     }
-    tracing::info!(
-        session = session.session.id.0,
-        user = session.user.id.0,
-        "signed out of the console"
-    );
     with_cookie(
         StatusCode::NO_CONTENT.into_response(),
         &session_cookie(&state, "", Duration::ZERO),

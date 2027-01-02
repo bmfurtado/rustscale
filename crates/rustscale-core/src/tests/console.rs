@@ -245,8 +245,8 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
     assert_eq!((listed[0].0.id, listed[0].1.id), (bobs.id, bob.id));
 
     // Closed by id, once.
-    assert!(net.close_web_session(bobs.id).await.unwrap());
-    assert!(!net.close_web_session(bobs.id).await.unwrap());
+    assert!(net.close_web_session(Actor::Admin, bobs.id).await.unwrap());
+    assert!(!net.close_web_session(Actor::Admin, bobs.id).await.unwrap());
     assert_eq!(
         net.web_session(&[4; 32], SessionUse::Person).await.unwrap(),
         None
@@ -322,7 +322,7 @@ async fn a_console_session_runs_out_and_times_out_when_unused() {
     assert_eq!(used.id, fresh);
     assert!(used.last_seen >= now);
     // Use is also noted on the user, whom signing out leaves as seen.
-    assert!(net.close_web_session(fresh).await.unwrap());
+    assert!(net.close_web_session(Actor::Admin, fresh).await.unwrap());
     let bob = store.get_user(bob.id).await.unwrap().unwrap();
     assert_eq!(bob.last_seen, Some(used.last_seen));
     let fresh = put(4, 5 * hour, Duration::ZERO, 5 * hour).await;
@@ -379,4 +379,49 @@ async fn a_console_session_runs_out_and_times_out_when_unused() {
         .expires_at
         .duration_since(new.unwrap().created_at);
     assert_eq!(lifetime.unwrap(), 10 * hour);
+}
+
+/// Signing out is ending one's own session, which any role may.
+/// Ending someone else's is managing users.
+#[tokio::test]
+async fn a_console_session_is_ended_by_its_user_or_by_who_manages_users() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let net = Tailnet::new(Plugins::with_store(Arc::clone(&store)));
+    let mut users = Vec::new();
+    for (name, role) in [
+        ("ada", Role::Auditor),
+        ("nia", Role::NetworkAdmin),
+        ("ida", Role::ItAdmin),
+    ] {
+        let user = store.create_user(name).await.unwrap();
+        net.set_user_role(Actor::Admin, user.id, role)
+            .await
+            .unwrap();
+        users.push(user.id);
+    }
+    let [auditor, network_admin, it_admin] = users[..] else {
+        unreachable!()
+    };
+    let open = async |user: UserId, token: u8| {
+        let opened = net.open_web_session(user, [token; 32]).await.unwrap();
+        opened.unwrap().0.id
+    };
+
+    // Not by someone whose role does not manage users, nor by someone
+    // who is gone.
+    let audits = open(auditor, 1).await;
+    for by in [Actor::User(network_admin), Actor::User(UserId(99))] {
+        let refused = net.close_web_session(by, audits).await;
+        assert!(matches!(refused, Err(CoreError::NotAllowed)), "{by:?}");
+    }
+    assert_eq!(store.list_web_sessions().await.unwrap().len(), 1);
+
+    // By its own user, whatever their role, and by who manages users.
+    let own = Actor::User(auditor);
+    assert!(net.close_web_session(own, audits).await.unwrap());
+    let audits = open(auditor, 2).await;
+    let manager = Actor::User(it_admin);
+    assert!(net.close_web_session(manager, audits).await.unwrap());
+    assert!(!net.close_web_session(manager, audits).await.unwrap());
+    assert_eq!(store.list_web_sessions().await.unwrap(), []);
 }

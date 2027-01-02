@@ -46,6 +46,8 @@ core itself took who asks only for keys, tokens and tags (#288). So:
   registering, logging in, answering an SSH check, opening a console
   session, and the API token a console session makes for itself. These
   are decided by the key, the provider and the policy, not by a role.
+  Ending a console session does take one: anyone ends their own,
+  as signing out does, and ending another's is managing users.
   A test reads the core's sources and fails on an operation that
   stores a change and is neither told who asks nor on that short list.
 

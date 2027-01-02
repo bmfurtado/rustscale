@@ -590,7 +590,7 @@ async fn delete_web_session(
     UrlPath(id): UrlPath<u64>,
 ) -> Result<StatusCode, ApiError> {
     let id = rustscale_plugin_api::WebSessionId(id);
-    match state.tailnet.close_web_session(id).await {
+    match state.tailnet.close_web_session(Actor::Admin, id).await {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -821,7 +821,6 @@ async fn set_role(State(state): State<AppState>, Json(req): Json<SetRole>) -> Ap
         .set_user_role(Actor::Admin, user.id, role)
         .await
         .map_err(core_error)?;
-    tracing::info!(user = user.id.0, %role, "user role changed");
     let everyone = state.tailnet.users().await?;
     let user = everyone.iter().find(|u| u.id == user.id).cloned();
     let user = user.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "the user is gone".into()))?;
