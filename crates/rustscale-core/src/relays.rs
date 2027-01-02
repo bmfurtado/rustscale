@@ -41,22 +41,19 @@ impl LastAnswers {
                 }
                 Ok(map)
             }
-            Err(error) => {
-                let first = !std::mem::replace(&mut last.failing, true);
-                match &last.map {
-                    Some(map) => {
-                        if first {
-                            tracing::warn!(
-                                source,
-                                %error,
-                                "a relay source fails; nodes keep the relays it last answered with"
-                            );
-                        }
-                        Ok(map.clone())
+            Err(error) => match &last.map {
+                Some(map) => {
+                    if !std::mem::replace(&mut last.failing, true) {
+                        tracing::warn!(
+                            source,
+                            %error,
+                            "a relay source fails; nodes keep the relays it last answered with"
+                        );
                     }
-                    None => Err(error),
+                    Ok(map.clone())
                 }
-            }
+                None => Err(error),
+            },
         }
     }
 }
