@@ -67,7 +67,13 @@ be added without a rebuild.
 
 ## rustscale's own plugins come in the same way
 
-Added on 2027-01-02, when the maintainer chose it (#292).
+Added on 2027-01-02, when the maintainer chose it (#292). What they
+chose: our own plugins are loaded as `Plugin`s, the file stays as it is, a
+plugin names the keys it reads, and there is a kind of plugin for what
+tells when a DNS record can be seen. The other points below say how that
+was carried out so that a server does what it did before. They were not
+put to the maintainer one by one, and neither was that such a check from
+a plugin takes the place of ours.
 
 What rustscale brings itself was wired into the server by hand, with its
 settings as types of the server's. So the way in for plugins was used by
