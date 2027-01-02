@@ -40,6 +40,10 @@ pub(crate) fn own() -> Vec<Arc<dyn Plugin>> {
     vec![
         Arc::new(rustscale_store_sqlite::SqlitePlugin),
         Arc::new(rustscale_store_memory::MemoryPlugin),
+        #[cfg(feature = "oidc")]
+        Arc::new(rustscale_auth_oidc::OidcPlugin),
+        #[cfg(not(feature = "oidc"))]
+        Arc::new(NoOidc),
         #[cfg(feature = "derp-url")]
         Arc::new(rustscale_derp_url::DerpUrl),
         #[cfg(not(feature = "derp-url"))]
@@ -200,6 +204,39 @@ impl Plugin for NoCertificates {
     }
 }
 
+/// Stands where the plugin of the OIDC providers would, in a build
+/// without it: a file that has one is told why it gets none.
+#[cfg(not(feature = "oidc"))]
+#[derive(Debug)]
+struct NoOidc;
+
+#[cfg(not(feature = "oidc"))]
+impl Plugin for NoOidc {
+    fn name(&self) -> &'static str {
+        "auth-oidc"
+    }
+
+    fn version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &["oidc", "oidc_providers"]
+    }
+
+    fn build(&self, settings: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
+        let any = settings.parse::<serde_json::Map<String, serde_json::Value>>()?;
+        match any.is_empty() {
+            true => Ok(Vec::new()),
+            false => Err(PluginError::Invalid(
+                "the config has an OIDC provider, but this rustscale was built without OIDC \
+                 (the `oidc` feature)"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
 impl Extensions {
     /// Build rustscale's own plugins and then those of `added`, the ones
     /// this build was given, that `config` has a section for, in the
@@ -291,6 +328,8 @@ impl Extensions {
         // said last: a plugin that takes its place, such as another DNS
         // provider, is the mistake to mend first.
         let mut own_errors = Vec::new();
+        // How many login providers are rustscale's own: they come first.
+        let mut own_logins = 0;
         for plugin in &available {
             let name = plugin.name();
             // Only rustscale's own read keys, and they come first.
@@ -305,7 +344,7 @@ impl Extensions {
                 }
                 // The plugin names the setting that is wrong.
                 keys => {
-                    let settings = config.keys(keys).map_err(|key| {
+                    let settings = config.keys(name, keys).map_err(|key| {
                         anyhow::anyhow!(
                             "the plugin {name:?} reads {key} of the configuration file, \
                              which the server does not give to plugins"
@@ -322,7 +361,10 @@ impl Extensions {
             };
             for extension in added {
                 match extension {
-                    Extension::Login(provider) => all.login.push(provider),
+                    Extension::Login(provider) => {
+                        own_logins += usize::from(ours);
+                        all.login.push(provider);
+                    }
                     Extension::Registration(provider) => all.registration.push(provider),
                     Extension::Relays(source) => all.relays.push(source),
                     // The provider of the configuration file. A
@@ -395,16 +437,19 @@ impl Extensions {
                  use it, or leave the plugin's section out"
             ),
         }
-        check_providers(&config.server_url, &all.login)?;
-        for provider in &all.login {
+        let from_plugins = &all.login[own_logins..];
+        let own_logins = config.login_names();
+        for provider in from_plugins {
             let name = provider.name();
             anyhow::ensure!(
-                config
-                    .login_providers()
-                    .all(|oidc| oidc.login_name() != name),
+                own_logins.iter().all(|own| *own != name),
                 "a plugin's login provider is called {name:?}, as is one of the \
                  configuration's own"
             );
+        }
+        check_providers(&config.server_url, &all.login)?;
+        for provider in from_plugins {
+            let name = provider.name();
             // It could sign people in as users that are not its own.
             if let Some(issuer) = claimed_issuer(config, &**provider) {
                 anyhow::bail!(
@@ -480,7 +525,7 @@ impl AuthProvider for OwnCredentials {
 fn claimed_issuer<'a>(config: &'a Config, provider: &dyn InteractiveAuth) -> Option<&'a str> {
     let vouches = |issuer: &str| provider.vouches_for(&ProviderIdentity::new(issuer, ""));
     std::iter::once(ProviderIdentity::LOCAL)
-        .chain(config.login_providers().map(|oidc| oidc.issuer.as_str()))
+        .chain(config.login_issuers())
         .find(|issuer| {
             // With and without the slash it is the same provider.
             let bare = issuer.trim_end_matches('/');
@@ -990,6 +1035,31 @@ mod tests {
         );
     }
 
+    /// A build without OIDC says so to a file with a provider, whoever
+    /// reads the file, and takes a file without one.
+    #[cfg(not(feature = "oidc"))]
+    #[test]
+    fn a_build_without_oidc_refuses_a_file_with_a_provider() {
+        let with = |providers: &str| {
+            let text = format!(
+                "server_url = \"https://rs.example.com\"\n[derp]\nurls = []\n\
+                 [store]\nbackend = \"memory\"\n{providers}"
+            );
+            Config::from_toml(&text).unwrap()
+        };
+        check_config(&with(""), &[]).unwrap();
+        for providers in [
+            "[oidc]\nissuer = \"https://id.example\"\nclient_id = \"id\"\n",
+            "[[oidc_providers]]\nname = \"partners\"\nissuer = \"https://p.example\"\n",
+        ] {
+            let error = check_config(&with(providers), &[]).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("built without OIDC"),
+                "{error:#}"
+            );
+        }
+    }
+
     /// The kinds of database rustscale brings come in as plugins that
     /// read `[store]`, for a server and for a command on a stopped one.
     #[tokio::test]
@@ -1333,10 +1403,17 @@ mod tests {
 
     #[test]
     fn a_plugin_that_reads_keys_of_the_file_gets_those_and_nothing_else() {
+        // A build without OIDC does not start on a file with a provider.
+        let oidc = match cfg!(feature = "oidc") {
+            true => {
+                "[oidc]\nissuer = \"https://id.example\"\nclient_id = \"id\"\n\
+                 client_secret = \"hunter2\"\n"
+            }
+            false => "",
+        };
         let file = |derp: &str| {
             let text = format!(
-                "server_url = \"https://rs.example.com\"\n[oidc]\nissuer = \"https://id.example\"\n\
-                 client_id = \"id\"\nclient_secret = \"hunter2\"\n\
+                "server_url = \"https://rs.example.com\"\n{oidc}\
                  [dns.certificates]\nresolvers = [\"192.0.2.1\"]\n\
                  [derp]\nurls = []\n{derp}\n[derp.server]\nstun_listen_addr = \"0.0.0.0:3478\"\n"
             );

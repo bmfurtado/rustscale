@@ -12,6 +12,7 @@
 //! Providers without PKCE support ignore the extra parameter.
 
 mod claims;
+mod plugin;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -41,6 +42,7 @@ use tokio::sync::RwLock;
 use tokio::time::Instant;
 
 use crate::claims::{Claims, ExtraClaims};
+pub use crate::plugin::OidcPlugin;
 
 const PLUGIN: &str = "oidc";
 /// A provider that answers slower than this is treated as down.

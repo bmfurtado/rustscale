@@ -12,8 +12,6 @@ use rustscale_core::{DOMAIN_RULES, DnsChoices, DnsRecord, Resolver, ResolverAddr
 use rustscale_types::{DerpNode, DerpRegion};
 use serde::Deserialize;
 
-use crate::login::{OIDC, is_provider_name};
-
 /// Where the admin socket lives unless the config says otherwise.
 pub const DEFAULT_ADMIN_SOCKET: &str = "/var/run/rustscale/rustscale.sock";
 
@@ -61,13 +59,14 @@ pub struct Config {
     pub node: NodeConfig,
     /// Log in through an OpenID Connect provider. Without it, a client
     /// that registers without a pre-auth key waits for an administrator
-    /// to run `rustscale nodes register`.
+    /// to run `rustscale nodes register`. The section is read by the
+    /// plugin that is the login.
     #[serde(default)]
-    pub oidc: Option<OidcConfig>,
+    oidc: ForPlugins,
     /// More providers to log in through, beside `[oidc]` or without it.
     /// With several, people choose one.
     #[serde(default)]
-    pub oidc_providers: Vec<OidcConfig>,
+    oidc_providers: ForPlugins,
     #[serde(default)]
     pub policy: PolicyConfig,
     #[serde(default)]
@@ -233,192 +232,64 @@ pub fn parse_duration_secs(text: &str) -> anyhow::Result<u64> {
     Ok(duration.as_secs())
 }
 
-/// A value that must not reach logs: `Debug` shows a placeholder.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(transparent)]
-pub struct Secret(pub String);
+/// A key of the file that the server does not read: all of it is a
+/// plugin's. Its value is in [`Config::keys`].
+///
+/// Like [`Written`], two of these are always equal.
+#[derive(Debug, Clone, Copy, Default)]
+struct ForPlugins;
 
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<redacted>")
+impl PartialEq for ForPlugins {
+    fn eq(&self, _: &Self) -> bool {
+        true
     }
 }
 
-/// The `[oidc]` section, or one of `[[oidc_providers]]`. Keys follow
-/// Headscale's, but for `name` and `title`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OidcConfig {
-    /// Names one of `[[oidc_providers]]` in its callback address,
-    /// `<server_url>/login/<name>/callback`. `[oidc]` has none.
-    pub name: Option<String>,
-    /// What the page that has people choose calls the provider. The
-    /// issuer's host if left out.
-    pub title: Option<String>,
-    /// The provider's issuer URL; `/.well-known/openid-configuration`
-    /// under it must be reachable when the server starts.
-    pub issuer: String,
-    pub client_id: String,
-    /// The client secret. Prefer `client_secret_path`, which keeps it
-    /// out of the config file.
-    pub client_secret: Option<Secret>,
-    /// A file holding the client secret.
-    pub client_secret_path: Option<PathBuf>,
-    #[serde(default = "default_oidc_scope")]
-    pub scope: Vec<String>,
-    /// Extra query parameters for the provider's login page.
-    #[serde(default)]
-    pub extra_params: BTreeMap<String, String>,
-    /// Only admit users with an email in these domains.
-    #[serde(default)]
-    pub allowed_domains: Vec<String>,
-    /// Only admit users with these email addresses.
-    #[serde(default)]
-    pub allowed_users: Vec<String>,
-    /// Only admit members of at least one of these groups.
-    #[serde(default)]
-    pub allowed_groups: Vec<String>,
-    /// Give users a role by their groups at the provider, at every
-    /// login: `admin = ["netops"]`. A user in the groups of several
-    /// roles gets the highest (owner first, as `users set-role` lists
-    /// them); one in none of them becomes a member. Left out, roles are
-    /// set only with `users set-role`.
-    #[serde(default)]
-    pub role_groups: BTreeMap<rustscale_types::Role, Vec<String>>,
-    /// Use an email only if the provider reports it as verified.
-    #[serde(default = "yes")]
-    pub require_verified_email: bool,
-    /// For an SSH `check` rule the provider is asked to have the person
-    /// sign in again, and has to say when they did (`auth_time`). Set
-    /// to false only for a provider that does not send it; whether the
-    /// person really signed in again is then the provider's word.
-    #[serde(default = "yes")]
-    pub require_auth_time: bool,
-    /// Expire a node when the ID token of its login expires, instead of
-    /// after `node.expiry`.
-    #[serde(default)]
-    pub use_expiry_from_token: bool,
-    /// Whether the server refuses to start while the provider cannot be
-    /// reached or does not answer as this issuer. Set to false, it starts
-    /// all the same: logins through the provider fail until it answers,
-    /// and it is asked again when somebody logs in. A mistyped issuer on
-    /// a host that answers looks the same.
-    #[serde(default = "yes")]
-    pub only_start_if_oidc_is_available: bool,
+impl Eq for ForPlugins {}
+
+impl<'de> Deserialize<'de> for ForPlugins {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| Self)
+    }
 }
+
+/// The keys of the file that are a plugin's as a whole, each with the
+/// name of the one plugin of rustscale's that gets it: they hold what
+/// is secret.
+const KEYS_FOR_PLUGINS: [(&str, &str); 2] =
+    [("oidc", "auth-oidc"), ("oidc_providers", "auth-oidc")];
 
 impl Config {
-    /// Every provider people can log in through, in the order they are
-    /// offered in.
-    pub fn login_providers(&self) -> impl Iterator<Item = &OidcConfig> {
-        self.oidc.iter().chain(&self.oidc_providers)
+    /// The login providers the file has, as it writes them.
+    fn written_login_providers(&self) -> impl Iterator<Item = (bool, &serde_json::Value)> {
+        let one = self.written.0.get("oidc");
+        let more = self.written.0.get("oidc_providers");
+        let more = more.and_then(serde_json::Value::as_array);
+        let more = more.into_iter().flatten();
+        one.into_iter()
+            .map(|p| (true, p))
+            .chain(more.map(|p| (false, p)))
     }
 
-    fn validate_login_providers(&self) -> anyhow::Result<()> {
-        if let Some(oidc) = &self.oidc {
-            anyhow::ensure!(
-                oidc.name.is_none(),
-                "[oidc] takes no name; a provider with a name goes in [[oidc_providers]]"
-            );
-        }
-        for provider in &self.oidc_providers {
-            let issuer = &provider.issuer;
-            let Some(name) = provider.name.as_deref() else {
-                anyhow::bail!("the provider {issuer} in [[oidc_providers]] needs a name");
-            };
-            anyhow::ensure!(
-                is_provider_name(name),
-                "{}: a name has only lower-case letters, digits and `-`",
-                provider.section()
-            );
-            anyhow::ensure!(
-                name != OIDC,
-                "{}: that is what the provider of the [oidc] section is called",
-                provider.section()
-            );
-        }
-        let providers: Vec<_> = self.login_providers().collect();
-        for (n, provider) in providers.iter().enumerate() {
-            for other in &providers[..n] {
-                anyhow::ensure!(
-                    provider.name != other.name,
-                    "there are two {}",
-                    provider.section()
-                );
-                // A user belongs to an issuer: with two providers for one
-                // it could not be said which of them a user signs in at,
-                // nor which one's rules on who may join hold.
-                anyhow::ensure!(
-                    provider.issuer_id() != other.issuer_id(),
-                    "{} and {} have the same issuer",
-                    other.section(),
-                    provider.section()
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
-impl OidcConfig {
-    /// The section of the config file this is, for messages.
-    pub fn section(&self) -> String {
-        match &self.name {
-            None => "[oidc]".into(),
-            Some(name) => format!("[[oidc_providers]] {name:?}"),
-        }
+    /// The issuers of the login providers the file has, for telling
+    /// whether a plugin's provider claims their users. What else these
+    /// sections say is their plugin's to read.
+    pub(crate) fn login_issuers(&self) -> Vec<&str> {
+        let providers = self.written_login_providers();
+        let issuers = providers.filter_map(|(_, provider)| provider.get("issuer")?.as_str());
+        issuers.collect()
     }
 
-    /// The issuer, written the same however the file writes it.
-    fn issuer_id(&self) -> String {
-        let issuer = self.issuer.trim_end_matches('/');
-        match issuer.split_once("://") {
-            Some((scheme, rest)) => {
-                let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-                format!("{scheme}://{host}").to_ascii_lowercase() + "/" + path
-            }
-            None => issuer.to_owned(),
-        }
+    /// What the login providers the file has are called, for telling
+    /// whether a plugin's provider is called the same.
+    pub(crate) fn login_names(&self) -> Vec<&str> {
+        let providers = self.written_login_providers();
+        let names = providers.filter_map(|(unnamed, provider)| match unnamed {
+            true => Some(crate::login::OIDC),
+            false => provider.get("name")?.as_str(),
+        });
+        names.collect()
     }
-
-    /// What the provider is called in its callback address.
-    pub(crate) fn login_name(&self) -> &str {
-        self.name.as_deref().unwrap_or(OIDC)
-    }
-
-    /// The client secret, from the config or from its file.
-    pub fn read_client_secret(&self) -> anyhow::Result<String> {
-        match (&self.client_secret, &self.client_secret_path) {
-            (Some(secret), None) => Ok(secret.0.clone()),
-            (None, Some(path)) => {
-                let text = std::fs::read_to_string(path)
-                    .with_context(|| format!("reading OIDC client secret {}", path.display()))?;
-                let secret = text.trim();
-                anyhow::ensure!(!secret.is_empty(), "{} is empty", path.display());
-                Ok(secret.to_owned())
-            }
-            (Some(_), Some(_)) => {
-                anyhow::bail!(
-                    "set only one of client_secret and client_secret_path in {}",
-                    self.section()
-                )
-            }
-            (None, None) => {
-                anyhow::bail!(
-                    "set client_secret_path or client_secret in {}",
-                    self.section()
-                )
-            }
-        }
-    }
-}
-
-fn default_oidc_scope() -> Vec<String> {
-    ["openid", "profile", "email"].map(String::from).to_vec()
-}
-
-fn yes() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -1397,7 +1268,6 @@ impl Config {
         config
             .dns
             .validate(&config.server_url, !config.plugins.is_empty())?;
-        config.validate_login_providers()?;
         config.derp.validate(&config.server_url)?;
         config.auto_update.validate()?;
         config.web.validate()?;
@@ -1433,7 +1303,11 @@ impl Config {
     /// server's own that [`Self::own_key`] offers. Any other is refused
     /// by name, so that no plugin is handed a setting, or a secret,
     /// that was written for something else.
-    pub(crate) fn keys(&self, keys: &[&str]) -> Result<rustscale_plugin_api::Settings, String> {
+    pub(crate) fn keys(
+        &self,
+        reader: &str,
+        keys: &[&str],
+    ) -> Result<rustscale_plugin_api::Settings, String> {
         fn copy(from: &Table, key: &str, to: &mut Table) {
             let (first, rest) = match key.split_once('.') {
                 Some((first, rest)) => (first, Some(rest)),
@@ -1474,7 +1348,9 @@ impl Config {
             // so that the two cannot differ.
             match self.own_key(key) {
                 Some(value) => put(&mut settings, key, value),
-                None if self.is_for_plugins(key) => copy(&self.written.0, key, &mut settings),
+                None if self.is_for_plugins(reader, key) => {
+                    copy(&self.written.0, key, &mut settings)
+                }
                 None => return Err((*key).to_owned()),
             }
         }
@@ -1499,7 +1375,12 @@ impl Config {
 
     /// Whether `key` is in a section of the server's that takes keys for
     /// plugins, and is not one the server reads there itself.
-    fn is_for_plugins(&self, key: &str) -> bool {
+    fn is_for_plugins(&self, reader: &str, key: &str) -> bool {
+        // All of such a key or none: its plugin refuses what it does
+        // not know in it.
+        if let Some((_, plugin)) = KEYS_FOR_PLUGINS.iter().find(|(whole, _)| *whole == key) {
+            return *plugin == reader;
+        }
         self.sections_for_plugins().iter().any(|(section, _, own)| {
             let in_section = key
                 .strip_prefix(section)
@@ -1555,7 +1436,7 @@ mod tests {
     fn fetched(config: &Config) -> anyhow::Result<rustscale_derp_url::Fetched> {
         use rustscale_plugin_api::Plugin as _;
         crate::plugins::Extensions::build(config, &[])?;
-        let settings = config.keys(rustscale_derp_url::DerpUrl.reads());
+        let settings = config.keys("derp-url", rustscale_derp_url::DerpUrl.reads());
         let settings = settings.map_err(anyhow::Error::msg)?;
         Ok(rustscale_derp_url::DerpUrl::fetched(&settings)?)
     }
@@ -1604,7 +1485,7 @@ mod tests {
             cfg.node.ephemeral.inactivity_timeout,
             Duration::from_secs(30 * 60)
         );
-        assert_eq!(cfg.oidc, None);
+        assert!(cfg.login_issuers().is_empty());
         assert_eq!(cfg.operation_timeout, Duration::from_secs(10));
     }
 
@@ -1753,8 +1634,11 @@ mod tests {
         }
     }
 
+    /// The sections of the login providers are their plugin's: the
+    /// server keeps them for it, out of its own output, and reads only
+    /// who issues the users.
     #[test]
-    fn oidc_section_parses_with_defaults_and_hides_its_secret() {
+    fn the_sections_of_login_providers_are_kept_for_their_plugin() {
         let cfg = Config::from_toml(
             r#"
             server_url = "https://ts.example.com"
@@ -1762,150 +1646,29 @@ mod tests {
             issuer = "https://sso.example.com"
             client_id = "rustscale"
             client_secret = "hunter2-secret"
+            [[oidc_providers]]
+            name = "partners"
+            issuer = "https://p.example"
+            client_id = "c"
             "#,
         )
         .unwrap();
-        let oidc = cfg.oidc.clone().unwrap();
-        assert_eq!(oidc.scope, ["openid", "profile", "email"]);
-        assert!(oidc.require_verified_email && !oidc.use_expiry_from_token);
-        assert!(oidc.require_auth_time);
-        assert!(oidc.only_start_if_oidc_is_available);
-        assert!(oidc.allowed_domains.is_empty() && oidc.allowed_groups.is_empty());
-        assert_eq!(oidc.read_client_secret().unwrap(), "hunter2-secret");
         assert!(!format!("{cfg:?}").contains("hunter2"));
-
-        let full = Config::from_toml(
-            r#"
-            server_url = "https://ts.example.com"
-            [oidc]
-            issuer = "https://sso.example.com"
-            client_id = "rustscale"
-            client_secret_path = "/nonexistent/secret"
-            scope = ["openid", "email", "groups"]
-            allowed_domains = ["example.com"]
-            allowed_users = ["alice@example.com"]
-            allowed_groups = ["vpn"]
-            require_verified_email = false
-            require_auth_time = false
-            use_expiry_from_token = true
-            role_groups = { network-admin = ["netops"], owner = ["founders", "board"] }
-            [oidc.extra_params]
-            domain_hint = "example.com"
-            "#,
-        )
-        .unwrap()
-        .oidc
-        .unwrap();
-        assert_eq!(full.allowed_groups, ["vpn"]);
-        // Kept highest role first, whatever order the file has them in.
-        let roles: Vec<_> = full.role_groups.iter().collect();
         assert_eq!(
-            roles[0],
-            (
-                &rustscale_types::Role::Owner,
-                &vec!["founders".into(), "board".into()]
-            )
+            cfg.login_issuers(),
+            ["https://sso.example.com", "https://p.example"]
         );
-        assert_eq!(
-            roles[1],
-            (&rustscale_types::Role::NetworkAdmin, &vec!["netops".into()])
-        );
-        assert!(oidc.role_groups.is_empty());
-        let unknown = "server_url = \"http://x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\n\
-                       role_groups = { root = [\"wheel\"] }";
-        assert!(Config::from_toml(unknown).is_err());
-        assert_eq!(full.extra_params["domain_hint"], "example.com");
-        assert!(!full.require_verified_email && full.use_expiry_from_token);
-        assert!(!full.require_auth_time);
-        assert!(full.read_client_secret().is_err());
-
-        let typo = "server_url = \"http://x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\nalowed_users = []";
-        assert!(Config::from_toml(typo).is_err());
-    }
-
-    #[test]
-    fn login_providers_beside_oidc_have_names_and_issuers_of_their_own() {
-        let provider = |name: &str, issuer: &str| {
-            format!("[[oidc_providers]]\n{name}\nissuer = \"{issuer}\"\nclient_id = \"c\"\n")
-        };
-        let config = |sections: &[String]| {
-            Config::from_toml(&format!("server_url = \"http://x\"\n{}", sections.concat()))
-        };
-        let oidc = "[oidc]\nissuer = \"https://sso.example.com\"\nclient_id = \"c\"\n".to_owned();
-        let partners = provider(
-            "name = \"partners\"\ntitle = \"Partner Ltd\"",
-            "https://p.example",
-        );
-        let lab = provider("name = \"lab-2\"", "https://sso.example.com/realms/lab");
-
-        let all = config(&[oidc.clone(), partners.clone(), lab.clone()]).unwrap();
-        let sections: Vec<_> = all.login_providers().map(OidcConfig::section).collect();
-        assert_eq!(
-            sections,
-            [
-                "[oidc]",
-                "[[oidc_providers]] \"partners\"",
-                "[[oidc_providers]] \"lab-2\""
-            ]
-        );
-        assert_eq!(all.oidc_providers[0].title.as_deref(), Some("Partner Ltd"));
-        // They need no `[oidc]` beside them, and take no key it does not.
-        assert!(config(&[partners.clone(), lab]).is_ok());
-        assert!(config(&[partners.clone() + "alowed_users = []\n"]).is_err());
-
-        for (sections, why) in [
-            (vec![provider("", "https://p.example")], "needs a name"),
-            (
-                vec![provider("name = \"oidc\"", "https://p.example")],
-                "[oidc]",
-            ),
-            (
-                vec![provider("name = \"P Ltd\"", "https://p.example")],
-                "lower-case",
-            ),
-            (vec![oidc.clone() + "name = \"staff\"\n"], "takes no name"),
-            (
-                vec![
-                    partners.clone(),
-                    provider("name = \"partners\"", "https://q.example"),
-                ],
-                "two",
-            ),
-            (
-                vec![
-                    oidc,
-                    provider("name = \"again\"", "https://SSO.example.com/"),
-                ],
-                "same issuer",
-            ),
-        ] {
-            let error = config(&sections).unwrap_err();
-            assert!(format!("{error:#}").contains(why), "{why}: {error:#}");
-        }
-    }
-
-    #[test]
-    fn oidc_client_secret_comes_from_exactly_one_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("secret");
-        std::fs::write(&path, "from-file\n").unwrap();
-        let oidc = |extra: &str| {
-            Config::from_toml(&format!(
-                "server_url = \"http://x\"\n[oidc]\nissuer = \"i\"\nclient_id = \"c\"\n{extra}"
-            ))
-            .unwrap()
-            .oidc
-            .unwrap()
-        };
-        let from_file = oidc(&format!("client_secret_path = {path:?}"));
-        assert_eq!(from_file.read_client_secret().unwrap(), "from-file");
-        let both = oidc(&format!(
-            "client_secret = \"a\"\nclient_secret_path = {path:?}"
-        ));
-        assert!(both.read_client_secret().is_err());
-        assert!(oidc("").read_client_secret().is_err());
-        std::fs::write(&path, "\n").unwrap();
-        assert!(from_file.read_client_secret().is_err());
+        assert_eq!(cfg.login_names(), ["oidc", "partners"]);
+        let keys = cfg.keys("auth-oidc", &["oidc", "oidc_providers"]).unwrap();
+        let keys = keys.parse::<serde_json::Value>().unwrap();
+        assert_eq!(keys["oidc"]["client_secret"], "hunter2-secret");
+        assert_eq!(keys["oidc_providers"][0]["name"], "partners");
+        // No other plugin gets them, nor a part of them.
+        assert_eq!(cfg.keys("derp-url", &["oidc"]).unwrap_err(), "oidc");
+        let part = cfg.keys("auth-oidc", &["oidc.client_secret"]);
+        assert_eq!(part.unwrap_err(), "oidc.client_secret");
+        let none = Config::from_toml("server_url = \"http://x\"").unwrap();
+        assert!(none.login_issuers().is_empty());
     }
 
     #[test]
@@ -2592,8 +2355,10 @@ mod tests {
             assert_eq!(config.trusted_proxies.len(), 2);
             assert!(config.node.routes.ha.enabled().is_some());
             assert!(config.web.session_idle_timeout.is_some());
-            assert_eq!(config.login_providers().count(), 2);
-            assert!(!config.oidc.unwrap().extra_params.is_empty());
+            assert_eq!(config.login_issuers().len(), 2);
+            let login = config.keys("auth-oidc", &["oidc"]).unwrap();
+            let login = login.parse::<serde_json::Value>().unwrap();
+            assert!(login["oidc"]["extra_params"].is_object());
             assert!(config.derp.server.ipv6.is_some());
             assert!(config.derp.regions[0].nodes[0].ipv6.is_some());
         }

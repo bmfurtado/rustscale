@@ -313,7 +313,7 @@ tests = [
     "rustscale-auth-oidc::groups_give_roles_only_where_the_administrator_said_which",
     "rustscale-auth-oidc::a_failed_userinfo_request_refuses_only_logins_it_was_needed_for",
     "rustscale-core::a_login_sets_the_role_the_provider_gives_and_otherwise_keeps_it",
-    "rustscale-server::oidc_section_parses_with_defaults_and_hides_its_secret",
+    "rustscale-auth-oidc::the_oidc_section_has_its_defaults_and_hides_its_secret",
 ]
 
 [[feature]]
@@ -605,7 +605,7 @@ description = "Login plugins for any provider that answers through the browser, 
 status = "implemented"
 tests = [
     "rustscale-server::with_two_providers_people_choose_and_each_signs_in_its_own_users",
-    "rustscale-server::login_providers_beside_oidc_have_names_and_issuers_of_their_own",
+    "rustscale-auth-oidc::login_providers_beside_oidc_have_names_and_issuers_of_their_own",
     "rustscale-server::a_person_signs_in_through_a_provider_that_posts_its_answer",
     "rustscale-server::an_answer_posted_from_the_provider_is_posted_again_with_the_cookie",
     "rustscale-server::a_login_is_answered_once_in_time_by_its_browser_and_not_after_a_later_one",
@@ -1258,6 +1258,7 @@ status = "implemented"
 tests = [
     "rustscale-server::a_server_started_before_its_oidc_provider_logs_people_in_once_it_is_up",
     "rustscale-server::an_unreachable_oidc_provider_stops_startup_unless_told_otherwise",
+    "rustscale-auth-oidc::a_provider_that_does_not_answer_stops_the_start_unless_told_otherwise",
     "rustscale-server::a_login_through_a_provider_that_does_not_answer_says_so",
     "rustscale-auth-oidc::a_provider_that_was_down_at_first_is_used_once_it_answers",
 ]
@@ -1795,6 +1796,8 @@ tests = [
     "rustscale-server::a_plugin_can_write_the_dns_records_of_certificates",
     "rustscale-server::a_plugin_can_be_the_database",
     "rustscale-server::the_databases_of_rustscale_are_plugins_that_read_the_store_section",
+    "rustscale-auth-oidc::login_providers_beside_oidc_have_names_and_issuers_of_their_own",
+    "rustscale-server::the_sections_of_login_providers_are_kept_for_their_plugin",
     "rustscale-server::a_second_server_leaves_the_running_one_alone",
     "rustscale-store-sqlite::one_process_has_a_database_and_a_command_makes_none",
     "rustscale-server::plugins_that_cannot_be_told_apart_or_are_missing_stop_the_start",
