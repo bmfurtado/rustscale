@@ -8,7 +8,7 @@ use anyhow::Context;
 use rustscale_plugin_api::types::ProviderIdentity;
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, OpenStore,
-    Plugin, PluginResult, RegistrationRequest, StateCtx, async_trait,
+    Plugin, PluginResult, RegistrationRequest, Service, StateCtx, async_trait,
 };
 
 use crate::config::{Config, StoreConfig};
@@ -23,6 +23,9 @@ pub(crate) struct Extensions {
     pub dns: Option<Arc<dyn DnsProvider>>,
     /// There is one exactly when the configuration asks for a plugin's.
     pub store: Option<Arc<dyn OpenStore>>,
+    /// Each with the name of its plugin. Only a server that serves
+    /// starts them.
+    pub services: Vec<(String, Arc<dyn Service>)>,
 }
 
 impl Extensions {
@@ -87,6 +90,7 @@ impl Extensions {
                         }
                         all.store = Some(store);
                     }
+                    Extension::Service(service) => all.services.push((name.to_owned(), service)),
                     other => anyhow::bail!(
                         "[plugins.{name}] adds something this version of rustscale does not \
                          know: {other:?}"
@@ -599,6 +603,245 @@ mod tests {
             *memory.opened.lock().unwrap(),
             [StorePurpose::Serve, StorePurpose::Command]
         );
+    }
+
+    /// A service that notes what is done to it, and does at its start
+    /// what `at_start` says.
+    #[derive(Debug, Default)]
+    struct Noted {
+        log: std::sync::Mutex<Vec<&'static str>>,
+        at_start: AtStart,
+        host: std::sync::Mutex<Option<rustscale_plugin_api::Host>>,
+        /// How often the work it spawns has run.
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq)]
+    enum AtStart {
+        #[default]
+        Nothing,
+        Fail,
+        Hang,
+        /// Spawn work that fails, then panics, then panics before it
+        /// has made its future, then fails for good.
+        SpawnWorkThatFails,
+        /// Spawn work that ends without an error.
+        SpawnWorkThatEnds,
+        /// Never come back from `stop`.
+        HangAtStop,
+    }
+
+    impl Noted {
+        fn new(at_start: AtStart) -> Arc<Self> {
+            Arc::new(Self {
+                at_start,
+                ..Self::default()
+            })
+        }
+        fn log(&self) -> Vec<&'static str> {
+            self.log.lock().unwrap().clone()
+        }
+        fn runs(&self) -> usize {
+            self.runs.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn host(&self) -> rustscale_plugin_api::Host {
+            self.host.lock().unwrap().clone().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl Service for Noted {
+        async fn start(self: Arc<Self>, host: rustscale_plugin_api::Host) -> PluginResult<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.log.lock().unwrap().push("start");
+            *self.host.lock().unwrap() = Some(host.clone());
+            let service = self.clone();
+            match self.at_start {
+                AtStart::Nothing | AtStart::HangAtStop => {}
+                AtStart::Fail => {
+                    return Err(rustscale_plugin_api::PluginError::Invalid(
+                        "no such account".into(),
+                    ));
+                }
+                AtStart::Hang => std::future::pending().await,
+                AtStart::SpawnWorkThatFails => host.spawn("poll", move || {
+                    let run = service.runs.fetch_add(1, SeqCst);
+                    assert!(run != 2, "the third run panics before it has a future");
+                    async move {
+                        assert!(run != 1, "the second run panics");
+                        Err(rustscale_plugin_api::PluginError::Invalid(
+                            "the list is gone".into(),
+                        ))
+                    }
+                }),
+                AtStart::SpawnWorkThatEnds => host.spawn("once", move || {
+                    service.runs.fetch_add(1, SeqCst);
+                    async { Ok(()) }
+                }),
+            }
+            Ok(())
+        }
+
+        async fn stop(&self, ctx: &rustscale_plugin_api::Ctx) -> PluginResult<()> {
+            assert!(ctx.deadline().is_some());
+            self.log.lock().unwrap().push("stop");
+            if self.at_start == AtStart::HangAtStop {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    fn service(name: &'static str, service: &Arc<Noted>) -> Arc<dyn Plugin> {
+        fake(name, vec![Extension::Service(service.clone())])
+    }
+
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+    #[tokio::test]
+    async fn a_service_starts_with_a_server_that_serves_and_stops_with_it() {
+        let noted = Noted::new(AtStart::Nothing);
+        let plugins = [service("lease", &noted)];
+        let config = config("[plugins.lease]");
+
+        // Checking the configuration builds the plugin and starts
+        // nothing, and neither does building the server's state.
+        check_config(&config, &plugins).unwrap();
+        let state = start(&config, &plugins).await.unwrap();
+        assert_eq!(noted.log(), [""; 0]);
+
+        state.start_services().await.unwrap();
+        assert_eq!(noted.log(), ["start"]);
+        // Its word that something changed reaches whoever builds maps.
+        let mut changes = state.tailnet.subscribe();
+        changes.borrow_and_update();
+        let host = noted.host();
+        host.changed();
+        tokio::time::timeout(LIMIT, changes.changed())
+            .await
+            .expect("the change was not announced")
+            .unwrap();
+
+        let stopping = tokio::spawn(async move { host.stopping().await });
+        tokio::task::yield_now().await;
+        assert!(!stopping.is_finished());
+        state.stop_services(LIMIT).await;
+        assert_eq!(noted.log(), ["start", "stop"]);
+        tokio::time::timeout(LIMIT, stopping)
+            .await
+            .unwrap()
+            .unwrap();
+        // Once only, however often the server is told to stop.
+        state.stop_services(LIMIT).await;
+        assert_eq!(noted.log(), ["start", "stop"]);
+    }
+
+    #[tokio::test]
+    async fn a_plugin_without_a_section_has_no_service_started() {
+        let noted = Noted::new(AtStart::Nothing);
+        let state = start(&config(""), &[service("lease", &noted)])
+            .await
+            .unwrap();
+        state.start_services().await.unwrap();
+        state.stop_services(LIMIT).await;
+        assert_eq!(noted.log(), [""; 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_that_fails_or_hangs_at_its_start_stops_the_start() {
+        for (at_start, why) in [
+            (AtStart::Fail, "starting plugin bad: invalid"),
+            (AtStart::Hang, "plugin bad did not start within 30 seconds"),
+        ] {
+            let (first, bad, last) = (
+                Noted::new(AtStart::Nothing),
+                Noted::new(at_start),
+                Noted::new(AtStart::Nothing),
+            );
+            let plugins = [
+                service("first", &first),
+                service("bad", &bad),
+                service("last", &last),
+            ];
+            let config = config("[plugins.first]\n[plugins.bad]\n[plugins.last]");
+            let state = start(&config, &plugins).await.unwrap();
+            let error = state.start_services().await.unwrap_err();
+            let error = format!("{error:#}").to_lowercase();
+            assert!(error.contains(why), "{error}");
+            assert!(error.contains("no such account") || at_start == AtStart::Hang);
+            // What had started is told that the server does not run
+            // after all; what had not is left alone.
+            assert_eq!(first.log(), ["start", "stop"]);
+            assert_eq!(bad.log(), ["start", "stop"]);
+            assert_eq!(last.log(), [""; 0]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_fails_or_panics_is_started_again_after_a_growing_wait() {
+        use std::time::Duration;
+        let flaky = Noted::new(AtStart::SpawnWorkThatFails);
+        let done = Noted::new(AtStart::SpawnWorkThatEnds);
+        let plugins = [service("flaky", &flaky), service("done", &done)];
+        let state = start(&config("[plugins.flaky]\n[plugins.done]"), &plugins)
+            .await
+            .unwrap();
+        state.start_services().await.unwrap();
+
+        // Runs at the start, then after 1, 2 and 4 seconds more.
+        let mut runs = Vec::new();
+        for _ in 0..9 {
+            tokio::time::sleep(Duration::from_millis(999)).await;
+            runs.push(flaky.runs());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(runs, [1, 2, 2, 3, 3, 3, 3, 4, 4]);
+        // Work that ended without an error is not run again.
+        assert_eq!(done.runs(), 1);
+        let scrape = crate::metrics::scrape(&state).await;
+        let failures = |plugin: &str, work: &str| {
+            let series = format!(
+                "rustscale_plugin_work_failures_total{{plugin=\"{plugin}\",work=\"{work}\"}}"
+            );
+            crate::metrics::sample(&scrape, &series)
+        };
+        assert_eq!(failures("flaky", "poll"), Some(4.0), "{scrape}");
+        assert_eq!(failures("done", "once"), None, "{scrape}");
+
+        // The wait stops growing at five minutes.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let before = flaky.runs();
+        tokio::time::sleep(Duration::from_secs(301)).await;
+        assert_eq!(flaky.runs(), before + 1);
+
+        // A server that has stopped runs none of it again, and takes
+        // no new work.
+        state.stop_services(LIMIT).await;
+        let before = flaky.runs();
+        let late = Noted::new(AtStart::Nothing);
+        let ran = late.clone();
+        flaky.host().spawn("late", move || {
+            ran.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(()) }
+        });
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!((flaky.runs(), late.runs()), (before, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_that_hangs_at_its_stop_does_not_hold_the_server() {
+        let hangs = Noted::new(AtStart::HangAtStop);
+        let fine = Noted::new(AtStart::Nothing);
+        let plugins = [service("hangs", &hangs), service("fine", &fine)];
+        let state = start(&config("[plugins.hangs]\n[plugins.fine]"), &plugins)
+            .await
+            .unwrap();
+        state.start_services().await.unwrap();
+        let began = tokio::time::Instant::now();
+        state.stop_services(LIMIT).await;
+        assert_eq!(began.elapsed(), LIMIT);
+        // The other one was not kept waiting for its turn.
+        assert_eq!(fine.log(), ["start", "stop"]);
     }
 
     #[tokio::test]

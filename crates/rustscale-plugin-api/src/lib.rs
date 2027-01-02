@@ -27,6 +27,7 @@ mod dns;
 mod error;
 mod plugin;
 mod policy;
+mod service;
 mod store;
 
 #[cfg(feature = "testing")]
@@ -49,6 +50,7 @@ pub use plugin::{Extension, OpenStore, Plugin, Settings, StorePurpose};
 pub use policy::{
     AllowAll, PolicyEngine, RouterRoutes, TagGiver, TailnetPolicy, TailnetView, tags_not_permitted,
 };
+pub use service::{Host, HostOps, Service, Work};
 pub use store::{
     LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, SshCheckProof, Store,
     StoreOps, Transaction, WebSession, WebSessionId,

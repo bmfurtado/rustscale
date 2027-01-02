@@ -6,6 +6,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
+use rustscale_plugin_api::testing::service::TestHost;
 use rustscale_plugin_api::{DerpSource, RequestId};
 
 use super::*;
@@ -51,6 +52,8 @@ async fn serve(body: String) -> (String, Served) {
                 served.answer.lock().unwrap().clone()
             }),
         )
+        // Takes the request and never answers.
+        .route("/hang", get(std::future::pending::<()>))
         .route(
             "/moved",
             get(|| async { (StatusCode::FOUND, [("location", "/map")]) }),
@@ -198,16 +201,13 @@ async fn redirects_are_not_followed() {
 async fn the_refresh_task_reports_changes_and_retries_unread_urls_sooner() {
     let (url, served) = serve(map_json(1, "nyc")).await;
     served.set(StatusCode::SERVICE_UNAVAILABLE, "");
-    let source = Arc::new(UrlDerpSource::new(&[url]).unwrap());
-    source.refresh().await;
-    assert_eq!(served.requests(), 1);
-
-    let changes = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&changes);
     let hour = Duration::from_secs(3600);
-    let task = source.spawn_refresh(hour, move || {
-        counter.fetch_add(1, Ordering::SeqCst);
-    });
+    let source = Arc::new(UrlDerpSource::new(&[url]).unwrap().refresh_every(hour));
+    // A URL that cannot be read does not keep the server from starting.
+    let server = TestHost::new();
+    source.clone().start(server.host()).await.unwrap();
+    assert_eq!(served.requests(), 1);
+    assert_eq!(server.spawned(), ["refresh"]);
     // Let the task run up to its sleep, then move the clock by `time`
     // and let the fetch that follows finish. The clock only advances by
     // itself while every task is idle, which a fetch in flight is not.
@@ -221,12 +221,12 @@ async fn the_refresh_task_reports_changes_and_retries_unread_urls_sooner() {
     // Not read yet: asked again after the retry interval, not after an hour.
     pass(RETRY_INTERVAL).await;
     assert_eq!(served.requests(), 2);
-    assert_eq!(changes.load(Ordering::SeqCst), 0);
+    assert_eq!(server.changes(), 0);
 
     served.set(StatusCode::OK, map_json(1, "nyc"));
     pass(RETRY_INTERVAL).await;
     assert_eq!(served.requests(), 3);
-    assert_eq!(changes.load(Ordering::SeqCst), 1);
+    assert_eq!(server.changes(), 1);
     assert_eq!(codes(&source).await, [region(1, "nyc")]);
 
     // Read once: from now on only every interval.
@@ -235,13 +235,12 @@ async fn the_refresh_task_reports_changes_and_retries_unread_urls_sooner() {
     served.set(StatusCode::OK, map_json(2, "sfo"));
     pass(hour).await;
     assert_eq!(served.requests(), 4);
-    assert_eq!(changes.load(Ordering::SeqCst), 2);
+    assert_eq!(server.changes(), 2);
 
     // An unchanged map is not reported.
     pass(hour).await;
     assert_eq!(served.requests(), 5);
-    assert_eq!(changes.load(Ordering::SeqCst), 2);
-    task.abort();
+    assert_eq!(server.changes(), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -249,12 +248,16 @@ async fn an_unread_url_is_retried_without_asking_the_others_more_often() {
     let (good, good_served) = serve(map_json(1, "nyc")).await;
     let (down, down_served) = serve(String::new()).await;
     down_served.set(StatusCode::SERVICE_UNAVAILABLE, "");
-    let source = Arc::new(UrlDerpSource::new(&[good, down]).unwrap());
-    source.refresh().await;
+    let hour = Duration::from_secs(3600);
+    let source = Arc::new(
+        UrlDerpSource::new(&[good, down])
+            .unwrap()
+            .refresh_every(hour),
+    );
+    let server = TestHost::new();
+    source.clone().start(server.host()).await.unwrap();
     assert_eq!((good_served.requests(), down_served.requests()), (1, 1));
 
-    let hour = Duration::from_secs(3600);
-    let task = source.spawn_refresh(hour, || {});
     let pass = async |time: Duration| {
         tokio::time::sleep(time).await;
         for _ in 0..200 {
@@ -280,7 +283,6 @@ async fn an_unread_url_is_retried_without_asking_the_others_more_often() {
     let asked = down_served.requests();
     pass(RETRY_INTERVAL * 10).await;
     assert_eq!(down_served.requests(), asked);
-    task.abort();
 }
 
 #[test]
@@ -338,4 +340,21 @@ fn only_https_urls_and_http_on_this_machine_are_accepted() {
 fn logs_name_a_url_without_its_query() {
     let url = Url::parse("https://example.com/map?token=abc#x").unwrap();
     assert_eq!(label(&url), "https://example.com/map");
+}
+
+#[tokio::test(start_paused = true)]
+async fn urls_that_do_not_answer_do_not_keep_a_server_from_starting() {
+    let (good, _) = serve(map_json(1, "nyc")).await;
+    let hangs = good.replace("/map", "/hang");
+    // More of them than fit, one after the other, in the half minute a
+    // server gives a service to start.
+    let urls = [&hangs, &hangs, &hangs, &good, &hangs];
+    let source = Arc::new(UrlDerpSource::new(&urls).unwrap());
+    let server = TestHost::new();
+    let began = tokio::time::Instant::now();
+    source.clone().start(server.host()).await.unwrap();
+    let took = began.elapsed();
+    assert!(took < FETCH_TIMEOUT + Duration::from_secs(1), "{took:?}");
+    assert_eq!(codes(&source).await, [region(1, "nyc")]);
+    assert_eq!(server.spawned(), ["refresh"]);
 }

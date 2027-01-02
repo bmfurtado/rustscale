@@ -1,5 +1,5 @@
 //! An example plugin: relays read from a file, which can be changed while
-//! the server runs.
+//! the server runs. Connected devices get the new relays within seconds.
 //!
 //! ```toml
 //! [plugins.relay-file]
@@ -16,12 +16,21 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use rustscale_plugin_api::types::DerpMap;
 use rustscale_plugin_api::{
-    Ctx, DerpSource, Extension, Plugin, PluginError, PluginResult, Settings, async_trait,
+    Ctx, DerpSource, Extension, Host, Plugin, PluginError, PluginResult, Service, Settings,
+    async_trait,
 };
 use serde::Deserialize;
+
+/// How often the file is read again.
+const READ_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(2)
+};
 
 /// The plugin, as the configuration file knows it.
 #[derive(Debug)]
@@ -48,18 +57,23 @@ impl Plugin for RelayFile {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| PluginError::Invalid(format!("{}: {e}", path.display())))?;
         let map = parse(&path, &text).map_err(PluginError::Invalid)?;
-        let source = FileRelays {
+        let relays = Arc::new(FileRelays {
             path,
             last: Mutex::new(Last {
                 read: Ok(text),
                 map,
             }),
-        };
-        Ok(vec![Extension::Relays(Arc::new(source))])
+        });
+        // The same object twice: as the relays the server asks for, and
+        // as the service that keeps them up to date while it runs.
+        Ok(vec![
+            Extension::Relays(relays.clone()),
+            Extension::Service(relays),
+        ])
     }
 }
 
-/// The relays of a file, read anew each time the server asks for them.
+/// The relays of a file, as they were when it was last read.
 #[derive(Debug)]
 struct FileRelays {
     path: PathBuf,
@@ -82,23 +96,59 @@ impl DerpSource for FileRelays {
     }
 
     async fn derp_map(&self, _ctx: &Ctx) -> PluginResult<DerpMap> {
-        // Asked for with every update of the devices' network maps, so it
-        // must not block, and parses only what has changed.
+        // Asked for with every update of the devices' network maps, so
+        // it answers from memory and leaves the reading to the service.
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(last.map.clone())
+    }
+}
+
+#[async_trait]
+impl Service for FileRelays {
+    async fn start(self: Arc<Self>, host: Host) -> PluginResult<()> {
+        // `build` has read the file once, so there is nothing to wait
+        // for here: the server starts with those relays.
+        let server = host.clone();
+        host.spawn("read-file", move || {
+            let (relays, server) = (self.clone(), server.clone());
+            async move {
+                loop {
+                    tokio::time::sleep(READ_EVERY).await;
+                    if relays.read_again().await {
+                        // Connected devices get the new relays now, and
+                        // not with whatever next changes their map.
+                        server.changed();
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+impl FileRelays {
+    /// Read the file, and say whether the relays are no longer what
+    /// they were. A file that is missing or cannot be used leaves them
+    /// as they are: taking every relay away would cut devices off.
+    async fn read_again(&self) -> bool {
         let now = tokio::fs::read_to_string(&self.path).await;
         let now = now.map_err(|e| format!("{}: {e}", self.path.display()));
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if now == last.read {
-            return Ok(last.map.clone());
+            return false;
         }
         last.read = now.clone();
-        let changed = now.and_then(|text| parse(&self.path, &text));
-        // Returned, the error would keep every device from getting its
-        // network map.
-        match changed {
-            Ok(map) => last.map = map,
-            Err(error) => tracing::warn!("keeping the relays read before: {error}"),
+        match now.and_then(|text| parse(&self.path, &text)) {
+            Ok(map) if map != last.map => {
+                last.map = map;
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!("keeping the relays read before: {error}");
+                false
+            }
         }
-        Ok(last.map.clone())
     }
 }
 
@@ -111,20 +161,24 @@ fn parse(path: &Path, text: &str) -> Result<DerpMap, String> {
 #[cfg(test)]
 mod tests {
     use rustscale_plugin_api::RequestId;
+    use rustscale_plugin_api::testing::service::TestHost;
 
     use super::*;
 
     const RELAY: &str = r#"{"regions": [{"id": 900, "code": "home", "name": "Home relay",
         "nodes": [{"name": "900a", "host_name": "derp.example.com", "derp_port": 443}]}]}"#;
 
-    /// The source the plugin makes for a file with `text`.
-    fn source(dir: &Path, text: &str) -> PluginResult<Arc<dyn DerpSource>> {
+    /// What the plugin makes for a file with `text`: its relays, and the
+    /// service that follows the file.
+    fn built(dir: &Path, text: &str) -> PluginResult<(Arc<dyn DerpSource>, Arc<dyn Service>)> {
         let path = dir.join("relays.json");
         std::fs::write(&path, text).unwrap();
         let settings = serde_json::from_value(serde_json::json!({ "path": path })).unwrap();
-        let mut made = RelayFile.build(&settings)?;
-        match made.pop() {
-            Some(Extension::Relays(source)) => Ok(source),
+        let mut made = RelayFile.build(&settings)?.into_iter();
+        match (made.next(), made.next(), made.next()) {
+            (Some(Extension::Relays(source)), Some(Extension::Service(service)), None) => {
+                Ok((source, service))
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -132,30 +186,47 @@ mod tests {
     // What rustscale expects of every source of relays.
     rustscale_plugin_api::derp_source_tests!({
         let dir = tempfile::tempdir().unwrap();
-        source(dir.path(), RELAY).unwrap()
+        built(dir.path(), RELAY).unwrap().0
     });
 
     #[tokio::test]
-    async fn a_changed_file_is_read_and_a_broken_or_missing_one_is_not_used() {
+    async fn a_changed_file_is_announced_and_a_broken_or_missing_one_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
-        let source = source(dir.path(), RELAY).unwrap();
+        let (source, service) = built(dir.path(), RELAY).unwrap();
         let ctx = Ctx::start(RequestId(0));
         let path = dir.path().join("relays.json");
+        let id = async || source.derp_map(&ctx).await.unwrap().regions[0].id;
+        let a_few_readings = || tokio::time::sleep(READ_EVERY * 5);
 
+        // Nothing is read again before the server starts the service.
         std::fs::write(&path, RELAY.replace("900", "901")).unwrap();
-        assert_eq!(source.derp_map(&ctx).await.unwrap().regions[0].id, 901);
+        a_few_readings().await;
+        assert_eq!(id().await, 900);
+        let server = TestHost::new();
+        service.start(server.host()).await.unwrap();
+        assert_eq!(server.spawned(), ["read-file"]);
+        server.more_changes_than(0).await;
+        assert_eq!(id().await, 901);
+
+        // The relays stay, and the server is told of no change.
         std::fs::write(&path, "{").unwrap();
-        assert_eq!(source.derp_map(&ctx).await.unwrap().regions[0].id, 901);
+        a_few_readings().await;
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(source.derp_map(&ctx).await.unwrap().regions[0].id, 901);
+        a_few_readings().await;
+        // The same relays written another way are no change either.
+        std::fs::write(&path, RELAY.replace("900", "901").replace('\n', "")).unwrap();
+        a_few_readings().await;
+        assert_eq!((id().await, server.changes()), (901, 1));
+
         std::fs::write(&path, RELAY).unwrap();
-        assert_eq!(source.derp_map(&ctx).await.unwrap().regions[0].id, 900);
+        server.more_changes_than(1).await;
+        assert_eq!((id().await, server.changes()), (900, 2));
     }
 
     #[test]
     fn a_broken_file_stops_the_start() {
         let dir = tempfile::tempdir().unwrap();
-        let error = source(dir.path(), "{").unwrap_err();
+        let error = built(dir.path(), "{").map(drop).unwrap_err();
         assert!(error.to_string().contains("relays.json"), "{error}");
     }
 }

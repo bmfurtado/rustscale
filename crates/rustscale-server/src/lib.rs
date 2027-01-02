@@ -25,6 +25,7 @@ pub mod metrics;
 pub mod offline;
 mod places;
 mod plugins;
+mod services;
 pub mod tailcfg;
 pub mod tcp;
 mod web;
@@ -88,6 +89,8 @@ pub struct AppState {
     /// The relay this server runs itself, if any.
     #[cfg(feature = "derp-server")]
     relay: Option<Arc<rustscale_derp_server::Relay>>,
+    /// What plugins have started and stopped with the server.
+    services: services::Services,
 }
 
 impl AppState {
@@ -121,7 +124,35 @@ impl AppState {
             relay_handshakes: derp::limit_handshakes(),
             #[cfg(feature = "derp-server")]
             relay: None,
+            services: services::Services::default(),
         }
+    }
+
+    /// Start what is started with a server: the services of plugins,
+    /// and the reading of the relays at `derp.urls`. Until then a state
+    /// from [`build`](Self::build) answers requests without them. The
+    /// first service that fails to start is the error, and what had
+    /// started by then is stopped again.
+    pub async fn start_services(&self) -> anyhow::Result<()> {
+        let started = self.start_services_only().await;
+        if started.is_err() {
+            self.stop_services(app::CLEANUP).await;
+        }
+        started
+    }
+
+    /// [`start_services`](Self::start_services) for a caller that may
+    /// give up waiting for it: nothing is stopped when a start fails, so
+    /// the caller calls [`stop_services`](Self::stop_services) then, and
+    /// when it has given up.
+    pub(crate) async fn start_services_only(&self) -> anyhow::Result<()> {
+        self.services.start(&self.tailnet, &self.metrics).await
+    }
+
+    /// Stop what [`start_services`](Self::start_services) started,
+    /// waiting no longer than `limit` for it.
+    pub async fn stop_services(&self, limit: Duration) {
+        self.services.stop(&self.tailnet, limit).await;
     }
 
     /// Serve `relay` on `/derp`; see [`derp::start`].
@@ -146,15 +177,18 @@ impl AppState {
 
     /// The state of a server run from `config`: [`build_tailnet`], with
     /// the store's calls timed in the state's metrics. `plugins` are the
-    /// ones of this build that `config` may have sections for.
+    /// ones of this build that `config` may have sections for. Their
+    /// services are not started yet: see
+    /// [`start_services`](Self::start_services).
     pub async fn build(
         config: &Config,
         control_key: Arc<ControlKey>,
         plugins: &[Arc<dyn Plugin>],
     ) -> anyhow::Result<Self> {
         let metrics = Arc::new(Metrics::new());
-        let tailnet = tailnet_from(config, plugins, Some(&metrics)).await?;
+        let (tailnet, services) = tailnet_from(config, plugins, Some(&metrics)).await?;
         let mut state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
+        state.services = services;
         state.api_enabled = config.api.enabled;
         state.default_policy = config.policy.default;
         Ok(state
@@ -242,9 +276,11 @@ fn is_there(path: &std::path::Path) -> anyhow::Result<bool> {
 /// Build the tailnet from config by instantiating the selected plugins,
 /// and put the stored policy in force. With OIDC configured this contacts
 /// the provider, and fails if it cannot be reached. Takes no plugins but
-/// rustscale's own; see [`AppState::build`].
+/// rustscale's own, and starts nothing that runs beside the server, so
+/// the relays at `derp.urls` are not read; see [`AppState::build`].
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
-    tailnet_from(config, &[], None).await
+    let (tailnet, _not_started) = tailnet_from(config, &[], None).await?;
+    Ok(tailnet)
 }
 
 /// Open the database of `config`, or `from_plugin` if that is the one it
@@ -313,7 +349,7 @@ async fn tailnet_from(
     config: &Config,
     plugins: &[Arc<dyn Plugin>],
     metrics: Option<&Arc<Metrics>>,
-) -> anyhow::Result<Tailnet> {
+) -> anyhow::Result<(Tailnet, services::Services)> {
     // First, so that a mistake in their settings is found before the
     // database is touched.
     let extensions = Extensions::build(config, plugins)?;
@@ -326,6 +362,8 @@ async fn tailnet_from(
         None => store,
     };
     let mut plugins = Plugins::with_store(store.clone());
+    // rustscale's own before those of plugins.
+    let mut services: Vec<(String, Arc<dyn rustscale_plugin_api::Service>)> = Vec::new();
     for oidc in config.login_providers() {
         // Settings that can never work stop startup whatever the option
         // says. A provider that cannot be reached, or does not answer as
@@ -366,20 +404,13 @@ async fn tailnet_from(
     // Fetched maps first, so a region written in the config replaces a
     // fetched one with the same id.
     #[cfg(feature = "derp-url")]
-    let fetched = match config.derp.urls.is_empty() {
-        true => None,
-        false => {
-            let source = Arc::new(rustscale_derp_url::UrlDerpSource::new(&config.derp.urls)?);
-            // The server starts whether or not the maps can be read: they
-            // are someone else's service, and nodes that are already
-            // connected should not wait for it.
-            let read = source.refresh().await;
-            let regions = source.current().regions.len();
-            tracing::info!(regions, failed_urls = read.failed, "fetched DERP maps");
-            plugins.derp.push(source.clone());
-            Some(source)
-        }
-    };
+    if !config.derp.urls.is_empty() {
+        let source = rustscale_derp_url::UrlDerpSource::new(&config.derp.urls)?
+            .refresh_every(config.derp.refresh_interval);
+        let source = Arc::new(source);
+        plugins.derp.push(source.clone());
+        services.push(("derp-url".to_owned(), source));
+    }
     plugins.derp.extend(extensions.relays);
     // The server's own relay is announced with the relays written in the
     // config; the two never share an id.
@@ -439,15 +470,8 @@ async fn tailnet_from(
         tracing::info!(?interval, ?timeout, "probing routers that share a subnet");
         probe_routers(tailnet.clone(), &config.server_url, interval, timeout);
     }
-    #[cfg(feature = "derp-url")]
-    if let Some(source) = fetched {
-        let tailnet = tailnet.clone();
-        // Open map streams send the new relays to their clients.
-        source.spawn_refresh(config.derp.refresh_interval, move || {
-            tailnet.notify_changed();
-        });
-    }
-    Ok(tailnet)
+    services.extend(extensions.services);
+    Ok((tailnet, services::Services::new(services)))
 }
 
 type DnsPlugins = (
