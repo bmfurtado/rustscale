@@ -14,6 +14,7 @@ mod contract;
 mod devices;
 mod dns;
 mod keys;
+pub(crate) mod logs;
 mod policy;
 mod settings;
 #[cfg(test)]
@@ -81,6 +82,11 @@ fn endpoints() -> Vec<Endpoint> {
             Method::DELETE,
             "/api/v2/tailnet/{tailnet}/keys/{id}",
             keys::delete,
+        ),
+        endpoint(
+            Method::GET,
+            "/api/v2/tailnet/{tailnet}/logging/configuration",
+            logs::configuration,
         ),
         endpoint(Method::GET, "/api/v2/tailnet/{tailnet}/users", users::list),
         endpoint(Method::GET, "/api/v2/users/{id}", users::get),
@@ -227,6 +233,12 @@ impl ApiError {
 
     fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    /// The status and the message, for the server's own socket, which
+    /// words its refusals its own way.
+    pub(crate) fn into_parts(self) -> (StatusCode, String) {
+        (self.status, self.message)
     }
 
     pub(crate) fn not_found(what: &str) -> Self {

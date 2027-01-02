@@ -113,8 +113,10 @@ impl Tailnet {
             return Ok(false);
         };
         let zone = name.to_owned();
+        let entry = audit!(by, "zone.create", Target::Zone(&zone), "DNS zone created");
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "zone.create", Target::Zone(&zone), "DNS zone created");
+            entry.log();
             true
         })
         .await
@@ -188,8 +190,10 @@ impl Tailnet {
             return Ok(false);
         };
         let zone = name.to_owned();
+        let entry = audit!(by, "zone.delete", Target::Zone(&zone), "DNS zone deleted");
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "zone.delete", Target::Zone(&zone), "DNS zone deleted");
+            entry.log();
             true
         })
         .await
@@ -246,8 +250,10 @@ impl Tailnet {
         let Some(tx) = tx else {
             return Ok(Some(node));
         };
+        let entry = audit!(by, "node.zone.set", Target::Node(id), name = %node.short_name(), zone = ?node.zone, "node moved to another DNS zone");
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "node.zone.set", Target::Node(id), name = %node.short_name(), zone = ?node.zone, "node moved to another DNS zone");
+            entry.log();
             Some(node)
         })
         .await

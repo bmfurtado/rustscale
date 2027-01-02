@@ -37,8 +37,9 @@ use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, PluginError, PluginResult,
-    SshCheckProof, Store, StoreOps, Transaction, WebSession, WebSessionId, async_trait,
+    AuditRecord, LocalProfile, NewAuditRecord, NewAuthKey, NewNode, NewOAuthClient, NewWebSession,
+    PluginError, PluginResult, SshCheckProof, Store, StoreOps, Transaction, WebSession,
+    WebSessionId, async_trait,
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient,
@@ -1125,6 +1126,39 @@ impl<A: Access> StoreOps for Sqlite<A> {
             )
             .map(|deleted| deleted as u64)
             .map_err(backend)
+        })
+        .await
+    }
+
+    async fn add_audit_record(&self, record: NewAuditRecord) -> PluginResult<AuditRecord> {
+        self.with(move |conn| {
+            let columns = rows::audit_record_columns(&record)?;
+            let id = rows::insert(conn, "audit_records", columns).map_err(backend)?;
+            Ok(record.into_record(id))
+        })
+        .await
+    }
+
+    async fn audit_records(
+        &self,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> PluginResult<Vec<AuditRecord>> {
+        self.read(move |conn| {
+            rows::audit_records(
+                conn,
+                "WHERE at >= ?1 AND at <= ?2 ORDER BY at, id",
+                [to_nanos(from)?, to_nanos(to)?],
+            )
+        })
+        .await
+    }
+
+    async fn delete_audit_records_before(&self, at: SystemTime) -> PluginResult<u64> {
+        self.with(move |conn| {
+            conn.execute("DELETE FROM audit_records WHERE at < ?1", [to_nanos(at)?])
+                .map(|deleted| deleted as u64)
+                .map_err(backend)
         })
         .await
     }

@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, PluginError, PluginResult,
-    SshCheckProof, Store, StoreOps, Transaction, WebSession, WebSessionId, async_trait,
+    AuditRecord, LocalProfile, NewAuditRecord, NewAuthKey, NewNode, NewOAuthClient, NewWebSession,
+    PluginError, PluginResult, SshCheckProof, Store, StoreOps, Transaction, WebSession,
+    WebSessionId, async_trait,
 };
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient,
@@ -40,6 +41,8 @@ struct State {
     ssh_check_proofs: BTreeMap<(NodeId, NodeId), SshCheckProof>,
     next_web_session: u64,
     web_sessions: BTreeMap<WebSessionId, WebSession>,
+    next_audit_record: u64,
+    audit_records: Vec<AuditRecord>,
     policy: Option<String>,
     policy_version: u64,
     settings: TailnetSettings,
@@ -588,6 +591,35 @@ impl<A: Access> StoreOps for Memory<A> {
         let before = s.ssh_check_proofs.len();
         s.ssh_check_proofs.retain(|_, proof| proof.at >= at);
         Ok((before - s.ssh_check_proofs.len()) as u64)
+    }
+
+    async fn add_audit_record(&self, record: NewAuditRecord) -> PluginResult<AuditRecord> {
+        let mut s = self.lock().await;
+        s.next_audit_record += 1;
+        let record = record.into_record(s.next_audit_record);
+        s.audit_records.push(record.clone());
+        Ok(record)
+    }
+
+    async fn audit_records(
+        &self,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> PluginResult<Vec<AuditRecord>> {
+        let s = self.read();
+        let mut within: Vec<AuditRecord> = (s.audit_records.iter())
+            .filter(|record| from <= record.at && record.at <= to)
+            .cloned()
+            .collect();
+        within.sort_by_key(|record| (record.at, record.id));
+        Ok(within)
+    }
+
+    async fn delete_audit_records_before(&self, at: SystemTime) -> PluginResult<u64> {
+        let mut s = self.lock().await;
+        let before = s.audit_records.len();
+        s.audit_records.retain(|record| record.at >= at);
+        Ok((before - s.audit_records.len()) as u64)
     }
 
     async fn create_web_session(&self, new: NewWebSession) -> PluginResult<WebSession> {

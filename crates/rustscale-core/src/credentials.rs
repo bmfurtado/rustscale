@@ -170,17 +170,19 @@ impl Tailnet {
             Ok((tx, key))
         })
         .await?;
+        let entry = audit!(
+            by,
+            "auth-key.create",
+            Target::AuthKey(key.id),
+            created_by = ?key.created_by,
+            user = ?key.user,
+            tags = ?key.tags,
+            zone = ?key.zone,
+            "pre-auth key created"
+        );
+        entry.store(&*tx).await?;
         self.save_unseen(tx, async move {
-            audit!(
-                by,
-                "auth-key.create",
-                Target::AuthKey(key.id),
-                created_by = ?key.created_by,
-                user = ?key.user,
-                tags = ?key.tags,
-                zone = ?key.zone,
-                "pre-auth key created"
-            );
+            entry.log();
             key
         })
         .await
@@ -208,13 +210,15 @@ impl Tailnet {
             return Ok(false);
         };
         if let Some(tx) = expired {
+            let entry = audit!(
+                by,
+                "auth-key.expire",
+                Target::AuthKey(id),
+                "pre-auth key expired"
+            );
+            entry.store(&*tx).await?;
             self.save_unseen(tx, async move {
-                audit!(
-                    by,
-                    "auth-key.expire",
-                    Target::AuthKey(id),
-                    "pre-auth key expired"
-                );
+                entry.log();
             })
             .await?;
         }
@@ -235,13 +239,15 @@ impl Tailnet {
         let Some(tx) = revoked else {
             return Ok(false);
         };
+        let entry = audit!(
+            by,
+            "auth-key.revoke",
+            Target::AuthKey(id),
+            "pre-auth key revoked"
+        );
+        entry.store(&*tx).await?;
         self.save_unseen(tx, async move {
-            audit!(
-                by,
-                "auth-key.revoke",
-                Target::AuthKey(id),
-                "pre-auth key revoked"
-            );
+            entry.log();
             true
         })
         .await
@@ -259,13 +265,15 @@ impl Tailnet {
         let Some(tx) = deleted else {
             return Ok(false);
         };
+        let entry = audit!(
+            by,
+            "auth-key.delete",
+            Target::AuthKey(id),
+            "pre-auth key deleted"
+        );
+        entry.store(&*tx).await?;
         self.save_unseen(tx, async move {
-            audit!(
-                by,
-                "auth-key.delete",
-                Target::AuthKey(id),
-                "pre-auth key deleted"
-            );
+            entry.log();
             true
         })
         .await
@@ -286,16 +294,18 @@ impl Tailnet {
             Ok((tx, client))
         })
         .await?;
+        let entry = audit!(
+            by,
+            "oauth-client.create",
+            Target::OAuthClient(client.id),
+            client = %client.client_id,
+            scopes = ?client.scopes,
+            tags = ?client.tags,
+            "OAuth client created"
+        );
+        entry.store(&*tx).await?;
         self.save_unseen(tx, async move {
-            audit!(
-                by,
-                "oauth-client.create",
-                Target::OAuthClient(client.id),
-                client = %client.client_id,
-                scopes = ?client.scopes,
-                tags = ?client.tags,
-                "OAuth client created"
-            );
+            entry.log();
             client
         })
         .await
@@ -314,13 +324,15 @@ impl Tailnet {
         let Some(tx) = deleted else {
             return Ok(false);
         };
+        let entry = audit!(
+            by,
+            "oauth-client.delete",
+            Target::OAuthClient(id),
+            "OAuth client deleted with its tokens and keys"
+        );
+        entry.store(&*tx).await?;
         self.save_unseen(tx, async move {
-            audit!(
-                by,
-                "oauth-client.delete",
-                Target::OAuthClient(id),
-                "OAuth client deleted with its tokens and keys"
-            );
+            entry.log();
             true
         })
         .await
@@ -375,14 +387,16 @@ impl Tailnet {
             Ok(tx)
         })
         .await?;
+        let entry = audit!(
+            by,
+            "api-token.create",
+            Target::Token(&prefix),
+            user = id.0,
+            "personal access token created"
+        );
+        entry.store(&*tx).await?;
         self.save_unseen(tx, async move {
-            audit!(
-                by,
-                "api-token.create",
-                Target::Token(&prefix),
-                user = id.0,
-                "personal access token created"
-            );
+            entry.log();
         })
         .await
     }
@@ -400,13 +414,15 @@ impl Tailnet {
             return Ok(false);
         };
         let prefix = prefix.to_owned();
+        let entry = audit!(
+            by,
+            "api-token.delete",
+            Target::Token(&prefix),
+            "personal access token revoked"
+        );
+        entry.store(&*tx).await?;
         self.save_unseen(tx, async move {
-            audit!(
-                by,
-                "api-token.delete",
-                Target::Token(&prefix),
-                "personal access token revoked"
-            );
+            entry.log();
             true
         })
         .await

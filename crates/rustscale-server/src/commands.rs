@@ -7,6 +7,7 @@ use crate::config::{Config, DEFAULT_ADMIN_SOCKET};
 use clap::ValueEnum;
 
 pub(crate) mod api_tokens;
+pub(crate) mod audit;
 pub(crate) mod nodes;
 pub(crate) mod oauth_clients;
 pub(crate) mod policy;

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, SystemTime};
 
@@ -144,6 +144,53 @@ pub struct LocalProfile {
     pub display_name: Option<String>,
     pub email: Option<String>,
     pub profile_pic_url: Option<String>,
+}
+
+/// One entry of the audit log: a change someone asked for and that was
+/// made. Entries are only ever added, and dropped once they are old.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecord {
+    /// Given by the store, rising with each record.
+    pub id: u64,
+    pub at: SystemTime,
+    /// Who asked for the change.
+    pub actor: Actor,
+    /// What the actor was called then: a user's login name, an OAuth
+    /// client's id. Empty where there is nothing to say. Kept because the user
+    /// or client may be renamed or gone when the record is read.
+    pub actor_name: String,
+    /// What was done, as a fixed name such as `node.rename`.
+    pub action: String,
+    /// What it was done to, as its kind and id: `node:7`, `tailnet`.
+    pub target: String,
+    /// What else tells the change apart, by name.
+    pub details: BTreeMap<String, String>,
+}
+
+/// An [`AuditRecord`] the store has not numbered yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAuditRecord {
+    pub at: SystemTime,
+    pub actor: Actor,
+    pub actor_name: String,
+    pub action: String,
+    pub target: String,
+    pub details: BTreeMap<String, String>,
+}
+
+impl NewAuditRecord {
+    /// The record as the store keeps it under `id`.
+    pub fn into_record(self, id: u64) -> AuditRecord {
+        AuditRecord {
+            id,
+            at: self.at,
+            actor: self.actor,
+            actor_name: self.actor_name,
+            action: self.action,
+            target: self.target,
+            details: self.details,
+        }
+    }
 }
 
 /// That the person behind a node proved who they are, for an SSH `check`
@@ -404,6 +451,19 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     /// Delete the proofs given before `at`, and say how many went.
     async fn delete_ssh_check_proofs_before(&self, at: SystemTime) -> PluginResult<u64>;
 
+    /// Add an entry to the audit log. The actor need not exist: the
+    /// record outlives whoever it names.
+    async fn add_audit_record(&self, record: NewAuditRecord) -> PluginResult<AuditRecord>;
+    /// The audit records made from `from` up to and including `to`,
+    /// oldest first.
+    async fn audit_records(
+        &self,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> PluginResult<Vec<AuditRecord>>;
+    /// Delete the audit records made before `at`, and say how many went.
+    async fn delete_audit_records_before(&self, at: SystemTime) -> PluginResult<u64>;
+
     /// Keep a new console session. Fails with
     /// [`crate::PluginError::NotFound`] if there is no such user, and
     /// with [`crate::PluginError::Conflict`] if a session has the token.
@@ -506,6 +566,9 @@ macro_rules! store_ops {
             put_ssh_check_proof(proof: $crate::SshCheckProof) -> ();
             ssh_check_proofs(source: $crate::types::NodeId) -> Vec<$crate::SshCheckProof>;
             delete_ssh_check_proofs_before(at: ::std::time::SystemTime) -> u64;
+            add_audit_record(record: $crate::NewAuditRecord) -> $crate::AuditRecord;
+            audit_records(from: ::std::time::SystemTime, to: ::std::time::SystemTime) -> Vec<$crate::AuditRecord>;
+            delete_audit_records_before(at: ::std::time::SystemTime) -> u64;
             create_web_session(session: $crate::NewWebSession) -> $crate::WebSession;
             web_session_by_token_hash(token_hash: &[u8; 32]) -> Option<$crate::WebSession>;
             list_web_sessions() -> Vec<$crate::WebSession>;

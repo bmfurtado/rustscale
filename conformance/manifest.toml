@@ -1408,9 +1408,8 @@ tests = [
 id = "users.roles-checked-by-the-core"
 area = "users"
 source = "rustscale"
-description = "Every change an administrator can ask for is checked in the core against the role its user holds when it is stored, whichever front end asks, and leaves one line in the log under `rustscale::audit` saying who made it (docs/decisions/0047)"
-status = "partial"
-missing = "the records are only in the log: they are not stored or served as Tailscale's configuration audit log is (#311)"
+description = "Every change an administrator can ask for is checked in the core against the role its user holds when it is stored, whichever front end asks, and leaves one line in the log under `rustscale::audit` saying who made it (docs/decisions/0047) and one record in the store, kept for 90 days (docs/decisions/0048)"
+status = "implemented"
 tests = [
     "rustscale-core::every_change_is_allowed_by_the_role_table_and_by_nothing_else",
     "rustscale-core::a_member_changes_nothing",
@@ -1420,7 +1419,9 @@ tests = [
     "rustscale-core::only_an_owner_renames_or_removes_an_owner",
     "rustscale-server::a_check_rule_holds_a_connection_until_someone_vouches_for_it",
     "rustscale-core::every_operation_that_stores_a_change_is_told_who_asks",
-    "rustscale-core::a_change_is_logged_once_with_who_made_it",
+    "rustscale-core::a_change_is_logged_and_kept_once_with_who_made_it",
+    "rustscale-store-sqlite::audit_records_are_kept_in_order_and_outlive_who_they_name",
+    "rustscale-store-memory::audit_records_are_kept_in_order_and_outlive_who_they_name",
     "rustscale-core::actors_and_targets_are_named_by_kind_and_id",
     "rustscale-server::each_scope_opens_its_part_of_the_api_and_no_other",
     "rustscale-server::a_persons_token_does_what_their_role_allows_at_the_time",
@@ -1480,6 +1481,21 @@ tests = [
     "rustscale-server::roles_are_given_as_tailscale_lets_them_be",
     "rustscale-server::users_are_given_as_tailscales_schema_has_them",
     "rustscale-server::a_person_calls_the_api_with_their_own_access_token",
+]
+
+[[feature]]
+id = "api.audit-log"
+area = "api-v2"
+source = "tailscale-api"
+description = "The configuration audit log (`/api/v2/tailnet/{tailnet}/logging/configuration`, scope `logs:configuration:read`, every role but Member): each change an administrator asked for in the last 90 days, with who made it, told in Tailscale's target types, actions and properties and filtered by `start`, `end`, `actor`, `target` and `event`; `rustscale audit` shows the same at the server's socket (docs/decisions/0048)"
+status = "partial"
+missing = "What devices and the server do by themselves (a device joining, logins, keys expiring), `old` and `new` for anything but the policy file and roles, the target's name, and streaming the log (#318)"
+tests = [
+    "rustscale-server::the_audit_log_tells_who_changed_what",
+    "rustscale-server::the_audit_log_is_given_as_tailscales_schema_has_it",
+    "rustscale-server::admin_reads_the_audit_log",
+    "rustscale-server::each_scope_opens_its_part_of_the_api_and_no_other",
+    "rustscale-core::a_change_is_logged_and_kept_once_with_who_made_it",
 ]
 
 [[feature]]
@@ -1634,13 +1650,14 @@ tests = [
 id = "api.openapi-schema"
 area = "api-v2"
 source = "tailscale-api"
-description = "Requests taken and answers given by the key, user, device, settings and policy file endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for some refusals (400, 403, 409) that it leaves out, each listed in the test by its request; every refusal is its error object, also for a body that is not the JSON asked for"
+description = "Requests taken and answers given by the key, user, device, settings, policy file and audit log endpoints fit Tailscale's published OpenAPI schema, read strictly (no field it does not name); answers have a status the schema declares for the operation, but for 401 and for some refusals (400, 403, 409) that it leaves out, each listed in the test by its request; every refusal is its error object, also for a body that is not the JSON asked for"
 status = "implemented"
 tests = [
     "rustscale-server::the_schema_is_read_strictly",
     "rustscale-server::keys_are_taken_and_given_as_tailscales_schema_has_them",
     "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
     "rustscale-server::users_are_given_as_tailscales_schema_has_them",
+    "rustscale-server::the_audit_log_is_given_as_tailscales_schema_has_it",
     "rustscale-server::settings_are_taken_and_given_as_tailscales_schema_has_them",
     "rustscale-server::the_policy_file_is_served_as_tailscales_schema_has_it",
     "rustscale-server::a_body_is_read_as_json_and_a_wrong_one_is_refused_with_a_message",

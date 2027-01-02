@@ -7,10 +7,15 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use rustscale_core::{CoreError, DnsChoices, Plugins, Tailnet};
-use rustscale_plugin_api::{LocalProfile, StoreOps};
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
+
+use rustscale_core::{AUDIT_LOG_KEPT, CoreError, DnsChoices, Plugins, Tailnet};
+use rustscale_plugin_api::{LocalProfile, NewAuditRecord, StoreOps};
 use rustscale_store_memory::MemoryStore;
 use rustscale_types::{Actor, Role};
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What the test reads of the log.
 #[derive(Clone, Default)]
@@ -28,9 +33,10 @@ impl Write for Log {
 }
 
 /// Every change leaves one line of one shape: who, what, and to what.
-/// What was refused, and what changed nothing, leaves none.
+/// What was refused, and what changed nothing, leaves none. The same is
+/// kept in the store, for 90 days.
 #[tokio::test]
-async fn a_change_is_logged_once_with_who_made_it() {
+async fn a_change_is_logged_and_kept_once_with_who_made_it() {
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -84,4 +90,53 @@ async fn a_change_is_logged_once_with_who_made_it() {
     for part in ["by=admin", "action=\"dns.set\"", "target=tailnet"] {
         assert!(lines[2].contains(part), "{part}: {}", lines[2]);
     }
+
+    // The same three are kept in the store, and no more: what was
+    // refused or changed nothing is not there either.
+    let now = SystemTime::now();
+    let kept = net.audit_log(SystemTime::UNIX_EPOCH, now).await.unwrap();
+    let told: Vec<_> = (kept.iter())
+        .map(|r| (r.actor, &*r.actor_name, &*r.action, r.target.clone()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (
+                Actor::User(admin),
+                "adam@local",
+                "user.create",
+                format!("user:{}", bob.0)
+            ),
+            (Actor::Admin, "", "zone.create", "zone:lab".to_owned()),
+            (Actor::Admin, "", "dns.set", "tailnet".to_owned()),
+        ]
+    );
+    assert!(kept.iter().all(|r| r.at <= now && r.at > now - DAY));
+
+    // A record is kept for 90 days: the next change clears out what is
+    // older.
+    let aged = |days: u32| NewAuditRecord {
+        at: now - DAY * days,
+        actor: Actor::Admin,
+        actor_name: String::new(),
+        action: format!("{days}-days-ago"),
+        target: "tailnet".into(),
+        details: BTreeMap::new(),
+    };
+    store.add_audit_record(aged(91)).await.unwrap();
+    store.add_audit_record(aged(89)).await.unwrap();
+    assert_eq!(AUDIT_LOG_KEPT, DAY * 90);
+    assert!(net.create_zone(Actor::Admin, "yard").await.unwrap());
+    let kept = net.audit_log(SystemTime::UNIX_EPOCH, now + DAY).await;
+    let actions: Vec<_> = kept.unwrap().into_iter().map(|r| r.action).collect();
+    assert_eq!(
+        actions,
+        [
+            "89-days-ago",
+            "user.create",
+            "zone.create",
+            "dns.set",
+            "zone.create"
+        ]
+    );
 }

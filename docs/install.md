@@ -541,6 +541,25 @@ The admin console has all of this too, for Owners, Admins and Network
 admins: zones are on the DNS page, and each machine's page changes its
 zone.
 
+## Who changed what
+
+Every change an administrator makes, at the command line, in the admin
+console or through the API, is recorded with who made it and kept for
+90 days:
+
+```sh
+rustscale audit                      # the last day
+rustscale audit --since 30d --actor '~alice'
+rustscale audit --event NODE.UPDATE.ACL_TAGS --output json
+```
+
+The same is served as Tailscale's configuration audit log is, at
+`/api/v2/tailnet/-/logging/configuration?start=...&end=...`, to every
+role but Member and to OAuth clients with the scope
+`logs:configuration:read`. Each record is also a line in the server's
+log under the target `rustscale::audit`. What devices and the server do
+by themselves, such as a device joining, is not recorded.
+
 ## First node
 
 ```sh

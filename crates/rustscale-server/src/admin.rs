@@ -514,6 +514,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/{id}/rename", post(rename_node))
         .route("/v1/nodes/{id}/tags", post(tag_node))
         .route("/v1/nodes/{id}/zone", put(place_node))
+        .route("/v1/audit", get(audit_log))
         .route("/v1/zones", get(list_zones).post(create_zone))
         .route("/v1/zones/{name}", delete(delete_zone))
         .route("/v1/nodes/{id}", delete(delete_node))
@@ -1371,6 +1372,19 @@ async fn place_node(
         .set_node_zone(Actor::Admin, NodeId(id), req.zone.as_deref())
         .await;
     changed_node(&state, id, result).await
+}
+
+/// The audit log, asked for and given as the API has it
+/// (`/api/v2/tailnet/-/logging/configuration`).
+async fn audit_log(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> ApiResult<crate::api::logs::Logs> {
+    let logs = crate::api::logs::read(&state, query.as_deref()).await;
+    logs.map(Json).map_err(|refused| {
+        let (status, message) = refused.into_parts();
+        ApiError(status, message)
+    })
 }
 
 async fn list_zones(State(state): State<AppState>) -> ApiResult<Vec<Zone>> {

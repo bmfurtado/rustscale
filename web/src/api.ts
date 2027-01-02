@@ -37,7 +37,8 @@ export type Action =
   | "write-dns"
   | "place-devices"
   | "read-users"
-  | "write-users";
+  | "write-users"
+  | "read-audit-log";
 
 export interface Session {
   user: SessionUser;

@@ -49,8 +49,10 @@ impl Tailnet {
         let Some(tx) = tx else {
             return Ok(Some(node));
         };
+        let entry = audit!(by, "node.key-expiry.set", Target::Node(node.id), expiry = ?node.key_expiry, "node key expiry set");
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "node.key-expiry.set", Target::Node(node.id), expiry = ?node.key_expiry, "node key expiry set");
+            entry.log();
             Some(node)
         })
         .await
@@ -100,8 +102,10 @@ impl Tailnet {
         let Some(tx) = changed else {
             return Ok(Some(node));
         };
+        let entry = audit!(by, "node.key-expiry.resume", Target::Node(node.id), expiry = ?node.key_expiry, "node key expires again");
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "node.key-expiry.resume", Target::Node(node.id), expiry = ?node.key_expiry, "node key expires again");
+            entry.log();
             Some(node)
         })
         .await
@@ -155,8 +159,10 @@ impl Tailnet {
         if changed.is_empty() {
             return Ok(Some(node));
         }
+        let entry = audit!(by, "node.approval.set", Target::Node(node.id), nodes = ?changed, approved, "device approval changed");
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "node.approval.set", Target::Node(node.id), nodes = ?changed, approved, "device approval changed");
+            entry.log();
             Some(node)
         })
         .await
@@ -193,14 +199,16 @@ impl Tailnet {
         let Some(tx) = changed else {
             return Ok(false);
         };
+        let entry = audit!(
+            by,
+            "tailnet.device-approval.set",
+            Target::Tailnet,
+            waits,
+            "device approval setting changed"
+        );
+        entry.store(&*tx).await?;
         self.save_unseen(tx, async move {
-            audit!(
-                by,
-                "tailnet.device-approval.set",
-                Target::Tailnet,
-                waits,
-                "device approval setting changed"
-            );
+            entry.log();
             true
         })
         .await
@@ -346,8 +354,10 @@ impl Tailnet {
         let Some(tx) = deleted else {
             return Ok(false);
         };
+        let entry = audit!(by, "node.delete", Target::Node(node), "node deleted");
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "node.delete", Target::Node(node), "node deleted");
+            entry.log();
             true
         })
         .await
@@ -414,15 +424,17 @@ impl Tailnet {
         let Some(tx) = tx else {
             return Ok(Some(node));
         };
+        let entry = audit!(
+            by,
+            "node.rename",
+            Target::Node(id),
+            name = %node.given_name,
+            chosen = node.name_chosen,
+            "node renamed by an administrator"
+        );
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(
-                by,
-                "node.rename",
-                Target::Node(id),
-                name = %node.given_name,
-                chosen = node.name_chosen,
-                "node renamed by an administrator"
-            );
+            entry.log();
             Some(node)
         })
         .await
@@ -507,8 +519,11 @@ impl Tailnet {
         let Some(tx) = tx else {
             return Ok(Some(node));
         };
-        self.save(tx, async move {
+        let entry =
             audit!(by, "node.tags.set", Target::Node(id), tags = ?node.tags, "node tags set");
+        entry.store(&*tx).await?;
+        self.save(tx, async move {
+            entry.log();
             Some(node)
         })
         .await
@@ -553,14 +568,16 @@ impl Tailnet {
         if changes.is_empty() {
             return Ok(changes);
         }
+        let entry = audit!(
+            by,
+            "tailnet.addresses.backfill",
+            Target::Tailnet,
+            addresses = changes.len(),
+            "addresses backfilled"
+        );
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(
-                by,
-                "tailnet.addresses.backfill",
-                Target::Tailnet,
-                addresses = changes.len(),
-                "addresses backfilled"
-            );
+            entry.log();
             changes
         })
         .await

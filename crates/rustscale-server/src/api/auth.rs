@@ -43,7 +43,7 @@ pub const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
 /// The scopes a client can hold, by Tailscale's names: each names a
 /// part of the API, with `:read` for reading it only. `devices:zones` is
 /// ours, as DNS zones are. A device's zone is read with the device.
-pub const SCOPES: [&str; 19] = [
+pub const SCOPES: [&str; 20] = [
     "all",
     "all:read",
     "api_access_tokens",
@@ -57,6 +57,7 @@ pub const SCOPES: [&str; 19] = [
     "devices:zones",
     "feature_settings",
     "feature_settings:read",
+    "logs:configuration:read",
     "policy_file",
     "policy_file:read",
     "dns",
@@ -85,6 +86,7 @@ fn scope(action: Action) -> &'static str {
         Action::ReadDns => "dns:read",
         Action::WriteDns => "dns",
         Action::PlaceDevices => "devices:zones",
+        Action::ReadAuditLog => "logs:configuration:read",
     }
 }
 
@@ -387,7 +389,7 @@ mod tests {
         }
     }
 
-    const ACTIONS: [Action; 17] = Action::ALL;
+    const ACTIONS: [Action; 18] = Action::ALL;
 
     fn allowed(caller: &Caller) -> Vec<Action> {
         ACTIONS.into_iter().filter(|a| caller.may(*a)).collect()
@@ -408,7 +410,8 @@ mod tests {
                 ReadPolicy,
                 ReadSettings,
                 ReadDns,
-                ReadUsers
+                ReadUsers,
+                ReadAuditLog
             ]
         );
         assert_eq!(
@@ -431,6 +434,10 @@ mod tests {
         assert_eq!(allowed(&client(&["devices:zones"])), [PlaceDevices]);
         assert_eq!(allowed(&client(&["users"])), [ReadUsers, WriteUsers]);
         assert_eq!(allowed(&client(&["users:read"])), [ReadUsers]);
+        assert_eq!(
+            allowed(&client(&["logs:configuration:read"])),
+            [ReadAuditLog]
+        );
         assert_eq!(
             allowed(&client(&["policy_file"])),
             [ReadPolicy, WritePolicy]
@@ -477,7 +484,8 @@ mod tests {
                 WriteSettings,
                 ReadDns,
                 ReadUsers,
-                WriteUsers
+                WriteUsers,
+                ReadAuditLog
             ]
         );
         assert_eq!(
@@ -496,7 +504,8 @@ mod tests {
                 ReadDns,
                 WriteDns,
                 PlaceDevices,
-                ReadUsers
+                ReadUsers,
+                ReadAuditLog
             ]
         );
         assert_eq!(
@@ -509,7 +518,8 @@ mod tests {
                 ReadPolicy,
                 ReadSettings,
                 ReadDns,
-                ReadUsers
+                ReadUsers,
+                ReadAuditLog
             ]
         );
         assert_eq!(
@@ -522,7 +532,8 @@ mod tests {
                 ReadPolicy,
                 ReadSettings,
                 ReadDns,
-                ReadUsers
+                ReadUsers,
+                ReadAuditLog
             ]
         );
         assert_eq!(may(Role::Member), []);

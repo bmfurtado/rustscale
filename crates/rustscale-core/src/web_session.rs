@@ -241,14 +241,16 @@ impl Tailnet {
         let Some((tx, user)) = closing else {
             return Ok(false);
         };
+        let entry = audit!(
+            by,
+            "web-session.delete",
+            Target::WebSession(id),
+            user = user.0,
+            "console session closed"
+        );
+        entry.store(&*tx).await?;
         self.save_unseen(tx, async move {
-            audit!(
-                by,
-                "web-session.delete",
-                Target::WebSession(id),
-                user = user.0,
-                "console session closed"
-            );
+            entry.log();
             true
         })
         .await

@@ -29,8 +29,11 @@ impl Tailnet {
             Ok((tx, user))
         })
         .await?;
-        self.save(tx, async move {
+        let entry =
             audit!(by, "user.create", Target::User(user.id), name = %user.name, "user created");
+        entry.store(&*tx).await?;
+        self.save(tx, async move {
+            entry.log();
             user
         })
         .await
@@ -70,15 +73,25 @@ impl Tailnet {
                 return Ok(None);
             }
             tx.set_user_role(user, role).await?;
-            Ok(Some(tx))
+            // The user is there: giving the role would have failed.
+            Ok(held.map(|held| (tx, held)))
         })
         .await?;
-        let Some(tx) = tx else {
+        let Some((tx, held)) = tx else {
             return Ok(());
         };
         let tailnet = self.clone();
+        let entry = audit!(
+            by,
+            "user.role.set",
+            Target::User(user),
+            old = held,
+            new = role,
+            "user role changed"
+        );
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "user.role.set", Target::User(user), %role, "user role changed");
+            entry.log();
             tailnet.approve_under_new_role().await
         })
         .await
@@ -99,8 +112,10 @@ impl Tailnet {
             Ok((tx, user))
         })
         .await?;
+        let entry = audit!(by, "user.rename", Target::User(id), name = %user.name, "user renamed");
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "user.rename", Target::User(id), name = %user.name, "user renamed");
+            entry.log();
             user
         })
         .await
@@ -148,16 +163,18 @@ impl Tailnet {
         };
         // Other users can be known by another name once this one is gone
         // (see [`User::login_name`]), so nodes are told.
+        let entry = audit!(
+            by,
+            "user.delete",
+            Target::User(id),
+            ?nodes,
+            keys,
+            tagged_nodes_kept = kept,
+            "user deleted with their nodes and pre-auth keys"
+        );
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(
-                by,
-                "user.delete",
-                Target::User(id),
-                ?nodes,
-                keys,
-                tagged_nodes_kept = kept,
-                "user deleted with their nodes and pre-auth keys"
-            );
+            entry.log();
             true
         })
         .await

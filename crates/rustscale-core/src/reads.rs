@@ -6,7 +6,9 @@
 //! owner was deleted meanwhile, and a node is given as clients are told
 //! of it (see [`Tailnet::as_served`]).
 
-use rustscale_plugin_api::StoreOps;
+use std::time::SystemTime;
+
+use rustscale_plugin_api::{AuditRecord, StoreOps};
 use rustscale_types::{
     AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient, PersonalToken, User, UserId,
 };
@@ -31,6 +33,17 @@ pub struct Credentials {
 }
 
 impl Tailnet {
+    /// The audit log from `from` up to and including `to`, oldest
+    /// first: every change someone asked for and that was made. Records
+    /// older than [`crate::AUDIT_LOG_KEPT`] are gone.
+    pub async fn audit_log(
+        &self,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> CoreResult<Vec<AuditRecord>> {
+        Ok(self.store().audit_records(from, to).await?)
+    }
+
     /// Every user.
     pub async fn users(&self) -> CoreResult<Vec<User>> {
         Ok(self.store().list_users().await?)

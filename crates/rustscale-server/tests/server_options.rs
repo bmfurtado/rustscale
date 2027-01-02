@@ -62,6 +62,49 @@ fn the_admin_socket_gets_the_configured_permission() {
     assert_eq!(server.users().unwrap().len(), 1);
 }
 
+/// `rustscale audit` tells what was changed at the command line, as a
+/// table and as JSON, and still does once the server has restarted.
+#[test]
+fn the_audit_command_shows_what_was_changed() {
+    let mut server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    server.create_user("alice").unwrap();
+    server.admin_text(&["zones", "create", "lab"]).unwrap();
+    server.restart().unwrap();
+
+    let table = server.admin_text(&["audit"]).unwrap();
+    let lines: Vec<&str> = table.lines().collect();
+    let columns =
+        |line: &str| -> Vec<String> { line.split_whitespace().map(str::to_owned).collect() };
+    assert_eq!(
+        columns(lines[0]),
+        ["TIME", "ACTOR", "EVENT", "TARGET", "DETAILS"]
+    );
+    let told: Vec<_> = lines[1..]
+        .iter()
+        .map(|line| columns(line)[1..].to_vec())
+        .collect();
+    let user = server.users().unwrap()[0]["id"].to_string();
+    assert_eq!(
+        told,
+        [
+            vec!["admin", "USER.CREATE", &user, "user.create", "name=alice"],
+            vec!["admin", "TAILNET.UPDATE.DNS_CONFIG", "lab", "zone.create"],
+        ]
+    );
+
+    let zones = ["audit", "--event", "TAILNET.UPDATE.DNS_CONFIG"];
+    let log = server.admin(&zones).unwrap();
+    let logs = log["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 1, "{log}");
+    assert_eq!(logs[0]["target"]["id"], "lab");
+    let by_nobody = server.admin(&["audit", "--actor", "~alice"]).unwrap();
+    assert_eq!(by_nobody["logs"], serde_json::json!([]));
+
+    let refused = server.admin_text(&["audit", "--since", "soon"]);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("invalid --since"), "{refused}");
+}
+
 #[test]
 fn version_command_prints_the_version_without_a_server_or_config() {
     let run = |args: &[&str]| {

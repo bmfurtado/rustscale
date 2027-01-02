@@ -2765,6 +2765,54 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// `rustscale audit` reads the log at the socket, asked for and
+    /// given as the API has it.
+    #[tokio::test]
+    async fn admin_reads_the_audit_log() {
+        let state = state().await;
+        let app = admin_router(state.clone());
+        for name in ["lisbon", "porto"] {
+            let (status, _) = call(&app, "POST", "/v1/zones", Some(json!({"name": name}))).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, _) = call(&app, "DELETE", "/v1/zones/porto", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let window = "start=2020-01-01T00:00:00Z&end=2100-01-01T00:00:00Z";
+        let all = format!("/v1/audit?{window}&event=TAILNET.UPDATE.DNS_CONFIG");
+        let (status, log) = call(&app, "GET", &all, None).await;
+        assert_eq!(status, StatusCode::OK, "{log}");
+        let told = |log: &serde_json::Value| -> Vec<(String, String)> {
+            (log["logs"].as_array().unwrap().iter())
+                .map(|log| {
+                    assert_eq!(log["actor"]["id"], "admin");
+                    assert_eq!(log["origin"], "CONTROL");
+                    let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+                    (text(&log["actionDetails"]), text(&log["target"]["id"]))
+                })
+                .collect()
+        };
+        let pair = |action: &str, zone: &str| (action.to_owned(), zone.to_owned());
+        assert_eq!(
+            told(&log),
+            [
+                pair("zone.create", "lisbon"),
+                pair("zone.create", "porto"),
+                pair("zone.delete", "porto")
+            ]
+        );
+        let (_, log) = call(&app, "GET", &format!("{all}&target=lis"), None).await;
+        assert_eq!(told(&log), [pair("zone.create", "lisbon")]);
+        let past = "/v1/audit?start=2020-01-01T00:00:00Z&end=2020-01-02T00:00:00Z";
+        let (status, log) = call(&app, "GET", past, None).await;
+        assert_eq!((status, told(&log)), (StatusCode::OK, vec![]));
+
+        // A time window is required.
+        let (status, refused) = call(&app, "GET", "/v1/audit?end=soon", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(refused["error"], "start is required");
+    }
+
     #[tokio::test]
     async fn admin_nodes_rename_and_tag() {
         let state = state().await;
