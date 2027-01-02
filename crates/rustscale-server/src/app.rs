@@ -271,33 +271,66 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
         crate::client_versions::follow(state.tailnet.clone(), url)?;
     }
 
+    let metrics_addr = match &metrics_listener {
+        Some(listener) => listener.local_addr()?.to_string(),
+        None => "off".to_owned(),
+    };
+    let mut signals = StopSignals::new().context("listening for signals")?;
+
+    // After everything else that can keep the server from starting, so
+    // that a plugin that has started is also told when the server stops.
+    // A plugin may take its time, and the signals to stop are already
+    // ours to act on: one that comes meanwhile ends the start.
+    // `Some` when the server does not run after all: why, unless it was
+    // asked to stop.
+    let ended = tokio::select! {
+        started = state.start_services_only() => started.err().map(Some),
+        () = signals.next() => {
+            tracing::info!("asked to stop while plugins were starting");
+            Some(None)
+        }
+    };
+    if let Some(why) = ended {
+        // Here and not inside the start, which the signal cuts short:
+        // what has started is stopped whichever of the two ended it.
+        tokio::select! {
+            () = state.stop_services(CLEANUP) => {}
+            () = signals.next() => {
+                tracing::warn!("asked to stop again: exiting without cleaning up");
+                std::process::exit(1);
+            }
+        }
+        return why.map_or(Ok(()), Err);
+    }
+
     // The stored policy can take relays away too; that is said apart
     // from what the configuration lacks, which only the configuration
     // can mend.
     state.tailnet.warn_if_policy_leaves_no_relays().await;
     // Relays the policy adds are relays too: only a server that sends
-    // its nodes none has something to mend in its configuration.
-    let configured = state.tailnet.configured_derp_map().await?;
-    let sent = state.tailnet.derp_map().await?;
-    if configured.regions.is_empty() && sent.regions.is_empty() {
-        if config.derp.urls.is_empty() {
-            tracing::warn!(
-                "no DERP relays configured: clients need one to finish connecting. \
-                 Set derp.regions, enable derp.server, or set derp.urls if this build \
-                 can fetch DERP maps"
-            );
-        } else {
-            tracing::warn!(
-                "no DERP relays yet: clients need one to finish connecting. \
-                 Fetching derp.urls is retried every 30 seconds"
-            );
+    // its nodes none has something to mend in its configuration. Asked
+    // once the services run, since fetched relays come with them.
+    let relays = async {
+        let configured = state.tailnet.configured_derp_map().await?;
+        let sent = state.tailnet.derp_map().await?;
+        anyhow::Ok(configured.regions.is_empty() && sent.regions.is_empty())
+    };
+    let without_relays = match relays.await {
+        Ok(without) => without,
+        Err(error) => {
+            // The server does not run after all.
+            state.stop_services(CLEANUP).await;
+            return Err(error);
         }
+    };
+    if without_relays {
+        tracing::warn!(
+            "no DERP relays: clients need one to finish connecting. Set derp.regions, \
+             enable derp.server, or set derp.urls if this build can fetch DERP maps. \
+             A URL of derp.urls that did not answer is asked again every 30 seconds"
+        );
     }
 
-    let metrics_addr = match &metrics_listener {
-        Some(listener) => listener.local_addr()?.to_string(),
-        None => "off".to_owned(),
-    };
     tracing::info!(
         %addr,
         server_url = %config.server_url,
@@ -307,7 +340,6 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut signals = StopSignals::new().context("listening for signals")?;
     let on_signal = shutdown_tx.clone();
     tokio::spawn(async move {
         signals.next().await;
@@ -329,6 +361,7 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
             .with_graceful_shutdown(stopped(shutdown_rx.clone()))
     });
     let tailnet = state.tailnet.clone();
+    let services = state.clone();
     let listener = Public::new(listener, &state);
     let router = connections::service(crate::router(state));
     let stop_public = stopped(shutdown_rx.clone());
@@ -370,14 +403,14 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
             }
         };
         let closing = async {
-            let closing = tokio::time::timeout(CHALLENGE_CLEANUP, tailnet.close_challenges());
+            let closing = tokio::time::timeout(CLEANUP, tailnet.close_challenges());
             if closing.await.is_err() {
                 tracing::warn!("some certificate challenge records were left in the DNS zone");
             }
         };
         // No longer than that either.
-        let noting = tokio::time::timeout(CHALLENGE_CLEANUP, noting);
-        let _ = tokio::join!(closing, noting);
+        let noting = tokio::time::timeout(CLEANUP, noting);
+        let _ = tokio::join!(closing, noting, services.stop_services(CLEANUP));
     };
     let (result, ()) = tokio::join!(serving, cleanup);
     result?;
@@ -388,10 +421,10 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
 const FINISH_REQUESTS: Duration = Duration::from_secs(5);
 
 /// How long shutdown waits for the DNS provider to take back the records
-/// published for certificates. It runs beside [`FINISH_REQUESTS`], and
-/// both leave room in the 10 seconds after which Docker kills a container
-/// it was asked to stop.
-const CHALLENGE_CLEANUP: Duration = Duration::from_secs(8);
+/// published for certificates, and for plugins to give back what they
+/// hold. It runs beside [`FINISH_REQUESTS`], and both leave room in the
+/// 10 seconds after which Docker kills a container it was asked to stop.
+pub(crate) const CLEANUP: Duration = Duration::from_secs(8);
 
 /// Requests to stop the server: Ctrl-C in a terminal, or the SIGTERM that
 /// `docker stop` and systemd send. The server runs as the first process of

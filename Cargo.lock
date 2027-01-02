@@ -2875,6 +2875,7 @@ name = "rustscale-derp-url"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "futures-util",
  "reqwest",
  "rustscale-plugin-api",
  "rustscale-types",

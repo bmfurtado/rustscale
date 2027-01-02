@@ -8,7 +8,7 @@ use anyhow::Context;
 use rustscale_plugin_api::types::ProviderIdentity;
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, OpenStore,
-    Plugin, PluginResult, RegistrationRequest, StateCtx, async_trait,
+    Plugin, PluginResult, RegistrationRequest, Service, StateCtx, async_trait,
 };
 
 use crate::config::{Config, StoreConfig};
@@ -23,14 +23,122 @@ pub(crate) struct Extensions {
     pub dns: Option<Arc<dyn DnsProvider>>,
     /// There is one exactly when the configuration asks for a plugin's.
     pub store: Option<Arc<dyn OpenStore>>,
+    /// Each with the name of its plugin. Only a server that serves
+    /// starts them.
+    pub services: Vec<(String, Arc<dyn Service>)>,
+}
+
+/// rustscale's own plugins, which every server has before the ones its
+/// build adds. Each reads keys of the configuration file's own sections
+/// (see [`Plugin::reads`]), and does nothing in a server whose file asks
+/// for nothing of it.
+pub(crate) fn own() -> Vec<Arc<dyn Plugin>> {
+    vec![
+        #[cfg(feature = "derp-url")]
+        Arc::new(rustscale_derp_url::DerpUrl),
+        #[cfg(not(feature = "derp-url"))]
+        Arc::new(NoDerpUrl),
+    ]
+}
+
+/// Stands where the plugin that fetches DERP maps would, in a build
+/// without it: a file written for any build may say that nothing is
+/// fetched, and one that asks for maps is told why it gets none.
+#[cfg(not(feature = "derp-url"))]
+#[derive(Debug)]
+struct NoDerpUrl;
+
+#[cfg(not(feature = "derp-url"))]
+impl Plugin for NoDerpUrl {
+    fn name(&self) -> &'static str {
+        "derp-url"
+    }
+
+    fn version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &["derp.urls", "derp.refresh_interval"]
+    }
+
+    fn build(&self, settings: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
+        use rustscale_plugin_api::PluginError;
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Derp {
+            urls: Vec<String>,
+            refresh_interval: Option<String>,
+        }
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct File {
+            derp: Derp,
+        }
+        let Derp {
+            urls,
+            refresh_interval,
+        } = settings.parse::<File>()?.derp;
+        // Checked as the plugin checks it, so that a file is right or
+        // wrong for every build alike.
+        if let Some(text) = refresh_interval {
+            let interval = rustscale_plugin_api::parse_duration(&text).map_err(|e| {
+                PluginError::Invalid(format!(
+                    "derp.refresh_interval: invalid duration {text:?} ({e}): \
+                     expected e.g. 90s, 30m, 3h or 7d"
+                ))
+            })?;
+            if interval < std::time::Duration::from_secs(60) {
+                let error = "derp.refresh_interval must be at least 1m";
+                return Err(PluginError::Invalid(error.to_owned()));
+            }
+        }
+        match urls.is_empty() {
+            true => Ok(Vec::new()),
+            false => Err(PluginError::Invalid(
+                "derp.urls is set, but this rustscale was built without the `derp-url` \
+                 feature and cannot fetch DERP maps"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
+/// Whether a plugin that reads `named` reads `key` of the file: a key
+/// that is a table stands for all of it.
+fn is_read(named: &str, key: &str) -> bool {
+    key.strip_prefix(named)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 impl Extensions {
-    /// Build the plugins that `config` has a section for, in the order
-    /// the program lists them. `available` are the ones in this build.
-    pub(crate) fn build(config: &Config, available: &[Arc<dyn Plugin>]) -> anyhow::Result<Self> {
+    /// Build rustscale's own plugins and then those of `added`, the ones
+    /// this build was given, that `config` has a section for, in the
+    /// order the program lists them.
+    pub(crate) fn build(config: &Config, added: &[Arc<dyn Plugin>]) -> anyhow::Result<Self> {
+        Self::build_from(config, own(), added)
+    }
+
+    /// As [`Self::build`], with `own` as rustscale's own plugins.
+    fn build_from(
+        config: &Config,
+        own: Vec<Arc<dyn Plugin>>,
+        added: &[Arc<dyn Plugin>],
+    ) -> anyhow::Result<Self> {
+        // Only rustscale's own read keys of the file: one from outside
+        // would run in every server unasked, could take any setting,
+        // and could claim a section's keys so that none is refused.
+        if let Some(plugin) = added.iter().find(|p| !p.reads().is_empty()) {
+            let name = plugin.name();
+            anyhow::bail!(
+                "the plugin {name:?} of this build reads keys of the configuration file \
+                 (`Plugin::reads`), which only rustscale's own plugins may; its settings \
+                 belong in [plugins.{name}]"
+            );
+        }
+        let available = Vec::from_iter(own.into_iter().chain(added.iter().cloned()));
         let mut names = BTreeSet::new();
-        for plugin in available {
+        for plugin in &available {
             let name = plugin.name();
             anyhow::ensure!(
                 is_provider_name(name),
@@ -42,28 +150,60 @@ impl Extensions {
                 "two plugins in this build are called {name:?}"
             );
         }
+        // Those whose settings are a section of their own.
+        let with_section = available.iter().filter(|p| p.reads().is_empty());
+        let with_section = BTreeSet::from_iter(with_section.map(|p| p.name()));
         if let Some(missing) = config.plugins.keys().find(|k| !names.contains(k.as_str())) {
-            let has = match names.is_empty() {
+            let has = match with_section.is_empty() {
                 true => "no plugins".to_owned(),
-                false => Vec::from_iter(names).join(", "),
+                false => Vec::from_iter(with_section).join(", "),
             };
             anyhow::bail!(
                 "the configuration has [plugins.{missing}], but this build of rustscale has \
                  no plugin of that name (it has {has}); see docs/plugins.md"
             );
         }
+        for plugin in &available {
+            let (name, reads) = (plugin.name(), plugin.reads());
+            anyhow::ensure!(
+                reads.is_empty() || !config.plugins.contains_key(name),
+                "the configuration has [plugins.{name}], but the settings of {name} are {}",
+                reads.join(", ")
+            );
+        }
+        // A section of the server's own takes no key that nobody reads.
+        for key in config.keys_for_plugins() {
+            let mut read = available.iter().flat_map(|p| p.reads());
+            anyhow::ensure!(
+                read.any(|named| is_read(named, &key)),
+                "the configuration has {key}, which nothing in this build of rustscale reads"
+            );
+        }
 
         let mut all = Self::default();
         let mut dns_from = None;
         let mut store_from = None;
-        for plugin in available {
+        for plugin in &available {
             let name = plugin.name();
-            let Some(settings) = config.plugins.get(name) else {
-                continue;
+            let added = match plugin.reads() {
+                [] => {
+                    let Some(settings) = config.plugins.get(name) else {
+                        continue;
+                    };
+                    let added = plugin.build(settings);
+                    added.with_context(|| format!("[plugins.{name}]"))?
+                }
+                // The plugin names the setting that is wrong.
+                keys => {
+                    let settings = config.keys(keys).map_err(|key| {
+                        anyhow::anyhow!(
+                            "the plugin {name:?} reads {key} of the configuration file, \
+                             which the server does not give to plugins"
+                        )
+                    })?;
+                    plugin.build(&settings)?
+                }
             };
-            let added = plugin
-                .build(settings)
-                .with_context(|| format!("[plugins.{name}]"))?;
             for extension in added {
                 match extension {
                     Extension::Login(provider) => all.login.push(provider),
@@ -87,6 +227,7 @@ impl Extensions {
                         }
                         all.store = Some(store);
                     }
+                    Extension::Service(service) => all.services.push((name.to_owned(), service)),
                     other => anyhow::bail!(
                         "[plugins.{name}] adds something this version of rustscale does not \
                          know: {other:?}"
@@ -599,6 +740,361 @@ mod tests {
             *memory.opened.lock().unwrap(),
             [StorePurpose::Serve, StorePurpose::Command]
         );
+    }
+
+    /// A service that notes what is done to it, and does at its start
+    /// what `at_start` says.
+    #[derive(Debug, Default)]
+    struct Noted {
+        log: std::sync::Mutex<Vec<&'static str>>,
+        at_start: AtStart,
+        host: std::sync::Mutex<Option<rustscale_plugin_api::Host>>,
+        /// How often the work it spawns has run.
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq)]
+    enum AtStart {
+        #[default]
+        Nothing,
+        Fail,
+        Hang,
+        /// Spawn work that fails, then panics, then panics before it
+        /// has made its future, then fails for good.
+        SpawnWorkThatFails,
+        /// Spawn work that ends without an error.
+        SpawnWorkThatEnds,
+        /// Never come back from `stop`.
+        HangAtStop,
+    }
+
+    impl Noted {
+        fn new(at_start: AtStart) -> Arc<Self> {
+            Arc::new(Self {
+                at_start,
+                ..Self::default()
+            })
+        }
+        fn log(&self) -> Vec<&'static str> {
+            self.log.lock().unwrap().clone()
+        }
+        fn runs(&self) -> usize {
+            self.runs.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn host(&self) -> rustscale_plugin_api::Host {
+            self.host.lock().unwrap().clone().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl Service for Noted {
+        async fn start(self: Arc<Self>, host: rustscale_plugin_api::Host) -> PluginResult<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.log.lock().unwrap().push("start");
+            *self.host.lock().unwrap() = Some(host.clone());
+            let service = self.clone();
+            match self.at_start {
+                AtStart::Nothing | AtStart::HangAtStop => {}
+                AtStart::Fail => {
+                    return Err(rustscale_plugin_api::PluginError::Invalid(
+                        "no such account".into(),
+                    ));
+                }
+                AtStart::Hang => std::future::pending().await,
+                AtStart::SpawnWorkThatFails => host.spawn("poll", move || {
+                    let run = service.runs.fetch_add(1, SeqCst);
+                    assert!(run != 2, "the third run panics before it has a future");
+                    async move {
+                        assert!(run != 1, "the second run panics");
+                        Err(rustscale_plugin_api::PluginError::Invalid(
+                            "the list is gone".into(),
+                        ))
+                    }
+                }),
+                AtStart::SpawnWorkThatEnds => host.spawn("once", move || {
+                    service.runs.fetch_add(1, SeqCst);
+                    async { Ok(()) }
+                }),
+            }
+            Ok(())
+        }
+
+        async fn stop(&self, ctx: &rustscale_plugin_api::Ctx) -> PluginResult<()> {
+            assert!(ctx.deadline().is_some());
+            self.log.lock().unwrap().push("stop");
+            if self.at_start == AtStart::HangAtStop {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    fn service(name: &'static str, service: &Arc<Noted>) -> Arc<dyn Plugin> {
+        fake(name, vec![Extension::Service(service.clone())])
+    }
+
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+    #[tokio::test]
+    async fn a_service_starts_with_a_server_that_serves_and_stops_with_it() {
+        let noted = Noted::new(AtStart::Nothing);
+        let plugins = [service("lease", &noted)];
+        let config = config("[plugins.lease]");
+
+        // Checking the configuration builds the plugin and starts
+        // nothing, and neither does building the server's state.
+        check_config(&config, &plugins).unwrap();
+        let state = start(&config, &plugins).await.unwrap();
+        assert_eq!(noted.log(), [""; 0]);
+
+        state.start_services().await.unwrap();
+        assert_eq!(noted.log(), ["start"]);
+        // Its word that something changed reaches whoever builds maps.
+        let mut changes = state.tailnet.subscribe();
+        changes.borrow_and_update();
+        let host = noted.host();
+        host.changed();
+        tokio::time::timeout(LIMIT, changes.changed())
+            .await
+            .expect("the change was not announced")
+            .unwrap();
+
+        let stopping = tokio::spawn(async move { host.stopping().await });
+        tokio::task::yield_now().await;
+        assert!(!stopping.is_finished());
+        state.stop_services(LIMIT).await;
+        assert_eq!(noted.log(), ["start", "stop"]);
+        tokio::time::timeout(LIMIT, stopping)
+            .await
+            .unwrap()
+            .unwrap();
+        // Once only, however often the server is told to stop.
+        state.stop_services(LIMIT).await;
+        assert_eq!(noted.log(), ["start", "stop"]);
+    }
+
+    #[tokio::test]
+    async fn a_plugin_without_a_section_has_no_service_started() {
+        let noted = Noted::new(AtStart::Nothing);
+        let state = start(&config(""), &[service("lease", &noted)])
+            .await
+            .unwrap();
+        state.start_services().await.unwrap();
+        state.stop_services(LIMIT).await;
+        assert_eq!(noted.log(), [""; 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_that_fails_or_hangs_at_its_start_stops_the_start() {
+        for (at_start, why) in [
+            (AtStart::Fail, "starting plugin bad: invalid"),
+            (AtStart::Hang, "plugin bad did not start within 30 seconds"),
+        ] {
+            let (first, bad, last) = (
+                Noted::new(AtStart::Nothing),
+                Noted::new(at_start),
+                Noted::new(AtStart::Nothing),
+            );
+            let plugins = [
+                service("first", &first),
+                service("bad", &bad),
+                service("last", &last),
+            ];
+            let config = config("[plugins.first]\n[plugins.bad]\n[plugins.last]");
+            let state = start(&config, &plugins).await.unwrap();
+            let error = state.start_services().await.unwrap_err();
+            let error = format!("{error:#}").to_lowercase();
+            assert!(error.contains(why), "{error}");
+            assert!(error.contains("no such account") || at_start == AtStart::Hang);
+            // What had started is told that the server does not run
+            // after all; what had not is left alone.
+            assert_eq!(first.log(), ["start", "stop"]);
+            assert_eq!(bad.log(), ["start", "stop"]);
+            assert_eq!(last.log(), [""; 0]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_fails_or_panics_is_started_again_after_a_growing_wait() {
+        use std::time::Duration;
+        let flaky = Noted::new(AtStart::SpawnWorkThatFails);
+        let done = Noted::new(AtStart::SpawnWorkThatEnds);
+        let plugins = [service("flaky", &flaky), service("done", &done)];
+        let state = start(&config("[plugins.flaky]\n[plugins.done]"), &plugins)
+            .await
+            .unwrap();
+        state.start_services().await.unwrap();
+
+        // Runs at the start, then after 1, 2 and 4 seconds more.
+        let mut runs = Vec::new();
+        for _ in 0..9 {
+            tokio::time::sleep(Duration::from_millis(999)).await;
+            runs.push(flaky.runs());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(runs, [1, 2, 2, 3, 3, 3, 3, 4, 4]);
+        // Work that ended without an error is not run again.
+        assert_eq!(done.runs(), 1);
+        let scrape = crate::metrics::scrape(&state).await;
+        let failures = |plugin: &str, work: &str| {
+            let series = format!(
+                "rustscale_plugin_work_failures_total{{plugin=\"{plugin}\",work=\"{work}\"}}"
+            );
+            crate::metrics::sample(&scrape, &series)
+        };
+        assert_eq!(failures("flaky", "poll"), Some(4.0), "{scrape}");
+        assert_eq!(failures("done", "once"), None, "{scrape}");
+
+        // The wait stops growing at five minutes.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let before = flaky.runs();
+        tokio::time::sleep(Duration::from_secs(301)).await;
+        assert_eq!(flaky.runs(), before + 1);
+
+        // A server that has stopped runs none of it again, and takes
+        // no new work.
+        state.stop_services(LIMIT).await;
+        let before = flaky.runs();
+        let late = Noted::new(AtStart::Nothing);
+        let ran = late.clone();
+        flaky.host().spawn("late", move || {
+            ran.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(()) }
+        });
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!((flaky.runs(), late.runs()), (before, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_that_hangs_at_its_stop_does_not_hold_the_server() {
+        let hangs = Noted::new(AtStart::HangAtStop);
+        let fine = Noted::new(AtStart::Nothing);
+        let plugins = [service("hangs", &hangs), service("fine", &fine)];
+        let state = start(&config("[plugins.hangs]\n[plugins.fine]"), &plugins)
+            .await
+            .unwrap();
+        state.start_services().await.unwrap();
+        let began = tokio::time::Instant::now();
+        state.stop_services(LIMIT).await;
+        assert_eq!(began.elapsed(), LIMIT);
+        // The other one was not kept waiting for its turn.
+        assert_eq!(fine.log(), ["start", "stop"]);
+    }
+
+    /// Reads keys of the server's own sections, and keeps what it was
+    /// given.
+    #[derive(Debug)]
+    struct ReadsKeys(
+        &'static [&'static str],
+        std::sync::Mutex<Vec<serde_json::Value>>,
+    );
+
+    impl Plugin for ReadsKeys {
+        fn name(&self) -> &'static str {
+            "reads-keys"
+        }
+
+        fn version(&self) -> &'static str {
+            "1"
+        }
+
+        fn reads(&self) -> &'static [&'static str] {
+            self.0
+        }
+
+        fn build(&self, settings: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
+            self.1.lock().unwrap().push(settings.parse()?);
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_plugin_that_reads_keys_of_the_file_gets_those_and_nothing_else() {
+        let file = |derp: &str| {
+            let text = format!(
+                "server_url = \"https://rs.example.com\"\n[oidc]\nissuer = \"https://id.example\"\n\
+                 client_id = \"id\"\nclient_secret = \"hunter2\"\n\
+                 [dns.certificates]\nresolvers = [\"192.0.2.1\"]\n\
+                 [derp]\nurls = []\n{derp}\n[derp.server]\nstun_listen_addr = \"0.0.0.0:3478\"\n"
+            );
+            Config::from_toml(&text).unwrap()
+        };
+        let reads = |keys| Arc::new(ReadsKeys(keys, Default::default()));
+        let plugin = reads(&["derp.mine", "derp.server.enabled", "derp.not.there"]);
+        let given = |config: &Config| {
+            let mut ours = own();
+            ours.push(plugin.clone());
+            Extensions::build_from(config, ours, &[])?;
+            anyhow::Ok(plugin.1.lock().unwrap().pop().unwrap())
+        };
+
+        // It is built without a section, with the keys as the file has
+        // them: a table whole, a key the server reads too, and not what
+        // the file leaves out.
+        let mine = given(&file("mine = { every = \"1h\" }")).unwrap();
+        let expected = serde_json::json!({
+            "derp": {"mine": {"every": "1h"}, "server": {"enabled": false}},
+        });
+        assert_eq!(mine, expected);
+        assert_eq!(
+            given(&file("")).unwrap()["derp"]["mine"],
+            serde_json::Value::Null
+        );
+        // A key of the server's own is given as the server has it now.
+        let mut changed = file("");
+        changed.derp.server.enabled = true;
+        assert_eq!(given(&changed).unwrap()["derp"]["server"]["enabled"], true);
+
+        // Without the plugin its key is one nobody reads, and so is a
+        // key that only looks like it.
+        let error = Extensions::build(&file("mine = 1"), &[]).unwrap_err();
+        assert!(error.to_string().contains("derp.mine"), "{error}");
+        let error = given(&file("mine_too = 1")).unwrap_err();
+        assert!(error.to_string().contains("derp.mine_too"), "{error}");
+
+        // A setting written for something else is given to no plugin,
+        // whether or not the file has it.
+        for key in [
+            "oidc",
+            "oidc.client_secret",
+            "dns.certificates",
+            "derp",
+            "derp.server",
+            "derp.server.stun_listen_addr",
+            "derp.server.private_key_path",
+            "derp.regions.nodes",
+            "server_url",
+        ] {
+            let keys = Box::leak(Box::new([key]));
+            let mut ours = own();
+            ours.push(reads(keys));
+            let error = Extensions::build_from(&file(""), ours, &[]).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains(&format!("reads {key} of")), "{error}");
+        }
+
+        // Only a plugin of rustscale's own may read keys of the file.
+        let added: Arc<dyn Plugin> = plugin.clone();
+        let error = Extensions::build(&file(""), &[added]).unwrap_err();
+        assert!(
+            error.to_string().contains("[plugins.reads-keys]"),
+            "{error}"
+        );
+
+        // Its settings are not in a section of its own.
+        let mut with_section = file("");
+        with_section.plugins = config("[plugins.reads-keys]").plugins;
+        let error = given(&with_section).unwrap_err().to_string();
+        assert!(
+            error.contains("the settings of reads-keys are derp.mine"),
+            "{error}"
+        );
+        #[cfg(feature = "derp-url")]
+        {
+            with_section.plugins = config("[plugins.derp-url]").plugins;
+            let error = given(&with_section).unwrap_err().to_string();
+            assert!(error.contains("derp.urls"), "{error}");
+        }
     }
 
     #[tokio::test]

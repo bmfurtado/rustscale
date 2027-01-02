@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# To ask every URL at once.
+futures-util.workspace = true
 # The system's CA store rather than a bundled one, so a map served behind a
 # private CA works once that CA is installed on the host.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }

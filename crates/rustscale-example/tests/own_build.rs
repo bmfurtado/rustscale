@@ -28,11 +28,21 @@ fn run(args: &[&str]) -> Output {
 /// A file with one relay, in a directory to keep for as long as it is
 /// needed.
 fn relay_file() -> (tempfile::TempDir, String) {
+    relay_file_with(900, "Home relay")
+}
+
+/// The text of a file with the relay `id`, called `name`.
+fn relay(id: u16, name: &str) -> String {
+    format!(
+        r#"{{"regions": [{{"id": {id}, "code": "home", "name": {name:?},
+        "nodes": [{{"name": "{id}a", "host_name": "derp.example.com", "derp_port": 443}}]}}]}}"#
+    )
+}
+
+fn relay_file_with(id: u16, name: &str) -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("relays.json");
-    let relay = r#"{"regions": [{"id": 900, "code": "home", "name": "Home relay",
-        "nodes": [{"name": "900a", "host_name": "derp.example.com", "derp_port": 443}]}]}"#;
-    std::fs::write(&path, relay).unwrap();
+    std::fs::write(&path, relay(id, name)).unwrap();
     let section = format!("[plugins.relay-file]\npath = {path:?}\n");
     (dir, section)
 }
@@ -79,7 +89,7 @@ fn a_build_with_a_plugin_names_it_and_checks_its_settings() {
 #[ignore = "needs docker; run in the integration CI job"]
 fn official_clients_get_the_relays_of_a_plugin() {
     require_docker!();
-    let (_dir, section) = relay_file();
+    let (dir, section) = relay_file();
     let server = RustscaleProcess::start(bin(), &format!("[derp]\nurls = []\n{section}")).unwrap();
     server.create_user("ops").unwrap();
     let key = server.create_auth_key("ops", &[]).unwrap();
@@ -90,14 +100,96 @@ fn official_clients_get_the_relays_of_a_plugin() {
         .unwrap();
     assert!(up.success, "{}\nServer log:\n{}", up.output, server.logs());
 
-    let map = node
-        .container()
-        .exec(&["tailscale", "debug", "derp-map"])
+    let relays = || {
+        let map = node
+            .container()
+            .exec(&["tailscale", "debug", "derp-map"])
+            .unwrap();
+        let map: serde_json::Value = serde_json::from_slice(&map.stdout).unwrap();
+        map["Regions"].clone()
+    };
+    let region = &relays()["900"];
+    assert_eq!(region["RegionName"], "Home relay", "{region}");
+    assert_eq!(region["Nodes"][0]["HostName"], "derp.example.com");
+
+    // The plugin tells the server when its file has changed, and the
+    // client, which stays connected, is sent the relays of the new one.
+    std::fs::write(dir.path().join("relays.json"), relay(901, "Second relay")).unwrap();
+    server.wait_until(
+        "the client has the new relays",
+        Duration::from_secs(30),
+        || relays()["901"]["RegionName"] == "Second relay",
+    );
+    assert!(relays()["900"].is_null(), "{}", relays());
+}
+
+#[test]
+fn a_plugin_is_started_by_a_server_that_serves_and_stopped_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = dir.path().join("held");
+    let config = format!("[derp]\nurls = []\n[plugins.lease]\npath = {held:?}\n");
+
+    // Checking the configuration starts nothing.
+    let file = dir.path().join("config.toml");
+    std::fs::write(
+        &file,
+        format!("server_url = \"https://rs.example.com\"\n{config}"),
+    )
+    .unwrap();
+    let mut configtest = Command::new(badges());
+    let out = configtest.arg("--config").arg(&file).arg("configtest");
+    let out = out.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!held.exists());
+
+    let mut server = RustscaleProcess::start(badges(), &config).unwrap();
+    assert!(held.exists(), "{}", server.logs());
+    server.stop().unwrap();
+    assert!(!held.exists(), "{}", server.logs());
+
+    // A server asked to stop while a plugin is still starting stops at
+    // once, and the plugin gives back what it had taken by then.
+    let slow = std::fs::read_to_string(server.config_file()).unwrap();
+    let lease = "[plugins.lease]\n";
+    assert!(slow.contains(lease), "{slow}");
+    let slow = slow.replace(lease, &format!("{lease}hang_at_start = true\n"));
+    std::fs::write(&file, slow).unwrap();
+    let mut starting = Command::new(badges());
+    let starting = starting.arg("--config").arg(&file).arg("serve");
+    let mut starting = starting
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .unwrap();
-    let map: serde_json::Value = serde_json::from_slice(&map.stdout).unwrap();
-    let region = &map["Regions"]["900"];
-    assert_eq!(region["RegionName"], "Home relay", "{map}");
-    assert_eq!(region["Nodes"][0]["HostName"], "derp.example.com", "{map}");
+    let wait = |what: &str, mut done: Box<dyn FnMut() -> bool>| {
+        let limit = std::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < limit, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let taken = held.clone();
+    wait("the plugin never started", Box::new(move || taken.exists()));
+    let pid = starting.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let stopped = std::time::Instant::now();
+    let status = starting.wait().unwrap();
+    assert!(status.success(), "{status}");
+    assert!(
+        stopped.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        stopped.elapsed()
+    );
+    assert!(!held.exists());
 }
 
 #[test]

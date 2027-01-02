@@ -14,6 +14,7 @@ pub mod derp_source;
 pub mod dns_propagation;
 pub mod dns_provider;
 pub mod policy_engine;
+pub mod service;
 pub mod store;
 
 /// One test for each named case of a suite, for the macros of the suites.

@@ -24,12 +24,14 @@ code.
   that ran on without its login or its relays would be worse.
 - **Building a plugin is synchronous and has no effects**, so that
   `configtest` can do it and check everything `serve` would. What needs
-  another service is done on first use.
+  another service is done on first use, or by a service the plugin adds
+  ([0045](0045-plugin-services.md)).
 - **Five kinds of plugin**: browser logins, credentials for devices,
   relays, DNS providers and databases. Our own pre-auth keys are judged
   before a plugin is asked, so a plugin does not see them. The policy
   engine stays ours: the policy commands, the API and the console expect
-  Tailscale's format.
+  Tailscale's format. A sixth kind, services that start and stop with
+  the server, came with [0045](0045-plugin-services.md).
 - **The configuration says that the database is a plugin's**, with
   `backend = "plugin"` in `[store]`, besides the plugin's own section. A
   server that changed to another database because a section came or went
@@ -60,6 +62,42 @@ A process or WebAssembly loader can come later without undoing this: it
 would be one more implementation of the same traits. The time to look again
 is when someone has a plugin that cannot be written in Rust, or that has to
 be added without a rebuild.
+
+## rustscale's own plugins come in the same way
+
+Added on 2027-01-02, when the maintainer chose it (#292).
+
+What rustscale brings itself was wired into the server by hand, with its
+settings as types of the server's. So the way in for plugins was used by
+the example plugin alone, and the server knew every setting of what are
+meant to be parts that can be left out.
+
+- **Our own plugins are `Plugin`s too**, and every server has them before
+  the ones its build adds. The fetched relays of `derp.urls` are the first;
+  the others follow one at a time.
+- **The configuration file does not change.** A plugin can name the keys
+  of the file it reads, in place of a section of its own
+  (`Plugin::reads`), and gets those keys and no others. The server no
+  longer knows what they mean. It still refuses a key in one of its
+  sections that nothing reads.
+- **A plugin that names keys is built for every server**, since leaving a
+  key out can mean something: without `derp.urls`, Tailscale's relays are
+  fetched. It decides itself whether it adds anything.
+- **It may name a key the server reads too.** Whether the server has
+  relays of its own decides what is fetched by default, so that plugin
+  reads `derp.regions` and `derp.server.enabled` as well.
+- **Only our own plugins may name keys.** One from outside that did
+  would run in every server unasked, which is against "a plugin without a
+  section is off", could take any setting of the file, and could claim a
+  whole section so that no misspelt key in it is refused. The server
+  does not start with one.
+- **A Cargo feature still leaves a plugin out of a build.** A build
+  without `derp-url` takes a file that asks for no fetched maps and
+  refuses one that asks for some, as before.
+
+The alternative was to move these settings to `[plugins.NAME]`, which
+would have every plugin configured alike. It changes a file that follows
+Headscale's where it can, for no gain to whoever runs a server.
 
 ## What it costs
 
