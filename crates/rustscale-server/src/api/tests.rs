@@ -345,12 +345,7 @@ fn calls() -> Vec<Call> {
             Value::Null,
             &["auth_keys"],
         ),
-        (
-            "DELETE",
-            "/api/rustscale/v1/keys/{id}",
-            Value::Null,
-            &["auth_keys"],
-        ),
+        ("DELETE", "/api/rustscale/v1/keys/{id}", Value::Null, &[]),
         ("POST", "/api/v2/users/{id}/delete", Value::Null, &["users"]),
         (
             "GET",
@@ -1421,9 +1416,9 @@ async fn local_users_are_created_renamed_and_listed_under_the_own_prefix() {
 }
 
 /// Under the own prefix keys are listed with what they begin with, who
-/// made them and whether they were used, expired and removed for good by
-/// those who manage keys, and created for another user by nobody but the
-/// administrator at the server's socket.
+/// made them and whether they were used, and expired by those who manage
+/// keys. Nobody but the administrator at the server's socket creates one
+/// for another user or removes one for good.
 #[tokio::test]
 async fn keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix() {
     let state = state().await;
@@ -1527,22 +1522,26 @@ async fn keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix(
         assert_eq!(listed[0]["withdrawn"], false);
     }
 
-    // Whoever manages keys ends one and removes one; who only reads
-    // them does neither.
+    // Whoever manages keys ends one; who only reads them does not.
+    // Nobody on the network removes one for good: revoking keeps it to
+    // be read, and what others made is not erased.
     let (first, second) = (bobs["id"].as_str().unwrap(), long["id"].as_str().unwrap());
     let expire = format!("{keys}/{second}/expire");
     let remove = format!("{keys}/{first}");
     for token in [&readers, &others] {
-        for (method, path) in [("POST", &expire), ("DELETE", &remove)] {
-            let (status, _) = call(&app, Some(token), method, path, None).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
-        }
+        let (status, _) = call(&app, Some(token), "POST", &expire, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
+    for token in [&owners, &client, &readers, &others] {
+        let (status, _) = call(&app, Some(token), "DELETE", &remove, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(store.list_auth_keys().await.unwrap().len(), 2);
     let (status, _) = call(&app, Some(&client), "POST", &expire, None).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(&app, Some(&owners), "DELETE", &remove, None).await;
+    let (status, _) = call(&socket, None, "DELETE", &remove, None).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(&app, Some(&owners), "DELETE", &remove, None).await;
+    let (status, _) = call(&socket, None, "DELETE", &remove, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (_, listed) = call(&app, Some(&owners), "GET", keys, None).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
@@ -1555,15 +1554,11 @@ async fn keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix(
     assert_eq!(status, StatusCode::OK);
     let (_, listed) = call(&app, Some(&owners), "GET", keys, None).await;
     assert_eq!(listed[0]["withdrawn"], true);
-    for path in [format!("{keys}/x"), format!("{keys}/99/expire")] {
-        let method = if path.ends_with("expire") {
-            "POST"
-        } else {
-            "DELETE"
-        };
-        let (status, _) = call(&app, Some(&owners), method, &path, None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
-    }
+    let (status, _) = call(&socket, None, "DELETE", &format!("{keys}/x"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let gone = format!("{keys}/99/expire");
+    let (status, _) = call(&app, Some(&owners), "POST", &gone, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // The log names who did what.
     let far = SystemTime::now() + Duration::from_secs(60);
@@ -1584,7 +1579,7 @@ async fn keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix(
             ("auth-key.create", Actor::Admin),
             ("auth-key.create", Actor::Admin),
             ("auth-key.expire", by_client),
-            ("auth-key.delete", Actor::User(owner.id)),
+            ("auth-key.delete", Actor::Admin),
             ("auth-key.revoke", Actor::User(owner.id)),
         ]
     );

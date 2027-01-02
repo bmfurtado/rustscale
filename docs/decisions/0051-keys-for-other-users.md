@@ -33,9 +33,14 @@ endpoint the network is served too could give it to more.
   `oauth-client:<id>`), `used` and `withdrawn` (someone revoked it;
   Tailscale's `revoked` is also set by a one-off key's use) beside it. For whoever reads keys
   through Tailscale's endpoint (scope `auth_keys:read`).
-- `POST /api/rustscale/v1/keys/{id}/expire` and
-  `DELETE /api/rustscale/v1/keys/{id}`, for whoever manages keys
-  there (scope `auth_keys`).
+- `POST /api/rustscale/v1/keys/{id}/expire`, for whoever manages keys
+  there (scope `auth_keys`): they can revoke a key already, which ends
+  it as surely.
+- `DELETE /api/rustscale/v1/keys/{id}` removes a key so that nothing
+  of it is left to read. **It answers only the administrator at the
+  server's socket**, who alone could do it before: over the network a
+  key is revoked, and stays to be seen, so that whoever manages keys
+  does not erase the record of what others made.
 - `POST /api/rustscale/v1/keys` takes Tailscale's request for a key
   and beside it `user` and `createdBy`; without `expirySeconds` the
   key does not expire. **It answers only the administrator at the

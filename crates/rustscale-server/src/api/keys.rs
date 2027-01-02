@@ -470,6 +470,22 @@ fn the_one<'a>(
     }
 }
 
+/// Refuses everyone but the administrator at the server's socket, for
+/// what the network's callers could not do before it was served here
+/// (decision 0051).
+fn at_the_socket(caller: &Caller, what: &str) -> ApiResult<()> {
+    match caller {
+        Caller::Admin => Ok(()),
+        _ => Err(ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            format!(
+                "calling actor does not have enough permissions to perform this function: \
+                 {what} at the server's admin socket"
+            ),
+        )),
+    }
+}
+
 /// `POST /api/rustscale/v1/keys`: create a key for a user created here,
 /// on a user's behalf, or one that does not expire.
 ///
@@ -482,13 +498,7 @@ pub(super) async fn create_own(
     caller: Caller,
     ApiJson(request): ApiJson<CreateOwnKey>,
 ) -> ApiResult<Json<OwnKey>> {
-    if !matches!(caller, Caller::Admin) {
-        return Err(ApiError::new(
-            axum::http::StatusCode::FORBIDDEN,
-            "calling actor does not have enough permissions to perform this function: a key \
-             for another user is created at the server's admin socket",
-        ));
-    }
+    at_the_socket(&caller, "a key for another user is created")?;
     if request.description.chars().count() > MAX_DESCRIPTION {
         return Err(ApiError::bad_request(format!(
             "description must be at most {MAX_DESCRIPTION} characters"
@@ -571,14 +581,17 @@ pub(super) async fn expire(
 }
 
 /// `DELETE /api/rustscale/v1/keys/{id}`: remove the key at once, so
-/// that nothing is left to see of it. Tailscale's `DELETE` revokes one
-/// and keeps it to be read. The devices it joined stay.
+/// that nothing is left to see of it. The devices it joined stay.
+///
+/// Only for the administrator at the server's socket. Over the network
+/// a key is revoked through Tailscale's `DELETE`, which keeps it to be
+/// read: whoever manages keys does not erase what others made.
 pub(super) async fn remove(
     State(state): State<AppState>,
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<()> {
-    allow_keys(&caller, Action::WriteKeys)?;
+    at_the_socket(&caller, "a key is removed for good")?;
     match state
         .tailnet
         .delete_auth_key(caller.actor(), key_id(&id)?)

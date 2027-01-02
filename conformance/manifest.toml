@@ -1503,7 +1503,7 @@ tests = [
 id = "api.own-keys"
 area = "api-v2"
 source = "rustscale"
-description = "Under rustscale's own prefix, what Tailscale's keys have no place for (`/api/rustscale/v1/keys`): a list of every pre-auth key with what it begins with, who made it and whether it was used, expiring a key and removing one for good, for the callers and scopes of Tailscale's key endpoints; and creating a key for a user created here, on a user's behalf or without an end, which only the administrator at the server's socket may (docs/decisions/0051)"
+description = "Under rustscale's own prefix, what Tailscale's keys have no place for (`/api/rustscale/v1/keys`): a list of every pre-auth key with what it begins with, who made it and whether it was used, and expiring a key, for the callers and scopes of Tailscale's key endpoints; and creating a key for a user created here, on a user's behalf or without an end, and removing a key for good, which only the administrator at the server's socket may (docs/decisions/0051)"
 status = "implemented"
 tests = [
     "rustscale-server::keys_for_others_are_made_at_the_socket_and_listed_under_the_own_prefix",
