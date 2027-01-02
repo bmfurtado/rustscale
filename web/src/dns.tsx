@@ -365,6 +365,15 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
   /** What was typed and ticked. */
   const typed = (): Address[] =>
     parseList(text).map((address) => ({ address, useWithExitNode: marked.includes(address) }));
+  /**
+   * Change part of the settings where there is no address for it alone:
+   * all are sent, as they are now and not as they were when the page was
+   * read.
+   */
+  const changeConfiguration = async (change: (now: Answer) => Partial<Configuration>) => {
+    const now = (await get(`${PATH}/configuration`)) as Answer;
+    await post(`${PATH}/configuration`, { ...now, ...change(now) });
+  };
   const dialog = (
     title: string,
     action: string,
@@ -452,13 +461,10 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
       return dialog(
         asking.on ? "Replace machines' own nameservers?" : "Stop replacing machines' nameservers?",
         asking.on ? "Replace" : "Stop replacing",
-        async () => {
-          // There is no address for this one alone, so all are sent, as
-          // they are now and not as they were when the page was read.
-          const now = (await get(`${PATH}/configuration`)) as Answer;
-          const preferences = { ...now.preferences, overrideLocalDNS: asking.on };
-          await post(`${PATH}/configuration`, { ...now, preferences });
-        },
+        () =>
+          changeConfiguration((now) => ({
+            preferences: { ...now.preferences, overrideLocalDNS: asking.on },
+          })),
         <p>
           {asking.on
             ? "Every machine will ask the nameservers on this page, whatever network it is in."
@@ -469,7 +475,7 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
       return dialog(
         "Nameservers",
         "Save",
-        () => post(`${PATH}/nameservers`, { dns: typed() }),
+        () => changeConfiguration(() => ({ nameservers: typed() })),
         nameservers(),
       );
     case "search-domains":
@@ -494,7 +500,7 @@ function Change({ asking, settings, onDone, onClose }: ChangeProps) {
           if (!known && Object.hasOwn(settings.splitDNS, wanted)) {
             throw new ApiError(400, `${wanted} has nameservers already: edit them instead.`);
           }
-          await patch(`${PATH}/split-dns`, { [wanted]: list });
+          await changeConfiguration((now) => ({ splitDNS: { ...now.splitDNS, [wanted]: list } }));
         },
         <>
           {!known && (

@@ -58,9 +58,14 @@ address and its certificates are checked against it at start.
   device that uses an exit node asks the exit node for every name but
   those a marked nameserver is there for. Clients follow the mark of a
   global nameserver only where those replace the device's own
-  (`override_local_dns`), which the console says. A nameserver that
-  stays and comes without a mark, as an address alone, keeps its own.
+  (`override_local_dns`), which the console says. As on Tailscale, only
+  the API's `/configuration` knows the mark. A nameserver that stays on
+  a list set through `/nameservers` or `/split-dns` keeps its own;
   Tailscale's documentation does not say what its service does there.
+- **The console sets the mark through `/configuration`**, which takes all
+  DNS settings at once. It sends the others as they are at that moment,
+  so of two people who save at the same moment, one can undo the other's
+  change.
 - **Those who manage the network change DNS**: Owners, Admins and
   Network admins, as on Tailscale. IT admins, Billing admins and
   Auditors see it. The API scope is `dns`.
@@ -71,14 +76,6 @@ address and its certificates are checked against it at start.
   not turn it on without one. Here the two are independent, as in
   Headscale: clients answer for the tailnet's names without any
   nameserver.
-- Proposed, not yet agreed with the maintainer: `/nameservers` and
-  `/split-dns` also take a nameserver as an object with its mark
-  (`{"address": "...", "useWithExitNode": true}`). On Tailscale only
-  `/configuration` knows the mark. The console needs this to change one
-  list in one request. The alternative is that it uses
-  `/configuration`, as the API is on Tailscale: it then sends back every
-  DNS setting as it read them, and undoes what someone else changed in
-  between.
 
 ## Alternatives
 
@@ -87,5 +84,8 @@ address and its certificates are checked against it at start.
   would silently do nothing after the first start.
 - **Everything stays in the file.** The console would show DNS settings
   and change none.
+- **`/nameservers` and `/split-dns` also take a nameserver with its
+  mark**, so that the console changes one list in one request. The
+  maintainer chose the same API as Tailscale's instead (2027-01-02).
 
 Headscale keeps all of them in its file.

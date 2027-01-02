@@ -2583,25 +2583,6 @@ async fn nameservers_are_marked_for_use_with_an_exit_node() {
             "lab.example.com": [of("10.0.0.53", false)],
         })
     );
-
-    // Said with the address, the mark is changed there too, and nothing
-    // else is.
-    let list = json!({"dns": [of("2620:fe::fe", true), of("9.9.9.9", false)]});
-    dns("POST", "nameservers", Some(list)).await;
-    let split = json!({"lab.example.com": [of("10.0.0.53", true)]});
-    let answer = dns("PATCH", "split-dns", Some(split)).await;
-    assert_eq!(answer["lab.example.com"], json!(["10.0.0.53"]));
-    assert_eq!(
-        dns("GET", "configuration", None).await,
-        json!({
-            "nameservers": [of("2620:fe::fe", true), of("9.9.9.9", false)],
-            "splitDNS": {
-                "corp.example.com": [of("10.0.0.53", true)],
-                "lab.example.com": [of("10.0.0.53", true)],
-            },
-            "preferences": {"overrideLocalDNS": true, "magicDNS": true},
-        })
-    );
 }
 
 /// What clients could not use, or this server cannot do, is refused, and
@@ -2618,7 +2599,12 @@ async fn dns_settings_that_cannot_be_are_refused() {
         (
             "POST",
             "nameservers",
-            json!({"dns": [{"address": "9.9.9.9", "useWithExitNodes": true}]}),
+            json!({"dns": [{"address": "9.9.9.9"}]}),
+        ),
+        (
+            "PATCH",
+            "split-dns",
+            json!({"a.example.com": [{"address": "9.9.9.9"}]}),
         ),
         (
             "POST",

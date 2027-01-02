@@ -50,49 +50,19 @@ fn resolver(address: &str, use_with_exit_node: bool) -> ApiResult<Resolver> {
     })
 }
 
-/// A nameserver in a request to the endpoints that list addresses alone
-/// on Tailscale. Ours also take one with its mark, so that it can be
-/// changed without sending all the other settings along.
-#[derive(Debug, Deserialize)]
-#[serde(
-    untagged,
-    expecting = "a nameserver is an address, or an object with its `address` and `useWithExitNode`"
-)]
-pub(super) enum Nameserver {
-    Text(String),
-    Address(Address),
+fn resolvers(list: &[String]) -> ApiResult<Vec<Resolver>> {
+    list.iter().map(|text| resolver(text, false)).collect()
 }
 
-/// A nameserver, and whether it is to be used with an exit node if the
-/// request says so.
-type Asked = (Resolver, Option<bool>);
-
-fn asked(list: &[Nameserver]) -> ApiResult<Vec<Asked>> {
-    list.iter()
-        .map(|nameserver| {
-            let (address, mark) = match nameserver {
-                Nameserver::Text(address) => (address, None),
-                Nameserver::Address(asked) => (&asked.address, Some(asked.use_with_exit_node)),
-            };
-            Ok((resolver(address, false)?, mark))
-        })
-        .collect()
-}
-
-/// The nameservers of `list`, which replaces `before`. One that stays and
-/// comes without a mark keeps what was said of it.
-fn replacing(before: &[Resolver], list: Vec<Asked>) -> Vec<Resolver> {
-    let marked = |resolver: &Resolver| {
-        before
+/// `list` as somebody gave it who cannot say which nameservers are used
+/// with an exit node: those that stay keep what was said of them.
+fn with_marks_of(mut list: Vec<Resolver>, before: &[Resolver]) -> Vec<Resolver> {
+    for resolver in &mut list {
+        resolver.use_with_exit_node = before
             .iter()
-            .any(|old| old.addr == resolver.addr && old.use_with_exit_node)
-    };
-    list.into_iter()
-        .map(|(resolver, mark)| Resolver {
-            use_with_exit_node: mark.unwrap_or_else(|| marked(&resolver)),
-            ..resolver
-        })
-        .collect()
+            .any(|old| old.addr == resolver.addr && old.use_with_exit_node);
+    }
+    list
 }
 
 fn texts(list: &[Resolver]) -> Vec<String> {
@@ -127,7 +97,7 @@ pub(super) async fn nameservers(
 #[derive(Debug, Deserialize)]
 pub(super) struct SetNameservers {
     #[serde(deserialize_with = "Option::deserialize")]
-    dns: Option<Vec<Nameserver>>,
+    dns: Option<Vec<String>>,
 }
 
 /// `POST /api/v2/tailnet/{tailnet}/dns/nameservers`: replace the
@@ -139,9 +109,9 @@ pub(super) async fn set_nameservers(
     ApiJson(request): ApiJson<SetNameservers>,
 ) -> ApiResult<Json<Nameservers>> {
     may_change(&state, &caller, &tailnet)?;
-    let nameservers = asked(&request.dns.unwrap_or_default())?;
+    let nameservers = resolvers(&request.dns.unwrap_or_default())?;
     let now = change(&state, &caller, |before| DnsChoices {
-        nameservers: Some(replacing(&before.nameservers, nameservers)),
+        nameservers: Some(with_marks_of(nameservers, &before.nameservers)),
         ..DnsChoices::default()
     })
     .await?;
@@ -239,23 +209,23 @@ fn split_texts(settings: &DnsSettings) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-fn split_asked(request: &SplitDns<Nameserver>) -> ApiResult<BTreeMap<String, Vec<Asked>>> {
+fn split_resolvers(request: &SplitDns<String>) -> ApiResult<BTreeMap<String, Vec<Resolver>>> {
     let split = request.iter();
     split
-        .map(|(domain, list)| Ok((domain.clone(), asked(list.as_deref().unwrap_or(&[]))?)))
+        .map(|(domain, list)| Ok((domain.clone(), resolvers(list.as_deref().unwrap_or(&[]))?)))
         .collect()
 }
 
-/// [`replacing`] for each domain of `split`.
-fn split_replacing(
+/// [`with_marks_of`] for each domain.
+fn split_with_marks_of(
+    split: BTreeMap<String, Vec<Resolver>>,
     before: &BTreeMap<String, Vec<Resolver>>,
-    split: BTreeMap<String, Vec<Asked>>,
 ) -> BTreeMap<String, Vec<Resolver>> {
     split
         .into_iter()
         .map(|(domain, list)| {
             let before = before.get(&domain).map_or(&[][..], Vec::as_slice);
-            let list = replacing(before, list);
+            let list = with_marks_of(list, before);
             (domain, list)
         })
         .collect()
@@ -277,13 +247,13 @@ pub(super) async fn update_split_dns(
     State(state): State<AppState>,
     caller: Caller,
     Path(tailnet): Path<String>,
-    ApiJson(request): ApiJson<SplitDns<Nameserver>>,
+    ApiJson(request): ApiJson<SplitDns<String>>,
 ) -> ApiResult<Json<BTreeMap<String, Vec<String>>>> {
     may_change(&state, &caller, &tailnet)?;
-    let changes = split_asked(&request)?;
+    let changes = split_resolvers(&request)?;
     let now = change(&state, &caller, |before| {
         let mut split = before.split.clone();
-        split.extend(split_replacing(&before.split, changes));
+        split.extend(split_with_marks_of(changes, &before.split));
         split.retain(|_, list| !list.is_empty());
         DnsChoices {
             split: Some(split),
@@ -299,13 +269,13 @@ pub(super) async fn set_split_dns(
     State(state): State<AppState>,
     caller: Caller,
     Path(tailnet): Path<String>,
-    ApiJson(request): ApiJson<SplitDns<Nameserver>>,
+    ApiJson(request): ApiJson<SplitDns<String>>,
 ) -> ApiResult<Json<BTreeMap<String, Vec<String>>>> {
     may_change(&state, &caller, &tailnet)?;
-    let mut split = split_asked(&request)?;
+    let mut split = split_resolvers(&request)?;
     split.retain(|_, list| !list.is_empty());
     let now = change(&state, &caller, |before| DnsChoices {
-        split: Some(split_replacing(&before.split, split)),
+        split: Some(split_with_marks_of(split, &before.split)),
         ..DnsChoices::default()
     })
     .await?;
