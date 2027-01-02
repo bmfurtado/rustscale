@@ -1112,6 +1112,8 @@ tests = [
     "rustscale-store-sqlite::concurrent_use_of_a_key_has_one_winner",
     "rustscale-store-sqlite::migrations_apply_once_and_in_order",
     "rustscale-store-sqlite::newer_database_is_refused",
+    "rustscale-store-sqlite::reads_do_not_wait_for_a_transaction",
+    "rustscale-store-sqlite::the_database_is_in_wal_mode",
 ]
 
 [[feature]]
