@@ -325,3 +325,81 @@ fn clients_are_given_the_attributes_the_policy_targets_at_them() {
     assert!(table.contains("100.64.0.2 (off)"), "{table}");
     assert!(!table.contains("100.64.0.1 (off)"), "{table}");
 }
+
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_policy_gives_access_by_dns_zone() {
+    require_docker!();
+    let (net, _relay, server) = setup();
+    for zone in ["lisbon", "porto"] {
+        server.admin(&["zones", "create", zone]).unwrap();
+    }
+    let join = |user: &str, name: &str, zone: &str| {
+        server.create_user(user).unwrap();
+        let key = server.create_auth_key(user, &["--zone", zone]).unwrap();
+        let node = TailscaleNode::start(&net, name).unwrap();
+        server.join(&node, &key);
+        node
+    };
+    let desk = join("alice", "desk", "lisbon");
+    let nas = join("bob", "nas", "lisbon");
+    let laptop = join("carol", "laptop", "porto");
+    nas.serve_greeting(8080, "lisbon").unwrap();
+    let address = nas.ipv4().unwrap();
+    let wait = Duration::from_secs(30);
+
+    let policy = |zone: &str| {
+        format!(
+            r#"{{"acls": [{{"action": "accept", "src": ["zone:{zone}"], "dst": ["zone:lisbon:8080"]}}]}}"#
+        )
+    };
+    let refused = server.set_policy(&policy("faro")).unwrap_err().to_string();
+    assert!(refused.contains("zone not found"), "{refused}");
+    server.set_policy(&policy("lisbon")).unwrap();
+    desk.wait_for_peer_names(&["nas"], wait).unwrap();
+    laptop.wait_for_peer_names(&[], wait).unwrap();
+    let reach = |from: &TailscaleNode| from.read_greeting(&address, 8080, Duration::from_secs(10));
+    assert_eq!(reach(&desk).unwrap(), "lisbon");
+    assert!(reach(&laptop).is_err());
+
+    // Access goes with the zone: who moves in has it, who moves out not.
+    let place = |name: &str, zone: &str| {
+        let nodes = server.nodes().unwrap();
+        let node = nodes.iter().find(|node| node["hostname"] == name).unwrap();
+        let id = node["id"].to_string();
+        server
+            .admin(&["nodes", "set-zone", "--identifier", &id, zone])
+            .unwrap();
+    };
+    place("laptop", "lisbon");
+    place("desk", "porto");
+    desk.wait_for_peer_names(&[], wait).unwrap();
+    server.eventually(wait, || match reach(&laptop) {
+        Ok(greeting) if greeting == "lisbon" => Ok(()),
+        other => Err(format!("{other:?}")),
+    });
+    assert!(reach(&desk).is_err());
+
+    // One rule for all zones: each reaches its own devices alone.
+    server
+        .set_policy(
+            r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["autogroup:self-zone:8080"]}]}"#,
+        )
+        .unwrap();
+    laptop.wait_for_peer_names(&["nas"], wait).unwrap();
+    desk.wait_for_peer_names(&[], wait).unwrap();
+    place("nas", "porto");
+    desk.wait_for_peer_names(&["nas"], wait).unwrap();
+    laptop.wait_for_peer_names(&[], wait).unwrap();
+    server.eventually(wait, || match reach(&desk) {
+        Ok(greeting) if greeting == "lisbon" => Ok(()),
+        other => Err(format!("{other:?}")),
+    });
+    assert!(reach(&laptop).is_err());
+    server.set_policy(&policy("lisbon")).unwrap();
+
+    // The zone cannot be taken from under the policy.
+    place("laptop", "porto");
+    let refused = server.admin(&["zones", "delete", "lisbon"]).unwrap_err();
+    assert!(refused.to_string().contains("policy"), "{refused}");
+}

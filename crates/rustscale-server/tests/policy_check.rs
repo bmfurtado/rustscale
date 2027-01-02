@@ -103,3 +103,24 @@ fn policy_check_accepts_and_refuses_files_without_a_server() {
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("absent.hujson"));
 }
+
+#[test]
+fn policy_check_says_when_it_leaves_tests_to_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = |source: &str| {
+        format!(
+            r#"{{
+                "tagOwners": {{"tag:web": []}},
+                "acls": [{{"action": "accept", "src": ["{source}"], "dst": ["tag:web:443"]}}],
+                "tests": [{{"src": "{source}", "accept": ["tag:web:443"]}}],
+            }}"#
+        )
+    };
+    for (source, left) in [("zone:lisbon", true), ("alice@", false)] {
+        let checked = check(dir.path(), "policy.hujson", &policy(source));
+        assert!(checked.status.success(), "{checked:?}");
+        assert_eq!(String::from_utf8_lossy(&checked.stdout), "policy ok\n");
+        let stderr = String::from_utf8_lossy(&checked.stderr);
+        assert_eq!(stderr.contains("tests were not run"), left, "{stderr}");
+    }
+}

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use rustscale_plugin_api::{PluginError, StoreOps};
+use rustscale_plugin_api::{PluginError, StoreOps, TailnetView};
 use rustscale_types::{Actor, Node, NodeId, Role};
 
 use crate::credentials::still_may;
@@ -119,17 +119,18 @@ impl Tailnet {
     }
 
     /// Remove the DNS zone `name`. Returns whether there was one. Fails
-    /// with [`PluginError::Conflict`] while a device is in it or an auth
-    /// key that still works places devices there.
+    /// with [`PluginError::Conflict`] while a device is in it, an auth key
+    /// that still works places devices there, or the policy names it.
     pub async fn delete_zone(&self, name: &str) -> CoreResult<bool> {
         let ctx = self.ctx();
         let deleted = within(&ctx, async {
             let tx = self.store().begin().await?;
             let mut settings = tx.tailnet_settings().await?;
+            let before = settings.zones.clone();
             if !settings.zones.remove(name) {
                 return Ok(None);
             }
-            let nodes = tx.list_nodes().await?;
+            let mut nodes = tx.list_nodes().await?;
             let inside = nodes
                 .iter()
                 .filter(|n| n.zone.as_deref() == Some(name))
@@ -150,6 +151,31 @@ impl Tailnet {
                     key.id.0
                 ))
                 .into());
+            }
+            // Whether the policy names the zone only its engine knows: it
+            // then refuses the policy for a tailnet without it. What it
+            // has against the policy already is no reason to keep a zone.
+            if let Some(engine) = self.plugins.policy.as_deref()
+                && let Some(text) = tx.policy().await?
+            {
+                let users = tx.list_users().await?;
+                nodes.retain(|n| n.approved);
+                let refusal = |zones: &BTreeSet<String>| {
+                    let view = TailnetView {
+                        users: &users,
+                        nodes: &nodes,
+                        zones,
+                    };
+                    engine.check(&ctx, Some(view), &text).err()
+                };
+                if let Some(e) = refusal(&settings.zones)
+                    && refusal(&before).map(|e| e.to_string()) != Some(e.to_string())
+                {
+                    return Err(PluginError::Conflict(format!(
+                        "the policy needs the DNS zone {name:?}: take it out of the policy first"
+                    ))
+                    .into());
+                }
             }
             tx.set_tailnet_settings(&settings).await?;
             Ok(Some(tx))

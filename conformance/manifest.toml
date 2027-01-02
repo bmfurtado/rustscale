@@ -1695,9 +1695,19 @@ id = "ext.dns-zones"
 area = "dns"
 source = "rustscale"
 description = "DNS zones: devices placed in subdomains of the base domain, with names unique in each (docs/decisions/0039)"
-# The policy does not know zones yet (#33).
-status = "partial"
+status = "implemented"
 tests = [
+    "rustscale-server::a_policy_gives_access_by_dns_zone",
+    "rustscale-server::an_ssh_rule_opens_a_dns_zone_but_nobodys_own_device_to_others",
+    "rustscale-policy::a_zones_tagged_devices_open_to_all_and_a_persons_to_them_alone",
+    "rustscale-policy::a_check_from_a_zone_is_for_its_people_alone",
+    "rustscale-policy::a_policy_names_the_devices_in_a_dns_zone",
+    "rustscale-policy::a_rule_to_the_sources_own_zone_opens_each_zone_to_itself",
+    "rustscale-policy::a_rule_to_the_sources_own_zone_stays_in_each_zone",
+    "rustscale-policy::a_policy_that_names_an_unknown_dns_zone_is_refused",
+    "rustscale-policy::tests_about_dns_zones_are_left_to_the_server",
+    "rustscale-server::policy_check_says_when_it_leaves_tests_to_the_server",
+    "rustscale-core::a_zone_the_policy_names_is_not_deleted",
     "rustscale-server::clients_find_each_other_by_the_dns_zones_they_are_in",
     "rustscale-server::admin_zones_are_managed_and_nodes_placed_in_them",
     "rustscale-server::devices_are_placed_in_dns_zones",

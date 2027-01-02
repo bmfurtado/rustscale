@@ -13,8 +13,9 @@ pub(crate) enum OAuthClientsCommand {
         /// What the client may do: all, auth_keys (create and delete
         /// pre-auth keys), devices:core (list, delete, name, tag and
         /// approve devices), devices:routes (enable the routes a device
-        /// serves), policy_file (replace the policy file, and with it
-        /// who may do what), dns (change DNS settings) or
+        /// serves), devices:zones (place devices in DNS zones, now or by
+        /// the keys it creates), policy_file (replace the policy file, and with it
+        /// who may do what), dns (change DNS settings and define zones) or
         /// feature_settings (change the tailnet's settings), or one of
         /// them followed by :read for reading only. May be repeated.
         #[arg(short, long = "scope", required = true)]

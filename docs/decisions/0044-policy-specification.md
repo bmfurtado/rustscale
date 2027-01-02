@@ -55,7 +55,17 @@ Lean is needed to run these checks and not to build or run the server.
 Answers to what a device itself began, which the client lets in whatever
 the policy says.
 
-What capabilities (`app`) reach a device, SSH rules,
-`nodeAttrs`, `autoApprovers`, who may give a tag, and which policies are
-refused. That trying the chosen addresses and ports tries everything is
-argued in a comment, not proved.
+How long an SSH check lasts. Of the policies that are refused, those
+refused over how something is written (a port, a time, a capability's
+name) or over the policy's own tests: the specification only says which
+names may stand where, and that they have to be defined. Nor does it
+describe what is refused in `derpMap` and `ipPool`, or a field that does
+not exist. Tailscale also refuses `user:*@domain` for a domain that is not
+the organization's; our server has no list of those, and takes any.
+
+A rule without destinations is no rule to the specification, whatever it
+has as sources.
+
+No capture shows what Tailscale says to someone who asks for a tag, so who
+may give one is only compared with the engine. That trying the chosen
+addresses and ports tries everything is argued in a comment, not proved.

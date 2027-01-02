@@ -58,6 +58,9 @@ pub enum AutoGroup {
     Tagged,
     /// The devices of the same user as the destination device.
     SelfDevices,
+    /// The devices in the same DNS zone as the source. Ours, not
+    /// Tailscale's, which has no zones.
+    SelfZone,
     /// Every address, including ones outside the tailnet.
     DangerAll,
     /// The untagged devices of the users holding a role:
@@ -72,6 +75,7 @@ impl AutoGroup {
             "autogroup:member" => Self::Member,
             "autogroup:tagged" => Self::Tagged,
             "autogroup:self" => Self::SelfDevices,
+            "autogroup:self-zone" => Self::SelfZone,
             "autogroup:danger-all" => Self::DangerAll,
             other => match role_autogroup(other) {
                 Some(role) => Self::Role(role),
@@ -86,6 +90,7 @@ impl AutoGroup {
             Self::Member => "autogroup:member",
             Self::Tagged => "autogroup:tagged",
             Self::SelfDevices => "autogroup:self",
+            Self::SelfZone => "autogroup:self-zone",
             Self::DangerAll => "autogroup:danger-all",
             Self::Role(Role::Owner) => "autogroup:owner",
             Self::Role(Role::Admin) => "autogroup:admin",
@@ -122,6 +127,9 @@ pub enum Alias {
     Group(String),
     /// `tag:name`.
     Tag(String),
+    /// `zone:name`: the devices in a DNS zone. Holds the zone's name.
+    /// Not Tailscale's, which has no zones.
+    Zone(String),
     /// A name from the `hosts` section.
     Host(String),
     /// A literal address or CIDR prefix.
@@ -144,6 +152,10 @@ impl Alias {
             Ok(Self::Group(text.to_owned()))
         } else if text.starts_with("tag:") {
             Ok(Self::Tag(text.to_owned()))
+        } else if let Some(zone) = text.strip_prefix("zone:")
+            && !zone.is_empty()
+        {
+            Ok(Self::Zone(zone.to_owned()))
         } else if text.starts_with("autogroup:") {
             AutoGroup::parse(text).map(Self::AutoGroup)
         } else if !text.is_empty() && !text.contains(':') {
@@ -195,9 +207,10 @@ impl Owner {
                 group @ (AutoGroup::Member | AutoGroup::Tagged | AutoGroup::Role(_)) => {
                     Ok(Self::AutoGroup(group))
                 }
-                AutoGroup::Internet | AutoGroup::SelfDevices | AutoGroup::DangerAll => {
-                    invalid(format!("{text:?} not valid as an owner"))
-                }
+                AutoGroup::Internet
+                | AutoGroup::SelfDevices
+                | AutoGroup::SelfZone
+                | AutoGroup::DangerAll => invalid(format!("{text:?} not valid as an owner")),
             }
         } else if text.contains('@') {
             Ok(Self::User(user_name(text)))
@@ -503,7 +516,10 @@ impl Policy {
                     return invalid(format!("{host:?}: invalid address"));
                 }
                 Alias::AutoGroup(
-                    group @ (AutoGroup::SelfDevices | AutoGroup::Internet | AutoGroup::DangerAll),
+                    group @ (AutoGroup::SelfDevices
+                    | AutoGroup::SelfZone
+                    | AutoGroup::Internet
+                    | AutoGroup::DangerAll),
                 ) => {
                     return invalid(format!(
                         "{:?} not valid as a nodeAttrs target",
@@ -565,7 +581,9 @@ impl Policy {
                 Alias::Host(host) if !self.hosts.contains_key(host) => {
                     return invalid(format!("src=host not found: {host:?}"));
                 }
-                Alias::AutoGroup(group @ (AutoGroup::SelfDevices | AutoGroup::Internet)) => {
+                Alias::AutoGroup(
+                    group @ (AutoGroup::SelfDevices | AutoGroup::SelfZone | AutoGroup::Internet),
+                ) => {
                     return invalid(format!(
                         "{:?} not valid on the src side of a rule",
                         group.as_str()
@@ -681,7 +699,9 @@ impl Policy {
                 Alias::Host(host) if !self.hosts.contains_key(host) => {
                     return invalid(format!("src=host not found: {host:?}"));
                 }
-                Alias::AutoGroup(group @ (AutoGroup::SelfDevices | AutoGroup::Internet)) => {
+                Alias::AutoGroup(
+                    group @ (AutoGroup::SelfDevices | AutoGroup::SelfZone | AutoGroup::Internet),
+                ) => {
                     return invalid(format!(
                         "{:?} not valid on the src side of a rule",
                         group.as_str()
@@ -1971,6 +1991,28 @@ mod tests {
         match grants(grant) {
             Err(PolicyError::Invalid(message)) => message,
             other => panic!("expected the policy to be rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_host_name_that_could_be_read_as_something_else_is_refused() {
+        for name in ["", "db:22", "alice@"] {
+            let err = Policy::parse(&format!(r#"{{"hosts": {{"{name}": "10.0.0.1"}}}}"#));
+            assert_eq!(
+                err.unwrap_err().to_string(),
+                format!("invalid host name {name:?}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_destination_needs_both_an_alias_and_ports() {
+        for dst in [":22", "*:"] {
+            let acl = format!(r#"{{"action": "accept", "src": ["*"], "dst": ["{dst}"]}}"#);
+            assert_eq!(
+                rejected(&acl),
+                format!("dst={dst:?}: must be written as alias:ports")
+            );
         }
     }
 

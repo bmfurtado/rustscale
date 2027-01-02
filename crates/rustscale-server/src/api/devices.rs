@@ -422,7 +422,7 @@ pub(super) async fn set_zone(
     Path(id): Path<String>,
     ApiJson(request): ApiJson<SetZone>,
 ) -> ApiResult<()> {
-    allow(&caller, Action::WriteDns)?;
+    allow(&caller, Action::PlaceDevices)?;
     let id = device_id(&id)?;
     match state
         .tailnet

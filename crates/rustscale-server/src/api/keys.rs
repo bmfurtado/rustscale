@@ -209,7 +209,7 @@ pub(super) async fn create(
     // To place a device takes the same right whether it is there already
     // or joins with the key.
     if create.zone.is_some() {
-        allow(&caller, Action::WriteDns)?;
+        allow(&caller, Action::PlaceDevices)?;
     }
     let tags: BTreeSet<String> = create.tags.into_iter().collect();
     let (user, held) = match &caller {

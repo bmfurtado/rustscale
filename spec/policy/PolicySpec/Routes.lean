@@ -29,6 +29,7 @@ def Tailnet.ofUser (t : Tailnet) (d : Device) : Tailnet :=
 /-- The rule connects two addresses, as far as it concerns `viewer`. -/
 def concerns (viewer : Device) (r : Rule) (src dst : Addr) : Bool :=
   if r.destination = .self then toSelf p (t.ofUser viewer) r.sources src dst
+  else if r.destination = .selfZone then toSelfZone p t r.sources src dst
   else r.sources.any (isSource p t · src) && isDestination p t r.destination dst
 
 /-- The rules for traffic that does not have to go through routers. -/

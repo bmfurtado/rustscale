@@ -58,6 +58,8 @@ pub struct PolicyNode {
     /// tags.
     pub user: Option<u64>,
     pub tags: BTreeSet<String>,
+    /// The DNS zone the device is in, if any.
+    pub zone: Option<String>,
     /// The device's tailnet addresses.
     pub ips: Vec<IpAddr>,
     /// Routes the device advertises that have been approved, including the
@@ -107,6 +109,27 @@ const RANDOMIZE_CLIENT_PORT: &str = "randomize-client-port";
 pub struct Tailnet<'a> {
     pub users: &'a [PolicyUser],
     pub nodes: &'a [PolicyNode],
+}
+
+impl<'a> Tailnet<'a> {
+    /// The devices in the DNS zone `zone`.
+    pub(crate) fn in_zone(self, zone: &str) -> impl Iterator<Item = &'a PolicyNode> {
+        let nodes = self.nodes.iter();
+        nodes.filter(move |node| node.zone.as_deref() == Some(zone))
+    }
+
+    /// Every DNS zone with a device in it, as a policy names it.
+    pub(crate) fn zones(self) -> Vec<Alias> {
+        let zones: BTreeSet<&str> = self
+            .nodes
+            .iter()
+            .filter_map(|n| n.zone.as_deref())
+            .collect();
+        zones
+            .into_iter()
+            .map(|zone| Alias::Zone(zone.to_owned()))
+            .collect()
+    }
 }
 
 fn net(text: &str) -> IpNet {
@@ -370,8 +393,8 @@ impl Policy {
     }
 
     /// The addresses an alias stands for. `autogroup:self` depends on the
-    /// device being compiled for and is handled by the caller; here it is
-    /// empty.
+    /// device being compiled for, and `autogroup:self-zone` on the source.
+    /// Both are handled by the caller; here they are empty.
     pub(crate) fn resolve(&self, tailnet: Tailnet<'_>, alias: &Alias) -> Resolved {
         let mut set = IpSet::new();
         match alias {
@@ -400,6 +423,11 @@ impl Policy {
             }
             Alias::Tag(tag) => {
                 for node in tailnet.nodes.iter().filter(|n| n.tags.contains(tag)) {
+                    node.add_ips_to(&mut set);
+                }
+            }
+            Alias::Zone(zone) => {
+                for node in tailnet.in_zone(zone) {
                     node.add_ips_to(&mut set);
                 }
             }
@@ -451,7 +479,9 @@ impl Policy {
                 set.add_net(net("::/0"));
                 return Resolved::merged(set);
             }
-            Alias::AutoGroup(AutoGroup::SelfDevices) => return Resolved::merged(set),
+            Alias::AutoGroup(AutoGroup::SelfDevices | AutoGroup::SelfZone) => {
+                return Resolved::merged(set);
+            }
         }
         Resolved::devices(set)
     }
@@ -463,6 +493,7 @@ impl Policy {
         tailnet: Tailnet<'_>,
         by_owner: &BTreeMap<u64, Vec<&PolicyNode>>,
     ) -> Vec<Compiled> {
+        let zones = tailnet.zones();
         // Grants come before ACLs, whatever order the file has them in.
         let from_grants = self.grants.iter().flat_map(|grant| {
             let sources = Rc::new(Sources::resolve(self, tailnet, &grant.sources));
@@ -474,6 +505,7 @@ impl Policy {
         });
         from_grants
             .chain(from_acls)
+            .flat_map(|access| access.for_each_zone(tailnet, &zones))
             .map(|access| self.compile(tailnet, &access, by_owner))
             .collect()
     }
@@ -1100,6 +1132,38 @@ struct Access<'p> {
     via: &'p [String],
 }
 
+impl<'p> Access<'p> {
+    /// Writes out `autogroup:self-zone`: for each of `zones` its devices
+    /// among the sources may reach all of it. Devices in no zone are in
+    /// none of them. What else the access reaches stays as it was, and so
+    /// does an access without that destination.
+    fn for_each_zone(mut self, tailnet: Tailnet<'_>, zones: &'p [Alias]) -> Vec<Self> {
+        let own_zone = |alias: &&Alias| **alias == Alias::AutoGroup(AutoGroup::SelfZone);
+        if !self.destinations.iter().any(own_zone) {
+            return vec![self];
+        }
+        self.destinations.retain(|alias| !own_zone(alias));
+        let mut all = Vec::new();
+        for alias in zones {
+            let Alias::Zone(zone) = alias else { continue };
+            let sources = self.sources.within(tailnet, zone);
+            if !sources.strings.is_empty() {
+                all.push(Access {
+                    sources: Rc::new(sources),
+                    destinations: vec![alias],
+                    ip: self.ip.clone(),
+                    app: self.app,
+                    via: self.via,
+                });
+            }
+        }
+        if !self.destinations.is_empty() {
+            all.insert(0, self);
+        }
+        all
+    }
+}
+
 /// A grant as accesses. `via` steers only the network access, so a grant
 /// with `via` that also grants capabilities counts as two: its network
 /// access through the routers, then its capabilities without them.
@@ -1413,6 +1477,24 @@ struct Sources {
 }
 
 impl Sources {
+    /// Those of the sources that are addresses of devices in `zone`.
+    fn within(&self, tailnet: Tailnet<'_>, zone: &str) -> Self {
+        let mut covered = IpSet::new();
+        for ip in tailnet.in_zone(zone).flat_map(|node| &node.ips) {
+            if self.covered.contains(*ip) {
+                covered.add_addr(*ip);
+            }
+        }
+        let inside = Resolved::devices(covered.clone());
+        let mut strings = inside.strings();
+        strings.sort_unstable();
+        Self {
+            aliases: vec![inside],
+            strings,
+            covered: Rc::new(covered),
+        }
+    }
+
     /// Every alias as prefixes, one alias after the other.
     fn prefixes(&self) -> Vec<IpNet> {
         self.aliases
@@ -1901,6 +1983,7 @@ mod tests {
                 format!("fd7a:115c:a1e0::{id}").parse().unwrap(),
             ],
             approved_routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
+            zone: None,
         }
     }
 
@@ -2241,6 +2324,26 @@ mod tests {
         assert_eq!(peers(&evaluation, 1), [2]);
         assert_eq!(peers(&evaluation, 2), [1, 3]);
         assert_eq!(peers(&evaluation, 3), [1, 2]);
+    }
+
+    #[test]
+    fn routers_of_one_device_are_no_peers_by_its_users_own_rule() {
+        let users = [user(1, "alice")];
+        let nodes = [
+            node(1, 1, &[], &[]),
+            node(2, 1, &["tag:web"], &["100.64.0.1/32"]),
+            node(3, 1, &["tag:exit"], &["100.64.0.1/32"]),
+        ];
+        let evaluation = evaluate(
+            r#"{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"]}"#,
+            &users,
+            &nodes,
+        );
+        // Each carries alice's traffic to her device and back, and
+        // neither is hers.
+        assert_eq!(peers(&evaluation, 1), [2, 3]);
+        assert_eq!(peers(&evaluation, 2), [1]);
+        assert_eq!(peers(&evaluation, 3), [1]);
     }
 
     fn evaluate_grants(grants: &str, users: &[PolicyUser], nodes: &[PolicyNode]) -> Evaluation {

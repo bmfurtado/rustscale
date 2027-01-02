@@ -401,7 +401,7 @@ fn calls() -> Vec<Call> {
             "POST",
             "/api/v2/device/{id}/zone",
             json!({"zone": null}),
-            &["dns"],
+            &["devices:zones"],
         ),
     ];
     let mut listed: Vec<_> = calls
@@ -2726,15 +2726,19 @@ async fn a_former_administrators_key_still_approves_devices() {
     assert_eq!(approved, [true, true]);
 }
 
-/// DNS zones are defined, given to keys and to devices by whoever may
-/// change DNS settings, and by nobody else.
+/// DNS zones are defined by whoever may change DNS settings, and given to
+/// keys and devices by the same people and by clients with a scope for it.
 #[tokio::test]
 async fn devices_are_placed_in_dns_zones() {
     let state = state().await;
     let app = router(state.clone());
     let (_, nora) = person(&state, "nora", Role::NetworkAdmin).await;
     let (_, erin) = person(&state, "erin", Role::ItAdmin).await;
-    let client = token(&state, &["auth_keys", "devices:core"], &["tag:ci"]).await;
+    // The policy can give a zone access, so changing DNS settings is not
+    // enough for a client.
+    let scopes = ["auth_keys", "devices:core", "dns"];
+    let client = token(&state, &scopes, &["tag:ci"]).await;
+    let placer = token(&state, &["auth_keys", "devices:zones"], &["tag:ci"]).await;
     const ZONES: &str = "/api/v2/tailnet/-/dns/zones";
     const KEYS: &str = "/api/v2/tailnet/-/keys";
     let ask = async |who: &str, method: &str, path: &str, body: Value| {
@@ -2752,6 +2756,7 @@ async fn devices_are_placed_in_dns_zones() {
     for (who, name, expected) in [
         (&nora, "not.one", StatusCode::BAD_REQUEST),
         (&erin, "porto", StatusCode::FORBIDDEN),
+        (&placer, "porto", StatusCode::FORBIDDEN),
     ] {
         let (status, body) = ask(who, "POST", ZONES, json!({"name": name})).await;
         assert_eq!(status, expected, "{body}");
@@ -2764,6 +2769,11 @@ async fn devices_are_placed_in_dns_zones() {
         let (status, body) = ask(who, "POST", KEYS, request.clone()).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     }
+    let (status, other) = ask(&placer, "POST", KEYS, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    let revoke = format!("{KEYS}/{}", other["id"].as_str().unwrap());
+    let (status, _) = ask(&nora, "DELETE", &revoke, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
     let (status, key) = ask(&nora, "POST", KEYS, request).await;
     assert_eq!(status, StatusCode::OK, "{key}");
     assert_eq!(key["capabilities"]["devices"]["create"]["zone"], "lisbon");
@@ -2806,7 +2816,7 @@ async fn devices_are_placed_in_dns_zones() {
     let one = format!("{ZONES}/lisbon");
     let (status, body) = ask(&nora, "DELETE", &one, Value::Null).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    let (status, body) = ask(&nora, "POST", place, json!({"zone": null})).await;
+    let (status, body) = ask(&placer, "POST", place, json!({"zone": null})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(device().await, (named("nas"), Value::Null));
 

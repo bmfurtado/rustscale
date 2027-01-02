@@ -1,8 +1,12 @@
 import PolicySpec.Address
+import PolicySpec.Capabilities
+import PolicySpec.Given
 import PolicySpec.Policy
 import PolicySpec.Meaning
 import PolicySpec.Properties
 import PolicySpec.Filter
 import PolicySpec.Peers
+import PolicySpec.Placement
 import PolicySpec.Routes
+import PolicySpec.Ssh
 import PolicySpec.Read

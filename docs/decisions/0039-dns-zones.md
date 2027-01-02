@@ -3,7 +3,9 @@
 Status: accepted. The maintainer chose zones that are set on each device
 (2027-01-01), from a proposal in which auth keys can carry a zone and the
 roles that may change the DNS settings define zones and place devices. On
-the same day the maintainer confirmed the rules for such keys, 10 to 12.
+the same day the maintainer confirmed the rules for such keys, 10 to 12,
+chose to have zones in SSH rules too, and `autogroup:self-zone`, and chose
+the scope `devices:zones` in 9.
 
 ## Context
 
@@ -33,11 +35,13 @@ that split: the zone is kept with the device, and the policy may read it.
 7. A zone with devices in it cannot be deleted.
 8. A pre-auth key can have a zone, and places the devices that join with
    it there, as it gives them its tags.
-9. Whoever may change the DNS settings defines zones and places devices:
-   Owners, Admins, Network admins, and OAuth clients with the scope `dns`.
-   An IT admin makes keys, but none with a zone. A zone is meant to become
-   something the policy can name, so placing a device can widen what it
-   reaches.
+9. Whoever may change the DNS settings defines zones: Owners, Admins,
+   Network admins, and OAuth clients with the scope `dns`. The same people
+   place devices. An IT admin makes keys, but none with a zone. The policy
+   can name a zone, so placing a device can widen what it reaches, and a
+   client needs a scope of its own for it, `devices:zones`. Tailscale does
+   so for posture attributes, which its policy can test. A client with the
+   scope places any device, whatever tags the device or the client has.
 10. A key with a zone also moves a device the tailnet already has, when
    the device logs in anew with it, as with the key's tags. A restart is no
    new login, and a key without a zone moves nothing. The login is refused
@@ -49,6 +53,8 @@ that split: the zone is kept with the device, and the policy may read it.
    has to be revoked first.
 13. MagicDNS answers for zones as it does for the base domain, so a zone
    cannot be given nameservers.
+14. The policy can name a zone as `zone:lisbon`. One that is not defined is
+   refused there, so a zone the policy names is not deleted either.
 
 ## How clients are told
 
@@ -62,6 +68,45 @@ device they are sent to:
   over lookups only for the domain its own name is in. Without the extra
   route, one in a zone asks a nameserver for names elsewhere in the
   tailnet that nobody has.
+
+## In the policy
+
+`zone:lisbon` stands for the devices in a zone, tagged or not. It can be a
+source or a destination of `acls` and `grants`, a target of `nodeAttrs`,
+and part of the policy's `tests`. Tailscale has no such selector, so a
+policy that uses it is not portable to Tailscale.
+
+A zone that is not defined is refused, like a tag without an owner. With
+`autogroup:self` a zone is refused as a source: that is about people.
+
+Only the server knows which devices are in a zone. So `policy check`, which
+needs no server, does not run the tests of a policy whose rules or tests
+name one, and says so; `policy set` runs them.
+
+In `ssh` and `sshTests` a zone is held to what Tailscale's SSH rules hold
+everyone to:
+
+- **As a destination** it opens its tagged devices to every source of the
+  rule, and a person's device in it to that person alone. Tailscale has no
+  rule that opens someone's device to another person.
+- **As a source** it is all its devices, but for a `check` rule, which
+  passes over the tagged ones: a check asks the person behind the source,
+  and they have none.
+- It is no source for a user's own devices, named by the user or as
+  `autogroup:self`.
+
+`autogroup:self-zone` is the zone of the source, so that one rule lets
+every site reach its own devices, those of zones to come included:
+
+```json
+{"action": "accept", "src": ["*"], "dst": ["autogroup:self-zone:*"]}
+```
+
+- It is the same as a rule for each zone, from the sources in it to all of
+  it. Any source can stand beside it, tagged devices included.
+- It is a destination only, of `acls`, `grants` and `ssh`.
+- **Devices in no zone get nothing from it.** They are not a zone of their
+  own: otherwise every device nobody placed yet could reach the others.
 
 ## In the API and the console
 

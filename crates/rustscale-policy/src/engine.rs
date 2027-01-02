@@ -30,6 +30,7 @@ impl Snapshot {
                     id: node.id.0,
                     user: node.user.map(|user| user.0),
                     tags: node.tags.clone(),
+                    zone: node.zone.clone(),
                     ips: node
                         .ipv4
                         .map(IpAddr::V4)
@@ -195,6 +196,18 @@ impl PolicyEngine for AclPolicyEngine {
     }
 
     fn check(&self, _ctx: &Ctx, view: Option<TailnetView<'_>>, text: &str) -> PluginResult<()> {
+        // As for a tag nobody defined: a rule for it would silently mean
+        // nothing. Asked first, and of a policy that is refused if new but
+        // kept in force if stored too, since a zone is deleted only if this
+        // has nothing against it.
+        if let Some(view) = view
+            && let Ok((policy, _)) = Policy::parse_stored(text)
+            && let Some(zone) = policy.zones().difference(view.zones).next()
+        {
+            return Err(PluginError::Invalid(format!(
+                "zone not found: \"zone:{zone}\" (create it with `rustscale zones create`)"
+            )));
+        }
         let policy = parse(text)?;
         let failed = |e: crate::TestsFailed| PluginError::Invalid(e.to_string());
         match view {
@@ -208,7 +221,8 @@ impl PolicyEngine for AclPolicyEngine {
                     .map_err(failed)
             }
             // Away from a server the tests run in a tailnet made up from
-            // the policy itself.
+            // the policy itself, unless that cannot answer them.
+            None if policy.tests_depend_on_zones() => Ok(()),
             None => {
                 let (users, nodes) = policy.stand_in_tailnet();
                 policy
@@ -350,6 +364,8 @@ mod tests {
         Ctx::start(rustscale_plugin_api::RequestId(0))
     }
 
+    static NO_ZONES: BTreeSet<String> = BTreeSet::new();
+
     fn node(id: u8, user: u64, tags: &[&str]) -> Node {
         Node {
             id: NodeId(u64::from(id)),
@@ -435,6 +451,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &NO_ZONES,
         };
         let engine = AclPolicyEngine::new();
         assert_eq!(peers(&engine, view, 2), [1, 3]);
@@ -456,6 +473,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &NO_ZONES,
         };
         let engine = AclPolicyEngine::with_default(DefaultPolicy::DenyAll);
         assert!(peers(&engine, view, 3).is_empty());
@@ -648,6 +666,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &NO_ZONES,
         };
         let engine = AclPolicyEngine::new();
         engine.set_policy(&ctx(), Some(POLICY)).unwrap();
@@ -681,6 +700,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &NO_ZONES,
         };
         let engine = AclPolicyEngine::new();
         engine.set_policy(&ctx(), Some(POLICY)).unwrap();
@@ -707,6 +727,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &NO_ZONES,
         };
         assert_eq!(peers(&engine, view, 3), [2]);
         assert!(peers(&engine, view, 1).is_empty());
@@ -716,6 +737,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &NO_ZONES,
         };
         assert!(peers(&engine, view, 3).is_empty());
         assert!(sources(&engine, view, 3).is_empty());
@@ -740,6 +762,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &NO_ZONES,
         };
         let engine = AclPolicyEngine::new();
         engine.set_policy(&ctx(), Some(policy)).unwrap();
@@ -771,10 +794,26 @@ mod tests {
                     TagGiver::User(user.id),
                     &BTreeSet::from(["tag:web".to_owned()]),
                 );
-                let reaches = peers(&engine, TailnetView { users, nodes }, 3);
+                let reaches = peers(
+                    &engine,
+                    TailnetView {
+                        users,
+                        nodes,
+                        zones: &BTreeSet::new(),
+                    },
+                    3,
+                );
                 assert_eq!(owns.is_ok(), reaches.contains(&user.id.0), "{source}");
             }
-            peers(&engine, TailnetView { users, nodes }, 3)
+            peers(
+                &engine,
+                TailnetView {
+                    users,
+                    nodes,
+                    zones: &BTreeSet::new(),
+                },
+                3,
+            )
         };
         let alice = User::local(UserId(1), "alice");
         let mut posing = User::local(UserId(2), "alice");
@@ -797,7 +836,18 @@ mod tests {
         engine.set_policy(&ctx(), Some(member)).unwrap();
         let nodes = [node(1, 1, &[]), node(2, 2, &[]), node(3, 1, &["tag:web"])];
         let (users, nodes): (&[User], &[Node]) = (&users, &nodes);
-        assert!(peers(&engine, TailnetView { users, nodes }, 3).is_empty());
+        assert!(
+            peers(
+                &engine,
+                TailnetView {
+                    users,
+                    nodes,
+                    zones: &BTreeSet::new()
+                },
+                3
+            )
+            .is_empty()
+        );
 
         // From before names were limited: a user called what alice is
         // known by. Alone, the policy that names them still does. With
@@ -808,6 +858,264 @@ mod tests {
         let users = [alice, old];
         assert!(seen_by_web("alice@local", &users).is_empty());
         assert_eq!(seen_by_web("alice@", &users), [1]);
+    }
+
+    #[test]
+    fn a_policy_names_the_devices_in_a_dns_zone() {
+        let in_zone = |id, zone: &str, tags: &[&str]| Node {
+            zone: Some(zone.into()),
+            ..node(id, u64::from(id), tags)
+        };
+        let users = [1, 2, 3, 4].map(|id| User::local(UserId(id), format!("user{id}")));
+        let mut nodes = [
+            in_zone(1, "lisbon", &[]),
+            in_zone(2, "lisbon", &["tag:web"]),
+            in_zone(3, "porto", &[]),
+            node(4, 4, &[]),
+        ];
+        let zones = BTreeSet::from(["lisbon".to_owned(), "porto".to_owned()]);
+        let engine = AclPolicyEngine::new();
+        let reached = |engine: &AclPolicyEngine, rules: &str, nodes: &[Node]| {
+            let text = format!(r#"{{"tagOwners": {{"tag:web": []}}, {rules}}}"#);
+            let view = TailnetView {
+                users: &users,
+                nodes,
+                zones: &zones,
+            };
+            engine.check(&ctx(), Some(view), &text).unwrap();
+            engine.set_policy(&ctx(), Some(&text)).unwrap();
+            [1, 2, 3, 4].map(|id| peers(engine, view, id))
+        };
+
+        // As a source and as a destination, tagged devices included.
+        let to_porto =
+            r#""acls": [{"action": "accept", "src": ["zone:lisbon"], "dst": ["zone:porto:22"]}]"#;
+        let expected = [vec![3], vec![3], vec![1, 2], vec![]];
+        assert_eq!(reached(&engine, to_porto, &nodes), expected);
+        let grant = r#""grants": [{"src": ["zone:lisbon"], "dst": ["zone:porto"], "ip": ["22"]}]"#;
+        assert_eq!(reached(&engine, grant, &nodes), expected);
+        let within =
+            r#""acls": [{"action": "accept", "src": ["zone:lisbon"], "dst": ["zone:lisbon:*"]}]"#;
+        assert_eq!(
+            reached(&engine, within, &nodes),
+            [vec![2], vec![1], vec![], vec![]]
+        );
+
+        // A device that moves takes its access from its new zone.
+        nodes[3].zone = Some("lisbon".into());
+        nodes[0].zone = None;
+        assert_eq!(
+            reached(&engine, to_porto, &nodes),
+            [vec![], vec![3], vec![2, 4], vec![3]]
+        );
+
+        // The policy's own tests name zones too, and so do attributes.
+        let tested = r#""nodeAttrs": [{"target": ["zone:lisbon"], "attr": ["example-attr"]}],
+            "acls": [{"action": "accept", "src": ["zone:lisbon"], "dst": ["zone:porto:22"]}],
+            "tests": [{"src": "zone:lisbon", "accept": ["zone:porto:22"], "deny": ["zone:porto:80"]}]"#;
+        reached(&engine, tested, &nodes);
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+            zones: &zones,
+        };
+        let in_force = engine.evaluate(&ctx(), view).unwrap();
+        let has = |id| {
+            let attributes = in_force.attributes(NodeId(id));
+            attributes.is_some_and(|all| all.contains("example-attr"))
+        };
+        assert_eq!([1, 2, 3, 4].map(has), [false, true, false, true]);
+    }
+
+    #[test]
+    fn tests_about_dns_zones_are_left_to_the_server() {
+        let engine = AclPolicyEngine::new();
+        let zones = BTreeSet::from(["lisbon".to_owned()]);
+        let users = [User::local(UserId(1), "alice")];
+        let check = |tags: &[&str], rules: &str| {
+            let device = Node {
+                zone: Some("lisbon".into()),
+                ..node(1, 1, tags)
+            };
+            let view = TailnetView {
+                users: &users,
+                nodes: &[device, node(2, 2, &["tag:web"])],
+                zones: &zones,
+            };
+            let text = format!(r#"{{"tagOwners": {{"tag:web": [], "tag:nas": []}}, {rules}}}"#);
+            [None, Some(view)].map(|view| engine.check(&ctx(), view, &text).is_ok())
+        };
+        // Whose devices are in the zone decides each of these.
+        let people = r#""acls": [{"action": "accept", "src": ["autogroup:member"],
+            "dst": ["tag:web:22"]}], "tests": [{"src": "zone:lisbon", "accept": ["tag:web:22"]}]"#;
+        assert_eq!(check(&[], people), [true, true]);
+        assert_eq!(check(&["tag:nas"], people), [true, false]);
+        let alice = r#""acls": [{"action": "accept", "src": ["zone:lisbon"],
+            "dst": ["tag:web:22"]}], "tests": [{"src": "alice@", "accept": ["tag:web:22"]}]"#;
+        assert_eq!(check(&[], alice), [true, true]);
+        let ssh = r#""ssh": [{"action": "accept", "src": ["zone:lisbon"], "dst": ["tag:web"],
+            "users": ["root"]}], "sshTests": [{"src": "alice@", "dst": ["tag:web"], "accept": ["root"]}]"#;
+        assert_eq!(check(&[], ssh), [true, true]);
+
+        let own = r#""acls": [{"action": "accept", "src": ["*"], "dst": ["autogroup:self-zone:22"]}],
+            "tests": [{"src": "alice@", "deny": ["tag:web:22"]}, {"src": "alice@", "accept": ["alice@:22"]}]"#;
+        assert_eq!(check(&[], own), [true, true]);
+
+        // Attributes give no access, so the tests still run.
+        let wrong = r#""nodeAttrs": [{"target": ["zone:lisbon"], "attr": ["example-attr"]}],
+            "acls": [], "tests": [{"src": "alice@", "accept": ["tag:web:22"]}]"#;
+        assert_eq!(check(&[], wrong), [false, false]);
+    }
+
+    #[test]
+    fn a_rule_to_the_sources_own_zone_opens_each_zone_to_itself() {
+        let in_zone = |id, zone: &str, tags: &[&str]| Node {
+            zone: Some(zone.into()),
+            ..node(id, u64::from(id), tags)
+        };
+        let users = [1, 2, 3, 4, 5, 6].map(|id| User::local(UserId(id), format!("user{id}")));
+        let mut nodes = [
+            in_zone(1, "lisbon", &[]),
+            in_zone(2, "lisbon", &["tag:web"]),
+            in_zone(3, "porto", &[]),
+            in_zone(4, "porto", &["tag:web"]),
+            node(5, 5, &[]),
+            node(6, 6, &["tag:web"]),
+        ];
+        let zones = BTreeSet::from(["lisbon".to_owned(), "porto".to_owned()]);
+        let engine = AclPolicyEngine::new();
+        let reached = |rules: &str, nodes: &[Node]| {
+            let text = format!(r#"{{"tagOwners": {{"tag:web": []}}, {rules}}}"#);
+            let view = TailnetView {
+                users: &users,
+                nodes,
+                zones: &zones,
+            };
+            engine.check(&ctx(), Some(view), &text).unwrap();
+            engine.set_policy(&ctx(), Some(&text)).unwrap();
+            [1, 2, 3, 4, 5, 6].map(|id| peers(&engine, view, id))
+        };
+
+        // The two devices in no zone do not reach each other.
+        let each_site = [vec![2], vec![1], vec![4], vec![3], vec![], vec![]];
+        let acl =
+            r#""acls": [{"action": "accept", "src": ["*"], "dst": ["autogroup:self-zone:*"]}]"#;
+        assert_eq!(reached(acl, &nodes), each_site);
+        let grant = r#""grants": [{"src": ["autogroup:member"], "dst": ["autogroup:self-zone"],
+            "app": {"example.com/cap/a": [{}]}, "ip": ["22"]}]"#;
+        assert_eq!(reached(grant, &nodes), each_site);
+        // Who the sources leave out reaches nothing by it, and what
+        // stands beside it is open to all sources as before.
+        let from_lisbon = r#""acls": [{"action": "accept", "src": ["zone:lisbon"],
+            "dst": ["autogroup:self-zone:*"]}]"#;
+        assert_eq!(
+            reached(from_lisbon, &nodes),
+            [vec![2], vec![1], vec![], vec![], vec![], vec![]]
+        );
+        let beside = r#""grants": [{"src": ["zone:lisbon", "zone:porto"],
+            "dst": ["autogroup:self-zone", "user5@"], "ip": ["22"]}]"#;
+        assert_eq!(
+            reached(beside, &nodes),
+            [
+                vec![2, 5],
+                vec![1, 5],
+                vec![4, 5],
+                vec![3, 5],
+                vec![1, 2, 3, 4],
+                vec![]
+            ]
+        );
+
+        // The packet filter keeps the zones apart too.
+        let view = TailnetView {
+            users: &users,
+            nodes: &nodes,
+            zones: &zones,
+        };
+        reached(acl, &nodes);
+        assert_eq!(
+            sources(&engine, view, 4).concat()[..2],
+            ["100.64.0.3", "100.64.0.4"]
+        );
+        // The policy's own tests can hold it to that.
+        let tested = format!(
+            r#"{acl}, "tests": [{{"src": "user1@", "accept": ["100.64.0.2:22"],
+                "deny": ["100.64.0.4:22"]}}]"#
+        );
+        reached(&tested, &nodes);
+
+        // A new zone needs no new rule.
+        nodes[4].zone = Some("faro".into());
+        nodes[5].zone = Some("faro".into());
+        assert_eq!(reached(acl, &nodes)[4..], [vec![6], vec![5]]);
+    }
+
+    #[test]
+    fn the_sources_own_zone_is_a_destination_alone() {
+        let engine = AclPolicyEngine::new();
+        for rules in [
+            r#""acls": [{"action": "accept", "src": ["autogroup:self-zone"], "dst": ["*:*"]}]"#,
+            r#""grants": [{"src": ["autogroup:self-zone"], "dst": ["*"], "ip": ["*"]}]"#,
+            r#""nodeAttrs": [{"target": ["autogroup:self-zone"], "attr": ["example-attr"]}]"#,
+            r#""tagOwners": {"tag:web": ["autogroup:self-zone"]}"#,
+            r#""tests": [{"src": "autogroup:self-zone", "deny": ["100.64.0.1:22"]}]"#,
+        ] {
+            match engine.check(&ctx(), None, &format!("{{{rules}}}")) {
+                Err(PluginError::Invalid(reason)) => {
+                    assert!(reason.contains("autogroup:self-zone"), "{rules}: {reason}");
+                }
+                other => panic!("{rules}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_that_names_an_unknown_dns_zone_is_refused() {
+        let engine = AclPolicyEngine::new();
+        let zones = BTreeSet::from(["lisbon".to_owned()]);
+        let refused = |rules: &str| {
+            let view = TailnetView {
+                users: &[],
+                nodes: &[],
+                zones: &zones,
+            };
+            let text = format!("{{{rules}}}");
+            match engine.check(&ctx(), Some(view), &text) {
+                Err(PluginError::Invalid(reason)) => reason,
+                other => panic!("{rules}: {other:?}"),
+            }
+        };
+        let accept = |src: &str, dst: &str| {
+            format!(r#""acls": [{{"action": "accept", "src": ["{src}"], "dst": ["{dst}:*"]}}]"#)
+        };
+        for rules in [
+            accept("zone:porto", "zone:lisbon"),
+            accept("zone:lisbon", "zone:porto"),
+            r#""grants": [{"src": ["*"], "dst": ["zone:porto"], "ip": ["*"]}]"#.to_owned(),
+            r#""nodeAttrs": [{"target": ["zone:porto"], "attr": ["example-attr"]}]"#.to_owned(),
+            r#""tests": [{"src": "zone:lisbon", "deny": ["zone:porto:22"]}]"#.to_owned(),
+            r#""ssh": [{"action": "accept", "src": ["zone:porto"], "dst": ["zone:lisbon"], "users": ["root"]}]"#.to_owned(),
+            r#""sshTests": [{"src": "zone:lisbon", "dst": ["zone:porto"], "deny": ["root"]}]"#.to_owned(),
+        ] {
+            let reason = refused(&rules);
+            assert!(
+                reason.contains(r#"zone not found: "zone:porto""#),
+                "{rules}: {reason}"
+            );
+        }
+        // Also by one that is refused anyway but stays in force if stored:
+        // its zone is not to be deleted either.
+        let kept = |zone: &str| {
+            format!(
+                r#""acls": [{{"action": "accept", "src": ["zone:{zone}"], "dst": ["0.0.0.0/0:*"]}}]"#
+            )
+        };
+        assert!(Policy::parse_stored(&format!("{{{}}}", kept("porto"))).is_ok());
+        assert!(refused(&kept("porto")).contains(r#"zone not found: "zone:porto""#));
+        assert!(!refused(&kept("lisbon")).contains("zone not found"));
+        // A zone is no list of people, so its devices have no `self`.
+        assert!(refused(&accept("zone:lisbon", "autogroup:self")).contains("autogroup:self"));
+        assert!(refused(&accept("zone:", "*")).contains("zone:"));
     }
 
     #[test]
@@ -835,6 +1143,7 @@ mod tests {
             let view = TailnetView {
                 users: &users,
                 nodes: &nodes,
+                zones: &NO_ZONES,
             };
             peers(&engine, view, 4)
         };
@@ -886,6 +1195,7 @@ mod tests {
             let view = TailnetView {
                 users: &users,
                 nodes: &nodes,
+                zones: &NO_ZONES,
             };
             (1..=4)
                 .filter(|id| {
@@ -939,6 +1249,7 @@ mod tests {
             let view = TailnetView {
                 users: &users,
                 nodes: &nodes,
+                zones: &NO_ZONES,
             };
             let rules = engine
                 .evaluate(&ctx(), view)
@@ -1027,6 +1338,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &before,
+            zones: &NO_ZONES,
         };
         assert_eq!(peers(&engine, view, 3), [1]);
         assert_eq!(peers(&engine, view, 3), [1]);
@@ -1036,6 +1348,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &joined,
+            zones: &NO_ZONES,
         };
         assert_eq!(peers(&engine, view, 3), [1, 2]);
 
@@ -1044,6 +1357,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &untagged,
+            zones: &NO_ZONES,
         };
         // No rule reaches it any more; it is listed to alice's other
         // device only because both are hers.
@@ -1053,6 +1367,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &joined,
+            zones: &NO_ZONES,
         };
         assert_eq!(peers(&engine, view, 3), [1, 2]);
         let mut renamed = users.clone();
@@ -1060,6 +1375,7 @@ mod tests {
         let view = TailnetView {
             users: &renamed,
             nodes: &joined,
+            zones: &NO_ZONES,
         };
         assert_eq!(peers(&engine, view, 3), [2]);
 
@@ -1084,6 +1400,7 @@ mod tests {
             let view = TailnetView {
                 users: &users,
                 nodes,
+                zones: &NO_ZONES,
             };
             engine.evaluate(&ctx(), view).unwrap()
         };
@@ -1110,6 +1427,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &NO_ZONES,
         };
         let engine = AclPolicyEngine::new();
         engine.set_policy(&ctx(), Some(POLICY)).unwrap();
@@ -1149,6 +1467,7 @@ mod tests {
         let view = TailnetView {
             users: &users,
             nodes: &nodes,
+            zones: &NO_ZONES,
         };
         let approved = |engine: &AclPolicyEngine, node: u64| -> Vec<String> {
             let routes = engine.auto_approved_routes(&ctx(), view, NodeId(node));
@@ -1210,6 +1529,7 @@ mod tests {
                 TailnetView {
                     users: &users,
                     nodes: &nodes,
+                    zones: &BTreeSet::new(),
                 },
             )
             .unwrap();

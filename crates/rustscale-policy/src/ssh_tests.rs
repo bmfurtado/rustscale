@@ -219,11 +219,16 @@ impl Policy {
             _ => None,
         };
 
-        let destinations: Vec<(&str, Vec<&PolicyNode>)> = test
+        // What a destination stands for, and what it does for a `deny`.
+        // The two differ for a DNS zone alone: no rule opens a person's
+        // device to anyone else, so an `accept` or `check` is about its
+        // tagged devices and the source's own. That nobody gets in is
+        // asked of every device there.
+        let destinations: Vec<(&str, Vec<&PolicyNode>, Vec<&PolicyNode>)> = test
             .dst
             .iter()
             .map(|dst| {
-                let nodes = match Alias::parse(dst) {
+                let nodes: Vec<_> = match Alias::parse(dst) {
                     Ok(Alias::AutoGroup(AutoGroup::SelfDevices)) => tailnet
                         .nodes
                         .iter()
@@ -239,7 +244,13 @@ impl Policy {
                     }
                     Err(_) => Vec::new(),
                 };
-                (dst.as_str(), nodes)
+                let mut opened = nodes.clone();
+                if dst.starts_with("zone:") {
+                    let own =
+                        |node: &PolicyNode| source_user.is_some() && node.owner() == source_user;
+                    opened.retain(|node| !node.tags.is_empty() || own(node));
+                }
+                (dst.as_str(), opened, nodes)
             })
             .collect();
 
@@ -283,7 +294,8 @@ impl Policy {
             // One line for every name as often as it is listed, as
             // Tailscale answers.
             for user in users {
-                for (dst, nodes) in &destinations {
+                for (dst, opened, all) in &destinations {
+                    let nodes = if want == Want::Deny { all } else { opened };
                     if let Some(got) = instead(want, user, nodes) {
                         errors.push(format!(
                             "src {:?}, dst {dst:?}, ssh user {user:?}: want: {:?} got: {got:?}",
@@ -328,6 +340,7 @@ mod tests {
                 format!("fd7a:115c:a1e0::{id}").parse().unwrap(),
             ],
             approved_routes: Vec::new(),
+            zone: None,
         }
     }
 

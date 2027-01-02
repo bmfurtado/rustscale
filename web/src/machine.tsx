@@ -70,7 +70,7 @@ function Machine({ device, reload }: MachineProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const manages = may("write-devices");
   const zones = useZones();
-  const places = may("write-dns") && zones.length > 0;
+  const places = may("place-devices") && zones.length > 0;
   const routes = routeChoices(device);
 
   const ask = (what: Asking, text: string, danger = false) => (

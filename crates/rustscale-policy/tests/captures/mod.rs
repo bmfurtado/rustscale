@@ -127,6 +127,7 @@ pub fn tailnet<D>(
         nodes.push(PolicyNode {
             id,
             user,
+            zone: None,
             tags: node.tags.clone(),
             ips: vec![node.ipv4, node.ipv6],
             // A route counts once it is both advertised and approved.
@@ -139,6 +140,36 @@ pub fn tailnet<D>(
         });
     }
     (users, nodes, ids)
+}
+
+/// Capabilities Tailscale's service gives devices for reasons other than
+/// `nodeAttrs`: the tailnet's settings, the role of the device's owner,
+/// features every tailnet has. The policy engine has no say in them, so
+/// they are left out on both sides of the comparison.
+pub const NOT_FROM_NODE_ATTRS: &[&str] = &[
+    "default-auto-update",
+    "https://tailscale.com/cap/file-sharing",
+    "https://tailscale.com/cap/is-admin",
+    "https://tailscale.com/cap/is-owner",
+    "https://tailscale.com/cap/ssh",
+    "https://tailscale.com/cap/tailnet-lock",
+    "never-gso-equal-tail",
+    "probe-udp-lifetime",
+    "ssh-behavior-v1",
+    "ssh-env-vars",
+    "store-appc-routes",
+    "tailnet-display-name",
+];
+
+/// Gives the three users the roles they held in the tailnet the captures
+/// were taken in, as the captures of role targets show them.
+pub fn set_roles(users: &mut [PolicyUser]) {
+    for user in users {
+        user.role = match user.name.as_str() {
+            "odin" => rustscale_types::Role::Owner,
+            _ => rustscale_types::Role::Admin,
+        };
+    }
 }
 
 /// Peer lists left out of the comparison, as capture and device.

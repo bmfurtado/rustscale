@@ -10,7 +10,7 @@ use anyhow::Context;
 use clap::Subcommand;
 use rustscale_core::Tailnet;
 use rustscale_plugin_api::{Ctx, Plugin, PolicyEngine, RequestId};
-use rustscale_policy::AclPolicyEngine;
+use rustscale_policy::{AclPolicyEngine, Policy};
 
 use super::{Output, client};
 
@@ -93,9 +93,16 @@ pub(crate) async fn run(
         // Needs no server: the file is checked by the same engine the
         // server runs.
         PolicyCommand::Check { file } => {
+            let text = read_policy_file(&file)?;
             AclPolicyEngine::new()
-                .check(&Ctx::start(RequestId(0)), None, &read_policy_file(&file)?)
+                .check(&Ctx::start(RequestId(0)), None, &text)
                 .with_context(|| format!("{} is not a valid policy", file.display()))?;
+            if Policy::parse(&text)?.tests_depend_on_zones() {
+                eprintln!(
+                    "the policy's tests were not run: it names DNS zones, and only the server \
+                     knows which devices are in them. `rustscale policy set` runs the tests."
+                );
+            }
             output.say("policy ok");
         }
     }
