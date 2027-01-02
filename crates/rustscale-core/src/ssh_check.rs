@@ -689,7 +689,7 @@ impl Tailnet {
         };
         let decided = self.inner.ssh_checks.decide(id, allow);
         if decided {
-            audit!(
+            let entry = audit!(
                 by,
                 "ssh-check.decide",
                 Target::Node(check.destination.id),
@@ -698,6 +698,7 @@ impl Tailnet {
                 allow,
                 "SSH check decided by an administrator"
             );
+            self.record(entry).await;
         }
         Ok(decided)
     }

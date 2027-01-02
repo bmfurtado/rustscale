@@ -55,6 +55,7 @@ macro_rules! store_tests {
             personal_tokens_are_found_by_prefix_and_go_with_their_user,
             web_sessions_are_found_by_token_and_go_with_their_user,
             ssh_check_proofs_are_kept_per_pair_and_go_with_their_nodes,
+            audit_records_are_kept_in_order_and_outlive_who_they_name,
             auth_key_can_be_marked_used_only_once,
             concurrent_use_of_a_key_has_one_winner,
             policy_text_is_kept_verbatim,
@@ -2188,4 +2189,98 @@ pub async fn versions_follow_their_transaction(store: Arc<dyn Store>) {
     assert_eq!(store.policy_version().await.unwrap(), 2);
     assert_eq!(store.generation().await.unwrap(), 2);
     assert_eq!(store.policy().await.unwrap().as_deref(), Some("kept"));
+}
+
+/// The audit log keeps what it is given, numbered as it comes, and
+/// gives it back by time. A record stays when its actor is deleted, and
+/// goes only with its age. Written in a transaction, it is there once
+/// that is committed and not if it is dropped.
+pub async fn audit_records_are_kept_in_order_and_outlive_who_they_name(store: Arc<dyn Store>) {
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let alice = store.create_user("alice").await.unwrap();
+    let record = |seconds: u64, actor: Actor, action: &str| crate::NewAuditRecord {
+        at: at + Duration::from_secs(seconds),
+        actor,
+        actor_name: match actor {
+            Actor::User(_) => "alice".to_owned(),
+            _ => String::new(),
+        },
+        action: action.to_owned(),
+        target: "node:7".to_owned(),
+        details: [("name".to_owned(), "box \"quoted\"".to_owned())].into(),
+    };
+    let everything = async || {
+        let far = at + Duration::from_secs(1000);
+        store.audit_records(SystemTime::UNIX_EPOCH, far).await
+    };
+    assert_eq!(everything().await.unwrap(), []);
+
+    // Out of order in time: they are read by time, and numbered as
+    // they came.
+    let second = record(60, Actor::User(alice.id), "node.rename");
+    let second = store.add_audit_record(second.clone()).await.unwrap();
+    let first = store
+        .add_audit_record(record(0, Actor::Admin, "node.delete"))
+        .await
+        .unwrap();
+    let client = Actor::OAuthClient(OAuthClientId(9));
+    let third = store
+        .add_audit_record(record(120, client, "policy.set"))
+        .await
+        .unwrap();
+    assert!(second.id < first.id && first.id < third.id);
+    assert_eq!(
+        (
+            second.actor,
+            second.actor_name.as_str(),
+            second.action.as_str()
+        ),
+        (Actor::User(alice.id), "alice", "node.rename")
+    );
+    assert_eq!(second.details["name"], "box \"quoted\"");
+    assert_eq!(
+        everything().await.unwrap(),
+        [first.clone(), second.clone(), third.clone()]
+    );
+
+    // Both ends of the time asked for are part of it.
+    let from = at + Duration::from_secs(60);
+    let to = at + Duration::from_secs(120);
+    assert_eq!(
+        store.audit_records(from, to).await.unwrap(),
+        [second.clone(), third.clone()]
+    );
+    let between = store.audit_records(from + Duration::from_secs(1), to - Duration::from_secs(1));
+    assert_eq!(between.await.unwrap(), []);
+
+    // The record of what someone did stays when they are gone. The
+    // client it names never was.
+    assert!(store.delete_user(alice.id).await.unwrap());
+    assert_eq!(everything().await.unwrap().len(), 3);
+
+    // In a transaction: there once committed, not when dropped.
+    let tx = store.begin().await.unwrap();
+    let dropped = record(200, Actor::Admin, "user.delete");
+    tx.add_audit_record(dropped).await.unwrap();
+    drop(tx);
+    assert_eq!(everything().await.unwrap().len(), 3);
+    let tx = store.begin().await.unwrap();
+    let fourth = record(200, Actor::Admin, "user.delete");
+    let fourth = tx.add_audit_record(fourth).await.unwrap();
+    assert_eq!(
+        tx.audit_records(to, to + Duration::from_secs(100))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(everything().await.unwrap().len(), 4);
+    assert!(fourth.id > third.id);
+
+    // Old records are cleared out by age: the one made at the cut-off
+    // stays.
+    assert_eq!(store.delete_audit_records_before(from).await.unwrap(), 1);
+    assert_eq!(everything().await.unwrap(), [second, third, fourth]);
+    assert_eq!(store.delete_audit_records_before(from).await.unwrap(), 0);
 }

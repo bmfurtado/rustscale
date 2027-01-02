@@ -68,8 +68,8 @@ core itself took who asks only for keys, tokens and tags (#288). So:
 - The scopes of an OAuth token are still checked only by the API.
   Passing them to the core would make the core know the API's words.
 
-## What comes next
+## What came next
 
-The lines are only in the log, which the server does not keep. Tailscale
-keeps its configuration audit log for 90 days and serves it through
-the API; storing these records and serving them the same way is #311.
+The lines were only in the log, which the server does not keep. The
+records are now stored and served as Tailscale's configuration audit
+log is: [0048](0048-stored-audit-log.md).

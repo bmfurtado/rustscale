@@ -62,6 +62,73 @@ fn the_admin_socket_gets_the_configured_permission() {
     assert_eq!(server.users().unwrap().len(), 1);
 }
 
+/// `rustscale audit` tells what was changed at the command line, as a
+/// table and as JSON, and still does once the server has restarted.
+#[test]
+fn the_audit_command_shows_what_was_changed() {
+    let mut server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    server.create_user("alice").unwrap();
+    server.admin_text(&["zones", "create", "lab"]).unwrap();
+    server.restart().unwrap();
+
+    let table = server.admin_text(&["audit"]).unwrap();
+    let lines: Vec<&str> = table.lines().collect();
+    let columns =
+        |line: &str| -> Vec<String> { line.split_whitespace().map(str::to_owned).collect() };
+    assert_eq!(
+        columns(lines[0]),
+        ["TIME", "ACTOR", "EVENT", "TARGET", "DETAILS"]
+    );
+    let told: Vec<_> = lines[1..]
+        .iter()
+        .map(|line| columns(line)[1..].to_vec())
+        .collect();
+    let user = server.users().unwrap()[0]["id"].to_string();
+    assert_eq!(
+        told,
+        [
+            vec!["admin", "USER.CREATE", &user, "user.create", "name=alice"],
+            vec!["admin", "TAILNET.UPDATE.DNS_CONFIG", "lab", "zone.create"],
+        ]
+    );
+
+    let zones = ["audit", "--event", "TAILNET.UPDATE.DNS_CONFIG"];
+    let log = server.admin(&zones).unwrap();
+    let logs = log["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 1, "{log}");
+    assert_eq!(logs[0]["target"]["id"], "lab");
+    let by_nobody = server.admin(&["audit", "--actor", "~alice"]).unwrap();
+    assert_eq!(by_nobody["logs"], serde_json::json!([]));
+
+    // A policy file is told whole by its record, before and after,
+    // and by its length in the line the server logs: the line stays
+    // one line.
+    let policy = |port: u16| {
+        format!(
+            "{{\n  \"acls\": [{{\"action\": \"accept\", \"src\": [\"*\"], \"dst\": [\"*:{port}\"]}}]\n}}"
+        )
+    };
+    server.set_policy(&policy(22)).unwrap();
+    server.set_policy(&policy(443)).unwrap();
+    let log = server.admin(&["audit", "--event", "TAILNET.UPDATE.ACL"]);
+    let log = log.unwrap();
+    let last = log["logs"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["old"], policy(22), "{last}");
+    assert_eq!(last["new"], policy(443), "{last}");
+    let said = server.logs();
+    let lines: Vec<&str> = (said.lines())
+        .filter(|line| line.contains("policy.set"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    let bytes = format!("bytes={}", policy(443).len());
+    assert!(lines[1].contains(&bytes), "{}", lines[1]);
+    assert!(!said.contains("accept"), "{said}");
+
+    let refused = server.admin_text(&["audit", "--since", "soon"]);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("invalid --since"), "{refused}");
+}
+
 #[test]
 fn version_command_prints_the_version_without_a_server_or_config() {
     let run = |args: &[&str]| {

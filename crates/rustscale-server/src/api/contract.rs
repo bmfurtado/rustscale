@@ -257,6 +257,7 @@ const DEVICE_ROUTES: &str = "/device/{deviceId}/routes";
 const DEVICE_KEY: &str = "/device/{deviceId}/key";
 const DEVICE_EXPIRE: &str = "/device/{deviceId}/expire";
 const DEVICE_AUTHORIZED: &str = "/device/{deviceId}/authorized";
+const AUDIT_LOG: &str = "/tailnet/{tailnet}/logging/configuration";
 const USERS: &str = "/tailnet/{tailnet}/users";
 const USER: &str = "/users/{userId}";
 const USER_ROLE: &str = "/users/{userId}/role";
@@ -622,4 +623,70 @@ async fn users_are_given_as_tailscales_schema_has_them() {
     let (status, body) = call(&app, admins, "GET", "/api/v2/users/99", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     check_answer(USER, "GET", status, &body);
+}
+
+/// The audit log: its entries, for changes of several kinds made by a
+/// person, a client and the administrator, and its refusals.
+#[tokio::test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+async fn the_audit_log_is_given_as_tailscales_schema_has_it() {
+    let state = state().await;
+    let app = router(state.clone());
+    let (_, admins) = super::tests::person(&state, "alice", Role::Admin).await;
+    let (bob, _) = super::tests::person(&state, "bob", Role::ItAdmin).await;
+    let client = token(&state, &["users", "dns"], &[]).await;
+    let admins = Some(admins.as_str());
+
+    // Something of each kind of target, by each kind of actor.
+    let role = format!("/api/v2/users/{}/role", bob.id.0);
+    let auditor = Some(json!({"role": "auditor"}));
+    let (status, _) = call(&app, admins, "POST", &role, auditor).await;
+    assert_eq!(status, StatusCode::OK);
+    let member = Some(json!({"role": "member"}));
+    let (status, _) = call(&app, Some(&client), "POST", &role, member).await;
+    assert_eq!(status, StatusCode::OK);
+    join(&state, 1, &key_request(&["tag:k8s"]).to_string())
+        .await
+        .ok();
+    let by = rustscale_types::Actor::Admin;
+    assert!(state.tailnet.create_zone(by, "lab").await.unwrap());
+    state.tailnet.set_device_approval(by, true).await.unwrap();
+
+    let list = "/api/v2/tailnet/-/logging/configuration";
+    let all = format!("{list}?start=2020-01-01T00:00:00Z&end=2100-01-01T00:00:00Z");
+    let (status, body) = call(&app, admins, "GET", &all, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let logs = body["logs"].as_array().unwrap();
+    // The policy the tailnet starts with, two tokens, a client, two
+    // roles, a zone and a setting at the least.
+    assert!(logs.len() >= 8, "{body}");
+    check_answer(AUDIT_LOG, "GET", status, &body);
+
+    let (status, body) = call(&app, admins, "GET", list, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    check_answer(AUDIT_LOG, "GET", status, &body);
+    let (status, body) = call(&app, Some(&client), "GET", &all, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    check_answer(AUDIT_LOG, "GET", status, &body);
+}
+
+/// Every event the audit log can tell is one Tailscale names, so that
+/// its `event` filter finds it, but for the short list of changes
+/// Tailscale has nothing like.
+#[test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+fn the_audit_logs_events_are_tailscales() {
+    let named = &schema()["components"]["parameters"]["event"]["schema"]["items"]["enum"];
+    let named: Vec<&str> = (named.as_array().unwrap().iter())
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert!(named.contains(&"NODE.UPDATE.ACL_TAGS"), "{named:?}");
+    let own = super::logs::tests::OWN_EVENTS;
+    for event in super::logs::tests::events() {
+        let known = named.contains(&event.as_str()) || own.contains(&event.as_str());
+        assert!(known, "{event} is not an event of Tailscale's");
+    }
+    for event in own {
+        assert!(!named.contains(&event), "{event} is Tailscale's now");
+    }
 }

@@ -351,6 +351,20 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE users ADD COLUMN last_seen INTEGER;",
     // 26: the DNS zone a key places its devices in, empty for none.
     "ALTER TABLE auth_keys ADD COLUMN zone TEXT NOT NULL DEFAULT '';",
+    // 27: the audit log: who changed what, and when. A record names its
+    // actor without referring to it, so that it outlives the user or
+    // the OAuth client.
+    "CREATE TABLE audit_records (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        at           INTEGER NOT NULL,
+        actor_user   INTEGER,
+        actor_client INTEGER,
+        actor_name   TEXT NOT NULL,
+        action       TEXT NOT NULL,
+        target       TEXT NOT NULL,
+        details      TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX audit_records_by_time ON audit_records(at);",
 ];
 
 /// The schema version whose migration is finished by `name_existing_nodes`.
@@ -500,6 +514,7 @@ mod tests {
             tables(&conn),
             [
                 "api_tokens",
+                "audit_records",
                 "auth_keys",
                 "counters",
                 "nodes",
@@ -683,6 +698,7 @@ mod tests {
             tables(&conn),
             [
                 "api_tokens",
+                "audit_records",
                 "auth_keys",
                 "counters",
                 "nodes",
@@ -804,6 +820,7 @@ mod tests {
             tables(&conn),
             [
                 "api_tokens",
+                "audit_records",
                 "auth_keys",
                 "counters",
                 "nodes",
@@ -1027,6 +1044,7 @@ mod tests {
             tables(&conn),
             [
                 "api_tokens",
+                "audit_records",
                 "auth_keys",
                 "counters",
                 "nodes",

@@ -146,7 +146,8 @@ impl Tailnet {
         let changed = within(&ctx, async {
             let tx = self.store().begin().await?;
             still_may(&*tx, by, Action::WritePolicy).await?;
-            if !expected(tx.policy().await?.as_deref()) {
+            let old = tx.policy().await?;
+            if !expected(old.as_deref()) {
                 return Ok(None);
             }
             // A zone may have been deleted since, before the policy that
@@ -163,36 +164,39 @@ impl Tailnet {
             }
             tx.set_policy(new).await?;
             let version = tx.policy_version().await?;
-            Ok(Some((tx, version)))
+            Ok(Some((tx, version, old)))
         })
         .await?;
-        let Some((tx, version)) = changed else {
+        let Some((tx, version, old)) = changed else {
             return Ok(false);
         };
         let tailnet = self.clone();
         let new = new.map(str::to_owned);
+        // With the text before and after, as Tailscale's log has them.
+        let mut entry = match &new {
+            Some(text) => audit!(
+                by,
+                "policy.set",
+                Target::Tailnet,
+                version,
+                bytes = text.len(),
+                new = text,
+                "policy replaced"
+            ),
+            None => audit!(
+                by,
+                "policy.delete",
+                Target::Tailnet,
+                version,
+                "policy removed; the default applies"
+            ),
+        };
+        if let Some(old) = old {
+            entry.details.insert("old".to_owned(), old);
+        }
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            match &new {
-                Some(text) => {
-                    audit!(
-                        by,
-                        "policy.set",
-                        Target::Tailnet,
-                        bytes = text.len(),
-                        version,
-                        "policy replaced"
-                    )
-                }
-                None => {
-                    audit!(
-                        by,
-                        "policy.delete",
-                        Target::Tailnet,
-                        version,
-                        "policy removed; the default applies"
-                    )
-                }
-            }
+            entry.log();
             let engine = tailnet.policy_engine()?;
             tailnet.give_engine(&ctx, engine, version, new.as_deref())?;
             // The policy is in force either way; a failure here leaves

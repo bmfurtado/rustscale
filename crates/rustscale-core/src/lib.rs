@@ -44,6 +44,7 @@ use rustscale_plugin_api::{
 };
 use rustscale_types::NodeId;
 
+pub use audit::AUDIT_LOG_KEPT;
 pub use c2n::{
     ANSWER_PATH as C2N_ANSWER_PATH, ClientUpdate, MAX_ANSWER_BYTES as MAX_C2N_ANSWER_BYTES,
     UPDATE_WINDOW as CLIENT_UPDATE_WINDOW, as_devices_name_it, clean_client_text, client_version,

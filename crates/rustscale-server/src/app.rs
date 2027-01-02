@@ -19,8 +19,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::{
-    Output, api_tokens, client, nodes, oauth_clients, policy, preauthkeys, settings, ssh_checks,
-    users, web, zones,
+    Output, api_tokens, audit, client, nodes, oauth_clients, policy, preauthkeys, settings,
+    ssh_checks, users, web, zones,
 };
 
 const DEFAULT_CONFIG: &str = "/etc/rustscale/config.toml";
@@ -70,6 +70,8 @@ enum Command {
     /// Manage nodes.
     #[command(subcommand)]
     Nodes(nodes::NodesCommand),
+    /// Show the audit log: who changed what, and when.
+    Audit(audit::AuditArgs),
     /// Manage DNS zones, the subdomains of the base domain that nodes can
     /// be placed in.
     #[command(subcommand)]
@@ -213,6 +215,9 @@ async fn run(cli: Cli, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()> {
         }
         Command::Web(cmd) => web::run(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Nodes(cmd) => nodes::run(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
+        Command::Audit(args) => {
+            audit::run(&client(&cli.config, cli.socket)?, cli.output, args).await
+        }
         Command::Zones(cmd) => zones::run(&client(&cli.config, cli.socket)?, cli.output, cmd).await,
         Command::Settings(cmd) => {
             settings::run(&client(&cli.config, cli.socket)?, cli.output, cmd).await

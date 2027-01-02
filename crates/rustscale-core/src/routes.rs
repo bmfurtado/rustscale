@@ -225,8 +225,10 @@ impl Tailnet {
         };
         let mut shown = stored.clone();
         self.as_served(&mut shown);
+        let entry = audit!(by, "node.routes.set", Target::Node(node), routes = ?stored.approved_routes, "approved routes set");
+        entry.store(&*tx).await?;
         self.save(tx, async move {
-            audit!(by, "node.routes.set", Target::Node(node), routes = ?stored.approved_routes, "approved routes set");
+            entry.log();
             shown
         })
         .await

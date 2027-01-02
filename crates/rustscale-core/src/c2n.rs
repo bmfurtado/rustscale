@@ -200,21 +200,21 @@ impl Tailnet {
                 }
             }
         };
-        let outcome = outcome.wait_for(Option::is_some).await;
         // The task that asks always sends an outcome before it ends.
-        let outcome = match outcome {
+        let outcome = match outcome.wait_for(Option::is_some).await {
             Ok(outcome) => outcome.clone().unwrap_or(ClientUpdate::NoAnswer),
             Err(_) => ClientUpdate::NoAnswer,
         };
         // Everyone who asked and was answered that it started, and
         // nobody whose request came to nothing.
         if outcome == ClientUpdate::Started {
-            audit!(
+            let entry = audit!(
                 by,
                 "node.client.update",
                 Target::Node(node),
                 "client update started"
             );
+            self.record(entry).await;
         }
         Ok(Some(outcome))
     }

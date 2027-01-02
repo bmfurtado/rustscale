@@ -16,6 +16,7 @@ use tower::ServiceExt;
 
 use super::auth;
 use crate::config::Config;
+use crate::tailcfg::{format_time, parse_time};
 use crate::{AppState, build_tailnet, router};
 
 const POLICY: &str = r#"{
@@ -303,6 +304,12 @@ fn calls() -> Vec<Call> {
         ),
         (
             "GET",
+            "/api/v2/tailnet/{tailnet}/logging/configuration",
+            Value::Null,
+            &["all:read", "logs:configuration:read"],
+        ),
+        (
+            "GET",
             "/api/v2/tailnet/{tailnet}/users",
             Value::Null,
             &["all:read", "users", "users:read"],
@@ -425,7 +432,13 @@ fn calls() -> Vec<Call> {
         .into_iter()
         .map(|(method, path, body, scopes)| Call {
             method,
-            path: path.replace("{tailnet}", "-").replace("{id}", "1"),
+            path: match path.ends_with("/logging/configuration") {
+                // The log is read for a time.
+                true => format!("{path}?start=2020-01-01T00:00:00Z&end=2100-01-01T00:00:00Z"),
+                false => path.to_owned(),
+            }
+            .replace("{tailnet}", "-")
+            .replace("{id}", "1"),
             body: (!body.is_null()).then_some(body),
             scopes,
         })
@@ -2906,4 +2919,180 @@ async fn devices_are_placed_in_dns_zones() {
         let (status, body) = ask(&nora, "DELETE", &one, Value::Null).await;
         assert_eq!(status, expected, "{body}");
     }
+}
+
+/// The audit log is read through the API in the shape of Tailscale's
+/// configuration audit log: who changed what and when, whichever way
+/// the change came, and nothing for a request that was refused.
+#[tokio::test]
+async fn the_audit_log_tells_who_changed_what() {
+    let state = state().await;
+    let app = router(state.clone());
+    let before = SystemTime::now() - Duration::from_secs(1);
+    let (adam, adams) = person(&state, "adam", Role::Admin).await;
+    let (_, networks) = person(&state, "nora", Role::NetworkAdmin).await;
+    let bob = state.tailnet.plugins().store.create_user("bob").await;
+    let bob = bob.unwrap();
+    let client = token(&state, &["users"], &[]).await;
+    let reader = token(&state, &["logs:configuration:read"], &[]).await;
+
+    // A person, an OAuth client and the administrator at the socket
+    // each change something; a Network admin is refused.
+    let role = format!("/api/v2/users/{}/role", bob.id.0);
+    let set = async |token: &str, role_name: &str| {
+        let body = Some(json!({"role": role_name}));
+        call(&app, Some(token), "POST", &role, body).await.0
+    };
+    assert_eq!(set(&adams, "auditor").await, StatusCode::OK);
+    assert_eq!(set(&networks, "admin").await, StatusCode::FORBIDDEN);
+    assert_eq!(set(&client, "it-admin").await, StatusCode::OK);
+    assert!(
+        state
+            .tailnet
+            .create_zone(Actor::Admin, "lab")
+            .await
+            .unwrap()
+    );
+
+    let window = |start: SystemTime, end: SystemTime| {
+        let (start, end) = (format_time(start), format_time(end));
+        format!("/api/v2/tailnet/-/logging/configuration?start={start}&end={end}")
+    };
+    let all = window(before, SystemTime::now() + Duration::from_secs(1));
+    let read = async |path: &str| {
+        let (status, body) = call(&app, Some(&reader), "GET", path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["version"], "1.1");
+        assert_eq!(body["tailnet"], "ts.example.com");
+        body["logs"].as_array().unwrap().clone()
+    };
+
+    // What the three changed, oldest first, among what setting the
+    // test up left. The refused request left nothing.
+    let logs = read(&all).await;
+    let changes: Vec<&Value> = (logs.iter())
+        .filter(|log| log["target"]["type"] != "API_KEY")
+        .filter(|log| log["target"]["property"] != "ACL")
+        .collect();
+    assert_eq!(changes.len(), 3, "{logs:?}");
+    let [by_person, by_client, by_admin] = changes[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        by_person["actor"],
+        json!({
+            "id": adam.id.0.to_string(),
+            "type": "USER",
+            "loginName": "adam@local",
+            "displayName": "adam@local",
+        })
+    );
+    assert_eq!(by_person["origin"], "ADMIN_CONSOLE");
+    assert_eq!(
+        by_person["target"],
+        json!({"id": bob.id.0.to_string(), "type": "USER", "property": "USER_ROLE"})
+    );
+    assert_eq!(by_person["action"], "UPDATE");
+    assert_eq!(by_person["type"], "CONFIG");
+    assert_eq!(by_person["old"], "member");
+    assert_eq!(by_person["new"], "auditor");
+    assert_eq!(by_person["actionDetails"], "user.role.set");
+    assert!(parse_time(by_person["eventTime"].as_str().unwrap()).is_some());
+
+    assert_eq!(by_client["actor"]["type"], "OAUTH_CLIENT");
+    assert_eq!(by_client["origin"], "CONFIG_API");
+    assert_eq!(
+        (&by_client["old"], &by_client["new"]),
+        (&json!("auditor"), &json!("it-admin"))
+    );
+
+    assert_eq!(by_admin["actor"]["id"], "admin");
+    assert_eq!(by_admin["origin"], "CONTROL");
+    assert_eq!(
+        by_admin["target"],
+        json!({"id": "lab", "type": "TAILNET", "property": "DNS_CONFIG"})
+    );
+    assert_eq!(by_admin["actionDetails"], "zone.create");
+    // Each has an id of its own, rising.
+    let ids: Vec<u64> = (changes.iter())
+        .map(|log| log["eventGroupID"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert!(ids.is_sorted() && ids[0] < ids[2], "{ids:?}");
+
+    // Filtered by who, by a part of their name, by what and by event.
+    let only = async |filter: &str| read(&format!("{all}&{filter}")).await;
+    let by_adam = only(&format!("actor={}", adam.id.0)).await;
+    assert_eq!(by_adam.len(), 1);
+    assert_eq!(by_adam[0], *by_person);
+    assert_eq!(only("actor=~ADA").await, by_adam);
+    let roles = only("event=USER.UPDATE.USER_ROLE").await;
+    assert_eq!(roles.len(), 2);
+    let either = only("event=TAILNET.UPDATE.DNS_CONFIG&event=USER.UPDATE.USER_ROLE").await;
+    assert_eq!(either.len(), 3);
+    let labs = only("target=lab").await;
+    assert_eq!(labs.len(), 1, "{labs:?}");
+    assert_eq!(only("actor=~nobody").await, Vec::<Value>::new());
+
+    // A target is found by any part of its id, as on Tailscale. Ids
+    // here are numbers that things of two kinds can share, so one
+    // thing is asked for by its kind too.
+    let zone = format!("z{}", bob.id.0);
+    assert!(
+        state
+            .tailnet
+            .create_zone(Actor::Admin, &zone)
+            .await
+            .unwrap()
+    );
+    let all = window(before, SystemTime::now() + Duration::from_secs(1));
+    let only = async |filter: &str| read(&format!("{all}&{filter}")).await;
+    let part = only(&format!("target={}", bob.id.0)).await;
+    assert!(
+        part.iter().any(|log| log["target"]["id"] == zone),
+        "{part:?}"
+    );
+    let bobs = only(&format!("target=user:{}", bob.id.0)).await;
+    assert_eq!(bobs, roles);
+    assert_eq!(only(&format!("target=zone:{zone}")).await.len(), 1);
+    assert_eq!(only("target=user:").await, Vec::<Value>::new());
+
+    // A client is the same as a target as it is as an actor: the
+    // record of its creation is found by the id its changes carry.
+    let actor = by_client["actor"]["id"].as_str().unwrap();
+    let made = only(&format!("target={actor}")).await;
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(made[0]["target"], json!({"id": actor, "type": "API_KEY"}));
+    assert_eq!(made[0]["action"], "CREATE");
+    assert!(
+        made[0]["actionDetails"]
+            .as_str()
+            .unwrap()
+            .starts_with("oauth-client.create")
+    );
+
+    // Only the time asked for.
+    let earlier = window(before - Duration::from_secs(60), before);
+    assert_eq!(read(&earlier).await, Vec::<Value>::new());
+
+    // Both ends are needed, as times.
+    let base = "/api/v2/tailnet/-/logging/configuration";
+    for query in [
+        "",
+        "?start=2027-01-01T00:00:00Z",
+        "?end=2027-01-01T00:00:00Z",
+        "?start=yesterday&end=2027-01-01T00:00:00Z",
+    ] {
+        let path = format!("{base}{query}");
+        let (status, body) = call(&app, Some(&reader), "GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
+    // Not for a client without the scope; for a person whose role reads.
+    assert_eq!(
+        call(&app, Some(&client), "GET", &all, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, Some(&networks), "GET", &all, None).await.0,
+        StatusCode::OK
+    );
 }

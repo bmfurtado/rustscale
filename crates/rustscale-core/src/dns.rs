@@ -270,21 +270,25 @@ impl Tailnet {
         match tx {
             None => {}
             Some(tx) if changed => {
+                let entry = audit!(by, "dns.set", Target::Tailnet, "DNS settings changed");
+                entry.store(&*tx).await?;
                 self.save(tx, async move {
-                    audit!(by, "dns.set", Target::Tailnet, "DNS settings changed")
+                    entry.log();
                 })
                 .await?;
             }
             // A default was chosen by name; clients are told the same.
             Some(tx) => {
+                let entry = audit!(
+                    by,
+                    "dns.set",
+                    Target::Tailnet,
+                    in_force = "unchanged",
+                    "DNS settings stored"
+                );
+                entry.store(&*tx).await?;
                 self.save_unseen(tx, async move {
-                    audit!(
-                        by,
-                        "dns.set",
-                        Target::Tailnet,
-                        in_force = "unchanged",
-                        "DNS settings stored"
-                    )
+                    entry.log();
                 })
                 .await?;
             }

@@ -169,10 +169,12 @@ pub enum Action {
     ReadUsers,
     /// Change the roles of others.
     WriteUsers,
+    /// Read the audit log: who changed what.
+    ReadAuditLog,
 }
 
 impl Action {
-    pub const ALL: [Action; 17] = [
+    pub const ALL: [Action; 18] = [
         Action::ReadKeys,
         Action::WriteKeys,
         Action::ReadTokens,
@@ -190,6 +192,7 @@ impl Action {
         Action::PlaceDevices,
         Action::ReadUsers,
         Action::WriteUsers,
+        Action::ReadAuditLog,
     ];
 
     /// Whether this only reads.
@@ -204,6 +207,7 @@ impl Action {
                 | Action::ReadPolicy
                 | Action::ReadSettings
                 | Action::ReadDns
+                | Action::ReadAuditLog
         )
     }
 }

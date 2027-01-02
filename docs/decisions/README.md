@@ -54,6 +54,7 @@ another status.
 | [0045](0045-plugin-services.md) | A plugin can add a service that starts and stops with the server | accepted |
 | [0046](0046-health-endpoint.md) | What `/health` answers | accepted |
 | [0047](0047-who-asks-for-a-change.md) | The core is told who asks for every change, and checks and records it | accepted |
+| [0048](0048-stored-audit-log.md) | The audit log is stored with each change and served as Tailscale's is | accepted |
 
 ## Numbers without a note
 

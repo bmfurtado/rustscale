@@ -52,6 +52,6 @@ pub use policy::{
 };
 pub use service::{Host, HostOps, Service, Work};
 pub use store::{
-    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, SshCheckProof, Store,
-    StoreOps, Transaction, WebSession, WebSessionId,
+    AuditRecord, LocalProfile, NewAuditRecord, NewAuthKey, NewNode, NewOAuthClient, NewWebSession,
+    SshCheckProof, Store, StoreOps, Transaction, WebSession, WebSessionId,
 };

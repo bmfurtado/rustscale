@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime};
 
 use rusqlite::types::{FromSql, Value};
 use rusqlite::{Connection, Params, Row, params_from_iter};
-use rustscale_plugin_api::{PluginError, PluginResult, SshCheckProof, WebSession, WebSessionId};
+use rustscale_plugin_api::{
+    AuditRecord, NewAuditRecord, PluginError, PluginResult, SshCheckProof, WebSession, WebSessionId,
+};
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, MachineKey, Node, NodeId, NodeKey, OAuthClient,
     OAuthClientId, PersonalToken, UserId,
@@ -383,6 +385,49 @@ pub(crate) fn proofs(
     args: impl Params,
 ) -> PluginResult<Vec<SshCheckProof>> {
     select(conn, "ssh_check_proofs", filter, args, proof)
+}
+
+pub(crate) fn audit_record_columns(record: &NewAuditRecord) -> PluginResult<Columns> {
+    let (user, client) = match record.actor {
+        Actor::Admin => (None, None),
+        Actor::User(id) => (Some(id.0 as i64), None),
+        Actor::OAuthClient(id) => (None, Some(id.0 as i64)),
+    };
+    Ok(vec![
+        ("at", time(record.at)?),
+        ("actor_user", user.into()),
+        ("actor_client", client.into()),
+        ("actor_name", record.actor_name.clone().into()),
+        ("action", record.action.clone().into()),
+        ("target", record.target.clone().into()),
+        ("details", json("details", &record.details)?),
+    ])
+}
+
+fn audit_record(row: &Record<'_>) -> PluginResult<AuditRecord> {
+    let user = get_optional_id(row, "actor_user")?;
+    let client = get_optional_id(row, "actor_client")?;
+    Ok(AuditRecord {
+        id: get_id(row, "id")?,
+        at: get_time(row, "at")?,
+        actor: match (user, client) {
+            (Some(id), _) => Actor::User(UserId(id)),
+            (None, Some(id)) => Actor::OAuthClient(OAuthClientId(id)),
+            (None, None) => Actor::Admin,
+        },
+        actor_name: get(row, "actor_name")?,
+        action: get(row, "action")?,
+        target: get(row, "target")?,
+        details: get_json(row, "details")?,
+    })
+}
+
+pub(crate) fn audit_records(
+    conn: &Connection,
+    filter: &str,
+    args: impl Params,
+) -> PluginResult<Vec<AuditRecord>> {
+    select(conn, "audit_records", filter, args, audit_record)
 }
 
 fn int(id: u64) -> Value {
