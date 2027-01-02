@@ -976,6 +976,64 @@ mod tests {
         )
     }
 
+    /// A store that answers nothing while someone holds `hung`, as a
+    /// database that hangs would. Holding a transaction does not do:
+    /// reads do not wait for one.
+    #[derive(Debug)]
+    struct Hangs {
+        inner: Arc<dyn rustscale_plugin_api::Store>,
+        hung: Arc<tokio::sync::Mutex<()>>,
+    }
+
+    macro_rules! hangs {
+        ($( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
+            #[rustscale_plugin_api::async_trait]
+            impl rustscale_plugin_api::StoreOps for Hangs {
+                fn name(&self) -> &'static str {
+                    self.inner.name()
+                }
+
+                $(
+                    async fn $name(
+                        &self,
+                        $( $arg: $ty ),*
+                    ) -> rustscale_plugin_api::PluginResult<$ret> {
+                        drop(self.hung.lock().await);
+                        self.inner.$name($( $arg ),*).await
+                    }
+                )*
+            }
+        };
+    }
+
+    rustscale_plugin_api::store_ops!(hangs);
+
+    #[rustscale_plugin_api::async_trait]
+    impl rustscale_plugin_api::Store for Hangs {
+        async fn begin(
+            &self,
+        ) -> rustscale_plugin_api::PluginResult<Box<dyn rustscale_plugin_api::Transaction>>
+        {
+            drop(self.hung.lock().await);
+            self.inner.begin().await
+        }
+    }
+
+    /// A server on a store that hangs while the lock is held.
+    fn state_on_a_store_that_hangs() -> (AppState, Arc<tokio::sync::Mutex<()>>) {
+        let hung = Arc::new(tokio::sync::Mutex::new(()));
+        let plugins = rustscale_core::Plugins::with_store(Arc::new(Hangs {
+            inner: Arc::new(rustscale_store_memory::MemoryStore::new()),
+            hung: Arc::clone(&hung),
+        }));
+        let state = AppState::new(
+            rustscale_core::Tailnet::new(plugins),
+            Arc::new(ControlKey::generate().unwrap()),
+            "http://localhost",
+        );
+        (state, hung)
+    }
+
     /// What `GET /health` answers.
     async fn health_of(app: &Router) -> (StatusCode, String) {
         let req = Request::get("/health").body(Body::empty()).unwrap();
@@ -995,10 +1053,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn health_says_when_the_store_does_not_answer() {
-        let state = state().await;
+        let (state, hung) = state_on_a_store_that_hangs();
         let app = router(state.clone());
-        // Something holds the store, as a database that hangs would.
-        let held = state.tailnet.plugins().store.begin().await.unwrap();
+        let held = hung.lock().await;
         let (status, body) = health_of(&app).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, "the store does not answer");
@@ -1009,7 +1066,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn health_names_recurring_work_that_is_not_running() {
-        let state = state().await;
+        let (state, hung) = state_on_a_store_that_hangs();
         let app = router(state.clone());
         let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
         state.background.run("steady", std::future::pending);
@@ -1032,7 +1089,7 @@ mod tests {
         let restarts = "rustscale_background_task_restarts_total{task=\"doomed\"}";
         assert_eq!(metrics::sample(&scrape, restarts), Some(1.0), "{scrape}");
         // Without the store it is both.
-        let held = state.tailnet.plugins().store.begin().await.unwrap();
+        let held = hung.lock().await;
         let (status, body) = health_of(&app).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
