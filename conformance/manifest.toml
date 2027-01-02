@@ -709,7 +709,7 @@ area = "policy"
 source = "headscale"
 description = "Node attributes (`nodeAttrs`, `randomizeClientPort`); `funnel` is refused, since it needs Tailscale's own ingress relays"
 status = "partial"
-missing = "The `ipPool` option is refused: addresses come from one range (#301)"
+missing = "The `ipPool` option is refused: addresses come from one range; `disableIPv4` and `OneCGNATRoute` at the top of the file are refused when set (#301)"
 tests = [
     "rustscale-policy::node_attributes_match_tailscale",
     "rustscale-policy::node_attribute_policies_tailscale_rejects_are_rejected",
