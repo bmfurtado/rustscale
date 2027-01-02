@@ -139,12 +139,15 @@ impl HostOps for ServerHost {
         let plugin = self.plugin.clone();
         let metrics = self.metrics.clone();
         let stopping = self.running.stopping.subscribe();
+        let work: Arc<dyn Fn() -> Work + Send + Sync> = Arc::from(work);
         let watched = tokio::spawn(async move {
             let mut wait = FIRST_WAIT;
             loop {
                 let began = Instant::now();
-                // A task of its own, so that a panic ends only this run.
-                let mut run = AbortOnDrop(tokio::spawn(work()));
+                // A task of its own, so that a panic ends only this run,
+                // whether in the future or in the call that makes it.
+                let again = work.clone();
+                let mut run = AbortOnDrop(tokio::spawn(async move { again().await }));
                 let ended = (&mut run.0).await;
                 drop(run);
                 let error = match ended {

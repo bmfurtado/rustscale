@@ -166,7 +166,9 @@ Ok(vec![
   changed. Connected devices then get the difference at once. It does not
   say what changed, and calling it often is fine.
 - `stop` is called when the server stops, with a few seconds to give back
-  what you hold elsewhere. A server that is killed does not call it.
+  what you hold elsewhere. A server that is killed does not call it. The
+  server waits for `stop` alone and then drops your work, so do not leave
+  the giving back to the work.
 - In your tests, `rustscale_plugin_api::testing::service::TestHost` stands
   in for the server and counts the changes you report.
 

@@ -96,8 +96,14 @@ impl Host {
         self.0.spawn(name, Box::new(move || Box::pin(work())));
     }
 
-    /// Ends when the server begins to stop, for work that has something
-    /// to finish first.
+    /// Ends when the server begins to stop, so that work can end at a
+    /// point of its choosing and not at whatever `await` it is at.
+    ///
+    /// The server waits for [`Service::stop`] and for nothing else: work
+    /// is dropped as soon as every `stop` has returned, which is at once
+    /// for a service that does not have one of its own. So what has to
+    /// be given back is given back in `stop`, and a `stop` that needs
+    /// its work to finish first waits for it there.
     pub async fn stopping(&self) {
         self.0.stopping().await;
     }

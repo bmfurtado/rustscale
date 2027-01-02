@@ -48,7 +48,11 @@ devices.
 - **`stop` is called when the server stops**, for every service at once,
   beside the requests still in progress and under the same 8 seconds the
   certificate records have. It is also called for a service whose start
-  failed, and for those started before it. Then the work is dropped.
+  failed, and for those started before it. Then the work is dropped:
+  the server waits for `stop` and not for work, since most work is a
+  loop that never ends and would hold every shutdown for the 8 seconds.
+  `stopping()` lets work end at a point of its choosing; what has to be
+  given back is given back in `stop`.
 - **Relays fetched from URLs are the first service**, so the path is in
   daily use. Their first reading is their `start`; a URL that cannot be
   read does not fail it.

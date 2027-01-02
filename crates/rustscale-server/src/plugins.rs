@@ -622,7 +622,8 @@ mod tests {
         Nothing,
         Fail,
         Hang,
-        /// Spawn work that fails, then panics, then fails for good.
+        /// Spawn work that fails, then panics, then panics before it
+        /// has made its future, then fails for good.
         SpawnWorkThatFails,
         /// Spawn work that ends without an error.
         SpawnWorkThatEnds,
@@ -665,6 +666,7 @@ mod tests {
                 AtStart::Hang => std::future::pending().await,
                 AtStart::SpawnWorkThatFails => host.spawn("poll", move || {
                     let run = service.runs.fetch_add(1, SeqCst);
+                    assert!(run != 2, "the third run panics before it has a future");
                     async move {
                         assert!(run != 1, "the second run panics");
                         Err(rustscale_plugin_api::PluginError::Invalid(
