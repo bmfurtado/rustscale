@@ -48,6 +48,7 @@ shapes to keep alike.
   local users, zones, keys for a user, approving a login. It comes
   with the first resource that needs it, and the console's
   `/admin/api` moves there.
+  [0050](0050-rustscales-own-api.md) proposes what it looks like.
 - **A few things stay on the socket alone**, because whoever may do
   them must already administer the server: making a console sign-in
   link for a user, and giving addresses to devices that lack one.

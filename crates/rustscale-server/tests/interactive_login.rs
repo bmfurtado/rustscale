@@ -839,7 +839,7 @@ fn oidc_login_looks_the_same_to_a_client_as_on_headscale() {
     );
     assert_eq!(our_users[0]["email"], their_users[0]["email"]);
     assert_eq!(our_users[0]["name"], their_users[0]["name"]);
-    assert_eq!(our_users[0]["display_name"], their_users[0]["display_name"]);
+    assert_eq!(our_users[0]["displayName"], their_users[0]["display_name"]);
 }
 
 /// The admin console's sign-in against a real provider: an administrator

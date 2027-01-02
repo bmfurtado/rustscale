@@ -186,6 +186,37 @@ async fn a_user_is_deleted_with_their_devices_and_keys_but_not_tagged_nodes() {
     }
 }
 
+/// Someone who may remove users may remove themselves, but never the
+/// last Owner: nobody would be left to make another.
+#[tokio::test]
+async fn the_last_owner_does_not_remove_themselves() {
+    let store = Arc::new(MemoryStore::new());
+    let net = Setup::on(store.clone()).build();
+    let user = async |name, role| {
+        let user = net.create_user(Actor::Admin, name, LocalProfile::default());
+        let id = user.await.unwrap().id;
+        net.set_user_role(Actor::Admin, id, role).await.unwrap();
+        id
+    };
+    let olga = user("olga", Role::Owner).await;
+    let adam = user("adam", Role::Admin).await;
+    let mia = user("mia", Role::Member).await;
+    let himself = async |id| net.delete_user(Actor::User(id), id).await;
+
+    let refused = himself(olga).await;
+    assert!(matches!(refused, Err(CoreError::LastOwner)));
+    assert!(store.get_user(olga).await.unwrap().is_some());
+    // Whoever may not remove users may not remove themselves either.
+    assert!(matches!(himself(mia).await, Err(CoreError::NotAllowed)));
+    // An administrator leaves, and so does an Owner who is not the last.
+    assert!(himself(adam).await.unwrap());
+    let otto = user("otto", Role::Owner).await;
+    assert!(himself(olga).await.unwrap());
+    assert!(matches!(himself(otto).await, Err(CoreError::LastOwner)));
+    // The administrator at the socket removes anyone.
+    assert!(net.delete_user(Actor::Admin, otto).await.unwrap());
+}
+
 /// A role decides who is in the policy's role autogroups, so changing
 /// one is a change every node has to hear about.
 #[tokio::test]

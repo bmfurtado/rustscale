@@ -1,4 +1,5 @@
-//! Users.
+//! Users, through the API the socket serves: Tailscale's for roles and
+//! removal, and rustscale's own for what Tailscale's has no place for.
 
 use crate::admin;
 use clap::{Args, Subcommand};
@@ -75,11 +76,11 @@ pub(crate) struct WhichUser {
 
 impl WhichUser {
     async fn find(self, client: &admin::Client) -> anyhow::Result<admin::User> {
-        let users: Vec<admin::User> = client.get("/v1/users").await?;
+        let users: Vec<admin::User> = client.get(USERS).await?;
         let mut found = users
             .into_iter()
             .filter(|u| match (&self.identifier, &self.name) {
-                (Some(id), _) => u.id == *id,
+                (Some(id), _) => u.id == id.to_string(),
                 (None, name) => name.as_deref().is_some_and(|name| {
                     u.name == name
                         || u.provider.is_local()
@@ -113,13 +114,16 @@ fn confirmed(question: &str) -> anyhow::Result<bool> {
     ))
 }
 
+/// rustscale's own users, who are listed with more than Tailscale's.
+const USERS: &str = "/api/rustscale/v1/users";
+
 fn print_users(users: Vec<admin::User>) {
     let rows: Vec<_> = users
         .into_iter()
         .map(|u| {
             vec![
-                u.id.to_string(),
-                u.login,
+                u.id,
+                u.login_name,
                 u.role.to_string(),
                 u.name,
                 u.email.unwrap_or_default(),
@@ -150,9 +154,9 @@ pub(crate) async fn run(
                 name,
                 display_name,
                 email,
-                picture_url,
+                profile_pic_url: picture_url,
             };
-            let user: admin::User = client.post("/v1/users", &req).await?;
+            let user: admin::User = client.post(USERS, &req).await?;
             output.show(user, |user| print_users(vec![user]))?;
         }
         UsersCommand::List {
@@ -166,16 +170,34 @@ pub(crate) async fn run(
                 email.map(|email| format!("email={}", query_value(&email))),
             ];
             let query: Vec<String> = filters.into_iter().flatten().collect();
-            let users: Vec<admin::User> = client
-                .get(&format!("/v1/users?{}", query.join("&")))
-                .await?;
+            let users: Vec<admin::User> =
+                client.get(&format!("{USERS}?{}", query.join("&"))).await?;
             output.show(users, print_users)?;
         }
         UsersCommand::SetRole { user, role } => {
-            let user: admin::User = client
-                .post("/v1/users/role", &admin::SetRole { user, role })
+            // Who the login names is the server's to say: it is what
+            // peers and the policy know the user by.
+            let known = format!("{USERS}?login={}", query_value(&user));
+            let known: Vec<admin::User> = client.get(&known).await?;
+            let id = match known.as_slice() {
+                [one] => &one.id,
+                [] => anyhow::bail!(
+                    "no user is known as {user:?}; see the LOGIN column of `users list`"
+                ),
+                // A login that fits two users names neither: authority
+                // is not handed to whoever happens to be listed first.
+                _ => anyhow::bail!(
+                    "several users are known as {user:?}; rename the local one with `users rename`"
+                ),
+            };
+            let change = serde_json::json!({ "role": role });
+            client
+                .post_for_nothing(&format!("/api/v2/users/{id}/role"), &change)
                 .await?;
-            output.show(user, |user| print_users(vec![user]))?;
+            let now: Vec<admin::User> = client.get(&format!("{USERS}?id={id}")).await?;
+            let now = now.into_iter().next();
+            let now = now.ok_or_else(|| anyhow::anyhow!("the user is gone"))?;
+            output.show(now, |user| print_users(vec![user]))?;
         }
         UsersCommand::Destroy { user, force } => {
             let user = user.find(client).await?;
@@ -183,14 +205,14 @@ pub(crate) async fn run(
             let for_others = keys
                 .iter()
                 .filter(|k| {
-                    k.created_by.as_ref() == Some(&user.login)
-                        && k.user.as_ref() != Some(&user.login)
+                    k.created_by.as_ref() == Some(&user.login_name)
+                        && k.user.as_ref() != Some(&user.login_name)
                 })
                 .count();
             let nodes: Vec<admin::Node> = client.get("/v1/nodes").await?;
             let devices: Vec<&str> = nodes
                 .iter()
-                .filter(|node| node.user.as_ref() == Some(&user.login) && node.tags.is_empty())
+                .filter(|node| node.user.as_ref() == Some(&user.login_name) && node.tags.is_empty())
                 .map(|node| node.name.as_str())
                 .collect();
             let mut question = format!("Remove user {:?} (id {}), ", user.name, user.id);
@@ -211,15 +233,17 @@ pub(crate) async fn run(
             if !force && !confirmed(&question)? {
                 anyhow::bail!("not confirmed; nothing was removed (--force skips the question)");
             }
-            client.delete(&format!("/v1/users/{}", user.id)).await?;
+            client
+                .post_empty(&format!("/api/v2/users/{}/delete", user.id))
+                .await?;
             output.say(format_args!("user {} ({}) destroyed", user.name, user.id));
         }
         UsersCommand::Rename { user, new_name } => {
             let id = user.find(client).await?.id;
             let user: admin::User = client
                 .post(
-                    &format!("/v1/users/{id}/rename"),
-                    &admin::RenameUser { new_name },
+                    &format!("{USERS}/{id}/name"),
+                    &admin::RenameUser { name: new_name },
                 )
                 .await?;
             output.show(user, |user| print_users(vec![user]))?;

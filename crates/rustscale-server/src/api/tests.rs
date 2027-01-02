@@ -326,6 +326,25 @@ fn calls() -> Vec<Call> {
             json!({"role": "auditor"}),
             &["users"],
         ),
+        ("POST", "/api/v2/users/{id}/delete", Value::Null, &["users"]),
+        (
+            "GET",
+            "/api/rustscale/v1/users",
+            Value::Null,
+            &["all:read", "users", "users:read"],
+        ),
+        (
+            "POST",
+            "/api/rustscale/v1/users",
+            json!({"name": "erin"}),
+            &["users"],
+        ),
+        (
+            "POST",
+            "/api/rustscale/v1/users/{id}/name",
+            json!({"name": "alicia"}),
+            &["users"],
+        ),
         (
             "GET",
             "/api/v2/tailnet/{tailnet}/dns/nameservers",
@@ -1162,6 +1181,220 @@ async fn roles_are_given_as_tailscale_lets_them_be() {
     assert_eq!(set(&owners, &nobody, "admin").await, 404);
 }
 
+/// Users are removed through Tailscale's endpoint, by those who manage
+/// users. Someone may remove themselves, but not the last Owner.
+#[tokio::test]
+async fn users_are_removed_by_those_who_manage_them() {
+    let state = state().await;
+    let app = router(state.clone());
+    let store = &state.tailnet.plugins().store;
+    let (owner, owners) = person(&state, "olga", Role::Owner).await;
+    let (admin, admins) = person(&state, "adam", Role::Admin).await;
+    let (nora, networks) = person(&state, "nora", Role::NetworkAdmin).await;
+    let bob = store.create_user("bob").await.unwrap();
+    let carl = store.create_user("carl").await.unwrap();
+    let client = token(&state, &["users"], &[]).await;
+    let delete = async |token: &str, user: &User| {
+        let path = format!("/api/v2/users/{}/delete", user.id.0);
+        let (status, body) = call(&app, Some(token), "POST", &path, None).await;
+        (status.as_u16(), body["message"].as_str().map(str::to_owned))
+    };
+    let there = async |user: &User| store.get_user(user.id).await.unwrap().is_some();
+
+    // Not with a role that does not manage users, not even themselves.
+    assert_eq!(delete(&networks, &bob).await.0, 403);
+    assert_eq!(delete(&networks, &nora).await.0, 403);
+    // The last Owner does not remove themselves.
+    let (status, message) = delete(&owners, &owner).await;
+    assert_eq!(status, 403);
+    assert!(message.unwrap().starts_with("the last Owner cannot remove"));
+    // Only an Owner removes an Owner.
+    for token in [&admins, &client] {
+        assert_eq!(delete(token, &owner).await.0, 403);
+    }
+    assert!(there(&owner).await && there(&bob).await && there(&nora).await);
+
+    assert_eq!(delete(&admins, &bob).await, (200, None));
+    assert!(!there(&bob).await);
+    assert_eq!(delete(&admins, &bob).await.0, 404);
+    assert_eq!(delete(&client, &carl).await.0, 200);
+    // An administrator removes themselves, and their token then opens
+    // nothing.
+    assert_eq!(delete(&admins, &admin).await.0, 200);
+    assert!(!there(&admin).await);
+    assert_eq!(delete(&admins, &nora).await.0, 401);
+    // With a second Owner the first may leave; the second is then the
+    // last.
+    let (other, others) = person(&state, "otto", Role::Owner).await;
+    assert_eq!(delete(&owners, &owner).await.0, 200);
+    assert_eq!(delete(&others, &other).await.0, 403);
+    assert!(there(&other).await);
+    let nobody = format!("/api/v2/users/{}/delete", "x");
+    let (status, _) = call(&app, Some(&others), "POST", &nobody, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The log names who removed whom.
+    let far = SystemTime::now() + Duration::from_secs(60);
+    let log = state.tailnet.audit_log(SystemTime::UNIX_EPOCH, far).await;
+    let removed: Vec<_> = (log.unwrap().into_iter())
+        .filter(|record| record.action == "user.delete")
+        .map(|record| record.actor)
+        .collect();
+    let by_client = removed[1];
+    assert!(matches!(by_client, Actor::OAuthClient(_)), "{removed:?}");
+    assert_eq!(
+        removed,
+        [
+            Actor::User(admin.id),
+            by_client,
+            Actor::User(admin.id),
+            Actor::User(owner.id)
+        ]
+    );
+}
+
+/// What Tailscale's API has no place for is under rustscale's own
+/// prefix, for the same callers with the same rights: users created
+/// here, and all the server knows of each user.
+#[tokio::test]
+async fn local_users_are_created_renamed_and_listed_under_the_own_prefix() {
+    let state = state().await;
+    let app = router(state.clone());
+    let store = &state.tailnet.plugins().store;
+    let (owner, owners) = person(&state, "olga", Role::Owner).await;
+    let (admin, admins) = person(&state, "adam", Role::Admin).await;
+    let (_, auditors) = person(&state, "nora", Role::NetworkAdmin).await;
+    let members = token(&state, &["dns"], &[]).await;
+    let users = "/api/rustscale/v1/users";
+
+    // A role that reads users lists them; only one that manages them
+    // creates and renames.
+    let (status, _) = call(&app, Some(&members), "GET", users, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let bob = json!({"name": " bob ", "displayName": "Bob", "email": "bob@example.com"});
+    for token in [
+        &auditors,
+        &members,
+        &token(&state, &["users:read"], &[]).await,
+    ] {
+        let (status, _) = call(&app, Some(token), "POST", users, Some(bob.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, made) = call(&app, Some(&admins), "POST", users, Some(bob.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let expected = json!({
+        "id": "4",
+        "name": "bob",
+        "displayName": "Bob",
+        "email": "bob@example.com",
+        "provider": {"issuer": "local", "subject": "4"},
+        "loginName": "bob@local",
+        "role": "member",
+    });
+    assert_eq!(made, expected);
+    let (status, listed) = call(&app, Some(&auditors), "GET", users, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed.as_array().unwrap().len(), 4);
+    assert_eq!(listed[3], expected);
+
+    // Refusals are the API's: a status and a message.
+    let (status, body) = call(&app, Some(&admins), "POST", users, Some(bob)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["message"].is_string(), "{body}");
+    for bad in [
+        json!({"name": "  "}),
+        json!({"name": "eve", "email": ""}),
+        json!({"name": "eve", "profilePicUrl": "javascript:alert(1)"}),
+        json!({}),
+    ] {
+        let (status, body) = call(&app, Some(&admins), "POST", users, Some(bad.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(body["message"].is_string(), "{bad}: {body}");
+    }
+
+    // Those that fit every field asked for.
+    for (query, found) in [
+        ("?id=4", vec![4]),
+        ("?name=bob", vec![4]),
+        ("?name=bob%40local", vec![4]),
+        ("?email=bob%40example.com", vec![4]),
+        ("?login=bob", vec![4]),
+        ("?login=bob%40local", vec![4]),
+        ("?login=bob%40example.com", vec![]),
+        ("?login=olga&id=4", vec![]),
+        ("?login=olga", vec![1]),
+    ] {
+        let path = format!("{users}{query}");
+        let (_, listed) = call(&app, Some(&auditors), "GET", &path, None).await;
+        let ids: Vec<_> = (listed.as_array().unwrap().iter())
+            .map(|user| user["id"].as_str().unwrap().parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(ids, found, "{query}");
+    }
+
+    let rename = async |token: &str, id: u64, name: &str| {
+        let path = format!("{users}/{id}/name");
+        call(
+            &app,
+            Some(token),
+            "POST",
+            &path,
+            Some(json!({"name": name})),
+        )
+        .await
+    };
+    assert_eq!(rename(&auditors, 4, "rob").await.0, StatusCode::FORBIDDEN);
+    let (status, renamed) = rename(&admins, 4, " rob ").await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(
+        (&renamed["name"], &renamed["loginName"]),
+        (&json!("rob"), &json!("rob@local"))
+    );
+    assert_eq!(rename(&admins, 4, "adam").await.0, StatusCode::CONFLICT);
+    assert_eq!(rename(&admins, 4, " ").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(rename(&admins, 99, "x").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(rename(&admins, 4, "x y").await.0, StatusCode::BAD_REQUEST);
+    // Only an Owner renames an Owner.
+    assert_eq!(
+        rename(&admins, owner.id.0, "oleg").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(rename(&owners, owner.id.0, "oleg").await.0, StatusCode::OK);
+    // A login provider names its own users.
+    let profile = rustscale_types::UserProfile {
+        identity: rustscale_types::ProviderIdentity::new("https://idp.example", "sub-1"),
+        name: "carol".into(),
+        display_name: None,
+        email: Some("carol@example.com".into()),
+        profile_pic_url: None,
+    };
+    let carol = store.upsert_provider_user(profile).await.unwrap();
+    let (status, body) = rename(&admins, carol.id.0, "caro").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let path = format!("{users}?login=carol%40example.com");
+    let (_, listed) = call(&app, Some(&auditors), "GET", &path, None).await;
+    assert_eq!(
+        listed[0]["provider"],
+        json!({"issuer": "https://idp.example", "subject": "sub-1"})
+    );
+
+    // The log names who did it.
+    let far = SystemTime::now() + Duration::from_secs(60);
+    let log = state.tailnet.audit_log(SystemTime::UNIX_EPOCH, far).await;
+    let by: Vec<_> = (log.unwrap().into_iter())
+        .filter(|record| ["user.create", "user.rename"].contains(&record.action.as_str()))
+        .map(|record| (record.action, record.actor))
+        .collect();
+    assert_eq!(
+        by,
+        [
+            ("user.create".to_owned(), Actor::User(admin.id)),
+            ("user.rename".to_owned(), Actor::User(admin.id)),
+            ("user.rename".to_owned(), Actor::User(owner.id)),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn each_scope_opens_its_part_of_the_api_and_no_other() {
     let state = state().await;
@@ -1216,9 +1449,9 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
         } in calls()
         {
             let allowed = allowing.iter().any(|scope| scopes.contains(scope));
-            // Deleting is tried last, below, so that key 1 and device 1
-            // stay for the others.
-            if method == "DELETE" && allowed {
+            // Deleting is tried last, below, so that key 1, device 1 and
+            // user 1 stay for the others.
+            if (method == "DELETE" || path.ends_with("/delete")) && allowed {
                 continue;
             }
             let (status, answer) = call(&app, Some(&token), method, &path, body).await;
@@ -1288,6 +1521,12 @@ async fn each_scope_opens_its_part_of_the_api_and_no_other() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(store.list_nodes().await.unwrap(), []);
+    assert_eq!(store.list_users().await.unwrap().len(), 2);
+    let users_token = token(&state, &["users"], &[]).await;
+    let delete = "/api/v2/users/1/delete";
+    let (status, _) = call(&app, Some(&users_token), "POST", delete, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(store.list_users().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

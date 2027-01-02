@@ -1,19 +1,21 @@
 //! Users through the API: `/api/v2/tailnet/{tailnet}/users` and
-//! `/api/v2/users/{id}`.
+//! `/api/v2/users/{id}`, as Tailscale has them, and under
+//! `/api/rustscale/v1/users` what Tailscale's API has no place for: users
+//! created here, and what a login provider says of the others.
 
 use std::time::{Duration, SystemTime};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use rustscale_core::{CoreError, Members, Tailnet};
-use rustscale_plugin_api::PluginError;
+use rustscale_plugin_api::{LocalProfile, PluginError};
 use rustscale_types::{Node, Role, UnknownRole, UserId};
 use serde::{Deserialize, Serialize};
 
 use super::auth::{Action, Caller};
 use super::{ApiError, ApiJson, ApiResult, allow, check_tailnet};
 use crate::AppState;
+use crate::admin::{self, CreateUser, RenameUser};
 use crate::tailcfg::format_time;
 
 /// How long after they were last seen Tailscale calls a user active.
@@ -172,13 +174,125 @@ pub(super) async fn set_role(
     let role = role(&request.role)?;
     let changed = state.tailnet.set_user_role(caller.actor(), id, role);
     match changed.await {
-        Err(e @ (CoreError::OwnRole | CoreError::NotAnOwner)) => {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, e.to_string()));
-        }
-        Err(CoreError::Plugin(PluginError::NotFound(_))) => {
-            return Err(ApiError::not_found("user"));
-        }
-        changed => changed?,
+        Err(CoreError::Plugin(PluginError::NotFound(_))) => Err(ApiError::not_found("user")),
+        changed => Ok(changed?),
     }
-    Ok(())
+}
+
+/// `POST /api/v2/users/{id}/delete`: remove the user with their devices,
+/// their pre-auth keys and the keys they created for other users. Tagged
+/// nodes stay. Only an Owner removes an Owner, and the last Owner does
+/// not remove themselves.
+pub(super) async fn delete(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<()> {
+    allow(&caller, Action::WriteUsers)?;
+    let id = user_id(&id)?;
+    match state.tailnet.delete_user(caller.actor(), id).await? {
+        true => Ok(()),
+        false => Err(ApiError::not_found("user")),
+    }
+}
+
+/// Which users a listing is to show: those that fit every field given.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct Which {
+    id: Option<u64>,
+    name: Option<String>,
+    email: Option<String>,
+    /// What the user is known by to peers and in the policy. For a user
+    /// created here the `@local` may be left out. It is never the name a
+    /// user from a login provider chose there, which must not decide who
+    /// is given a role.
+    login: Option<String>,
+}
+
+/// `GET /api/rustscale/v1/users`: the users with what the server knows of
+/// each, which is more than Tailscale's user object has room for: the
+/// name a policy knows them by, and who they are to their login provider.
+pub(super) async fn list_own(
+    State(state): State<AppState>,
+    caller: Caller,
+    Query(which): Query<Which>,
+) -> ApiResult<Json<Vec<admin::User>>> {
+    allow(&caller, Action::ReadUsers)?;
+    let users = state.tailnet.users().await?;
+    let wanted = |u: &rustscale_types::User| {
+        which.id.is_none_or(|id| u.id.0 == id)
+            && (which.name.as_ref())
+                .is_none_or(|name| &u.name == name || u.is_local_user_named(name))
+            && (which.email.as_ref()).is_none_or(|email| u.email.as_ref() == Some(email))
+            && (which.login.as_ref()).is_none_or(|login| admin::is_known_by(u, &users, login))
+    };
+    let views = users
+        .iter()
+        .filter(|u| wanted(u))
+        .cloned()
+        .map(|u| admin::User::view(u, &users));
+    Ok(Json(views.collect()))
+}
+
+/// `user` as listings show them, among the users there are now.
+async fn shown(state: &AppState, user: rustscale_types::User) -> ApiResult<Json<admin::User>> {
+    let everyone = state.tailnet.users().await?;
+    Ok(Json(admin::User::view(user, &everyone)))
+}
+
+/// A user name as an administrator typed it, without the space around it.
+fn user_name(typed: &str) -> ApiResult<&str> {
+    match typed.trim() {
+        "" => Err(ApiError::bad_request("user name must not be empty")),
+        name => Ok(name),
+    }
+}
+
+/// `POST /api/rustscale/v1/users`: create a user of the `local` provider,
+/// one that logs in to nothing and is given devices by an administrator.
+pub(super) async fn create(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiJson(request): ApiJson<CreateUser>,
+) -> ApiResult<Json<admin::User>> {
+    allow(&caller, Action::WriteUsers)?;
+    let name = user_name(&request.name)?;
+    // A field given must say something; left out, it is simply absent.
+    let given = |what: &str, value: Option<String>| match value {
+        Some(value) if value.trim().is_empty() => {
+            Err(ApiError::bad_request(format!("{what} must not be empty")))
+        }
+        value => Ok(value.map(|value| value.trim().to_owned())),
+    };
+    let profile = LocalProfile {
+        display_name: given("display name", request.display_name)?,
+        email: given("email", request.email)?,
+        profile_pic_url: given("picture URL", request.profile_pic_url)?,
+    };
+    // Clients fetch the picture: nothing but a web address is passed on.
+    if let Some(url) = &profile.profile_pic_url
+        && !(url.starts_with("https://") || url.starts_with("http://"))
+    {
+        return Err(ApiError::bad_request(
+            "picture URL must start with https:// or http://",
+        ));
+    }
+    let created = state.tailnet.create_user(caller.actor(), name, profile);
+    shown(&state, created.await?).await
+}
+
+/// `POST /api/rustscale/v1/users/{id}/name`: rename a user created
+/// here. A user from a login provider is named by the provider, and is
+/// refused.
+pub(super) async fn rename(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<RenameUser>,
+) -> ApiResult<Json<admin::User>> {
+    allow(&caller, Action::WriteUsers)?;
+    let id = user_id(&id)?;
+    let name = user_name(&request.name)?;
+    let renamed = state.tailnet.rename_user(caller.actor(), id, name);
+    shown(&state, renamed.await?).await
 }
