@@ -152,8 +152,21 @@ impl Snapshot {
     }
 
     /// A snapshot of its own that holds the same, for which the policy
-    /// engine has not been asked.
+    /// engine has not been asked. What its nodes were told as is taken
+    /// along, so that those that do not change are told as before.
     fn copy(&self) -> Snapshot {
+        let answered = match self.policy.try_lock().as_deref() {
+            Ok(Answered::Yes(answer)) => Answered::Before {
+                told: Arc::clone(&answer.told),
+                changed: BTreeSet::new(),
+            },
+            Ok(Answered::Before { told, changed }) => Answered::Before {
+                told: Arc::clone(told),
+                changed: changed.clone(),
+            },
+            // Someone is asking the engine just now.
+            Ok(Answered::Never) | Err(_) => Answered::Never,
+        };
         Snapshot {
             generation: self.generation,
             nodes: self.nodes.clone(),
@@ -162,7 +175,7 @@ impl Snapshot {
             login_names: self.login_names.clone(),
             dns: self.dns.clone(),
             zones: self.zones.clone(),
-            policy: tokio::sync::Mutex::default(),
+            policy: tokio::sync::Mutex::new(answered),
         }
     }
 
@@ -397,7 +410,7 @@ impl Tailnet {
         }
         let read = self.snapshot_of(stepped.generation, nodes, users, &settings);
         assert!(
-            stepped.shows_what(&read, &unseen.and(&unseen_after)),
+            stepped.shows_what(&read, &unseen.rows().and(&unseen_after.rows())),
             "the snapshot made from the changes the core saw is not what the store holds.\n\
              from changes: {stepped:#?}\nfrom the store: {read:#?}"
         );

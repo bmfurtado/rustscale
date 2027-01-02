@@ -81,14 +81,66 @@ impl Rows {
         self
     }
 
-    fn remove(&mut self, other: &Rows) {
-        self.nodes.retain(|id| !other.nodes.contains(id));
-        self.users.retain(|id| !other.users.contains(id));
-        self.settings &= !other.settings;
-    }
-
     fn len(&self) -> usize {
         self.nodes.len() + self.users.len()
+    }
+}
+
+/// The rows written without the generation moving, each with the number
+/// of the write that last named it. A row read for a snapshot is only
+/// done with if nothing has named it since it was taken to be read: a
+/// set could not tell a row written once from one written again.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Unseen {
+    /// How many writes have been noted.
+    writes: u64,
+    nodes: BTreeMap<NodeId, u64>,
+    users: BTreeMap<UserId, u64>,
+    settings: Option<u64>,
+}
+
+impl Unseen {
+    fn note(&mut self, noted: Noted) {
+        self.writes += 1;
+        match noted {
+            Noted::Node(id) => {
+                self.nodes.insert(id, self.writes);
+            }
+            Noted::User(id) => {
+                self.users.insert(id, self.writes);
+            }
+            Noted::Settings => self.settings = Some(self.writes),
+            Noted::Generation(_) => {}
+        }
+    }
+
+    fn add(&mut self, rows: &Rows) {
+        self.writes += 1;
+        self.nodes
+            .extend(rows.nodes.iter().map(|id| (*id, self.writes)));
+        self.users
+            .extend(rows.users.iter().map(|id| (*id, self.writes)));
+        if rows.settings {
+            self.settings = Some(self.writes);
+        }
+    }
+
+    /// Forget the rows of `taken` that nothing has named since.
+    fn forget(&mut self, taken: &Unseen) {
+        self.nodes.retain(|id, at| taken.nodes.get(id) != Some(at));
+        self.users.retain(|id, at| taken.users.get(id) != Some(at));
+        if self.settings.is_some() && self.settings == taken.settings {
+            self.settings = None;
+        }
+    }
+
+    /// The rows named.
+    pub(crate) fn rows(&self) -> Rows {
+        Rows {
+            nodes: self.nodes.keys().copied().collect(),
+            users: self.users.keys().copied().collect(),
+            settings: self.settings.is_some(),
+        }
     }
 }
 
@@ -100,7 +152,7 @@ pub(crate) struct Steps {
     /// Rows written without the generation moving. They are no part of
     /// any step yet, and a snapshot read in full would hold them, so the
     /// next step takes them along, unless one is read in full first.
-    unseen: Mutex<Rows>,
+    unseen: Mutex<Unseen>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -131,14 +183,16 @@ impl Steps {
 
     /// The rows written since the last step without the generation
     /// moving.
-    pub(crate) fn unseen(&self) -> Rows {
+    pub(crate) fn unseen(&self) -> Unseen {
         lock(&self.unseen).clone()
     }
 
-    /// Note that a snapshot holds `rows` as they were written: it was
-    /// read from the store after [`Self::unseen`] named them.
-    pub(crate) fn seen(&self, rows: &Rows) {
-        lock(&self.unseen).remove(rows);
+    /// Note that a snapshot holds the rows of `taken` as they were
+    /// written: it was read from the store after [`Self::unseen`] named
+    /// them. A row written again since stays, for what was read of it
+    /// may be from before.
+    pub(crate) fn seen(&self, taken: &Unseen) {
+        lock(&self.unseen).forget(taken);
     }
 
     fn keep(&self, from: u64, step: Step) {
@@ -283,8 +337,9 @@ macro_rules! watched_store {
                     let changing: Option<Noted> = changing!($name($( $arg ),*));
                     // Noted before the call, so that a step committed
                     // while this write waits its turn does not miss it,
-                    // and after, so that the next step takes it if that
-                    // one did.
+                    // and after, so that a step or a read that took the
+                    // row before it was written does not count it as
+                    // seen.
                     self.note(changing);
                     let returned = self.inner.ops().$name($( $arg ),*).await;
                     self.note(changing);
@@ -328,7 +383,7 @@ impl Transaction for Watched<Box<dyn Transaction>> {
         // Left where they are until the step is kept: if this is given
         // up on halfway, the next step still takes them.
         let unseen = lock(&steps.unseen).clone();
-        rows.add(&unseen);
+        rows.add(&unseen.rows());
         // Read in the transaction, so as they are at `to`. A failure to
         // read costs the step, not the operation.
         let step = match rows.len() <= MAX_ROWS {

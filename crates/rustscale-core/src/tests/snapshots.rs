@@ -250,6 +250,93 @@ async fn nodes_that_did_not_change_are_told_as_before() {
     let last = told().await;
     assert_eq!((last[0].id, last[1].id), (b.id, c.id));
     assert!(Arc::ptr_eq(&after[1], &last[0]));
+
+    // Someone still builds a netmap from the last snapshot, so the next
+    // is a copy of it. It knows what the nodes were told as all the same.
+    let held = net.snapshot().await.unwrap();
+    net.update_endpoints(c.id, None, vec![endpoint], None, 0)
+        .await
+        .unwrap();
+    let copied = told().await;
+    assert!(Arc::ptr_eq(&last[0], &copied[0]));
+    assert!(!Arc::ptr_eq(&last[1], &copied[1]));
+    assert!(held.nodes[1].endpoints.is_empty());
+}
+
+/// A store in which `through`, once it is set, renames the user `renames`
+/// to "second" right after the users have been listed, once.
+#[derive(Debug)]
+struct WrittenMeanwhile {
+    inner: Arc<dyn Store>,
+    renames: UserId,
+    through: std::sync::OnceLock<Arc<dyn Store>>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+macro_rules! written_meanwhile {
+    ($( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
+        #[async_trait]
+        impl StoreOps for WrittenMeanwhile {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+
+            $(
+                async fn $name(&self, $( $arg: $ty ),*) -> PluginResult<$ret> {
+                    let returned = self.inner.$name($( $arg ),*).await;
+                    if stringify!($name) == "list_users"
+                        && self.armed.swap(false, Ordering::SeqCst)
+                    {
+                        let through = self.through.get().unwrap();
+                        through.rename_user(self.renames, "second").await?;
+                    }
+                    returned
+                }
+            )*
+        }
+    };
+}
+
+rustscale_plugin_api::store_ops!(written_meanwhile);
+
+#[async_trait]
+impl Store for WrittenMeanwhile {
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
+        self.inner.begin().await
+    }
+}
+
+/// A user is written twice without the generation moving, the second
+/// time just after a snapshot read the users. The snapshot holds the
+/// first writing; the second is not taken for read with it, and shows
+/// with the next change.
+#[tokio::test]
+async fn a_row_written_again_while_the_tailnet_is_read_shows_with_the_next_change() {
+    for inner in both_stores() {
+        let alice = inner.create_user("alice").await.unwrap().id;
+        let store = Arc::new(WrittenMeanwhile {
+            inner,
+            renames: alice,
+            through: std::sync::OnceLock::new(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let net = Setup::on(store.clone())
+            .key("good", Grant::user(alice))
+            .build();
+        let watched = Arc::clone(&net.plugins().store);
+        store.through.set(Arc::clone(&watched)).unwrap();
+        let name = async || net.snapshot().await.unwrap().users[0].name.clone();
+
+        watched.rename_user(alice, "first").await.unwrap();
+        store.armed.store(true, Ordering::SeqCst);
+        assert_eq!(name().await, "first");
+        assert!(!store.armed.load(Ordering::SeqCst));
+        assert_eq!(read_in_full(&net), 1);
+
+        authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+        assert_eq!(name().await, "second");
+        assert_eq!(read_in_full(&net), 1);
+    }
 }
 
 /// A store that counts the calls made in its transactions, by method.
