@@ -1,5 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -43,6 +44,24 @@ pub trait Plugin: Send + Sync + fmt::Debug {
     /// metadata, is done by a [`Service`] the plugin adds, or when the
     /// server first asks for it.
     fn build(&self, settings: &Settings) -> PluginResult<Vec<Extension>>;
+
+    /// The keys of the configuration file this plugin reads in place of
+    /// a `[plugins.NAME]` section, such as `derp.urls`. A key that is a
+    /// table stands for all of it.
+    ///
+    /// This is for rustscale's own plugins, which were part of the server
+    /// before there were plugins and have their settings among its own.
+    /// The server refuses a plugin from outside that names keys: it
+    /// takes a section. A plugin that names keys is built for every
+    /// server, with or without them, and decides itself whether it has
+    /// anything to add. Its [`Settings`] hold the keys where the file
+    /// has them, so `derp.urls` is `urls` inside `derp`, and only those.
+    /// A key the server reads too can be named, where the server offers
+    /// it: the plugin is given it as the server read it, defaults
+    /// included.
+    fn reads(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// One thing a [`Plugin`] adds to a server.
@@ -104,7 +123,7 @@ pub enum StorePurpose {
 /// In a plugin's own tests they can be read from any format serde knows,
 /// such as with `serde_json::from_value`. Dates of TOML are not
 /// supported; write them as text.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct Settings(serde_json::Map<String, serde_json::Value>);
 
@@ -126,6 +145,25 @@ impl Settings {
             })
         })
     }
+}
+
+/// A length of time as the configuration file writes one: a whole number
+/// and a unit, `s`, `m`, `h`, `d` or `w`, such as `90s` or `3h`. The
+/// error says what is wrong with `text` and does not repeat it.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let unit_at = text.find(|c: char| !c.is_ascii_digit());
+    let (count, unit) = text.split_at(unit_at.ok_or("missing unit")?);
+    let count: u64 = count.parse().map_err(|_| "missing number")?;
+    let unit_secs = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => return Err(format!("unknown unit {unit:?}")),
+    };
+    let secs = count.checked_mul(unit_secs).ok_or("duration too long")?;
+    Ok(Duration::from_secs(secs))
 }
 
 /// One of serde's messages without the value it quotes.

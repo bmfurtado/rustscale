@@ -2,6 +2,7 @@
 //! public relays Tailscale serves at
 //! `https://controlplane.tailscale.com/derpmap/default`.
 
+mod plugin;
 mod wire;
 
 use std::sync::{Arc, RwLock};
@@ -11,6 +12,7 @@ use reqwest::{StatusCode, Url};
 use rustscale_plugin_api::{Ctx, DerpSource, Host, PluginResult, Service, async_trait};
 use rustscale_types::DerpMap;
 
+pub use plugin::{DerpUrl, Fetched};
 pub use wire::{ParseError, parse};
 
 /// The list of the DERP relays Tailscale runs for its own users.

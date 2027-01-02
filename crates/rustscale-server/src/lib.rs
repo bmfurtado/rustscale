@@ -248,10 +248,6 @@ pub fn check_config(config: &Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Res
     if config.dns.certificates.enabled {
         dns_plugins(&config.dns.certificates, extensions.dns)?;
     }
-    #[cfg(feature = "derp-url")]
-    if !config.derp.urls.is_empty() {
-        rustscale_derp_url::UrlDerpSource::new(&config.derp.urls)?;
-    }
     // The server makes these two keys itself when they are missing.
     let path = &config.noise_private_key_path;
     if is_there(path)? {
@@ -401,16 +397,8 @@ async fn tailnet_from(
         plugins.auth.extend(extensions.registration);
     }
     plugins.policy = Some(policy_engine(config));
-    // Fetched maps first, so a region written in the config replaces a
-    // fetched one with the same id.
-    #[cfg(feature = "derp-url")]
-    if !config.derp.urls.is_empty() {
-        let source = rustscale_derp_url::UrlDerpSource::new(&config.derp.urls)?
-            .refresh_every(config.derp.refresh_interval);
-        let source = Arc::new(source);
-        plugins.derp.push(source.clone());
-        services.push(("derp-url".to_owned(), source));
-    }
+    // Fetched maps come first among these, so a region written in the
+    // config replaces a fetched one with the same id.
     plugins.derp.extend(extensions.relays);
     // The server's own relay is announced with the relays written in the
     // config; the two never share an id.

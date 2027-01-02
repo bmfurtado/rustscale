@@ -324,18 +324,11 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
         }
     };
     if without_relays {
-        if config.derp.urls.is_empty() {
-            tracing::warn!(
-                "no DERP relays configured: clients need one to finish connecting. \
-                 Set derp.regions, enable derp.server, or set derp.urls if this build \
-                 can fetch DERP maps"
-            );
-        } else {
-            tracing::warn!(
-                "no DERP relays yet: clients need one to finish connecting. \
-                 Fetching derp.urls is retried every 30 seconds"
-            );
-        }
+        tracing::warn!(
+            "no DERP relays: clients need one to finish connecting. Set derp.regions, \
+             enable derp.server, or set derp.urls if this build can fetch DERP maps. \
+             A URL of derp.urls that did not answer is asked again every 30 seconds"
+        );
     }
 
     tracing::info!(
