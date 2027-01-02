@@ -17,8 +17,10 @@ use crate::login::{OIDC, is_provider_name};
 /// Where the admin socket lives unless the config says otherwise.
 pub const DEFAULT_ADMIN_SOCKET: &str = "/var/run/rustscale/rustscale.sock";
 
+// Not `Deserialize` itself: a config read past [`Config::from_toml`]
+// would lack the file as it was written, which plugins are given.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct Config {
     /// URL clients use to reach this server (`tailscale up --login-server`).
     pub server_url: String,
@@ -87,8 +89,9 @@ pub struct Config {
     /// cannot stall the others.
     #[serde(default = "default_operation_timeout", deserialize_with = "duration")]
     pub operation_timeout: Duration,
-    /// The file as it was written. A config changed after it was read
-    /// still has the plugins' keys as the file had them.
+    /// The file as it was written, for the keys that are a plugin's
+    /// alone. A config changed after it was read still has those as the
+    /// file had them.
     #[serde(skip)]
     pub(crate) written: Written,
 }
@@ -1414,7 +1417,7 @@ fn check_server_url(url: &str) -> anyhow::Result<()> {
 
 impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
-        let mut config: Self = toml::from_str(text)?;
+        let mut config = Self::deserialize(toml::de::Deserializer::parse(text)?)?;
         config.written = Written(toml::from_str(text)?);
         check_server_url(&config.server_url)?;
         config.prefixes.validate()?;
@@ -1475,11 +1478,38 @@ impl Config {
             }
         }
         type Table = serde_json::Map<String, serde_json::Value>;
+        fn put(to: &mut Table, key: &str, value: serde_json::Value) {
+            match key.split_once('.') {
+                None => drop(to.insert(key.to_owned(), value)),
+                Some((first, rest)) => {
+                    let inner = to.entry(first).or_insert_with(|| Table::new().into());
+                    if let serde_json::Value::Object(inner) = inner {
+                        put(inner, rest, value);
+                    }
+                }
+            }
+        }
         let mut settings = Table::new();
         for key in keys {
-            copy(&self.written.0, key, &mut settings);
+            // What the server reads too is given as the server has it,
+            // so that the two cannot differ.
+            match self.own_key(key) {
+                Some(value) => put(&mut settings, key, value),
+                None => copy(&self.written.0, key, &mut settings),
+            }
         }
         serde_json::from_value(settings.into()).expect("settings are a table")
+    }
+
+    /// A key of the server's own that plugins read as well, as this
+    /// config has it.
+    fn own_key(&self, key: &str) -> Option<serde_json::Value> {
+        let value = match key {
+            "derp.regions" => serde_json::to_value(&self.derp.regions),
+            "derp.server.enabled" => Ok(self.derp.server.enabled.into()),
+            _ => return None,
+        };
+        Some(value.expect("relays are written as JSON"))
     }
 
     /// The keys of the file that the server does not read itself, though
@@ -2575,6 +2605,10 @@ mod tests {
         let own = with(REGION);
         assert_eq!(own.derp.regions.len(), 1);
         assert!(fetched_urls(&own).is_empty());
+        // Also when it got them after the file was read.
+        let mut changed = with("");
+        changed.derp.regions = own.derp.regions.clone();
+        assert!(fetched_urls(&changed).is_empty());
         // ...unless it asks for fetched ones as well.
         let both = with(&format!(
             "[derp]\nurls = [\"https://controlplane.tailscale.com/derpmap/default\"]\n{REGION}"

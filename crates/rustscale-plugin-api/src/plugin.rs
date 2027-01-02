@@ -55,7 +55,8 @@ pub trait Plugin: Send + Sync + fmt::Debug {
     /// or without them, and decides itself whether it has anything to
     /// add. Its [`Settings`] hold the keys where the file has them, so
     /// `derp.urls` is `urls` inside `derp`, and only those. A key the
-    /// server reads too can be named, to see what the server was told.
+    /// server reads too can be named, where the server offers it: the
+    /// plugin is given it as the server read it, defaults included.
     fn reads(&self) -> &'static [&'static str] {
         &[]
     }

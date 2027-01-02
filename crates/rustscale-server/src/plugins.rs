@@ -985,11 +985,18 @@ mod tests {
         // the file leaves out.
         let mine = given(&file("mine = { every = \"1h\" }")).unwrap();
         let expected = serde_json::json!({
-            "derp": {"mine": {"every": "1h"}},
+            "derp": {"mine": {"every": "1h"}, "server": {"enabled": false}},
             "dns": {"certificates": {"resolvers": ["192.0.2.1"]}},
         });
         assert_eq!(mine, expected);
-        assert_eq!(given(&file("")).unwrap()["derp"], serde_json::Value::Null);
+        assert_eq!(
+            given(&file("")).unwrap()["derp"]["mine"],
+            serde_json::Value::Null
+        );
+        // A key of the server's own is given as the server has it now.
+        let mut changed = file("");
+        changed.derp.server.enabled = true;
+        assert_eq!(given(&changed).unwrap()["derp"]["server"]["enabled"], true);
 
         // Without the plugin its key is one nobody reads, and so is a
         // key that only looks like it.
