@@ -741,35 +741,48 @@ impl VersionInfo {
     }
 }
 
-/// How long the store has to answer for the server to count as healthy.
-const HEALTH_STORE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the store has to answer for the server to count as healthy:
+/// longer than a large write holds it, shorter than a health check waits.
+const HEALTH_STORE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// `GET /health`: `ok`, or 503 with a line for each thing that is wrong.
-/// A server is not healthy while its store does not answer a small
-/// question at once, or while a piece of its recurring work has ended
-/// and waits to be started again. Anybody can ask, so the answer names
-/// what is wrong and not why: that is in the log.
+/// `GET /health`: whether the server can serve its clients, which it
+/// cannot without its store. The answer is 503 while the store fails or
+/// does not answer in time, and 200 with a first line `ok` otherwise.
+///
+/// A piece of recurring work that has ended and waits to be started
+/// again is named on a line of its own after `ok`. It does not make the
+/// answer 503: clients stay connected without any of it, and a proxy
+/// that takes the server out over it would disconnect them all
+/// (`docs/decisions/0046-health-endpoint.md`). Anybody can ask, so the
+/// answer names what is wrong and not why: that is in the log.
 async fn health(axum::extract::State(state): axum::extract::State<AppState>) -> Response {
-    let mut wrong = Vec::new();
     let asked = tokio::time::timeout(HEALTH_STORE_TIMEOUT, state.tailnet.ask_store());
-    match asked.await {
-        Ok(Ok(())) => {}
+    let store = match asked.await {
+        Ok(Ok(())) => None,
         Ok(Err(error)) => {
             tracing::warn!(%error, "health check: the store fails");
-            wrong.push("the store fails".to_owned());
+            Some("the store fails")
         }
         Err(_) => {
             tracing::warn!(within = ?HEALTH_STORE_TIMEOUT, "health check: the store does not answer");
-            wrong.push("the store does not answer".to_owned());
+            Some("the store does not answer")
         }
-    }
+    };
+    let mut lines = vec![store.unwrap_or("ok").to_owned()];
     for task in state.background.not_running() {
-        wrong.push(format!("background task {task} is not running"));
+        lines.push(format!("background task {task} is not running"));
     }
-    if wrong.is_empty() {
-        return "ok".into_response();
-    }
-    (StatusCode::SERVICE_UNAVAILABLE, wrong.join("\n") + "\n").into_response()
+    let status = match store {
+        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
+        None => StatusCode::OK,
+    };
+    // A server with nothing wrong answers `ok` and no more, which is
+    // what scripts compare with.
+    let body = match lines.len() {
+        1 => lines.remove(0),
+        _ => lines.join("\n") + "\n",
+    };
+    (status, body).into_response()
 }
 
 /// The public router: everything Tailscale clients reach. Serve it with
@@ -964,7 +977,7 @@ mod tests {
         let held = state.tailnet.plugins().store.begin().await.unwrap();
         let (status, body) = health_of(&app).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body, "the store does not answer\n");
+        assert_eq!(body, "the store does not answer");
         drop(held);
         let (status, body) = health_of(&app).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
@@ -987,24 +1000,34 @@ mod tests {
             }
         });
         tokio::task::yield_now().await;
+        // Said, but no reason to take the server away from its clients.
         let (status, body) = health_of(&app).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body, "background task doomed is not running\n");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok\nbackground task doomed is not running\n");
         let scrape = metrics::scrape(&state).await;
         let restarts = "rustscale_background_task_restarts_total{task=\"doomed\"}";
         assert_eq!(metrics::sample(&scrape, restarts), Some(1.0), "{scrape}");
+        // Without the store it is both.
+        let held = state.tailnet.plugins().store.begin().await.unwrap();
+        let (status, body) = health_of(&app).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            "the store does not answer\nbackground task doomed is not running\n"
+        );
+        drop(held);
 
         // It is started again by itself, and once it runs the server is
         // healthy again.
         broken.store(false, std::sync::atomic::Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
         let (status, body) = health_of(&app).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
 
         // Nothing is asked after once the work has been stopped.
         state.background.stop().await;
-        let (status, _) = health_of(&app).await;
-        assert_eq!(status, StatusCode::OK);
+        let (status, body) = health_of(&app).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
     }
 
     /// What a server started from a config keeps doing on its own is

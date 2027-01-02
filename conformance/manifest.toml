@@ -7,7 +7,7 @@
 id = "server.health"
 area = "server"
 source = "headscale"
-description = "Health endpoint (`/health`): 503 while the store does not answer or a piece of the server's recurring work has ended and waits to be started again"
+description = "Health endpoint (`/health`): 503 while the store does not answer, as on Headscale; a piece of the server's recurring work that has ended and waits to be started again is named after `ok`"
 status = "partial"
 tests = [
     "rustscale-server::health_returns_ok",

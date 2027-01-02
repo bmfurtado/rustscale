@@ -3,8 +3,8 @@
 //!
 //! Each piece is a task of a [`Background`], which the server state
 //! holds. A task that ends or panics is said so in the log and started
-//! again after a pause, is counted in the metrics, and shows on `/health`
-//! while it is not running. All of them stop with the server.
+//! again after a pause, is counted in the metrics, and is named by
+//! `/health` while it is not running. All of them stop with the server.
 
 use std::any::Any;
 use std::future::Future;

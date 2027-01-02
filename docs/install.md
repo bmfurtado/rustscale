@@ -345,14 +345,17 @@ Proxies and tunnels that only pass WebSocket upgrades, Cloudflare's among
 them, do not work.
 
 `GET /health` answers `ok`, for a proxy's or an orchestrator's health
-check. It answers 503 instead, with a line for each thing that is wrong,
-while the database does not answer within a second, or while a piece of
-the work the server does on its own (probing routers, following the
-extra records file, fetching relay maps and the like) has ended and
-waits to be started again. Such a task is started again by itself, after
-a second at first and after up to a minute if it keeps ending; the log
-says why it ended, and `rustscale_background_task_restarts_total` counts
-it (see [metrics.md](metrics.md)).
+check. It answers 503 instead while the database fails or does not
+answer within 5 seconds: the server can do nothing for its clients then.
+
+The work the server does on its own (probing routers, following the
+extra records file, fetching relay maps and the like) does not change
+the status: clients stay connected without it. A piece of it that has
+ended is started again by itself, after a second at first and after up
+to a minute if it keeps ending. Until then `/health` names it on a line
+after `ok`, the log says why it ended, and
+`rustscale_background_task_restarts_total` counts it (see
+[metrics.md](metrics.md)), which is what to alert on.
 
 ## HTTPS certificates for nodes
 
