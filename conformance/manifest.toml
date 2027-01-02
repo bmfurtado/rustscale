@@ -23,7 +23,7 @@ tests = ["rustscale-server::health_returns_ok"]
 id = "server.version"
 area = "server"
 source = "headscale"
-description = "Version endpoint (`/version`); reports the version only, no commit or build time"
+description = "Version endpoint (`/version`); reports the version only. Headscale's commit and build time are left out as specific to Headscale (#74, closed as not planned)"
 status = "implemented"
 tests = ["rustscale-server::version_endpoint_reports_the_build"]
 
@@ -31,7 +31,7 @@ tests = ["rustscale-server::version_endpoint_reports_the_build"]
 id = "cli.version"
 area = "cli"
 source = "headscale"
-description = "Print the version (`version`); the version only, no commit or build time"
+description = "Print the version (`version`); the version only. Headscale's commit and build time are left out as specific to Headscale (#74, closed as not planned)"
 status = "implemented"
 tests = ["rustscale-server::version_command_prints_the_version_without_a_server_or_config"]
 
