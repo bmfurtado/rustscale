@@ -194,7 +194,15 @@ impl Extensions {
                     added.with_context(|| format!("[plugins.{name}]"))?
                 }
                 // The plugin names the setting that is wrong.
-                keys => plugin.build(&config.keys(keys))?,
+                keys => {
+                    let settings = config.keys(keys).map_err(|key| {
+                        anyhow::anyhow!(
+                            "the plugin {name:?} reads {key} of the configuration file, \
+                             which the server does not give to plugins"
+                        )
+                    })?;
+                    plugin.build(&settings)?
+                }
             };
             for extension in added {
                 match extension {
@@ -975,8 +983,11 @@ mod tests {
 
     /// Reads keys of the server's own sections, and keeps what it was
     /// given.
-    #[derive(Debug, Default)]
-    struct ReadsKeys(std::sync::Mutex<Vec<serde_json::Value>>);
+    #[derive(Debug)]
+    struct ReadsKeys(
+        &'static [&'static str],
+        std::sync::Mutex<Vec<serde_json::Value>>,
+    );
 
     impl Plugin for ReadsKeys {
         fn name(&self) -> &'static str {
@@ -988,16 +999,11 @@ mod tests {
         }
 
         fn reads(&self) -> &'static [&'static str] {
-            &[
-                "derp.mine",
-                "derp.server.enabled",
-                "dns.certificates",
-                "log.nothing.there",
-            ]
+            self.0
         }
 
         fn build(&self, settings: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
-            self.0.lock().unwrap().push(settings.parse()?);
+            self.1.lock().unwrap().push(settings.parse()?);
             Ok(Vec::new())
         }
     }
@@ -1013,12 +1019,13 @@ mod tests {
             );
             Config::from_toml(&text).unwrap()
         };
-        let plugin = Arc::<ReadsKeys>::default();
+        let reads = |keys| Arc::new(ReadsKeys(keys, Default::default()));
+        let plugin = reads(&["derp.mine", "derp.server.enabled", "derp.not.there"]);
         let given = |config: &Config| {
             let mut ours = own();
             ours.push(plugin.clone());
             Extensions::build_from(config, ours, &[])?;
-            anyhow::Ok(plugin.0.lock().unwrap().pop().unwrap())
+            anyhow::Ok(plugin.1.lock().unwrap().pop().unwrap())
         };
 
         // It is built without a section, with the keys as the file has
@@ -1027,7 +1034,6 @@ mod tests {
         let mine = given(&file("mine = { every = \"1h\" }")).unwrap();
         let expected = serde_json::json!({
             "derp": {"mine": {"every": "1h"}, "server": {"enabled": false}},
-            "dns": {"certificates": {"resolvers": ["192.0.2.1"]}},
         });
         assert_eq!(mine, expected);
         assert_eq!(
@@ -1045,6 +1051,27 @@ mod tests {
         assert!(error.to_string().contains("derp.mine"), "{error}");
         let error = given(&file("mine_too = 1")).unwrap_err();
         assert!(error.to_string().contains("derp.mine_too"), "{error}");
+
+        // A setting written for something else is given to no plugin,
+        // whether or not the file has it.
+        for key in [
+            "oidc",
+            "oidc.client_secret",
+            "dns.certificates",
+            "derp",
+            "derp.server",
+            "derp.server.stun_listen_addr",
+            "derp.server.private_key_path",
+            "derp.regions.nodes",
+            "server_url",
+        ] {
+            let keys = Box::leak(Box::new([key]));
+            let mut ours = own();
+            ours.push(reads(keys));
+            let error = Extensions::build_from(&file(""), ours, &[]).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains(&format!("reads {key} of")), "{error}");
+        }
 
         // Only a plugin of rustscale's own may read keys of the file.
         let added: Arc<dyn Plugin> = plugin.clone();

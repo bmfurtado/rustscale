@@ -1454,7 +1454,13 @@ impl Config {
     /// The settings a plugin gets that reads `keys` of the file, such as
     /// `derp.urls`: those keys where the file has them, and nothing
     /// else. A key that is a table stands for all of it.
-    pub(crate) fn keys(&self, keys: &[&str]) -> rustscale_plugin_api::Settings {
+    ///
+    /// A plugin can be given two kinds of key: one of a section of the
+    /// server's that the server does not read itself, and one of the
+    /// server's own that [`Self::own_key`] offers. Any other is refused
+    /// by name, so that no plugin is handed a setting, or a secret,
+    /// that was written for something else.
+    pub(crate) fn keys(&self, keys: &[&str]) -> Result<rustscale_plugin_api::Settings, String> {
         fn copy(from: &Table, key: &str, to: &mut Table) {
             let (first, rest) = match key.split_once('.') {
                 Some((first, rest)) => (first, Some(rest)),
@@ -1495,10 +1501,30 @@ impl Config {
             // so that the two cannot differ.
             match self.own_key(key) {
                 Some(value) => put(&mut settings, key, value),
-                None => copy(&self.written.0, key, &mut settings),
+                None if self.is_for_plugins(key) => copy(&self.written.0, key, &mut settings),
+                None => return Err((*key).to_owned()),
             }
         }
-        serde_json::from_value(settings.into()).expect("settings are a table")
+        Ok(serde_json::from_value(settings.into()).expect("settings are a table"))
+    }
+
+    /// Whether `key` is in a section of the server's that takes keys for
+    /// plugins, and is not one the server reads there itself.
+    fn is_for_plugins(&self, key: &str) -> bool {
+        let Some(in_derp) = key.strip_prefix("derp.") else {
+            return false;
+        };
+        let first = in_derp.split('.').next().unwrap_or_default();
+        let written = match self.written.0.get("derp") {
+            Some(serde_json::Value::Object(derp)) => derp.contains_key(first),
+            _ => false,
+        };
+        // What the file has and the server did not read, or what the
+        // server, which takes no unknown key, would not have read.
+        match written {
+            true => self.derp.others.0.iter().any(|other| other == first),
+            false => !["regions", "server"].contains(&first),
+        }
     }
 
     /// A key of the server's own that plugins read as well, as this
@@ -1543,6 +1569,7 @@ mod tests {
         use rustscale_plugin_api::Plugin as _;
         crate::plugins::Extensions::build(config, &[])?;
         let settings = config.keys(rustscale_derp_url::DerpUrl.reads());
+        let settings = settings.map_err(anyhow::Error::msg)?;
         Ok(rustscale_derp_url::DerpUrl::fetched(&settings)?)
     }
 
