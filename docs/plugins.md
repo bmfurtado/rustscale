@@ -108,6 +108,7 @@ plugin adds. That can be any number of these:
 | `Registration` | `AuthProvider` | A credential that devices join with, given as `tailscale up --auth-key` |
 | `Relays` | `DerpSource` | DERP relays |
 | `Dns` | `DnsProvider` | DNS records for nodes' HTTPS certificates; needs `dns.certificates.enabled` |
+| `DnsPropagation` | `DnsPropagation` | Tells when those records can be seen, in place of rustscale's look at the zone's nameservers |
 | `Store` | `OpenStore`, `Store` | The database; needs `backend = "plugin"` in `[store]` |
 | `Service` | `Service` | Work that starts and stops with the server, and can tell it that something changed |
 

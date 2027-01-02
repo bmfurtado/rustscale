@@ -6,6 +6,10 @@
 //! ask any of the zone's nameservers. Saying so before all of them serve
 //! it costs the node a failed attempt.
 
+mod plugin;
+
+pub use plugin::Propagation;
+
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};

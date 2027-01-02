@@ -719,8 +719,12 @@ pub struct Dns {
 /// node does that itself; the server publishes the DNS record that
 /// proves the node holds its name. See
 /// `docs/decisions/0018-node-certificates.md`.
+///
+/// Who writes the records (`provider`), and through which resolvers the
+/// zone's nameservers are found (`resolvers`), is read by the plugins
+/// that do that.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Certificates {
     pub enabled: bool,
     /// The public DNS zone the records are written into, when the base
@@ -731,12 +735,9 @@ pub struct Certificates {
     /// of the zone. `0s` answers as soon as the provider took the record.
     #[serde(deserialize_with = "duration")]
     pub propagation_timeout: Duration,
-    /// The resolvers the zone's nameservers are found through: IP
-    /// addresses, with a port unless it is 53. Left out, the ones of the
-    /// machine the server runs on.
-    pub resolvers: Vec<String>,
-    /// Who writes the records.
-    pub provider: Option<DnsProviderConfig>,
+    /// The keys of the section that are not the server's.
+    #[serde(flatten)]
+    others: OtherKeys,
 }
 
 impl Default for Certificates {
@@ -745,37 +746,17 @@ impl Default for Certificates {
             enabled: false,
             zone: None,
             propagation_timeout: Duration::from_secs(120),
-            resolvers: Vec::new(),
-            provider: None,
+            others: OtherKeys::default(),
         }
     }
 }
 
-/// A DNS provider, chosen by `name`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "name", rename_all = "lowercase", deny_unknown_fields)]
-pub enum DnsProviderConfig {
-    /// Dynamic updates (RFC 2136) signed with a TSIG key.
-    Rfc2136 {
-        /// The zone's primary nameserver: a host name or an address,
-        /// with a port unless it is 53.
-        server: String,
-        /// The key's name, as the nameserver knows it.
-        key_name: String,
-        /// `hmac-sha256`, `hmac-sha384` or `hmac-sha512`.
-        #[serde(default = "default_key_algorithm")]
-        key_algorithm: String,
-        /// A file holding the key in base64, as in the nameserver's
-        /// own configuration.
-        key_path: PathBuf,
-    },
-}
-
-fn default_key_algorithm() -> String {
-    "hmac-sha256".to_owned()
-}
-
 impl Certificates {
+    /// Whether the file has a `[dns.certificates.provider]`.
+    pub(crate) fn names_a_provider(&self) -> bool {
+        self.others.0.iter().any(|key| key == "provider")
+    }
+
     /// The zone records are written into, given the base domain.
     pub fn zone<'a>(&'a self, base_domain: &'a str) -> &'a str {
         self.zone.as_deref().unwrap_or(base_domain)
@@ -793,7 +774,7 @@ impl Certificates {
              node's MagicDNS name"
         );
         anyhow::ensure!(
-            self.provider.is_some() || plugins,
+            self.names_a_provider() || plugins,
             "dns.certificates is enabled without a [dns.certificates.provider]: the server \
              needs one to publish the DNS records that prove a node holds its name"
         );
@@ -810,14 +791,6 @@ impl Certificates {
             "dns.certificates.zone = {zone:?} does not contain dns.base_domain = \
              {base_domain:?}: records for node names could not be written into it"
         );
-        for resolver in &self.resolvers {
-            let ok = resolver.parse::<IpAddr>().is_ok() || resolver.parse::<SocketAddr>().is_ok();
-            anyhow::ensure!(
-                ok,
-                "dns.certificates.resolvers has {resolver:?}, which is not an IP address \
-                 with an optional port"
-            );
-        }
         Ok(())
     }
 }
@@ -1508,23 +1481,31 @@ impl Config {
         Ok(serde_json::from_value(settings.into()).expect("settings are a table"))
     }
 
+    /// The sections of the server's that take keys for plugins: each
+    /// with the keys of it that the file has and the server did not
+    /// read, and the keys the server reads there itself, which are the
+    /// fields of its type.
+    fn sections_for_plugins(&self) -> [(&'static str, &OtherKeys, &'static [&'static str]); 2] {
+        [
+            ("derp", &self.derp.others, &["regions", "server"]),
+            (
+                "dns.certificates",
+                &self.dns.certificates.others,
+                &["enabled", "zone", "propagation_timeout"],
+            ),
+        ]
+    }
+
     /// Whether `key` is in a section of the server's that takes keys for
     /// plugins, and is not one the server reads there itself.
     fn is_for_plugins(&self, key: &str) -> bool {
-        let Some(in_derp) = key.strip_prefix("derp.") else {
-            return false;
-        };
-        let first = in_derp.split('.').next().unwrap_or_default();
-        let written = match self.written.0.get("derp") {
-            Some(serde_json::Value::Object(derp)) => derp.contains_key(first),
-            _ => false,
-        };
-        // What the file has and the server did not read, or what the
-        // server, which takes no unknown key, would not have read.
-        match written {
-            true => self.derp.others.0.iter().any(|other| other == first),
-            false => !["regions", "server"].contains(&first),
-        }
+        self.sections_for_plugins().iter().any(|(section, _, own)| {
+            let in_section = key
+                .strip_prefix(section)
+                .and_then(|rest| rest.strip_prefix('.'));
+            let first = in_section.and_then(|rest| rest.split('.').next());
+            first.is_some_and(|first| !own.contains(&first))
+        })
     }
 
     /// A key of the server's own that plugins read as well, as this
@@ -1533,6 +1514,7 @@ impl Config {
         let value = match key {
             "derp.regions" => serde_json::to_value(&self.derp.regions),
             "derp.server.enabled" => Ok(self.derp.server.enabled.into()),
+            "dns.certificates.enabled" => Ok(self.dns.certificates.enabled.into()),
             _ => return None,
         };
         Some(value.expect("relays are written as JSON"))
@@ -1542,8 +1524,11 @@ impl Config {
     /// they are in a section of its own, such as `derp.urls`. Each needs
     /// a plugin that reads it.
     pub(crate) fn keys_for_plugins(&self) -> impl Iterator<Item = String> {
-        let derp = self.derp.others.0.iter();
-        derp.map(|key| format!("derp.{key}"))
+        let sections = self.sections_for_plugins().into_iter();
+        sections.flat_map(|(section, others, _)| {
+            let keys = others.0.iter();
+            keys.map(move |key| format!("{section}.{key}"))
+        })
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -2215,15 +2200,15 @@ mod tests {
         assert_eq!(config.dns.choices().unwrap().magic_dns, Some(true));
         let certificates = &config.dns.certificates;
         assert_eq!(certificates.zone(&config.dns.base_domain), "ts.example.com");
-        assert_eq!(
-            certificates.provider,
-            Some(DnsProviderConfig::Rfc2136 {
-                server: "ns1.example.com".into(),
-                key_name: "rustscale".into(),
-                key_algorithm: "hmac-sha256".into(),
-                key_path: "/etc/rustscale/tsig.key".into(),
-            })
-        );
+        assert!(certificates.names_a_provider());
+        // The provider's settings are its plugin's. They are right but
+        // for the key, which is not there.
+        #[cfg(feature = "certificates")]
+        {
+            let error = crate::plugins::Extensions::build(&config, &[]).unwrap_err();
+            let missing = "reading dns.certificates.provider.key_path /etc/rustscale/tsig.key";
+            assert!(error.to_string().contains(missing), "{error}");
+        }
         // A zone the base domain lies in, and other settings.
         let config = parse(&format!(
             "base_domain = \"ts.example.com\"\n[dns.certificates]\nenabled = true\n\
@@ -2261,21 +2246,45 @@ mod tests {
             &format!("[dns.certificates]\nenabled = true\nzone = \"Example.com.\"\n{PROVIDER}"),
             "is not a domain name",
         );
+
+        // What the plugins read is refused when they are built, which is
+        // before a server starts or a configuration passes its check.
+        let refused = |dns: &str, why: &str| {
+            let config = parse(dns).unwrap();
+            let error = crate::plugins::Extensions::build(&config, &[]).unwrap_err();
+            assert!(error.to_string().contains(why), "{dns}: {error}");
+        };
+        #[cfg(feature = "certificates")]
         refused(
             &format!(
                 "[dns.certificates]\nenabled = true\nresolvers = [\"dns.example.com\"]\n{PROVIDER}"
             ),
             "not an IP address",
         );
-        // Only providers this build has, and only their own settings.
+        // Only providers this build has, and only their own settings,
+        // also where certificates are off.
+        for enabled in [true, false] {
+            refused(
+                &format!(
+                    "[dns.certificates]\nenabled = {enabled}\n[dns.certificates.provider]\n\
+                     name = \"cloudflare\"\napi_token = \"t\""
+                ),
+                "unknown variant",
+            );
+            refused(
+                &format!("[dns.certificates]\nenabled = {enabled}\n{PROVIDER}key = \"c2VjcmV0\""),
+                "unknown field",
+            );
+        }
+        // And only the keys that something reads.
         refused(
-            "[dns.certificates]\nenabled = true\n[dns.certificates.provider]\n\
-             name = \"cloudflare\"\napi_token = \"t\"",
-            "unknown variant",
+            "[dns.certificates]\nresolver = [\"9.9.9.9\"]",
+            "dns.certificates.resolver,",
         );
+        #[cfg(not(feature = "certificates"))]
         refused(
-            &format!("[dns.certificates]\nenabled = true\n{PROVIDER}key = \"c2VjcmV0\""),
-            "unknown field",
+            &format!("[dns.certificates]\nenabled = true\n{PROVIDER}"),
+            "leaves certificates out",
         );
     }
 
@@ -2569,7 +2578,7 @@ mod tests {
                 dns.extra_records_path.is_some()
             );
             assert_eq!(dns.override_local_dns, Some(true));
-            assert!(dns.certificates.enabled && dns.certificates.provider.is_some());
+            assert!(dns.certificates.enabled && dns.certificates.names_a_provider());
             assert!(dns.nameservers.global.is_some() && dns.nameservers.split.is_some());
             assert!(config.metrics_listen_addr.is_some());
             assert_eq!(config.trusted_proxies.len(), 2);

@@ -31,7 +31,9 @@ code.
   before a plugin is asked, so a plugin does not see them. The policy
   engine stays ours: the policy commands, the API and the console expect
   Tailscale's format. A sixth kind, services that start and stop with
-  the server, came with [0045](0045-plugin-services.md).
+  the server, came with [0045](0045-plugin-services.md). A seventh, what
+  tells when a DNS record can be seen, came when our own check of that
+  became a plugin: one from outside takes its place.
 - **The configuration says that the database is a plugin's**, with
   `backend = "plugin"` in `[store]`, besides the plugin's own section. A
   server that changed to another database because a section came or went
@@ -73,8 +75,9 @@ the example plugin alone, and the server knew every setting of what are
 meant to be parts that can be left out.
 
 - **Our own plugins are `Plugin`s too**, and every server has them before
-  the ones its build adds. The fetched relays of `derp.urls` are the first;
-  the others follow one at a time.
+  the ones its build adds: the fetched relays of `derp.urls`, the DNS
+  provider of `[dns.certificates.provider]` and the look at a zone's
+  nameservers. The others follow one at a time.
 - **The configuration file does not change.** A plugin can name the keys
   of the file it reads, in place of a section of its own
   (`Plugin::reads`), and gets those keys and no others. The server no
@@ -91,6 +94,11 @@ meant to be parts that can be left out.
   section is off", could take any setting of the file, and could claim a
   whole section so that no misspelt key in it is refused. The server
   does not start with one.
+- **What is wrong with the settings of one of ours is said after what is
+  wrong between plugins**, as it was when the server read them itself.
+  Someone who has both a plugin that writes DNS records and a
+  `[dns.certificates.provider]` is told to leave one out, not that the
+  key of the one they meant to drop cannot be read.
 - **A Cargo feature still leaves a plugin out of a build.** A build
   without `derp-url` takes a file that asks for no fetched maps and
   refuses one that asks for some, as before.
