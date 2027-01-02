@@ -59,6 +59,7 @@ macro_rules! store_tests {
             concurrent_use_of_a_key_has_one_winner,
             policy_text_is_kept_verbatim,
             transaction_commits_everything_together,
+            reads_do_not_wait_for_a_transaction,
             dropped_transaction_changes_nothing,
             failed_call_leaves_the_transaction_usable,
             concurrent_transactions_run_one_at_a_time,
@@ -1772,25 +1773,14 @@ pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
     );
     assert_eq!(tx.policy().await.unwrap().as_deref(), Some("{}"));
 
-    // Someone reading the store meanwhile sees none of it: they get the
-    // state from before, or wait until the transaction ends.
-    let reader = {
-        let store = Arc::clone(&store);
-        tokio::spawn(async move { store.list_users().await.unwrap() })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let early = reader.is_finished();
+    // Someone reading the store meanwhile sees none of it.
+    assert_eq!(
+        store.list_users().await.unwrap(),
+        vec![alice.clone()],
+        "uncommitted changes leaked"
+    );
 
     tx.commit().await.unwrap();
-    let seen = reader.await.unwrap();
-    if early {
-        assert_eq!(seen, vec![alice.clone()], "uncommitted changes leaked");
-    } else {
-        assert!(
-            seen == vec![alice.clone()] || seen == vec![alice.clone(), bob.clone(), carol.clone()],
-            "{seen:?}"
-        );
-    }
 
     assert_eq!(
         store
@@ -1815,6 +1805,83 @@ pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
         Some(bobs_key)
     );
     assert_eq!(store.policy().await.unwrap().as_deref(), Some("{}"));
+}
+
+/// While a transaction is open, a read on the store is answered at once
+/// from what was committed before, and a write on the store waits for the
+/// transaction to end and is then kept.
+pub async fn reads_do_not_wait_for_a_transaction(store: Arc<dyn Store>) {
+    let alice = store.create_user("alice").await.unwrap();
+    let node = store.create_node(new_node(alice.id, 1)).await.unwrap();
+    let key = store
+        .create_auth_key(new_key(alice.id, "k1"))
+        .await
+        .unwrap();
+    store.set_policy(Some("before")).await.unwrap();
+    let generation = store.bump_generation().await.unwrap();
+
+    let tx = store.begin().await.unwrap();
+    let bob = tx.create_user("bob").await.unwrap();
+    let mut renamed = node.clone();
+    renamed.hostname = "renamed".into();
+    tx.update_node(renamed.clone()).await.unwrap();
+    assert!(
+        tx.mark_auth_key_used(key.id, SystemTime::now())
+            .await
+            .unwrap()
+    );
+    tx.set_policy(Some("after")).await.unwrap();
+    tx.bump_generation().await.unwrap();
+
+    // The transaction is held open the whole time: a read that waited
+    // for it would never return, and the test would hang.
+    assert_eq!(store.list_users().await.unwrap(), vec![alice.clone()]);
+    assert_eq!(store.get_user(bob.id).await.unwrap(), None);
+    assert_eq!(store.list_nodes().await.unwrap(), vec![node.clone()]);
+    assert_eq!(store.get_node(node.id).await.unwrap(), Some(node.clone()));
+    assert_eq!(
+        store.node_by_node_key(&node.node_key).await.unwrap(),
+        Some(node.clone())
+    );
+    assert_eq!(
+        store.auth_key_by_prefix("k1").await.unwrap(),
+        Some(key.clone())
+    );
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some("before"));
+    assert_eq!(store.policy_version().await.unwrap(), 1);
+    assert_eq!(store.generation().await.unwrap(), generation);
+    assert_eq!(
+        store.tailnet_settings().await.unwrap(),
+        TailnetSettings::default()
+    );
+
+    // A write is not answered from the side: it takes its turn.
+    let writer = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.create_user("carol").await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!writer.is_finished(), "a write ran beside the transaction");
+    assert_eq!(store.list_users().await.unwrap(), vec![alice.clone()]);
+
+    tx.commit().await.unwrap();
+    let carol = writer.await.unwrap();
+
+    // What the transaction wrote is read as soon as it is committed, and
+    // the write that waited was not lost to it.
+    assert_eq!(store.list_users().await.unwrap(), vec![alice, bob, carol]);
+    assert_eq!(store.list_nodes().await.unwrap(), vec![renamed]);
+    assert_eq!(store.policy().await.unwrap().as_deref(), Some("after"));
+    assert_eq!(store.generation().await.unwrap(), generation + 1);
+    assert!(
+        store
+            .auth_key_by_prefix("k1")
+            .await
+            .unwrap()
+            .unwrap()
+            .used_at
+            .is_some()
+    );
 }
 
 /// A transaction that is dropped without commit leaves no trace, and the

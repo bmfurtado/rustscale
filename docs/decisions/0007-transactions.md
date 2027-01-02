@@ -49,14 +49,16 @@ which hold only while there is one process.
   judged by, and the API v2 has its ETag. One tailnet generation goes up
   with every committed change a client can see; it replaces the in-memory
   change counter, and netmaps for a generation are built from one
-  snapshot read in one transaction. The store counts policy changes by
+  snapshot. The store counts policy changes by
   itself, because it sees every one. It moves the generation only when
   the core asks, inside the operation's transaction: only the core knows
   which changes a client can see, and a store that bumped on every node
   write would rebuild every netmap for changes nobody can observe.
-  The core reads the users and nodes once per generation, in one
-  transaction, and builds every netmap of that generation from that
-  snapshot, so all nodes are told about the same tailnet. Before a
+  The core reads the users and nodes once per generation, all as of
+  that generation, and builds every netmap of that generation from that
+  snapshot, so all nodes are told about the same tailnet. It reads them
+  on the store itself, so without waiting for the operation that is
+  running, and again if the generation moved while it read. Before a
   netmap it asks the store only for the generation. A write that does
   not move the generation is therefore not seen by netmaps: every
   change a client can see goes through the core, which moves it.
@@ -140,11 +142,22 @@ operations once, on a type that takes what tells the two apart as a
 parameter.
 
 Both backends run transactions one at a time, behind a gate that every
-other call also passes. While one is open, other calls wait; they never
-see its changes early.
+other write also passes. While one is open, other writes wait. A read
+on the store itself does not: it is answered at once from what was
+committed last, and never sees a transaction's changes early. The
+operations that hold a transaction longest are the ones that ask a
+plugin (a registration waits for the authentication plugin), and while
+they do, every API request still has to read its token, the relay a
+client's key, and every map stream the generation.
 
-- **SQLite** has one connection. A transaction is `BEGIN IMMEDIATE` to
-  `COMMIT` on it, holding the gate in between. Operations that need
+- **SQLite** has one connection that writes. A transaction is `BEGIN
+  IMMEDIATE` to `COMMIT` on it, holding the gate in between. A second
+  connection, read-only and on a thread of its own, answers the reads
+  made on the store itself; the database is in WAL mode, where a reader
+  sees the last commit while the writer writes. A transaction reads on
+  the writing connection, so it sees its own changes. There is one
+  reading connection, not a pool: each read is one short statement, and
+  what made them slow was waiting for a transaction, not for each other. Operations that need
   several statements use savepoints, which work inside a transaction and
   outside. A dropped transaction is rolled back before the gate opens.
   The connection's thread runs operations in the order sent, so when a
@@ -154,9 +167,9 @@ see its changes early.
   error); every later call on that transaction, and its commit, is then
   refused, so nothing of it is written on its own.
 - **In-memory** copies the state at begin and swaps the copy in at
-  commit.
-- **A third-party store** keeps to the same rule: `begin` waits until
-  the open transaction has ended. A database that could run them side by
+  commit. Reads on the store are answered from the committed state.
+- **A third-party store** keeps to the same rules: `begin` waits until
+  the open transaction has ended, and a read on the store does not. A database that could run them side by
   side needs a lock in front, for example a single writer connection. A
   Postgres store of our own is not planned (#76).
 
@@ -169,16 +182,18 @@ It can be allowed later without breaking a store written to this rule.
 The shared store suite has the cases every backend must pass: everything
 commits together, a dropped transaction leaves no trace (a key spent in
 it is still unspent), a failed call does not spoil the rest,
-concurrent transactions run one at a time, and calls abandoned halfway
-leave neither an open transaction nor a stray write.
+concurrent transactions run one at a time, a read on the store is
+answered while a transaction is open and shows none of it, and calls
+abandoned halfway leave neither an open transaction nor a stray write.
 
 ## Rules
 
 - No call to another service while a transaction is open. Browser login
   fits: the trip to the identity provider lies between two operations.
 - Whoever holds a transaction makes every store call of that operation
-  through it. A call on the store itself would wait for the transaction
-  to end, which is itself.
+  through it. A write on the store itself would wait for the
+  transaction to end, which is itself, and a read would not show what
+  the operation has done so far.
 - An operation runs once. The core does not run it again, so a store
   reports a conflict only for what the operation asked for, such as a
   name that is taken, never for another transaction being open.
@@ -200,5 +215,3 @@ leave neither an open transaction nor a stray write.
 - Whether endpoint updates, the most frequent change, are coalesced
   before they bump the generation. They are rare for a settled node and
   bursty when many reconnect; measure first.
-- Reading on a second SQLite connection, so reads do not wait for an
-  open transaction.

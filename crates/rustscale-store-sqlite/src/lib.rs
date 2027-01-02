@@ -1,14 +1,21 @@
 //! A [`Store`] backed by a SQLite database file.
 //!
-//! SQLite calls block, so the single connection lives on a thread of its
-//! own, which runs the operations sent to it one at a time, in the order
-//! they were sent. A control server writes rarely (registrations,
-//! endpoint changes), so one connection is enough and keeps every
-//! operation trivially serialised.
+//! SQLite calls block, so each connection lives on a thread of its own,
+//! which runs the operations sent to it one at a time, in the order they
+//! were sent. There are two:
 //!
-//! A transaction holds the connection until it ends: one gate serialises
-//! transactions with each other and with every other call, so nothing
-//! else runs between its `BEGIN` and its `COMMIT`.
+//! - **The writing connection** makes every change and serves every call
+//!   of a transaction. A control server writes rarely (registrations,
+//!   endpoint changes), so one is enough and keeps writes trivially
+//!   serialised. A transaction holds it until it ends: one gate
+//!   serialises transactions with each other and with every other write,
+//!   so nothing else runs between its `BEGIN` and its `COMMIT`.
+//! - **The reading connection** answers what is read on the store itself.
+//!   It is read-only and passes no gate: in WAL mode SQLite shows it the
+//!   last committed state while the other connection writes, so a read
+//!   never waits for an open transaction and never sees its changes
+//!   early. A change is visible to it as soon as the call that made it,
+//!   or the commit, has returned.
 //!
 //! A caller may give up on a call at any await, for example when its
 //! client disconnects. The operation it sent still runs, and whatever is
@@ -27,7 +34,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use rustscale_plugin_api::{
     LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, PluginError, PluginResult,
     SshCheckProof, Store, StoreOps, Transaction, WebSession, WebSessionId, async_trait,
@@ -41,6 +48,9 @@ use rustscale_types::{
 use rows::{from_json, from_nanos, to_json, to_nanos};
 
 const PLUGIN: &str = "sqlite";
+
+/// How long a statement waits for a lock another connection holds.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn backend(e: impl std::error::Error + Send + Sync + 'static) -> PluginError {
     PluginError::Backend {
@@ -60,8 +70,11 @@ fn corrupt(what: &str, e: impl std::fmt::Display) -> PluginError {
 
 type Gate = tokio::sync::Mutex<()>;
 
-/// Work for the connection's thread.
+/// Work for a connection's thread.
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// Feeds the thread that owns a connection.
+type Jobs = mpsc::Sender<Job>;
 
 /// Run the jobs sent for `conn` in order until every sender is gone.
 fn serve(mut conn: Connection, jobs: mpsc::Receiver<Job>) {
@@ -73,45 +86,102 @@ fn serve(mut conn: Connection, jobs: mpsc::Receiver<Job>) {
     }
 }
 
+/// Give `conn` a thread of its own, called `name`, and return what feeds
+/// it. The thread ends, and closes the connection, once nothing can send
+/// to it any more.
+fn spawn(name: &str, conn: Connection) -> PluginResult<Jobs> {
+    let (jobs, queue) = mpsc::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || serve(conn, queue))
+        .map_err(backend)?;
+    Ok(jobs)
+}
+
+fn send(jobs: &Jobs, job: Job) -> PluginResult<()> {
+    jobs.send(job).map_err(|_| PluginError::Backend {
+        plugin: PLUGIN,
+        source: "the database thread has stopped".into(),
+    })
+}
+
+/// Send `op` to a connection's thread and wait for its result.
+async fn run_on<T, F>(jobs: &Jobs, op: F) -> PluginResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> PluginResult<T> + Send + 'static,
+{
+    let (reply, result) = tokio::sync::oneshot::channel();
+    send(
+        jobs,
+        Box::new(move |conn| {
+            // The caller may have stopped waiting.
+            let _ = reply.send(op(conn));
+        }),
+    )?;
+    result.await.map_err(backend)?
+}
+
 /// The store or one of its transactions. Every operation is written once,
 /// for both; `A` is what tells them apart.
 #[derive(Debug)]
 pub struct Sqlite<A> {
-    /// Feeds the thread that owns the connection.
-    jobs: mpsc::Sender<Job>,
+    /// Feeds the thread that owns the writing connection.
+    jobs: Jobs,
     access: A,
 }
 
 pub type SqliteStore = Sqlite<Shared>;
 
-/// How the operations of a [`Sqlite`] get at the connection.
+/// How the operations of a [`Sqlite`] get at the database.
 pub trait Access: Send + Sync + std::fmt::Debug {
-    /// What a call has to hold while it runs. `None` in a transaction,
+    /// What a write has to hold while it runs. `None` in a transaction,
     /// which holds the gate already.
     fn gate(&self) -> Option<&Gate>;
+
+    /// The connection that answers reads without the gate. `None` in a
+    /// transaction, which reads where it writes and so sees its own
+    /// changes.
+    fn reads(&self) -> Option<&Jobs>;
 }
 
-/// The store itself: a call holds the gate for its duration, and so waits
-/// for an open transaction to end.
-#[derive(Debug, Default)]
-pub struct Shared(Arc<Gate>);
+/// The store itself: a write holds the gate for its duration, and so
+/// waits for an open transaction to end. A read goes to a connection of
+/// its own and waits for neither.
+#[derive(Debug)]
+pub struct Shared {
+    gate: Arc<Gate>,
+    /// Feeds the thread that owns the reading connection.
+    reads: Jobs,
+    /// The directory of a [`SqliteStore::temporary`] database, removed
+    /// with the store.
+    _directory: Option<tempfile::TempDir>,
+}
 
 impl Access for Shared {
     fn gate(&self) -> Option<&Gate> {
-        Some(&self.0)
+        Some(&self.gate)
+    }
+
+    fn reads(&self) -> Option<&Jobs> {
+        Some(&self.reads)
     }
 }
 
 /// An open transaction, which holds the gate for its lifetime.
 #[derive(Debug)]
 pub struct Open {
-    jobs: mpsc::Sender<Job>,
+    jobs: Jobs,
     /// `None` once the transaction is committed.
     gate: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Access for Open {
     fn gate(&self) -> Option<&Gate> {
+        None
+    }
+
+    fn reads(&self) -> Option<&Jobs> {
         None
     }
 }
@@ -143,39 +213,62 @@ impl SqliteStore {
     /// Open the database at `path`, creating it (readable by its owner
     /// only) if needed, and apply pending schema migrations.
     pub fn open(path: &Path) -> PluginResult<Self> {
+        Self::open_in(path, None)
+    }
+
+    /// A database of its own that is deleted when the store is dropped,
+    /// for tests. It is a file like any other, so that it behaves as the
+    /// database of a server does: SQLite has no database in memory that
+    /// one connection can read while another holds a transaction open.
+    pub fn temporary() -> PluginResult<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("rustscale-sqlite-")
+            .tempdir()
+            .map_err(backend)?;
+        let path = directory.path().join("db.sqlite");
+        Self::open_in(&path, Some(directory))
+    }
+
+    fn open_in(path: &Path, directory: Option<tempfile::TempDir>) -> PluginResult<Self> {
         create_private(path)?;
-        Self::init(Connection::open(path).map_err(backend)?)
-    }
-
-    /// A database that lives in memory, for tests.
-    pub fn in_memory() -> PluginResult<Self> {
-        Self::init(Connection::open_in_memory().map_err(backend)?)
-    }
-
-    fn init(mut conn: Connection) -> PluginResult<Self> {
-        conn.busy_timeout(Duration::from_secs(5)).map_err(backend)?;
+        let mut conn = Connection::open(path).map_err(backend)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(backend)?;
         // journal_mode returns the resulting mode as a row.
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
             .map_err(backend)?;
-        conn.pragma_update(None, "synchronous", "FULL")
+        // Nothing of a temporary database has to survive power loss, and
+        // waiting for the disk at every commit would only slow tests.
+        let synchronous = if directory.is_some() { "OFF" } else { "FULL" };
+        conn.pragma_update(None, "synchronous", synchronous)
             .map_err(backend)?;
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(backend)?;
         schema::migrate(&mut conn, schema::MIGRATIONS)?;
-        let (jobs, queue) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("rustscale-sqlite".into())
-            .spawn(move || serve(conn, queue))
-            .map_err(backend)?;
+
+        // Opened after the migrations, so it never sees an older schema.
+        // Read-only, so nothing sent to it by mistake can change the
+        // database behind the gate's back.
+        let reader = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(backend)?;
+        reader.busy_timeout(BUSY_TIMEOUT).map_err(backend)?;
+
         Ok(Self {
-            jobs,
-            access: Shared::default(),
+            jobs: spawn("rustscale-sqlite", conn)?,
+            access: Shared {
+                gate: Arc::default(),
+                reads: spawn("rustscale-sqlite-read", reader)?,
+                _directory: directory,
+            },
         })
     }
 }
 
 impl<A: Access> Sqlite<A> {
-    /// Run `op` on the connection's thread, after everything sent before.
+    /// Run `op` on the writing connection's thread, after everything sent
+    /// before.
     async fn with<T, F>(&self, op: F) -> PluginResult<T>
     where
         T: Send + 'static,
@@ -203,25 +296,28 @@ impl<A: Access> Sqlite<A> {
         .await
     }
 
-    /// Send `op` to the connection's thread and wait for its result.
+    /// Run `op`, which only reads and does so in one statement: on the
+    /// reading connection for the store, whatever transaction is open,
+    /// and with the transaction's other calls for a transaction.
+    async fn read<T, F>(&self, op: F) -> PluginResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> PluginResult<T> + Send + 'static,
+    {
+        match self.access.reads() {
+            Some(reads) => run_on(reads, move |conn| op(conn)).await,
+            None => self.with(move |conn| op(conn)).await,
+        }
+    }
+
+    /// Send `op` to the writing connection's thread and wait for its
+    /// result.
     async fn run<T, F>(&self, op: F) -> PluginResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> PluginResult<T> + Send + 'static,
     {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        self.send(Box::new(move |conn| {
-            // The caller may have stopped waiting.
-            let _ = reply.send(op(conn));
-        }))?;
-        result.await.map_err(backend)?
-    }
-
-    fn send(&self, job: Job) -> PluginResult<()> {
-        self.jobs.send(job).map_err(|_| PluginError::Backend {
-            plugin: PLUGIN,
-            source: "the database thread has stopped".into(),
-        })
+        run_on(&self.jobs, op).await
     }
 }
 
@@ -417,7 +513,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>> {
-        self.with(move |conn| {
+        self.read(move |conn| {
             conn.query_row(
                 &format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?1"),
                 [id.0 as i64],
@@ -434,7 +530,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
         identity: &ProviderIdentity,
     ) -> PluginResult<Option<User>> {
         let identity = identity.clone();
-        self.with(move |conn| {
+        self.read(move |conn| {
             conn.query_row(
                 &format!("SELECT {USER_COLUMNS} FROM users WHERE issuer = ?1 AND subject = ?2"),
                 [&identity.issuer, &identity.subject],
@@ -479,7 +575,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn list_users(&self) -> PluginResult<Vec<User>> {
-        self.with(|conn| {
+        self.read(|conn| {
             let mut stmt = conn
                 .prepare_cached(&format!("SELECT {USER_COLUMNS} FROM users ORDER BY id"))
                 .map_err(backend)?;
@@ -639,19 +735,19 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>> {
-        self.with(move |conn| Ok(rows::nodes(conn, "WHERE id = ?1", [id.0 as i64])?.pop()))
+        self.read(move |conn| Ok(rows::nodes(conn, "WHERE id = ?1", [id.0 as i64])?.pop()))
             .await
     }
 
     async fn nodes_by_machine_key(&self, key: &MachineKey) -> PluginResult<Vec<Node>> {
         let key = *key.as_bytes();
-        self.with(move |conn| rows::nodes(conn, "WHERE machine_key = ?1 ORDER BY id", [key]))
+        self.read(move |conn| rows::nodes(conn, "WHERE machine_key = ?1 ORDER BY id", [key]))
             .await
     }
 
     async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>> {
         let key = *key.as_bytes();
-        self.with(move |conn| {
+        self.read(move |conn| {
             let mut nodes = rows::nodes(conn, "WHERE node_key = ?1 ORDER BY id", [key])?;
             nodes.truncate(1);
             Ok(nodes.pop())
@@ -660,7 +756,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn list_nodes(&self) -> PluginResult<Vec<Node>> {
-        self.with(|conn| rows::nodes(conn, "ORDER BY id", [])).await
+        self.read(|conn| rows::nodes(conn, "ORDER BY id", [])).await
     }
 
     async fn delete_node(&self, id: NodeId) -> PluginResult<bool> {
@@ -730,17 +826,17 @@ impl<A: Access> StoreOps for Sqlite<A> {
 
     async fn auth_key_by_prefix(&self, prefix: &str) -> PluginResult<Option<AuthKey>> {
         let prefix = prefix.to_owned();
-        self.with(move |conn| Ok(rows::auth_keys(conn, "WHERE prefix = ?1", [&prefix])?.pop()))
+        self.read(move |conn| Ok(rows::auth_keys(conn, "WHERE prefix = ?1", [&prefix])?.pop()))
             .await
     }
 
     async fn get_auth_key(&self, id: AuthKeyId) -> PluginResult<Option<AuthKey>> {
-        self.with(move |conn| Ok(rows::auth_keys(conn, "WHERE id = ?1", [id.0 as i64])?.pop()))
+        self.read(move |conn| Ok(rows::auth_keys(conn, "WHERE id = ?1", [id.0 as i64])?.pop()))
             .await
     }
 
     async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>> {
-        self.with(|conn| rows::auth_keys(conn, "ORDER BY id", []))
+        self.read(|conn| rows::auth_keys(conn, "ORDER BY id", []))
             .await
     }
 
@@ -842,7 +938,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn get_oauth_client(&self, id: OAuthClientId) -> PluginResult<Option<OAuthClient>> {
-        self.with(move |conn| Ok(rows::oauth_clients(conn, "WHERE id = ?1", [id.0 as i64])?.pop()))
+        self.read(move |conn| Ok(rows::oauth_clients(conn, "WHERE id = ?1", [id.0 as i64])?.pop()))
             .await
     }
 
@@ -851,14 +947,14 @@ impl<A: Access> StoreOps for Sqlite<A> {
         client_id: &str,
     ) -> PluginResult<Option<OAuthClient>> {
         let client_id = client_id.to_owned();
-        self.with(move |conn| {
+        self.read(move |conn| {
             Ok(rows::oauth_clients(conn, "WHERE client_id = ?1", [&client_id])?.pop())
         })
         .await
     }
 
     async fn list_oauth_clients(&self) -> PluginResult<Vec<OAuthClient>> {
-        self.with(|conn| rows::oauth_clients(conn, "ORDER BY id", []))
+        self.read(|conn| rows::oauth_clients(conn, "ORDER BY id", []))
             .await
     }
 
@@ -897,7 +993,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
 
     async fn api_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<ApiToken>> {
         let prefix = prefix.to_owned();
-        self.with(move |conn| Ok(rows::api_tokens(conn, "WHERE prefix = ?1", [&prefix])?.pop()))
+        self.read(move |conn| Ok(rows::api_tokens(conn, "WHERE prefix = ?1", [&prefix])?.pop()))
             .await
     }
 
@@ -933,7 +1029,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
 
     async fn personal_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<PersonalToken>> {
         let prefix = prefix.to_owned();
-        self.with(move |conn| {
+        self.read(move |conn| {
             let mut found = rows::personal_tokens(conn, "WHERE prefix = ?1", [&prefix])?;
             Ok(found.pop())
         })
@@ -941,7 +1037,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn list_personal_tokens(&self) -> PluginResult<Vec<PersonalToken>> {
-        self.with(|conn| rows::personal_tokens(conn, "ORDER BY created_at, prefix", []))
+        self.read(|conn| rows::personal_tokens(conn, "ORDER BY created_at, prefix", []))
             .await
     }
 
@@ -983,7 +1079,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn ssh_check_proofs(&self, source: NodeId) -> PluginResult<Vec<SshCheckProof>> {
-        self.with(move |conn| {
+        self.read(move |conn| {
             rows::proofs(
                 conn,
                 "WHERE source = ?1 ORDER BY destination",
@@ -1029,7 +1125,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
         token_hash: &[u8; 32],
     ) -> PluginResult<Option<WebSession>> {
         let token_hash = *token_hash;
-        self.with(move |conn| {
+        self.read(move |conn| {
             let mut found =
                 rows::web_sessions(conn, "WHERE token_hash = ?1", [token_hash.as_slice()])?;
             Ok(found.pop())
@@ -1038,7 +1134,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn list_web_sessions(&self) -> PluginResult<Vec<WebSession>> {
-        self.with(|conn| rows::web_sessions(conn, "ORDER BY id", []))
+        self.read(|conn| rows::web_sessions(conn, "ORDER BY id", []))
             .await
     }
 
@@ -1076,7 +1172,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn policy(&self) -> PluginResult<Option<String>> {
-        self.with(|conn| {
+        self.read(|conn| {
             conn.query_row("SELECT text FROM policy WHERE id = 1", [], |row| row.get(0))
                 .optional()
                 .map_err(backend)
@@ -1104,11 +1200,11 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn policy_version(&self) -> PluginResult<u64> {
-        self.with(|conn| counter(conn, POLICY_VERSION)).await
+        self.read(|conn| counter(conn, POLICY_VERSION)).await
     }
 
     async fn tailnet_settings(&self) -> PluginResult<TailnetSettings> {
-        self.with(|conn| {
+        self.read(|conn| {
             let row = conn
                 .query_row(
                     "SELECT device_approval, dns, zones FROM tailnet_settings WHERE id = 1",
@@ -1156,7 +1252,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
     }
 
     async fn generation(&self) -> PluginResult<u64> {
-        self.with(|conn| counter(conn, GENERATION)).await
+        self.read(|conn| counter(conn, GENERATION)).await
     }
 
     async fn bump_generation(&self) -> PluginResult<u64> {
@@ -1167,7 +1263,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
 #[async_trait]
 impl Store for SqliteStore {
     async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
-        let gate = Arc::clone(&self.access.0).lock_owned().await;
+        let gate = Arc::clone(&self.access.gate).lock_owned().await;
         let tx = Sqlite {
             jobs: self.jobs.clone(),
             access: Open {

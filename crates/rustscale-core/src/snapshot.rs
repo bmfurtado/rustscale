@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rustscale_plugin_api::{AllowAll, Ctx, PluginResult, TailnetPolicy, TailnetView};
-use rustscale_types::{Node, User, UserId, check_hostinfo};
+use rustscale_plugin_api::{AllowAll, Ctx, PluginResult, StoreOps, TailnetPolicy, TailnetView};
+use rustscale_types::{Node, TailnetSettings, User, UserId, check_hostinfo};
 
 use crate::netmap::ipv4_switched_off;
 use crate::{CoreResult, DnsSettings, Tailnet, routes};
@@ -48,6 +48,19 @@ pub(crate) struct PolicyAnswer {
     pub(crate) told: Arc<[Arc<Node>]>,
 }
 
+/// How often the tailnet is read beside the operations that change it
+/// before one is made to wait for the read.
+const UNHELD_READS: usize = 3;
+
+/// Every node and user and the settings, as `store` holds them.
+async fn read_all(store: &dyn StoreOps) -> PluginResult<(Vec<Node>, Vec<User>, TailnetSettings)> {
+    Ok((
+        store.list_nodes().await?,
+        store.list_users().await?,
+        store.tailnet_settings().await?,
+    ))
+}
+
 impl Snapshot {
     /// What the policy engine is shown of it.
     pub(crate) fn view(&self) -> TailnetView<'_> {
@@ -62,26 +75,59 @@ impl Snapshot {
 impl Tailnet {
     /// The users, nodes and DNS settings of the tailnet's current generation.
     ///
-    /// Read once per generation, in one transaction, and shared by every
-    /// netmap built until the generation moves: all nodes are told about
-    /// the same tailnet. A write that does not move the generation is
-    /// not seen here, so every change a client can see has to move it.
+    /// Read once per generation and shared by every netmap built until
+    /// the generation moves: all nodes are told about the same tailnet. A
+    /// write that does not move the generation is not seen here, so every
+    /// change a client can see has to move it.
     pub(crate) async fn snapshot(&self) -> CoreResult<Arc<Snapshot>> {
-        // Not under the operation deadline: this only reads, so it can
-        // hold nobody up for long, and a map stream that waits out a busy
-        // store is better than one that is closed, which would mark its
-        // node offline.
+        // Not under the operation deadline: this only reads, and a map
+        // stream that waits out a busy store is better than one that is
+        // closed, which would mark its node offline.
         let mut latest = self.inner.snapshot.lock().await;
         let store = self.store();
+        let mut generation = store.generation().await?;
         if let Some(snapshot) = &*latest
-            && snapshot.generation == store.generation().await?
+            && snapshot.generation == generation
         {
             return Ok(Arc::clone(snapshot));
         }
-        // Not committed: the transaction is only there so that the
-        // generation, the nodes and the users are of one moment.
-        let tx = store.begin().await?;
-        let mut nodes = tx.list_nodes().await?;
+        // Read on the store itself, so that no operation's transaction is
+        // waited for. Every change that shows here moves the generation
+        // as it is committed, so what is read between two equal readings
+        // of the generation is of one moment.
+        let mut read = None;
+        for _ in 0..UNHELD_READS {
+            let all = read_all(store).await?;
+            let after = store.generation().await?;
+            if after == generation {
+                read = Some(all);
+                break;
+            }
+            generation = after;
+        }
+        let (nodes, users, settings) = match read {
+            Some(all) => all,
+            // The tailnet changes faster than it is read. A transaction
+            // holds it still; it is not committed.
+            None => {
+                let tx = store.begin().await?;
+                generation = tx.generation().await?;
+                read_all(&*tx).await?
+            }
+        };
+        let snapshot = Arc::new(self.snapshot_of(generation, nodes, users, settings));
+        *latest = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
+
+    /// The snapshot of what the store held at `generation`.
+    fn snapshot_of(
+        &self,
+        generation: u64,
+        mut nodes: Vec<Node>,
+        users: Vec<User>,
+        settings: TailnetSettings,
+    ) -> Snapshot {
         self.forget_deleted(&nodes);
         // An approved route that is never served (see `routes::is_served`)
         // is no route of the node's to anything built from the snapshot:
@@ -108,10 +154,8 @@ impl Tailnet {
         }
         // A device that waits for approval is not part of the tailnet.
         let (nodes, waiting) = nodes.into_iter().partition(|node| node.approved);
-        let users = tx.list_users().await?;
-        let settings = tx.tailnet_settings().await?;
-        let snapshot = Arc::new(Snapshot {
-            generation: tx.generation().await?,
+        Snapshot {
+            generation,
             nodes,
             waiting,
             login_names: users
@@ -122,10 +166,7 @@ impl Tailnet {
             dns: DnsSettings::in_force(&config.dns, &settings.dns, &config.base_domain),
             zones: settings.zones,
             policy: tokio::sync::Mutex::new(None),
-        });
-        drop(tx);
-        *latest = Some(Arc::clone(&snapshot));
-        Ok(snapshot)
+        }
     }
 
     /// What the policy in force means for the tailnet of `snapshot`. The

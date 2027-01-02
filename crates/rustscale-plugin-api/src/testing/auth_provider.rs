@@ -39,8 +39,8 @@ macro_rules! auth_provider_tests {
     };
 }
 
-/// Ask as the core does: in a transaction, with every other call on the
-/// store waiting for it to end.
+/// Ask as the core does: in a transaction, with every other change to
+/// the store waiting for it to end.
 async fn ask(
     issuer: &dyn CredentialIssuer,
     state: &dyn StoreOps,

@@ -467,7 +467,7 @@ async fn key_is_used(net: &Tailnet) -> bool {
 fn both_stores() -> [Arc<dyn Store>; 2] {
     [
         Arc::new(MemoryStore::new()),
-        Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap()),
+        Arc::new(rustscale_store_sqlite::SqliteStore::temporary().unwrap()),
     ]
 }
 

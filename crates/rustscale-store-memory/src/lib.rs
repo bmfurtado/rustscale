@@ -3,7 +3,8 @@
 //!
 //! A transaction works on a copy of the state and swaps it in on commit.
 //! One gate serialises transactions with each other and with every other
-//! call, so the copy cannot go stale.
+//! write, so the copy cannot go stale. A read on the store does not pass
+//! the gate: it is answered from the committed state at once.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -61,12 +62,12 @@ pub type MemoryStore = Memory<Shared>;
 
 /// How the operations of a [`Memory`] get at its state.
 pub trait Access: Send + Sync + std::fmt::Debug {
-    /// What a call has to hold while it runs, if anything.
+    /// What a write has to hold while it runs, if anything.
     fn gate(&self) -> Option<&Gate>;
 }
 
-/// The store itself: a call holds the gate for its duration, and so waits
-/// for an open transaction to end.
+/// The store itself: a write holds the gate for its duration, and so
+/// waits for an open transaction to end.
 #[derive(Debug, Default)]
 pub struct Shared(Arc<Gate>);
 
@@ -123,6 +124,14 @@ impl MemoryStore {
 }
 
 impl<A: Access> Memory<A> {
+    /// The state to read from: the committed one on the store, whatever
+    /// transaction is open, and the working copy in a transaction.
+    fn read(&self) -> MutexGuard<'_, State> {
+        lock_state(&self.state)
+    }
+
+    /// The state to write to, once no transaction but the caller's own is
+    /// open.
     async fn lock(&self) -> Locked<'_> {
         let gate = match self.access.gate() {
             Some(gate) => Some(gate.lock().await),
@@ -159,14 +168,14 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn get_user(&self, id: UserId) -> PluginResult<Option<User>> {
-        Ok(self.lock().await.users.get(&id).cloned())
+        Ok(self.read().users.get(&id).cloned())
     }
 
     async fn user_by_provider_identity(
         &self,
         identity: &ProviderIdentity,
     ) -> PluginResult<Option<User>> {
-        let s = self.lock().await;
+        let s = self.read();
         let found = s.users.values().find(|u| u.provider == *identity);
         Ok(found.cloned())
     }
@@ -208,7 +217,7 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn list_users(&self) -> PluginResult<Vec<User>> {
-        Ok(self.lock().await.users.values().cloned().collect())
+        Ok(self.read().users.values().cloned().collect())
     }
 
     async fn set_user_role(&self, id: UserId, role: Role) -> PluginResult<()> {
@@ -320,13 +329,12 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn get_node(&self, id: NodeId) -> PluginResult<Option<Node>> {
-        Ok(self.lock().await.nodes.get(&id).cloned())
+        Ok(self.read().nodes.get(&id).cloned())
     }
 
     async fn nodes_by_machine_key(&self, key: &MachineKey) -> PluginResult<Vec<Node>> {
         let mut nodes: Vec<Node> = self
-            .lock()
-            .await
+            .read()
             .nodes
             .values()
             .filter(|n| &n.machine_key == key)
@@ -338,8 +346,7 @@ impl<A: Access> StoreOps for Memory<A> {
 
     async fn node_by_node_key(&self, key: &NodeKey) -> PluginResult<Option<Node>> {
         Ok(self
-            .lock()
-            .await
+            .read()
             .nodes
             .values()
             .find(|n| &n.node_key == key)
@@ -347,7 +354,7 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn list_nodes(&self) -> PluginResult<Vec<Node>> {
-        Ok(self.lock().await.nodes.values().cloned().collect())
+        Ok(self.read().nodes.values().cloned().collect())
     }
 
     async fn delete_node(&self, id: NodeId) -> PluginResult<bool> {
@@ -400,8 +407,7 @@ impl<A: Access> StoreOps for Memory<A> {
 
     async fn auth_key_by_prefix(&self, prefix: &str) -> PluginResult<Option<AuthKey>> {
         Ok(self
-            .lock()
-            .await
+            .read()
             .auth_keys
             .values()
             .find(|k| k.prefix == prefix)
@@ -409,11 +415,11 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn get_auth_key(&self, id: AuthKeyId) -> PluginResult<Option<AuthKey>> {
-        Ok(self.lock().await.auth_keys.get(&id).cloned())
+        Ok(self.read().auth_keys.get(&id).cloned())
     }
 
     async fn list_auth_keys(&self) -> PluginResult<Vec<AuthKey>> {
-        Ok(self.lock().await.auth_keys.values().cloned().collect())
+        Ok(self.read().auth_keys.values().cloned().collect())
     }
 
     async fn mark_auth_key_used(&self, id: AuthKeyId, at: SystemTime) -> PluginResult<bool> {
@@ -472,20 +478,20 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn get_oauth_client(&self, id: OAuthClientId) -> PluginResult<Option<OAuthClient>> {
-        Ok(self.lock().await.oauth_clients.get(&id).cloned())
+        Ok(self.read().oauth_clients.get(&id).cloned())
     }
 
     async fn oauth_client_by_client_id(
         &self,
         client_id: &str,
     ) -> PluginResult<Option<OAuthClient>> {
-        let s = self.lock().await;
+        let s = self.read();
         let mut clients = s.oauth_clients.values();
         Ok(clients.find(|c| c.client_id == client_id).cloned())
     }
 
     async fn list_oauth_clients(&self) -> PluginResult<Vec<OAuthClient>> {
-        Ok(self.lock().await.oauth_clients.values().cloned().collect())
+        Ok(self.read().oauth_clients.values().cloned().collect())
     }
 
     async fn delete_oauth_client(&self, id: OAuthClientId) -> PluginResult<bool> {
@@ -512,7 +518,7 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn api_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<ApiToken>> {
-        Ok(self.lock().await.api_tokens.get(prefix).cloned())
+        Ok(self.read().api_tokens.get(prefix).cloned())
     }
 
     async fn delete_api_tokens_expired_by(&self, at: SystemTime) -> PluginResult<u64> {
@@ -535,17 +541,11 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn personal_token_by_prefix(&self, prefix: &str) -> PluginResult<Option<PersonalToken>> {
-        Ok(self.lock().await.personal_tokens.get(prefix).cloned())
+        Ok(self.read().personal_tokens.get(prefix).cloned())
     }
 
     async fn list_personal_tokens(&self) -> PluginResult<Vec<PersonalToken>> {
-        let mut tokens: Vec<_> = self
-            .lock()
-            .await
-            .personal_tokens
-            .values()
-            .cloned()
-            .collect();
+        let mut tokens: Vec<_> = self.read().personal_tokens.values().cloned().collect();
         tokens.sort_by_key(|token| token.created_at);
         Ok(tokens)
     }
@@ -574,7 +574,7 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn ssh_check_proofs(&self, source: NodeId) -> PluginResult<Vec<SshCheckProof>> {
-        let s = self.lock().await;
+        let s = self.read();
         let from = s.ssh_check_proofs.values().filter(|p| p.source == source);
         Ok(from.cloned().collect())
     }
@@ -605,7 +605,7 @@ impl<A: Access> StoreOps for Memory<A> {
         &self,
         token_hash: &[u8; 32],
     ) -> PluginResult<Option<WebSession>> {
-        let s = self.lock().await;
+        let s = self.read();
         // Looked up by the hash of a secret, as an index would: what a
         // comparison's timing tells is about the hash, not the token.
         let found = |session: &&WebSession| &session.token_hash == token_hash;
@@ -613,7 +613,7 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn list_web_sessions(&self) -> PluginResult<Vec<WebSession>> {
-        Ok(self.lock().await.web_sessions.values().cloned().collect())
+        Ok(self.read().web_sessions.values().cloned().collect())
     }
 
     async fn touch_web_session(&self, id: WebSessionId, at: SystemTime) -> PluginResult<bool> {
@@ -634,7 +634,7 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn policy(&self) -> PluginResult<Option<String>> {
-        Ok(self.lock().await.policy.clone())
+        Ok(self.read().policy.clone())
     }
 
     async fn set_policy(&self, text: Option<&str>) -> PluginResult<()> {
@@ -645,11 +645,11 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn policy_version(&self) -> PluginResult<u64> {
-        Ok(self.lock().await.policy_version)
+        Ok(self.read().policy_version)
     }
 
     async fn tailnet_settings(&self) -> PluginResult<TailnetSettings> {
-        Ok(self.lock().await.settings.clone())
+        Ok(self.read().settings.clone())
     }
 
     async fn set_tailnet_settings(&self, settings: &TailnetSettings) -> PluginResult<()> {
@@ -658,7 +658,7 @@ impl<A: Access> StoreOps for Memory<A> {
     }
 
     async fn generation(&self) -> PluginResult<u64> {
-        Ok(self.lock().await.generation)
+        Ok(self.read().generation)
     }
 
     async fn bump_generation(&self) -> PluginResult<u64> {

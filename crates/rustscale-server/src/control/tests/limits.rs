@@ -1,6 +1,8 @@
 //! What clients the server does not know may hold of it, by address. The
 //! test client stands behind a trusted proxy that names an address.
 
+use rustscale_plugin_api::{PluginResult, Store, StoreOps, Transaction, async_trait};
+
 use super::*;
 use crate::clients::{self, Limit};
 use crate::connections::{FIRST_REQUEST, NEXT_REQUEST};
@@ -113,17 +115,68 @@ async fn server_with_room_for_one_stranger() -> Server {
     serve(state).await
 }
 
-/// A store too busy to say whose a connection is, as when all devices come
+/// A store that says whose a machine is only while nobody holds
+/// `lookups`. Everything else it answers as the store it wraps.
+#[derive(Debug)]
+struct SlowLookups {
+    inner: Arc<dyn Store>,
+    lookups: Arc<tokio::sync::Mutex<()>>,
+}
+
+macro_rules! slow_lookups {
+    ($( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
+        #[async_trait]
+        impl StoreOps for SlowLookups {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+
+            $(
+                async fn $name(&self, $( $arg: $ty ),*) -> PluginResult<$ret> {
+                    if stringify!($name) == "nodes_by_machine_key" {
+                        drop(self.lookups.lock().await);
+                    }
+                    self.inner.$name($( $arg ),*).await
+                }
+            )*
+        }
+    };
+}
+
+rustscale_plugin_api::store_ops!(slow_lookups);
+
+#[async_trait]
+impl Store for SlowLookups {
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
+        self.inner.begin().await
+    }
+}
+
+/// A store too slow to say whose a connection is, as when all devices come
 /// back at once, does not leave a device counted as a stranger.
 #[tokio::test]
 async fn a_device_the_store_did_not_know_in_time_stops_counting_with_its_map() {
-    let server = server_with_room_for_one_stranger().await;
+    let lookups = Arc::new(tokio::sync::Mutex::new(()));
+    let mut plugins = rustscale_core::Plugins::with_store(Arc::new(SlowLookups {
+        inner: Arc::new(rustscale_store_memory::MemoryStore::new()),
+        lookups: Arc::clone(&lookups),
+    }));
+    plugins
+        .auth
+        .push(Arc::new(rustscale_auth_preauth::PreAuthKeys::new()));
+    let mut state = AppState::new(
+        rustscale_core::Tailnet::new(plugins),
+        Arc::new(ControlKey::generate().unwrap()),
+        "http://localhost",
+    );
+    state.strangers = Limit::new("tests", 1, 1);
+    let server = serve(state).await;
     let key = server.auth_key("alice", Default::default()).await;
     let mut device = server.connect(1).await;
     device.register(1, "a", Some(&key)).await;
 
     let mut device = server.connect(1).await;
-    let busy = server.state.tailnet.plugins().store.begin().await.unwrap();
+    let busy = lookups.lock().await;
     device.taken().await;
     pause_clock();
     tokio::time::sleep(LOOKUP_TIMEOUT + Duration::from_secs(1)).await;

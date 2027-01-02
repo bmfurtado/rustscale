@@ -98,7 +98,7 @@ async fn netmaps_of_a_generation_share_one_snapshot() {
 /// holds the nodes of one generation under the number of another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_is_of_one_generation() {
-    let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let store = Arc::new(rustscale_store_sqlite::SqliteStore::temporary().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
     let net = Setup::on(store.clone())
         .key("good", Grant::user(user))

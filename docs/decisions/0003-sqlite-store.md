@@ -12,13 +12,22 @@ default backend. `memory` remains for tests.
   SQLite itself is C: it is the one place the server's state depends on
   memory-unsafe code, accepted because no Rust-native embedded database is
   as proven. All use goes through rusqlite's safe API.
-- **One connection on a thread of its own**, which runs operations in
-  the order they were sent. A control server writes rarely
-  (registrations, endpoint changes) and reads small tables, so
-  serialising every operation costs little and removes a class of
-  locking bugs. The order matters once a caller can give up on a call
-  halfway (`0007-transactions.md`). If reads ever contend, add read-only
-  connections; WAL mode already allows it.
+- **One writing connection on a thread of its own**, which runs
+  operations in the order they were sent. A control server writes rarely
+  (registrations, endpoint changes), so serialising every write costs
+  little and removes a class of locking bugs. The order matters once a
+  caller can give up on a call halfway (`0007-transactions.md`).
+- **One read-only connection beside it**, also on its own thread, for
+  what is read outside a transaction. With a single connection every
+  read waited for whatever transaction was open, for up to the
+  operation timeout when a plugin was slow (#290). WAL mode lets the
+  second connection read the last committed state meanwhile.
+- **Tests use a database file too** (`SqliteStore::temporary`, in a
+  directory that is deleted with the store, with `synchronous = OFF`).
+  SQLite has no in-memory database that one connection can read while
+  another holds a transaction open, and a store that behaved otherwise
+  in tests would hide what this is for. It brings `tempfile` into the
+  crate's dependencies.
 - **WAL with `synchronous = FULL`.** An acknowledged change, such as a
   spent single-use key, survives power loss. Headscale's default is the
   faster `NORMAL`, which can lose the last transactions; revisit if write
@@ -46,7 +55,7 @@ default backend. `memory` remains for tests.
   Postgres store is not planned (#76); someone who needs one can add it
   as a plugin ([0038](0038-third-party-plugins.md)).
 
-Transactions on that one connection are described in
+Transactions on the writing connection are described in
 `0007-transactions.md`.
 
 ## Every store passes the same suite

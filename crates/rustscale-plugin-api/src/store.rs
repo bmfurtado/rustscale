@@ -435,6 +435,94 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
     async fn bump_generation(&self) -> PluginResult<u64>;
 }
 
+/// Hands the macro named `$each` every method of [`StoreOps`] but `name`,
+/// as `method(argument: Type, ...) -> Returned;` where the method returns
+/// a `PluginResult<Returned>`. For a type that wraps a store or a
+/// transaction, to time its calls or to watch them: it writes what one
+/// method looks like once, and gets a new method of the trait by adding
+/// nothing.
+///
+/// ```ignore
+/// macro_rules! passed_on {
+///     ($( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
+///         #[async_trait]
+///         impl StoreOps for Wrapper {
+///             fn name(&self) -> &'static str {
+///                 self.inner.name()
+///             }
+///             $(
+///                 async fn $name(&self, $( $arg: $ty ),*) -> PluginResult<$ret> {
+///                     self.inner.$name($( $arg ),*).await
+///                 }
+///             )*
+///         }
+///     };
+/// }
+/// rustscale_plugin_api::store_ops!(passed_on);
+/// ```
+#[macro_export]
+macro_rules! store_ops {
+    ($each:ident) => {
+        $each! {
+            create_user(name: &str) -> $crate::types::User;
+            get_user(id: $crate::types::UserId) -> Option<$crate::types::User>;
+            user_by_provider_identity(identity: &$crate::types::ProviderIdentity) -> Option<$crate::types::User>;
+            upsert_provider_user(profile: $crate::types::UserProfile) -> $crate::types::User;
+            list_users() -> Vec<$crate::types::User>;
+            set_user_role(id: $crate::types::UserId, role: $crate::types::Role) -> ();
+            set_user_profile(id: $crate::types::UserId, profile: $crate::LocalProfile) -> $crate::types::User;
+            rename_user(id: $crate::types::UserId, name: &str) -> $crate::types::User;
+            delete_user(id: $crate::types::UserId) -> bool;
+            create_node(node: $crate::NewNode) -> $crate::types::Node;
+            update_node(node: $crate::types::Node) -> ();
+            get_node(id: $crate::types::NodeId) -> Option<$crate::types::Node>;
+            nodes_by_machine_key(key: &$crate::types::MachineKey) -> Vec<$crate::types::Node>;
+            node_by_node_key(key: &$crate::types::NodeKey) -> Option<$crate::types::Node>;
+            list_nodes() -> Vec<$crate::types::Node>;
+            delete_node(id: $crate::types::NodeId) -> bool;
+            mark_seen(nodes: &[$crate::types::NodeId], users: &[$crate::types::UserId], at: ::std::time::SystemTime) -> ();
+            create_auth_key(key: $crate::NewAuthKey) -> $crate::types::AuthKey;
+            auth_key_by_prefix(prefix: &str) -> Option<$crate::types::AuthKey>;
+            get_auth_key(id: $crate::types::AuthKeyId) -> Option<$crate::types::AuthKey>;
+            list_auth_keys() -> Vec<$crate::types::AuthKey>;
+            mark_auth_key_used(id: $crate::types::AuthKeyId, at: ::std::time::SystemTime) -> bool;
+            set_auth_key_expiry(id: $crate::types::AuthKeyId, expires_at: ::std::time::SystemTime) -> bool;
+            delete_auth_key(id: $crate::types::AuthKeyId) -> bool;
+            revoke_auth_key(id: $crate::types::AuthKeyId, at: ::std::time::SystemTime) -> bool;
+            delete_auth_keys_dead_by(at: ::std::time::SystemTime) -> u64;
+            create_oauth_client(client: $crate::NewOAuthClient) -> $crate::types::OAuthClient;
+            get_oauth_client(id: $crate::types::OAuthClientId) -> Option<$crate::types::OAuthClient>;
+            oauth_client_by_client_id(client_id: &str) -> Option<$crate::types::OAuthClient>;
+            list_oauth_clients() -> Vec<$crate::types::OAuthClient>;
+            delete_oauth_client(id: $crate::types::OAuthClientId) -> bool;
+            create_api_token(token: $crate::types::ApiToken) -> ();
+            api_token_by_prefix(prefix: &str) -> Option<$crate::types::ApiToken>;
+            delete_api_tokens_expired_by(at: ::std::time::SystemTime) -> u64;
+            create_personal_token(token: $crate::types::PersonalToken) -> ();
+            personal_token_by_prefix(prefix: &str) -> Option<$crate::types::PersonalToken>;
+            list_personal_tokens() -> Vec<$crate::types::PersonalToken>;
+            delete_personal_token(prefix: &str) -> bool;
+            delete_personal_tokens_expired_by(at: ::std::time::SystemTime) -> u64;
+            put_ssh_check_proof(proof: $crate::SshCheckProof) -> ();
+            ssh_check_proofs(source: $crate::types::NodeId) -> Vec<$crate::SshCheckProof>;
+            delete_ssh_check_proofs_before(at: ::std::time::SystemTime) -> u64;
+            create_web_session(session: $crate::NewWebSession) -> $crate::WebSession;
+            web_session_by_token_hash(token_hash: &[u8; 32]) -> Option<$crate::WebSession>;
+            list_web_sessions() -> Vec<$crate::WebSession>;
+            touch_web_session(id: $crate::WebSessionId, at: ::std::time::SystemTime) -> bool;
+            delete_web_session(id: $crate::WebSessionId) -> bool;
+            delete_web_sessions_expiring_by(at: ::std::time::SystemTime) -> u64;
+            policy() -> Option<String>;
+            set_policy(text: Option<&str>) -> ();
+            policy_version() -> u64;
+            tailnet_settings() -> $crate::types::TailnetSettings;
+            set_tailnet_settings(settings: &$crate::types::TailnetSettings) -> ();
+            generation() -> u64;
+            bump_generation() -> u64;
+        }
+    };
+}
+
 /// Persistent tailnet state. Implementations: in-memory (tests) and SQLite.
 /// The core is the only caller; front ends go through the core.
 ///
@@ -448,10 +536,12 @@ pub trait Store: StoreOps {
     ///
     /// Until then the changes are visible only through the transaction.
     /// Transactions run one at a time: `begin` waits for an open one to
-    /// end, and so may any other call on the store, so whoever holds a
-    /// transaction makes every call of that operation through it. Keep
-    /// one open only for store calls, never across a call to another
-    /// service.
+    /// end, and so does any write on the store. A read on the store never
+    /// waits for a transaction: it is answered from what was committed
+    /// last. So whoever holds a transaction makes every call of that
+    /// operation through it: a write made beside it would wait for it,
+    /// and a read would not see what it has done. Keep one open only for
+    /// store calls, never across a call to another service.
     async fn begin(&self) -> PluginResult<Box<dyn Transaction>>;
 }
 

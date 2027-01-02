@@ -5,7 +5,7 @@ use rustscale_plugin_api::testing::store as suite;
 use super::*;
 
 fn store() -> SqliteStore {
-    SqliteStore::in_memory().unwrap()
+    SqliteStore::temporary().unwrap()
 }
 
 rustscale_plugin_api::store_tests!(Arc::new(store()));

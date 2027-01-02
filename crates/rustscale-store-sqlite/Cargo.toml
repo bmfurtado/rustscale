@@ -13,12 +13,12 @@ rustscale-plugin-api.workspace = true
 rustscale-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
 rustscale-plugin-api = { workspace = true, features = ["testing"] }
-tempfile = "3"
 tokio.workspace = true
 
 [lints]

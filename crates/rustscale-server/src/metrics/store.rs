@@ -1,19 +1,12 @@
 //! Times every call the core makes on the store.
 
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
-use rustscale_plugin_api::{
-    LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, PluginResult, SshCheckProof,
-    Store, StoreOps, Transaction, WebSession, WebSessionId, async_trait,
-};
-use rustscale_types::{
-    ApiToken, AuthKey, AuthKeyId, MachineKey, Node, NodeId, NodeKey, OAuthClient, OAuthClientId,
-    PersonalToken, ProviderIdentity, Role, TailnetSettings, User, UserId, UserProfile,
-};
+use rustscale_plugin_api::{PluginResult, Store, StoreOps, Transaction, async_trait};
 
 /// Upper bounds, in seconds, of the duration buckets: from a lookup in
 /// memory to an operation about to be abandoned for taking too long.
@@ -106,9 +99,8 @@ impl Inner for Box<dyn Transaction> {
     }
 }
 
-/// Implements [`StoreOps`] for [`Timed`]: each listed method is passed on
-/// to what is wrapped and timed under its own name. A method added to
-/// the trait is added here with its signature.
+/// Implements [`StoreOps`] for [`Timed`]: each method is passed on to
+/// what is wrapped and timed under its own name.
 macro_rules! timed_store {
     ($( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
         #[async_trait]
@@ -127,63 +119,7 @@ macro_rules! timed_store {
     };
 }
 
-timed_store! {
-    create_user(name: &str) -> User;
-    get_user(id: UserId) -> Option<User>;
-    user_by_provider_identity(identity: &ProviderIdentity) -> Option<User>;
-    upsert_provider_user(profile: UserProfile) -> User;
-    list_users() -> Vec<User>;
-    set_user_role(id: UserId, role: Role) -> ();
-    set_user_profile(id: UserId, profile: LocalProfile) -> User;
-    rename_user(id: UserId, name: &str) -> User;
-    delete_user(id: UserId) -> bool;
-    create_node(node: NewNode) -> Node;
-    update_node(node: Node) -> ();
-    get_node(id: NodeId) -> Option<Node>;
-    nodes_by_machine_key(key: &MachineKey) -> Vec<Node>;
-    node_by_node_key(key: &NodeKey) -> Option<Node>;
-    list_nodes() -> Vec<Node>;
-    delete_node(id: NodeId) -> bool;
-    mark_seen(nodes: &[NodeId], users: &[UserId], at: SystemTime) -> ();
-    create_auth_key(key: NewAuthKey) -> AuthKey;
-    auth_key_by_prefix(prefix: &str) -> Option<AuthKey>;
-    get_auth_key(id: AuthKeyId) -> Option<AuthKey>;
-    list_auth_keys() -> Vec<AuthKey>;
-    mark_auth_key_used(id: AuthKeyId, at: SystemTime) -> bool;
-    set_auth_key_expiry(id: AuthKeyId, expires_at: SystemTime) -> bool;
-    delete_auth_key(id: AuthKeyId) -> bool;
-    revoke_auth_key(id: AuthKeyId, at: SystemTime) -> bool;
-    delete_auth_keys_dead_by(at: SystemTime) -> u64;
-    create_oauth_client(client: NewOAuthClient) -> OAuthClient;
-    get_oauth_client(id: OAuthClientId) -> Option<OAuthClient>;
-    oauth_client_by_client_id(client_id: &str) -> Option<OAuthClient>;
-    list_oauth_clients() -> Vec<OAuthClient>;
-    delete_oauth_client(id: OAuthClientId) -> bool;
-    create_api_token(token: ApiToken) -> ();
-    api_token_by_prefix(prefix: &str) -> Option<ApiToken>;
-    delete_api_tokens_expired_by(at: SystemTime) -> u64;
-    create_personal_token(token: PersonalToken) -> ();
-    personal_token_by_prefix(prefix: &str) -> Option<PersonalToken>;
-    list_personal_tokens() -> Vec<PersonalToken>;
-    delete_personal_token(prefix: &str) -> bool;
-    delete_personal_tokens_expired_by(at: SystemTime) -> u64;
-    put_ssh_check_proof(proof: SshCheckProof) -> ();
-    ssh_check_proofs(source: NodeId) -> Vec<SshCheckProof>;
-    delete_ssh_check_proofs_before(at: SystemTime) -> u64;
-    create_web_session(session: NewWebSession) -> WebSession;
-    web_session_by_token_hash(token_hash: &[u8; 32]) -> Option<WebSession>;
-    list_web_sessions() -> Vec<WebSession>;
-    touch_web_session(id: WebSessionId, at: SystemTime) -> bool;
-    delete_web_session(id: WebSessionId) -> bool;
-    delete_web_sessions_expiring_by(at: SystemTime) -> u64;
-    policy() -> Option<String>;
-    set_policy(text: Option<&str>) -> ();
-    policy_version() -> u64;
-    tailnet_settings() -> TailnetSettings;
-    set_tailnet_settings(settings: &TailnetSettings) -> ();
-    generation() -> u64;
-    bump_generation() -> u64;
-}
+rustscale_plugin_api::store_ops!(timed_store);
 
 #[async_trait]
 impl Store for Timed<Arc<dyn Store>> {
