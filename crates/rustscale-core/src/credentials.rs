@@ -16,9 +16,10 @@ use rustscale_plugin_api::{
 };
 use rustscale_secrets::{matches, parts};
 use rustscale_types::{
-    Actor, ApiToken, AuthKey, AuthKeyId, OAuthClient, OAuthClientId, PersonalToken, Role, User,
+    Action, Actor, ApiToken, AuthKey, AuthKeyId, OAuthClient, OAuthClientId, PersonalToken, User,
 };
 
+use crate::audit::{Target, audit};
 use crate::nodes::check_tag_names;
 use crate::zones::check_placing;
 use crate::{CoreError, CoreResult, Ctx, Tailnet, within};
@@ -51,23 +52,20 @@ pub enum TokenHolder {
     User(User),
 }
 
-/// Fails unless `by` may do now what takes a role that `suffices`. The
-/// front end asked when the request came in; this asks in the
-/// transaction, so that nobody uses a role that was just taken away.
+/// Fails unless `by` may do `action` now. The front end asked when the
+/// request came in; this asks in the transaction, so that nobody uses a
+/// role that was just taken away, and no front end can leave the
+/// question out.
 ///
 /// An OAuth client is held to its scopes by the front end, which knows
 /// them; here it only has to exist still.
-pub(crate) async fn still_may(
-    store: &dyn StoreOps,
-    by: Actor,
-    suffices: fn(Role) -> bool,
-) -> CoreResult<()> {
+pub(crate) async fn still_may(store: &dyn StoreOps, by: Actor, action: Action) -> CoreResult<()> {
     let may = match by {
         Actor::Admin => true,
         Actor::User(id) => store
             .get_user(id)
             .await?
-            .is_some_and(|user| suffices(user.role)),
+            .is_some_and(|user| user.role.may(action)),
         Actor::OAuthClient(id) => store.get_oauth_client(id).await?.is_some(),
     };
     may.then_some(()).ok_or(CoreError::NotAllowed)
@@ -156,7 +154,7 @@ impl Tailnet {
         let ctx = self.ctx();
         let (tx, key) = within(&ctx, async {
             let tx = self.store().begin().await?;
-            still_may(&*tx, by, Role::creates_auth_keys).await?;
+            still_may(&*tx, by, Action::WriteKeys).await?;
             self.follow_stored_policy(&ctx, &*tx).await?;
             if let Some(held) = held {
                 self.tags_held(&ctx, &*tx, held, &key.tags).await?;
@@ -173,9 +171,10 @@ impl Tailnet {
         })
         .await?;
         self.save_unseen(tx, async move {
-            tracing::info!(
-                key = key.id.0,
-                ?by,
+            audit!(
+                by,
+                "auth-key.create",
+                Target::AuthKey(key.id),
                 created_by = ?key.created_by,
                 user = ?key.user,
                 tags = ?key.tags,
@@ -194,7 +193,7 @@ impl Tailnet {
         let ctx = self.ctx();
         let expired = within(&ctx, async {
             let tx = self.store().begin().await?;
-            still_may(&*tx, by, Role::creates_auth_keys).await?;
+            still_may(&*tx, by, Action::WriteKeys).await?;
             let Some(key) = tx.get_auth_key(id).await? else {
                 return Ok(None);
             };
@@ -210,7 +209,12 @@ impl Tailnet {
         };
         if let Some(tx) = expired {
             self.save_unseen(tx, async move {
-                tracing::info!(key = id.0, ?by, "pre-auth key expired");
+                audit!(
+                    by,
+                    "auth-key.expire",
+                    Target::AuthKey(id),
+                    "pre-auth key expired"
+                );
             })
             .await?;
         }
@@ -224,7 +228,7 @@ impl Tailnet {
         let ctx = self.ctx();
         let revoked = within(&ctx, async {
             let tx = self.store().begin().await?;
-            still_may(&*tx, by, Role::creates_auth_keys).await?;
+            still_may(&*tx, by, Action::WriteKeys).await?;
             Ok(tx.revoke_auth_key(id, ctx.now()).await?.then_some(tx))
         })
         .await?;
@@ -232,7 +236,12 @@ impl Tailnet {
             return Ok(false);
         };
         self.save_unseen(tx, async move {
-            tracing::info!(key = id.0, ?by, "pre-auth key revoked");
+            audit!(
+                by,
+                "auth-key.revoke",
+                Target::AuthKey(id),
+                "pre-auth key revoked"
+            );
             true
         })
         .await
@@ -243,7 +252,7 @@ impl Tailnet {
     pub async fn delete_auth_key(&self, by: Actor, id: AuthKeyId) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
-            still_may(&*tx, by, Role::creates_auth_keys).await?;
+            still_may(&*tx, by, Action::WriteKeys).await?;
             Ok(tx.delete_auth_key(id).await?.then_some(tx))
         })
         .await?;
@@ -251,7 +260,12 @@ impl Tailnet {
             return Ok(false);
         };
         self.save_unseen(tx, async move {
-            tracing::info!(key = id.0, ?by, "pre-auth key deleted");
+            audit!(
+                by,
+                "auth-key.delete",
+                Target::AuthKey(id),
+                "pre-auth key deleted"
+            );
             true
         })
         .await
@@ -259,16 +273,24 @@ impl Tailnet {
 
     /// Create an OAuth client of the API. What its scopes mean, and so
     /// whether it could do anything, is for the API to say.
-    pub async fn create_oauth_client(&self, client: NewOAuthClient) -> CoreResult<OAuthClient> {
+    pub async fn create_oauth_client(
+        &self,
+        by: Actor,
+        client: NewOAuthClient,
+    ) -> CoreResult<OAuthClient> {
         check_tag_names(&client.tags)?;
         let (tx, client) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteKeys).await?;
             let client = tx.create_oauth_client(client).await?;
             Ok((tx, client))
         })
         .await?;
         self.save_unseen(tx, async move {
-            tracing::info!(
+            audit!(
+                by,
+                "oauth-client.create",
+                Target::OAuthClient(client.id),
                 client = %client.client_id,
                 scopes = ?client.scopes,
                 tags = ?client.tags,
@@ -282,9 +304,10 @@ impl Tailnet {
     /// Remove an OAuth client of the API, with its access tokens and
     /// the pre-auth keys it created. The nodes those keys registered
     /// stay. Returns whether the client existed.
-    pub async fn delete_oauth_client(&self, id: OAuthClientId) -> CoreResult<bool> {
+    pub async fn delete_oauth_client(&self, by: Actor, id: OAuthClientId) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteKeys).await?;
             Ok(tx.delete_oauth_client(id).await?.then_some(tx))
         })
         .await?;
@@ -292,8 +315,10 @@ impl Tailnet {
             return Ok(false);
         };
         self.save_unseen(tx, async move {
-            tracing::info!(
-                client = id.0,
+            audit!(
+                by,
+                "oauth-client.delete",
+                Target::OAuthClient(id),
                 "OAuth client deleted with its tokens and keys"
             );
             true
@@ -331,7 +356,7 @@ impl Tailnet {
         let (prefix, id) = (token.prefix.clone(), token.user);
         let tx = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
-            still_may(&*tx, by, Role::has_personal_tokens).await?;
+            still_may(&*tx, by, Action::WriteTokens).await?;
             let user = tx.get_user(id).await?;
             let role = user
                 .ok_or_else(|| PluginError::NotFound(format!("user {}", id.0)))?
@@ -351,7 +376,13 @@ impl Tailnet {
         })
         .await?;
         self.save_unseen(tx, async move {
-            tracing::info!(token = %prefix, user = id.0, ?by, "personal access token created");
+            audit!(
+                by,
+                "api-token.create",
+                Target::Token(&prefix),
+                user = id.0,
+                "personal access token created"
+            );
         })
         .await
     }
@@ -361,7 +392,7 @@ impl Tailnet {
     pub async fn delete_personal_token(&self, by: Actor, prefix: &str) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
-            still_may(&*tx, by, Role::has_personal_tokens).await?;
+            still_may(&*tx, by, Action::WriteTokens).await?;
             Ok(tx.delete_personal_token(prefix).await?.then_some(tx))
         })
         .await?;
@@ -370,7 +401,12 @@ impl Tailnet {
         };
         let prefix = prefix.to_owned();
         self.save_unseen(tx, async move {
-            tracing::info!(token = %prefix, ?by, "personal access token revoked");
+            audit!(
+                by,
+                "api-token.delete",
+                Target::Token(&prefix),
+                "personal access token revoked"
+            );
             true
         })
         .await

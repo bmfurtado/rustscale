@@ -167,7 +167,7 @@ async fn a_connected_peer_that_expires_is_sent_whole() {
 
     let past = SystemTime::now() - Duration::from_secs(1);
     tailnet
-        .set_node_expiry(NodeId(2), Some(past))
+        .set_node_expiry(Actor::Admin, NodeId(2), Some(past))
         .await
         .unwrap();
     let expired = stream.raw().await.unwrap();

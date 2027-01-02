@@ -110,7 +110,10 @@ async fn dns_settings_the_file_leaves_open_are_changed_and_kept() {
         search_domains: Some(vec!["corp.example.com".into()]),
         ..DnsChoices::default()
     };
-    let (now, changed) = net.change_dns(|_| chosen.clone()).await.unwrap();
+    let (now, changed) = net
+        .change_dns(Actor::Admin, |_| chosen.clone())
+        .await
+        .unwrap();
     assert!(changed);
     assert_eq!(now, net.dns_settings().await.unwrap());
     assert!(rx.has_changed().unwrap());
@@ -131,7 +134,7 @@ async fn dns_settings_the_file_leaves_open_are_changed_and_kept() {
             ..DnsChoices::default()
         },
     ] {
-        let (after, changed) = net.change_dns(|_| same).await.unwrap();
+        let (after, changed) = net.change_dns(Actor::Admin, |_| same).await.unwrap();
         assert!(!changed);
         assert_eq!(after, now);
         assert!(!rx.has_changed().unwrap());
@@ -154,13 +157,18 @@ async fn dns_settings_the_file_leaves_open_are_changed_and_kept() {
         search_domains: Some(Vec::new()),
         ..DnsChoices::default()
     };
-    let refused = net.change_dns(|_| ask("9.9.9.9")).await.unwrap_err();
+    let refused = net
+        .change_dns(Actor::Admin, |_| ask("9.9.9.9"))
+        .await
+        .unwrap_err();
     assert!(
         matches!(refused, CoreError::FixedInConfig("dns.nameservers.global")),
         "{refused}"
     );
     assert_eq!(sent(&net).await, map);
-    net.change_dns(|_| ask("1.1.1.1")).await.unwrap();
+    net.change_dns(Actor::Admin, |_| ask("1.1.1.1"))
+        .await
+        .unwrap();
     assert_eq!(sent(&net).await.search_domains, ["ts.example.com"]);
 
     // Out of the file again, it is what was chosen last.
@@ -187,13 +195,21 @@ async fn the_base_domain_has_no_nameservers_while_clients_answer_for_it() {
     let store = Arc::new(MemoryStore::new());
     let user = store.create_user("alice").await.unwrap().id;
     let net = restarted(&store, user, DnsChoices::default());
-    let refused = net.change_dns(|_| own.clone()).await.unwrap_err();
+    let refused = net
+        .change_dns(Actor::Admin, |_| own.clone())
+        .await
+        .unwrap_err();
     assert!(matches!(refused, CoreError::UnusableDns(_)), "{refused}");
     // Without MagicDNS it may, and MagicDNS cannot be turned on then.
-    net.change_dns(|_| magic(false)).await.unwrap();
-    net.change_dns(|_| own).await.unwrap();
+    net.change_dns(Actor::Admin, |_| magic(false))
+        .await
+        .unwrap();
+    net.change_dns(Actor::Admin, |_| own).await.unwrap();
     assert_eq!(net.dns_settings().await.unwrap().split.len(), 1);
-    let refused = net.change_dns(|_| magic(true)).await.unwrap_err();
+    let refused = net
+        .change_dns(Actor::Admin, |_| magic(true))
+        .await
+        .unwrap_err();
     assert!(matches!(refused, CoreError::UnusableDns(_)), "{refused}");
 
     // The file can turn it on. The domain is passed over, and does not
@@ -201,7 +217,7 @@ async fn the_base_domain_has_no_nameservers_while_clients_answer_for_it() {
     let net = restarted(&store, user, magic(true));
     assert!(net.dns_settings().await.unwrap().split.is_empty());
     let (now, _) = net
-        .change_dns(|_| DnsChoices {
+        .change_dns(Actor::Admin, |_| DnsChoices {
             search_domains: Some(vec!["corp.example.com".into()]),
             ..DnsChoices::default()
         })

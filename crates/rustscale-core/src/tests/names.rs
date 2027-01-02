@@ -39,9 +39,9 @@ async fn nodes_sharing_a_hostname_get_distinct_names() {
     assert_eq!(log_in_again(2, "laptop").await.given_name, "laptop-1");
 
     // A deleted node's name goes to the next node that asks for it.
-    assert!(net.delete_node(second.id).await.unwrap());
+    assert!(net.delete_node(Actor::Admin, second.id).await.unwrap());
     assert_eq!(register(5, "laptop").await.given_name, "laptop-1");
-    assert!(net.delete_node(first.id).await.unwrap());
+    assert!(net.delete_node(Actor::Admin, first.id).await.unwrap());
     assert_eq!(register(6, "laptop").await.given_name, "laptop");
 
     // Logging in under another hostname renames the node.
@@ -175,7 +175,7 @@ async fn a_node_is_not_given_the_name_of_an_extra_record() {
 
     // An administrator cannot give a node the record's name either.
     let refused = net
-        .rename_node(first.id, Some("grafana"))
+        .rename_node(Actor::Admin, first.id, Some("grafana"))
         .await
         .unwrap_err();
     assert!(
@@ -199,7 +199,11 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         woken.mark_unchanged();
         let before = store.generation().await.unwrap();
 
-        let renamed = net.rename_node(a.id, Some("db")).await.unwrap().unwrap();
+        let renamed = net
+            .rename_node(Actor::Admin, a.id, Some("db"))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (renamed.given_name.as_str(), renamed.hostname.as_str()),
             ("db", "laptop")
@@ -224,27 +228,34 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         let before = store.generation().await.unwrap();
         woken.mark_unchanged();
         assert!(matches!(
-            net.rename_node(a.id, Some("phone")).await,
+            net.rename_node(Actor::Admin, a.id, Some("phone")).await,
             Err(CoreError::Plugin(PluginError::Conflict(_)))
         ));
         for bad in ["", "Db", "my db", "db.example", "-db", &"d".repeat(64)] {
             assert!(
                 matches!(
-                    net.rename_node(a.id, Some(bad)).await,
+                    net.rename_node(Actor::Admin, a.id, Some(bad)).await,
                     Err(CoreError::Plugin(PluginError::Invalid(_)))
                 ),
                 "{bad:?}"
             );
         }
         assert_eq!(
-            net.rename_node(NodeId(99), Some("ghost")).await.unwrap(),
+            net.rename_node(Actor::Admin, NodeId(99), Some("ghost"))
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
-            net.rename_node(a.id, Some("db")).await.unwrap(),
+            net.rename_node(Actor::Admin, a.id, Some("db"))
+                .await
+                .unwrap(),
             Some(renamed)
         );
-        assert_eq!(net.rename_node(b.id, None).await.unwrap(), Some(b.clone()));
+        assert_eq!(
+            net.rename_node(Actor::Admin, b.id, None).await.unwrap(),
+            Some(b.clone())
+        );
         assert_eq!(store.generation().await.unwrap(), before);
         assert!(!woken.has_changed().unwrap());
 
@@ -274,8 +285,13 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         // to hand back: it stays, also once `db` is free.
         // A chosen name that looks like one made from the hostname is
         // kept all the same.
-        net.rename_node(a.id, Some("tablet-2")).await.unwrap();
-        assert_eq!(net.rename_node(d.id, None).await.unwrap(), Some(d));
+        net.rename_node(Actor::Admin, a.id, Some("tablet-2"))
+            .await
+            .unwrap();
+        assert_eq!(
+            net.rename_node(Actor::Admin, d.id, None).await.unwrap(),
+            Some(d)
+        );
         let hostinfo = serde_json::json!({"Hostname": "slate"});
         net.update_endpoints(a.id, None, Vec::new(), Some(hostinfo), 0)
             .await
@@ -289,7 +305,11 @@ async fn a_name_an_administrator_gives_a_node_is_kept() {
         // Handed back to the device, the name is made from the hostname
         // and follows it again.
         let before = store.generation().await.unwrap();
-        let auto = net.rename_node(a.id, None).await.unwrap().unwrap();
+        let auto = net
+            .rename_node(Actor::Admin, a.id, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (auto.given_name.as_str(), auto.name_chosen),
             ("slate", false)
@@ -315,9 +335,13 @@ async fn a_node_name_must_leave_room_for_the_base_domain() {
         })
         .build();
     let a = authorized(net.register(named(1, "laptop")).await.unwrap());
-    assert!(net.rename_node(a.id, Some(&"a".repeat(40))).await.is_ok());
+    assert!(
+        net.rename_node(Actor::Admin, a.id, Some(&"a".repeat(40)))
+            .await
+            .is_ok()
+    );
     let err = net
-        .rename_node(a.id, Some(&"a".repeat(41)))
+        .rename_node(Actor::Admin, a.id, Some(&"a".repeat(41)))
         .await
         .unwrap_err();
     assert!(

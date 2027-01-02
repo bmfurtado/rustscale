@@ -12,8 +12,10 @@ use std::time::SystemTime;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{Ctx, PluginError, RouterRoutes, StoreOps, TailnetView};
-use rustscale_types::{Node, NodeId, User, is_exit_route};
+use rustscale_types::{Action, Actor, Node, NodeId, User, is_exit_route};
 
+use crate::audit::{Target, audit};
+use crate::credentials::still_may;
 use crate::{CoreResult, Tailnet, commit_change, key_expired, within};
 
 /// A list of routes to approve as it is stored: in network form, sorted,
@@ -195,10 +197,16 @@ impl Tailnet {
     /// of routes it stops advertising are kept. Approving either exit
     /// route approves both, because clients only treat a node as an exit
     /// node when it has both.
-    pub async fn set_approved_routes(&self, node: NodeId, routes: &[IpNet]) -> CoreResult<Node> {
+    pub async fn set_approved_routes(
+        &self,
+        by: Actor,
+        node: NodeId,
+        routes: &[IpNet],
+    ) -> CoreResult<Node> {
         let approved = normalize(routes);
         let (changed, stored) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteRoutes).await?;
             let Some(mut current) = tx.get_node(node).await? else {
                 return Err(PluginError::NotFound(format!("node {}", node.0)).into());
             };
@@ -218,7 +226,7 @@ impl Tailnet {
         let mut shown = stored.clone();
         self.as_served(&mut shown);
         self.save(tx, async move {
-            tracing::info!(node = node.0, routes = ?stored.approved_routes, "approved routes set");
+            audit!(by, "node.routes.set", Target::Node(node), routes = ?stored.approved_routes, "approved routes set");
             shown
         })
         .await

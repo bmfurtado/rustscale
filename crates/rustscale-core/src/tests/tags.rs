@@ -7,7 +7,7 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let alice = store.list_users().await.unwrap()[0].id;
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
     let stored = async || net.plugins().store.list_nodes().await.unwrap();
 
     // The login page is told which tags the device asks for.
@@ -50,7 +50,7 @@ async fn a_client_gets_the_tags_it_asks_for_when_its_user_owns_them() {
 async fn a_first_login_gives_tags_to_the_user_it_creates() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
     let users_before = store.list_users().await.unwrap().len();
 
     // The provider's login runs out in an hour, and bob has never
@@ -100,7 +100,7 @@ async fn a_login_asking_for_tags_leaves_other_users_nodes_alone() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let alice = store.list_users().await.unwrap()[0].id;
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
     let bob = store.create_user("bob").await.unwrap().id;
     let approve = async |request: RegisterInput, user| {
         let id = pending(net.register(request).await.unwrap());
@@ -187,7 +187,7 @@ async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() 
     let words = "requested tags [tag:server] are invalid or not permitted";
     assert!(refused.to_string().contains(words), "{refused}");
 
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
     let generation = store.generation().await.unwrap();
 
     let request = asking_for(&["tag:notyours"], 1, 1, None);
@@ -215,7 +215,7 @@ async fn tags_a_user_does_not_own_refuse_the_registration_and_tell_the_client() 
 
     // Beside a key of that user the same tag is refused in the same
     // words.
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
     let outcome = net
         .register(asking_for(&["tag:notyours"], 1, 1, Some("good")))
         .await
@@ -278,7 +278,7 @@ async fn tags_changed_after_they_were_shown_cannot_be_confirmed() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let alice = store.list_users().await.unwrap()[0].id;
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
 
     // Alice is shown a device that asks for no tags. Before she
     // confirms, the same machine asks for one she happens to own.
@@ -332,7 +332,7 @@ async fn a_request_for_more_tags_than_are_kept_is_refused_not_granted_in_part() 
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let alice = store.list_users().await.unwrap()[0].id;
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
     // Every tag is alice's to give under this policy, and still the
     // device is refused: 33 were asked for and 32 kept.
     let many: Vec<String> = (0..33).map(|n| format!("tag:{n:02}")).collect();
@@ -453,7 +453,7 @@ async fn tags_a_key_may_give_replace_the_keys_own_when_asked_for() {
         refusal(outcome),
         "requested tags [tag:owned] are invalid or not permitted"
     );
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
 
     // A tag the key's tags own replaces them: the node gets what it
     // asked for and not the key's tag.
@@ -578,7 +578,7 @@ async fn registration_is_denied_when_the_policy_refuses_the_credentials_tags() {
 
     // The policy changes after the credential was issued: the same
     // credential no longer registers a node, and nothing is stored.
-    net.set_policy("closed").await.unwrap();
+    net.set_policy(Actor::Admin, "closed").await.unwrap();
     assert_eq!(
         net.register(input(2, 2, Some("tagged"))).await.unwrap(),
         RegisterOutcome::Denied {
@@ -621,7 +621,7 @@ async fn an_administrator_sets_the_tags_the_policy_defines() {
     let before = store.generation().await.unwrap();
 
     let tagged = net
-        .set_node_tags(a.id, tags(&["tag:web", "tag:prod"]))
+        .set_node_tags(Actor::Admin, a.id, tags(&["tag:web", "tag:prod"]))
         .await
         .unwrap()
         .unwrap();
@@ -641,7 +641,7 @@ async fn an_administrator_sets_the_tags_the_policy_defines() {
 
     // The new set replaces the old one.
     let retagged = net
-        .set_node_tags(a.id, tags(&["tag:db"]))
+        .set_node_tags(Actor::Admin, a.id, tags(&["tag:db"]))
         .await
         .unwrap()
         .unwrap();
@@ -650,20 +650,23 @@ async fn an_administrator_sets_the_tags_the_policy_defines() {
     // Refusals and the same tags again change nothing.
     let before = store.generation().await.unwrap();
     woken.mark_unchanged();
-    let invalid = async |wanted: &[&str]| match net.set_node_tags(a.id, tags(wanted)).await {
-        Err(CoreError::Plugin(PluginError::Invalid(why))) => why,
-        other => panic!("{wanted:?} should be refused, got {other:?}"),
-    };
+    let invalid =
+        async |wanted: &[&str]| match net.set_node_tags(Actor::Admin, a.id, tags(wanted)).await {
+            Err(CoreError::Plugin(PluginError::Invalid(why))) => why,
+            other => panic!("{wanted:?} should be refused, got {other:?}"),
+        };
     assert!(invalid(&[]).await.contains("at least one tag"));
     assert!(invalid(&["web"]).await.contains("tag:name"));
     assert!(invalid(&["tag:web", "tag:"]).await.contains("tag:name"));
     assert_eq!(
-        net.set_node_tags(NodeId(99), tags(&["tag:db"]))
+        net.set_node_tags(Actor::Admin, NodeId(99), tags(&["tag:db"]))
             .await
             .unwrap(),
         None
     );
-    net.set_node_tags(a.id, tags(&["tag:db"])).await.unwrap();
+    net.set_node_tags(Actor::Admin, a.id, tags(&["tag:db"]))
+        .await
+        .unwrap();
     assert_eq!(store.generation().await.unwrap(), before);
     assert!(!woken.has_changed().unwrap());
 
@@ -681,7 +684,9 @@ async fn tags_an_administrator_set_last_until_the_next_login() {
     let (net, user) = tailnet_with_user(Grant::user).await;
     let web: BTreeSet<String> = ["tag:web".to_owned()].into();
     let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    net.set_node_tags(a.id, web.clone()).await.unwrap();
+    net.set_node_tags(Actor::Admin, a.id, web.clone())
+        .await
+        .unwrap();
 
     // The device coming back under the key it has is no login: it is
     // the tagged node it was, whether or not it sends its auth key.
@@ -708,7 +713,11 @@ async fn tagging_a_node_leaves_its_key_expiry_alone() {
     let expiry = node.key_expiry;
     assert!(expiry.unwrap() > SystemTime::now());
     let web: BTreeSet<String> = ["tag:web".to_owned()].into();
-    let tagged = net.set_node_tags(node.id, web).await.unwrap().unwrap();
+    let tagged = net
+        .set_node_tags(Actor::Admin, node.id, web)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(tagged.key_expiry, expiry);
 
     // The login it still has is ended by logging out, as before it was
@@ -738,7 +747,7 @@ async fn tagging_a_node_approves_its_routes_anew() {
         advertise(&net, node.id, &["10.1.0.0/16", "192.168.0.0/24"]).await;
         // The policy approves nothing for an untagged node; an
         // administrator approves one route by hand.
-        net.set_approved_routes(node.id, &nets(&["192.168.0.0/24"]))
+        net.set_approved_routes(Actor::Admin, node.id, &nets(&["192.168.0.0/24"]))
             .await
             .unwrap();
         let tags = |name: &str| -> BTreeSet<String> { [name.to_owned()].into() };
@@ -747,7 +756,7 @@ async fn tagging_a_node_approves_its_routes_anew() {
         // no approval from before and gets those the policy gives its
         // tags.
         let tagged = net
-            .set_node_tags(node.id, tags("tag:router"))
+            .set_node_tags(Actor::Admin, node.id, tags("tag:router"))
             .await
             .unwrap();
         assert_eq!(tagged.unwrap().approved_routes, nets(&["10.1.0.0/16"]));
@@ -756,15 +765,22 @@ async fn tagging_a_node_approves_its_routes_anew() {
 
         // The same tags again change nothing, also not what was
         // approved by hand since.
-        net.set_approved_routes(node.id, &nets(&["10.1.0.0/16", "192.168.0.0/24"]))
-            .await
-            .unwrap();
+        net.set_approved_routes(
+            Actor::Admin,
+            node.id,
+            &nets(&["10.1.0.0/16", "192.168.0.0/24"]),
+        )
+        .await
+        .unwrap();
         let same = net
-            .set_node_tags(node.id, tags("tag:router"))
+            .set_node_tags(Actor::Admin, node.id, tags("tag:router"))
             .await
             .unwrap();
         assert_eq!(same.unwrap().approved_routes.len(), 2);
-        let other = net.set_node_tags(node.id, tags("tag:edge")).await.unwrap();
+        let other = net
+            .set_node_tags(Actor::Admin, node.id, tags("tag:edge"))
+            .await
+            .unwrap();
         assert_eq!(other.unwrap().approved_routes, nets(&["10.1.0.0/16"]));
     }
 }
@@ -782,9 +798,16 @@ async fn logging_out_ends_the_login_of_a_node_an_administrator_tagged() {
     // A user's node whose key never expires, tagged and tagged again:
     // it still holds its user's login, and logging out ends that.
     let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
-    net.set_node_expiry(node.id, None).await.unwrap();
-    net.set_node_tags(node.id, tags("tag:web")).await.unwrap();
-    let tagged = net.set_node_tags(node.id, tags("tag:db")).await.unwrap();
+    net.set_node_expiry(Actor::Admin, node.id, None)
+        .await
+        .unwrap();
+    net.set_node_tags(Actor::Admin, node.id, tags("tag:web"))
+        .await
+        .unwrap();
+    let tagged = net
+        .set_node_tags(Actor::Admin, node.id, tags("tag:db"))
+        .await
+        .unwrap();
     assert_eq!(tagged.unwrap().key_expiry, None);
     assert_eq!(
         net.register(logout(1)).await.unwrap(),
@@ -803,7 +826,9 @@ async fn logging_out_ends_the_login_of_a_node_an_administrator_tagged() {
     .await;
     let stored = async |id| net.store().get_node(id).await.unwrap().unwrap();
     let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
-    net.set_node_tags(node.id, tags("tag:db")).await.unwrap();
+    net.set_node_tags(Actor::Admin, node.id, tags("tag:db"))
+        .await
+        .unwrap();
     net.register(logout(2)).await.unwrap();
     assert_eq!(stored(node.id).await.key_expiry, None);
 }
@@ -814,8 +839,12 @@ async fn a_machine_is_not_given_a_second_tagged_node() {
     let alices = log_in(&net, 1, 1, "alice").await;
     let bobs = log_in(&net, 1, 2, "bob").await;
     let tags = |name: &str| -> BTreeSet<String> { [name.to_owned()].into() };
-    net.set_node_tags(alices.id, tags("tag:web")).await.unwrap();
-    let second = net.set_node_tags(bobs.id, tags("tag:web")).await;
+    net.set_node_tags(Actor::Admin, alices.id, tags("tag:web"))
+        .await
+        .unwrap();
+    let second = net
+        .set_node_tags(Actor::Admin, bobs.id, tags("tag:web"))
+        .await;
     assert!(
         matches!(second, Err(CoreError::Plugin(PluginError::Conflict(_)))),
         "{second:?}"
@@ -823,6 +852,9 @@ async fn a_machine_is_not_given_a_second_tagged_node() {
     let stored = net.store().get_node(bobs.id).await.unwrap().unwrap();
     assert_eq!(stored, bobs);
     // The tagged node's own tags can still be changed.
-    let changed = net.set_node_tags(alices.id, tags("tag:db")).await.unwrap();
+    let changed = net
+        .set_node_tags(Actor::Admin, alices.id, tags("tag:db"))
+        .await
+        .unwrap();
     assert_eq!(changed.unwrap().tags, tags("tag:db"));
 }

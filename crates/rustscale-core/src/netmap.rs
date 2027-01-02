@@ -252,16 +252,6 @@ pub(crate) async fn without_ipv4(tailnet: &Tailnet) -> CoreResult<BTreeSet<NodeI
         .collect())
 }
 
-/// Whether a user with `role` changes anything in the tailnet: its
-/// policy and network settings, or its users and devices. Billing admins
-/// and Auditors only read, and Members administer nothing.
-fn administers(role: Role) -> bool {
-    matches!(
-        role,
-        Role::Owner | Role::Admin | Role::NetworkAdmin | Role::ItAdmin
-    )
-}
-
 pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<NetMap>> {
     let ctx = tailnet.ctx();
     let snapshot = tailnet.snapshot().await?;
@@ -365,7 +355,7 @@ pub(crate) async fn build(tailnet: &Tailnet, id: NodeId) -> CoreResult<Option<Ne
     }
     // A tagged node has no person behind it to be an administrator.
     let role = user.as_ref().map(|user| user.role);
-    if node.tags.is_empty() && role.is_some_and(administers) {
+    if node.tags.is_empty() && role.is_some_and(Role::administers) {
         capabilities.insert(CAP_ADMIN.to_owned(), Vec::new());
     }
     capabilities.insert(

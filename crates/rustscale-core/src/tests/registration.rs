@@ -70,7 +70,7 @@ async fn a_tagged_node_needs_no_user() {
         // is refused below is refused for whose the node is.
         .policy(Arc::new(WordPolicy::default()))
         .build();
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
     let stored = async || net.plugins().store.list_nodes().await.unwrap();
 
     let outcome = net.register(input(1, 1, Some("tagged"))).await.unwrap();
@@ -163,9 +163,9 @@ async fn a_tagged_node_needs_no_user() {
     );
     let kept = net.plugins().store.get_node(tagged_only.id).await.unwrap();
     assert_eq!(kept.unwrap().user, None);
-    net.delete_node(his.id).await.unwrap();
-    net.delete_node(tagged_only.id).await.unwrap();
-    assert!(net.delete_user(bob).await.unwrap());
+    net.delete_node(Actor::Admin, his.id).await.unwrap();
+    net.delete_node(Actor::Admin, tagged_only.id).await.unwrap();
+    assert!(net.delete_user(Actor::Admin, bob).await.unwrap());
 
     // Neither a user nor tags: nobody would own the node.
     let refused = net.register(input(3, 5, Some("neither"))).await;
@@ -176,9 +176,9 @@ async fn a_tagged_node_needs_no_user() {
     assert_eq!(stored().await.len(), 3);
 
     // A node that belongs to nobody keeps no user from being removed.
-    net.delete_node(peer.id).await.unwrap();
-    net.delete_node(hers.id).await.unwrap();
-    assert!(net.delete_user(alice).await.unwrap());
+    net.delete_node(Actor::Admin, peer.id).await.unwrap();
+    net.delete_node(Actor::Admin, hers.id).await.unwrap();
+    assert!(net.delete_user(Actor::Admin, alice).await.unwrap());
     assert_eq!(stored().await.len(), 1);
 }
 
@@ -229,7 +229,7 @@ async fn a_known_machine_comes_back_whatever_auth_key_it_sends() {
     for store in both_stores() {
         let net = tailnet_with_single_use_key(store, None).await;
         let store = &net.plugins().store;
-        net.set_policy("open").await.unwrap();
+        net.set_policy(Actor::Admin, "open").await.unwrap();
         let alice = store.list_users().await.unwrap()[0].id;
         let id = pending(net.register(input(1, 1, None)).await.unwrap());
         let (node, _) = net
@@ -238,7 +238,9 @@ async fn a_known_machine_comes_back_whatever_auth_key_it_sends() {
             .unwrap();
         // What an administrator set stays.
         let expiry = SystemTime::now() + Duration::from_secs(3600);
-        net.set_node_expiry(node.id, Some(expiry)).await.unwrap();
+        net.set_node_expiry(Actor::Admin, node.id, Some(expiry))
+            .await
+            .unwrap();
         let node = store.get_node(node.id).await.unwrap().unwrap();
 
         // A key that is still good, for other tags, is neither applied
@@ -271,7 +273,9 @@ async fn a_known_machine_comes_back_whatever_auth_key_it_sends() {
         let outcome = net.register(input(2, 2, Some("k"))).await.unwrap();
         assert!(matches!(outcome, RegisterOutcome::Denied { .. }));
         let now = SystemTime::now();
-        net.set_node_expiry(node.id, Some(now)).await.unwrap();
+        net.set_node_expiry(Actor::Admin, node.id, Some(now))
+            .await
+            .unwrap();
         let outcome = net.register(input(1, 2, Some("k"))).await.unwrap();
         assert_eq!(outcome, spent);
         assert_eq!(store.list_nodes().await.unwrap().len(), 1);

@@ -14,7 +14,7 @@ use rustscale_core::{RegisterInput, RegisterOutcome, Tailnet};
 use rustscale_derp_server::testing::{Client, Frame};
 use rustscale_derp_server::{PeerGone, Relay, RelayKey, stun};
 use rustscale_noise::ControlKey;
-use rustscale_types::{MachineKey, Node, NodeKey};
+use rustscale_types::{Actor, MachineKey, Node, NodeKey};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -125,7 +125,7 @@ impl Server {
             Some(user) => user,
             None => self
                 .tailnet
-                .create_user("alice", Default::default())
+                .create_user(Actor::Admin, "alice", Default::default())
                 .await
                 .unwrap(),
         };
@@ -212,7 +212,13 @@ async fn only_current_nodes_of_the_tailnet_may_use_the_relay() {
     // And is renewed, and then the node is deleted.
     store.update_node(node.clone()).await.unwrap();
     assert!(server.connect(&stranger).await.is_ok());
-    assert!(server.tailnet.delete_node(node.id).await.unwrap());
+    assert!(
+        server
+            .tailnet
+            .delete_node(Actor::Admin, node.id)
+            .await
+            .unwrap()
+    );
     assert!(server.connect(&stranger).await.is_err());
 
     // A node cannot take another node's place: naming the member's key
@@ -242,7 +248,10 @@ async fn a_device_that_waits_for_approval_may_not_use_the_relay() {
     assert!(server.connect(&key).await.is_ok());
 
     let approval = async |approved| {
-        let changed = server.tailnet.set_node_approval(node.id, approved).await;
+        let changed = server
+            .tailnet
+            .set_node_approval(Actor::Admin, node.id, approved)
+            .await;
         assert_eq!(changed.unwrap().unwrap().approved, approved);
     };
     approval(false).await;

@@ -46,7 +46,9 @@ async fn a_change_is_taken_in_without_reading_the_tailnet_again() {
         assert_eq!(node_in(&net, b.id).await, b);
 
         // A node is renamed, one joins, and one is removed.
-        net.rename_node(b.id, Some("box")).await.unwrap();
+        net.rename_node(Actor::Admin, b.id, Some("box"))
+            .await
+            .unwrap();
         assert_eq!(node_in(&net, b.id).await.given_name, "box");
         let c = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
         let ids = |nodes: &[Node]| nodes.iter().map(|node| node.id).collect::<Vec<_>>();
@@ -54,27 +56,29 @@ async fn a_change_is_taken_in_without_reading_the_tailnet_again() {
             ids(&net.snapshot().await.unwrap().nodes),
             [a.id, b.id, c.id]
         );
-        assert!(net.delete_node(b.id).await.unwrap());
+        assert!(net.delete_node(Actor::Admin, b.id).await.unwrap());
         assert_eq!(ids(&net.snapshot().await.unwrap().nodes), [a.id, c.id]);
 
         // Users come, are renamed and go.
         let bob = net
-            .create_user("bob", LocalProfile::default())
+            .create_user(Actor::Admin, "bob", LocalProfile::default())
             .await
             .unwrap();
         let snapshot = net.snapshot().await.unwrap();
         assert_eq!(snapshot.users.len(), 2);
         assert_eq!(snapshot.login_names[&bob.id], "bob@local");
-        net.rename_user(bob.id, "robert").await.unwrap();
+        net.rename_user(Actor::Admin, bob.id, "robert")
+            .await
+            .unwrap();
         let snapshot = net.snapshot().await.unwrap();
         assert_eq!(snapshot.login_names[&bob.id], "robert@local");
-        assert!(net.delete_user(bob.id).await.unwrap());
+        assert!(net.delete_user(Actor::Admin, bob.id).await.unwrap());
         let snapshot = net.snapshot().await.unwrap();
         assert_eq!(snapshot.users.len(), 1);
         assert!(!snapshot.login_names.contains_key(&bob.id));
 
         // The settings change.
-        assert!(net.create_zone("lab").await.unwrap());
+        assert!(net.create_zone(Actor::Admin, "lab").await.unwrap());
         assert!(net.snapshot().await.unwrap().zones.contains("lab"));
 
         // None of it had the tailnet read again, each change moved the
@@ -94,18 +98,22 @@ async fn a_change_is_taken_in_without_reading_the_tailnet_again() {
 async fn a_node_moves_between_the_tailnet_and_those_that_wait() {
     let (setup, alice) = Setup::with_alice().await;
     let net = setup.key("good", Grant::user(alice)).build();
-    net.set_device_approval(true).await.unwrap();
+    net.set_device_approval(Actor::Admin, true).await.unwrap();
     let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let snapshot = net.snapshot().await.unwrap();
     assert!(snapshot.nodes.is_empty());
     assert_eq!(snapshot.waiting.len(), 1);
 
-    net.set_node_approval(a.id, true).await.unwrap();
+    net.set_node_approval(Actor::Admin, a.id, true)
+        .await
+        .unwrap();
     let snapshot = net.snapshot().await.unwrap();
     assert_eq!(snapshot.nodes.len(), 1);
     assert!(snapshot.waiting.is_empty());
 
-    net.set_node_approval(a.id, false).await.unwrap();
+    net.set_node_approval(Actor::Admin, a.id, false)
+        .await
+        .unwrap();
     let snapshot = net.snapshot().await.unwrap();
     assert!(snapshot.nodes.is_empty());
     assert_eq!(snapshot.waiting.len(), 1);
@@ -139,12 +147,16 @@ async fn a_change_the_core_did_not_see_has_the_tailnet_read_again() {
         // The same with a change the core sees before anyone asks for a
         // snapshot: the steps do not start where the last one stands.
         store.bump_generation().await.unwrap();
-        net.rename_node(b.id, Some("box")).await.unwrap();
+        net.rename_node(Actor::Admin, b.id, Some("box"))
+            .await
+            .unwrap();
         assert_eq!(node_in(&net, b.id).await.given_name, "box");
         assert_eq!(read_in_full(&net), 3);
 
         // From there on changes are followed again.
-        net.rename_node(b.id, Some("crate")).await.unwrap();
+        net.rename_node(Actor::Admin, b.id, Some("crate"))
+            .await
+            .unwrap();
         assert_eq!(node_in(&net, b.id).await.given_name, "crate");
         assert_eq!(read_in_full(&net), 3);
     }
@@ -197,17 +209,23 @@ async fn changes_nobody_asked_about_in_between_are_taken_in_order() {
     let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     net.snapshot().await.unwrap();
 
-    net.rename_node(a.id, Some("one")).await.unwrap();
+    net.rename_node(Actor::Admin, a.id, Some("one"))
+        .await
+        .unwrap();
     let dropped = net.plugins().store.begin().await.unwrap();
     let mut undone = a.clone();
     undone.given_name = "never".into();
     dropped.update_node(undone).await.unwrap();
     dropped.bump_generation().await.unwrap();
     drop(dropped);
-    net.rename_node(a.id, Some("two")).await.unwrap();
+    net.rename_node(Actor::Admin, a.id, Some("two"))
+        .await
+        .unwrap();
     let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
-    assert!(net.delete_node(b.id).await.unwrap());
-    net.rename_node(a.id, Some("three")).await.unwrap();
+    assert!(net.delete_node(Actor::Admin, b.id).await.unwrap());
+    net.rename_node(Actor::Admin, a.id, Some("three"))
+        .await
+        .unwrap();
 
     let snapshot = net.snapshot().await.unwrap();
     assert_eq!(snapshot.nodes.len(), 1);
@@ -237,7 +255,9 @@ async fn nodes_that_did_not_change_are_told_as_before() {
     // A snapshot the policy engine was never asked about passes on what
     // the one before it knew.
     net.snapshot().await.unwrap();
-    net.rename_node(b.id, Some("box")).await.unwrap();
+    net.rename_node(Actor::Admin, b.id, Some("box"))
+        .await
+        .unwrap();
     let after = told().await;
     assert!(Arc::ptr_eq(&before[0], &after[0]));
     assert!(!Arc::ptr_eq(&before[1], &after[1]));
@@ -245,7 +265,7 @@ async fn nodes_that_did_not_change_are_told_as_before() {
     assert_eq!(after[1].given_name, "box");
 
     // A node that went and one that came.
-    assert!(net.delete_node(a.id).await.unwrap());
+    assert!(net.delete_node(Actor::Admin, a.id).await.unwrap());
     let c = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
     let last = told().await;
     assert_eq!((last[0].id, last[1].id), (b.id, c.id));
@@ -460,7 +480,7 @@ async fn a_policy_change_reads_the_tailnet_once_for_all_routers() {
     );
 
     calls.lock().unwrap().clear();
-    net.set_policy("exits").await.unwrap();
+    net.set_policy(Actor::Admin, "exits").await.unwrap();
     let counted = calls.lock().unwrap().clone();
     assert_eq!(counted["update_node"], 5, "{counted:?}");
     assert_eq!(counted["list_nodes"], 1, "{counted:?}");

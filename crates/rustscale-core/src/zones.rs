@@ -5,8 +5,9 @@
 use std::collections::BTreeSet;
 
 use rustscale_plugin_api::{PluginError, StoreOps, TailnetView};
-use rustscale_types::{Actor, Node, NodeId, Role};
+use rustscale_types::{Action, Actor, Node, NodeId};
 
+use crate::audit::{Target, audit};
 use crate::credentials::still_may;
 use crate::dns::{self, DnsSettings};
 use crate::nodes::refuse_taken_name;
@@ -49,7 +50,7 @@ pub(crate) async fn check_placing(
     if !store.tailnet_settings().await?.zones.contains(zone) {
         return Err(PluginError::Invalid(format!("there is no DNS zone {zone:?}")).into());
     }
-    match still_may(store, by, Role::places_devices).await {
+    match still_may(store, by, Action::PlaceDevices).await {
         Err(CoreError::NotAllowed) => Err(PluginError::Invalid(format!(
             "the creator of the auth key may not place devices in the DNS zone {zone:?}"
         ))
@@ -74,11 +75,12 @@ impl Tailnet {
     /// or too long with the base domain, and with
     /// [`PluginError::Conflict`] if a device outside any zone has the
     /// name or the DNS settings give the zone's domain nameservers.
-    pub async fn create_zone(&self, name: &str) -> CoreResult<bool> {
+    pub async fn create_zone(&self, by: Actor, name: &str) -> CoreResult<bool> {
         let config = self.config();
         check_zone_name(name, &config.base_domain).map_err(PluginError::Invalid)?;
         let created = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDns).await?;
             let mut settings = tx.tailnet_settings().await?;
             if !settings.zones.insert(name.to_owned()) {
                 return Ok(None);
@@ -112,7 +114,7 @@ impl Tailnet {
         };
         let zone = name.to_owned();
         self.save(tx, async move {
-            tracing::info!(zone, "DNS zone created");
+            audit!(by, "zone.create", Target::Zone(&zone), "DNS zone created");
             true
         })
         .await
@@ -121,10 +123,11 @@ impl Tailnet {
     /// Remove the DNS zone `name`. Returns whether there was one. Fails
     /// with [`PluginError::Conflict`] while a device is in it, an auth key
     /// that still works places devices there, or the policy names it.
-    pub async fn delete_zone(&self, name: &str) -> CoreResult<bool> {
+    pub async fn delete_zone(&self, by: Actor, name: &str) -> CoreResult<bool> {
         let ctx = self.ctx();
         let deleted = within(&ctx, async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDns).await?;
             let mut settings = tx.tailnet_settings().await?;
             let before = settings.zones.clone();
             if !settings.zones.remove(name) {
@@ -186,7 +189,7 @@ impl Tailnet {
         };
         let zone = name.to_owned();
         self.save(tx, async move {
-            tracing::info!(zone, "DNS zone deleted");
+            audit!(by, "zone.delete", Target::Zone(&zone), "DNS zone deleted");
             true
         })
         .await
@@ -203,9 +206,15 @@ impl Tailnet {
     /// Fails with [`PluginError::NotFound`] if there is no such zone, and
     /// with [`PluginError::Conflict`] if the node's chosen name is taken
     /// there.
-    pub async fn set_node_zone(&self, id: NodeId, zone: Option<&str>) -> CoreResult<Option<Node>> {
+    pub async fn set_node_zone(
+        &self,
+        by: Actor,
+        id: NodeId,
+        zone: Option<&str>,
+    ) -> CoreResult<Option<Node>> {
         let moved = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::PlaceDevices).await?;
             let Some(mut node) = tx.get_node(id).await? else {
                 return Ok(None);
             };
@@ -238,7 +247,7 @@ impl Tailnet {
             return Ok(Some(node));
         };
         self.save(tx, async move {
-            tracing::info!(node = id.0, name = %node.short_name(), "node moved to another DNS zone");
+            audit!(by, "node.zone.set", Target::Node(id), name = %node.short_name(), zone = ?node.zone, "node moved to another DNS zone");
             Some(node)
         })
         .await

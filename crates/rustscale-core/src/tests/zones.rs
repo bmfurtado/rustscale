@@ -20,8 +20,8 @@ async fn tailnets() -> Vec<Tailnet> {
             .key("good", Grant::user(user))
             .config(config())
             .build();
-        assert!(net.create_zone("lisbon").await.unwrap());
-        assert!(net.create_zone("porto").await.unwrap());
+        assert!(net.create_zone(Actor::Admin, "lisbon").await.unwrap());
+        assert!(net.create_zone(Actor::Admin, "porto").await.unwrap());
         nets.push(net);
     }
     nets
@@ -32,7 +32,10 @@ async fn join(net: &Tailnet, machine: u8, hostname: &str) -> Node {
 }
 
 async fn place(net: &Tailnet, node: &Node, zone: Option<&str>) -> Node {
-    net.set_node_zone(node.id, zone).await.unwrap().unwrap()
+    net.set_node_zone(Actor::Admin, node.id, zone)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 fn conflict<T: std::fmt::Debug>(result: CoreResult<T>, part: &str) {
@@ -96,7 +99,9 @@ async fn a_chosen_name_moves_to_a_zone_or_the_move_is_refused() {
     for net in tailnets().await {
         let a = join(&net, 1, "one").await;
         let b = join(&net, 2, "two").await;
-        net.rename_node(a.id, Some("nas")).await.unwrap();
+        net.rename_node(Actor::Admin, a.id, Some("nas"))
+            .await
+            .unwrap();
         let moved = place(&net, &a, Some("lisbon")).await;
         assert_eq!(
             (moved.short_name().as_str(), moved.name_chosen),
@@ -104,16 +109,23 @@ async fn a_chosen_name_moves_to_a_zone_or_the_move_is_refused() {
         );
 
         // Free outside the zone, taken inside it.
-        net.rename_node(b.id, Some("nas")).await.unwrap();
+        net.rename_node(Actor::Admin, b.id, Some("nas"))
+            .await
+            .unwrap();
         conflict(
-            net.set_node_zone(b.id, Some("lisbon")).await,
+            net.set_node_zone(Actor::Admin, b.id, Some("lisbon")).await,
             "another node",
         );
         let b = place(&net, &b, Some("porto")).await;
         assert_eq!(b.short_name(), "nas.porto");
         let c = place(&net, &join(&net, 3, "three").await, Some("porto")).await;
-        conflict(net.rename_node(c.id, Some("nas")).await, "another node");
-        net.rename_node(c.id, Some("one")).await.unwrap();
+        conflict(
+            net.rename_node(Actor::Admin, c.id, Some("nas")).await,
+            "another node",
+        );
+        net.rename_node(Actor::Admin, c.id, Some("one"))
+            .await
+            .unwrap();
     }
 }
 
@@ -136,7 +148,7 @@ async fn a_node_in_a_zone_is_told_of_its_zone_first_and_answers_for_the_rest() {
         assert_eq!(net.netmap(laptop.id).await.unwrap().unwrap().dns, before);
 
         // Without MagicDNS nobody answers for the zone.
-        net.change_dns(|_| DnsChoices {
+        net.change_dns(Actor::Admin, |_| DnsChoices {
             magic_dns: Some(false),
             ..DnsChoices::default()
         })
@@ -151,11 +163,11 @@ async fn a_node_in_a_zone_is_told_of_its_zone_first_and_answers_for_the_rest() {
 #[tokio::test]
 async fn zones_are_created_and_deleted() {
     for net in tailnets().await {
-        assert!(!net.create_zone("porto").await.unwrap());
+        assert!(!net.create_zone(Actor::Admin, "porto").await.unwrap());
         for bad in ["", "Porto", "a.b", "-a", "a-", "a b", &"z".repeat(64)] {
             assert!(
                 matches!(
-                    net.create_zone(bad).await,
+                    net.create_zone(Actor::Admin, bad).await,
                     Err(CoreError::Plugin(PluginError::Invalid(_)))
                 ),
                 "{bad:?}"
@@ -164,24 +176,39 @@ async fn zones_are_created_and_deleted() {
         // No device directly under the base domain is called like a zone.
         let porto = join(&net, 1, "porto").await;
         assert_eq!(porto.given_name, "porto-1");
-        conflict(net.rename_node(porto.id, Some("porto")).await, "DNS zone");
+        conflict(
+            net.rename_node(Actor::Admin, porto.id, Some("porto")).await,
+            "DNS zone",
+        );
         let faro = join(&net, 2, "faro").await;
-        conflict(net.create_zone("faro").await, "rename it first");
+        conflict(
+            net.create_zone(Actor::Admin, "faro").await,
+            "rename it first",
+        );
         // Inside a zone it may be.
         let faro = place(&net, &faro, Some("porto")).await;
-        assert!(net.create_zone("faro").await.unwrap());
+        assert!(net.create_zone(Actor::Admin, "faro").await.unwrap());
         assert_eq!(faro.short_name(), "faro.porto");
 
-        conflict(net.delete_zone("porto").await, "move them out");
+        conflict(
+            net.delete_zone(Actor::Admin, "porto").await,
+            "move them out",
+        );
         assert!(matches!(
-            net.set_node_zone(faro.id, Some("braga")).await,
+            net.set_node_zone(Actor::Admin, faro.id, Some("braga"))
+                .await,
             Err(CoreError::Plugin(PluginError::NotFound(_)))
         ));
-        assert!(net.set_node_zone(NodeId(99), None).await.unwrap().is_none());
+        assert!(
+            net.set_node_zone(Actor::Admin, NodeId(99), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let out = place(&net, &faro, None).await;
         assert_eq!(out.short_name(), "faro-1", "faro is a zone now");
-        assert!(net.delete_zone("porto").await.unwrap());
-        assert!(!net.delete_zone("porto").await.unwrap());
+        assert!(net.delete_zone(Actor::Admin, "porto").await.unwrap());
+        assert!(!net.delete_zone(Actor::Admin, "porto").await.unwrap());
         let zones: Vec<_> = net.zones().await.unwrap().into_iter().collect();
         assert_eq!(zones, ["faro", "lisbon"]);
     }
@@ -196,8 +223,15 @@ async fn a_zone_and_the_base_domain_leave_room_for_names() {
             ..CoreConfig::default()
         })
         .build();
-    assert!(net.create_zone(&"z".repeat(57)).await.unwrap());
-    let err = net.create_zone(&"z".repeat(58)).await.unwrap_err();
+    assert!(
+        net.create_zone(Actor::Admin, &"z".repeat(57))
+            .await
+            .unwrap()
+    );
+    let err = net
+        .create_zone(Actor::Admin, &"z".repeat(58))
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("at most 189"), "{err}");
 }
 
@@ -214,9 +248,12 @@ async fn names_in_a_zone_keep_clear_of_its_dns_records() {
         assert_eq!(node.short_name(), "grafana-1.lisbon");
         let node = place(&net, &node, Some("porto")).await;
         assert_eq!(node.short_name(), "grafana.porto");
-        net.rename_node(node.id, Some("grafana")).await.unwrap();
+        net.rename_node(Actor::Admin, node.id, Some("grafana"))
+            .await
+            .unwrap();
         conflict(
-            net.set_node_zone(node.id, Some("lisbon")).await,
+            net.set_node_zone(Actor::Admin, node.id, Some("lisbon"))
+                .await,
             "DNS record",
         );
     }
@@ -237,15 +274,17 @@ async fn a_zone_has_no_nameservers() {
         ..DnsChoices::default()
     };
     for net in tailnets().await {
-        let refused = net.change_dns(|_| split("porto.ts.example.com")).await;
+        let refused = net
+            .change_dns(Actor::Admin, |_| split("porto.ts.example.com"))
+            .await;
         assert!(
             matches!(&refused, Err(CoreError::UnusableDns(why)) if why.contains("DNS zone")),
             "{refused:?}"
         );
-        net.change_dns(|_| split("faro.ts.example.com"))
+        net.change_dns(Actor::Admin, |_| split("faro.ts.example.com"))
             .await
             .unwrap();
-        conflict(net.create_zone("faro").await, "nameservers");
+        conflict(net.create_zone(Actor::Admin, "faro").await, "nameservers");
     }
     // The configuration file gives a zone nameservers after it was made:
     // MagicDNS keeps answering for it.
@@ -258,14 +297,14 @@ async fn a_zone_has_no_nameservers() {
             .build()
     };
     let net = build(DnsChoices::default());
-    net.create_zone("lisbon").await.unwrap();
+    net.create_zone(Actor::Admin, "lisbon").await.unwrap();
     let nas = join(&net, 1, "nas").await;
     place(&net, &nas, Some("lisbon")).await;
     let net = build(split("lisbon.ts.example.com"));
     let dns = net.netmap(nas.id).await.unwrap().unwrap().dns;
     assert!(!dns.routes.contains_key("lisbon.ts.example.com"), "{dns:?}");
     // It does not stand in the way of other changes.
-    net.change_dns(|_| DnsChoices {
+    net.change_dns(Actor::Admin, |_| DnsChoices {
         search_domains: Some(vec!["corp.example.com".into()]),
         ..DnsChoices::default()
     })
@@ -291,7 +330,7 @@ async fn with_keys(store: Arc<dyn Store>) -> (Tailnet, UserId) {
         .key("nowhere", placing("nowhere"))
         .config(config())
         .build();
-    assert!(net.create_zone("lisbon").await.unwrap());
+    assert!(net.create_zone(Actor::Admin, "lisbon").await.unwrap());
     (net, alice)
 }
 
@@ -337,15 +376,21 @@ async fn a_key_places_the_devices_that_join_with_it() {
 
         // A chosen name is not changed behind the administrator's back.
         place(&net, &moved, None).await;
-        net.rename_node(moved.id, Some("nas")).await.unwrap();
+        net.rename_node(Actor::Admin, moved.id, Some("nas"))
+            .await
+            .unwrap();
         denied(log_in(&net, 1, 131, "lisbon").await, "\"nas\"");
-        net.rename_node(moved.id, Some("store")).await.unwrap();
+        net.rename_node(Actor::Admin, moved.id, Some("store"))
+            .await
+            .unwrap();
         let moved = authorized(log_in(&net, 1, 131, "lisbon").await);
         assert_eq!(moved.short_name(), "store.lisbon");
 
         denied(log_in(&net, 3, 103, "nowhere").await, "no DNS zone");
         // The key places devices for as long as its creator may.
-        net.set_user_role(alice, Role::ItAdmin).await.unwrap();
+        net.set_user_role(Actor::Admin, alice, Role::ItAdmin)
+            .await
+            .unwrap();
         denied(log_in(&net, 3, 103, "lisbon").await, "may not place");
         authorized(log_in(&net, 3, 103, "plain").await);
     }
@@ -378,21 +423,25 @@ async fn a_key_has_a_zone_only_its_creator_may_place_devices_in() {
         let by = Actor::User(alice);
         let create = |by, key| net.create_auth_key(by, None, key);
         invalid(create(by, key("a", by, "porto")).await, "no DNS zone");
-        net.set_user_role(alice, Role::ItAdmin).await.unwrap();
+        net.set_user_role(Actor::Admin, alice, Role::ItAdmin)
+            .await
+            .unwrap();
         invalid(create(by, key("b", by, "lisbon")).await, "may not place");
         // Nor does it help to have the administrator make it in their name.
         invalid(
             create(Actor::Admin, key("c", by, "lisbon")).await,
             "may not place",
         );
-        net.set_user_role(alice, Role::NetworkAdmin).await.unwrap();
+        net.set_user_role(Actor::Admin, alice, Role::NetworkAdmin)
+            .await
+            .unwrap();
         let made = create(by, key("d", by, "lisbon")).await.unwrap();
         assert_eq!(made.zone.as_deref(), Some("lisbon"));
 
         // The zone stays while a key that works has it.
-        conflict(net.delete_zone("lisbon").await, "auth key");
+        conflict(net.delete_zone(Actor::Admin, "lisbon").await, "auth key");
         assert!(net.revoke_auth_key(by, made.id).await.unwrap());
-        assert!(net.delete_zone("lisbon").await.unwrap());
+        assert!(net.delete_zone(Actor::Admin, "lisbon").await.unwrap());
     }
 }
 
@@ -403,18 +452,18 @@ async fn a_zone_the_policy_names_is_not_deleted() {
             .policy(Arc::new(WordPolicy::default()))
             .config(config())
             .build();
-        let refused = net.set_policy("lisbon").await;
+        let refused = net.set_policy(Actor::Admin, "lisbon").await;
         assert!(
             matches!(&refused, Err(CoreError::Plugin(PluginError::Invalid(_)))),
             "{refused:?}"
         );
-        assert!(net.create_zone("lisbon").await.unwrap());
-        assert!(net.create_zone("porto").await.unwrap());
-        net.set_policy("lisbon").await.unwrap();
-        conflict(net.delete_zone("lisbon").await, "policy");
-        assert!(net.delete_zone("porto").await.unwrap());
-        net.set_policy("open").await.unwrap();
-        assert!(net.delete_zone("lisbon").await.unwrap());
+        assert!(net.create_zone(Actor::Admin, "lisbon").await.unwrap());
+        assert!(net.create_zone(Actor::Admin, "porto").await.unwrap());
+        net.set_policy(Actor::Admin, "lisbon").await.unwrap();
+        conflict(net.delete_zone(Actor::Admin, "lisbon").await, "policy");
+        assert!(net.delete_zone(Actor::Admin, "porto").await.unwrap());
+        net.set_policy(Actor::Admin, "open").await.unwrap();
+        assert!(net.delete_zone(Actor::Admin, "lisbon").await.unwrap());
     }
 }
 
@@ -426,9 +475,9 @@ async fn a_policy_is_refused_if_its_zone_goes_while_it_is_judged() {
             .policy(engine.clone())
             .config(config())
             .build();
-        assert!(net.create_zone("lisbon").await.unwrap());
+        assert!(net.create_zone(Actor::Admin, "lisbon").await.unwrap());
         *engine.loses_lisbon.lock().unwrap() = Some(net.clone());
-        let refused = net.set_policy("lisbon").await;
+        let refused = net.set_policy(Actor::Admin, "lisbon").await;
         assert!(
             matches!(&refused, Err(CoreError::Plugin(PluginError::Invalid(_)))),
             "{refused:?}"

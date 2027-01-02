@@ -13,7 +13,7 @@ async fn setting_a_policy_stores_it_applies_it_and_wakes_streams() {
 
     let mut changes = net.subscribe();
     changes.borrow_and_update();
-    net.set_policy("closed").await.unwrap();
+    net.set_policy(Actor::Admin, "closed").await.unwrap();
     assert!(changes.has_changed().unwrap());
     assert_eq!(net.policy().await.unwrap().as_deref(), Some("closed"));
     assert_eq!(store.policy().await.unwrap().as_deref(), Some("closed"));
@@ -35,9 +35,9 @@ async fn a_netmap_carries_the_ssh_rules_of_the_policy_in_force() {
     );
 
     // The rules follow the policy as it changes.
-    net.set_policy("closed").await.unwrap();
+    net.set_policy(Actor::Admin, "closed").await.unwrap();
     assert!(net.netmap(a.id).await.unwrap().unwrap().ssh.is_empty());
-    net.set_policy("open").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
     assert_eq!(net.netmap(a.id).await.unwrap().unwrap().ssh.len(), 1);
 
     // A node whose key expired lets nobody in until it logs in again.
@@ -70,7 +70,7 @@ async fn an_ssh_check_rule_never_lets_in_a_node_without_a_user() {
         )
         .policy(Arc::new(WordPolicy::default()))
         .build();
-    net.set_policy("checking").await.unwrap();
+    net.set_policy(Actor::Admin, "checking").await.unwrap();
     let hers = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let nobodys = authorized(net.register(input(2, 2, Some("tagged"))).await.unwrap());
     let server = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
@@ -120,13 +120,13 @@ async fn a_refused_policy_changes_nothing() {
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
-    net.set_policy("closed").await.unwrap();
+    net.set_policy(Actor::Admin, "closed").await.unwrap();
 
     let mut changes = net.subscribe();
     changes.borrow_and_update();
     assert!(net.check_policy("open").await.is_ok());
     assert!(net.check_policy("ajar").await.is_err());
-    let err = net.set_policy("ajar").await.unwrap_err();
+    let err = net.set_policy(Actor::Admin, "ajar").await.unwrap_err();
     assert!(
         matches!(&err, CoreError::Plugin(PluginError::Invalid(m)) if m.contains("ajar")),
         "{err}"
@@ -142,7 +142,7 @@ async fn the_stored_policy_is_enforced_after_a_restart() {
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
     let a = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
-    net.set_policy("closed").await.unwrap();
+    net.set_policy(Actor::Admin, "closed").await.unwrap();
 
     // A new process: same store, fresh engine.
     let restarted = Setup::on(store.clone())
@@ -173,7 +173,12 @@ async fn startup_fails_on_a_stored_policy_that_cannot_be_enforced() {
     // There is no engine at all.
     let without_engine = Setup::on(store.clone()).build();
     assert!(without_engine.load_policy().await.is_err());
-    assert!(without_engine.set_policy("open").await.is_err());
+    assert!(
+        without_engine
+            .set_policy(Actor::Admin, "open")
+            .await
+            .is_err()
+    );
     assert!(without_engine.check_policy("open").await.is_err());
 
     // Nothing stored and no engine is the plain allow-all server.
@@ -207,8 +212,8 @@ async fn an_operation_is_judged_by_the_stored_policy() {
 async fn the_engine_never_goes_back_to_an_older_policy() {
     let store = Arc::new(MemoryStore::new());
     let net = tailnet_with_policy_engine(Arc::clone(&store)).await;
-    net.set_policy("open").await.unwrap();
-    net.set_policy("closed").await.unwrap();
+    net.set_policy(Actor::Admin, "open").await.unwrap();
+    net.set_policy(Actor::Admin, "closed").await.unwrap();
     let engine = net.policy_engine().unwrap();
     let tags = BTreeSet::from(["tag:ci".to_owned()]);
     assert!(net.check_tags(Actor::Admin, &tags).await.is_err());
@@ -239,7 +244,7 @@ async fn policy_changes_at_once_leave_the_engine_and_the_store_agreeing() {
             .into_iter()
             .map(|word| {
                 let net = net.clone();
-                tokio::spawn(async move { net.set_policy(word).await })
+                tokio::spawn(async move { net.set_policy(Actor::Admin, word).await })
             })
             .collect();
         for change in changes {
@@ -288,7 +293,7 @@ async fn the_policy_engine_is_asked_once_for_the_maps_of_all_nodes() {
     assert_eq!((peers(&a).await, peers(&c).await), (2, 2));
     assert_eq!(asked(), 1);
 
-    net.set_policy("closed").await.unwrap();
+    net.set_policy(Actor::Admin, "closed").await.unwrap();
     asked();
     assert_eq!((peers(&a).await, peers(&c).await), (0, 0));
     assert!(asked() <= 1);

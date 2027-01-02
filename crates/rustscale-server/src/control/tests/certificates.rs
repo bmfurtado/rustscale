@@ -210,7 +210,7 @@ async fn a_node_is_refused_any_record_but_its_own_challenge() {
     server
         .state
         .tailnet
-        .set_node_expiry(laptop_id, Some(past))
+        .set_node_expiry(Actor::Admin, laptop_id, Some(past))
         .await
         .unwrap();
     let (status, body) = laptop.set_dns(1, own, "TXT", &value).await;

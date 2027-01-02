@@ -7,8 +7,10 @@ use std::net::SocketAddr;
 use std::time::SystemTime;
 
 use rustscale_plugin_api::{PluginError, PluginResult, StateCtx};
-use rustscale_types::{Actor, DiscoKey, MachineKey, Node, NodeId, NodeKey};
+use rustscale_types::{Action, Actor, DiscoKey, MachineKey, Node, NodeId, NodeKey};
 
+use crate::audit::{Target, audit};
+use crate::credentials::still_may;
 use crate::{CoreError, CoreResult, Tailnet, dns, within};
 
 impl Tailnet {
@@ -18,28 +20,37 @@ impl Tailnet {
     /// node as it now is, or `None` if there is no such node.
     pub async fn set_node_expiry(
         &self,
+        by: Actor,
         node: NodeId,
         key_expiry: Option<SystemTime>,
     ) -> CoreResult<Option<Node>> {
         let found = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDevices).await?;
             let Some(mut node) = tx.get_node(node).await? else {
                 return Ok(None);
             };
+            let before = (node.key_expiry, node.paused_key_expiry);
             node.paused_key_expiry = match key_expiry {
                 Some(_) => None,
                 None => node.key_expiry.or(node.paused_key_expiry),
             };
             node.key_expiry = key_expiry;
+            if before == (node.key_expiry, node.paused_key_expiry) {
+                return Ok(Some((None, node)));
+            }
             tx.update_node(node.clone()).await?;
-            Ok(Some((tx, node)))
+            Ok(Some((Some(tx), node)))
         })
         .await?;
         let Some((tx, node)) = found else {
             return Ok(None);
         };
+        let Some(tx) = tx else {
+            return Ok(Some(node));
+        };
         self.save(tx, async move {
-            tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expiry set");
+            audit!(by, "node.key-expiry.set", Target::Node(node.id), expiry = ?node.key_expiry, "node key expiry set");
             Some(node)
         })
         .await
@@ -54,10 +65,11 @@ impl Tailnet {
     ///
     /// Fails with [`PluginError::Invalid`] if there is no time to give:
     /// keys do not expire here by configuration.
-    pub async fn resume_node_expiry(&self, node: NodeId) -> CoreResult<Option<Node>> {
+    pub async fn resume_node_expiry(&self, by: Actor, node: NodeId) -> CoreResult<Option<Node>> {
         let ctx = self.ctx();
         let found = within(&ctx, async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDevices).await?;
             let Some(mut node) = tx.get_node(node).await? else {
                 return Ok(None);
             };
@@ -89,7 +101,7 @@ impl Tailnet {
             return Ok(Some(node));
         };
         self.save(tx, async move {
-            tracing::info!(node = node.id.0, expiry = ?node.key_expiry, "node key expires again");
+            audit!(by, "node.key-expiry.resume", Target::Node(node.id), expiry = ?node.key_expiry, "node key expires again");
             Some(node)
         })
         .await
@@ -108,12 +120,14 @@ impl Tailnet {
     /// happens to a device when it first registers.
     pub async fn set_node_approval(
         &self,
+        by: Actor,
         node: NodeId,
         approved: bool,
     ) -> CoreResult<Option<Node>> {
         let ctx = self.ctx();
         let found = within(&ctx, async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDevices).await?;
             let Some(mut node) = tx.get_node(node).await? else {
                 return Ok(None);
             };
@@ -142,7 +156,7 @@ impl Tailnet {
             return Ok(Some(node));
         }
         self.save(tx, async move {
-            tracing::info!(node = node.id.0, nodes = ?changed, approved, "device approval changed");
+            audit!(by, "node.approval.set", Target::Node(node.id), nodes = ?changed, approved, "device approval changed");
             Some(node)
         })
         .await
@@ -163,9 +177,10 @@ impl Tailnet {
     /// registered changes: the ones that wait keep waiting when it is
     /// switched off, and the ones let in stay in when it is switched on.
     /// Returns whether the setting changed.
-    pub async fn set_device_approval(&self, waits: bool) -> CoreResult<bool> {
+    pub async fn set_device_approval(&self, by: Actor, waits: bool) -> CoreResult<bool> {
         let changed = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteSettings).await?;
             let mut settings = tx.tailnet_settings().await?;
             if settings.device_approval == waits {
                 return Ok(None);
@@ -179,7 +194,13 @@ impl Tailnet {
             return Ok(false);
         };
         self.save_unseen(tx, async move {
-            tracing::info!(waits, "device approval setting changed");
+            audit!(
+                by,
+                "tailnet.device-approval.set",
+                Target::Tailnet,
+                waits,
+                "device approval setting changed"
+            );
             true
         })
         .await
@@ -308,9 +329,10 @@ impl Tailnet {
 
     /// Remove a node. Its open map stream, if any, is told the node is
     /// gone. Returns whether the node existed.
-    pub async fn delete_node(&self, node: NodeId) -> CoreResult<bool> {
+    pub async fn delete_node(&self, by: Actor, node: NodeId) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDevices).await?;
             // Once the node is gone, nothing says any more that its user
             // was here until now.
             if self.is_online(node)
@@ -325,7 +347,7 @@ impl Tailnet {
             return Ok(false);
         };
         self.save(tx, async move {
-            tracing::info!(node = node.0, "node deleted");
+            audit!(by, "node.delete", Target::Node(node), "node deleted");
             true
         })
         .await
@@ -341,9 +363,15 @@ impl Tailnet {
     /// extra DNS record or a DNS zone has it. It then stays when the
     /// device changes its hostname, until an administrator hands the
     /// name back to the device.
-    pub async fn rename_node(&self, id: NodeId, name: Option<&str>) -> CoreResult<Option<Node>> {
+    pub async fn rename_node(
+        &self,
+        by: Actor,
+        id: NodeId,
+        name: Option<&str>,
+    ) -> CoreResult<Option<Node>> {
         let renamed = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDevices).await?;
             let Some(mut node) = tx.get_node(id).await? else {
                 return Ok(None);
             };
@@ -387,8 +415,10 @@ impl Tailnet {
             return Ok(Some(node));
         };
         self.save(tx, async move {
-            tracing::info!(
-                node = id.0,
+            audit!(
+                by,
+                "node.rename",
+                Target::Node(id),
                 name = %node.given_name,
                 chosen = node.name_chosen,
                 "node renamed by an administrator"
@@ -416,21 +446,13 @@ impl Tailnet {
     /// one of them. Fails with [`PluginError::Conflict`] if the machine
     /// already has a tagged node other than this one: a machine has at
     /// most one.
+    ///
+    /// On behalf of `by`: it also fails with [`PluginError::Invalid`] if
+    /// one of the tags is not theirs to give.
     pub async fn set_node_tags(
         &self,
-        id: NodeId,
-        tags: BTreeSet<String>,
-    ) -> CoreResult<Option<Node>> {
-        self.set_node_tags_by(id, Actor::Admin, tags).await
-    }
-
-    /// [`Tailnet::set_node_tags`], on behalf of `by`: it also fails with
-    /// [`PluginError::Invalid`] if one of the tags is not theirs to
-    /// give.
-    pub async fn set_node_tags_by(
-        &self,
-        id: NodeId,
         by: Actor,
+        id: NodeId,
         tags: BTreeSet<String>,
     ) -> CoreResult<Option<Node>> {
         if tags.is_empty() {
@@ -443,6 +465,7 @@ impl Tailnet {
         let ctx = self.ctx();
         let tagged = within(&ctx, async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDevices).await?;
             let Some(mut node) = tx.get_node(id).await? else {
                 return Ok(None);
             };
@@ -485,7 +508,7 @@ impl Tailnet {
             return Ok(Some(node));
         };
         self.save(tx, async move {
-            tracing::info!(node = id.0, tags = ?node.tags, ?by, "node tags set");
+            audit!(by, "node.tags.set", Target::Node(id), tags = ?node.tags, "node tags set");
             Some(node)
         })
         .await
@@ -494,10 +517,11 @@ impl Tailnet {
     /// Give every node that lacks an IPv4 or an IPv6 address the next
     /// free one, as a node gets when it registers. Addresses nodes
     /// already have are left alone. Returns one line per address given.
-    pub async fn backfill_addresses(&self) -> CoreResult<Vec<String>> {
+    pub async fn backfill_addresses(&self, by: Actor) -> CoreResult<Vec<String>> {
         let config = &self.inner.config;
         let (tx, changes) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDevices).await?;
             let mut nodes = tx.list_nodes().await?;
             let mut changes = Vec::new();
             for at in 0..nodes.len() {
@@ -530,7 +554,13 @@ impl Tailnet {
             return Ok(changes);
         }
         self.save(tx, async move {
-            tracing::info!(addresses = changes.len(), "addresses backfilled");
+            audit!(
+                by,
+                "tailnet.addresses.backfill",
+                Target::Tailnet,
+                addresses = changes.len(),
+                "addresses backfilled"
+            );
             changes
         })
         .await

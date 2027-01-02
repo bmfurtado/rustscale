@@ -824,6 +824,8 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
+    use rustscale_types::Actor;
+
     use super::*;
 
     /// Start of a test config: tests fetch no DERP maps from the internet.
@@ -1856,7 +1858,10 @@ mod tests {
         }
         let id = rustscale_types::NodeId(1);
         assert_eq!(first.netmap(id).await.unwrap().unwrap().peers.len(), 1);
-        first.set_policy(r#"{"acls": []}"#).await.unwrap();
+        first
+            .set_policy(Actor::Admin, r#"{"acls": []}"#)
+            .await
+            .unwrap();
         drop(first);
 
         // After a restart the policy applies before anything is served.
@@ -1896,7 +1901,7 @@ mod tests {
         let third = build_tailnet(&config).await.unwrap();
         assert_eq!(third.netmap(id).await.unwrap().unwrap().filter.len(), 1);
         let stored = third.policy().await.unwrap().unwrap();
-        let refused = third.set_policy(&stored).await.unwrap_err();
+        let refused = third.set_policy(Actor::Admin, &stored).await.unwrap_err();
         assert!(
             refused
                 .to_string()
@@ -1943,11 +1948,17 @@ mod tests {
         // With a policy set, the default no longer matters.
         let tailnet = build_tailnet(&config("deny-all")).await.unwrap();
         tailnet
-            .set_policy(r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
+            .set_policy(
+                Actor::Admin,
+                r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#,
+            )
             .await
             .unwrap();
         assert_eq!(peers(&tailnet).await, (1, 1));
-        tailnet.set_policy(r#"{"acls": []}"#).await.unwrap();
+        tailnet
+            .set_policy(Actor::Admin, r#"{"acls": []}"#)
+            .await
+            .unwrap();
         drop(tailnet);
         assert_eq!(
             peers(&build_tailnet(&config("allow-all")).await.unwrap()).await,
@@ -2008,7 +2019,7 @@ mod tests {
         let store = &tailnet.plugins().store;
         let user = store.create_user("alice").await.unwrap();
         let with_tag = r#"{"tagOwners": {"tag:old": []}, "acls": []}"#;
-        tailnet.set_policy(with_tag).await.unwrap();
+        tailnet.set_policy(Actor::Admin, with_tag).await.unwrap();
         let opts = rustscale_auth_preauth::KeyOptions {
             tags: ["tag:old".to_owned()].into(),
             ..Default::default()
@@ -2028,7 +2039,10 @@ mod tests {
         };
 
         // The policy drops the tag: the key registers nothing...
-        tailnet.set_policy(r#"{"acls": []}"#).await.unwrap();
+        tailnet
+            .set_policy(Actor::Admin, r#"{"acls": []}"#)
+            .await
+            .unwrap();
         assert_eq!(
             tailnet.register(attempt(1)).await.unwrap(),
             rustscale_core::RegisterOutcome::Denied {
@@ -2038,7 +2052,7 @@ mod tests {
         assert!(store.list_nodes().await.unwrap().is_empty());
 
         // ...but is not used up, so it works once the tag is back, once.
-        tailnet.set_policy(with_tag).await.unwrap();
+        tailnet.set_policy(Actor::Admin, with_tag).await.unwrap();
         assert!(matches!(
             tailnet.register(attempt(1)).await.unwrap(),
             rustscale_core::RegisterOutcome::Authorized { .. }
@@ -2223,7 +2237,7 @@ mod tests {
             call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
         }
         let owned = r#"{"tagOwners": {"tag:web": ["alice@"], "tag:db": ["autogroup:it-admin"]}, "acls": []}"#;
-        tailnet.set_policy(owned).await.unwrap();
+        tailnet.set_policy(Actor::Admin, owned).await.unwrap();
         let role = |user: &str, role: &str| {
             call(
                 &app,
@@ -2257,7 +2271,7 @@ mod tests {
         // of the role that owned his.
         let moved =
             r#"{"tagOwners": {"tag:web": ["bob@"], "tag:db": ["autogroup:it-admin"]}, "acls": []}"#;
-        tailnet.set_policy(moved).await.unwrap();
+        tailnet.set_policy(Actor::Admin, moved).await.unwrap();
         role("bob", "member").await;
         assert_eq!(
             tailnet.register(attempt(1, &keys[0])).await.unwrap(),
@@ -2272,7 +2286,7 @@ mod tests {
 
         // Neither single-use key was spent: each works once its creator
         // has the tag back.
-        tailnet.set_policy(owned).await.unwrap();
+        tailnet.set_policy(Actor::Admin, owned).await.unwrap();
         role("bob", "it-admin").await;
         for (machine, key) in [(1, &keys[0]), (2, &keys[1])] {
             assert!(matches!(
@@ -2285,7 +2299,7 @@ mod tests {
         assert_eq!(tags, ["tag:web", "tag:db"]);
 
         // Nodes that carry a tag keep it when the creator loses it.
-        tailnet.set_policy(moved).await.unwrap();
+        tailnet.set_policy(Actor::Admin, moved).await.unwrap();
         assert_eq!(store.list_nodes().await.unwrap(), nodes);
     }
 
@@ -2297,6 +2311,7 @@ mod tests {
         call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
         tailnet
             .set_policy(
+                Actor::Admin,
                 r#"{"acls": [], "autoApprovers": {"routes": {"10.0.0.0/8": ["autogroup:admin"]}}}"#,
             )
             .await
@@ -2403,7 +2418,11 @@ mod tests {
     /// A server where new devices wait for approval.
     async fn state_with_device_approval() -> AppState {
         let state = state().await;
-        state.tailnet.set_device_approval(true).await.unwrap();
+        state
+            .tailnet
+            .set_device_approval(Actor::Admin, true)
+            .await
+            .unwrap();
         state
     }
 
@@ -2814,7 +2833,11 @@ mod tests {
 
         // Tags are checked against the policy in force.
         let policy = r#"{"tagOwners": {"tag:web": [], "tag:db": []}, "acls": []}"#;
-        state.tailnet.set_policy(policy).await.unwrap();
+        state
+            .tailnet
+            .set_policy(Actor::Admin, policy)
+            .await
+            .unwrap();
         let (status, node) = post("/v1/nodes/1/tags", json!({"tags": ["tag:web", "tag:db"]})).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(node["tags"], json!(["tag:db", "tag:web"]));
@@ -2986,7 +3009,11 @@ mod tests {
             }
             store.create_node(node).await.unwrap();
         }
-        state.tailnet.set_policy(policy).await.unwrap();
+        state
+            .tailnet
+            .set_policy(Actor::Admin, policy)
+            .await
+            .unwrap();
         state.tailnet
     }
 
@@ -3046,17 +3073,26 @@ mod tests {
 
         // Approved but not advertised, then advertised but not approved:
         // the router is nobody's peer and is sent no rule.
-        tailnet.set_approved_routes(router, &subnet).await.unwrap();
+        tailnet
+            .set_approved_routes(Actor::Admin, router, &subnet)
+            .await
+            .unwrap();
         assert_eq!(peers_of(&tailnet, 2).await, own);
         assert!(filter_destinations(&tailnet, 1).await.is_empty());
-        tailnet.set_approved_routes(router, &[]).await.unwrap();
+        tailnet
+            .set_approved_routes(Actor::Admin, router, &[])
+            .await
+            .unwrap();
         advertise(&tailnet, 1, &["10.1.0.0/16"]).await;
         assert_eq!(peers_of(&tailnet, 2).await, own);
         assert!(filter_destinations(&tailnet, 1).await.is_empty());
 
         // Both: the clients see the router, which accepts traffic for
         // the subnet.
-        tailnet.set_approved_routes(router, &subnet).await.unwrap();
+        tailnet
+            .set_approved_routes(Actor::Admin, router, &subnet)
+            .await
+            .unwrap();
         assert_eq!(peers_of(&tailnet, 2).await, [1, 3]);
         assert_eq!(peers_of(&tailnet, 1).await, [2, 3]);
         assert_eq!(filter_destinations(&tailnet, 1).await, ["10.1.0.0/16"]);
@@ -3088,7 +3124,10 @@ mod tests {
             "10.2.0.0/16".parse().unwrap(),
         ];
         advertise(&tailnet, 1, &["10.1.0.0/16", "10.2.0.0/16"]).await;
-        tailnet.set_approved_routes(router, &subnets).await.unwrap();
+        tailnet
+            .set_approved_routes(Actor::Admin, router, &subnets)
+            .await
+            .unwrap();
         let _online = tailnet.connect(router);
         let routes_of_router = async |id: u64| {
             let map = tailnet.netmap(rustscale_types::NodeId(id)).await.unwrap();
@@ -3149,7 +3188,9 @@ mod tests {
         advertise(&tailnet, 1, &theirs).await;
         let approved: Vec<_> = theirs.iter().map(|r| r.parse().unwrap()).collect();
         let router = rustscale_types::NodeId(1);
-        let shown = tailnet.set_approved_routes(router, &approved).await;
+        let shown = tailnet
+            .set_approved_routes(Actor::Admin, router, &approved)
+            .await;
         // They are stored, and are no routes of the router's to anyone
         // who is shown it.
         let stored = tailnet.plugins().store.get_node(router).await.unwrap();
@@ -3266,7 +3307,11 @@ mod tests {
         }
         let policy = r#"{"ssh": [{"action": "check", "src": ["alice@"],
             "dst": ["autogroup:self"], "users": ["autogroup:nonroot"], "checkPeriod": "always"}]}"#;
-        state.tailnet.set_policy(policy).await.unwrap();
+        state
+            .tailnet
+            .set_policy(Actor::Admin, policy)
+            .await
+            .unwrap();
 
         let (status, none) = call(&app, "GET", "/v1/ssh/checks", None).await;
         assert_eq!((status, none), (StatusCode::OK, json!([])));

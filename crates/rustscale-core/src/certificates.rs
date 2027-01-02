@@ -680,6 +680,7 @@ mod tests {
         StateCtx, StoreOps, async_trait,
     };
     use rustscale_store_memory::MemoryStore;
+    use rustscale_types::Actor;
 
     use super::*;
     use crate::{Plugins, RegisterInput, RegisterOutcome};
@@ -1189,7 +1190,9 @@ mod tests {
         let Setup { net, zone } = setup().await;
         let laptop = join(&net, 1, "laptop").await;
         let past = SystemTime::now() - Duration::from_secs(60);
-        net.set_node_expiry(laptop.id, Some(past)).await.unwrap();
+        net.set_node_expiry(Actor::Admin, laptop.id, Some(past))
+            .await
+            .unwrap();
         let refused = publish(&net, 1, &challenge("laptop"), &value('a')).await;
         assert!(
             matches!(refused, Err(ChallengeError::Expired)),
@@ -1202,7 +1205,9 @@ mod tests {
     async fn a_device_waiting_for_approval_publishes_nothing() {
         let Setup { net, zone } = setup().await;
         let laptop = join(&net, 1, "laptop").await;
-        net.set_node_approval(laptop.id, false).await.unwrap();
+        net.set_node_approval(Actor::Admin, laptop.id, false)
+            .await
+            .unwrap();
         let own = challenge("laptop");
         let refused = publish(&net, 1, &own, &value('a')).await;
         assert!(
@@ -1214,7 +1219,9 @@ mod tests {
         assert!(map.dns.cert_domains.is_empty());
         assert!(!map.capabilities.contains_key(crate::netmap::CAP_HTTPS));
 
-        net.set_node_approval(laptop.id, true).await.unwrap();
+        net.set_node_approval(Actor::Admin, laptop.id, true)
+            .await
+            .unwrap();
         publish(&net, 1, &own, &value('a')).await.unwrap();
         assert_eq!(zone.values_at(&own), [value('a')]);
     }

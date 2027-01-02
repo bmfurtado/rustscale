@@ -119,7 +119,10 @@ async fn an_administrator_can_expire_a_node_and_restore_it() {
 
     // Expired now: cut off, and made to log in again.
     let now = SystemTime::now();
-    let expired = net.set_node_expiry(node.id, Some(now)).await.unwrap();
+    let expired = net
+        .set_node_expiry(Actor::Admin, node.id, Some(now))
+        .await
+        .unwrap();
     assert_eq!(expired.unwrap().key_expiry, Some(now));
     assert!(woken.has_changed().unwrap());
     assert_eq!(expired_peers().await, vec![node.id]);
@@ -131,14 +134,21 @@ async fn an_administrator_can_expire_a_node_and_restore_it() {
     // A later time, or none at all, brings it back as it was.
     let later = now + Duration::from_secs(3600);
     for expiry in [Some(later), None] {
-        let set = net.set_node_expiry(node.id, expiry).await.unwrap().unwrap();
+        let set = net
+            .set_node_expiry(Actor::Admin, node.id, expiry)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(set.key_expiry, expiry);
         assert!(expired_peers().await.is_empty());
         let back = authorized(net.register(input(2, 2, None)).await.unwrap());
         assert_eq!((back.id, back.key_expiry), (node.id, expiry));
     }
 
-    let missing = net.set_node_expiry(NodeId(99), None).await.unwrap();
+    let missing = net
+        .set_node_expiry(Actor::Admin, NodeId(99), None)
+        .await
+        .unwrap();
     assert_eq!(missing, None);
 }
 
@@ -150,8 +160,18 @@ async fn a_key_whose_expiry_is_switched_on_again_expires_when_it_was_to() {
     let (net, _) = tailnet_with_user(Grant::user).await;
     let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     let first = node.key_expiry.unwrap();
-    let off = async || net.set_node_expiry(node.id, None).await.unwrap().unwrap();
-    let on = async || net.resume_node_expiry(node.id).await.unwrap().unwrap();
+    let off = async || {
+        net.set_node_expiry(Actor::Admin, node.id, None)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let on = async || {
+        net.resume_node_expiry(Actor::Admin, node.id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
 
     // Switched on when it already is: nothing changes, nobody is woken.
     let mut woken = net.subscribe();
@@ -176,7 +196,9 @@ async fn a_key_whose_expiry_is_switched_on_again_expires_when_it_was_to() {
 
     // A time that passes meanwhile has passed.
     let past = SystemTime::now() - Duration::from_secs(60);
-    net.set_node_expiry(node.id, Some(past)).await.unwrap();
+    net.set_node_expiry(Actor::Admin, node.id, Some(past))
+        .await
+        .unwrap();
     off().await;
     authorized(net.register(input(1, 1, None)).await.unwrap());
     assert_eq!(on().await.key_expiry, Some(past));
@@ -206,7 +228,12 @@ async fn a_key_whose_expiry_is_switched_on_again_expires_when_it_was_to() {
     assert!(out.key_expiry.unwrap() <= SystemTime::now());
     assert_eq!(out.paused_key_expiry, None);
 
-    assert_eq!(net.resume_node_expiry(NodeId(99)).await.unwrap(), None);
+    assert_eq!(
+        net.resume_node_expiry(Actor::Admin, NodeId(99))
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 /// A key that never was to expire is given the configured lifetime, and
@@ -231,7 +258,7 @@ async fn a_key_that_never_expired_is_given_the_configured_lifetime() {
         let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
         assert_eq!((node.key_expiry, node.paused_key_expiry), (None, None));
         let before = SystemTime::now();
-        let resumed = net.resume_node_expiry(node.id).await;
+        let resumed = net.resume_node_expiry(Actor::Admin, node.id).await;
         match lifetime {
             Some(lifetime) => {
                 let expiry = resumed.unwrap().unwrap().key_expiry.unwrap();

@@ -14,11 +14,14 @@ use std::time::{Duration, SystemTime};
 
 use rustscale_plugin_api::{PluginError, PluginResult, RegistrationId, SshCheckProof};
 use rustscale_types::{
-    MachineKey, Node, NodeId, NodeKey, ProviderIdentity, SshAction, SshRule, User, UserId,
+    Action, Actor, MachineKey, Node, NodeId, NodeKey, ProviderIdentity, SshAction, SshRule, User,
+    UserId,
 };
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::audit::{Target, audit};
+use crate::credentials::still_may;
 use crate::users::user_of;
 use crate::{CoreError, CoreResult, Tailnet, key_expired, pending, within};
 
@@ -670,11 +673,33 @@ impl Tailnet {
     /// such sign-in is waiting, or if the node it was held for has
     /// since logged in again: an answer about who was behind it then
     /// would let nothing in, and must not be taken as given.
-    pub async fn decide_ssh_check(&self, id: &RegistrationId, allow: bool) -> CoreResult<bool> {
-        if self.pending_ssh_check(id).await?.is_none() {
+    ///
+    /// `by` has to have the right to change the policy: vouching lets
+    /// in what the policy's rule held back. Nothing is stored, so that
+    /// is asked as the decision is made, and the decision is recorded.
+    pub async fn decide_ssh_check(
+        &self,
+        by: Actor,
+        id: &RegistrationId,
+        allow: bool,
+    ) -> CoreResult<bool> {
+        still_may(self.store(), by, Action::WritePolicy).await?;
+        let Some(check) = self.pending_ssh_check(id).await? else {
             return Ok(false);
+        };
+        let decided = self.inner.ssh_checks.decide(id, allow);
+        if decided {
+            audit!(
+                by,
+                "ssh-check.decide",
+                Target::Node(check.destination.id),
+                source = check.source.id.0,
+                user = check.user.id.0,
+                allow,
+                "SSH check decided by an administrator"
+            );
         }
-        Ok(self.inner.ssh_checks.decide(id, allow))
+        Ok(decided)
     }
 
     /// Decide the sign-in `id` as the person a login provider says is

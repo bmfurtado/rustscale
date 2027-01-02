@@ -121,7 +121,12 @@ async fn a_client_answers_a_request_to_update_on_its_own_noise_session() {
     stream_b.until("peer a", |m| m["Peers"][0]["ID"] == 1).await;
 
     let tailnet = server.state.tailnet.clone();
-    let asking = tokio::spawn(async move { tailnet.update_client(NodeId(1)).await.unwrap() });
+    let asking = tokio::spawn(async move {
+        tailnet
+            .update_client(Actor::Admin, NodeId(1))
+            .await
+            .unwrap()
+    });
     let sent = raw_until(&mut stream_a, "the request", |m| {
         m.get("PingRequest").is_some()
     })

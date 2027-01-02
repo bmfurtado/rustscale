@@ -117,7 +117,9 @@ async fn a_connected_node_with_an_expired_key_has_no_last_seen_time() {
     let _online = net.connect(b.id);
     net.note_connected_nodes().await.unwrap();
     let past = SystemTime::now() - Duration::from_secs(1);
-    net.set_node_expiry(b.id, Some(past)).await.unwrap();
+    net.set_node_expiry(Actor::Admin, b.id, Some(past))
+        .await
+        .unwrap();
     assert_eq!(peer_of(&net, a.id).await, (None, false));
 }
 
@@ -145,7 +147,7 @@ async fn users_are_seen_with_their_own_nodes_only() {
 
     let laptop = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
     let _online = net.connect(laptop.id);
-    assert!(net.delete_node(laptop.id).await.unwrap());
+    assert!(net.delete_node(Actor::Admin, laptop.id).await.unwrap());
     let alice = store.get_user(alice).await.unwrap().unwrap();
     assert!(alice.last_seen.is_some());
 }

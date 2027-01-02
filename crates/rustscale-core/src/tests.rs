@@ -28,6 +28,7 @@ mod logins;
 mod names;
 mod netmaps;
 mod operations;
+mod permissions;
 mod pings;
 mod policy;
 mod presence;
@@ -317,7 +318,7 @@ impl PolicyEngine for WordPolicy {
                     .enable_all()
                     .build()
                     .unwrap();
-                runtime.block_on(net.delete_zone("lisbon"))
+                runtime.block_on(net.delete_zone(Actor::Admin, "lisbon"))
             });
             assert!(deleted.join().unwrap().unwrap());
         }

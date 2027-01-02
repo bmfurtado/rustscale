@@ -51,7 +51,7 @@ async fn approved_routes_are_sent_as_allowed_ips_and_primary_routes() {
     // The subnet is approved: the peer and the router itself are told.
     let subnet = ["10.1.0.0/16".parse().unwrap()];
     tailnet
-        .set_approved_routes(NodeId(1), &subnet)
+        .set_approved_routes(Actor::Admin, NodeId(1), &subnet)
         .await
         .unwrap();
     let with_subnet = json!(["100.64.0.1/32", "fd7a:115c:a1e0::1/128", "10.1.0.0/16"]);
@@ -74,7 +74,10 @@ async fn approved_routes_are_sent_as_allowed_ips_and_primary_routes() {
     // Approved as an exit node too: the exit routes are allowed, and are
     // never primary routes.
     let all = ["10.1.0.0/16".parse().unwrap(), "0.0.0.0/0".parse().unwrap()];
-    tailnet.set_approved_routes(NodeId(1), &all).await.unwrap();
+    tailnet
+        .set_approved_routes(Actor::Admin, NodeId(1), &all)
+        .await
+        .unwrap();
     let seen = client_stream
         .until("the exit routes", |m| {
             m["Peers"][0]["AllowedIPs"]

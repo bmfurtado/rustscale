@@ -31,13 +31,13 @@ async fn a_policy_that_fails_its_own_tests_is_refused_and_changes_nothing() {
     };
     let tailnet = &server.state.tailnet;
     let holds = policy(r#"[{"src": "alice@", "accept": ["tag:web:443"], "deny": ["tag:web:22"]}]"#);
-    tailnet.set_policy(&holds).await.unwrap();
+    tailnet.set_policy(Actor::Admin, &holds).await.unwrap();
 
     // The tests are decided against the devices registered above.
     let fails = policy(r#"[{"src": "alice@", "accept": ["tag:web:22"]}]"#);
     for refused in [
         tailnet.check_policy(&fails).await.unwrap_err(),
-        tailnet.set_policy(&fails).await.unwrap_err(),
+        tailnet.set_policy(Actor::Admin, &fails).await.unwrap_err(),
     ] {
         assert_eq!(
             refused.to_string(),
@@ -83,7 +83,7 @@ async fn a_policy_that_fails_its_ssh_tests_is_refused_and_changes_nothing() {
         "[]",
         r#"[{"src": "alice@", "dst": ["tag:web"], "accept": ["deploy"], "deny": ["root"]}]"#,
     );
-    tailnet.set_policy(&holds).await.unwrap();
+    tailnet.set_policy(Actor::Admin, &holds).await.unwrap();
 
     // Decided against the devices registered above; what `tests` finds
     // comes first.
@@ -93,7 +93,7 @@ async fn a_policy_that_fails_its_ssh_tests_is_refused_and_changes_nothing() {
     );
     for refused in [
         tailnet.check_policy(&fails).await.unwrap_err(),
-        tailnet.set_policy(&fails).await.unwrap_err(),
+        tailnet.set_policy(Actor::Admin, &fails).await.unwrap_err(),
     ] {
         assert_eq!(
             refused.to_string(),
@@ -138,7 +138,12 @@ async fn a_policy_change_reaches_open_map_streams() {
         "tagOwners": {"tag:web": ["alice@"]},
         "acls": [{"action": "accept", "src": ["alice@"], "dst": ["tag:web:443"]}],
     }"#;
-    server.state.tailnet.set_policy(policy).await.unwrap();
+    server
+        .state
+        .tailnet
+        .set_policy(Actor::Admin, policy)
+        .await
+        .unwrap();
 
     // The destination is told whom to accept, on which port.
     let on_web = stream_b
@@ -167,7 +172,7 @@ async fn a_policy_change_reaches_open_map_streams() {
     server
         .state
         .tailnet
-        .set_policy(r#"{"acls": []}"#)
+        .set_policy(Actor::Admin, r#"{"acls": []}"#)
         .await
         .unwrap();
     for (stream, peer) in [(&mut stream_a, 2), (&mut stream_b, 1)] {

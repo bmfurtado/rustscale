@@ -73,7 +73,12 @@ async fn register_refusals_are_reported_in_the_error_field() {
 async fn a_device_that_waits_for_approval_is_told_so_and_joins_once_approved() {
     let server = server().await;
     let tailnet = &server.state.tailnet;
-    assert!(tailnet.set_device_approval(true).await.unwrap());
+    assert!(
+        tailnet
+            .set_device_approval(Actor::Admin, true)
+            .await
+            .unwrap()
+    );
     let key = |preapproved| rustscale_auth_preauth::KeyOptions {
         reusable: true,
         preapproved,
@@ -111,7 +116,10 @@ async fn a_device_that_waits_for_approval_is_told_so_and_joins_once_approved() {
 
     // Approved, the same stream is told so, and each learns of the
     // other. The device did not register again.
-    let approved = server.state.tailnet.set_node_approval(NodeId(2), true);
+    let approved = server
+        .state
+        .tailnet
+        .set_node_approval(Actor::Admin, NodeId(2), true);
     assert!(approved.await.unwrap().unwrap().approved);
     let joined = stream_b
         .until("approved with peer a", |m| {
@@ -127,7 +135,10 @@ async fn a_device_that_waits_for_approval_is_told_so_and_joins_once_approved() {
 
     // The approval taken back, it is cut off again, and gone for the
     // other, while its stream stays open.
-    let unapproved = server.state.tailnet.set_node_approval(NodeId(2), false);
+    let unapproved = server
+        .state
+        .tailnet
+        .set_node_approval(Actor::Admin, NodeId(2), false);
     unapproved.await.unwrap();
     let cut_off = stream_b
         .until("waiting again", |m| m["Node"]["MachineAuthorized"] != true)

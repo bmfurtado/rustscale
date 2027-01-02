@@ -35,7 +35,7 @@ pub(super) async fn state() -> AppState {
     )
     .unwrap();
     let tailnet = build_tailnet(&cfg).await.unwrap();
-    tailnet.set_policy(POLICY).await.unwrap();
+    tailnet.set_policy(Actor::Admin, POLICY).await.unwrap();
     AppState::new(
         tailnet,
         Arc::new(ControlKey::generate().unwrap()),
@@ -46,9 +46,15 @@ pub(super) async fn state() -> AppState {
 /// A client with `scopes` and `tags`: its id and its secret.
 pub(super) async fn client(state: &AppState, scopes: &[&str], tags: &[&str]) -> (String, String) {
     let set = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
-    let (secret, made) = auth::create_client(&state.tailnet, set(scopes), set(tags), "test".into())
-        .await
-        .unwrap();
+    let (secret, made) = auth::create_client(
+        &state.tailnet,
+        Actor::Admin,
+        set(scopes),
+        set(tags),
+        "test".into(),
+    )
+    .await
+    .unwrap();
     (made.client_id, secret)
 }
 
@@ -648,6 +654,7 @@ async fn a_token_stops_working_after_an_hour_and_when_its_client_is_deleted() {
 
     let made = auth::create_client(
         &state.tailnet,
+        Actor::Admin,
         ["all".to_owned()].into(),
         ["tag:ci".to_owned()].into(),
         String::new(),
@@ -681,7 +688,13 @@ async fn a_token_stops_working_after_an_hour_and_when_its_client_is_deleted() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{key}");
-    assert!(state.tailnet.delete_oauth_client(made.id).await.unwrap());
+    assert!(
+        state
+            .tailnet
+            .delete_oauth_client(Actor::Admin, made.id)
+            .await
+            .unwrap()
+    );
     let (status, _) = call(&app, Some(&fresh), "GET", devices, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let refused = join(&state, 1, key["key"].as_str().unwrap()).await;
@@ -1420,7 +1433,11 @@ async fn a_clients_key_joins_nothing_once_the_policy_takes_its_tag_away() {
 
     let without_owner = POLICY.replace(r#"["tag:k8s-operator"]"#, "[]");
     assert_ne!(without_owner, POLICY);
-    state.tailnet.set_policy(&without_owner).await.unwrap();
+    state
+        .tailnet
+        .set_policy(Actor::Admin, &without_owner)
+        .await
+        .unwrap();
     let refused = join(&state, 2, text).await;
     assert!(refused.is_err(), "{refused:?}");
     let (status, _) = call(
@@ -1607,7 +1624,11 @@ async fn devices_are_listed_tagged_and_deleted() {
 #[tokio::test]
 async fn a_key_and_a_device_say_whether_the_device_is_approved() {
     let state = state().await;
-    state.tailnet.set_device_approval(true).await.unwrap();
+    state
+        .tailnet
+        .set_device_approval(Actor::Admin, true)
+        .await
+        .unwrap();
     let app = router(state.clone());
     let token = token(&state, &["all"], &["tag:k8s-operator"]).await;
     let keys = "/api/v2/tailnet/-/keys";
@@ -1806,8 +1827,15 @@ async fn a_device_in_a_dns_zone_is_renamed_by_its_full_name() {
     let request = Some(key_request(&["tag:ci"]));
     let (_, key) = call(&app, token, "POST", "/api/v2/tailnet/-/keys", request).await;
     join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
-    state.tailnet.create_zone("lisbon").await.unwrap();
-    let placed = state.tailnet.set_node_zone(NodeId(1), Some("lisbon")).await;
+    state
+        .tailnet
+        .create_zone(Actor::Admin, "lisbon")
+        .await
+        .unwrap();
+    let placed = state
+        .tailnet
+        .set_node_zone(Actor::Admin, NodeId(1), Some("lisbon"))
+        .await;
     assert!(placed.unwrap().is_some());
 
     let device = async || call(&app, token, "GET", "/api/v2/device/1", None).await.1;
@@ -1835,7 +1863,10 @@ async fn a_devices_key_is_expired_and_its_expiry_switched() {
     let (_, key) = call(&app, token, "POST", keys, Some(key_request(&["tag:ci"]))).await;
     join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
     let ends = UNIX_EPOCH + Duration::from_secs(4_102_444_800);
-    let set = state.tailnet.set_node_expiry(NodeId(1), Some(ends)).await;
+    let set = state
+        .tailnet
+        .set_node_expiry(Actor::Admin, NodeId(1), Some(ends))
+        .await;
     set.unwrap().unwrap();
 
     let expiry = async || {
@@ -2036,7 +2067,11 @@ async fn automatic_updates_are_shown_and_not_changed() {
 #[tokio::test]
 async fn a_client_that_only_creates_keys_can_create_preapproved_ones() {
     let state = state().await;
-    state.tailnet.set_device_approval(true).await.unwrap();
+    state
+        .tailnet
+        .set_device_approval(Actor::Admin, true)
+        .await
+        .unwrap();
     let app = router(state.clone());
     let token = token(&state, &["auth_keys"], &["tag:ci"]).await;
     let devices = "/api/v2/tailnet/-/devices";
@@ -2401,7 +2436,11 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     // `tag:ci` is defined only by that file.
     let open = r#"[{"src": "tag:ci", "accept": ["100.64.0.9:80"]}]"#;
     assert!(!message(validate(open).await).is_empty());
-    state.tailnet.set_policy(COMMENTED).await.unwrap();
+    state
+        .tailnet
+        .set_policy(Actor::Admin, COMMENTED)
+        .await
+        .unwrap();
     let request = Some(key_request(&["tag:ci"]));
     let keys = "/api/v2/tailnet/-/keys";
     let (_, key) = call(&app, Some(&keys_token), "POST", keys, request).await;
@@ -2418,9 +2457,17 @@ async fn a_policy_file_or_its_tests_are_validated_without_being_stored() {
     // They take the place of the file's own, however it spells the name.
     const OWN_TESTS: &str = r#"{"TagOwners": {"tag:ci": []},
         "Tests": [{"src": "tag:ci", "accept": ["100.64.0.9:443"]}]}"#;
-    state.tailnet.set_policy(OWN_TESTS).await.unwrap();
+    state
+        .tailnet
+        .set_policy(Actor::Admin, OWN_TESTS)
+        .await
+        .unwrap();
     assert_eq!(validate(open).await, "");
-    state.tailnet.set_policy(COMMENTED).await.unwrap();
+    state
+        .tailnet
+        .set_policy(Actor::Admin, COMMENTED)
+        .await
+        .unwrap();
     assert_eq!(
         state.tailnet.policy().await.unwrap().as_deref(),
         Some(COMMENTED)
@@ -2731,7 +2778,11 @@ async fn dns_settings_of_the_configuration_file_are_not_changed() {
 async fn a_former_administrators_key_still_approves_devices() {
     let state = state().await;
     let app = router(state.clone());
-    state.tailnet.set_device_approval(true).await.unwrap();
+    state
+        .tailnet
+        .set_device_approval(Actor::Admin, true)
+        .await
+        .unwrap();
     let (alice, token) = person(&state, "alice", Role::NetworkAdmin).await;
     let mut request = key_request(&[]);
     request["capabilities"]["devices"]["create"]["preauthorized"] = json!(true);
@@ -2741,7 +2792,7 @@ async fn a_former_administrators_key_still_approves_devices() {
     let key = key["key"].as_str().unwrap();
 
     join(&state, 1, key).await.unwrap();
-    let set_role = |role| state.tailnet.set_user_role(alice.id, role);
+    let set_role = |role| state.tailnet.set_user_role(Actor::Admin, alice.id, role);
     set_role(Role::Member).await.unwrap();
     join(&state, 2, key).await.unwrap();
     let nodes = state.tailnet.plugins().store.list_nodes().await.unwrap();

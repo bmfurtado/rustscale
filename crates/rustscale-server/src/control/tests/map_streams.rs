@@ -182,7 +182,14 @@ async fn removed_peers_and_deleted_nodes_are_signalled() {
 
     // Clients read an empty Peers list as "unchanged", so losing the last
     // peer has to be sent as PeersRemoved.
-    assert!(server.state.tailnet.delete_node(NodeId(2)).await.unwrap());
+    assert!(
+        server
+            .state
+            .tailnet
+            .delete_node(Actor::Admin, NodeId(2))
+            .await
+            .unwrap()
+    );
     stream_a
         .until("peer b removed", |m| m["PeersRemoved"] == json!([2]))
         .await;
@@ -292,12 +299,24 @@ async fn an_open_stream_is_sent_only_what_changed() {
 
     // The policy changes: the filter is sent, and the peers are not.
     let policy = r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:22"]}]}"#;
-    server.state.tailnet.set_policy(policy).await.unwrap();
+    server
+        .state
+        .tailnet
+        .set_policy(Actor::Admin, policy)
+        .await
+        .unwrap();
     let filtered = stream_a.raw().await.unwrap();
     assert_eq!(fields(&filtered), ["PacketFilter"], "{filtered:#}");
 
     // The node is deleted.
-    assert!(server.state.tailnet.delete_node(NodeId(2)).await.unwrap());
+    assert!(
+        server
+            .state
+            .tailnet
+            .delete_node(Actor::Admin, NodeId(2))
+            .await
+            .unwrap()
+    );
     let removed = stream_a.raw().await.unwrap();
     assert_eq!(fields(&removed), ["PeersRemoved"], "{removed:#}");
     assert_eq!(removed["PeersRemoved"], json!([2]));
@@ -366,7 +385,12 @@ async fn a_change_that_leaves_a_clients_map_as_it_is_sends_nothing() {
     a.taken().await;
     // The next thing the client hears is a change that does concern it.
     let policy = r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:22"]}]}"#;
-    server.state.tailnet.set_policy(policy).await.unwrap();
+    server
+        .state
+        .tailnet
+        .set_policy(Actor::Admin, policy)
+        .await
+        .unwrap();
     let next = stream.raw().await.unwrap();
     assert_eq!(fields(&next), ["PacketFilter"], "{next:#}");
 }
@@ -428,7 +452,7 @@ async fn nodes_are_told_each_others_client_versions_and_who_administers() {
     let server = server().await;
     let tailnet = &server.state.tailnet;
     tailnet
-        .set_policy(r#"{"tagOwners": {"tag:web": ["alice@"]}, "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
+        .set_policy(Actor::Admin, r#"{"tagOwners": {"tag:web": ["alice@"]}, "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
         .await
         .unwrap();
     let opts = rustscale_auth_preauth::KeyOptions {
@@ -482,7 +506,10 @@ async fn nodes_are_told_each_others_client_versions_and_who_administers() {
         (rustscale_types::Role::Member, false),
         (rustscale_types::Role::NetworkAdmin, true),
     ] {
-        tailnet.set_user_role(alice, role).await.unwrap();
+        tailnet
+            .set_user_role(Actor::Admin, alice, role)
+            .await
+            .unwrap();
         let seen = stream_a
             .until("the role", |m| {
                 m["Node"]["CapMap"].get(admin).is_some() == administers

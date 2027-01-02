@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use rustscale_types::{NodeId, Role, User};
+use rustscale_types::{Actor, NodeId, Role, User};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -151,8 +151,13 @@ impl Site {
     /// A local user with `role`.
     async fn local_user(&self, name: &str, role: Role) -> User {
         let net = &self.state.tailnet;
-        let user = net.create_user(name, Default::default()).await.unwrap();
-        net.set_user_role(user.id, role).await.unwrap();
+        let user = net
+            .create_user(Actor::Admin, name, Default::default())
+            .await
+            .unwrap();
+        net.set_user_role(Actor::Admin, user.id, role)
+            .await
+            .unwrap();
         user
     }
 
@@ -297,7 +302,9 @@ async fn a_member_and_a_stranger_get_no_session() {
     site.signed_in("alice").await;
     let alice = site.users().await.remove(0);
     let net = &site.state.tailnet;
-    net.set_user_role(alice.id, Role::Member).await.unwrap();
+    net.set_user_role(Actor::Admin, alice.id, Role::Member)
+        .await
+        .unwrap();
     site.signed_in("alice").await;
     assert_eq!(site.users().await[0].role, Role::Admin);
 }
@@ -317,12 +324,18 @@ async fn a_member_the_tailnet_knows_is_refused_and_keeps_their_user() {
     let done = site.send("POST", &path, "", None).await;
     let cookie = done.cookie();
     assert_eq!(site.session_info(&cookie).await.user.role, Role::Auditor);
-    net.set_user_role(carol.id, Role::ItAdmin).await.unwrap();
+    net.set_user_role(Actor::Admin, carol.id, Role::ItAdmin)
+        .await
+        .unwrap();
     assert_eq!(site.session_info(&cookie).await.user.role, Role::ItAdmin);
-    net.set_user_role(carol.id, Role::Member).await.unwrap();
+    net.set_user_role(Actor::Admin, carol.id, Role::Member)
+        .await
+        .unwrap();
     assert_eq!(site.session(&cookie).await.status, StatusCode::UNAUTHORIZED);
     // The role back does not bring the old browser back.
-    net.set_user_role(carol.id, Role::Auditor).await.unwrap();
+    net.set_user_role(Actor::Admin, carol.id, Role::Auditor)
+        .await
+        .unwrap();
     assert_eq!(site.session(&cookie).await.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -333,7 +346,13 @@ async fn removing_the_user_ends_their_session() {
     let path = site.link_for("dave").await;
     let cookie = site.send("POST", &path, "", None).await.cookie();
     assert_eq!(site.session(&cookie).await.status, StatusCode::OK);
-    assert!(site.state.tailnet.delete_user(dave.id).await.unwrap());
+    assert!(
+        site.state
+            .tailnet
+            .delete_user(Actor::Admin, dave.id)
+            .await
+            .unwrap()
+    );
     assert_eq!(site.session(&cookie).await.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -477,7 +496,9 @@ async fn a_link_from_the_admin_socket_signs_in_once() {
         .unwrap();
     let path = site.link_for("erin").await;
     let net = &site.state.tailnet;
-    net.set_user_role(erin.id, Role::Member).await.unwrap();
+    net.set_user_role(Actor::Admin, erin.id, Role::Member)
+        .await
+        .unwrap();
     let refused = site.send("POST", &path, "", None).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert!(refused.new_cookies().is_empty());
@@ -864,7 +885,9 @@ async fn the_console_calls_the_api_as_the_person_signed_in() {
 
     // The role is the one held now, not the one signed in with.
     let net = &site.state.tailnet;
-    net.set_user_role(erin.id, Role::Auditor).await.unwrap();
+    net.set_user_role(Actor::Admin, erin.id, Role::Auditor)
+        .await
+        .unwrap();
     let (status, _) = site.call(DEVICES, &cookie, None, None, Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = site
@@ -872,7 +895,9 @@ async fn the_console_calls_the_api_as_the_person_signed_in() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(site.given_name(node).await, "desk");
-    net.set_user_role(erin.id, Role::Member).await.unwrap();
+    net.set_user_role(Actor::Admin, erin.id, Role::Member)
+        .await
+        .unwrap();
     let (status, _) = site.call(DEVICES, &cookie, None, None, Value::Null).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

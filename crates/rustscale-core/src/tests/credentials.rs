@@ -151,7 +151,7 @@ async fn a_role_taken_away_at_any_point_lets_no_token_be_stored_after() {
         // waits for that to end.
         let mut demotion = tokio::spawn({
             let net = net.clone();
-            async move { net.set_user_role(alice, Role::Auditor).await }
+            async move { net.set_user_role(Actor::Admin, alice, Role::Auditor).await }
         });
         let now = tokio::time::timeout(Duration::from_millis(50), &mut demotion).await;
         let tokens = async || store.list_personal_tokens().await.unwrap().len();
@@ -263,8 +263,16 @@ async fn a_key_gives_only_tags_its_creator_and_the_caller_may_give() {
             tags: set(&["ci"]),
             ..client.clone()
         };
-        assert!(net.create_oauth_client(malformed).await.is_err());
-        let client = net.create_oauth_client(client).await.unwrap().id;
+        assert!(
+            net.create_oauth_client(Actor::Admin, malformed)
+                .await
+                .is_err()
+        );
+        let client = net
+            .create_oauth_client(Actor::Admin, client)
+            .await
+            .unwrap()
+            .id;
 
         let by = Actor::OAuthClient(client);
         let held = set(&["tag:a"]);
@@ -289,7 +297,7 @@ async fn a_key_gives_only_tags_its_creator_and_the_caller_may_give() {
         // Nothing is created for a client that is gone.
         assert!(net.delete_auth_key(by, made.id).await.unwrap());
         assert!(!net.delete_auth_key(by, made.id).await.unwrap());
-        assert!(net.delete_oauth_client(client).await.unwrap());
+        assert!(net.delete_oauth_client(Actor::Admin, client).await.unwrap());
         let gone = create(by, &["tag:a"]).await;
         assert!(matches!(gone, Err(CoreError::NotAllowed)), "{gone:?}");
         let token = ApiToken {

@@ -11,8 +11,10 @@
 use std::time::{Duration, SystemTime};
 
 use rustscale_plugin_api::{Identity, NewWebSession, PluginError, WebSession, WebSessionId};
-use rustscale_types::{User, UserId};
+use rustscale_types::{Action, Actor, User, UserId};
 
+use crate::audit::{Target, audit};
+use crate::credentials::still_may;
 use crate::users::keeps_email;
 use crate::{CoreResult, Tailnet, within};
 
@@ -216,13 +218,40 @@ impl Tailnet {
         .await
     }
 
-    /// End a console session. Returns whether there was one.
-    pub async fn close_web_session(&self, id: WebSessionId) -> CoreResult<bool> {
-        let closed = self.store().delete_web_session(id).await?;
-        if closed {
-            tracing::info!(session = id.0, "console session closed");
-        }
-        Ok(closed)
+    /// End a console session. Returns whether there was one. Anyone
+    /// ends their own, as signing out does; another person's takes the
+    /// right to manage users.
+    pub async fn close_web_session(&self, by: Actor, id: WebSessionId) -> CoreResult<bool> {
+        let ctx = self.ctx();
+        let closing = within(&ctx, async {
+            let tx = self.store().begin().await?;
+            let sessions = tx.list_web_sessions().await?;
+            let Some(session) = sessions.into_iter().find(|session| session.id == id) else {
+                return Ok(None);
+            };
+            if by != Actor::User(session.user) {
+                still_may(&*tx, by, Action::WriteUsers).await?;
+            }
+            Ok(tx
+                .delete_web_session(id)
+                .await?
+                .then_some((tx, session.user)))
+        })
+        .await?;
+        let Some((tx, user)) = closing else {
+            return Ok(false);
+        };
+        self.save_unseen(tx, async move {
+            audit!(
+                by,
+                "web-session.delete",
+                Target::WebSession(id),
+                user = user.0,
+                "console session closed"
+            );
+            true
+        })
+        .await
     }
 
     /// Whether a session's time is over at `now`: it ran out, or went
