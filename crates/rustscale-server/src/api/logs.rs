@@ -44,9 +44,7 @@ fn event(record: &AuditRecord) -> Event {
         "node.key-expiry.resume" => ("ENABLE", Some("KEY_EXPIRY")),
         "node.approval.set" if is("approved", "true") => ("APPROVE", None),
         "node.approval.set" => ("REVOKE", None),
-        "node.delete" | "user.delete" | "auth-key.delete" | "oauth-client.delete" => {
-            ("DELETE", None)
-        }
+        "node.delete" | "user.delete" => ("DELETE", None),
         "node.rename" => ("UPDATE", Some("MACHINE_NAME")),
         "node.tags.set" => ("UPDATE", Some("ACL_TAGS")),
         "node.routes.set" => ("UPDATE", Some("ALLOWED_IPS")),
@@ -55,7 +53,11 @@ fn event(record: &AuditRecord) -> Event {
         }
         "user.role.set" => ("UPDATE", Some("USER_ROLE")),
         "auth-key.expire" => ("EXPIRED", None),
-        "auth-key.revoke" | "api-token.delete" => ("REVOKE", None),
+        // Tailscale has no event for a key deleted: deleting one is
+        // how it is revoked there.
+        "auth-key.revoke" | "auth-key.delete" | "oauth-client.delete" | "api-token.delete" => {
+            ("REVOKE", None)
+        }
         "web-session.delete" => ("LOGOUT", None),
         "policy.set" | "policy.delete" => ("UPDATE", Some("ACL")),
         "dns.set" | "zone.create" | "zone.delete" => ("UPDATE", Some("DNS_CONFIG")),
@@ -63,7 +65,15 @@ fn event(record: &AuditRecord) -> Event {
             ("ENABLE", Some("MACHINE_APPROVAL_NEEDED"))
         }
         "tailnet.device-approval.set" => ("DISABLE", Some("MACHINE_APPROVAL_NEEDED")),
-        "ssh-check.decide" if is("allow", "true") => ("APPROVE", None),
+        // What Tailscale has no event for, because it has no such
+        // thing or does not record it: an update of the target, which
+        // no event name of Tailscale's selects. `NODE.APPROVE` is a
+        // device let in, so an SSH check allowed is not told as one.
+        "user.rename"
+        | "node.zone.set"
+        | "node.client.update"
+        | "ssh-check.decide"
+        | "tailnet.addresses.backfill" => ("UPDATE", None),
         _ => ("UPDATE", None),
     };
     (kind, action, property)
@@ -270,4 +280,98 @@ pub(crate) async fn read(state: &AppState, query: Option<&str>) -> ApiResult<Log
         tailnet: state.tailnet.config().base_domain.clone(),
         logs,
     })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::*;
+
+    /// The events of ours that Tailscale has no name for.
+    pub(in crate::api) const OWN_EVENTS: [&str; 3] =
+        ["NODE.UPDATE", "TAILNET.UPDATE", "USER.UPDATE"];
+
+    /// Every action the core records, read from its sources: the name
+    /// that follows who asked in each `audit!`.
+    fn actions() -> BTreeSet<String> {
+        let sources = concat!(env!("CARGO_MANIFEST_DIR"), "/../rustscale-core/src");
+        let mut actions = BTreeSet::new();
+        for file in std::fs::read_dir(sources).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") || path.ends_with("audit.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for after in text.split("audit!(").skip(1) {
+                let name = after.split('"').nth(1).unwrap();
+                actions.insert(name.to_owned());
+            }
+        }
+        assert!(actions.len() >= 30, "{actions:?}");
+        actions
+    }
+
+    /// Every event an action of the core can be told as, with the
+    /// details that decide it given each way.
+    pub(in crate::api) fn events() -> BTreeSet<String> {
+        let mut events = BTreeSet::new();
+        for action in actions() {
+            for flag in ["true", "false", "None"] {
+                let details = ["expiry", "approved", "waits", "allow"]
+                    .map(|name| (name.to_owned(), flag.to_owned()));
+                for target in [
+                    "node:1",
+                    "user:1",
+                    "auth-key:1",
+                    "oauth-client:k1",
+                    "api-token:t1",
+                    "web-session:1",
+                    "zone:lab",
+                    "tailnet",
+                ] {
+                    // An action is recorded of its own kind of target.
+                    let kind = target.split(':').next().unwrap();
+                    let own = match action.split('.').next().unwrap() {
+                        "policy" | "dns" => "tailnet",
+                        "ssh-check" => "node",
+                        kind => kind,
+                    };
+                    if kind != own {
+                        continue;
+                    }
+                    let record = AuditRecord {
+                        id: 1,
+                        at: SystemTime::UNIX_EPOCH,
+                        actor: Actor::Admin,
+                        actor_name: String::new(),
+                        action: action.clone(),
+                        target: target.to_owned(),
+                        details: BTreeMap::from(details.clone()),
+                    };
+                    events.insert(Log::of(&record).event_name());
+                }
+            }
+        }
+        events
+    }
+
+    /// A new action of the core is given its event here by name, and
+    /// not by falling through to an update of its target.
+    #[test]
+    fn every_action_of_the_core_is_given_an_event_by_name() {
+        let mapping = include_str!("logs.rs");
+        let mapping = mapping.split("#[cfg(test)]").next().unwrap();
+        for action in actions() {
+            assert!(mapping.contains(&format!("\"{action}\"")), "{action}");
+        }
+        // Each has an event, and those without a name of Tailscale's
+        // are among them.
+        let events = events();
+        for own in OWN_EVENTS {
+            assert!(events.contains(own), "{own}: {events:?}");
+        }
+        assert!(events.contains("API_KEY.REVOKE"));
+        assert!(!events.contains("API_KEY.DELETE"), "{events:?}");
+    }
 }

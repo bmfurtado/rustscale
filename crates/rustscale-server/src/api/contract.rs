@@ -669,3 +669,24 @@ async fn the_audit_log_is_given_as_tailscales_schema_has_it() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     check_answer(AUDIT_LOG, "GET", status, &body);
 }
+
+/// Every event the audit log can tell is one Tailscale names, so that
+/// its `event` filter finds it, but for the short list of changes
+/// Tailscale has nothing like.
+#[test]
+#[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
+fn the_audit_logs_events_are_tailscales() {
+    let named = &schema()["components"]["parameters"]["event"]["schema"]["items"]["enum"];
+    let named: Vec<&str> = (named.as_array().unwrap().iter())
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert!(named.contains(&"NODE.UPDATE.ACL_TAGS"), "{named:?}");
+    let own = super::logs::tests::OWN_EVENTS;
+    for event in super::logs::tests::events() {
+        let known = named.contains(&event.as_str()) || own.contains(&event.as_str());
+        assert!(known, "{event} is not an event of Tailscale's");
+    }
+    for event in own {
+        assert!(!named.contains(&event), "{event} is Tailscale's now");
+    }
+}

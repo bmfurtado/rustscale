@@ -71,8 +71,16 @@ read ours (#311).
 - The policy file is stored again with every change of it, old and
   new, for 90 days.
 - The mapping to Tailscale's words is a table in the API that a new
-  action of the core has to be added to; one that is not there is told
-  as an update of its target.
+  action of the core has to be added to; a test fails until it is.
+- Every event told is one of Tailscale's event names, so that its
+  `event` filter finds it: a key or client deleted is `API_KEY.REVOKE`,
+  since deleting is how Tailscale revokes one. Five changes have
+  nothing like them there: a user renamed, a device placed in a zone
+  or asked to update its client, an SSH check decided by an
+  administrator, and addresses given to devices that lacked one. They
+  are told as `USER.UPDATE`, `NODE.UPDATE` and `TAILNET.UPDATE`, which
+  are not names of Tailscale's; a tool that asks only for Tailscale's
+  events does not see them.
 
 ## What is left out
 

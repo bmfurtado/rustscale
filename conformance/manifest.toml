@@ -1494,6 +1494,8 @@ missing = "What devices and the server do by themselves (a device joining, login
 tests = [
     "rustscale-server::the_audit_log_tells_who_changed_what",
     "rustscale-server::the_audit_log_is_given_as_tailscales_schema_has_it",
+    "rustscale-server::the_audit_logs_events_are_tailscales",
+    "rustscale-server::every_action_of_the_core_is_given_an_event_by_name",
     "rustscale-server::admin_reads_the_audit_log",
     "rustscale-server::each_scope_opens_its_part_of_the_api_and_no_other",
     "rustscale-core::a_change_is_logged_and_kept_once_with_who_made_it",
