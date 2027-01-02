@@ -1,8 +1,10 @@
 # 0007: Operations happen whole or not at all
 
-Status: proposed (2026-12-25). The maintainer agreed to the design on
-2026-12-25; the pieces are tracked in #37 and arrive one at a time. This
-note says which are built.
+Status: accepted. The maintainer agreed to the design on 2026-12-25 and
+to the note as built on 2027-01-02. Every piece is built but the journal
+of steps taken at an outside service, which waits for the first plugin
+that needs one. Replaced in part by [0029](0029-store-traits.md):
+`Transaction` no longer extends `Store`.
 
 ## The problem
 

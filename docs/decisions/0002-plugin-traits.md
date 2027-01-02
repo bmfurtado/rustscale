@@ -1,6 +1,11 @@
 # 0002: Plugin seams are traits in one API crate
 
-Status: proposed (2026-12-21)
+Status: accepted (2027-01-02), as built. The traits changed
+afterwards, and the text below follows them: [0029](0029-store-traits.md) split `Store` in three and took out
+the traits nothing called, [0030](0030-one-policy-answer.md) changed what
+`PolicyEngine` answers, [0033](0033-login-providers.md) changed
+`InteractiveAuth`, and [0038](0038-third-party-plugins.md) says how
+plugins from others get in.
 
 ## Decision
 

@@ -39,9 +39,24 @@ equivalent. Five layers check this.
    provider. The provider's other acceptance tests need parts of the API
    that are not served, or a person's API key.
 4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
-   CLI command, config key and endpoint. `cargo xtask conformance` fails if a
-   feature marked `partial` or `implemented` has no test, or names one that
-   doesn't exist. CI publishes the table in the job summary.
+   CLI command, config key and endpoint, each with a status:
+   - `implemented`: every behaviour its description names is proven by
+     the tests it lists, through an official client where a client can
+     observe it and at the level of a trait or a command otherwise, and
+     nothing is known to be missing. What was left out on purpose is in
+     the description, with the decision note where there is one. A bug
+     is an issue, not a status.
+   - `partial`: part of it works and is tested. `missing` says what does
+     not, and names the issue that tracks it.
+   - `planned`: nothing is built. `missing` names the issue.
+
+   `cargo xtask conformance` fails if a feature marked `partial` or
+   `implemented` has no test or names one that doesn't exist, if a
+   `partial` or `planned` one has no `missing` with an issue in it, and
+   if an `implemented` one has a `missing`. So the entries that are not
+   `implemented` are the list of what does not work yet. CI publishes the
+   table in the job summary. To move an entry to `implemented`, close
+   what its `missing` names and add the tests that prove it.
 5. **Test quality.** [`cargo-mutants`](https://mutants.rs) breaks the core
    and policy crates in one small way at a time and runs the tests, so
    that tests written alongside the code are shown to check behaviour.

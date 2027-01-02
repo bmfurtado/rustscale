@@ -1,8 +1,11 @@
 //! `cargo xtask conformance [--markdown <path>]`
 //!
 //! Checks `conformance/manifest.toml` (testing-strategy layer 4): every
-//! feature we claim must name tests, and every named test must exist. Prints
-//! a coverage summary and can render the public compatibility page.
+//! feature we claim must name tests, every named test must exist, and a
+//! feature that is not finished must say what is missing and in which
+//! issue. Checks too that every note in `docs/decisions` has a status and
+//! is in the index there. Prints a coverage summary and can render the
+//! public compatibility page.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -27,6 +30,9 @@ struct Feature {
     source: String,
     description: String,
     status: Status,
+    /// What a `partial` or `planned` feature still lacks, with the issue
+    /// that tracks it (`#123`). An `implemented` one has none.
+    missing: Option<String>,
     /// `crate-name::test_fn_name` entries.
     #[serde(default)]
     tests: Vec<String>,
@@ -97,7 +103,8 @@ fn conformance(root: &Path, markdown: Option<&Path>) -> anyhow::Result<()> {
     let manifest: Manifest = toml::from_str(&std::fs::read_to_string(&path)?)
         .with_context(|| format!("parsing {}", path.display()))?;
     let tests = collect_tests(&root.join("crates"))?;
-    let errors = validate(&manifest, &tests);
+    let mut errors = validate(&manifest, &tests);
+    errors.extend(check_decisions(&root.join("docs/decisions"))?);
 
     print_summary(&manifest);
     if let Some(out) = markdown {
@@ -232,8 +239,97 @@ fn validate(manifest: &Manifest, tests: &BTreeSet<String>) -> Vec<String> {
                 errors.push(format!("{}: test {t} not found", f.id));
             }
         }
+        match (&f.missing, f.status) {
+            (Some(_), Status::Implemented) => errors.push(format!(
+                "{}: status implemented, yet `missing` says something is",
+                f.id
+            )),
+            (None, Status::Planned | Status::Partial) => errors.push(format!(
+                "{}: status {} needs `missing`: what it lacks, and the issue",
+                f.id,
+                f.status.label()
+            )),
+            (Some(missing), _) if !names_an_issue(missing) => {
+                errors.push(format!("{}: `missing` names no issue (`#123`)", f.id))
+            }
+            _ => {}
+        }
     }
     errors
+}
+
+/// Whether `text` has a `#` followed by a digit.
+fn names_an_issue(text: &str) -> bool {
+    text.split('#')
+        .skip(1)
+        .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The words a decision note's status may start with.
+const NOTE_STATUSES: &[&str] = &["proposed", "accepted", "replaced", "rejected"];
+
+/// What is wrong with the notes in `dir`: each `NNNN-name.md` needs a
+/// `Status:` line that starts with a word of [`NOTE_STATUSES`], and a
+/// line in `README.md` that links to it and has that word.
+fn check_decisions(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let index = std::fs::read_to_string(dir.join("README.md")).unwrap_or_default();
+    let mut notes = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.ends_with(".md") && name.starts_with(|c: char| c.is_ascii_digit()) {
+            notes.insert(name.to_owned(), std::fs::read_to_string(&path)?);
+        }
+    }
+    Ok(decision_errors(&notes, &index))
+}
+
+fn decision_errors(notes: &BTreeMap<String, String>, index: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (name, text) in notes {
+        let Some(status) = note_status(text) else {
+            errors.push(format!(
+                "docs/decisions/{name}: no `Status:` line that starts with one of {NOTE_STATUSES:?}"
+            ));
+            continue;
+        };
+        let link = format!("]({name})");
+        match index.lines().find(|line| line.contains(&link)) {
+            None => errors.push(format!(
+                "docs/decisions/{name}: not listed in docs/decisions/README.md"
+            )),
+            Some(line) if !line.contains(status) => errors.push(format!(
+                "docs/decisions/{name}: status {status}, but README.md lists it otherwise"
+            )),
+            Some(_) => {}
+        }
+    }
+    for line in index.lines() {
+        for link in line.split("](").skip(1) {
+            let target = link.split(')').next().unwrap_or_default();
+            if target.starts_with(|c: char| c.is_ascii_digit()) && !notes.contains_key(target) {
+                errors.push(format!(
+                    "docs/decisions/README.md: lists {target}, which is not there"
+                ));
+            }
+        }
+    }
+    errors
+}
+
+/// The first word of a note's status, if it is one a note may have.
+fn note_status(text: &str) -> Option<&'static str> {
+    let status = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Status: "))?;
+    let word = status
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or_default();
+    NOTE_STATUSES.iter().copied().find(|known| *known == word)
 }
 
 fn counts(manifest: &Manifest) -> BTreeMap<&str, BTreeMap<Status, usize>> {
@@ -267,18 +363,19 @@ fn print_summary(manifest: &Manifest) {
 fn render_markdown(manifest: &Manifest) -> String {
     let mut s = String::from(
         "# Compatibility\n\nGenerated by `cargo xtask conformance --markdown`. Do not edit by hand.\n\n\
-         | Feature | Area | From | Status | Tests |\n| --- | --- | --- | --- | --- |\n",
+         | Feature | Area | From | Status | Missing | Tests |\n| --- | --- | --- | --- | --- | --- |\n",
     );
     let mut features: Vec<&Feature> = manifest.feature.iter().collect();
     features.sort_by(|a, b| (&a.area, &a.id).cmp(&(&b.area, &b.id)));
     for f in features {
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} |",
             f.description,
             f.area,
             f.source,
             f.status.label(),
+            f.missing.as_deref().unwrap_or_default(),
             f.tests.len()
         );
     }
@@ -296,8 +393,62 @@ mod tests {
             source: "headscale".into(),
             description: "d".into(),
             status,
+            missing: (status != Status::Implemented).then(|| "the rest (#1)".into()),
             tests: tests.iter().map(|t| t.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn unfinished_features_say_what_is_missing_and_where() {
+        let known: BTreeSet<String> = ["c::t1".to_string()].into();
+        let with = |id: &str, status, missing: Option<&str>| Feature {
+            missing: missing.map(str::to_owned),
+            ..feature(id, status, &["c::t1"])
+        };
+        let m = Manifest {
+            feature: vec![
+                with("done", Status::Implemented, None),
+                with("tracked", Status::Partial, Some("half of it (#12)")),
+                with("silent", Status::Partial, None),
+                with("unplanned", Status::Planned, None),
+                with("untracked", Status::Partial, Some("half of it, see # 12")),
+                with("both", Status::Implemented, Some("a bit (#3)")),
+            ],
+        };
+        let errors = validate(&m, &known);
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        assert!(errors[0].starts_with("silent: status partial needs `missing`"));
+        assert!(errors[1].starts_with("unplanned: status planned needs `missing`"));
+        assert!(errors[2].starts_with("untracked: `missing` names no issue"));
+        assert!(errors[3].starts_with("both: status implemented"));
+    }
+
+    #[test]
+    fn decision_notes_need_a_status_and_a_line_in_the_index() {
+        let note = |status: &str| format!("# Title\n\nStatus: {status}\n\nText.\n");
+        let notes: BTreeMap<String, String> = [
+            ("0001-a.md", note("accepted (2026-12-21)")),
+            ("0002-b.md", note("accepted. The maintainer chose it.")),
+            ("0003-c.md", note("proposed")),
+            ("0004-d.md", note("accepted")),
+            ("0005-e.md", note("settled")),
+            ("0006-f.md", "# No status\n".to_owned()),
+        ]
+        .into_iter()
+        .map(|(name, text)| (name.to_owned(), text))
+        .collect();
+        let index = "| [0001](0001-a.md) | A | accepted |\n\
+                     | [0002](0002-b.md) | B | accepted |\n\
+                     | [0003](0003-c.md) | C | accepted |\n\
+                     | [0009](0009-gone.md) | G | accepted |\n\
+                     See [the guide](../testing.md).\n";
+        let errors = decision_errors(&notes, index);
+        assert_eq!(errors.len(), 5, "{errors:?}");
+        assert!(errors[0].contains("0003-c.md: status proposed, but"));
+        assert!(errors[1].contains("0004-d.md: not listed"));
+        assert!(errors[2].contains("0005-e.md: no `Status:` line"));
+        assert!(errors[3].contains("0006-f.md: no `Status:` line"));
+        assert!(errors[4].contains("lists 0009-gone.md"));
     }
 
     #[test]
