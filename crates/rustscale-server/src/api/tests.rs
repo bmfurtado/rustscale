@@ -1181,16 +1181,16 @@ async fn roles_are_given_as_tailscale_lets_them_be() {
     assert_eq!(set(&owners, &nobody, "admin").await, 404);
 }
 
-/// Users are removed through Tailscale's endpoint, by those it lets
-/// remove them there.
+/// Users are removed through Tailscale's endpoint, by those who manage
+/// users. Someone may remove themselves, but not the last Owner.
 #[tokio::test]
-async fn users_are_removed_as_tailscale_lets_them_be() {
+async fn users_are_removed_by_those_who_manage_them() {
     let state = state().await;
     let app = router(state.clone());
     let store = &state.tailnet.plugins().store;
     let (owner, owners) = person(&state, "olga", Role::Owner).await;
     let (admin, admins) = person(&state, "adam", Role::Admin).await;
-    let (_, networks) = person(&state, "nora", Role::NetworkAdmin).await;
+    let (nora, networks) = person(&state, "nora", Role::NetworkAdmin).await;
     let bob = store.create_user("bob").await.unwrap();
     let carl = store.create_user("carl").await.unwrap();
     let client = token(&state, &["users"], &[]).await;
@@ -1201,30 +1201,36 @@ async fn users_are_removed_as_tailscale_lets_them_be() {
     };
     let there = async |user: &User| store.get_user(user.id).await.unwrap().is_some();
 
-    // Not with a role that does not manage users.
+    // Not with a role that does not manage users, not even themselves.
     assert_eq!(delete(&networks, &bob).await.0, 403);
-    // Nobody removes themselves.
-    for (token, user) in [(&owners, &owner), (&admins, &admin)] {
-        let (status, message) = delete(token, user).await;
-        assert_eq!(status, 403);
-        assert_eq!(message.as_deref(), Some("you cannot remove your own user"));
-        assert!(there(user).await);
-    }
+    assert_eq!(delete(&networks, &nora).await.0, 403);
+    // The last Owner does not remove themselves.
+    let (status, message) = delete(&owners, &owner).await;
+    assert_eq!(status, 403);
+    assert!(message.unwrap().starts_with("the last Owner cannot remove"));
     // Only an Owner removes an Owner.
     for token in [&admins, &client] {
         assert_eq!(delete(token, &owner).await.0, 403);
     }
-    assert!(there(&owner).await && there(&bob).await);
+    assert!(there(&owner).await && there(&bob).await && there(&nora).await);
 
     assert_eq!(delete(&admins, &bob).await, (200, None));
     assert!(!there(&bob).await);
     assert_eq!(delete(&admins, &bob).await.0, 404);
     assert_eq!(delete(&client, &carl).await.0, 200);
-    assert_eq!(delete(&owners, &admin).await.0, 200);
-    // A token of someone who is gone opens nothing.
-    assert_eq!(delete(&admins, &owner).await.0, 401);
+    // An administrator removes themselves, and their token then opens
+    // nothing.
+    assert_eq!(delete(&admins, &admin).await.0, 200);
+    assert!(!there(&admin).await);
+    assert_eq!(delete(&admins, &nora).await.0, 401);
+    // With a second Owner the first may leave; the second is then the
+    // last.
+    let (other, others) = person(&state, "otto", Role::Owner).await;
+    assert_eq!(delete(&owners, &owner).await.0, 200);
+    assert_eq!(delete(&others, &other).await.0, 403);
+    assert!(there(&other).await);
     let nobody = format!("/api/v2/users/{}/delete", "x");
-    let (status, _) = call(&app, Some(&owners), "POST", &nobody, None).await;
+    let (status, _) = call(&app, Some(&others), "POST", &nobody, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // The log names who removed whom.
@@ -1238,7 +1244,12 @@ async fn users_are_removed_as_tailscale_lets_them_be() {
     assert!(matches!(by_client, Actor::OAuthClient(_)), "{removed:?}");
     assert_eq!(
         removed,
-        [Actor::User(admin.id), by_client, Actor::User(owner.id)]
+        [
+            Actor::User(admin.id),
+            by_client,
+            Actor::User(admin.id),
+            Actor::User(owner.id)
+        ]
     );
 }
 

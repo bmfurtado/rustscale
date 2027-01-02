@@ -307,7 +307,7 @@ impl From<CoreError> for ApiError {
             }
             CoreError::NotAllowed
             | CoreError::OwnRole
-            | CoreError::OwnUser
+            | CoreError::LastOwner
             | CoreError::NotAnOwner => Self::new(StatusCode::FORBIDDEN, e.to_string()),
             CoreError::TimedOut => Self::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
             e => {

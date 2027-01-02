@@ -1,7 +1,7 @@
 # 0050: The shape of rustscale's own part of the API
 
-Status: proposed. The maintainer has not yet agreed to it; the code
-for users follows it.
+Status: accepted. The maintainer agreed on 2027-01-02, and chose that
+someone may remove their own user, except the last Owner.
 
 ## The problem
 
@@ -50,17 +50,28 @@ user.
     what changing them there needs (scope `users`).
 - **Roles and removal stay Tailscale's**: `POST /api/v2/users/{id}/role`
   and `POST /api/v2/users/{id}/delete`. The `users` command uses them.
-- **Nobody removes their own user.** Tailscale's API says of its
-  delete endpoint that "user-based access tokens cannot delete their
-  own user". The core refuses it, so it holds for the API and the
-  console alike. The administrator at the socket is no user and
+- **Someone who manages users may remove their own user, except the
+  last Owner.** Tailscale's API says of its delete endpoint that
+  "user-based access tokens cannot delete their own user"; here an
+  administrator can leave without asking another. What that would risk
+  is a tailnet nobody can manage: the last Owner removing themselves,
+  by mistake or from a script that goes through every user. The core
+  refuses that one case, in the transaction that removes the user, so
+  it holds for the API and the console alike and two Owners cannot
+  both leave at once. The administrator at the socket is no user and
   removes anyone; only an Owner removes an Owner
   ([0047](0047-who-asks-for-a-change.md)).
+
+  The other ways were Tailscale's, refusing everyone, and allowing it
+  without a check.
 
 ## What it costs
 
 - `users --output json` changes: `id` is a string, and `display_name`,
   `picture_url` and `login` are `displayName`, `profilePicUrl` and
   `loginName`.
-- A tailnet whose only administrator wants to leave has to be handed
-  to someone else first, or the user removed at the server.
+- Here rustscale differs from Tailscale's API: a program that relies
+  on a token never removing its own user finds that it can.
+- A tailnet with no Owner, only other administrators, is not kept from
+  losing its last one; the socket's administrator can always make
+  another.

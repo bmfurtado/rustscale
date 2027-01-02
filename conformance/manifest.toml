@@ -1474,14 +1474,14 @@ tests = [
 id = "api.users"
 area = "api-v2"
 source = "tailscale-api"
-description = "List and read users, give them roles and delete them (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`, `/users/{id}/delete`), with when each was last seen and whether that makes them `active` or `idle`; `created` is left out for users from before the store kept it; a role given lasts until the next login where `[oidc] role_groups` is set; a deleted user's devices and keys go with them, and as on Tailscale nobody deletes themselves"
+description = "List and read users, give them roles and delete them (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`, `/users/{id}/delete`), with when each was last seen and whether that makes them `active` or `idle`; `created` is left out for users from before the store kept it; a role given lasts until the next login where `[oidc] role_groups` is set; a deleted user's devices and keys go with them; someone who manages users may delete themselves, except the last Owner (docs/decisions/0050)"
 status = "partial"
 missing = "Approving, suspending and restoring users (#302)"
 tests = [
     "rustscale-server::users_are_listed_and_read",
     "rustscale-server::roles_are_given_as_tailscale_lets_them_be",
-    "rustscale-server::users_are_removed_as_tailscale_lets_them_be",
-    "rustscale-core::nobody_removes_themselves",
+    "rustscale-server::users_are_removed_by_those_who_manage_them",
+    "rustscale-core::the_last_owner_does_not_remove_themselves",
     "rustscale-server::users_are_given_as_tailscales_schema_has_them",
     "rustscale-server::a_person_calls_the_api_with_their_own_access_token",
 ]

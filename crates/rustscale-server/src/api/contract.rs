@@ -626,14 +626,16 @@ async fn users_are_given_as_tailscales_schema_has_them() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     check_answer(USER, "GET", status, &body);
 
-    // Nobody removes themselves: alice is the first user.
-    for (id, expected) in [
-        (1, StatusCode::FORBIDDEN),
-        (bob.id.0, StatusCode::OK),
-        (bob.id.0, StatusCode::NOT_FOUND),
+    // Refused to one who does not manage users, then done, then
+    // nobody to remove.
+    let (_, networks) = super::tests::person(&state, "nora", Role::NetworkAdmin).await;
+    for (token, expected) in [
+        (Some(networks.as_str()), StatusCode::FORBIDDEN),
+        (admins, StatusCode::OK),
+        (admins, StatusCode::NOT_FOUND),
     ] {
-        let path = format!("/api/v2/users/{id}/delete");
-        let (status, body) = call(&app, admins, "POST", &path, None).await;
+        let path = format!("/api/v2/users/{}/delete", bob.id.0);
+        let (status, body) = call(&app, token, "POST", &path, None).await;
         assert_eq!(status, expected, "{body}");
         check_answer(USER_DELETE, "POST", status, &body);
     }

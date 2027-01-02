@@ -125,17 +125,27 @@ impl Tailnet {
     /// created for others, which carried their right to tags. Returns
     /// whether the user existed. A tagged node they registered is not
     /// theirs: it stays and belongs to its tags alone from then on.
+    ///
+    /// Anyone who may remove users may remove themselves, except the
+    /// last Owner. The administrator at the socket removes anyone.
     pub async fn delete_user(&self, by: Actor, id: UserId) -> CoreResult<bool> {
-        if by == Actor::User(id) {
-            return Err(CoreError::OwnUser);
-        }
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             still_may(&*tx, by, Action::WriteUsers).await?;
-            if tx.get_user(id).await?.is_none() {
+            let Some(user) = tx.get_user(id).await? else {
                 return Ok(None);
-            }
+            };
             spares_an_owner(&*tx, by, id).await?;
+            // Someone may remove themselves, but not the last Owner: with
+            // them would go the only one who can make another. Asked in
+            // the transaction, so that two Owners cannot both leave.
+            if by == Actor::User(id) && user.role == Role::Owner {
+                let users = tx.list_users().await?;
+                let others = users.iter().filter(|u| u.id != id);
+                if !others.into_iter().any(|u| u.role == Role::Owner) {
+                    return Err(CoreError::LastOwner);
+                }
+            }
             let (mut deleted, mut kept) = (Vec::new(), 0);
             for mut node in tx.list_nodes().await? {
                 if node.user != Some(id) {

@@ -181,8 +181,8 @@ pub(super) async fn set_role(
 
 /// `POST /api/v2/users/{id}/delete`: remove the user with their devices,
 /// their pre-auth keys and the keys they created for other users. Tagged
-/// nodes stay. As on Tailscale nobody removes themselves, and only an
-/// Owner removes an Owner.
+/// nodes stay. Only an Owner removes an Owner, and the last Owner does
+/// not remove themselves.
 pub(super) async fn delete(
     State(state): State<AppState>,
     caller: Caller,
