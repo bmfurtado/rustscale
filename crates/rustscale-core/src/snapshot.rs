@@ -84,7 +84,15 @@ impl Tailnet {
         let mut nodes = tx.list_nodes().await?;
         self.forget_deleted(&nodes);
         for node in &mut nodes {
-            self.as_served(node);
+            // Said here alone, once for each generation, and not each
+            // time a listing reads the node.
+            if let Some(reason) = self.as_served(node) {
+                tracing::warn!(
+                    node = node.id.0,
+                    %reason,
+                    "leaving out what a node reported of itself until it reports again"
+                );
+            }
         }
         // A device that waits for approval is not part of the tailnet.
         let (nodes, waiting) = nodes.into_iter().partition(|node| node.approved);
@@ -110,19 +118,16 @@ impl Tailnet {
     }
 
     /// Leave out of a stored `node` what no client is told of it, so that
-    /// maps and listings show the same node.
-    pub(crate) fn as_served(&self, node: &mut Node) {
+    /// maps and listings show the same node. Returns why its `Hostinfo`
+    /// was left out, if it was.
+    pub(crate) fn as_served(&self, node: &mut Node) -> Option<String> {
         // Clients refuse a whole map over one `Hostinfo` they cannot
         // read. The server takes none in; this is for one a store
         // still holds from before it checked.
-        if let Some(hostinfo) = &mut node.hostinfo
-            && let Err(e) = check_hostinfo(hostinfo)
-        {
-            tracing::warn!(
-                node = node.id.0,
-                reason = %e,
-                "leaving out what a node reported of itself until it reports again"
-            );
+        let unreadable = (node.hostinfo.as_mut())
+            .and_then(|hostinfo| check_hostinfo(hostinfo).err())
+            .map(|e| e.to_string());
+        if unreadable.is_some() {
             node.hostinfo = None;
         }
         // An approved route that is never served (see `routes::is_served`)
@@ -132,6 +137,7 @@ impl Tailnet {
         let config = &self.inner.config;
         node.approved_routes
             .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
+        unreadable
     }
 
     /// What the policy in force means for the tailnet of `snapshot`. The
