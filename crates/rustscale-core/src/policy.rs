@@ -179,6 +179,7 @@ impl Tailnet {
                 "policy.set",
                 Target::Tailnet,
                 version,
+                bytes = text.len(),
                 new = text,
                 "policy replaced"
             ),

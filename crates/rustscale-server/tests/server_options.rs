@@ -100,6 +100,30 @@ fn the_audit_command_shows_what_was_changed() {
     let by_nobody = server.admin(&["audit", "--actor", "~alice"]).unwrap();
     assert_eq!(by_nobody["logs"], serde_json::json!([]));
 
+    // A policy file is told whole by its record, before and after,
+    // and by its length in the line the server logs: the line stays
+    // one line.
+    let policy = |port: u16| {
+        format!(
+            "{{\n  \"acls\": [{{\"action\": \"accept\", \"src\": [\"*\"], \"dst\": [\"*:{port}\"]}}]\n}}"
+        )
+    };
+    server.set_policy(&policy(22)).unwrap();
+    server.set_policy(&policy(443)).unwrap();
+    let log = server.admin(&["audit", "--event", "TAILNET.UPDATE.ACL"]);
+    let log = log.unwrap();
+    let last = log["logs"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["old"], policy(22), "{last}");
+    assert_eq!(last["new"], policy(443), "{last}");
+    let said = server.logs();
+    let lines: Vec<&str> = (said.lines())
+        .filter(|line| line.contains("policy.set"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    let bytes = format!("bytes={}", policy(443).len());
+    assert!(lines[1].contains(&bytes), "{}", lines[1]);
+    assert!(!said.contains("accept"), "{said}");
+
     let refused = server.admin_text(&["audit", "--since", "soon"]);
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("invalid --since"), "{refused}");

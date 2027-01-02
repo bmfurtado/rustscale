@@ -45,8 +45,9 @@ read ours (#311).
   (required), `actor`, `target`, `event`.
 - **`old` and `new`** are given for the policy file and for a user's
   role. Other changes tell the new value in `actionDetails`.
-- **The line in the log leaves out a detail longer than 200 bytes**,
-  which is the policy file; the record has it.
+- **The line in the log leaves out a detail longer than 200 bytes or
+  of more than one line**, which is the policy file, old and new; the
+  line tells its length, as before, and the record has the text.
 - **`origin` is worked out from who asked**, because the core is not
   told which way a request came: a person's is `ADMIN_CONSOLE`, an
   OAuth client's `CONFIG_API`, the administrator's at the socket

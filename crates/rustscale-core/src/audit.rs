@@ -114,11 +114,12 @@ impl Entry {
         Ok(())
     }
 
-    /// Write the line of the change to the log. A detail too long for
-    /// a line, such as a policy file, is left to the stored record.
+    /// Write the line of the change to the log. A detail that is too
+    /// long for a line or would break it, such as a policy file, is
+    /// left to the stored record.
     pub(crate) fn log(&self) {
         let details: Vec<String> = (self.details.iter())
-            .filter(|(_, value)| value.len() <= LONGEST_LOGGED)
+            .filter(|(_, value)| value.len() <= LONGEST_LOGGED && !value.contains('\n'))
             .map(|(name, value)| format!("{name}={value}"))
             .collect();
         tracing::info!(
