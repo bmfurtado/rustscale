@@ -4,6 +4,7 @@ use super::*;
 
 /// A server of `config` that has started as the program starts it, with
 /// what runs beside it: the URLs of `derp.urls` are read at that start.
+#[cfg(feature = "derp-url")]
 async fn started(config: Config) -> Server {
     let key = Arc::new(ControlKey::generate().unwrap());
     let state = AppState::build(&config, key, &[]).await.unwrap();
