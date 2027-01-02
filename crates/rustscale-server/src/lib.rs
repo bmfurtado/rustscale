@@ -438,9 +438,14 @@ async fn tailnet_from(
         tailnet.set_extra_records(records);
         background.run("extra-records", {
             let (tailnet, path) = (tailnet.clone(), path.clone());
-            // Started again, it gives the tailnet the file's records if
-            // they are not these, which changes nothing if it had them.
-            move || follow_extra_records(tailnet.clone(), path.clone(), text.clone())
+            // Only the first run knows what the tailnet was given. One
+            // started again cannot tell what the run before it got to,
+            // and gives the tailnet whatever the file holds.
+            let read_at_start = std::sync::Mutex::new(Some(text));
+            move || {
+                let mut known = read_at_start.lock().unwrap_or_else(|e| e.into_inner());
+                follow_extra_records(tailnet.clone(), path.clone(), known.take())
+            }
         });
     }
     // Ephemeral nodes left over from before the restart get the same
@@ -608,10 +613,15 @@ const EXTRA_RECORDS_INTERVAL: Duration = if cfg!(test) {
 
 /// Read the extra records file again and again, and give the tailnet
 /// its records whenever its text is
-/// not `last` any more. A file that is missing or cannot be used leaves
+/// not `last` any more; with no `last`, at the first reading whatever it
+/// holds. A file that is missing or cannot be used leaves
 /// the records as they were: it may be in the middle of being replaced,
 /// and names that vanish for a moment break more than stale ones.
-async fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: String) {
+async fn follow_extra_records(
+    tailnet: Tailnet,
+    path: std::path::PathBuf,
+    mut last: Option<String>,
+) {
     {
         let mut unreadable = false;
         loop {
@@ -629,7 +639,7 @@ async fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut la
                 }
             };
             unreadable = false;
-            if text == last {
+            if last.as_ref() == Some(&text) {
                 continue;
             }
             match config::extra_records_from_json(&text) {
@@ -643,7 +653,7 @@ async fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut la
                 Err(error) => tracing::warn!(path = %path.display(), %error,
                     "the extra records file cannot be used; keeping the last records"),
             }
-            last = text;
+            last = Some(text);
         }
     }
 }
@@ -1028,6 +1038,33 @@ mod tests {
         state.background.stop().await;
         let (status, body) = health_of(&app).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+    }
+
+    /// The task that follows the extra records file, started again after
+    /// it ended, does not know what the tailnet was last given.
+    #[tokio::test]
+    async fn following_the_extra_records_file_again_starts_from_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.json");
+        let at_start = r#"[{"name": "a.example.com", "type": "A", "value": "192.0.2.1"}]"#;
+        std::fs::write(&path, at_start).unwrap();
+        let tailnet = state().await.tailnet;
+        let given = || tailnet.extra_records().len();
+        let follow = |last: Option<&str>| {
+            let following =
+                follow_extra_records(tailnet.clone(), path.clone(), last.map(str::to_owned));
+            tokio::time::timeout(EXTRA_RECORDS_INTERVAL * 6, following)
+        };
+
+        // The file changed and was changed back while the tailnet kept
+        // other records: a run that goes by the text read at start sees
+        // nothing to do, one that was started again gives the tailnet
+        // the file's.
+        assert_eq!(given(), 0);
+        follow(Some(at_start)).await.unwrap_err();
+        assert_eq!(given(), 0);
+        follow(None).await.unwrap_err();
+        assert_eq!(given(), 1);
     }
 
     /// What a server started from a config keeps doing on its own is
