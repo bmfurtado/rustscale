@@ -2,6 +2,8 @@
 
 Status: accepted. The maintainer chose to have the limits on by default,
 and to read `X-Forwarded-For` only from trusted proxies (2027-01-01).
+Point 9 was added later: the maintainer chose to have it always on
+(2027-01-02).
 
 ## The problem
 
@@ -96,5 +98,11 @@ none of the three things above.
   harm. But proxies keep connections to use them again (nginx for one
   minute by default, Caddy for two), and one that the server closes just
   as the proxy sends a request on it is an error for a client.
+- While no proxy is listed, a connection from a private network may be a
+  proxy's, and nothing tells before its first request. So clients that
+  connect from one directly share the limit in all. Listing a proxy, or
+  any address where there is none, ends that.
+- Point 9 could be left to the reverse proxy. A server that clients reach
+  directly would then stay open to such connections.
 - An answer that takes longer than three minutes to send is cut off. The
   largest are the console's files, of a few hundred kilobytes.
