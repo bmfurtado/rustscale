@@ -1,6 +1,6 @@
 # 0046: What `/health` answers
 
-Status: proposed.
+Status: accepted by the maintainer (2027-01-02).
 
 ## Context
 
@@ -11,13 +11,12 @@ restarted.
 
 The server now knows two things it did not: whether its store answers,
 and whether a piece of its recurring work (`connected-nodes`,
-`router-probes`, `extra-records`, `relay-maps`, `client-versions`,
-`stun`) has ended and waits to be started again.
+`router-probes`, `extra-records`, `client-versions`, `stun`) has ended and waits to be started again.
 
 Tailscale's own service has nothing to compare with. Headscale's
 `/health` fails only when its database does not answer a ping.
 
-## Proposed
+## Decision
 
 1. **The store decides the status.** 503 while a small read fails or
    takes more than 5 seconds, 200 otherwise. Without the store no client
@@ -49,5 +48,6 @@ Tailscale's own service has nothing to compare with. Headscale's
 
 - A task that keeps ending shows only to somebody who reads the body,
   the log or the metrics.
-- A plugin's own tasks, once plugins have them (#293), are reported the
-  same way.
+- The work a plugin runs beside the server (note 0045) is reported
+  the same way: named after `ok` while it waits to be run again, and
+  counted in `rustscale_plugin_work_failures_total`.

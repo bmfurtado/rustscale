@@ -83,6 +83,12 @@ struct TaskLabels {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct WorkLabels {
+    plugin: String,
+    work: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
 struct RequestLabels {
     method: &'static str,
     path: String,
@@ -108,6 +114,7 @@ pub struct Metrics {
     http_requests: Family<RequestLabels, Counter>,
     http_duration: Family<RouteLabels, Histogram>,
     store_duration: store::Timings,
+    plugin_work_failures: Family<WorkLabels, Counter>,
 }
 
 impl Default for Metrics {
@@ -175,6 +182,12 @@ impl Metrics {
             Unit::Seconds,
             store_duration.clone(),
         );
+        let plugin_work_failures = Family::<WorkLabels, Counter>::default();
+        registry.register(
+            "plugin_work_failures",
+            "Times the background work of a plugin failed or panicked and was started again",
+            plugin_work_failures.clone(),
+        );
         Self {
             registry,
             nodes_connected,
@@ -185,7 +198,17 @@ impl Metrics {
             http_requests,
             http_duration,
             store_duration,
+            plugin_work_failures,
         }
+    }
+
+    /// The work called `work` of `plugin` failed and is started again.
+    pub(crate) fn plugin_work_failed(&self, plugin: &str, work: &'static str) {
+        let labels = WorkLabels {
+            plugin: plugin.to_owned(),
+            work,
+        };
+        self.plugin_work_failures.get_or_create(&labels).inc();
     }
 
     /// `store`, with every call on it timed in these metrics.

@@ -27,6 +27,7 @@ mod dns;
 mod error;
 mod plugin;
 mod policy;
+mod service;
 mod store;
 
 #[cfg(feature = "testing")]
@@ -45,10 +46,11 @@ pub use context::{Ctx, RequestId, StateCtx};
 pub use derp::{DerpSource, StaticDerpSource};
 pub use dns::{DnsPropagation, DnsProvider, PublicRecord, TxtRecord};
 pub use error::{PluginError, PluginResult};
-pub use plugin::{Extension, OpenStore, Plugin, Settings, StorePurpose};
+pub use plugin::{Extension, OpenStore, Plugin, Settings, StorePurpose, parse_duration};
 pub use policy::{
     AllowAll, PolicyEngine, RouterRoutes, TagGiver, TailnetPolicy, TailnetView, tags_not_permitted,
 };
+pub use service::{Host, HostOps, Service, Work};
 pub use store::{
     LocalProfile, NewAuthKey, NewNode, NewOAuthClient, NewWebSession, SshCheckProof, Store,
     StoreOps, Transaction, WebSession, WebSessionId,

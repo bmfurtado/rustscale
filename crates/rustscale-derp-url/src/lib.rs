@@ -2,15 +2,17 @@
 //! public relays Tailscale serves at
 //! `https://controlplane.tailscale.com/derpmap/default`.
 
+mod plugin;
 mod wire;
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
-use rustscale_plugin_api::{Ctx, DerpSource, PluginResult, async_trait};
+use rustscale_plugin_api::{Ctx, DerpSource, Host, PluginResult, Service, async_trait};
 use rustscale_types::DerpMap;
 
+pub use plugin::{DerpUrl, Fetched};
 pub use wire::{ParseError, parse};
 
 /// The list of the DERP relays Tailscale runs for its own users.
@@ -21,6 +23,10 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Largest map accepted. Tailscale's is about 15 kB.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// How often the URLs are read again unless
+/// [`UrlDerpSource::refresh_every`] says otherwise. Headscale's default.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 3600);
 
 /// How soon a URL that has not answered since startup is asked again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -110,6 +116,10 @@ fn label(url: &Url) -> String {
 /// that cannot be read keeps the map it served before, or adds nothing if
 /// it has not been read yet. Later URLs override regions of earlier ones
 /// that have the same id.
+///
+/// As a [`Service`] it reads every URL once when the server starts,
+/// without failing the start for one that cannot be read, and again
+/// every interval from then on, telling the server when the map changed.
 #[derive(Debug)]
 pub struct UrlDerpSource {
     /// For https URLs. Uses the proxy the environment names
@@ -119,13 +129,14 @@ pub struct UrlDerpSource {
     /// or the map would cross the network unauthenticated after all.
     local: reqwest::Client,
     urls: Vec<Url>,
+    interval: Duration,
     /// The last map read from each URL.
     maps: RwLock<Vec<Option<DerpMap>>>,
 }
 
 impl UrlDerpSource {
-    /// A source for `urls` that has read nothing yet: call
-    /// [`refresh`](Self::refresh) before serving.
+    /// A source for `urls` that has read nothing yet: start it as a
+    /// [`Service`], or call [`refresh`](Self::refresh), before serving.
     pub fn new<S: AsRef<str>>(urls: &[S]) -> Result<Self, ConfigError> {
         let urls = urls
             .iter()
@@ -150,7 +161,15 @@ impl UrlDerpSource {
             local: build(client().no_proxy())?,
             maps: RwLock::new(vec![None; urls.len()]),
             urls,
+            interval: REFRESH_INTERVAL,
         })
+    }
+
+    /// The same source, reading its URLs again every `interval` once it
+    /// is started.
+    pub fn refresh_every(mut self, interval: Duration) -> Self {
+        self.interval = interval;
+        self
     }
 
     /// Fetch every URL once. Failures are logged and leave that URL's
@@ -171,13 +190,15 @@ impl UrlDerpSource {
             let maps = self.maps.read().unwrap_or_else(|e| e.into_inner());
             maps.iter().map(Option::is_some).collect()
         };
+        // All at once: together they take no longer than the slowest,
+        // which the start of a server waits for.
+        let asked = self.urls.iter().enumerate();
+        let asked = asked.filter(|(index, _)| !(only_unread && read[*index]));
+        let answers = asked.map(async |(index, url)| (index, url, self.fetch(url).await));
         let mut fetched = Vec::new();
         let mut failed = 0;
-        for (index, url) in self.urls.iter().enumerate() {
-            if only_unread && read[index] {
-                continue;
-            }
-            match self.fetch(url).await {
+        for (index, url, answer) in futures_util::future::join_all(answers).await {
+            match answer {
                 Ok(map) => {
                     tracing::debug!(url = %label(url), regions = map.regions.len(), "read DERP map");
                     fetched.push((index, map));
@@ -241,12 +262,12 @@ impl UrlDerpSource {
         maps.iter().any(Option::is_none)
     }
 
-    /// Fetch again every `interval`, without end, and call `on_change`
-    /// whenever the map this source serves has changed. A URL that has
-    /// never been read is retried sooner, on its own.
-    pub async fn keep_fresh(&self, interval: Duration, on_change: impl Fn()) {
+    /// Fetch again every interval for as long as the server runs, and
+    /// tell `host` whenever the map this source serves has changed. A
+    /// URL that has never been read is retried sooner, on its own.
+    async fn keep_fresh(&self, host: &Host) -> PluginResult<()> {
         use tokio::time::Instant;
-        let mut next_full = Instant::now() + interval;
+        let mut next_full = Instant::now() + self.interval;
         loop {
             let retry_at = Instant::now() + RETRY_INTERVAL;
             let refresh = if self.is_incomplete() && retry_at < next_full {
@@ -254,14 +275,33 @@ impl UrlDerpSource {
                 self.retry_unread().await
             } else {
                 tokio::time::sleep_until(next_full).await;
-                next_full = Instant::now() + interval;
+                next_full = Instant::now() + self.interval;
                 self.refresh().await
             };
             if refresh.changed {
                 tracing::info!("the fetched DERP map changed");
-                on_change();
+                host.changed();
             }
         }
+    }
+}
+
+#[async_trait]
+impl Service for UrlDerpSource {
+    async fn start(self: Arc<Self>, host: Host) -> PluginResult<()> {
+        // The server starts whether or not the maps can be read: they
+        // are someone else's service, and nodes that are already
+        // connected should not wait for it. However many URLs there
+        // are, this takes no longer than one fetch may.
+        let read = self.refresh().await;
+        let regions = self.current().regions.len();
+        tracing::info!(regions, failed_urls = read.failed, "fetched DERP maps");
+        let spawner = host.clone();
+        spawner.spawn("refresh", move || {
+            let (source, host) = (Arc::clone(&self), host.clone());
+            async move { source.keep_fresh(&host).await }
+        });
+        Ok(())
     }
 }
 
