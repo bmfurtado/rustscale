@@ -36,7 +36,9 @@ pub(crate) enum Target<'a> {
     Node(NodeId),
     User(UserId),
     AuthKey(AuthKeyId),
-    OAuthClient(OAuthClientId),
+    /// An OAuth client, by the id it shows, which is what names it
+    /// as an actor too.
+    OAuthClient(&'a str),
     /// A personal access token, by its public part.
     Token(&'a str),
     Zone(&'a str),
@@ -51,7 +53,7 @@ impl fmt::Display for Target<'_> {
             Target::Node(id) => write!(f, "node:{}", id.0),
             Target::User(id) => write!(f, "user:{}", id.0),
             Target::AuthKey(id) => write!(f, "auth-key:{}", id.0),
-            Target::OAuthClient(id) => write!(f, "oauth-client:{}", id.0),
+            Target::OAuthClient(client_id) => write!(f, "oauth-client:{client_id}"),
             Target::Token(prefix) => write!(f, "api-token:{prefix}"),
             Target::Zone(name) => write!(f, "zone:{name}"),
             Target::WebSession(id) => write!(f, "web-session:{}", id.0),

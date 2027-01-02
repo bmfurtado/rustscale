@@ -105,6 +105,9 @@ pub(crate) struct Log {
     #[serde(skip_serializing_if = "Option::is_none")]
     new: Option<Value>,
     action_details: String,
+    /// The target as the core names it, by kind and id.
+    #[serde(skip)]
+    named: String,
 }
 
 impl Log {
@@ -161,6 +164,7 @@ impl Log {
             old: text("old"),
             new: text("new"),
             action_details: details,
+            named: record.target.clone(),
         }
     }
 
@@ -227,7 +231,11 @@ impl Asked {
             Some(part) => (log.actor.login_name.to_lowercase()).contains(&part.to_lowercase()),
             None => log.actor.id == filter,
         };
-        let target = |filter: &str| log.target.id.contains(filter);
+        // A target by any part of its id, as on Tailscale, whose ids
+        // are unlike each other. Ours are numbers that a device and a
+        // user can share, so one is also asked for by kind and id, as
+        // the core names it: `node:7`.
+        let target = |filter: &str| log.target.id.contains(filter) || log.named == filter;
         let event = log.event_name();
         any(&self.actors, &actor)
             && any(&self.targets, &target)

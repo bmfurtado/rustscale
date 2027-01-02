@@ -52,8 +52,13 @@ read ours (#311).
   told which way a request came: a person's is `ADMIN_CONSOLE`, an
   OAuth client's `CONFIG_API`, the administrator's at the socket
   `CONTROL`.
-- **An OAuth client is named by the id it shows**, not the number the
-  store gave it, which a user may have too.
+- **An OAuth client is named by the id it shows**, as an actor and as
+  a target, not the number the store gave it, which a user may have
+  too.
+- **The `target` filter matches any part of a target's id**, as
+  Tailscale's does. Tailscale's ids are unlike each other; ours are
+  numbers that a device and a user can share, so the filter also takes
+  one thing by kind and id, as the core names it: `node:7`.
 - **Every role but Member reads the log**, as on Tailscale: it is one
   more thing the role table lets be read (`Action::ReadAuditLog`).
 - **`rustscale audit`** shows it at the server's own socket, for the

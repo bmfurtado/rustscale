@@ -297,8 +297,7 @@ impl Tailnet {
         let entry = audit!(
             by,
             "oauth-client.create",
-            Target::OAuthClient(client.id),
-            client = %client.client_id,
+            Target::OAuthClient(&client.client_id),
             scopes = ?client.scopes,
             tags = ?client.tags,
             "OAuth client created"
@@ -318,16 +317,19 @@ impl Tailnet {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             still_may(&*tx, by, Action::WriteKeys).await?;
-            Ok(tx.delete_oauth_client(id).await?.then_some(tx))
+            let Some(client) = tx.get_oauth_client(id).await? else {
+                return Ok(None);
+            };
+            Ok((tx.delete_oauth_client(id).await?).then_some((tx, client)))
         })
         .await?;
-        let Some(tx) = deleted else {
+        let Some((tx, client)) = deleted else {
             return Ok(false);
         };
         let entry = audit!(
             by,
             "oauth-client.delete",
-            Target::OAuthClient(id),
+            Target::OAuthClient(&client.client_id),
             "OAuth client deleted with its tokens and keys"
         );
         entry.store(&*tx).await?;

@@ -3033,6 +3033,43 @@ async fn the_audit_log_tells_who_changed_what() {
     assert_eq!(labs.len(), 1, "{labs:?}");
     assert_eq!(only("actor=~nobody").await, Vec::<Value>::new());
 
+    // A target is found by any part of its id, as on Tailscale. Ids
+    // here are numbers that things of two kinds can share, so one
+    // thing is asked for by its kind too.
+    let zone = format!("z{}", bob.id.0);
+    assert!(
+        state
+            .tailnet
+            .create_zone(Actor::Admin, &zone)
+            .await
+            .unwrap()
+    );
+    let all = window(before, SystemTime::now() + Duration::from_secs(1));
+    let only = async |filter: &str| read(&format!("{all}&{filter}")).await;
+    let part = only(&format!("target={}", bob.id.0)).await;
+    assert!(
+        part.iter().any(|log| log["target"]["id"] == zone),
+        "{part:?}"
+    );
+    let bobs = only(&format!("target=user:{}", bob.id.0)).await;
+    assert_eq!(bobs, roles);
+    assert_eq!(only(&format!("target=zone:{zone}")).await.len(), 1);
+    assert_eq!(only("target=user:").await, Vec::<Value>::new());
+
+    // A client is the same as a target as it is as an actor: the
+    // record of its creation is found by the id its changes carry.
+    let actor = by_client["actor"]["id"].as_str().unwrap();
+    let made = only(&format!("target={actor}")).await;
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(made[0]["target"], json!({"id": actor, "type": "API_KEY"}));
+    assert_eq!(made[0]["action"], "CREATE");
+    assert!(
+        made[0]["actionDetails"]
+            .as_str()
+            .unwrap()
+            .starts_with("oauth-client.create")
+    );
+
     // Only the time asked for.
     let earlier = window(before - Duration::from_secs(60), before);
     assert_eq!(read(&earlier).await, Vec::<Value>::new());

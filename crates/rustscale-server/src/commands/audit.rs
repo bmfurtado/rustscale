@@ -21,7 +21,9 @@ pub(crate) struct AuditArgs {
     /// `admin`, or `~` and a part of a login name. May be repeated.
     #[arg(long)]
     actor: Vec<String>,
-    /// Only changes to what has this in its id. May be repeated.
+    /// Only changes to what has this in its id, or to the one thing
+    /// of this kind and id, e.g. `node:7`, `user:3`, `zone:lab`. May
+    /// be repeated.
     #[arg(long)]
     target: Vec<String>,
     /// Only these events, as Tailscale's audit log names them, e.g.
