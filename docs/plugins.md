@@ -134,7 +134,10 @@ Things to know:
 - A database belongs to one server at a time. `OpenStore::open` takes a
   lock that ends with the process, and fails while another holds it. It
   also brings the tables up to date. `rustscale_plugin_api::store_tests!`
-  checks the rest of what a `Store` has to do. rustscale does not move
+  checks the rest of what a `Store` has to do. One rule there is easy to
+  miss: transactions run one at a time and a write on the store waits
+  for the open one, but a read on the store never does. It is answered
+  at once from what was committed last. rustscale does not move
   what is in one kind of database to another.
 - A change in a plugin's relays reaches connected devices with their next
   update, not at once.

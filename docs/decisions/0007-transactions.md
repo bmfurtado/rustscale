@@ -6,6 +6,13 @@ of steps taken at an outside service, which waits for the first plugin
 that needs one (#299). Replaced in part by [0029](0029-store-traits.md):
 `Transaction` no longer extends `Store`.
 
+Proposed (2027-01-02), not yet agreed: that a read on the store never
+waits for a transaction. It is a rule every store has to keep, a
+third-party one too, and the shared suite checks it. Before, a store was
+free to make reads wait, and both of ours did (#290). The parts of this
+note that say so are the paragraph and the list under "How the stores
+implement transactions" and the second of the "Rules".
+
 ## The problem
 
 Registering a node spends a key, checks its tags, picks an address and

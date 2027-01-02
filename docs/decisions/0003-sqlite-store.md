@@ -2,6 +2,11 @@
 
 Status: accepted (2026-12-21)
 
+Proposed (2027-01-02), not yet agreed: the read-only connection, that a
+database which cannot be put in WAL mode is refused, and that tests use
+a database file. Before, there was one connection, and a database that
+SQLite left in another mode was used as it was.
+
 ## Decision
 
 `rustscale-store-sqlite` implements `Store` on a SQLite file and is the
