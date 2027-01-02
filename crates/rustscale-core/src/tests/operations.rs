@@ -308,6 +308,10 @@ async fn a_netmap_is_built_beside_an_open_transaction(store: Arc<dyn Store>) {
     let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
     assert_eq!(net.netmap(node.id).await.unwrap().unwrap().node, node);
 
+    // A peer joins, so the netmap above is out of date and the tailnet
+    // has to be read again.
+    let peer = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+
     // An operation that is halfway: it has changed the node and moved
     // the generation, and not committed.
     let held = store.begin().await.unwrap();
@@ -316,8 +320,12 @@ async fn a_netmap_is_built_beside_an_open_transaction(store: Arc<dyn Store>) {
     held.update_node(renamed.clone()).await.unwrap();
     held.bump_generation().await.unwrap();
 
-    // Were the netmap to wait for the transaction, this would hang.
-    assert_eq!(net.netmap(node.id).await.unwrap().unwrap().node, node);
+    // Were the netmap to wait for the transaction, this would hang. It
+    // is not the one built above: that one did not have the peer.
+    let map = net.netmap(node.id).await.unwrap().unwrap();
+    assert_eq!(map.node, node);
+    assert_eq!(map.peers.len(), 1);
+    assert_eq!(map.peers[0].0.id, peer.id);
 
     held.commit().await.unwrap();
     assert_eq!(net.netmap(node.id).await.unwrap().unwrap().node, renamed);

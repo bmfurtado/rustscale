@@ -135,11 +135,12 @@ async fn a_snapshot_is_of_one_generation() {
 }
 
 /// A store in which a user is added, and the generation moved, each
-/// time its generation is asked, as long as `moves` is left. What a
-/// transaction is asked moves nothing.
+/// time it is asked for `during`, before it answers, as long as `moves`
+/// is left. What a transaction is asked moves nothing.
 #[derive(Debug)]
 struct Overtaken {
     inner: Arc<dyn Store>,
+    during: &'static str,
     moves: AtomicUsize,
     begun: AtomicUsize,
 }
@@ -154,7 +155,7 @@ macro_rules! overtaken {
 
             $(
                 async fn $name(&self, $( $arg: $ty ),*) -> PluginResult<$ret> {
-                    if stringify!($name) == "generation" {
+                    if stringify!($name) == self.during {
                         let left = self.moves.load(Ordering::SeqCst);
                         if left > 0 {
                             self.moves.store(left - 1, Ordering::SeqCst);
@@ -179,6 +180,36 @@ impl Store for Overtaken {
     }
 }
 
+/// A change made between reading the nodes and reading the users has
+/// the tailnet read again: the snapshot holds what its generation held,
+/// not the nodes of one generation with the users of the next.
+#[tokio::test]
+async fn a_tailnet_that_changed_while_it_was_read_is_read_again() {
+    for inner in both_stores() {
+        let store = Arc::new(Overtaken {
+            inner,
+            during: "list_users",
+            moves: AtomicUsize::new(0),
+            begun: AtomicUsize::new(0),
+        });
+        let net = Setup::on(store.clone()).build();
+        let base = store.generation().await.unwrap();
+        let lists = || async { store.inner.list_users().await.unwrap().len() };
+        assert_eq!(lists().await, 0);
+        // The first two reads are overtaken, the third is not.
+        store.moves.store(2, Ordering::SeqCst);
+
+        let snapshot = net.snapshot().await.unwrap();
+        assert_eq!(store.moves.load(Ordering::SeqCst), 0);
+        assert_eq!(store.begun.load(Ordering::SeqCst), 0);
+        assert_eq!(snapshot.generation, base + 2);
+        assert_eq!(snapshot.login_names.len(), 2);
+        // It is the one kept for this generation.
+        assert!(Arc::ptr_eq(&snapshot, &net.snapshot().await.unwrap()));
+        assert_eq!(lists().await, 2);
+    }
+}
+
 /// A tailnet that changes each time it has been read is read in a
 /// transaction in the end, which holds it still: the snapshot is of the
 /// generation it says, and the store is free again afterwards.
@@ -198,6 +229,7 @@ async fn a_tailnet_that_keeps_changing_is_read_in_a_transaction() {
         for inner in both_stores() {
             let store = Arc::new(Overtaken {
                 inner,
+                during: "generation",
                 moves: AtomicUsize::new(0),
                 begun: AtomicUsize::new(0),
             });
