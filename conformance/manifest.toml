@@ -1391,6 +1391,25 @@ tests = [
 ]
 
 [[feature]]
+id = "users.roles-checked-by-the-core"
+area = "users"
+source = "rustscale"
+description = "Every change an administrator can ask for is checked in the core against the role its user holds when it is stored, whichever front end asks, and leaves one line in the log under `rustscale::audit` saying who made it (docs/decisions/0046)"
+status = "partial"
+missing = "the records are only in the log: they are not stored or served as Tailscale's configuration audit log is (#311)"
+tests = [
+    "rustscale-core::every_change_is_allowed_by_the_role_table_and_by_nothing_else",
+    "rustscale-core::a_member_changes_nothing",
+    "rustscale-core::the_administrator_is_refused_nothing_and_someone_who_is_gone_everything",
+    "rustscale-core::a_role_taken_away_meanwhile_no_longer_counts",
+    "rustscale-core::every_operation_that_stores_a_change_is_told_who_asks",
+    "rustscale-core::a_change_is_logged_once_with_who_made_it",
+    "rustscale-core::actors_and_targets_are_named_by_kind_and_id",
+    "rustscale-server::each_scope_opens_its_part_of_the_api_and_no_other",
+    "rustscale-server::a_persons_token_does_what_their_role_allows_at_the_time",
+]
+
+[[feature]]
 id = "api.personal-tokens"
 area = "api-v2"
 source = "tailscale-api"

@@ -6,8 +6,10 @@ use std::collections::BTreeSet;
 use rustscale_plugin_api::{
     Ctx, PluginError, PluginResult, PolicyEngine, StateCtx, StoreOps, TailnetView,
 };
-use rustscale_types::Actor;
+use rustscale_types::{Action, Actor};
 
+use crate::audit::{Target, audit};
+use crate::credentials::still_may;
 use crate::{CoreResult, Tailnet, within};
 
 impl Tailnet {
@@ -108,8 +110,10 @@ impl Tailnet {
 
     /// Replaces the policy and has every connected node told what it now
     /// may reach. A policy the engine refuses changes nothing.
-    pub async fn set_policy(&self, text: &str) -> CoreResult<()> {
-        self.replace_policy(Some(text), |_| true).await.map(drop)
+    pub async fn set_policy(&self, by: Actor, text: &str) -> CoreResult<()> {
+        self.replace_policy(by, Some(text), |_| true)
+            .await
+            .map(drop)
     }
 
     /// [`Tailnet::set_policy`] if `expected` says so of the policy now
@@ -118,9 +122,14 @@ impl Tailnet {
     /// replacement. `None` goes back to having no policy.
     pub async fn replace_policy(
         &self,
+        by: Actor,
         new: Option<&str>,
         expected: impl FnOnce(Option<&str>) -> bool + Send,
     ) -> CoreResult<bool> {
+        // Asked before the policy is judged, so that whoever may not
+        // replace it is not told what is wrong with theirs, and again
+        // below where it is stored.
+        still_may(self.store(), by, Action::WritePolicy).await?;
         let engine = self.policy_engine()?;
         let ctx = self.ctx();
         // Judged against the tailnet as it is now. A device that joins
@@ -136,6 +145,7 @@ impl Tailnet {
         // with the one the store kept, whichever reaches it last.
         let changed = within(&ctx, async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WritePolicy).await?;
             if !expected(tx.policy().await?.as_deref()) {
                 return Ok(None);
             }
@@ -163,8 +173,25 @@ impl Tailnet {
         let new = new.map(str::to_owned);
         self.save(tx, async move {
             match &new {
-                Some(text) => tracing::info!(bytes = text.len(), version, "policy replaced"),
-                None => tracing::info!(version, "policy removed; the default applies"),
+                Some(text) => {
+                    audit!(
+                        by,
+                        "policy.set",
+                        Target::Tailnet,
+                        bytes = text.len(),
+                        version,
+                        "policy replaced"
+                    )
+                }
+                None => {
+                    audit!(
+                        by,
+                        "policy.delete",
+                        Target::Tailnet,
+                        version,
+                        "policy removed; the default applies"
+                    )
+                }
             }
             let engine = tailnet.policy_engine()?;
             tailnet.give_engine(&ctx, engine, version, new.as_deref())?;

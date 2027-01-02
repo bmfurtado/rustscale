@@ -84,7 +84,14 @@ async fn metrics_count_registrations_map_responses_and_connected_nodes() {
 
     // A node the server no longer knows is told so, and with its streams
     // gone it is no longer connected.
-    assert!(server.state.tailnet.delete_node(NodeId(1)).await.unwrap());
+    assert!(
+        server
+            .state
+            .tailnet
+            .delete_node(Actor::Admin, NodeId(1))
+            .await
+            .unwrap()
+    );
     stream
         .until("expired self", |m| m["Node"]["Expired"] == true)
         .await;

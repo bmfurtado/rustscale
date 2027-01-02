@@ -29,8 +29,8 @@ use rustscale_core::{
 };
 use rustscale_plugin_api::{NewOAuthClient, PluginError, PluginResult};
 use rustscale_secrets::Credential;
+pub use rustscale_types::Action;
 use rustscale_types::{Actor, ApiToken, OAuthClient, OAuthClientId, PersonalToken, Role, UserId};
-use serde::{Deserialize, Serialize};
 
 use super::ApiError;
 use crate::AppState;
@@ -65,91 +65,26 @@ pub const SCOPES: [&str; 19] = [
     "users:read",
 ];
 
-/// What a caller asks to do. The console is told by these names what
-/// the person using it may do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Action {
-    ReadKeys,
-    WriteKeys,
-    /// See the personal access tokens, without the tokens themselves.
-    ReadTokens,
-    /// Create and revoke personal access tokens.
-    WriteTokens,
-    ReadDevices,
-    WriteDevices,
-    ReadRoutes,
-    WriteRoutes,
-    ReadPolicy,
-    WritePolicy,
-    ReadSettings,
-    WriteSettings,
-    ReadDns,
-    WriteDns,
-    /// Place devices in DNS zones, now or when they join with a key. Not
-    /// a part of `WriteDns`: the policy can give a zone access.
-    PlaceDevices,
-    ReadUsers,
-    /// Change the roles of others.
-    WriteUsers,
-}
-
-impl Action {
-    pub const ALL: [Action; 17] = [
-        Action::ReadKeys,
-        Action::WriteKeys,
-        Action::ReadTokens,
-        Action::WriteTokens,
-        Action::ReadDevices,
-        Action::WriteDevices,
-        Action::ReadRoutes,
-        Action::WriteRoutes,
-        Action::ReadPolicy,
-        Action::WritePolicy,
-        Action::ReadSettings,
-        Action::WriteSettings,
-        Action::ReadDns,
-        Action::WriteDns,
-        Action::PlaceDevices,
-        Action::ReadUsers,
-        Action::WriteUsers,
-    ];
-
-    fn is_read(self) -> bool {
-        matches!(
-            self,
-            Action::ReadKeys
-                | Action::ReadTokens
-                | Action::ReadUsers
-                | Action::ReadDevices
-                | Action::ReadRoutes
-                | Action::ReadPolicy
-                | Action::ReadSettings
-                | Action::ReadDns
-        )
-    }
-
-    /// The scope that allows this and nothing else.
-    fn scope(self) -> &'static str {
-        match self {
-            Action::ReadKeys => "auth_keys:read",
-            Action::WriteKeys => "auth_keys",
-            Action::ReadTokens => "api_access_tokens:read",
-            Action::WriteTokens => "api_access_tokens",
-            Action::ReadUsers => "users:read",
-            Action::WriteUsers => "users",
-            Action::ReadDevices => "devices:core:read",
-            Action::WriteDevices => "devices:core",
-            Action::ReadRoutes => "devices:routes:read",
-            Action::WriteRoutes => "devices:routes",
-            Action::ReadPolicy => "policy_file:read",
-            Action::WritePolicy => "policy_file",
-            Action::ReadSettings => "feature_settings:read",
-            Action::WriteSettings => "feature_settings",
-            Action::ReadDns => "dns:read",
-            Action::WriteDns => "dns",
-            Action::PlaceDevices => "devices:zones",
-        }
+/// The scope that allows `action` and nothing else.
+fn scope(action: Action) -> &'static str {
+    match action {
+        Action::ReadKeys => "auth_keys:read",
+        Action::WriteKeys => "auth_keys",
+        Action::ReadTokens => "api_access_tokens:read",
+        Action::WriteTokens => "api_access_tokens",
+        Action::ReadUsers => "users:read",
+        Action::WriteUsers => "users",
+        Action::ReadDevices => "devices:core:read",
+        Action::WriteDevices => "devices:core",
+        Action::ReadRoutes => "devices:routes:read",
+        Action::WriteRoutes => "devices:routes",
+        Action::ReadPolicy => "policy_file:read",
+        Action::WritePolicy => "policy_file",
+        Action::ReadSettings => "feature_settings:read",
+        Action::WriteSettings => "feature_settings",
+        Action::ReadDns => "dns:read",
+        Action::WriteDns => "dns",
+        Action::PlaceDevices => "devices:zones",
     }
 }
 
@@ -178,35 +113,13 @@ pub enum Caller {
 
 impl Caller {
     /// Whether the caller may do `action`: by its scopes for a client,
-    /// and for a person by their role, as on Tailscale. Keys and
-    /// personal access tokens are managed by Owners, Admins, Network admins and IT admins, devices
-    /// and the tailnet's settings by Owners, Admins and IT admins, and
-    /// the policy file, the DNS settings and the routes devices serve by
-    /// Owners, Admins and Network admins. Those and Billing admins and Auditors read
-    /// everything. Members administer nothing.
+    /// and for a person by their role; see [`Role::may`].
     pub fn may(&self, action: Action) -> bool {
         match self {
             Caller::OAuthClient { scopes, .. } => {
-                scopes.iter().any(|held| covers(held, action.scope()))
+                scopes.iter().any(|held| covers(held, scope(action)))
             }
-            Caller::User { role, .. } => match (role, action) {
-                (Role::Member, _) => false,
-                (_, action) if action.is_read() => true,
-                // The core holds whoever creates these to the same.
-                (role, Action::WriteKeys) => role.creates_auth_keys(),
-                (role, Action::WriteTokens) => role.has_personal_tokens(),
-                (role, Action::PlaceDevices) => role.places_devices(),
-                (Role::Owner | Role::Admin, _) => true,
-                (Role::ItAdmin, Action::WritePolicy | Action::WriteRoutes | Action::WriteDns) => {
-                    false
-                }
-                (Role::ItAdmin, _) => true,
-                (
-                    Role::NetworkAdmin,
-                    Action::WritePolicy | Action::WriteRoutes | Action::WriteDns,
-                ) => true,
-                (Role::NetworkAdmin | Role::BillingAdmin | Role::Auditor, _) => false,
-            },
+            Caller::User { role, .. } => role.may(action),
         }
     }
 
@@ -247,6 +160,7 @@ fn make(kind: &str) -> PluginResult<Credential> {
 /// client creates has to give tags.
 pub async fn create_client(
     tailnet: &Tailnet,
+    by: Actor,
     scopes: BTreeSet<String>,
     tags: BTreeSet<String>,
     description: String,
@@ -279,14 +193,17 @@ pub async fn create_client(
     }
     let made = make(CLIENT_SECRET_PREFIX)?;
     let client = tailnet
-        .create_oauth_client(NewOAuthClient {
-            client_id: made.id,
-            secret_hash: made.secret_hash,
-            scopes,
-            tags,
-            description,
-            created_at: SystemTime::now(),
-        })
+        .create_oauth_client(
+            by,
+            NewOAuthClient {
+                client_id: made.id,
+                secret_hash: made.secret_hash,
+                scopes,
+                tags,
+                description,
+                created_at: SystemTime::now(),
+            },
+        )
         .await?;
     Ok((made.text, client))
 }
@@ -616,7 +533,7 @@ mod tests {
         let store = Arc::new(MemoryStore::new());
         let net = Tailnet::new(rustscale_core::Plugins::with_store(store.clone()));
         let create = async |scopes: &[&str], tags: &[&str]| {
-            create_client(&net, set(scopes), set(tags), String::new()).await
+            create_client(&net, Actor::Admin, set(scopes), set(tags), String::new()).await
         };
         for (scopes, tags) in [
             (&[][..], &["tag:ci"][..]),
@@ -642,13 +559,24 @@ mod tests {
     async fn only_the_secret_it_was_given_names_a_client() {
         let store = Arc::new(MemoryStore::new());
         let net = Tailnet::new(rustscale_core::Plugins::with_store(store.clone()));
-        let (secret, made) = create_client(&net, set(&["all"]), set(&["tag:a"]), "ci".into())
-            .await
-            .unwrap();
-        let (other_secret, other) =
-            create_client(&net, set(&["all:read"]), set(&[]), String::new())
-                .await
-                .unwrap();
+        let (secret, made) = create_client(
+            &net,
+            Actor::Admin,
+            set(&["all"]),
+            set(&["tag:a"]),
+            "ci".into(),
+        )
+        .await
+        .unwrap();
+        let (other_secret, other) = create_client(
+            &net,
+            Actor::Admin,
+            set(&["all:read"]),
+            set(&[]),
+            String::new(),
+        )
+        .await
+        .unwrap();
         assert!(secret.starts_with(&format!("tskey-client-{}-", made.client_id)));
         // Neither the secret nor its hash's preimage is kept.
         assert_ne!(made.secret_hash, [0; 32]);
@@ -678,9 +606,15 @@ mod tests {
     async fn a_token_speaks_for_its_client_for_an_hour() {
         let store = Arc::new(MemoryStore::new());
         let net = Tailnet::new(rustscale_core::Plugins::with_store(store.clone()));
-        let (_, made) = create_client(&net, set(&["all"]), set(&["tag:a", "tag:b"]), "".into())
-            .await
-            .unwrap();
+        let (_, made) = create_client(
+            &net,
+            Actor::Admin,
+            set(&["all"]),
+            set(&["tag:a", "tag:b"]),
+            "".into(),
+        )
+        .await
+        .unwrap();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let token = issue_token(&net, now, made.id, set(&["auth_keys"]), set(&["tag:a"]))
             .await

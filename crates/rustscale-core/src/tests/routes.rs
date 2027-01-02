@@ -14,14 +14,14 @@ async fn a_router_whose_key_expired_stays_listed_and_serves_nothing() {
     let _online = net.connect(router.id);
     let routes = ["10.1.0.0/16", "0.0.0.0/0", "::/0"];
     advertise(&net, router.id, &routes).await;
-    net.set_approved_routes(router.id, &nets(&routes))
+    net.set_approved_routes(Actor::Admin, router.id, &nets(&routes))
         .await
         .unwrap();
     assert_eq!(routes_seen(&net, client.id, router.id).await.len(), 3);
 
     // Its key runs out while it is connected, with its routes approved
     // and advertised as before.
-    net.set_node_expiry(router.id, Some(SystemTime::now()))
+    net.set_node_expiry(Actor::Admin, router.id, Some(SystemTime::now()))
         .await
         .unwrap();
     assert_eq!(expired_peers_of(&net, client.id).await, [router.id]);
@@ -51,7 +51,11 @@ async fn a_route_is_served_only_once_advertised_and_approved() {
         changes.borrow_and_update();
         let before = store.generation().await.unwrap();
         let stored = net
-            .set_approved_routes(router.id, &nets(&["10.1.0.0/16", "172.16.0.0/12"]))
+            .set_approved_routes(
+                Actor::Admin,
+                router.id,
+                &nets(&["10.1.0.0/16", "172.16.0.0/12"]),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -91,16 +95,20 @@ async fn a_route_is_served_only_once_advertised_and_approved() {
 
         // Approval withdrawn.
         advertise(&net, router.id, &["10.1.0.0/16"]).await;
-        net.set_approved_routes(router.id, &[]).await.unwrap();
+        net.set_approved_routes(Actor::Admin, router.id, &[])
+            .await
+            .unwrap();
         assert!(routes_seen(&net, client.id, router.id).await.is_empty());
 
         // Setting the same approvals again changes nothing.
         let before = store.generation().await.unwrap();
-        net.set_approved_routes(router.id, &[]).await.unwrap();
+        net.set_approved_routes(Actor::Admin, router.id, &[])
+            .await
+            .unwrap();
         assert_eq!(store.generation().await.unwrap(), before);
 
         assert!(matches!(
-            net.set_approved_routes(NodeId(99), &[]).await,
+            net.set_approved_routes(Actor::Admin, NodeId(99), &[]).await,
             Err(CoreError::Plugin(PluginError::NotFound(_)))
         ));
     }
@@ -114,7 +122,7 @@ async fn approving_one_exit_route_approves_both_and_needs_no_connection() {
     advertise(&net, exit.id, &["0.0.0.0/0", "::/0", "10.9.0.0/24"]).await;
 
     let stored = net
-        .set_approved_routes(exit.id, &nets(&["::/0"]))
+        .set_approved_routes(Actor::Admin, exit.id, &nets(&["::/0"]))
         .await
         .unwrap();
     assert_eq!(stored.approved_routes, nets(&["0.0.0.0/0", "::/0"]));
@@ -182,7 +190,9 @@ async fn approvals_do_not_follow_a_machine_to_another_user_or_other_tags() {
     };
 
     let router = authorized(net.register(login(1, 1, "alice")).await.unwrap());
-    net.set_approved_routes(router.id, &routes).await.unwrap();
+    net.set_approved_routes(Actor::Admin, router.id, &routes)
+        .await
+        .unwrap();
     let _online = net.connect(router.id);
     assert_eq!(net.serving_routes().await.unwrap()[&router.id], routes);
 
@@ -202,7 +212,9 @@ async fn approvals_do_not_follow_a_machine_to_another_user_or_other_tags() {
     // Approvals for a user's device do not carry over when the node
     // becomes a tagged one.
     let alices = authorized(net.register(login(2, 4, "alice")).await.unwrap());
-    net.set_approved_routes(alices.id, &routes).await.unwrap();
+    net.set_approved_routes(Actor::Admin, alices.id, &routes)
+        .await
+        .unwrap();
     let _also_online = net.connect(alices.id);
     assert!(net.serving_routes().await.unwrap().contains_key(&alices.id));
     let as_router = authorized(net.register(login(2, 5, "tagged")).await.unwrap());
@@ -220,7 +232,9 @@ async fn a_shared_subnet_is_served_by_one_connected_router_at_a_time() {
     let subnet = nets(&["10.2.0.0/16"]);
     for router in [first.id, second.id] {
         advertise(&net, router, &["10.2.0.0/16"]).await;
-        net.set_approved_routes(router, &subnet).await.unwrap();
+        net.set_approved_routes(Actor::Admin, router, &subnet)
+            .await
+            .unwrap();
     }
     let seen = async || {
         (
@@ -260,7 +274,9 @@ async fn a_shared_subnet_is_served_by_one_connected_router_at_a_time() {
     assert_eq!(seen().await, (subnet.clone(), vec![]));
 
     // It also moves when the router serving it loses its approval.
-    net.set_approved_routes(first.id, &[]).await.unwrap();
+    net.set_approved_routes(Actor::Admin, first.id, &[])
+        .await
+        .unwrap();
     assert_eq!(seen().await, (vec![], subnet.clone()));
     drop(first_online);
 }
@@ -294,7 +310,9 @@ async fn a_shared_subnet_moves_off_a_connected_router_that_stops_answering() {
     let subnet = nets(&["10.2.0.0/16"]);
     for router in [first.id, second.id] {
         advertise(&net, router, &["10.2.0.0/16"]).await;
-        net.set_approved_routes(router, &subnet).await.unwrap();
+        net.set_approved_routes(Actor::Admin, router, &subnet)
+            .await
+            .unwrap();
     }
     let seen = async || {
         (
@@ -387,7 +405,7 @@ async fn only_routers_sharing_a_subnet_are_probed() {
         (offline.id, vec!["10.2.0.0/16", "10.4.0.0/16"]),
     ] {
         advertise(&net, router, &routes).await;
-        net.set_approved_routes(router, &nets(&routes))
+        net.set_approved_routes(Actor::Admin, router, &nets(&routes))
             .await
             .unwrap();
     }
@@ -425,7 +443,9 @@ async fn only_routers_sharing_a_subnet_are_probed() {
     );
 
     // A marked router that gives up its subnets is forgotten.
-    net.set_approved_routes(second.id, &[]).await.unwrap();
+    net.set_approved_routes(Actor::Admin, second.id, &[])
+        .await
+        .unwrap();
     probe(&net, &[]).await;
     assert_eq!(net.unhealthy_routers(), BTreeSet::from([first.id]));
 }
@@ -438,7 +458,9 @@ async fn a_probe_is_answered_only_by_the_machine_it_was_sent_to() {
     let subnet = nets(&["10.2.0.0/16"]);
     for router in [first.id, second.id] {
         advertise(&net, router, &["10.2.0.0/16"]).await;
-        net.set_approved_routes(router, &subnet).await.unwrap();
+        net.set_approved_routes(Actor::Admin, router, &subnet)
+            .await
+            .unwrap();
     }
     let _first_online = net.connect(first.id);
     let _second_online = net.connect(second.id);
@@ -504,7 +526,9 @@ async fn every_stream_is_woken_when_a_subnet_moves_to_another_router() {
     let subnet = nets(&["10.2.0.0/16"]);
     for router in [first.id, second.id] {
         advertise(&net, router, &["10.2.0.0/16"]).await;
-        net.set_approved_routes(router, &subnet).await.unwrap();
+        net.set_approved_routes(Actor::Admin, router, &subnet)
+            .await
+            .unwrap();
     }
     let _first_online = net.connect(first.id);
     assert_eq!(routes_seen(&net, client.id, first.id).await, subnet);
@@ -556,7 +580,7 @@ async fn a_route_naming_another_nodes_address_is_never_served() {
     let mapped = format!("::ffff:{}/128", victim.ipv4.unwrap());
     let all = [v4.as_str(), v6.as_str(), mapped.as_str(), "192.0.2.7/32"];
     advertise(&net, router.id, &all).await;
-    net.set_approved_routes(router.id, &nets(&all))
+    net.set_approved_routes(Actor::Admin, router.id, &nets(&all))
         .await
         .unwrap();
     assert_eq!(
@@ -611,7 +635,7 @@ async fn the_policy_approves_routes_as_they_are_advertised_and_when_it_changes()
         // added to what an administrator approved. A route the
         // administrator dropped that the policy approves comes back with
         // the next report, as under Headscale.
-        net.set_approved_routes(router.id, &nets(&["192.168.1.0/24"]))
+        net.set_approved_routes(Actor::Admin, router.id, &nets(&["192.168.1.0/24"]))
             .await
             .unwrap();
         let all = ["10.1.0.0/16", "10.2.0.0/16", "0.0.0.0/0", "::/0"];
@@ -626,7 +650,7 @@ async fn the_policy_approves_routes_as_they_are_advertised_and_when_it_changes()
         // A policy change approves what is already advertised, and wakes
         // the streams with it.
         let before = store.generation().await.unwrap();
-        net.set_policy("exits").await.unwrap();
+        net.set_policy(Actor::Admin, "exits").await.unwrap();
         assert_eq!(
             approved(router.id).await,
             nets(&[
@@ -647,9 +671,11 @@ async fn the_policy_approves_routes_as_they_are_advertised_and_when_it_changes()
         // The policy stops approving exit routes: what is approved
         // stays until an administrator withdraws it, and the exit routes
         // are then not approved again.
-        net.set_policy("none").await.unwrap();
+        net.set_policy(Actor::Admin, "none").await.unwrap();
         assert_eq!(approved(router.id).await.len(), 5);
-        net.set_approved_routes(router.id, &[]).await.unwrap();
+        net.set_approved_routes(Actor::Admin, router.id, &[])
+            .await
+            .unwrap();
         advertise(&net, router.id, &["10.2.0.0/16", "0.0.0.0/0", "::/0"]).await;
         assert_eq!(approved(router.id).await, nets(&["10.2.0.0/16"]));
         assert!(approved(plain.id).await.is_empty());
@@ -718,7 +744,9 @@ async fn the_policy_can_send_a_node_to_a_router_standing_by() {
         let subnet = nets(&["10.2.0.0/16"]);
         for router in [first.id, second.id] {
             advertise(&net, router, &["10.2.0.0/16"]).await;
-            net.set_approved_routes(router, &subnet).await.unwrap();
+            net.set_approved_routes(Actor::Admin, router, &subnet)
+                .await
+                .unwrap();
         }
         let seen = async || {
             (
@@ -732,9 +760,13 @@ async fn the_policy_can_send_a_node_to_a_router_standing_by() {
         // The first router serves the subnet and the second stands by.
         // The policy sends the client to either, and the route it makes
         // up for both is on neither.
-        net.set_policy(&first.id.0.to_string()).await.unwrap();
+        net.set_policy(Actor::Admin, &first.id.0.to_string())
+            .await
+            .unwrap();
         assert_eq!(seen().await, (subnet.clone(), vec![]));
-        net.set_policy(&second.id.0.to_string()).await.unwrap();
+        net.set_policy(Actor::Admin, &second.id.0.to_string())
+            .await
+            .unwrap();
         assert_eq!(seen().await, (vec![], subnet.clone()));
 
         // Each router is still told what it serves itself, whatever the
@@ -749,9 +781,13 @@ async fn the_policy_can_send_a_node_to_a_router_standing_by() {
         assert_eq!(seen().await, (vec![], vec![]));
         let _second_online = net.connect(second.id);
         assert_eq!(seen().await, (vec![], subnet.clone()));
-        net.set_node_expiry(second.id, Some(SystemTime::now() - Duration::from_secs(1)))
-            .await
-            .unwrap();
+        net.set_node_expiry(
+            Actor::Admin,
+            second.id,
+            Some(SystemTime::now() - Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
         assert_eq!(seen().await, (vec![], vec![]));
         drop(first_online);
     }
@@ -781,7 +817,7 @@ async fn the_policy_approves_no_routes_for_a_device_until_the_device_is_approved
     // test if asked about a node that is not in its view.
     plugins.policy = Some(Arc::new(Permissive(RouteApprover::default())));
     let net = Tailnet::new(plugins);
-    net.set_device_approval(true).await.unwrap();
+    net.set_device_approval(Actor::Admin, true).await.unwrap();
     let approved_routes = async |node: NodeId| {
         let node = store.get_node(node).await.unwrap().unwrap();
         node.approved_routes
@@ -800,11 +836,14 @@ async fn the_policy_approves_no_routes_for_a_device_until_the_device_is_approved
     assert!(!waiting.approved && waiting.approved_routes.is_empty());
     advertise(&net, waiting.id, &["10.1.0.0/16", "10.2.0.0/16"]).await;
     authorized(net.register(input(1, 1, None)).await.unwrap());
-    net.set_policy("exits").await.unwrap();
+    net.set_policy(Actor::Admin, "exits").await.unwrap();
     assert!(approved_routes(waiting.id).await.is_empty());
 
     // The policy is asked once an administrator approves the device.
-    let let_in = net.set_node_approval(waiting.id, true).await.unwrap();
+    let let_in = net
+        .set_node_approval(Actor::Admin, waiting.id, true)
+        .await
+        .unwrap();
     let expected = nets(&["10.1.0.0/16", "10.2.0.0/16"]);
     assert_eq!(let_in.unwrap().approved_routes, expected);
     assert_eq!(approved_routes(waiting.id).await, expected);

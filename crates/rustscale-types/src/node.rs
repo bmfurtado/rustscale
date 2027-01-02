@@ -142,6 +142,111 @@ impl Role {
     }
 }
 
+/// What a caller asks to do. The console is told by these names what
+/// the person using it may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Action {
+    ReadKeys,
+    WriteKeys,
+    /// See the personal access tokens, without the tokens themselves.
+    ReadTokens,
+    /// Create and revoke personal access tokens.
+    WriteTokens,
+    ReadDevices,
+    WriteDevices,
+    ReadRoutes,
+    WriteRoutes,
+    ReadPolicy,
+    WritePolicy,
+    ReadSettings,
+    WriteSettings,
+    ReadDns,
+    WriteDns,
+    /// Place devices in DNS zones, now or when they join with a key. Not
+    /// a part of `WriteDns`: the policy can give a zone access.
+    PlaceDevices,
+    ReadUsers,
+    /// Change the roles of others.
+    WriteUsers,
+}
+
+impl Action {
+    pub const ALL: [Action; 17] = [
+        Action::ReadKeys,
+        Action::WriteKeys,
+        Action::ReadTokens,
+        Action::WriteTokens,
+        Action::ReadDevices,
+        Action::WriteDevices,
+        Action::ReadRoutes,
+        Action::WriteRoutes,
+        Action::ReadPolicy,
+        Action::WritePolicy,
+        Action::ReadSettings,
+        Action::WriteSettings,
+        Action::ReadDns,
+        Action::WriteDns,
+        Action::PlaceDevices,
+        Action::ReadUsers,
+        Action::WriteUsers,
+    ];
+
+    /// Whether this only reads.
+    pub const fn is_read(self) -> bool {
+        matches!(
+            self,
+            Action::ReadKeys
+                | Action::ReadTokens
+                | Action::ReadUsers
+                | Action::ReadDevices
+                | Action::ReadRoutes
+                | Action::ReadPolicy
+                | Action::ReadSettings
+                | Action::ReadDns
+        )
+    }
+}
+
+impl Role {
+    /// Whether holders may do `action`, as on Tailscale. Keys and
+    /// personal access tokens are managed by Owners, Admins, Network
+    /// admins and IT admins, devices, users and the tailnet's settings
+    /// by Owners, Admins and IT admins, and the policy file, the DNS
+    /// settings, DNS zones and the routes devices serve by Owners,
+    /// Admins and Network admins. Those and Billing admins and Auditors
+    /// read everything. Members administer nothing.
+    ///
+    /// This is the one table of who may do what: the API asks it when a
+    /// request comes in, the core when it stores the change, and a map
+    /// says by it who is an administrator.
+    pub fn may(self, action: Action) -> bool {
+        match (self, action) {
+            (Role::Member, _) => false,
+            (_, action) if action.is_read() => true,
+            (role, Action::WriteKeys) => role.creates_auth_keys(),
+            (role, Action::WriteTokens) => role.has_personal_tokens(),
+            (role, Action::PlaceDevices) => role.places_devices(),
+            (Role::Owner | Role::Admin, _) => true,
+            (Role::ItAdmin, Action::WritePolicy | Action::WriteRoutes | Action::WriteDns) => false,
+            (Role::ItAdmin, _) => true,
+            (Role::NetworkAdmin, Action::WritePolicy | Action::WriteRoutes | Action::WriteDns) => {
+                true
+            }
+            (Role::NetworkAdmin | Role::BillingAdmin | Role::Auditor, _) => false,
+        }
+    }
+
+    /// Whether holders change anything in the tailnet: its policy and
+    /// network settings, or its users and devices. Billing admins and
+    /// Auditors only read, and Members administer nothing.
+    pub fn administers(self) -> bool {
+        Action::ALL
+            .into_iter()
+            .any(|action| !action.is_read() && self.may(action))
+    }
+}
+
 impl fmt::Display for Role {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())

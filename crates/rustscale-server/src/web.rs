@@ -705,11 +705,10 @@ async fn update_client(
     let id = NodeId(id.parse().map_err(|_| missing())?);
     let node = state.tailnet.node(id).await?;
     let node = node.ok_or_else(missing)?;
-    let outcome = state.tailnet.update_client(id).await?;
+    let outcome = state.tailnet.update_client(caller.actor(), id).await?;
     if let Some((status, why)) = update_refusal(&node, outcome.ok_or_else(missing)?) {
         return Err(ApiError::new(status, why));
     }
-    tracing::info!(node = id.0, by = ?caller.actor(), "client update started from the console");
     Ok(StatusCode::NO_CONTENT)
 }
 

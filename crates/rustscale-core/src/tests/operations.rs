@@ -9,7 +9,7 @@ async fn a_refused_registration_does_not_use_up_its_credential() {
     for store in both_stores() {
         let net = tailnet_with_single_use_key(store, None).await;
         let store = &net.plugins().store;
-        net.set_policy("closed").await.unwrap();
+        net.set_policy(Actor::Admin, "closed").await.unwrap();
         let generation = store.generation().await.unwrap();
 
         assert_eq!(
@@ -23,7 +23,7 @@ async fn a_refused_registration_does_not_use_up_its_credential() {
         assert_eq!(store.generation().await.unwrap(), generation);
 
         // Once the policy accepts the tag the key works, once.
-        net.set_policy("open").await.unwrap();
+        net.set_policy(Actor::Admin, "open").await.unwrap();
         authorized(net.register(input(1, 1, Some("k"))).await.unwrap());
         assert!(key_is_used(&net).await);
         assert_eq!(
@@ -97,9 +97,13 @@ async fn visible_changes_move_the_stored_generation() {
         net.register(input(1, 9, None)).await.unwrap();
         moved("a known machine sent to log in again", false).await;
         let later = SystemTime::now() + Duration::from_secs(3600);
-        net.set_node_expiry(a.id, Some(later)).await.unwrap();
+        net.set_node_expiry(Actor::Admin, a.id, Some(later))
+            .await
+            .unwrap();
         moved("a new key expiry", true).await;
-        net.set_node_expiry(NodeId(99), None).await.unwrap();
+        net.set_node_expiry(Actor::Admin, NodeId(99), None)
+            .await
+            .unwrap();
         moved("a key expiry for a node that is not there", false).await;
 
         let endpoint = std::net::SocketAddr::from(([192, 0, 2, 1], 1));
@@ -112,14 +116,14 @@ async fn visible_changes_move_the_stored_generation() {
             .unwrap();
         moved("the same endpoints again", false).await;
 
-        net.set_policy("closed").await.unwrap();
+        net.set_policy(Actor::Admin, "closed").await.unwrap();
         moved("a policy change", true).await;
-        net.set_policy("ajar").await.unwrap_err();
+        net.set_policy(Actor::Admin, "ajar").await.unwrap_err();
         moved("a refused policy", false).await;
 
-        assert!(net.delete_node(a.id).await.unwrap());
+        assert!(net.delete_node(Actor::Admin, a.id).await.unwrap());
         moved("a deleted node", true).await;
-        assert!(!net.delete_node(a.id).await.unwrap());
+        assert!(!net.delete_node(Actor::Admin, a.id).await.unwrap());
         moved("deleting a node that is gone", false).await;
         let logout = RegisterInput {
             expiry: Some(SystemTime::UNIX_EPOCH),

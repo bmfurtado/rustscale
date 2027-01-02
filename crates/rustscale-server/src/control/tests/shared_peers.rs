@@ -45,7 +45,7 @@ async fn a_change_to_one_node_rewrites_only_that_peer() {
     assert!(Arc::ptr_eq(peer(&before[0], 3), peer(&before[1], 3)));
 
     tailnet
-        .rename_node(NodeId(3), Some("renamed"))
+        .rename_node(Actor::Admin, NodeId(3), Some("renamed"))
         .await
         .unwrap();
     let after = [server.whole_map(1).await, server.whole_map(2).await];
@@ -131,7 +131,12 @@ async fn deleted_nodes_are_forgotten() {
     let other = server.whole_map(2).await;
     assert_eq!(server.state.written_peers.len(), 3);
     drop((map, other));
-    server.state.tailnet.delete_node(NodeId(3)).await.unwrap();
+    server
+        .state
+        .tailnet
+        .delete_node(Actor::Admin, NodeId(3))
+        .await
+        .unwrap();
     let _map = server.whole_map(1).await;
     assert_eq!(server.state.written_peers.len(), 1);
 }

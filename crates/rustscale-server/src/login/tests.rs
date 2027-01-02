@@ -19,7 +19,7 @@ use rustscale_plugin_api::{
     LoginStart, PluginResult, RegistrationId, async_trait,
 };
 use rustscale_store_memory::MemoryStore;
-use rustscale_types::{MachineKey, NodeId, NodeKey, ProviderIdentity, UserProfile};
+use rustscale_types::{Actor, MachineKey, NodeId, NodeKey, ProviderIdentity, UserProfile};
 use tower::ServiceExt;
 
 use crate::{AppState, router};
@@ -451,7 +451,11 @@ async fn a_user_who_logs_in_gives_the_tags_they_own_under_the_policy() {
         "tagOwners": {"tag:server": ["alice@example.com"], "tag:db": ["bob@example.com"]},
         "acls": [],
     }"#;
-    site.state.tailnet.set_policy(policy).await.unwrap();
+    site.state
+        .tailnet
+        .set_policy(Actor::Admin, policy)
+        .await
+        .unwrap();
     let store = &site.state.tailnet.plugins().store;
     assert!(store.list_users().await.unwrap().is_empty());
 
@@ -1056,7 +1060,7 @@ async fn signing_in_again_lets_a_held_ssh_connection_in() {
     let desk = (2, site.node_of(2, "desk", "alice").await);
     site.state
         .tailnet
-        .set_policy(CHECK_OWN_DEVICES)
+        .set_policy(Actor::Admin, CHECK_OWN_DEVICES)
         .await
         .unwrap();
 
@@ -1145,7 +1149,7 @@ async fn only_the_owner_of_the_connecting_device_can_confirm_an_ssh_check() {
     let desk = (2, site.node_of(2, "desk", "carol").await);
     site.state
         .tailnet
-        .set_policy(CHECK_OWN_DEVICES)
+        .set_policy(Actor::Admin, CHECK_OWN_DEVICES)
         .await
         .unwrap();
 
@@ -1218,7 +1222,7 @@ async fn an_ssh_check_goes_to_the_provider_that_knows_the_user() {
     }
     site.state
         .tailnet
-        .set_policy(CHECK_OWN_DEVICES)
+        .set_policy(Actor::Admin, CHECK_OWN_DEVICES)
         .await
         .unwrap();
 
@@ -1254,7 +1258,7 @@ async fn a_user_without_a_provider_is_shown_what_to_ask_an_administrator() {
     }
     site.state
         .tailnet
-        .set_policy(CHECK_OWN_DEVICES)
+        .set_policy(Actor::Admin, CHECK_OWN_DEVICES)
         .await
         .unwrap();
 

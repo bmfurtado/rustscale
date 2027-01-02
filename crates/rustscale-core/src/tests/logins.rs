@@ -359,7 +359,10 @@ async fn logins_waiting_at_one_address_are_limited() {
         pending(net.register(machine(n)).await.unwrap());
     }
     // A place is free again once a login is done.
-    let user = net.create_user("bob", Default::default()).await.unwrap();
+    let user = net
+        .create_user(Actor::Admin, "bob", Default::default())
+        .await
+        .unwrap();
     net.complete_registration(&second, Approval::Admin(user.id))
         .await
         .unwrap();

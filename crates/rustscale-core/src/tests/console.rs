@@ -50,12 +50,16 @@ async fn a_console_sign_in_admits_administrators_and_leaves_no_trace_of_stranger
             sign_in("alice", None).await,
             ConsoleSignIn::Administrator(alice.clone())
         );
-        net.set_user_role(alice.id, Role::Member).await.unwrap();
+        net.set_user_role(Actor::Admin, alice.id, Role::Member)
+            .await
+            .unwrap();
         assert_eq!(
             sign_in("alice", None).await,
             ConsoleSignIn::NotAdministrator
         );
-        net.set_user_role(alice.id, Role::Auditor).await.unwrap();
+        net.set_user_role(Actor::Admin, alice.id, Role::Auditor)
+            .await
+            .unwrap();
         let ConsoleSignIn::Administrator(auditor) = sign_in("alice", None).await else {
             panic!("an auditor opens the console");
         };
@@ -162,8 +166,12 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
     );
     assert_eq!(store.list_web_sessions().await.unwrap(), []);
 
-    net.set_user_role(alice.id, Role::Admin).await.unwrap();
-    net.set_user_role(bob.id, Role::Auditor).await.unwrap();
+    net.set_user_role(Actor::Admin, alice.id, Role::Admin)
+        .await
+        .unwrap();
+    net.set_user_role(Actor::Admin, bob.id, Role::Auditor)
+        .await
+        .unwrap();
     let (session, user) = net
         .open_web_session(alice.id, [1; 32])
         .await
@@ -185,7 +193,7 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
     assert_eq!(found.1, User { last_seen, ..user });
 
     // The role is the user's of the moment.
-    net.set_user_role(alice.id, Role::NetworkAdmin)
+    net.set_user_role(Actor::Admin, alice.id, Role::NetworkAdmin)
         .await
         .unwrap();
     let (_, user) = net
@@ -198,9 +206,13 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
     // Losing the role ends the session there and then, and regaining
     // it does not bring the session back: not even when the browser
     // made no request in between.
-    net.set_user_role(alice.id, Role::Member).await.unwrap();
+    net.set_user_role(Actor::Admin, alice.id, Role::Member)
+        .await
+        .unwrap();
     assert_eq!(store.list_web_sessions().await.unwrap(), []);
-    net.set_user_role(alice.id, Role::Admin).await.unwrap();
+    net.set_user_role(Actor::Admin, alice.id, Role::Admin)
+        .await
+        .unwrap();
     assert_eq!(
         net.web_session(&[1; 32], SessionUse::Person).await.unwrap(),
         None
@@ -217,7 +229,7 @@ async fn a_console_session_ends_with_its_time_its_use_and_its_users_role() {
         .await
         .unwrap()
         .unwrap();
-    assert!(net.delete_user(alice.id).await.unwrap());
+    assert!(net.delete_user(Actor::Admin, alice.id).await.unwrap());
     assert_eq!(
         net.web_session(&[3; 32], SessionUse::Person).await.unwrap(),
         None

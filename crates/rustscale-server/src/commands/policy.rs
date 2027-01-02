@@ -11,6 +11,7 @@ use clap::Subcommand;
 use rustscale_core::Tailnet;
 use rustscale_plugin_api::{Ctx, Plugin, PolicyEngine, RequestId};
 use rustscale_policy::{AclPolicyEngine, Policy};
+use rustscale_types::Actor;
 
 use super::{Output, client};
 
@@ -82,7 +83,7 @@ pub(crate) async fn run(
             let set = async {
                 if offline {
                     let (tailnet, _database) = stopped(config, plugins).await?;
-                    return Ok(tailnet.set_policy(&text).await?);
+                    return Ok(tailnet.set_policy(Actor::Admin, &text).await?);
                 }
                 let policy = admin::Policy { policy: Some(text) };
                 client(config, socket)?.put("/v1/policy", &policy).await

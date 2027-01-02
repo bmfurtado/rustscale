@@ -49,7 +49,12 @@ async fn nodes_missing_an_address_are_given_the_next_free_one() {
 
         // Nothing is missing: nothing happens.
         let before = store.generation().await.unwrap();
-        assert!(net.backfill_addresses().await.unwrap().is_empty());
+        assert!(
+            net.backfill_addresses(Actor::Admin)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(store.generation().await.unwrap(), before);
 
         // As a database from elsewhere might be: a has no IPv6 address,
@@ -74,7 +79,7 @@ async fn nodes_missing_an_address_are_given_the_next_free_one() {
         woken.mark_unchanged();
         let before = store.generation().await.unwrap();
 
-        let changes = net.backfill_addresses().await.unwrap();
+        let changes = net.backfill_addresses(Actor::Admin).await.unwrap();
         assert_eq!(
             changes,
             [
@@ -95,7 +100,12 @@ async fn nodes_missing_an_address_are_given_the_next_free_one() {
         let map = net.netmap(a.id).await.unwrap().unwrap();
         let peer = &map.peers.iter().find(|(n, _)| n.id == b.id).unwrap().0;
         assert_eq!((peer.ipv4, peer.ipv6), (b.ipv4, b.ipv6));
-        assert!(net.backfill_addresses().await.unwrap().is_empty());
+        assert!(
+            net.backfill_addresses(Actor::Admin)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -133,7 +143,7 @@ async fn new_and_missing_addresses_are_picked_at_random_when_configured() {
         .await
         .unwrap();
     store.bump_generation().await.unwrap();
-    assert_eq!(net.backfill_addresses().await.unwrap().len(), 1);
+    assert_eq!(net.backfill_addresses(Actor::Admin).await.unwrap().len(), 1);
     let filled = store.get_node(a.id).await.unwrap().unwrap().ipv6.unwrap();
     assert!(v6.contains(&filled));
     assert!(filled != first && Some(filled) != b.ipv6);

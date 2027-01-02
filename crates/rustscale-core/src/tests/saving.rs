@@ -128,7 +128,7 @@ async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<Permissive<RouteAppr
     };
     let node = authorized(ready.register(router).await.unwrap()).id;
     for zone in ["lisbon", "porto"] {
-        ready.create_zone(zone).await.unwrap();
+        ready.create_zone(Actor::Admin, zone).await.unwrap();
     }
     // A node that holds its user's login, to log out.
     let login = ready
@@ -235,30 +235,46 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("set_node_expiry", |net, known| {
         Box::pin(async {
             let at = Some(SystemTime::UNIX_EPOCH);
-            net.set_node_expiry(known.node, at).await.map(drop)
+            net.set_node_expiry(Actor::Admin, known.node, at)
+                .await
+                .map(drop)
         })
     }),
     ("resume_node_expiry", |net, known| {
-        Box::pin(async { net.resume_node_expiry(known.node).await.map(drop) })
+        Box::pin(async {
+            net.resume_node_expiry(Actor::Admin, known.node)
+                .await
+                .map(drop)
+        })
     }),
     ("set_node_approval", |net, known| {
-        Box::pin(async { net.set_node_approval(known.node, false).await.map(drop) })
+        Box::pin(async {
+            net.set_node_approval(Actor::Admin, known.node, false)
+                .await
+                .map(drop)
+        })
     }),
     ("create_user", |net, _| {
         Box::pin(async {
             let profile = LocalProfile::default();
-            net.create_user("bob", profile).await.map(drop)
+            net.create_user(Actor::Admin, "bob", profile)
+                .await
+                .map(drop)
         })
     }),
     ("set_user_role", |net, known| {
-        Box::pin(net.set_user_role(known.user, Role::Admin))
+        Box::pin(net.set_user_role(Actor::Admin, known.user, Role::Admin))
     }),
     ("rename_user", |net, known| {
-        Box::pin(async { net.rename_user(known.user, "carol").await.map(drop) })
+        Box::pin(async {
+            net.rename_user(Actor::Admin, known.user, "carol")
+                .await
+                .map(drop)
+        })
     }),
     ("delete_user", |net, known| {
         Box::pin(async {
-            assert!(net.delete_user(known.idle_user).await?);
+            assert!(net.delete_user(Actor::Admin, known.idle_user).await?);
             Ok(())
         })
     }),
@@ -279,41 +295,57 @@ const OPERATIONS: &[(&str, Operation)] = &[
     ("set_approved_routes", |net, known| {
         Box::pin(async {
             let routes = ["10.0.0.0/8".parse().unwrap()];
-            net.set_approved_routes(known.node, &routes).await.map(drop)
+            net.set_approved_routes(Actor::Admin, known.node, &routes)
+                .await
+                .map(drop)
         })
     }),
     ("rename_node", |net, known| {
-        Box::pin(async { net.rename_node(known.node, Some("router")).await.map(drop) })
+        Box::pin(async {
+            net.rename_node(Actor::Admin, known.node, Some("router"))
+                .await
+                .map(drop)
+        })
     }),
     ("create_zone", |net, _| {
-        Box::pin(async { net.create_zone("faro").await.map(drop) })
+        Box::pin(async { net.create_zone(Actor::Admin, "faro").await.map(drop) })
     }),
     ("delete_zone", |net, _| {
-        Box::pin(async { net.delete_zone("lisbon").await.map(drop) })
+        Box::pin(async { net.delete_zone(Actor::Admin, "lisbon").await.map(drop) })
     }),
     ("set_node_zone", |net, known| {
-        Box::pin(async { net.set_node_zone(known.node, Some("porto")).await.map(drop) })
+        Box::pin(async {
+            net.set_node_zone(Actor::Admin, known.node, Some("porto"))
+                .await
+                .map(drop)
+        })
     }),
     ("set_node_tags", |net, known| {
         Box::pin(async {
             let tags = ["tag:other".to_owned()].into();
-            net.set_node_tags(known.node, tags).await.map(drop)
+            net.set_node_tags(Actor::Admin, known.node, tags)
+                .await
+                .map(drop)
         })
     }),
     ("delete_node", |net, known| {
-        Box::pin(async { net.delete_node(known.node).await.map(drop) })
+        Box::pin(async { net.delete_node(Actor::Admin, known.node).await.map(drop) })
     }),
     ("remove_if_ephemeral", |net, known| {
         Box::pin(net.remove_if_ephemeral(known.bare_node))
     }),
     ("backfill_addresses", |net, _| {
         Box::pin(async {
-            assert_eq!(net.backfill_addresses().await?.len(), 2);
+            assert_eq!(net.backfill_addresses(Actor::Admin).await?.len(), 2);
             Ok(())
         })
     }),
     ("change_dns", |net, _| {
-        Box::pin(async { net.change_dns(other_search_domains).await.map(drop) })
+        Box::pin(async {
+            net.change_dns(Actor::Admin, other_search_domains)
+                .await
+                .map(drop)
+        })
     }),
     ("console_sign_in", |net, _| {
         Box::pin(async {
@@ -324,7 +356,9 @@ const OPERATIONS: &[(&str, Operation)] = &[
             net.console_sign_in(admin).await.map(drop)
         })
     }),
-    ("replace_policy", |net, _| Box::pin(net.set_policy("exits"))),
+    ("replace_policy", |net, _| {
+        Box::pin(net.set_policy(Actor::Admin, "exits"))
+    }),
 ];
 
 fn other_search_domains(_: &DnsSettings) -> DnsChoices {
@@ -387,7 +421,7 @@ async fn a_stored_policy_takes_effect_when_the_caller_goes_away() {
         let (net, known, engine) = tailnet(Duration::from_secs(60)).await;
         let mut changes = net.subscribe();
         changes.borrow_and_update();
-        let done = abandoned_after(polls, net.set_policy("exits")).await;
+        let done = abandoned_after(polls, net.set_policy(Actor::Admin, "exits")).await;
         settled(&net).await;
         if net.policy().await.unwrap().is_some() {
             tokio::time::timeout(Duration::from_secs(10), changes.changed())
@@ -414,7 +448,7 @@ async fn an_operation_that_timed_out_stored_nothing() {
     // proof of an SSH check is private to its module and not here.
     let unseen: &[(&str, Operation)] = &[
         ("set_device_approval", |net, _| {
-            Box::pin(async { net.set_device_approval(true).await.map(drop) })
+            Box::pin(async { net.set_device_approval(Actor::Admin, true).await.map(drop) })
         }),
         ("open_web_session", |net, known| {
             Box::pin(async {
@@ -438,7 +472,11 @@ async fn an_operation_that_timed_out_stored_nothing() {
             })
         }),
         ("create_oauth_client", |net, _| {
-            Box::pin(async { net.create_oauth_client(oauth_client("new")).await.map(drop) })
+            Box::pin(async {
+                net.create_oauth_client(Actor::Admin, oauth_client("new"))
+                    .await
+                    .map(drop)
+            })
         }),
         ("create_api_token", |net, known| {
             Box::pin(net.create_api_token(ApiToken {
@@ -481,7 +519,10 @@ async fn an_operation_that_timed_out_stored_nothing() {
         }),
         ("delete_oauth_client", |net, known| {
             Box::pin(async {
-                assert!(net.delete_oauth_client(known.oauth_client).await?);
+                assert!(
+                    net.delete_oauth_client(Actor::Admin, known.oauth_client)
+                        .await?
+                );
                 Ok(())
             })
         }),

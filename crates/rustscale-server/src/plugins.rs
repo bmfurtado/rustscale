@@ -339,6 +339,7 @@ mod tests {
         StaticDerpSource, Store, StoreOps as _, StorePurpose,
     };
     use rustscale_store_memory::MemoryStore;
+    use rustscale_types::Actor;
 
     use super::*;
     use crate::login::tests::{Site, StubProvider};
@@ -617,7 +618,11 @@ mod tests {
         }
         // A plugin's word gives no tag that the policy does not.
         let policy = r#"{"tagOwners": {"tag:server": []}, "acls": []}"#;
-        site.state.tailnet.set_policy(policy).await.unwrap();
+        site.state
+            .tailnet
+            .set_policy(Actor::Admin, policy)
+            .await
+            .unwrap();
         match join(3, "badge-tagged").await {
             RegisterOutcome::Denied { reason } => assert!(reason.contains("tag:server")),
             other => panic!("{other:?}"),
@@ -645,7 +650,10 @@ mod tests {
         let tailnet =
             rustscale_core::Tailnet::with_config(with_empty_dns, tailnet.config().clone());
         let profile = Default::default();
-        tailnet.create_user("alice", profile).await.unwrap();
+        tailnet
+            .create_user(Actor::Admin, "alice", profile)
+            .await
+            .unwrap();
         let outcome = tailnet.register(device(1, "badge")).await.unwrap();
         assert!(matches!(outcome, RegisterOutcome::Authorized { .. }));
         let name = "_acme-challenge.printer.ts.example.com";
@@ -728,13 +736,19 @@ mod tests {
         assert!(memory.opened.lock().unwrap().is_empty());
         let tailnet = start(&config, &plugins).await.unwrap().tailnet;
         let profile = Default::default();
-        tailnet.create_user("alice", profile).await.unwrap();
+        tailnet
+            .create_user(Actor::Admin, "alice", profile)
+            .await
+            .unwrap();
         assert_eq!(memory.store.list_users().await.unwrap()[0].name, "alice");
 
         let (stopped, _in_use) = crate::offline::stopped_tailnet(&config, &plugins)
             .await
             .unwrap();
-        stopped.set_policy(r#"{"acls": []}"#).await.unwrap();
+        stopped
+            .set_policy(Actor::Admin, r#"{"acls": []}"#)
+            .await
+            .unwrap();
         assert!(memory.store.policy().await.unwrap().is_some());
         assert_eq!(
             *memory.opened.lock().unwrap(),

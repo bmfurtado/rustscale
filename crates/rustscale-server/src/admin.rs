@@ -629,7 +629,7 @@ async fn set_policy(
             "\"policy\" must be the policy file's text".into(),
         ));
     };
-    match state.tailnet.set_policy(&text).await {
+    match state.tailnet.set_policy(Actor::Admin, &text).await {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
         // The engine's explanation of what is wrong with the file.
         Err(CoreError::Plugin(PluginError::Invalid(why))) => {
@@ -668,7 +668,7 @@ async fn create_user(
     }
     let user = state
         .tailnet
-        .create_user(name, profile)
+        .create_user(Actor::Admin, name, profile)
         .await
         .map_err(core_error)?;
     shown(&state, user).await
@@ -702,7 +702,7 @@ async fn rename_user(
     let name = user_name(&req.new_name)?;
     let user = state
         .tailnet
-        .rename_user(rustscale_types::UserId(id), name)
+        .rename_user(Actor::Admin, rustscale_types::UserId(id), name)
         .await
         .map_err(core_error)?;
     shown(&state, user).await
@@ -714,7 +714,11 @@ async fn delete_user(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<u64>,
 ) -> Result<StatusCode, ApiError> {
-    match state.tailnet.delete_user(rustscale_types::UserId(id)).await {
+    match state
+        .tailnet
+        .delete_user(Actor::Admin, rustscale_types::UserId(id))
+        .await
+    {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -814,7 +818,7 @@ async fn set_role(State(state): State<AppState>, Json(req): Json<SetRole>) -> Ap
     let user = user_by_login(&state, &req.user).await?;
     state
         .tailnet
-        .set_user_role(user.id, role)
+        .set_user_role(Actor::Admin, user.id, role)
         .await
         .map_err(core_error)?;
     tracing::info!(user = user.id.0, %role, "user role changed");
@@ -1017,6 +1021,7 @@ async fn create_oauth_client(
 ) -> ApiResult<OAuthClient> {
     let (secret, client) = crate::api::auth::create_client(
         &state.tailnet,
+        Actor::Admin,
         req.scopes.into_iter().collect(),
         req.tags.into_iter().collect(),
         req.description,
@@ -1041,7 +1046,7 @@ async fn delete_oauth_client(
     UrlPath(id): UrlPath<u64>,
 ) -> Result<StatusCode, ApiError> {
     let id = rustscale_types::OAuthClientId(id);
-    match state.tailnet.delete_oauth_client(id).await {
+    match state.tailnet.delete_oauth_client(Actor::Admin, id).await {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -1308,7 +1313,7 @@ async fn delete_node(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<u64>,
 ) -> Result<StatusCode, ApiError> {
-    match state.tailnet.delete_node(NodeId(id)).await {
+    match state.tailnet.delete_node(Actor::Admin, NodeId(id)).await {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -1352,7 +1357,7 @@ async fn rename_node(
 ) -> ApiResult<Node> {
     let result = state
         .tailnet
-        .rename_node(NodeId(id), req.new_name.as_deref())
+        .rename_node(Actor::Admin, NodeId(id), req.new_name.as_deref())
         .await;
     changed_node(&state, id, result).await
 }
@@ -1365,7 +1370,7 @@ async fn place_node(
 ) -> ApiResult<Node> {
     let result = state
         .tailnet
-        .set_node_zone(NodeId(id), req.zone.as_deref())
+        .set_node_zone(Actor::Admin, NodeId(id), req.zone.as_deref())
         .await;
     changed_node(&state, id, result).await
 }
@@ -1392,7 +1397,7 @@ async fn create_zone(
 ) -> ApiResult<Zone> {
     state
         .tailnet
-        .create_zone(&req.name)
+        .create_zone(Actor::Admin, &req.name)
         .await
         .map_err(core_error)?;
     let Json(zones) = list_zones(State(state)).await?;
@@ -1409,7 +1414,12 @@ async fn delete_zone(
     State(state): State<AppState>,
     UrlPath(name): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    match state.tailnet.delete_zone(&name).await.map_err(core_error)? {
+    match state
+        .tailnet
+        .delete_zone(Actor::Admin, &name)
+        .await
+        .map_err(core_error)?
+    {
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -1425,7 +1435,10 @@ async fn tag_node(
     Json(req): Json<TagNode>,
 ) -> ApiResult<Node> {
     let tags = req.tags.into_iter().collect();
-    let result = state.tailnet.set_node_tags(NodeId(id), tags).await;
+    let result = state
+        .tailnet
+        .set_node_tags(Actor::Admin, NodeId(id), tags)
+        .await;
     changed_node(&state, id, result).await
 }
 
@@ -1437,7 +1450,7 @@ async fn approve_node(
 ) -> ApiResult<Node> {
     let result = state
         .tailnet
-        .set_node_approval(NodeId(id), req.approved)
+        .set_node_approval(Actor::Admin, NodeId(id), req.approved)
         .await;
     changed_node(&state, id, result).await
 }
@@ -1458,7 +1471,7 @@ async fn change_settings(
     if let Some(waits) = req.device_approval {
         state
             .tailnet
-            .set_device_approval(waits)
+            .set_device_approval(Actor::Admin, waits)
             .await
             .map_err(core_error)?;
     }
@@ -1469,7 +1482,7 @@ async fn change_settings(
 async fn backfill_ips(State(state): State<AppState>) -> ApiResult<Backfill> {
     let changes = state
         .tailnet
-        .backfill_addresses()
+        .backfill_addresses(Actor::Admin)
         .await
         .map_err(core_error)?;
     Ok(Json(Backfill { changes }))
@@ -1491,7 +1504,10 @@ async fn approve_routes(
         routes.push(net);
     }
     let tailnet = &state.tailnet;
-    let node = match tailnet.set_approved_routes(NodeId(id), &routes).await {
+    let node = match tailnet
+        .set_approved_routes(Actor::Admin, NodeId(id), &routes)
+        .await
+    {
         Ok(node) => node,
         Err(CoreError::Plugin(PluginError::NotFound(_))) => {
             return Err(ApiError(
@@ -1552,7 +1568,7 @@ async fn update_client(
     let tailnet = &state.tailnet;
     let no_such_node = || ApiError(StatusCode::NOT_FOUND, format!("no node with id {id}"));
     let outcome = tailnet
-        .update_client(NodeId(id))
+        .update_client(Actor::Admin, NodeId(id))
         .await
         .map_err(core_error)?;
     let outcome = outcome.ok_or_else(no_such_node)?;
@@ -1595,7 +1611,10 @@ async fn expire_node(
             Some(at)
         }
     };
-    let result = state.tailnet.set_node_expiry(NodeId(id), expiry).await;
+    let result = state
+        .tailnet
+        .set_node_expiry(Actor::Admin, NodeId(id), expiry)
+        .await;
     changed_node(&state, id, result).await
 }
 

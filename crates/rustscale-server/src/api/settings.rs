@@ -86,10 +86,11 @@ pub(super) async fn update(
             }
         }
     }
-    if let Some(on) = approval
-        && state.tailnet.set_device_approval(on).await?
-    {
-        tracing::info!(on, by = ?caller.actor(), "device approval switched through the API");
+    if let Some(on) = approval {
+        state
+            .tailnet
+            .set_device_approval(caller.actor(), on)
+            .await?;
     }
     current(&state).await
 }

@@ -5,6 +5,7 @@
 //! nodes are connected, and builds each node's [`NetMap`]. Every change bumps
 //! a generation counter that map streams subscribe to.
 
+mod audit;
 mod c2n;
 mod certificates;
 mod client_versions;
@@ -244,8 +245,9 @@ pub enum CoreError {
     OwnRole,
     #[error("only an Owner can make someone an Owner or change an Owner's role")]
     NotAnOwner,
-    /// Whoever asked could do this when they asked, and no longer can.
-    #[error("your role no longer allows this")]
+    /// Whoever asked may not do this: their role does not allow it, or
+    /// no longer does, or they are gone.
+    #[error("your role does not allow this")]
     NotAllowed,
     /// Nothing the operation wrote to the store is kept. A login that
     /// was waiting on it is over, as after any failed completion: the

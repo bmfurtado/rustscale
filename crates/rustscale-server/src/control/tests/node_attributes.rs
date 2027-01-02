@@ -157,7 +157,12 @@ async fn the_policys_node_attributes_reach_the_nodes_they_target() {
             {"target": ["alice@"], "attr": ["drive:access"]},
         ],
     }"#;
-    server.state.tailnet.set_policy(policy).await.unwrap();
+    server
+        .state
+        .tailnet
+        .set_policy(Actor::Admin, policy)
+        .await
+        .unwrap();
 
     let file_sharing = "https://tailscale.com/cap/file-sharing";
     let ssh = "https://tailscale.com/cap/ssh";
@@ -218,7 +223,10 @@ async fn the_policys_node_attributes_reach_the_nodes_they_target() {
     server
         .state
         .tailnet
-        .set_policy(r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#)
+        .set_policy(
+            Actor::Admin,
+            r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]}"#,
+        )
         .await
         .unwrap();
     let on_web = stream_b

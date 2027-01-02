@@ -137,7 +137,7 @@ pub(super) async fn set(
         .map(|value| value.to_str().unwrap_or_default().trim().trim_matches('"'));
     let replaced = state
         .tailnet
-        .replace_policy(new, |current| {
+        .replace_policy(caller.actor(), new, |current| {
             expected.is_none_or(|version| version == etag(current))
         })
         .await;
@@ -151,7 +151,6 @@ pub(super) async fn set(
         }
         Err(e) => return Err(ApiError::bad_request(refusal(e)?)),
     }
-    tracing::info!(by = ?caller.actor(), "policy file replaced through the API");
     file(&state, &headers, new)
 }
 

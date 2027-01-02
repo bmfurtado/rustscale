@@ -8,8 +8,10 @@ use std::net::IpAddr;
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{PluginResult, StoreOps};
-use rustscale_types::{DnsChoices, Node, NodeId, Resolver, ResolverAddr};
+use rustscale_types::{Action, Actor, DnsChoices, Node, NodeId, Resolver, ResolverAddr};
 
+use crate::audit::{Target, audit};
+use crate::credentials::still_may;
 use crate::{CoreError, CoreResult, Tailnet, within};
 
 /// The longest DNS label.
@@ -191,12 +193,14 @@ impl Tailnet {
     /// whether they differ from before.
     pub async fn change_dns(
         &self,
+        by: Actor,
         change: impl FnOnce(&DnsSettings) -> DnsChoices + Send,
     ) -> CoreResult<(DnsSettings, bool)> {
         let config = self.config();
         let fixed = &config.dns;
         let (tx, now, changed) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteDns).await?;
             let mut settings = tx.tailnet_settings().await?;
             let before = DnsSettings::in_force(fixed, &settings.dns, &config.base_domain);
             let wanted = change(&before);
@@ -266,8 +270,10 @@ impl Tailnet {
         match tx {
             None => {}
             Some(tx) if changed => {
-                self.save(tx, async { tracing::info!("DNS settings changed") })
-                    .await?;
+                self.save(tx, async move {
+                    audit!(by, "dns.set", Target::Tailnet, "DNS settings changed")
+                })
+                .await?;
             }
             // A default was chosen by name; clients are told the same.
             Some(tx) => self.save_unseen(tx, async {}).await?,

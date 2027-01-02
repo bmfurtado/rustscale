@@ -112,7 +112,7 @@ async fn an_open_stream_is_sent_dns_settings_as_they_change() {
     assert!(first["DNSConfig"].get("Resolvers").is_none());
     let tailnet = &server.state.tailnet;
     let choose = async |choices: rustscale_core::DnsChoices| {
-        tailnet.change_dns(|_| choices).await.unwrap();
+        tailnet.change_dns(Actor::Admin, |_| choices).await.unwrap();
     };
     choose(rustscale_core::DnsChoices {
         nameservers: Some(vec!["9.9.9.9".to_owned().into()]),
@@ -242,7 +242,12 @@ async fn nextdns_is_told_the_device_and_asked_the_profile_the_policy_names() {
             {"target": ["alice@"], "attr": ["nextdns:no-device-info"]},
         ],
     }"#;
-    server.state.tailnet.set_policy(policy).await.unwrap();
+    server
+        .state
+        .tailnet
+        .set_policy(Actor::Admin, policy)
+        .await
+        .unwrap();
     let on_web = stream_b
         .until("its profile", |m| {
             m["Node"]["CapMap"]["nextdns:def456"].is_array()

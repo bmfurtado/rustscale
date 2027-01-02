@@ -56,7 +56,7 @@ async fn a_client_that_starts_updating_is_updating_until_its_version_changes() {
 
     let asking = tokio::spawn({
         let net = net.clone();
-        async move { net.update_client(node.id).await.unwrap() }
+        async move { net.update_client(Actor::Admin, node.id).await.unwrap() }
     });
     let id = update_request_id(&stream.next_ping().await);
     assert_eq!(id.len(), 32, "the id is 16 random bytes");
@@ -97,7 +97,7 @@ async fn an_update_that_never_shows_stops_counting_as_under_way() {
     let mut stream = net.connect(node.id);
     let asking = tokio::spawn({
         let net = net.clone();
-        async move { net.update_client(node.id).await.unwrap() }
+        async move { net.update_client(Actor::Admin, node.id).await.unwrap() }
     });
     let id = update_request_id(&stream.next_ping().await);
     let started = update_response(r#"{"Started":true}"#);
@@ -117,11 +117,14 @@ async fn an_update_that_never_shows_stops_counting_as_under_way() {
 #[tokio::test(start_paused = true)]
 async fn only_a_connected_device_that_allows_updates_is_asked() {
     let (net, node, other) = tailnet_to_update(false).await;
-    assert_eq!(net.update_client(NodeId(99)).await.unwrap(), None);
+    assert_eq!(
+        net.update_client(Actor::Admin, NodeId(99)).await.unwrap(),
+        None
+    );
 
     // Not connected: nothing could carry the request.
     assert_eq!(
-        net.update_client(node.id).await.unwrap(),
+        net.update_client(Actor::Admin, node.id).await.unwrap(),
         Some(ClientUpdate::NotConnected)
     );
     // Connected, but the device does not allow it, or does not say.
@@ -129,7 +132,7 @@ async fn only_a_connected_device_that_allows_updates_is_asked() {
     let mut other_stream = net.connect(other.id);
     for id in [node.id, other.id] {
         assert_eq!(
-            net.update_client(id).await.unwrap(),
+            net.update_client(Actor::Admin, id).await.unwrap(),
             Some(ClientUpdate::NotAllowed)
         );
     }
@@ -150,7 +153,7 @@ async fn a_refusal_a_bad_answer_and_silence_are_told_apart() {
     let mut ask = async |answer: Option<Vec<u8>>| {
         let asking = tokio::spawn({
             let net = net.clone();
-            async move { net.update_client(node.id).await.unwrap() }
+            async move { net.update_client(Actor::Admin, node.id).await.unwrap() }
         });
         let id = update_request_id(&stream.next_ping().await);
         if let Some(answer) = answer {
@@ -199,7 +202,7 @@ async fn an_answer_counts_only_from_the_machine_that_was_asked() {
     let _other_stream = net.connect(other.id);
     let asking = tokio::spawn({
         let net = net.clone();
-        async move { net.update_client(node.id).await.unwrap() }
+        async move { net.update_client(Actor::Admin, node.id).await.unwrap() }
     });
     let id = update_request_id(&stream.next_ping().await);
 
@@ -238,7 +241,7 @@ async fn a_node_is_asked_once_however_many_ask_at_the_same_time() {
     let asking: Vec<_> = (0..5)
         .map(|_| {
             let net = net.clone();
-            tokio::spawn(async move { net.update_client(node.id).await.unwrap() })
+            tokio::spawn(async move { net.update_client(Actor::Admin, node.id).await.unwrap() })
         })
         .collect();
     let id = update_request_id(&stream.next_ping().await);
@@ -259,13 +262,13 @@ async fn a_node_is_asked_once_however_many_ask_at_the_same_time() {
     // A caller that gives up does not end the request for the others.
     let gives_up = tokio::spawn({
         let net = net.clone();
-        async move { net.update_client(node.id).await.unwrap() }
+        async move { net.update_client(Actor::Admin, node.id).await.unwrap() }
     });
     let id = update_request_id(&stream.next_ping().await);
     gives_up.abort();
     let stays = tokio::spawn({
         let net = net.clone();
-        async move { net.update_client(node.id).await.unwrap() }
+        async move { net.update_client(Actor::Admin, node.id).await.unwrap() }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let refused = update_response(r#"{"Err":"later"}"#);

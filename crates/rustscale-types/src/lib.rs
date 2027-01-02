@@ -19,8 +19,9 @@ pub use hostinfo::{MalformedHostinfo, check_hostinfo};
 pub use ipnet::IpNet;
 pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey, hex, unhex32};
 pub use node::{
-    Actor, ApiToken, AuthKey, AuthKeyId, Node, NodeId, OAuthClient, OAuthClientId, PersonalToken,
-    ProviderIdentity, Role, UnknownRole, User, UserId, UserProfile, is_exit_route, without_local,
+    Action, Actor, ApiToken, AuthKey, AuthKeyId, Node, NodeId, OAuthClient, OAuthClientId,
+    PersonalToken, ProviderIdentity, Role, UnknownRole, User, UserId, UserProfile, is_exit_route,
+    without_local,
 };
 pub use policy::{CapGrant, CapMap, FilterRule, NetPortRange, PortRange, SshAction, SshRule};
 pub use settings::TailnetSettings;

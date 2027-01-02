@@ -185,11 +185,8 @@ pub(super) async fn delete(
 ) -> ApiResult<()> {
     allow(&caller, Action::WriteDevices)?;
     let id = device_id(&id)?;
-    match state.tailnet.delete_node(id).await? {
-        true => {
-            tracing::info!(node = id.0, by = ?caller.actor(), "node deleted through the API");
-            Ok(())
-        }
+    match state.tailnet.delete_node(caller.actor(), id).await? {
+        true => Ok(()),
         false => Err(ApiError::not_found("device")),
     }
 }
@@ -224,11 +221,8 @@ pub(super) async fn set_name(
             .and_then(|name| name.strip_suffix('.'))
             .unwrap_or(name)
     });
-    match state.tailnet.rename_node(id, name).await? {
-        Some(node) => {
-            tracing::info!(node = id.0, name = %node.given_name, by = ?caller.actor(), "device named through the API");
-            Ok(())
-        }
+    match state.tailnet.rename_node(caller.actor(), id, name).await? {
+        Some(_) => Ok(()),
         None => Err(ApiError::not_found("device")),
     }
 }
@@ -250,11 +244,15 @@ pub(super) async fn set_key(
     allow(&caller, Action::WriteDevices)?;
     let id = device_id(&id)?;
     let node = match request.key_expiry_disabled {
-        true => state.tailnet.set_node_expiry(id, None).await?,
-        false => state.tailnet.resume_node_expiry(id).await?,
+        true => {
+            state
+                .tailnet
+                .set_node_expiry(caller.actor(), id, None)
+                .await?
+        }
+        false => state.tailnet.resume_node_expiry(caller.actor(), id).await?,
     };
-    let node = node.ok_or_else(|| ApiError::not_found("device"))?;
-    tracing::info!(node = id.0, expiry = ?node.key_expiry, by = ?caller.actor(), "key expiry switched through the API");
+    node.ok_or_else(|| ApiError::not_found("device"))?;
     Ok(())
 }
 
@@ -268,9 +266,11 @@ pub(super) async fn expire(
     allow(&caller, Action::WriteDevices)?;
     let id = device_id(&id)?;
     let now = SystemTime::now();
-    let node = state.tailnet.set_node_expiry(id, Some(now)).await?;
+    let node = state
+        .tailnet
+        .set_node_expiry(caller.actor(), id, Some(now))
+        .await?;
     node.ok_or_else(|| ApiError::not_found("device"))?;
-    tracing::info!(node = id.0, by = ?caller.actor(), "key expired through the API");
     Ok(())
 }
 
@@ -335,13 +335,16 @@ pub(super) async fn set_routes(
             })
         })
         .collect::<ApiResult<Vec<_>>>()?;
-    let node = match state.tailnet.set_approved_routes(id, &routes).await {
+    let node = match state
+        .tailnet
+        .set_approved_routes(caller.actor(), id, &routes)
+        .await
+    {
         Err(CoreError::Plugin(PluginError::NotFound(_))) => {
             return Err(ApiError::not_found("device"));
         }
         node => node?,
     };
-    tracing::info!(node = id.0, routes = ?node.approved_routes, by = ?caller.actor(), "routes enabled through the API");
     Ok(Json(DeviceRoutes::of(&node)))
 }
 
@@ -362,11 +365,12 @@ pub(super) async fn set_authorized(
     allow(&caller, Action::WriteDevices)?;
     let id = device_id(&id)?;
     let approved = request.authorized;
-    match state.tailnet.set_node_approval(id, approved).await? {
-        Some(_) => {
-            tracing::info!(node = id.0, approved, by = ?caller.actor(), "device approval set through the API");
-            Ok(())
-        }
+    match state
+        .tailnet
+        .set_node_approval(caller.actor(), id, approved)
+        .await?
+    {
+        Some(_) => Ok(()),
         None => Err(ApiError::not_found("device")),
     }
 }
@@ -395,7 +399,7 @@ pub(super) async fn set_tags(
     }
     let tagged = state
         .tailnet
-        .set_node_tags_by(id, caller.actor(), tags)
+        .set_node_tags(caller.actor(), id, tags)
         .await?;
     match tagged {
         Some(_) => Ok(()),
@@ -423,13 +427,10 @@ pub(super) async fn set_zone(
     let id = device_id(&id)?;
     match state
         .tailnet
-        .set_node_zone(id, request.zone.as_deref())
+        .set_node_zone(caller.actor(), id, request.zone.as_deref())
         .await?
     {
-        Some(node) => {
-            tracing::info!(node = id.0, zone = ?node.zone, by = ?caller.actor(), "device placed through the API");
-            Ok(())
-        }
+        Some(_) => Ok(()),
         None => Err(ApiError::not_found("device")),
     }
 }

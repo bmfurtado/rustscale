@@ -14,10 +14,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use rustscale_types::{MachineKey, Node, NodeId};
+use rustscale_types::{Action, Actor, MachineKey, Node, NodeId};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
+use crate::audit::{Target, audit};
+use crate::credentials::still_may;
 use crate::{CoreResult, Ping, Tailnet};
 
 /// How long a node has to answer. A client answers a request to update
@@ -168,7 +170,8 @@ impl Tailnet {
     /// stream is open. A node is asked once at a time: a call made while
     /// another waits for the node's answer is given that same answer.
     /// The request goes on if the caller stops waiting.
-    pub async fn update_client(&self, node: NodeId) -> CoreResult<Option<ClientUpdate>> {
+    pub async fn update_client(&self, by: Actor, node: NodeId) -> CoreResult<Option<ClientUpdate>> {
+        still_may(self.store(), by, Action::WriteDevices).await?;
         let Some(stored) = self.store().get_node(node).await? else {
             return Ok(None);
         };
@@ -184,6 +187,12 @@ impl Tailnet {
             match asking.get(&node) {
                 Some(outcome) => outcome.clone(),
                 None => {
+                    audit!(
+                        by,
+                        "node.client.update",
+                        Target::Node(node),
+                        "client update asked for"
+                    );
                     let (tx, rx) = watch::channel(None);
                     asking.insert(node, rx.clone());
                     let tailnet = self.clone();

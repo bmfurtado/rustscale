@@ -13,7 +13,7 @@ async fn a_node_is_listed_as_clients_are_told_of_it() {
     let taken = format!("{}/32", victim.ipv4.unwrap());
     let all = [taken.as_str(), "192.0.2.7/32"];
     advertise(&net, router.id, &all).await;
-    net.set_approved_routes(router.id, &nets(&all))
+    net.set_approved_routes(Actor::Admin, router.id, &nets(&all))
         .await
         .unwrap();
     // A store can hold a `Hostinfo` from before the server checked them.
@@ -44,7 +44,7 @@ async fn a_node_is_listed_as_clients_are_told_of_it() {
 #[tokio::test]
 async fn nodes_that_wait_for_approval_are_listed() {
     let (net, _) = tailnet_with_user(Grant::user).await;
-    net.set_device_approval(true).await.unwrap();
+    net.set_device_approval(Actor::Admin, true).await.unwrap();
     let waiting = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
     assert!(!waiting.approved);
     let ids = |nodes: Vec<Node>| nodes.iter().map(|node| node.id).collect::<Vec<_>>();

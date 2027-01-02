@@ -28,6 +28,7 @@ rustscale-plugin-api = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 rustscale-store-memory.workspace = true
 rustscale-store-sqlite.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

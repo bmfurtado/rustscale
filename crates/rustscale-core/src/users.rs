@@ -1,8 +1,10 @@
 //! The people nodes belong to: local users, their names and roles.
 
 use rustscale_plugin_api::{Identity, LocalProfile, PluginError, StoreOps, Transaction};
-use rustscale_types::{Actor, Node, Role, User, UserId};
+use rustscale_types::{Action, Actor, Node, Role, User, UserId};
 
+use crate::audit::{Target, audit};
+use crate::credentials::still_may;
 use crate::{CoreError, CoreResult, Tailnet, within};
 
 impl Tailnet {
@@ -10,9 +12,15 @@ impl Tailnet {
     /// digits, `-`, `_` and `.`; users from before that keep theirs. A new user can change
     /// what others are known by (see [`User::login_name`]), so nodes are
     /// told.
-    pub async fn create_user(&self, name: &str, profile: LocalProfile) -> CoreResult<User> {
+    pub async fn create_user(
+        &self,
+        by: Actor,
+        name: &str,
+        profile: LocalProfile,
+    ) -> CoreResult<User> {
         let (tx, user) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteUsers).await?;
             check_new_local_name(&*tx, name, None).await?;
             let mut user = tx.create_user(name).await?;
             if profile != LocalProfile::default() {
@@ -21,27 +29,28 @@ impl Tailnet {
             Ok((tx, user))
         })
         .await?;
-        self.save(tx, async move { user }).await
+        self.save(tx, async move {
+            audit!(by, "user.create", Target::User(user.id), name = %user.name, "user created");
+            user
+        })
+        .await
     }
 
     /// Give a user a role. Roles decide who is in the policy's role
     /// autogroups, so nodes are told, and routes the policy approves for
     /// the holders of a role are approved for the user's nodes. As with
     /// any approval by the policy, losing the role withdraws none.
-    pub async fn set_user_role(&self, user: UserId, role: Role) -> CoreResult<()> {
-        self.set_user_role_by(Actor::Admin, user, role).await
-    }
-
-    /// [`set_user_role`](Self::set_user_role) as `by`, who has the right
-    /// to change roles. As on Tailscale nobody changes their own, and
+    ///
+    /// `by` has to have the right to change roles. As on Tailscale nobody changes their own, and
     /// only an Owner makes an Owner or changes an Owner's role; an
     /// administrator at the socket may do both.
-    pub async fn set_user_role_by(&self, by: Actor, user: UserId, role: Role) -> CoreResult<()> {
+    pub async fn set_user_role(&self, by: Actor, user: UserId, role: Role) -> CoreResult<()> {
         if by == Actor::User(user) {
             return Err(CoreError::OwnRole);
         }
         let tx = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteUsers).await?;
             // Who is an Owner is asked in the transaction that changes
             // it, so that nobody becomes or stops being one in between.
             let is_owner = async |id| -> CoreResult<bool> {
@@ -61,8 +70,11 @@ impl Tailnet {
         })
         .await?;
         let tailnet = self.clone();
-        self.save(tx, async move { tailnet.approve_under_new_role().await })
-            .await
+        self.save(tx, async move {
+            audit!(by, "user.role.set", Target::User(user), %role, "user role changed");
+            tailnet.approve_under_new_role().await
+        })
+        .await
     }
 
     /// Give a local user another name. Nodes are told: the name is what
@@ -70,16 +82,17 @@ impl Tailnet {
     ///
     /// A policy that names the user by the old name no longer matches
     /// them, as on Headscale: it is the administrator's to update.
-    pub async fn rename_user(&self, id: UserId, name: &str) -> CoreResult<User> {
+    pub async fn rename_user(&self, by: Actor, id: UserId, name: &str) -> CoreResult<User> {
         let (tx, user) = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteUsers).await?;
             check_new_local_name(&*tx, name, Some(id)).await?;
             let user = tx.rename_user(id, name).await?;
             Ok((tx, user))
         })
         .await?;
         self.save(tx, async move {
-            tracing::info!(user = id.0, name = %user.name, "user renamed");
+            audit!(by, "user.rename", Target::User(id), name = %user.name, "user renamed");
             user
         })
         .await
@@ -89,9 +102,10 @@ impl Tailnet {
     /// created for others, which carried their right to tags. Returns
     /// whether the user existed. A tagged node they registered is not
     /// theirs: it stays and belongs to its tags alone from then on.
-    pub async fn delete_user(&self, id: UserId) -> CoreResult<bool> {
+    pub async fn delete_user(&self, by: Actor, id: UserId) -> CoreResult<bool> {
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
+            still_may(&*tx, by, Action::WriteUsers).await?;
             if tx.get_user(id).await?.is_none() {
                 return Ok(None);
             }
@@ -126,8 +140,10 @@ impl Tailnet {
         // Other users can be known by another name once this one is gone
         // (see [`User::login_name`]), so nodes are told.
         self.save(tx, async move {
-            tracing::info!(
-                user = id.0,
+            audit!(
+                by,
+                "user.delete",
+                Target::User(id),
                 ?nodes,
                 keys,
                 tagged_nodes_kept = kept,

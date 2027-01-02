@@ -87,6 +87,7 @@ async fn relays_set_in_the_policy_reach_open_map_streams() {
     let tailnet = &server.state.tailnet;
     tailnet
         .set_policy(
+            Actor::Admin,
             r#"{"derpMap": {"Regions": {
                 "2": null,
                 "900": {"RegionID": 900, "RegionCode": "own", "RegionName": "From the policy",
@@ -118,6 +119,7 @@ async fn relays_set_in_the_policy_reach_open_map_streams() {
     // the relays stay as they were.
     let refused = tailnet
         .set_policy(
+            Actor::Admin,
             r#"{"derpMap": {"Regions": {"1": {"RegionID": 1, "Nodes": [
                 {"Name": "1a", "RegionID": 1, "HostName": "mine.example.com"}]}}}}"#,
         )
@@ -137,6 +139,7 @@ async fn relays_set_in_the_policy_reach_open_map_streams() {
     // Only the policy's relays: every configured region goes.
     tailnet
         .set_policy(
+            Actor::Admin,
             r#"{"derpMap": {"OmitDefaultRegions": true, "Regions": {
                 "901": {"RegionID": 901, "RegionCode": "only",
                         "Nodes": [{"Name": "901a", "RegionID": 901,
@@ -153,7 +156,10 @@ async fn relays_set_in_the_policy_reach_open_map_streams() {
     assert_eq!(regions(&update), ["901"]);
 
     // Without the section the configured relays are back.
-    tailnet.set_policy(r#"{"acls": []}"#).await.unwrap();
+    tailnet
+        .set_policy(Actor::Admin, r#"{"acls": []}"#)
+        .await
+        .unwrap();
     let update = stream
         .until("the configured relays", |m| {
             m["DERPMap"]["Regions"]["2"].is_object()

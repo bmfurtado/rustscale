@@ -17,7 +17,10 @@ async fn tailnet_with_device_approval(waits: bool) -> (Tailnet, UserId) {
             },
         )
         .build();
-    assert_eq!(net.set_device_approval(waits).await.unwrap(), waits);
+    assert_eq!(
+        net.set_device_approval(Actor::Admin, waits).await.unwrap(),
+        waits
+    );
     (net, user)
 }
 
@@ -62,7 +65,10 @@ async fn a_new_device_waits_for_approval_and_is_told_about_nobody() {
     // Approved, it is a node like the others, without logging in again.
     let mut woken = net.subscribe();
     woken.borrow_and_update();
-    let approved = net.set_node_approval(newcomer.id, true).await.unwrap();
+    let approved = net
+        .set_node_approval(Actor::Admin, newcomer.id, true)
+        .await
+        .unwrap();
     assert!(approved.unwrap().approved);
     assert!(woken.has_changed().unwrap());
     assert_eq!(peers_of(&net, newcomer.id).await, [member.id, other.id]);
@@ -74,17 +80,25 @@ async fn a_new_device_waits_for_approval_and_is_told_about_nobody() {
 
     // Approving it again changes nothing and wakes nobody.
     woken.borrow_and_update();
-    net.set_node_approval(newcomer.id, true).await.unwrap();
+    net.set_node_approval(Actor::Admin, newcomer.id, true)
+        .await
+        .unwrap();
     assert!(!woken.has_changed().unwrap());
 
     // The approval can be taken back: the node is cut off again.
-    let waiting = net.set_node_approval(newcomer.id, false).await.unwrap();
+    let waiting = net
+        .set_node_approval(Actor::Admin, newcomer.id, false)
+        .await
+        .unwrap();
     assert!(!waiting.unwrap().approved);
     assert!(peers_of(&net, newcomer.id).await.is_empty());
     assert_eq!(peers_of(&net, member.id).await, [other.id]);
 
     // There is no approving a node that does not exist.
-    let missing = net.set_node_approval(NodeId(99), true).await.unwrap();
+    let missing = net
+        .set_node_approval(Actor::Admin, NodeId(99), true)
+        .await
+        .unwrap();
     assert!(missing.is_none());
 }
 
@@ -100,9 +114,9 @@ async fn the_setting_is_switched_while_running_and_changes_no_registered_device(
     // stays in, also when it comes back with a new node key.
     // Switching tells no client anything, so the generation stays.
     let generation = store.generation().await.unwrap();
-    assert!(net.set_device_approval(true).await.unwrap());
+    assert!(net.set_device_approval(Actor::Admin, true).await.unwrap());
     assert!(net.device_approval().await.unwrap());
-    assert!(!net.set_device_approval(true).await.unwrap());
+    assert!(!net.set_device_approval(Actor::Admin, true).await.unwrap());
     assert_eq!(store.generation().await.unwrap(), generation);
     let waiting = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
     assert!(!waiting.approved);
@@ -116,7 +130,7 @@ async fn the_setting_is_switched_while_running_and_changes_no_registered_device(
 
     // Switched off, new devices join at once, and the one that waits
     // still waits for its approval.
-    assert!(net.set_device_approval(false).await.unwrap());
+    assert!(net.set_device_approval(Actor::Admin, false).await.unwrap());
     assert!(!restarted.device_approval().await.unwrap());
     let late = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
     assert!(late.approved);
@@ -133,7 +147,9 @@ async fn devices_join_approved_unless_new_devices_are_to_wait() {
     assert_eq!(peers_of(&net, a.id).await, [b.id]);
 
     // An administrator can still take one device's approval back.
-    net.set_node_approval(b.id, false).await.unwrap();
+    net.set_node_approval(Actor::Admin, b.id, false)
+        .await
+        .unwrap();
     assert!(peers_of(&net, a.id).await.is_empty());
     assert!(peers_of(&net, b.id).await.is_empty());
 }
@@ -152,21 +168,23 @@ async fn a_device_keeps_its_decision_when_it_comes_back_or_logs_in_again() {
     assert_eq!((again.id, again.approved), (waiting.id, false));
 
     // Once approved it stays so through the same.
-    net.set_node_approval(waiting.id, true).await.unwrap();
+    net.set_node_approval(Actor::Admin, waiting.id, true)
+        .await
+        .unwrap();
     let back = authorized(net.register(input(1, 5, None)).await.unwrap());
     assert!(back.approved);
     let again = authorized(net.register(input(1, 6, Some("good"))).await.unwrap());
     assert_eq!((again.id, again.approved), (waiting.id, true));
 
     // Its key running out and a new login change nothing about it either.
-    net.set_node_expiry(waiting.id, Some(SystemTime::now()))
+    net.set_node_expiry(Actor::Admin, waiting.id, Some(SystemTime::now()))
         .await
         .unwrap();
     let renewed = authorized(net.register(input(1, 7, Some("good"))).await.unwrap());
     assert_eq!((renewed.id, renewed.approved), (waiting.id, true));
 
     // A device all of whose nodes were removed is a new device.
-    net.delete_node(waiting.id).await.unwrap();
+    net.delete_node(Actor::Admin, waiting.id).await.unwrap();
     let new = authorized(net.register(input(1, 8, Some("good"))).await.unwrap());
     assert!(!new.approved);
 }
@@ -182,7 +200,9 @@ async fn approval_belongs_to_the_device_and_all_its_nodes_share_it() {
     assert_eq!(approvals(&net).await, [false, false]);
 
     // Approving either approves the device, and so both.
-    net.set_node_approval(second.id, true).await.unwrap();
+    net.set_node_approval(Actor::Admin, second.id, true)
+        .await
+        .unwrap();
     assert_eq!(approvals(&net).await, [true, true]);
     // Whoever logs in on it next needs no approval of their own.
     let third = log_in(&net, 1, 3, "dave").await;
@@ -191,7 +211,9 @@ async fn approval_belongs_to_the_device_and_all_its_nodes_share_it() {
     // Taking the approval back takes it from all three.
     let mut woken = net.subscribe();
     woken.borrow_and_update();
-    net.set_node_approval(first.id, false).await.unwrap();
+    net.set_node_approval(Actor::Admin, first.id, false)
+        .await
+        .unwrap();
     assert_eq!(approvals(&net).await, [false, false, false]);
     assert!(woken.has_changed().unwrap());
     // A login on the waiting device waits with it.
@@ -241,7 +263,7 @@ async fn a_router_that_waits_for_approval_serves_no_routes() {
     let _online = net.connect(router.id);
     let routes = ["10.1.0.0/16", "0.0.0.0/0", "::/0"];
     advertise(&net, router.id, &routes).await;
-    net.set_approved_routes(router.id, &nets(&routes))
+    net.set_approved_routes(Actor::Admin, router.id, &nets(&routes))
         .await
         .unwrap();
 
@@ -259,11 +281,15 @@ async fn a_router_that_waits_for_approval_serves_no_routes() {
     let own = net.netmap(router.id).await.unwrap().unwrap();
     assert!(own.own_routes.is_empty() && own.routes.is_empty());
 
-    net.set_node_approval(router.id, true).await.unwrap();
+    net.set_node_approval(Actor::Admin, router.id, true)
+        .await
+        .unwrap();
     assert_eq!(routes_seen(&net, client.id, router.id).await.len(), 3);
     assert_eq!(net.serving_routes().await.unwrap().len(), 1);
 
-    net.set_node_approval(router.id, false).await.unwrap();
+    net.set_node_approval(Actor::Admin, router.id, false)
+        .await
+        .unwrap();
     assert!(net.serving_routes().await.unwrap().is_empty());
     assert!(
         net.netmap(client.id)

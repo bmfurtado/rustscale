@@ -34,10 +34,7 @@ async fn change(
     caller: &Caller,
     change: impl FnOnce(&DnsSettings) -> DnsChoices + Send,
 ) -> ApiResult<DnsSettings> {
-    let (now, changed) = state.tailnet.change_dns(change).await?;
-    if changed {
-        tracing::info!(by = ?caller.actor(), "DNS settings changed through the API");
-    }
+    let (now, _) = state.tailnet.change_dns(caller.actor(), change).await?;
     Ok(now)
 }
 
@@ -422,9 +419,10 @@ pub(super) async fn create_zone(
     ApiJson(request): ApiJson<CreateZone>,
 ) -> ApiResult<Json<Zones>> {
     may_change(&state, &caller, &tailnet)?;
-    if state.tailnet.create_zone(&request.name).await? {
-        tracing::info!(zone = request.name, by = ?caller.actor(), "DNS zone created through the API");
-    }
+    state
+        .tailnet
+        .create_zone(caller.actor(), &request.name)
+        .await?;
     let zones = state.tailnet.zones().await?;
     Ok(Json(Zones { zones }))
 }
@@ -436,11 +434,8 @@ pub(super) async fn delete_zone(
     Path((tailnet, name)): Path<(String, String)>,
 ) -> ApiResult<()> {
     may_change(&state, &caller, &tailnet)?;
-    match state.tailnet.delete_zone(&name).await? {
-        true => {
-            tracing::info!(zone = name, by = ?caller.actor(), "DNS zone deleted through the API");
-            Ok(())
-        }
+    match state.tailnet.delete_zone(caller.actor(), &name).await? {
+        true => Ok(()),
         false => Err(ApiError::not_found("DNS zone")),
     }
 }
