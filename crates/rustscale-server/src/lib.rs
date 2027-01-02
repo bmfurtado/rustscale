@@ -751,7 +751,7 @@ mod tests {
             Arc::new(ControlKey::generate().unwrap()),
             &cfg.server_url,
         );
-        let app = admin::routes().with_state(state.clone());
+        let app = admin_router(state.clone());
         // Something else holds the store for longer than the limit.
         let held = state.tailnet.plugins().store.begin().await.unwrap();
 
@@ -759,11 +759,15 @@ mod tests {
             ("DELETE", "/v1/nodes/1", None),
             ("POST", "/v1/preauthkeys/1/expire", None),
             ("DELETE", "/v1/preauthkeys/1", None),
-            ("POST", "/v1/users", Some(json!({"name": "alice"}))),
-            ("DELETE", "/v1/users/1", None),
             (
                 "POST",
-                "/v1/users/1/rename",
+                "/api/rustscale/v1/users",
+                Some(json!({"name": "alice"})),
+            ),
+            ("POST", "/api/v2/users/1/delete", None),
+            (
+                "POST",
+                "/api/rustscale/v1/users/1/rename",
                 Some(json!({"new_name": "bob"})),
             ),
             ("POST", "/v1/nodes/1/rename", Some(json!({"new_name": "a"}))),
@@ -778,8 +782,37 @@ mod tests {
             );
         }
         drop(held);
-        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Give the user known by `login` a role, as `rustscale users
+    /// set-role` does: the server says who the login names, and
+    /// Tailscale's endpoint changes the role of the user with that id.
+    /// The answer is the user as listed afterwards.
+    async fn set_role(app: &Router, login: &str, role: &str) -> (StatusCode, Value) {
+        let login = login.replace('@', "%40").replace('#', "%23");
+        let known = format!("/api/rustscale/v1/users?login={login}");
+        let (_, known) = call(app, "GET", &known, None).await;
+        let user = match known.as_array().unwrap().as_slice() {
+            [user] => user,
+            [] => return (StatusCode::NOT_FOUND, known),
+            _ => return (StatusCode::CONFLICT, known),
+        };
+        let path = format!("/api/v2/users/{}/role", user["id"]);
+        let (status, body) = call(app, "POST", &path, Some(json!({"role": role}))).await;
+        if status != StatusCode::OK {
+            return (status, body);
+        }
+        let now = format!("/api/rustscale/v1/users?id={}", user["id"]);
+        let (status, now) = call(app, "GET", &now, None).await;
+        (status, now[0].clone())
     }
 
     async fn call(
@@ -1013,13 +1046,13 @@ mod tests {
 
     #[tokio::test]
     async fn admin_api_is_not_on_the_public_router() {
-        let (status, _) = call(&router(state().await), "GET", "/v1/users", None).await;
+        let (status, _) = call(&router(state().await), "GET", "/v1/nodes", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = call(
             &router(state().await),
             "POST",
-            "/v1/users",
-            Some(json!({"name": "eve"})),
+            "/v1/preauthkeys",
+            Some(json!({"user": "eve"})),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1044,7 +1077,7 @@ mod tests {
         assert!(scrape.ends_with("# EOF\n"), "{scrape}");
         // Nothing else is on the metrics listener: not the admin API, not
         // what clients use.
-        for path in ["/v1/users", "/key", "/health", "/"] {
+        for path in ["/v1/nodes", "/key", "/health", "/"] {
             let (status, _) = call(&metrics_router(state.clone()), "GET", path, None).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         }
@@ -1132,9 +1165,21 @@ mod tests {
         let key = Arc::new(ControlKey::generate().unwrap());
         let state = AppState::build(&cfg, key, &[]).await.unwrap();
         let app = admin_router(state.clone());
-        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT);
 
         let scrape = metrics::scrape(&state).await;
@@ -1153,16 +1198,34 @@ mod tests {
     #[tokio::test]
     async fn admin_users_create_and_list() {
         let app = admin_router(state().await);
-        let (status, user) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let (status, user) = call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let alice = json!({"id": 1, "name": "alice", "login": "alice@local", "role": "member",
                            "provider": {"issuer": "local", "subject": "1"}});
         assert_eq!(user, alice);
-        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let (status, _) = call(&app, "POST", "/v1/users", Some(json!({"name": "  "}))).await;
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "  "})),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        let (_, users) = call(&app, "GET", "/api/rustscale/v1/users", None).await;
         assert_eq!(users, json!([alice]));
     }
 
@@ -1176,7 +1239,7 @@ mod tests {
             "email": "alice@example.com",
             "picture_url": "https://example.com/alice.png",
         });
-        let (status, alice) = call(&app, "POST", "/v1/users", Some(full)).await;
+        let (status, alice) = call(&app, "POST", "/api/rustscale/v1/users", Some(full)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             alice,
@@ -1194,7 +1257,7 @@ mod tests {
         let (_, bob) = call(
             &app,
             "POST",
-            "/v1/users",
+            "/api/rustscale/v1/users",
             Some(json!({"name": "bob", "email": "bob@example.com"})),
         )
         .await;
@@ -1217,7 +1280,8 @@ mod tests {
             json!({"name": "carol", "picture_url": "javascript:alert(1)"}),
             json!({"name": "carol", "picture_url": "example.com/carol.png"}),
         ] {
-            let (status, body) = call(&app, "POST", "/v1/users", Some(bad.clone())).await;
+            let (status, body) =
+                call(&app, "POST", "/api/rustscale/v1/users", Some(bad.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
         }
         // A user from an identity provider, who has an address.
@@ -1232,7 +1296,7 @@ mod tests {
         store.upsert_provider_user(dave).await.unwrap();
 
         let list = |query: &str| {
-            let (app, path) = (app.clone(), format!("/v1/users{query}"));
+            let (app, path) = (app.clone(), format!("/api/rustscale/v1/users{query}"));
             async move {
                 let (_, users) = call(&app, "GET", &path, None).await;
                 let ids = users.as_array().unwrap().iter().map(|u| u["id"].clone());
@@ -1263,11 +1327,17 @@ mod tests {
         let state = state().await;
         let app = admin_router(state.clone());
         for name in ["alice", "bob"] {
-            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+            call(
+                &app,
+                "POST",
+                "/api/rustscale/v1/users",
+                Some(json!({"name": name})),
+            )
+            .await;
         }
         let rename = |id: u64, name: &str| {
             let body = json!({"new_name": name});
-            let path = format!("/v1/users/{id}/rename");
+            let path = format!("/api/rustscale/v1/users/{id}/rename");
             let app = app.clone();
             async move { call(&app, "POST", &path, Some(body)).await }
         };
@@ -1300,7 +1370,13 @@ mod tests {
         ] {
             let (status, body) = rename(1, bad).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
-            let (status, body) = call(&app, "POST", "/v1/users", Some(json!({"name": bad}))).await;
+            let (status, body) = call(
+                &app,
+                "POST",
+                "/api/rustscale/v1/users",
+                Some(json!({"name": bad})),
+            )
+            .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
         }
         let (status, _) = rename(1, "  ").await;
@@ -1323,7 +1399,7 @@ mod tests {
             .unwrap();
         let (status, body) = rename(carol.id.0, "caroline").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        let (_, users) = call(&app, "GET", "/api/rustscale/v1/users", None).await;
         let names: Vec<_> = users
             .as_array()
             .unwrap()
@@ -1355,23 +1431,29 @@ mod tests {
         let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
         assert_eq!(keys.as_array().unwrap().len(), 2);
 
-        let (status, _) = call(&app, "DELETE", "/v1/users/1", None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app, "POST", "/api/v2/users/1/delete", None).await;
+        assert_eq!(status, StatusCode::OK);
         let (_, nodes) = call(&app, "GET", "/v1/nodes", None).await;
         assert_eq!(nodes, json!([]));
-        let (status, _) = call(&app, "DELETE", "/v1/users/1", None).await;
+        let (status, _) = call(&app, "POST", "/api/v2/users/1/delete", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // Only bob's key is left, and the name is free again.
         let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
         assert_eq!(keys.as_array().unwrap().len(), 1);
         assert_eq!(keys[0]["user"], "bob@local");
-        let (status, user) = call(&app, "POST", "/v1/users", Some(json!({"name": "alicia"}))).await;
+        let (status, user) = call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alicia"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(user["id"], carol.id.0 + 1);
         // A provider user can be removed too.
-        let path = format!("/v1/users/{}", carol.id.0);
-        let (status, _) = call(&app, "DELETE", &path, None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        let path = format!("/api/v2/users/{}/delete", carol.id.0);
+        let (status, _) = call(&app, "POST", &path, None).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     /// A key that gives tags needs no user, and its nodes have none.
@@ -1415,7 +1497,7 @@ mod tests {
         // Not even a user named like the account clients see tagged
         // nodes under is listed with what belongs to nobody.
         let named = json!({"name": "tagged-devices"});
-        let (status, _) = call(&app, "POST", "/v1/users", Some(named)).await;
+        let (status, _) = call(&app, "POST", "/api/rustscale/v1/users", Some(named)).await;
         assert_eq!(status, StatusCode::OK);
         let (_, theirs) = call(&app, "GET", "/v1/nodes?user=tagged-devices", None).await;
         assert_eq!(theirs, json!([]));
@@ -1483,7 +1565,13 @@ mod tests {
         let state = state().await;
         let app = admin_router(state.clone());
         let path = "/v1/api-tokens";
-        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
 
         // A user with no role to use it, and one who does not exist.
         for (user, refused) in [
@@ -1537,7 +1625,13 @@ mod tests {
     #[tokio::test]
     async fn admin_preauthkeys_create_and_list() {
         let app = admin_router(state().await);
-        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
 
         let req =
             json!({"user": "alice", "reusable": true, "tags": ["tag:ci"], "expires_in_secs": 3600});
@@ -1573,7 +1667,13 @@ mod tests {
     async fn admin_preauthkeys_expire_and_delete() {
         let state = state().await;
         let app = admin_router(state.clone());
-        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         let create = || async {
             let req = json!({"user": "alice", "reusable": true, "expires_in_secs": 3600});
             let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
@@ -1888,7 +1988,13 @@ mod tests {
     #[tokio::test]
     async fn admin_preauthkey_tags_must_be_defined_by_the_policy() {
         let app = admin_router(state().await);
-        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         let key = |tag: &str| {
             call(
                 &app,
@@ -1974,7 +2080,13 @@ mod tests {
     async fn admin_users_set_role_and_list_it() {
         let state = state().await;
         let app = admin_router(state.clone());
-        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         // A provider user who chose the local user's name at the provider.
         let store = &state.tailnet.plugins().store;
         let profile = rustscale_types::UserProfile {
@@ -1985,16 +2097,9 @@ mod tests {
             profile_pic_url: None,
         };
         store.upsert_provider_user(profile).await.unwrap();
-        let set = |user: &str, role: &str| {
-            call(
-                &app,
-                "POST",
-                "/v1/users/role",
-                Some(json!({"user": user, "role": role})),
-            )
-        };
+        let set = |user: &'static str, role: &'static str| set_role(&app, user, role);
 
-        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        let (_, users) = call(&app, "GET", "/api/rustscale/v1/users", None).await;
         assert_eq!(users[0]["role"], "member");
         assert_eq!(users[1]["role"], "member");
         assert_eq!(users[1]["login"], "mallory@example.com");
@@ -2008,14 +2113,14 @@ mod tests {
         );
         let (status, user) = set("mallory@example.com", "owner").await;
         assert_eq!(status, StatusCode::OK, "{user}");
-        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        let (_, users) = call(&app, "GET", "/api/rustscale/v1/users", None).await;
         assert_eq!(users[0]["role"], "network-admin");
         assert_eq!(users[1]["role"], "owner");
 
         let (status, body) = set("alice", "root").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(
-            body["error"].as_str().unwrap().contains("unknown role"),
+            body["message"].as_str().unwrap().contains("unknown role"),
             "{body}"
         );
         let (status, _) = set("nobody", "admin").await;
@@ -2039,12 +2144,12 @@ mod tests {
         let as_shared = json!({"user": "alice", "created_by": shared});
         let (status, _) = call(&app, "POST", "/v1/preauthkeys", Some(as_shared)).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        let (_, users) = call(&app, "GET", "/api/rustscale/v1/users", None).await;
         assert_eq!(
             (&users[2]["role"], &users[3]["role"]),
             (&json!("member"), &json!("member"))
         );
-        let (_, users) = call(&app, "GET", "/v1/users", None).await;
+        let (_, users) = call(&app, "GET", "/api/rustscale/v1/users", None).await;
         assert_eq!(users[0]["role"], "network-admin");
     }
 
@@ -2078,7 +2183,13 @@ mod tests {
     async fn a_key_made_for_a_user_carries_only_tags_that_user_may_apply() {
         let app = admin_router(state().await);
         for name in ["alice", "bob"] {
-            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+            call(
+                &app,
+                "POST",
+                "/api/rustscale/v1/users",
+                Some(json!({"name": name})),
+            )
+            .await;
         }
         let policy = r#"{"tagOwners": {"tag:web": ["alice@"], "tag:db": []}, "acls": []}"#;
         let file = Some(serde_json::from_str(policy).unwrap());
@@ -2116,8 +2227,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         // A role that applies any tag lifts the limit.
-        let role = json!({"user": "bob", "role": "admin"});
-        call(&app, "POST", "/v1/users/role", Some(role)).await;
+        set_role(&app, "bob", "admin").await;
         assert_eq!(key(Some("bob"), "tag:db").await.0, StatusCode::OK);
 
         // Only the keys that were allowed exist, each with its creator.
@@ -2140,18 +2250,17 @@ mod tests {
         let app = admin_router(state.clone());
         let tailnet = &state.tailnet;
         for name in ["alice", "bob"] {
-            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
-        }
-        let owned = r#"{"tagOwners": {"tag:web": ["alice@"], "tag:db": ["autogroup:it-admin"]}, "acls": []}"#;
-        tailnet.set_policy(Actor::Admin, owned).await.unwrap();
-        let role = |user: &str, role: &str| {
             call(
                 &app,
                 "POST",
-                "/v1/users/role",
-                Some(json!({"user": user, "role": role})),
+                "/api/rustscale/v1/users",
+                Some(json!({"name": name})),
             )
-        };
+            .await;
+        }
+        let owned = r#"{"tagOwners": {"tag:web": ["alice@"], "tag:db": ["autogroup:it-admin"]}, "acls": []}"#;
+        tailnet.set_policy(Actor::Admin, owned).await.unwrap();
+        let role = |user: &'static str, role: &'static str| set_role(&app, user, role);
         role("bob", "it-admin").await;
         let mut keys = Vec::new();
         for (by, tag) in [("alice", "tag:web"), ("bob", "tag:db")] {
@@ -2214,7 +2323,13 @@ mod tests {
         let state = state().await;
         let app = admin_router(state.clone());
         let tailnet = &state.tailnet;
-        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         tailnet
             .set_policy(
                 Actor::Admin,
@@ -2250,14 +2365,7 @@ mod tests {
         // A member's router: the policy approves nothing for it.
         assert!(approved().await.is_empty());
 
-        let role = |role: &str| {
-            call(
-                &app,
-                "POST",
-                "/v1/users/role",
-                Some(json!({"user": "alice", "role": role})),
-            )
-        };
+        let role = |role: &'static str| set_role(&app, "alice", role);
         // Not for a network admin either: no other role is in the group.
         role("network-admin").await;
         assert!(approved().await.is_empty());
@@ -2379,7 +2487,13 @@ mod tests {
     async fn admin_nodes_approve_and_unapprove_and_keys_preapprove() {
         let state = state_with_device_approval().await;
         let app = admin_router(state.clone());
-        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
 
         // A key approves the devices that join with it only if made to.
         let plain = json!({"user": "alice", "reusable": true});
@@ -3274,7 +3388,13 @@ mod tests {
         for (n, name) in [(1u8, "laptop"), (2, "desk")] {
             let key = json!({"user": "alice"});
             if n == 1 {
-                call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+                call(
+                    &app,
+                    "POST",
+                    "/api/rustscale/v1/users",
+                    Some(json!({"name": "alice"})),
+                )
+                .await;
             }
             let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
             let machine_key = rustscale_types::MachineKey::from_bytes([n; 32]);
@@ -3360,7 +3480,13 @@ mod tests {
     async fn admin_nodes_register_approves_a_waiting_node() {
         let state = state().await;
         let app = admin_router(state.clone());
-        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         let input = rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
@@ -3437,7 +3563,13 @@ mod tests {
         let state = state().await;
         let app = admin_router(state.clone());
         for name in ["alice", "bob"] {
-            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+            call(
+                &app,
+                "POST",
+                "/api/rustscale/v1/users",
+                Some(json!({"name": name})),
+            )
+            .await;
         }
         let policy = r#"{"tagOwners": {"tag:server": ["alice@"]}, "acls": []}"#;
         let file = Some(serde_json::from_str(policy).unwrap());
@@ -3492,7 +3624,13 @@ mod tests {
     async fn admin_node_lists_do_not_show_a_provider_users_chosen_name() {
         let state = state().await;
         let app = admin_router(state.clone());
-        call(&app, "POST", "/v1/users", Some(json!({"name": "alice"}))).await;
+        call(
+            &app,
+            "POST",
+            "/api/rustscale/v1/users",
+            Some(json!({"name": "alice"})),
+        )
+        .await;
         let input = rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
@@ -3544,7 +3682,7 @@ mod tests {
             profile_pic_url: None,
         };
         store.upsert_provider_user(profile).await.unwrap();
-        let (_, users) = call(&admin_router(state), "GET", "/v1/users", None).await;
+        let (_, users) = call(&admin_router(state), "GET", "/api/rustscale/v1/users", None).await;
         assert_eq!(
             users,
             json!([
@@ -3565,7 +3703,13 @@ mod tests {
         let state = state().await;
         let app = admin_router(state.clone());
         for name in ["alice", "bob"] {
-            call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
+            call(
+                &app,
+                "POST",
+                "/api/rustscale/v1/users",
+                Some(json!({"name": name})),
+            )
+            .await;
         }
         for name in ["alice", "alice@local"] {
             let req = json!({"user": name, "created_by": name, "reusable": true});
@@ -3573,10 +3717,10 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{key}");
             assert_eq!(key["user"], "alice@local");
             assert_eq!(key["created_by"], "alice@local");
-            let req = json!({"user": name, "role": "auditor"});
-            let (status, user) = call(&app, "POST", "/v1/users/role", Some(req)).await;
+            let (status, user) = set_role(&app, name, "auditor").await;
             assert_eq!(status, StatusCode::OK, "{user}");
             assert_eq!(user["id"], 1);
+            assert_eq!(user["role"], "auditor");
         }
         let key = json!({"user": "alice", "reusable": true});
         let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
@@ -3594,7 +3738,13 @@ mod tests {
             let query = name.replace('@', "%40");
             let (_, found) = call(&app, "GET", &format!("/v1/nodes?user={query}"), None).await;
             assert_eq!(found.as_array().unwrap().len(), nodes, "{name}");
-            let (_, found) = call(&app, "GET", &format!("/v1/users?name={query}"), None).await;
+            let (_, found) = call(
+                &app,
+                "GET",
+                &format!("/api/rustscale/v1/users?name={query}"),
+                None,
+            )
+            .await;
             let users = usize::from(!name.ends_with('@'));
             assert_eq!(found.as_array().unwrap().len(), users, "{name}");
         }
@@ -3625,9 +3775,11 @@ mod tests {
         let req = json!({"user": "alice@local"});
         let (status, body) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        let req = json!({"user": "alice@local", "role": "owner"});
-        let (status, body) = call(&app, "POST", "/v1/users/role", Some(req)).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        // Asked who is known by it, the server names both, and the
+        // command that gives a role gives it to neither.
+        let path = "/api/rustscale/v1/users?login=alice%40local";
+        let (_, known) = call(&app, "GET", path, None).await;
+        assert_eq!(known.as_array().unwrap().len(), 2, "{known}");
         let req = json!({"user": "alice"});
         let (status, body) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -3827,7 +3979,7 @@ mod tests {
         let client = admin::Client::new(&path);
         let user: admin::User = client
             .post(
-                "/v1/users",
+                "/api/rustscale/v1/users",
                 &admin::CreateUser {
                     name: "alice".into(),
                     display_name: Some("Alice".into()),
@@ -3839,7 +3991,7 @@ mod tests {
             .unwrap();
         assert_eq!(user.name, "alice");
         assert_eq!(user.display_name.as_deref(), Some("Alice"));
-        let users: Vec<admin::User> = client.get("/v1/users").await.unwrap();
+        let users: Vec<admin::User> = client.get("/api/rustscale/v1/users").await.unwrap();
         assert_eq!(users, vec![user]);
         let err = client.delete("/v1/nodes/42").await.unwrap_err();
         assert_eq!(err.to_string(), "no node with id 42");

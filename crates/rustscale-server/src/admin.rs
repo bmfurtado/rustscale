@@ -19,7 +19,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustscale_auth_preauth::KeyOptions;
 use rustscale_core::{Approval, ClientUpdate, CoreError, Members};
-use rustscale_plugin_api::{LocalProfile, PluginError, RegistrationId};
+use rustscale_plugin_api::{PluginError, RegistrationId};
 use rustscale_types::{Actor, AuthKeyId, IpNet, NodeId, Role};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,7 @@ pub struct User {
 
 impl User {
     /// `u` as shown among `everyone`, the users of the tailnet.
-    fn view(u: rustscale_types::User, everyone: &[rustscale_types::User]) -> Self {
+    pub(crate) fn view(u: rustscale_types::User, everyone: &[rustscale_types::User]) -> Self {
         Self {
             id: u.id.0,
             login: u.login_name(everyone).into_owned(),
@@ -61,13 +61,6 @@ impl User {
             role: u.role,
         }
     }
-}
-
-/// Give the user known by the login name `user` the role `role`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SetRole {
-    pub user: String,
-    pub role: String,
 }
 
 /// Approve the pending registration `key` and give its node to `user`.
@@ -461,10 +454,6 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/v1/users", get(list_users).post(create_user))
-        .route("/v1/users/role", post(set_role))
-        .route("/v1/users/{id}", delete(delete_user))
-        .route("/v1/users/{id}/rename", post(rename_user))
         .route("/v1/preauthkeys", get(list_keys).post(create_key))
         .route("/v1/preauthkeys/{id}", delete(delete_key))
         .route("/v1/preauthkeys/{id}/expire", post(expire_key))
@@ -580,130 +569,9 @@ fn core_error(e: CoreError) -> ApiError {
     }
 }
 
-async fn create_user(
-    State(state): State<AppState>,
-    Json(req): Json<CreateUser>,
-) -> ApiResult<User> {
-    let name = user_name(&req.name)?;
-    // A field given must say something; left out, it is simply absent.
-    let given = |what: &str, value: Option<String>| match value {
-        Some(value) if value.trim().is_empty() => Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("{what} must not be empty"),
-        )),
-        value => Ok(value.map(|value| value.trim().to_owned())),
-    };
-    let profile = LocalProfile {
-        display_name: given("display name", req.display_name)?,
-        email: given("email", req.email)?,
-        profile_pic_url: given("picture URL", req.picture_url)?,
-    };
-    // Clients fetch the picture: nothing but a web address is passed on.
-    if let Some(url) = &profile.profile_pic_url
-        && !(url.starts_with("https://") || url.starts_with("http://"))
-    {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "picture URL must start with https:// or http://".into(),
-        ));
-    }
-    let user = state
-        .tailnet
-        .create_user(Actor::Admin, name, profile)
-        .await
-        .map_err(core_error)?;
-    shown(&state, user).await
-}
-
-/// `user` as listings show them, among the users there are now.
-async fn shown(state: &AppState, user: rustscale_types::User) -> ApiResult<User> {
-    let everyone = state.tailnet.users().await?;
-    Ok(Json(User::view(user, &everyone)))
-}
-
-/// A user name as an administrator typed it, without the space around it.
-fn user_name(typed: &str) -> Result<&str, ApiError> {
-    let name = typed.trim();
-    if name.is_empty() {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "user name must not be empty".into(),
-        ));
-    }
-    Ok(name)
-}
-
-/// Rename a local user. A user from an identity provider is named by the
-/// provider, and is refused.
-async fn rename_user(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<u64>,
-    Json(req): Json<RenameUser>,
-) -> ApiResult<User> {
-    let name = user_name(&req.new_name)?;
-    let user = state
-        .tailnet
-        .rename_user(Actor::Admin, rustscale_types::UserId(id), name)
-        .await
-        .map_err(core_error)?;
-    shown(&state, user).await
-}
-
-/// Remove a user with their devices, their pre-auth keys and the keys
-/// they created for other users. Tagged nodes stay.
-async fn delete_user(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<u64>,
-) -> Result<StatusCode, ApiError> {
-    match state
-        .tailnet
-        .delete_user(Actor::Admin, rustscale_types::UserId(id))
-        .await
-    {
-        Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err(ApiError(
-            StatusCode::NOT_FOUND,
-            format!("no user with id {id}"),
-        )),
-        Err(e) => Err(core_error(e)),
-    }
-}
-
-/// Which users a listing is to show: those that fit every field given.
-#[derive(Debug, Default, Deserialize)]
-struct UserFilter {
-    id: Option<u64>,
-    name: Option<String>,
-    email: Option<String>,
-}
-
-async fn list_users(
-    State(state): State<AppState>,
-    Query(filter): Query<UserFilter>,
-) -> ApiResult<Vec<User>> {
-    let users = state.tailnet.users().await?;
-    let wanted = |u: &rustscale_types::User| {
-        filter.id.is_none_or(|id| u.id.0 == id)
-            && filter
-                .name
-                .as_ref()
-                .is_none_or(|name| &u.name == name || u.is_local_user_named(name))
-            && filter
-                .email
-                .as_ref()
-                .is_none_or(|email| u.email.as_ref() == Some(email))
-    };
-    let views = users
-        .iter()
-        .filter(|u| wanted(u))
-        .cloned()
-        .map(|u| User::view(u, &users));
-    Ok(Json(views.collect()))
-}
-
 /// Whether `user`, one of `everyone`, is listed under `login`, which for
 /// a local user may be given without its `@local`.
-fn is_known_by(
+pub(crate) fn is_known_by(
     user: &rustscale_types::User,
     everyone: &[rustscale_types::User],
     login: &str,
@@ -747,25 +615,6 @@ fn only_user<'a>(
         )),
         (user, _) => Ok(user.cloned()),
     }
-}
-
-async fn set_role(State(state): State<AppState>, Json(req): Json<SetRole>) -> ApiResult<User> {
-    let role: Role = req
-        .role
-        .parse()
-        .map_err(|e: rustscale_types::UnknownRole| {
-            ApiError(StatusCode::BAD_REQUEST, e.to_string())
-        })?;
-    let user = user_by_login(&state, &req.user).await?;
-    state
-        .tailnet
-        .set_user_role(Actor::Admin, user.id, role)
-        .await
-        .map_err(core_error)?;
-    let everyone = state.tailnet.users().await?;
-    let user = everyone.iter().find(|u| u.id == user.id).cloned();
-    let user = user.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "the user is gone".into()))?;
-    Ok(Json(User::view(user, &everyone)))
 }
 
 /// Owners as listings show them: the same account label peers see, so a
@@ -1647,6 +1496,13 @@ impl Client {
             .send("PATCH", path, Some(serde_json::to_vec(body)?))
             .await?;
         Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// A POST whose response says nothing.
+    pub async fn post_for_nothing<B: Serialize>(&self, path: &str, body: &B) -> anyhow::Result<()> {
+        self.send("POST", path, Some(serde_json::to_vec(body)?))
+            .await
+            .map(drop)
     }
 
     /// A POST that sends nothing and expects nothing back.

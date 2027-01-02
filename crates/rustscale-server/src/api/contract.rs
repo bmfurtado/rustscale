@@ -261,6 +261,7 @@ const AUDIT_LOG: &str = "/tailnet/{tailnet}/logging/configuration";
 const USERS: &str = "/tailnet/{tailnet}/users";
 const USER: &str = "/users/{userId}";
 const USER_ROLE: &str = "/users/{userId}/role";
+const USER_DELETE: &str = "/users/{userId}/delete";
 const SETTINGS: &str = "/tailnet/{tailnet}/settings";
 const DNS_NAMESERVERS: &str = "/tailnet/{tailnet}/dns/nameservers";
 const DNS_PREFERENCES: &str = "/tailnet/{tailnet}/dns/preferences";
@@ -586,7 +587,8 @@ async fn the_policy_file_is_served_as_tailscales_schema_has_it() {
     check_answer(POLICY_VALIDATE, "POST", status, &body);
 }
 
-/// Users: every answer about them, and the request for a role.
+/// Users: every answer about them, the request for a role, and their
+/// removal.
 #[tokio::test]
 #[ignore = "needs the network: downloads Tailscale's OpenAPI schema"]
 async fn users_are_given_as_tailscales_schema_has_them() {
@@ -623,6 +625,18 @@ async fn users_are_given_as_tailscales_schema_has_them() {
     let (status, body) = call(&app, admins, "GET", "/api/v2/users/99", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     check_answer(USER, "GET", status, &body);
+
+    // Nobody removes themselves: alice is the first user.
+    for (id, expected) in [
+        (1, StatusCode::FORBIDDEN),
+        (bob.id.0, StatusCode::OK),
+        (bob.id.0, StatusCode::NOT_FOUND),
+    ] {
+        let path = format!("/api/v2/users/{id}/delete");
+        let (status, body) = call(&app, admins, "POST", &path, None).await;
+        assert_eq!(status, expected, "{body}");
+        check_answer(USER_DELETE, "POST", status, &body);
+    }
 }
 
 /// The audit log: its entries, for changes of several kinds made by a

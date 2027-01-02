@@ -1474,23 +1474,38 @@ tests = [
 id = "api.users"
 area = "api-v2"
 source = "tailscale-api"
-description = "List and read users and give them roles (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`), with when each was last seen and whether that makes them `active` or `idle`; `created` is left out for users from before the store kept it; a role given lasts until the next login where `[oidc] role_groups` is set"
+description = "List and read users, give them roles and delete them (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`, `/users/{id}/delete`), with when each was last seen and whether that makes them `active` or `idle`; `created` is left out for users from before the store kept it; a role given lasts until the next login where `[oidc] role_groups` is set; a deleted user's devices and keys go with them, and as on Tailscale nobody deletes themselves"
 status = "partial"
-missing = "Approving, suspending, restoring and deleting users (#302)"
+missing = "Approving, suspending and restoring users (#302)"
 tests = [
     "rustscale-server::users_are_listed_and_read",
     "rustscale-server::roles_are_given_as_tailscale_lets_them_be",
+    "rustscale-server::users_are_removed_as_tailscale_lets_them_be",
+    "rustscale-core::nobody_removes_themselves",
     "rustscale-server::users_are_given_as_tailscales_schema_has_them",
     "rustscale-server::a_person_calls_the_api_with_their_own_access_token",
+]
+
+[[feature]]
+id = "api.own-users"
+area = "api-v2"
+source = "rustscale"
+description = "Under rustscale's own prefix, what Tailscale's API has no place for: creating and renaming users of the `local` provider, and a list of users with the name the policy knows each by and who they are to their login provider (`/api/rustscale/v1/users`, `/users/{id}/rename`), for the callers and scopes that read and manage users through Tailscale's endpoints (docs/decisions/0049)"
+status = "implemented"
+tests = [
+    "rustscale-server::local_users_are_created_renamed_and_listed_under_the_own_prefix",
+    "rustscale-server::each_scope_opens_its_part_of_the_api_and_no_other",
+    "rustscale-server::nothing_is_served_without_a_valid_token",
+    "rustscale-server::the_users_command_creates_renames_and_removes_users",
 ]
 
 [[feature]]
 id = "api.at-the-admin-socket"
 area = "api-v2"
 source = "rustscale"
-description = "The admin socket serves the API to the server's administrator, with no token and whether or not the API is turned on for the network, and records what is changed there as the administrator's; the `settings`, `audit`, `policy` and `zones` commands call it (docs/decisions/0049)"
+description = "The admin socket serves the API to the server's administrator, with no token and whether or not the API is turned on for the network, and records what is changed there as the administrator's; the `settings`, `audit`, `policy`, `zones` and `users` commands call it (docs/decisions/0049)"
 status = "partial"
-missing = "The other commands still call the socket's own `/v1` routes, and what Tailscale's API lacks has no prefix of its own yet (#289)"
+missing = "The other commands still call the socket's own `/v1` routes, and the console's `/admin/api` has not moved under the API's own prefix (#289)"
 tests = [
     "rustscale-server::the_socket_serves_the_api_to_its_administrator",
     "rustscale-server::nothing_is_served_without_a_valid_token",
@@ -1501,6 +1516,10 @@ tests = [
     "rustscale-server::the_policy_command_reads_and_replaces_the_file",
     "rustscale-server::admin_zones_are_managed_and_nodes_placed_in_them",
     "rustscale-server::the_zones_command_lists_creates_and_deletes_zones",
+    "rustscale-server::admin_users_create_and_list",
+    "rustscale-server::admin_users_rename_and_destroy",
+    "rustscale-server::admin_users_set_role_and_list_it",
+    "rustscale-server::the_users_command_creates_renames_and_removes_users",
     "rustscale-server::the_audit_command_shows_what_was_changed",
 ]
 

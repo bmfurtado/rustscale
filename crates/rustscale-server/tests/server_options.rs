@@ -217,6 +217,80 @@ fn the_zones_command_lists_creates_and_deletes_zones() {
     );
 }
 
+/// `rustscale users` asks the API at the socket: rustscale's own for
+/// creating, renaming and listing, Tailscale's for roles and removal.
+#[test]
+fn the_users_command_creates_renames_and_removes_users() {
+    let server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    let create = ["users", "create", "alice", "--display-name", "Alice"];
+    let alice = serde_json::json!({
+        "id": 1,
+        "name": "alice",
+        "display_name": "Alice",
+        "provider": {"issuer": "local", "subject": "1"},
+        "login": "alice@local",
+        "role": "member",
+    });
+    assert_eq!(server.admin(&create).unwrap(), alice);
+    let taken = server.admin_text(&create).unwrap_err();
+    assert!(taken.to_string().contains("alice"), "{taken}");
+    server.admin_text(&["users", "create", "bob"]).unwrap();
+
+    let listed = server.admin_text(&["users", "list"]).unwrap();
+    let rows: Vec<Vec<&str>> = (listed.lines())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            vec!["ID", "LOGIN", "ROLE", "NAME", "EMAIL", "ISSUER", "SUBJECT"],
+            vec!["1", "alice@local", "member", "alice", "local", "1"],
+            vec!["2", "bob@local", "member", "bob", "local", "2"],
+        ]
+    );
+    let only = server.admin(&["users", "list", "--name", "alice"]).unwrap();
+    assert_eq!(only, serde_json::json!([alice]));
+
+    // A role is given by login, with or without its `@local`.
+    for (login, role) in [("alice", "admin"), ("alice@local", "owner")] {
+        let now = server.admin(&["users", "set-role", login, role]).unwrap();
+        assert_eq!((&now["id"], &now["role"]), (&alice["id"], &role.into()));
+    }
+    let nobody = server.admin_text(&["users", "set-role", "carol", "admin"]);
+    let nobody = nobody.unwrap_err().to_string();
+    assert!(nobody.contains("no user is known as \"carol\""), "{nobody}");
+    let wrong = server.admin_text(&["users", "set-role", "bob", "root"]);
+    let wrong = wrong.unwrap_err().to_string();
+    assert!(wrong.contains("unknown role"), "{wrong}");
+
+    let renamed = ["users", "rename", "--name", "bob", "--new-name", "rob"];
+    let renamed = server.admin(&renamed).unwrap();
+    assert_eq!(
+        (&renamed["id"], &renamed["login"]),
+        (&2.into(), &"rob@local".into())
+    );
+    let gone = ["users", "destroy", "--identifier", "2", "--force"];
+    assert_eq!(
+        server.admin_text(&gone).unwrap(),
+        "user rob (2) destroyed\n"
+    );
+    let again = server.admin_text(&gone).unwrap_err().to_string();
+    assert!(again.contains("no user with id 2"), "{again}");
+    let left = server.admin(&["users", "list"]).unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 1);
+
+    // All of it is in the log, done by the administrator at the socket.
+    let log = server.admin(&["audit", "--target", "user:2"]).unwrap();
+    let logs = log["logs"].as_array().unwrap();
+    let actions: Vec<_> = (logs.iter())
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["CREATE", "UPDATE", "DELETE"], "{log}");
+    for entry in logs {
+        assert_eq!(entry["actor"]["id"], "admin", "{entry}");
+    }
+}
+
 #[test]
 fn version_command_prints_the_version_without_a_server_or_config() {
     let run = |args: &[&str]| {

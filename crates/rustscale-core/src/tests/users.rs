@@ -186,6 +186,28 @@ async fn a_user_is_deleted_with_their_devices_and_keys_but_not_tagged_nodes() {
     }
 }
 
+/// As on Tailscale nobody removes themselves, whatever their role: the
+/// last person who could let anyone back in would be gone.
+#[tokio::test]
+async fn nobody_removes_themselves() {
+    let store = Arc::new(MemoryStore::new());
+    let net = Setup::on(store.clone()).build();
+    for (name, role) in [("olga", Role::Owner), ("adam", Role::Admin)] {
+        let user = net.create_user(Actor::Admin, name, LocalProfile::default());
+        let id = user.await.unwrap().id;
+        net.set_user_role(Actor::Admin, id, role).await.unwrap();
+        let refused = net.delete_user(Actor::User(id), id).await;
+        assert!(matches!(refused, Err(CoreError::OwnUser)), "{name}");
+        assert!(store.get_user(id).await.unwrap().is_some(), "{name}");
+    }
+    // Someone else with the right removes them, and so does the
+    // administrator at the socket.
+    let users = store.list_users().await.unwrap();
+    let (olga, adam) = (users[0].id, users[1].id);
+    assert!(net.delete_user(Actor::User(olga), adam).await.unwrap());
+    assert!(net.delete_user(Actor::Admin, olga).await.unwrap());
+}
+
 /// A role decides who is in the policy's role autogroups, so changing
 /// one is a change every node has to hear about.
 #[tokio::test]

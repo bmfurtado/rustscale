@@ -126,6 +126,9 @@ impl Tailnet {
     /// whether the user existed. A tagged node they registered is not
     /// theirs: it stays and belongs to its tags alone from then on.
     pub async fn delete_user(&self, by: Actor, id: UserId) -> CoreResult<bool> {
+        if by == Actor::User(id) {
+            return Err(CoreError::OwnUser);
+        }
         let deleted = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
             still_may(&*tx, by, Action::WriteUsers).await?;

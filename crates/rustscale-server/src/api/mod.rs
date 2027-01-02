@@ -193,6 +193,14 @@ fn endpoints() -> Vec<Endpoint> {
             "/api/v2/tailnet/{tailnet}/dns/zones/{name}",
             dns::delete_zone,
         ),
+        endpoint(Method::POST, "/api/v2/users/{id}/delete", users::delete),
+        endpoint(Method::GET, "/api/rustscale/v1/users", users::list_own),
+        endpoint(Method::POST, "/api/rustscale/v1/users", users::create),
+        endpoint(
+            Method::POST,
+            "/api/rustscale/v1/users/{id}/rename",
+            users::rename,
+        ),
         endpoint(Method::POST, "/api/v2/device/{id}/zone", devices::set_zone),
         endpoint(Method::GET, "/api/v2/tailnet/{tailnet}/acl", policy::get),
         endpoint(Method::POST, "/api/v2/tailnet/{tailnet}/acl", policy::set),
@@ -297,7 +305,10 @@ impl From<CoreError> for ApiError {
             CoreError::FixedInConfig(_) | CoreError::UnusableDns(_) => {
                 Self::bad_request(e.to_string())
             }
-            CoreError::NotAllowed => Self::new(StatusCode::FORBIDDEN, e.to_string()),
+            CoreError::NotAllowed
+            | CoreError::OwnRole
+            | CoreError::OwnUser
+            | CoreError::NotAnOwner => Self::new(StatusCode::FORBIDDEN, e.to_string()),
             CoreError::TimedOut => Self::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
             e => {
                 tracing::error!(error = %e, "API request failed");
