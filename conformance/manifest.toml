@@ -1743,7 +1743,7 @@ status = "planned"
 id = "ext.own-plugins"
 area = "plugins"
 source = "rustscale"
-description = "Plugins from outside rustscale, compiled into a build of one's own: logins, credentials for devices, relays, DNS providers and databases (docs/plugins.md)"
+description = "Plugins from outside rustscale, compiled into a build of one's own: logins, credentials for devices, relays, DNS providers, databases, and services that start and stop with the server and tell it of changes (docs/plugins.md)"
 status = "implemented"
 tests = [
     "rustscale-example::official_clients_get_the_relays_of_a_plugin",
@@ -1758,4 +1758,9 @@ tests = [
     "rustscale-server::a_plugin_can_write_the_dns_records_of_certificates",
     "rustscale-server::a_plugin_can_be_the_database",
     "rustscale-server::plugins_that_cannot_be_told_apart_or_are_missing_stop_the_start",
+    "rustscale-example::a_plugin_is_started_by_a_server_that_serves_and_stopped_with_it",
+    "rustscale-server::a_service_starts_with_a_server_that_serves_and_stops_with_it",
+    "rustscale-server::a_service_that_fails_or_hangs_at_its_start_stops_the_start",
+    "rustscale-server::work_that_fails_or_panics_is_started_again_after_a_growing_wait",
+    "rustscale-server::a_service_that_hangs_at_its_stop_does_not_hold_the_server",
 ]

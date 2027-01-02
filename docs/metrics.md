@@ -28,6 +28,7 @@ served.
 | `rustscale_http_requests_total` | counter | `method`, `path`, `code` | HTTP requests from clients, on the public listener and inside Noise sessions (`/machine/register`, `/machine/map`) |
 | `rustscale_http_request_duration_seconds` | histogram | `method`, `path` | Time from a request to the start of its response. A map stream stays open long after that |
 | `rustscale_store_operation_duration_seconds` | histogram | `operation` | Time each call on the store (the database) took, by the call: `create_node`, `list_nodes`, `commit` and so on. `begin` includes the wait for another transaction to end, so it grows when operations queue up. A call the server gave up on (`operation_timeout`) is counted with the time it was waited for |
+| `rustscale_plugin_work_failures_total` | counter | `plugin`, `work` | Times the background work of a plugin failed or panicked and was started again. `plugin` is `derp-url` for the reading of `derp.urls`. A count that keeps growing means that work is not getting done |
 
 `path` is the route that handled the request, or `unmatched` when none
 did, and `method` is `other` for methods the server has no routes for:

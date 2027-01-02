@@ -109,14 +109,15 @@ plugin adds. That can be any number of these:
 | `Relays` | `DerpSource` | DERP relays |
 | `Dns` | `DnsProvider` | DNS records for nodes' HTTPS certificates; needs `dns.certificates.enabled` |
 | `Store` | `OpenStore`, `Store` | The database; needs `backend = "plugin"` in `[store]` |
+| `Service` | `Service` | Work that starts and stops with the server, and can tell it that something changed |
 
 The policy engine cannot be replaced.
 
 Things to know:
 
 - `build` must not contact anybody, write anything or start a task:
-  `configtest` calls it as well. Do such work when the server first asks
-  for it.
+  `configtest` calls it as well. Do such work in a service; see
+  [below](#work-beside-the-server).
 - Each trait says what the server expects of it. Most of that is checked
   by tests you can run on your plugin with one line, such as
   `rustscale_plugin_api::interactive_auth_tests!`. They come with the
@@ -129,14 +130,45 @@ Things to know:
   start with one that claims the users of a configured OpenID Connect
   provider or the ones an administrator created.
 - `DerpSource::derp_map` is called with every update of the devices'
-  network maps. Answer from memory where you can, and with the last good
-  answer when something fails.
+  network maps. Answer from memory, and with the last good answer when
+  something fails. Let a service do the reading.
 - A database belongs to one server at a time. `OpenStore::open` takes a
   lock that ends with the process, and fails while another holds it. It
   also brings the tables up to date. `rustscale_plugin_api::store_tests!`
   checks the rest of what a `Store` has to do. rustscale does not move
   what is in one kind of database to another.
-- A change in a plugin's relays reaches connected devices with their next
-  update, not at once.
 - Until version 1.0 any version of rustscale may change these traits. You
   notice when your plugin no longer compiles.
+
+### Work beside the server
+
+A plugin that follows something outside the server, such as a list that
+changes, adds a `Service`. It is usually the same object as what the
+plugin adds, returned a second time:
+
+```rust
+Ok(vec![
+    Extension::Relays(relays.clone()),
+    Extension::Service(relays),
+])
+```
+
+- `start` is called once when the server starts, and never by
+  `configtest`. It may contact other services. An error, or taking longer
+  than 30 seconds, stops the server from starting. So when a service you
+  depend on is down, do not fail: start with what you have and keep
+  trying in the background.
+- `start` gets a `Host`. `host.spawn("name", || async { ... })` runs work
+  for as long as the server does. If it fails or panics, the server logs
+  that and starts it again, after a second at first and five minutes at
+  most. Do not start tasks of your own: nobody watches those.
+- `host.changed()` tells the server that what you answer with has
+  changed. Connected devices then get the difference at once. It does not
+  say what changed, and calling it often is fine.
+- `stop` is called when the server stops, with a few seconds to give back
+  what you hold elsewhere. A server that is killed does not call it.
+- In your tests, `rustscale_plugin_api::testing::service::TestHost` stands
+  in for the server and counts the changes you report.
+
+The example plugin does all of this for a file of relays. Why it works
+this way is in [the decision](decisions/0045-plugin-services.md).

@@ -271,6 +271,10 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
         crate::client_versions::follow(state.tailnet.clone(), url)?;
     }
 
+    // Last of what can keep the server from starting, so that a plugin
+    // that has started is also told when the server stops.
+    state.start_services().await?;
+
     // The stored policy can take relays away too; that is said apart
     // from what the configuration lacks, which only the configuration
     // can mend.
@@ -329,6 +333,7 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
             .with_graceful_shutdown(stopped(shutdown_rx.clone()))
     });
     let tailnet = state.tailnet.clone();
+    let services = state.clone();
     let listener = Public::new(listener, &state);
     let router = connections::service(crate::router(state));
     let stop_public = stopped(shutdown_rx.clone());
@@ -370,14 +375,14 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
             }
         };
         let closing = async {
-            let closing = tokio::time::timeout(CHALLENGE_CLEANUP, tailnet.close_challenges());
+            let closing = tokio::time::timeout(CLEANUP, tailnet.close_challenges());
             if closing.await.is_err() {
                 tracing::warn!("some certificate challenge records were left in the DNS zone");
             }
         };
         // No longer than that either.
-        let noting = tokio::time::timeout(CHALLENGE_CLEANUP, noting);
-        let _ = tokio::join!(closing, noting);
+        let noting = tokio::time::timeout(CLEANUP, noting);
+        let _ = tokio::join!(closing, noting, services.stop_services(CLEANUP));
     };
     let (result, ()) = tokio::join!(serving, cleanup);
     result?;
@@ -388,10 +393,10 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
 const FINISH_REQUESTS: Duration = Duration::from_secs(5);
 
 /// How long shutdown waits for the DNS provider to take back the records
-/// published for certificates. It runs beside [`FINISH_REQUESTS`], and
-/// both leave room in the 10 seconds after which Docker kills a container
-/// it was asked to stop.
-const CHALLENGE_CLEANUP: Duration = Duration::from_secs(8);
+/// published for certificates, and for plugins to give back what they
+/// hold. It runs beside [`FINISH_REQUESTS`], and both leave room in the
+/// 10 seconds after which Docker kills a container it was asked to stop.
+pub(crate) const CLEANUP: Duration = Duration::from_secs(8);
 
 /// Requests to stop the server: Ctrl-C in a terminal, or the SIGTERM that
 /// `docker stop` and systemd send. The server runs as the first process of

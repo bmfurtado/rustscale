@@ -177,7 +177,11 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
     .unwrap();
     // Shorter than a config file may say, to keep the test quick.
     config.derp.refresh_interval = Duration::from_millis(50);
-    let server = server_from(config).await;
+    // As the program does: the URLs are read when the server starts.
+    let key = Arc::new(ControlKey::generate().unwrap());
+    let state = AppState::build(&config, key, &[]).await.unwrap();
+    state.start_services().await.unwrap();
+    let server = serve(state).await;
     let key = server.auth_key("alice", Default::default()).await;
     let mut client = server.connect(1).await;
     client.register(1, "node-a", Some(&key)).await;

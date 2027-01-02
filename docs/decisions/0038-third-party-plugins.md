@@ -24,7 +24,8 @@ code.
   that ran on without its login or its relays would be worse.
 - **Building a plugin is synchronous and has no effects**, so that
   `configtest` can do it and check everything `serve` would. What needs
-  another service is done on first use.
+  another service is done on first use, or by a service the plugin adds
+  ([0045](0045-plugin-services.md)).
 - **Five kinds of plugin**: browser logins, credentials for devices,
   relays, DNS providers and databases. Our own pre-auth keys are judged
   before a plugin is asked, so a plugin does not see them. The policy

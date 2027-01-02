@@ -6,7 +6,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::{
-    AuthProvider, DerpSource, DnsProvider, InteractiveAuth, PluginError, PluginResult, Store,
+    AuthProvider, DerpSource, DnsProvider, InteractiveAuth, PluginError, PluginResult, Service,
+    Store,
 };
 
 /// A plugin as the server's configuration file knows it: a name, and
@@ -39,7 +40,8 @@ pub trait Plugin: Send + Sync + fmt::Debug {
     /// throws the result away. So this may read files the settings name,
     /// but must not write anything, contact anybody or start a task. What
     /// needs another service, such as reading an identity provider's
-    /// metadata, is done when the server first asks for it.
+    /// metadata, is done by a [`Service`] the plugin adds, or when the
+    /// server first asks for it.
     fn build(&self, settings: &Settings) -> PluginResult<Vec<Extension>>;
 }
 
@@ -62,6 +64,10 @@ pub enum Extension {
     /// The database, for a server with `backend = "plugin"` in its
     /// `[store]` section. A server has one.
     Store(Arc<dyn OpenStore>),
+    /// What is started and stopped with the server, and may tell it
+    /// that something changed. Services start in the order the plugins
+    /// are listed in the program, and a plugin's own in the order given.
+    Service(Arc<dyn Service>),
 }
 
 /// Opens the database a plugin adds. It is apart from [`Plugin::build`]

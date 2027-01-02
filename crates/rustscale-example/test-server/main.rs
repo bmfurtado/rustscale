@@ -9,9 +9,10 @@ use base64::Engine;
 use rustscale_dns_rfc2136::{KeyAlgorithm, Rfc2136};
 use rustscale_plugin_api::types::{ProviderIdentity, UserProfile};
 use rustscale_plugin_api::{
-    AuthDecision, AuthProvider, Ctx, Extension, Grant, Identity, InteractiveAuth, LoginAnswer,
-    LoginOutcome, LoginRequest, LoginStart, OpenStore, Plugin, PluginError, PluginResult,
-    RegistrationRequest, Settings, StateCtx, Store, StorePurpose, async_trait,
+    AuthDecision, AuthProvider, Ctx, Extension, Grant, Host, Identity, InteractiveAuth,
+    LoginAnswer, LoginOutcome, LoginRequest, LoginStart, OpenStore, Plugin, PluginError,
+    PluginResult, RegistrationRequest, Service, Settings, StateCtx, Store, StorePurpose,
+    async_trait,
 };
 use rustscale_store_sqlite::SqliteStore;
 
@@ -21,6 +22,7 @@ fn main() -> ExitCode {
         .plugin(FrontDesk)
         .plugin(Nameserver)
         .plugin(Cellar)
+        .plugin(Lease)
         .run()
 }
 
@@ -200,5 +202,41 @@ impl OpenStore for CellarFile {
         // Held until the process ends, which is long enough here.
         std::mem::forget(lock);
         Ok(Arc::new(SqliteStore::open(&self.path)?))
+    }
+}
+
+/// Holds something for as long as the server runs: a file, which is
+/// there from the server's start to its stop.
+#[derive(Debug)]
+struct Lease;
+
+#[derive(Debug, serde::Deserialize)]
+struct LeaseFile {
+    path: PathBuf,
+}
+
+impl Plugin for Lease {
+    fn name(&self) -> &'static str {
+        "lease"
+    }
+
+    fn version(&self) -> &'static str {
+        "0"
+    }
+
+    fn build(&self, settings: &Settings) -> PluginResult<Vec<Extension>> {
+        let file: LeaseFile = settings.parse()?;
+        Ok(vec![Extension::Service(Arc::new(file))])
+    }
+}
+
+#[async_trait]
+impl Service for LeaseFile {
+    async fn start(self: Arc<Self>, _: Host) -> PluginResult<()> {
+        std::fs::write(&self.path, "held").map_err(|e| PluginError::Invalid(e.to_string()))
+    }
+
+    async fn stop(&self, _: &Ctx) -> PluginResult<()> {
+        std::fs::remove_file(&self.path).map_err(|e| PluginError::Invalid(e.to_string()))
     }
 }
