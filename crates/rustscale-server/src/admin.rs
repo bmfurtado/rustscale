@@ -437,7 +437,7 @@ pub struct WebSession {
     pub expires: String,
 }
 
-/// The policy file, in requests and responses of `/v1/policy`.
+/// The policy file, as `rustscale policy get` gives it as JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     /// The HuJSON text as submitted. `None` when no policy is set, in
@@ -511,7 +511,6 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/ssh/checks", get(list_ssh_checks))
         .route("/v1/ssh/checks/{id}/approve", post(approve_ssh_check))
         .route("/v1/ssh/checks/{id}/deny", post(deny_ssh_check))
-        .route("/v1/policy", get(get_policy).put(set_policy))
         .route("/v1/web/logins", post(create_web_login))
         .route("/v1/web/sessions", get(list_web_sessions))
         .route("/v1/web/sessions/{id}", delete(delete_web_session))
@@ -597,31 +596,6 @@ fn core_error(e: CoreError) -> ApiError {
         CoreError::Plugin(e) => e.into(),
         CoreError::TimedOut => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
         e => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-async fn get_policy(State(state): State<AppState>) -> ApiResult<Policy> {
-    let policy = state.tailnet.policy().await.map_err(core_error)?;
-    Ok(Json(Policy { policy }))
-}
-
-async fn set_policy(
-    State(state): State<AppState>,
-    Json(req): Json<Policy>,
-) -> Result<StatusCode, ApiError> {
-    let Some(text) = req.policy else {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "\"policy\" must be the policy file's text".into(),
-        ));
-    };
-    match state.tailnet.set_policy(Actor::Admin, &text).await {
-        Ok(()) => Ok(StatusCode::NO_CONTENT),
-        // The engine's explanation of what is wrong with the file.
-        Err(CoreError::Plugin(PluginError::Invalid(why))) => {
-            Err(ApiError(StatusCode::BAD_REQUEST, why))
-        }
-        Err(e) => Err(core_error(e)),
     }
 }
 
@@ -1762,12 +1736,45 @@ impl Client {
         self.send("DELETE", path, None).await.map(drop)
     }
 
+    /// Read a file the API serves as text, such as the policy file:
+    /// the text as it was written, and its version (`ETag`).
+    pub async fn get_file(&self, path: &str, kind: &str) -> anyhow::Result<(String, String)> {
+        let (headers, body) = self.exchange("GET", path, Some(kind), None).await?;
+        let version = headers
+            .get(hyper::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim_matches('"').to_owned());
+        Ok((String::from_utf8(body)?, version.unwrap_or_default()))
+    }
+
+    /// Replace a file the API takes as text.
+    pub async fn post_file(&self, path: &str, kind: &str, text: String) -> anyhow::Result<()> {
+        let body = Some((kind, text.into_bytes()));
+        self.exchange("POST", path, Some(kind), body)
+            .await
+            .map(drop)
+    }
+
     async fn send(
         &self,
         method: &str,
         path: &str,
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<Vec<u8>> {
+        let body = body.map(|body| ("application/json", body));
+        let (_, answer) = self.exchange(method, path, None, body).await?;
+        Ok(answer)
+    }
+
+    /// One request and its answer: `accept` is the kind of answer
+    /// asked for, and `body` what is sent with the kind it is.
+    async fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        accept: Option<&str>,
+        body: Option<(&str, Vec<u8>)>,
+    ) -> anyhow::Result<(hyper::HeaderMap, Vec<u8>)> {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
             .with_context(|| {
@@ -1783,13 +1790,21 @@ impl Client {
             .method(method)
             .uri(path)
             .header("host", "rustscale");
-        if body.is_some() {
-            req = req.header("content-type", "application/json");
+        if let Some(accept) = accept {
+            req = req.header("accept", accept);
         }
+        let body = match body {
+            Some((kind, body)) => {
+                req = req.header("content-type", kind);
+                body
+            }
+            None => Vec::new(),
+        };
         let res = sender
-            .send_request(req.body(Full::<bytes::Bytes>::from(body.unwrap_or_default()))?)
+            .send_request(req.body(Full::<bytes::Bytes>::from(body))?)
             .await?;
         let status = res.status();
+        let headers = res.headers().clone();
         let bytes = res.into_body().collect().await?.to_bytes();
         if !status.is_success() {
             let msg = serde_json::from_slice::<ErrorBody>(&bytes).map_or_else(
@@ -1798,6 +1813,6 @@ impl Client {
             );
             anyhow::bail!("{msg}");
         }
-        Ok(bytes.to_vec())
+        Ok((headers, bytes.to_vec()))
     }
 }

@@ -30,10 +30,16 @@ shapes to keep alike.
   carries can. A test calls every endpoint both ways.
 - **The commands call the API at the socket.** A command's `--output
   json` is then what the API answers, in Tailscale's shape and names,
-  and no longer a shape of the socket's own.
+  and no longer a shape of the socket's own. The policy file is the
+  exception: the API serves it as text, so `policy get --output json`
+  still wraps it as `{"policy": ...}`, with `null` while none is set
+  (the API then serves a file that says what the default allows, under
+  the version `ts-default`). To the API an empty file takes the policy
+  away; `policy set` refuses one, so that a file emptied by mistake
+  does not.
 - **The `/v1` handlers go one resource at a time**, each with the
-  command that used it moved over in the same change. The settings and
-  the audit log are first.
+  command that used it moved over in the same change. The settings,
+  the audit log and the policy file are first.
 - **What Tailscale's API lacks gets rustscale's own prefix,
   `/api/rustscale/v1`**, served like the rest to the socket, the
   network and the console, with the same callers and checks: creating

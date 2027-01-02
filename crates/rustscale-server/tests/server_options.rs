@@ -153,6 +153,30 @@ fn the_settings_command_shows_and_changes_settings() {
     assert_eq!(last["target"]["property"], "MACHINE_APPROVAL_NEEDED");
 }
 
+/// `rustscale policy` reads and replaces the API's policy file at the
+/// socket: the text as it was written, and none while none is set.
+#[test]
+fn the_policy_command_reads_and_replaces_the_file() {
+    let server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    assert_eq!(server.policy().unwrap(), None);
+    assert_eq!(server.admin_text(&["policy", "get"]).unwrap(), "");
+
+    let text = "{\n  // nobody may reach anybody\n  \"acls\": [],\n}\n";
+    server.set_policy(text).unwrap();
+    assert_eq!(server.policy().unwrap().as_deref(), Some(text));
+    assert_eq!(server.admin_text(&["policy", "get"]).unwrap(), text);
+
+    // A file the engine refuses changes nothing and says why; an
+    // empty one is not taken for a request to remove the policy.
+    let broken = r#"{"acls": [{"action": "accept", "src": ["tag:nope"], "dst": ["*:*"]}]}"#;
+    let refused = server.set_policy(broken).unwrap_err().to_string();
+    assert!(refused.contains("the policy was not changed"), "{refused}");
+    assert!(refused.contains("tag:nope"), "{refused}");
+    let refused = server.set_policy(" \n").unwrap_err().to_string();
+    assert!(refused.contains("is empty"), "{refused}");
+    assert_eq!(server.policy().unwrap().as_deref(), Some(text));
+}
+
 #[test]
 fn version_command_prints_the_version_without_a_server_or_config() {
     let run = |args: &[&str]| {
