@@ -103,9 +103,18 @@ impl WrittenPeers {
                     .then(|| Arc::clone(&written.peer))
             })
             .collect();
+        // A peer that no map holds any more is of no use: nodes that
+        // were deleted do not pile up here. This map holds its own peers
+        // by now, and its node is a peer in other maps.
+        let unused = |written: &Written| Arc::strong_count(&written.peer) == 1;
+        let some_unused = written.len() > seen.len() + 1 && written.values().any(unused);
         drop(written);
 
         let mut peers: Vec<Arc<tailcfg::Node>> = if found.iter().all(Option::is_some) {
+            if some_unused {
+                let mut written = self.0.write().unwrap_or_else(|e| e.into_inner());
+                written.retain(|_, written| !unused(written));
+            }
             found.into_iter().flatten().collect()
         } else {
             let mut written = self.0.write().unwrap_or_else(|e| e.into_inner());
@@ -116,9 +125,7 @@ impl WrittenPeers {
                     found.unwrap_or_else(|| Self::write(&mut written, seen, netmap, now))
                 })
                 .collect();
-            // A peer that no map holds any more is of no use: nodes that
-            // were deleted do not pile up here.
-            written.retain(|_, written| Arc::strong_count(&written.peer) > 1);
+            written.retain(|_, written| !unused(written));
             peers
         };
         peers.sort_by_key(|peer| peer.id);
