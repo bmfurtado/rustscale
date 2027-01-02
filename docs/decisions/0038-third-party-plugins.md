@@ -72,8 +72,8 @@ chose: our own plugins are loaded as `Plugin`s, the file stays as it is, a
 plugin names the keys it reads, and there is a kind of plugin for what
 tells when a DNS record can be seen. The other points below say how that
 was carried out so that a server does what it did before. They were not
-put to the maintainer one by one. One point is a choice of its own and is
-still proposed: see the end of this section.
+put to the maintainer one by one. One point was a choice of its own, which the
+maintainer made the same day: see the end of this section.
 
 What rustscale brings itself was wired into the server by hand, with its
 settings as types of the server's. So the way in for plugins was used by
@@ -113,11 +113,9 @@ The alternative was to move these settings to `[plugins.NAME]`, which
 would have every plugin configured alike. It changes a file that follows
 Headscale's where it can, for no gain to whoever runs a server.
 
-### Proposed: a plugin's check takes the place of ours
+### A plugin's check takes the place of ours
 
-Not yet agreed by the maintainer (2027-01-02). The code does this for
-now, and changing it touches only how the server puts its plugins
-together.
+The maintainer chose this on 2027-01-02, over asking both.
 
 A build's plugin can add what tells when a DNS record can be seen. The
 server then asks that plugin alone, and starts even when our own check
