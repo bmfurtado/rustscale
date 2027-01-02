@@ -276,7 +276,18 @@ impl Tailnet {
                 .await?;
             }
             // A default was chosen by name; clients are told the same.
-            Some(tx) => self.save_unseen(tx, async {}).await?,
+            Some(tx) => {
+                self.save_unseen(tx, async move {
+                    audit!(
+                        by,
+                        "dns.set",
+                        Target::Tailnet,
+                        in_force = "unchanged",
+                        "DNS settings stored"
+                    )
+                })
+                .await?;
+            }
         }
         Ok((now, changed))
     }

@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use rustscale_core::{CoreError, Plugins, Tailnet};
+use rustscale_core::{CoreError, DnsChoices, Plugins, Tailnet};
 use rustscale_plugin_api::{LocalProfile, StoreOps};
 use rustscale_store_memory::MemoryStore;
 use rustscale_types::{Actor, Role};
@@ -56,11 +56,21 @@ async fn a_change_is_logged_once_with_who_made_it() {
     let role = net.set_user_role(Actor::Admin, admin, Role::Admin);
     role.await.unwrap();
 
+    // A default chosen by name is stored, though what is in force is
+    // as before; choosing it again stores nothing.
+    for _ in 0..2 {
+        let named = net.change_dns(Actor::Admin, |now| DnsChoices {
+            magic_dns: Some(now.magic_dns),
+            ..DnsChoices::default()
+        });
+        assert!(!named.await.unwrap().1);
+    }
+
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = (text.lines())
         .filter(|line| line.contains("rustscale::audit"))
         .collect();
-    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines.len(), 3, "{text}");
     for part in [
         format!("by=user:{}", admin.0),
         "action=\"user.create\"".into(),
@@ -70,5 +80,8 @@ async fn a_change_is_logged_once_with_who_made_it() {
     }
     for part in ["by=admin", "action=\"zone.create\"", "target=zone:lab"] {
         assert!(lines[1].contains(part), "{part}: {}", lines[1]);
+    }
+    for part in ["by=admin", "action=\"dns.set\"", "target=tailnet"] {
+        assert!(lines[2].contains(part), "{part}: {}", lines[2]);
     }
 }

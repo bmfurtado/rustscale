@@ -187,12 +187,6 @@ impl Tailnet {
             match asking.get(&node) {
                 Some(outcome) => outcome.clone(),
                 None => {
-                    audit!(
-                        by,
-                        "node.client.update",
-                        Target::Node(node),
-                        "client update asked for"
-                    );
                     let (tx, rx) = watch::channel(None);
                     asking.insert(node, rx.clone());
                     let tailnet = self.clone();
@@ -208,10 +202,21 @@ impl Tailnet {
         };
         let outcome = outcome.wait_for(Option::is_some).await;
         // The task that asks always sends an outcome before it ends.
-        Ok(Some(match outcome {
+        let outcome = match outcome {
             Ok(outcome) => outcome.clone().unwrap_or(ClientUpdate::NoAnswer),
             Err(_) => ClientUpdate::NoAnswer,
-        }))
+        };
+        // Everyone who asked and was answered that it started, and
+        // nobody whose request came to nothing.
+        if outcome == ClientUpdate::Started {
+            audit!(
+                by,
+                "node.client.update",
+                Target::Node(node),
+                "client update started"
+            );
+        }
+        Ok(Some(outcome))
     }
 
     async fn ask_to_update(&self, node: NodeId, id: String, version: String) -> ClientUpdate {
