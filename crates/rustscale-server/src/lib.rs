@@ -260,10 +260,6 @@ fn names_that_fit_two_users(
 /// server read the config too, and must work without that access.
 pub fn check_config(config: &Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()> {
     Extensions::build(config, plugins)?;
-    for oidc in config.login_providers() {
-        let settings = oidc_settings(oidc).with_context(|| oidc.section())?;
-        settings.check().with_context(|| oidc.section())?;
-    }
     // The server makes these two keys itself when they are missing.
     let path = &config.noise_private_key_path;
     if is_there(path)? {
@@ -286,11 +282,10 @@ fn is_there(path: &std::path::Path) -> anyhow::Result<bool> {
 }
 
 /// Build the tailnet from config by instantiating the selected plugins,
-/// and put the stored policy in force. With OIDC configured this contacts
-/// the provider, and fails if it cannot be reached, unless the config
-/// says to start all the same. Takes no plugins but rustscale's own,
-/// and starts nothing that runs beside the server, so the relays at
-/// `derp.urls` are not read; see [`AppState::build`], which also lets
+/// and put the stored policy in force. Takes no plugins but rustscale's
+/// own, and starts nothing that runs beside the server, so the relays
+/// at `derp.urls` are not read and no OIDC provider is asked whether it
+/// is there; see [`AppState::build`], which also lets
 /// the tailnet's recurring work be stopped and asked after: here it
 /// runs for as long as the process.
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
@@ -386,34 +381,6 @@ async fn tailnet_from(
     let mut plugins = Plugins::with_store(store.clone());
     // rustscale's own before those of plugins.
     let mut services: Vec<(String, Arc<dyn rustscale_plugin_api::Service>)> = Vec::new();
-    for oidc in config.login_providers() {
-        // Settings that can never work stop startup whatever the option
-        // says. A provider that cannot be reached, or does not answer as
-        // the issuer the config names, may be started without: a provider
-        // that is down behind its proxy answers wrongly too, so the two
-        // cannot be told apart. It is among the providers all the same,
-        // and is asked again when somebody logs in through it.
-        let section = oidc.section();
-        let (login, asked) = match oidc_login(oidc_settings(oidc)?).await {
-            Ok(made) => made,
-            Err(error) => return Err(error.context(section)),
-        };
-        match asked {
-            Ok(()) => tracing::info!(%section, issuer = %oidc.issuer, "OIDC login enabled"),
-            Err(error) if !oidc.only_start_if_oidc_is_available && provider_unreachable(&error) => {
-                tracing::warn!(
-                    %section,
-                    issuer = %oidc.issuer,
-                    error = format!("{error:#}"),
-                    "the OIDC provider does not answer (check the issuer if it is up): \
-                     logins through it fail until it does, and it is asked again \
-                     whenever somebody logs in"
-                )
-            }
-            Err(error) => return Err(error.context(section)),
-        }
-        plugins.interactive.push(login);
-    }
     plugins.interactive.extend(extensions.login);
     login::check_providers(&config.server_url, &plugins.interactive)?;
     // The key provider asks the policy about a key's tags before spending
@@ -602,84 +569,6 @@ async fn follow_extra_records(
             last = Some(text);
         }
     }
-}
-
-/// The provider settings the config describes.
-#[cfg(feature = "oidc")]
-fn oidc_settings(oidc: &config::OidcConfig) -> anyhow::Result<rustscale_auth_oidc::OidcConfig> {
-    Ok(rustscale_auth_oidc::OidcConfig {
-        name: oidc.login_name().to_owned(),
-        title: oidc.title.clone(),
-        issuer: oidc.issuer.clone(),
-        client_id: oidc.client_id.clone(),
-        client_secret: oidc.read_client_secret()?,
-        scopes: oidc.scope.clone(),
-        extra_params: oidc.extra_params.clone(),
-        allowed_domains: oidc.allowed_domains.clone(),
-        allowed_users: oidc.allowed_users.clone(),
-        allowed_groups: oidc.allowed_groups.clone(),
-        role_groups: oidc.role_groups.clone(),
-        require_verified_email: oidc.require_verified_email,
-        require_auth_time: oidc.require_auth_time,
-        use_expiry_from_token: oidc.use_expiry_from_token,
-    })
-}
-
-/// The provider of `settings`, and what came of asking it how to log in
-/// through it. Settings that can never work are the error of the whole.
-#[cfg(feature = "oidc")]
-async fn oidc_login(
-    settings: rustscale_auth_oidc::OidcConfig,
-) -> anyhow::Result<(
-    Arc<dyn rustscale_plugin_api::InteractiveAuth>,
-    anyhow::Result<()>,
-)> {
-    let login = Arc::new(rustscale_auth_oidc::OidcLogin::new(settings)?);
-    let asked = login.discover_now().await.map_err(anyhow::Error::from);
-    Ok((login, asked))
-}
-
-/// Whether `error` came from asking the provider (no answer, or not the
-/// answer of the configured issuer), as opposed to settings that can
-/// never work.
-#[cfg(feature = "oidc")]
-fn provider_unreachable(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref(),
-        Some(rustscale_auth_oidc::OidcError::Discovery { .. })
-    )
-}
-
-#[cfg(not(feature = "oidc"))]
-fn provider_unreachable(_: &anyhow::Error) -> bool {
-    false
-}
-
-/// Stands in for the provider settings in a build without OIDC, which
-/// never has any.
-#[cfg(not(feature = "oidc"))]
-enum NoOidc {}
-
-#[cfg(not(feature = "oidc"))]
-impl NoOidc {
-    fn check(&self) -> anyhow::Result<()> {
-        match *self {}
-    }
-}
-
-#[cfg(not(feature = "oidc"))]
-fn oidc_settings(_: &config::OidcConfig) -> anyhow::Result<NoOidc> {
-    anyhow::bail!("the config has an OIDC provider, but this rustscale was built without OIDC")
-}
-
-#[cfg(not(feature = "oidc"))]
-async fn oidc_login(
-    settings: NoOidc,
-) -> anyhow::Result<(
-    Arc<dyn rustscale_plugin_api::InteractiveAuth>,
-    anyhow::Result<()>,
-)> {
-    match settings {}
 }
 
 /// What `/version` and `rustscale version` report.
@@ -3660,9 +3549,21 @@ mod tests {
             ))
             .unwrap()
         };
-        assert!(build_tailnet(&config("")).await.is_err());
+        // The provider is asked when the server starts what runs beside
+        // it, after everything else that can keep it from starting.
+        let started = |config: Config| async move {
+            let key = Arc::new(ControlKey::generate().unwrap());
+            let state = AppState::build(&config, key, &[]).await?;
+            state.start_services().await?;
+            anyhow::Ok(state.tailnet.clone())
+        };
+        let error = started(config("")).await.unwrap_err();
         assert!(
-            build_tailnet(&config("only_start_if_oidc_is_available = true\n"))
+            format!("{error:#}").contains("[oidc]: OIDC discovery at http://127.0.0.1:9"),
+            "{error:#}"
+        );
+        assert!(
+            started(config("only_start_if_oidc_is_available = true\n"))
                 .await
                 .is_err()
         );
@@ -3681,6 +3582,7 @@ mod tests {
             format!("{error:#}").contains("/nonexistent/secret"),
             "{error:#}"
         );
+        assert!(check_config(&broken, &[]).is_err());
 
         // Nor are settings the provider would never be asked with.
         for (issuer, client_id) in [
@@ -3694,18 +3596,15 @@ mod tests {
             ))
             .unwrap();
             let error = build_tailnet(&broken).await.unwrap_err();
-            assert!(
-                format!("{error:#}").contains("invalid OIDC configuration"),
-                "{issuer:?} {client_id:?}: {error:#}"
-            );
             // It says which provider's settings they are.
             assert!(
-                format!("{error:#}").starts_with("[oidc]"),
+                format!("{error:#}").contains("[oidc]: invalid OIDC configuration"),
                 "{issuer:?} {client_id:?}: {error:#}"
             );
+            assert!(check_config(&broken, &[]).is_err());
         }
 
-        let tailnet = build_tailnet(&config("only_start_if_oidc_is_available = false\n"))
+        let tailnet = started(config("only_start_if_oidc_is_available = false\n"))
             .await
             .unwrap();
         // The provider is there, to be asked again when somebody logs
@@ -3715,22 +3614,20 @@ mod tests {
         // Each provider is asked, and says for itself whether the server
         // may start without it.
         let two = |second: &str| {
-            let first = config("only_start_if_oidc_is_available = false\n");
-            let more = Config::from_toml(&format!(
-                "{NO_FETCHING}[[oidc_providers]]\nname = \"partners\"\n\
+            Config::from_toml(&format!(
+                "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+                 [oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
+                 client_secret = \"s\"\nonly_start_if_oidc_is_available = false\n\
+                 [[oidc_providers]]\nname = \"partners\"\n\
                  issuer = \"http://127.0.0.1:9/partners\"\nclient_id = \"rustscale\"\n\
                  client_secret = \"s\"\n{second}"
             ))
-            .unwrap();
-            Config {
-                oidc_providers: more.oidc_providers,
-                ..first
-            }
+            .unwrap()
         };
-        let error = build_tailnet(&two("")).await.unwrap_err();
+        let error = started(two("")).await.unwrap_err();
         assert!(format!("{error:#}").contains("partners"), "{error:#}");
         let without = two("only_start_if_oidc_is_available = false\n");
-        let tailnet = build_tailnet(&without).await.unwrap();
+        let tailnet = started(without).await.unwrap();
         let names = tailnet.plugins().interactive.iter().map(|p| p.name());
         assert_eq!(names.collect::<Vec<_>>(), ["oidc", "partners"]);
     }
