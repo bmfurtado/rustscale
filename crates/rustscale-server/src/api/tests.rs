@@ -1888,9 +1888,6 @@ async fn a_devices_key_is_expired_and_its_expiry_switched() {
     }
 }
 
-/// The routes enabled for a device are replaced as a whole, whether or
-/// not it advertises them. A request that names no list, or something
-/// that is no route, is refused and changes nothing.
 /// A single address of another device is stored when approved and
 /// never served. The API shows the device as clients are told of it.
 #[tokio::test]
@@ -1928,6 +1925,9 @@ async fn a_route_that_is_never_served_is_not_shown_as_enabled() {
     assert_eq!(nodes[0]["approved_routes"], enabled, "{nodes}");
 }
 
+/// The routes enabled for a device are replaced as a whole, whether or
+/// not it advertises them. A request that names no list, or something
+/// that is no route, is refused and changes nothing.
 #[tokio::test]
 async fn the_routes_enabled_for_a_device_are_read_and_replaced() {
     let state = state().await;

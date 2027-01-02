@@ -981,6 +981,8 @@ tests = [
     "rustscale-server::approved_routes_are_sent_as_allowed_ips_and_primary_routes",
     "rustscale-core::a_route_is_served_only_once_advertised_and_approved",
     "rustscale-core::a_route_naming_another_nodes_address_is_never_served",
+    "rustscale-core::a_node_is_listed_as_clients_are_told_of_it",
+    "rustscale-server::a_route_that_is_never_served_is_not_shown_as_enabled",
     "rustscale-core::approvals_do_not_follow_a_machine_to_another_user_or_other_tags",
     "rustscale-server::the_policy_counts_a_route_only_once_advertised_and_approved",
     "rustscale-server::a_route_naming_another_nodes_address_gives_its_router_nothing",
@@ -1483,6 +1485,7 @@ description = "Read the routes a device advertises and those enabled for it, and
 status = "implemented"
 tests = [
     "rustscale-server::the_routes_enabled_for_a_device_are_read_and_replaced",
+    "rustscale-server::a_route_that_is_never_served_is_not_shown_as_enabled",
     "rustscale-server::devices_are_given_as_tailscales_schema_has_them",
     "rustscale-server::tailscales_api_client_enables_the_routes_of_a_subnet_router",
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
