@@ -1292,3 +1292,53 @@ fn followup_urls_yield_their_registration() {
         assert_eq!(super::registration_in_url(other), None, "{other}");
     }
 }
+
+/// A provider that does not answer is still the way in: the person is
+/// told that it is why they cannot log in now, not sent to ask an
+/// administrator as on a server without one.
+#[cfg(feature = "oidc")]
+#[tokio::test]
+async fn a_login_through_a_provider_that_does_not_answer_says_so() {
+    // Nobody listens at the issuer.
+    let settings = rustscale_auth_oidc::OidcConfig {
+        name: "oidc".into(),
+        title: Some("Example SSO".into()),
+        issuer: "http://127.0.0.1:9".into(),
+        client_id: "rustscale".into(),
+        client_secret: "s".into(),
+        scopes: vec![],
+        extra_params: Default::default(),
+        allowed_domains: vec![],
+        allowed_users: vec![],
+        allowed_groups: vec![],
+        role_groups: Default::default(),
+        require_verified_email: true,
+        require_auth_time: true,
+        use_expiry_from_token: false,
+    };
+    let mut plugins = Plugins::with_store(Arc::new(MemoryStore::new()));
+    plugins.interactive = vec![Arc::new(
+        rustscale_auth_oidc::OidcLogin::new(settings).unwrap(),
+    )];
+    let state = AppState::new(
+        Tailnet::new(plugins),
+        Arc::new(ControlKey::generate().unwrap()),
+        "https://rs.example",
+    );
+    let site = Site {
+        app: router(state.clone()),
+        state,
+    };
+    let id = site.device(1, "laptop").await;
+    let page = site.get(&format!("/register/{id}"), "").await;
+    assert_eq!(page.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        page.body.contains("Example SSO does not answer"),
+        "{}",
+        page.body
+    );
+    // No login was begun.
+    assert!(page.new_cookies().is_empty());
+    // The device still waits, for the provider or an administrator.
+    assert!(site.state.tailnet.pending_registration(&id).is_some());
+}

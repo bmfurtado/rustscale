@@ -21,6 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use x25519_dalek::StaticSecret;
 
+use super::LONGEST_MAP_RETRY;
 use crate::config::Config;
 use crate::connections::{self, Public};
 use crate::{AppState, build_tailnet, router};

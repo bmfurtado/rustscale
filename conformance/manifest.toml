@@ -14,10 +14,18 @@
 id = "server.health"
 area = "server"
 source = "headscale"
-description = "Health endpoint"
-status = "partial"
-missing = "Answers `ok` whatever state the server is in: it asks neither the store nor the background tasks (#295)"
-tests = ["rustscale-server::health_returns_ok"]
+description = "Health endpoint (`/health`): 503 while the store does not answer, as on Headscale; a piece of the server's recurring work, or of a plugin's, that has ended and waits to be started again is named after `ok`"
+status = "implemented"
+tests = [
+    "rustscale-server::health_returns_ok",
+    "rustscale-server::health_says_when_the_store_does_not_answer",
+    "rustscale-server::health_names_recurring_work_that_is_not_running",
+    "rustscale-server::a_task_that_panics_or_ends_is_started_again_after_a_growing_pause",
+    "rustscale-server::a_task_that_ran_for_long_is_started_again_soon",
+    "rustscale-server::stopping_ends_every_task_and_starts_none_after",
+    "rustscale-server::a_servers_recurring_work_is_held_by_its_state",
+    "rustscale-server::work_that_fails_or_panics_is_started_again_after_a_growing_wait",
+]
 
 [[feature]]
 id = "server.version"
@@ -133,6 +141,8 @@ tests = [
     "rustscale-server::an_open_stream_is_sent_only_what_changed",
     "rustscale-server::a_change_a_patch_cannot_say_sends_the_peer_whole",
     "rustscale-server::a_change_that_leaves_a_clients_map_as_it_is_sends_nothing",
+    "rustscale-server::a_map_that_cannot_be_built_leaves_streams_open_and_is_built_again",
+    "rustscale-core::a_relay_source_that_fails_is_taken_at_its_last_answer",
     "rustscale-server::peer_changes_name_every_peer_that_differs",
     "rustscale-server::a_patch_sets_fields_and_cannot_clear_them",
     "rustscale-server::a_device_that_reports_nonsense_cuts_no_client_off",
@@ -1243,11 +1253,13 @@ tests = [
 id = "config.oidc.only-start-if-available"
 area = "auth"
 source = "headscale"
-description = "Start without OIDC login when the provider cannot be reached (`oidc.only_start_if_oidc_is_available`)"
+description = "Start when the OIDC provider cannot be reached (`oidc.only_start_if_oidc_is_available`); unlike on Headscale, logins through it work once it answers, without a restart"
 status = "implemented"
 tests = [
-    "rustscale-server::a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins",
+    "rustscale-server::a_server_started_before_its_oidc_provider_logs_people_in_once_it_is_up",
     "rustscale-server::an_unreachable_oidc_provider_stops_startup_unless_told_otherwise",
+    "rustscale-server::a_login_through_a_provider_that_does_not_answer_says_so",
+    "rustscale-auth-oidc::a_provider_that_was_down_at_first_is_used_once_it_answers",
 ]
 
 [[feature]]

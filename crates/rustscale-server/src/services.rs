@@ -38,6 +38,9 @@ struct Running {
     /// How many services were started, which are the ones to stop.
     started: Mutex<usize>,
     work: Mutex<Vec<AbortHandle>>,
+    /// The work that failed and waits to be run again: its plugin and
+    /// its name.
+    waiting: Mutex<Vec<(Arc<str>, &'static str)>>,
 }
 
 impl Default for Running {
@@ -46,6 +49,7 @@ impl Default for Running {
             stopping: watch::channel(false).0,
             started: Mutex::default(),
             work: Mutex::default(),
+            waiting: Mutex::default(),
         }
     }
 }
@@ -90,6 +94,16 @@ impl Services {
         Ok(())
     }
 
+    /// The work of plugins that failed and waits to be run again, as
+    /// `plugin/work`.
+    pub(crate) fn not_running(&self) -> Vec<String> {
+        let waiting = lock(&self.running.waiting);
+        waiting
+            .iter()
+            .map(|(plugin, work)| format!("{plugin}/{work}"))
+            .collect()
+    }
+
     /// Tell the services that the server stops, give each that was
     /// started up to `limit` to give back what it holds, all at once,
     /// and drop their work.
@@ -113,6 +127,7 @@ impl Services {
         for work in lock(&self.running.work).drain(..) {
             work.abort();
         }
+        lock(&self.running.waiting).clear();
     }
 }
 
@@ -144,6 +159,7 @@ impl HostOps for ServerHost {
         let plugin = self.plugin.clone();
         let metrics = self.metrics.clone();
         let stopping = self.running.stopping.subscribe();
+        let running = self.running.clone();
         let work: Arc<dyn Fn() -> Work + Send + Sync> = Arc::from(work);
         let watched = tokio::spawn(async move {
             let mut wait = FIRST_WAIT;
@@ -177,7 +193,13 @@ impl HostOps for ServerHost {
                     again_in = ?wait,
                     "the work of a plugin failed and is started again"
                 );
+                lock(&running.waiting).push((plugin.clone(), name));
                 tokio::time::sleep(wait).await;
+                let mut waiting = lock(&running.waiting);
+                if let Some(at) = waiting.iter().position(|(p, w)| *p == plugin && *w == name) {
+                    waiting.remove(at);
+                }
+                drop(waiting);
                 wait = (wait * 2).min(LONGEST_WAIT);
             }
         });

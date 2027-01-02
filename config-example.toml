@@ -274,10 +274,10 @@ inactivity_timeout = "30m"
 # # Expire a node when the ID token of its login does, not after node.expiry.
 # use_expiry_from_token = false
 # # Set to false to start even if the provider cannot be reached or does
-# # not answer as this issuer. The server then runs without OIDC login
-# # until it is restarted: nodes without a pre-auth key wait for
-# # `rustscale nodes register`. A mistyped issuer on a host that answers
-# # looks the same, so read the warning the server logs.
+# # not answer as this issuer. Logins through it then fail, with a page
+# # that says so, until it answers: the server asks it again when somebody
+# # logs in, at most every 10 seconds. A mistyped issuer on a host that
+# # answers looks the same, so read the warning the server logs.
 # only_start_if_oidc_is_available = true
 # # Extra query parameters for the provider's login page. A provider may
 # # answer with a posted form (response_mode = "form_post").

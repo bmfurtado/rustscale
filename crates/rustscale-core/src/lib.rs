@@ -347,6 +347,10 @@ struct Inner {
     challenges: certificates::Challenges,
     /// The extra DNS records clients are sent now.
     extra_records: std::sync::RwLock<Vec<DnsRecord>>,
+    /// What the relay sources last answered.
+    relays: relays::LastAnswers,
+    /// Whether network maps can be built, as the log was last told.
+    maps_fail: netmap::Failures,
 }
 
 #[derive(Debug, Clone)]
@@ -382,8 +386,18 @@ impl Tailnet {
                 ssh_checks: SshChecks::default(),
                 challenges: certificates::Challenges::default(),
                 extra_records,
+                relays: relays::LastAnswers::default(),
+                maps_fail: netmap::Failures::default(),
             }),
         }
+    }
+
+    /// Ask the store something small, to find out whether it answers.
+    /// Not under the operation deadline: whoever asks says how long to
+    /// wait.
+    pub async fn ask_store(&self) -> CoreResult<()> {
+        self.plugins.store.generation().await?;
+        Ok(())
     }
 
     /// Where users log in; see [`Plugins::interactive`].

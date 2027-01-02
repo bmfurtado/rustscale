@@ -944,6 +944,24 @@ mod tests {
         };
         assert_eq!(failures("flaky", "poll"), Some(4.0), "{scrape}");
         assert_eq!(failures("done", "once"), None, "{scrape}");
+        // `/health` names the work while it waits, and stays 200.
+        let health = async || {
+            use tower::ServiceExt;
+            let request = axum::http::Request::get("/health")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let answer = crate::router(state.clone()).oneshot(request).await.unwrap();
+            let status = answer.status();
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+        };
+        assert_eq!(
+            health().await,
+            (
+                axum::http::StatusCode::OK,
+                "ok\nplugin work flaky/poll is not running\n".to_owned()
+            )
+        );
 
         // The wait stops growing at five minutes.
         tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -955,6 +973,7 @@ mod tests {
         // no new work.
         state.stop_services(LIMIT).await;
         let before = flaky.runs();
+        assert_eq!(health().await.1, "ok");
         let late = Noted::new(AtStart::Nothing);
         let ran = late.clone();
         flaky.host().spawn("late", move || {

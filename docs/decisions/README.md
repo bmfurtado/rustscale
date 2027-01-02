@@ -52,6 +52,7 @@ another status.
 | [0039](0039-dns-zones.md) | DNS zones | accepted |
 | [0044](0044-policy-specification.md) | A formal specification of the policy engine, in Lean | accepted |
 | [0045](0045-plugin-services.md) | A plugin can add a service that starts and stops with the server | accepted |
+| [0046](0046-health-endpoint.md) | What `/health` answers | accepted |
 
 ## Numbers without a note
 
