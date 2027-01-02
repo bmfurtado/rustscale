@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::{CoreResult, Tailnet};
 use rustscale_plugin_api::{NewAuditRecord, StoreOps, WebSessionId};
-use rustscale_types::{Actor, AuthKeyId, NodeId, OAuthClientId, UserId};
+use rustscale_types::{Actor, AuthKeyId, NodeId, UserId};
 
 /// Who asked for a change, as an audit line names them.
 pub(crate) struct Who(pub(crate) Actor);
@@ -203,6 +203,7 @@ pub(crate) use details;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustscale_types::OAuthClientId;
 
     #[test]
     fn actors_and_targets_are_named_by_kind_and_id() {
