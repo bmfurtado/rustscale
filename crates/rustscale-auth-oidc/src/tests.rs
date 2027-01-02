@@ -845,11 +845,11 @@ async fn a_provider_that_was_down_at_first_is_used_once_it_answers() {
     // A login asks it, and fails in the way that says nothing was done
     // and the provider is why.
     let error = oidc.begin(&ctx(), &request).await.err().unwrap();
-    assert!(matches!(error, PluginError::Unchanged { .. }), "{error}");
+    assert!(matches!(error, PluginError::Unavailable { .. }), "{error}");
     assert_eq!(discoveries(), 2);
     // Another one right away does not ask again.
     let error = oidc.begin(&ctx(), &request).await.err().unwrap();
-    assert!(matches!(error, PluginError::Unchanged { .. }), "{error}");
+    assert!(matches!(error, PluginError::Unavailable { .. }), "{error}");
     assert_eq!(discoveries(), 2);
 
     // The provider comes back. Nothing tells the server: the next login

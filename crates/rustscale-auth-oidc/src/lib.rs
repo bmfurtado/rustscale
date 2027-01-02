@@ -333,7 +333,7 @@ impl OidcLogin {
         if let Some(provider) = &discovery.provider {
             return Ok(Arc::clone(provider));
         }
-        let silent = |reason: String| PluginError::Unchanged {
+        let silent = |reason: String| PluginError::Unavailable {
             plugin: PLUGIN,
             source: reason.into(),
         };

@@ -578,7 +578,7 @@ pub(crate) async fn begin_login(
     let start = match provider.begin(&ctx, &request).await {
         Ok(start) => start,
         // The provider could not be asked, and nothing has begun.
-        Err(PluginError::Unchanged { source, .. }) => {
+        Err(PluginError::Unavailable { source, .. }) => {
             tracing::warn!(provider = provider.name(), error = %source, "a login could not start");
             return provider_down(provider.title());
         }

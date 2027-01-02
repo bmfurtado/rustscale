@@ -23,6 +23,16 @@ pub enum PluginError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// The service the plugin asks cannot be asked now, and may be
+    /// later: it is down, or does not answer as itself. Nothing was
+    /// changed. Where a person waits for the outcome, they are told to
+    /// try again later and not that something went wrong.
+    #[error("{plugin}: {source}")]
+    Unavailable {
+        plugin: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 pub type PluginResult<T> = Result<T, PluginError>;
