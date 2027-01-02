@@ -23,8 +23,6 @@ pub(crate) struct Failures(std::sync::Mutex<FailuresSaid>);
 
 #[derive(Debug, Default)]
 struct FailuresSaid {
-    /// Whether the last build failed.
-    failing: bool,
     /// When the log was last told that builds fail.
     said: Option<tokio::time::Instant>,
     /// Whether it has not been told since that they work again.
@@ -40,25 +38,22 @@ pub(crate) enum Said {
 
 impl Failures {
     /// Take note of a build that `failed` or not at `now`. Returns what
-    /// the log should be told: that builds fail, when the one before
-    /// worked and it was not said within [`FAILURES_SAID_EVERY`], and
-    /// that they work again, once after each time that was said.
+    /// the log should be told: that builds fail, unless it was told so
+    /// within [`FAILURES_SAID_EVERY`] or no build has worked since it
+    /// was, and that they work again, once after each time that was
+    /// said.
     pub(crate) fn note(&self, failed: bool, now: tokio::time::Instant) -> Option<Said> {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let failed_before = std::mem::replace(&mut state.failing, failed);
-        match (failed_before, failed) {
-            (false, true) => {
-                let lately = |said| now.duration_since(said) < FAILURES_SAID_EVERY;
-                if state.said.is_some_and(lately) {
-                    return None;
-                }
-                state.said = Some(now);
-                state.owes_word = true;
-                Some(Said::Fails)
-            }
-            (true, false) => std::mem::take(&mut state.owes_word).then_some(Said::WorksAgain),
-            _ => None,
+        if !failed {
+            return std::mem::take(&mut state.owes_word).then_some(Said::WorksAgain);
         }
+        let lately = |said| now.duration_since(said) < FAILURES_SAID_EVERY;
+        if state.owes_word || state.said.is_some_and(lately) {
+            return None;
+        }
+        state.said = Some(now);
+        state.owes_word = true;
+        Some(Said::Fails)
     }
 }
 
@@ -89,6 +84,17 @@ mod failures_tests {
         assert_eq!(failures.note(false, at(62)), Some(Said::WorksAgain));
         assert_eq!(failures.note(true, at(63)), None);
         assert_eq!(failures.note(false, at(64)), None);
+
+        // Builds that start to fail within that minute and go on failing
+        // are said once it is over, and so is their end.
+        for second in 65..121 {
+            assert_eq!(failures.note(true, at(second)), None, "{second}");
+        }
+        assert_eq!(failures.note(true, at(121)), Some(Said::Fails));
+        for second in 122..400 {
+            assert_eq!(failures.note(true, at(second)), None, "{second}");
+        }
+        assert_eq!(failures.note(false, at(400)), Some(Said::WorksAgain));
     }
 }
 
