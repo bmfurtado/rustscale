@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::{Config, Log, LogFormat};
+use crate::connections::{self, Public};
 use crate::offline::DatabaseInUse;
 use crate::tcp::keep_alive;
 use crate::{AppState, VersionInfo, admin};
@@ -328,10 +329,10 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
             .with_graceful_shutdown(stopped(shutdown_rx.clone()))
     });
     let tailnet = state.tailnet.clone();
-    let router = crate::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let listener = Public::new(listener, &state);
+    let router = connections::service(crate::router(state));
     let stop_public = stopped(shutdown_rx.clone());
-    let public = axum::serve(listener.tap_io(|stream| keep_alive(stream)), router)
-        .with_graceful_shutdown(stop_public);
+    let public = axum::serve(listener, router).with_graceful_shutdown(stop_public);
     let serving = async {
         tokio::try_join!(async { admin.await }, async { public.await }, async {
             match metrics {

@@ -22,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use x25519_dalek::StaticSecret;
 
 use crate::config::Config;
+use crate::connections::{self, Public};
 use crate::{AppState, build_tailnet, router};
 
 mod certificates;
@@ -86,14 +87,15 @@ async fn server_from(config: Config) -> Server {
         &config.server_url,
     )
     .with_trusted_proxies(config.trusted_proxies.clone());
+    serve(state).await
+}
+
+/// Serve clients of `state` as the program does.
+async fn serve(state: AppState) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    // What is written arrives at once, or a paused clock (`pause_clock`)
-    // would run ahead of what the kernel holds back.
-    let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
-        stream.set_nodelay(true).unwrap();
-    });
+    let app = connections::service(router(state.clone()));
+    let listener = Public::new(listener, &state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server { addr, state }
 }

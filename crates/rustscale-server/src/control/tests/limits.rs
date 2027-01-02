@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::clients::{self, Limit};
+use crate::connections::{FIRST_REQUEST, NEXT_REQUEST};
 use crate::control::{FIRST_REQUEST_TIMEOUT, LOOKUP_TIMEOUT, MAX_STRANGERS_PER_SOURCE};
+use crate::places::Places;
 
 const BEHIND_A_PROXY: &str = "trusted_proxies = [\"127.0.0.1\"]";
 
@@ -108,11 +110,7 @@ async fn a_devices_handshake_sent_again_is_no_way_around_the_limit() {
 async fn server_with_room_for_one_stranger() -> Server {
     let mut state = server().await.state;
     state.strangers = Limit::new("tests", 1, 1);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Server { addr, state }
+    serve(state).await
 }
 
 /// A store too busy to say whose a connection is, as when all devices come
@@ -218,4 +216,92 @@ async fn a_client_over_the_limit_on_logins_is_told_when_to_ask_again() {
         .await;
     let res = elsewhere.register(202, "b", None).await;
     assert!(res["AuthURL"].as_str().unwrap().contains("/register/"));
+}
+
+/// Whether the server closes `stream` at once or has done so.
+async fn is_closed(stream: &mut TcpStream) -> bool {
+    let mut rest = Vec::new();
+    let end = tokio::io::AsyncReadExt::read_to_end(stream, &mut rest);
+    tokio::time::timeout(Duration::from_millis(500), end)
+        .await
+        .is_ok()
+}
+
+impl Server {
+    /// A connection on which `text` is sent, and nothing after it.
+    async fn send(&self, text: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(self.addr).await.unwrap();
+        let sent = tokio::io::AsyncWriteExt::write_all(&mut stream, text.as_bytes());
+        sent.await.unwrap();
+        stream
+    }
+
+    /// A connection on which a request has been answered.
+    async fn answered(&self) -> TcpStream {
+        let mut stream = self.send("GET /health HTTP/1.1\r\nhost: a\r\n\r\n").await;
+        let mut answer = [0; 12];
+        let read = tokio::io::AsyncReadExt::read_exact(&mut stream, &mut answer);
+        read.await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 200");
+        stream
+    }
+}
+
+#[tokio::test]
+async fn a_connection_on_which_no_request_comes_is_closed() {
+    let server = server().await;
+    let mut session = server.connect(1).await;
+    session.taken().await;
+    let mut silent = server.send("").await;
+    let mut half = server.send("GET /health HTTP/1.1\r\nhost: a\r\n").await;
+    let mut answered = server.answered().await;
+    let mut half_body = server
+        .send(
+            "POST /api/v2/oauth/token HTTP/1.1\r\nhost: a\r\n\
+             content-type: application/x-www-form-urlencoded\r\ncontent-length: 9\r\n\r\na",
+        )
+        .await;
+    for stream in [&mut silent, &mut half] {
+        assert!(!is_closed(stream).await);
+    }
+
+    let pass = async |time: Duration| {
+        pause_clock();
+        tokio::time::sleep(time + Duration::from_secs(1)).await;
+        tokio::time::resume();
+    };
+    pass(FIRST_REQUEST).await;
+    for stream in [&mut silent, &mut half] {
+        assert!(is_closed(stream).await);
+    }
+    for stream in [&mut answered, &mut half_body] {
+        assert!(!is_closed(stream).await);
+    }
+    pass(NEXT_REQUEST).await;
+    for stream in [&mut answered, &mut half_body] {
+        assert!(is_closed(stream).await);
+    }
+    session.taken().await;
+}
+
+/// The one on which a request came last stays, and a connection that is
+/// upgraded does not count.
+#[tokio::test]
+async fn a_new_connection_takes_the_place_of_the_one_idle_for_longest() {
+    let mut state = server().await.state;
+    state.connections = Places::new("tests", 2, 2);
+    let server = serve(state).await;
+    let mut session = server.connect(1).await;
+    session.taken().await;
+    let mut first = server.answered().await;
+    let mut second = server.answered().await;
+    let ask =
+        tokio::io::AsyncWriteExt::write_all(&mut first, b"GET /health HTTP/1.1\r\nhost: a\r\n\r\n");
+    ask.await.unwrap();
+    assert!(!is_closed(&mut first).await);
+
+    let _third = server.answered().await;
+    assert!(is_closed(&mut second).await);
+    assert!(!is_closed(&mut first).await);
+    session.taken().await;
 }

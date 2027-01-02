@@ -2,6 +2,8 @@
 
 Status: accepted. The maintainer chose to have the limits on by default,
 and to read `X-Forwarded-For` only from trusted proxies (2027-01-01).
+Point 9 was added later: the maintainer chose to have it always on
+(2027-01-02).
 
 ## The problem
 
@@ -36,6 +38,7 @@ they would all be locked out by the first that misbehaves.
 
    | | One address | In all |
    | --- | --- | --- |
+   | Connections that are not upgraded | 500 | 5,000 |
    | Connections of machines not in the tailnet | 500 | 5,000 |
    | Devices waiting for a login | 200 | 10,000 |
    | Relay connections that have not proven their key | 200 | 2,000 |
@@ -60,6 +63,13 @@ they would all be locked out by the first that misbehaves.
    not the oldest, however many connections others hold open.
 8. **A control connection on which nothing is asked for 30 seconds after
    it opened is closed.**
+9. **Every connection has to ask for something**, from the moment it
+   opens. The first request has to come within 30 seconds, and each
+   later one within 3 minutes of the one before, or the connection is
+   closed. Over the limit, a new one takes the place of the one whose
+   last request is the longest ago. This ends when the connection is
+   upgraded, to the control protocol or the relay, which have the limits
+   above. What may be a reverse proxy's connection counts only in all.
 
 ## What Tailscale and Headscale do
 
@@ -84,5 +94,15 @@ none of the three things above.
   before.
 - A proxy on another machine that is not listed and sends no such header
   cannot be told from a client, and its clients share one address's limits.
-- The limit on connections starts at the upgrade request. A connection
-  that never sends one is not counted (#268).
+- Three minutes between two requests is long for a client that means
+  harm. But proxies keep connections to use them again (nginx for one
+  minute by default, Caddy for two), and one that the server closes just
+  as the proxy sends a request on it is an error for a client.
+- While no proxy is listed, a connection from a private network may be a
+  proxy's, and nothing tells before its first request. So clients that
+  connect from one directly share the limit in all. Listing a proxy, or
+  any address where there is none, ends that.
+- Point 9 could be left to the reverse proxy. A server that clients reach
+  directly would then stay open to such connections.
+- An answer that takes longer than three minutes to send is cut off. The
+  largest are the console's files, of a few hundred kilobytes.

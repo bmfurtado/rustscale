@@ -79,6 +79,14 @@ impl Proxies {
         Some(peer.into())
     }
 
+    /// Whose connection it is that comes from `peer`, before it asks for
+    /// anything. What may be a proxy's belongs to no one client.
+    pub(crate) fn source_of_connection(&self, peer: IpAddr) -> Option<Source> {
+        let peer = peer.to_canonical();
+        let of_a_proxy = self.trusts(peer) || (self.trusted.is_empty() && is_local(peer));
+        (!of_a_proxy).then(|| peer.into())
+    }
+
     /// The client a trusted proxy names. Each proxy adds the address it
     /// was called from at the end, so the last one that is not a proxy's
     /// is the client's; what stands before it is the client's own claim.
@@ -330,6 +338,19 @@ mod tests {
             unnamed.source(address("10.0.0.5"), &none),
             source("10.0.0.5")
         );
+    }
+
+    #[test]
+    fn a_connection_that_may_be_a_proxys_is_of_no_one_client() {
+        let connection = |proxies: &Proxies, peer| proxies.source_of_connection(address(peer));
+        let none_named = proxies(&[]);
+        for local in ["127.0.0.1", "::ffff:172.17.0.1", "fd00::1"] {
+            assert_eq!(connection(&none_named, local), None);
+        }
+        assert_eq!(connection(&none_named, "192.0.2.7"), source("192.0.2.7"));
+        let named = proxies(&["192.0.2.0/24"]);
+        assert_eq!(connection(&named, "::ffff:192.0.2.7"), None);
+        assert_eq!(connection(&named, "10.0.0.5"), source("10.0.0.5"));
     }
 
     #[test]
