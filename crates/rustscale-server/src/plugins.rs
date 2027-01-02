@@ -116,7 +116,27 @@ impl Extensions {
     /// this build was given, that `config` has a section for, in the
     /// order the program lists them.
     pub(crate) fn build(config: &Config, added: &[Arc<dyn Plugin>]) -> anyhow::Result<Self> {
-        let available = Vec::from_iter(own().into_iter().chain(added.iter().cloned()));
+        Self::build_from(config, own(), added)
+    }
+
+    /// As [`Self::build`], with `own` as rustscale's own plugins.
+    fn build_from(
+        config: &Config,
+        own: Vec<Arc<dyn Plugin>>,
+        added: &[Arc<dyn Plugin>],
+    ) -> anyhow::Result<Self> {
+        // Only rustscale's own read keys of the file: one from outside
+        // would run in every server unasked, could take any setting,
+        // and could claim a section's keys so that none is refused.
+        if let Some(plugin) = added.iter().find(|p| !p.reads().is_empty()) {
+            let name = plugin.name();
+            anyhow::bail!(
+                "the plugin {name:?} of this build reads keys of the configuration file \
+                 (`Plugin::reads`), which only rustscale's own plugins may; its settings \
+                 belong in [plugins.{name}]"
+            );
+        }
+        let available = Vec::from_iter(own.into_iter().chain(added.iter().cloned()));
         let mut names = BTreeSet::new();
         for plugin in &available {
             let name = plugin.name();
@@ -994,9 +1014,10 @@ mod tests {
             Config::from_toml(&text).unwrap()
         };
         let plugin = Arc::<ReadsKeys>::default();
-        let added: Arc<dyn Plugin> = plugin.clone();
         let given = |config: &Config| {
-            Extensions::build(config, std::slice::from_ref(&added))?;
+            let mut ours = own();
+            ours.push(plugin.clone());
+            Extensions::build_from(config, ours, &[])?;
             anyhow::Ok(plugin.0.lock().unwrap().pop().unwrap())
         };
 
@@ -1024,6 +1045,14 @@ mod tests {
         assert!(error.to_string().contains("derp.mine"), "{error}");
         let error = given(&file("mine_too = 1")).unwrap_err();
         assert!(error.to_string().contains("derp.mine_too"), "{error}");
+
+        // Only a plugin of rustscale's own may read keys of the file.
+        let added: Arc<dyn Plugin> = plugin.clone();
+        let error = Extensions::build(&file(""), &[added]).unwrap_err();
+        assert!(
+            error.to_string().contains("[plugins.reads-keys]"),
+            "{error}"
+        );
 
         // Its settings are not in a section of its own.
         let mut with_section = file("");

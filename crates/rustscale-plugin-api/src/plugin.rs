@@ -49,14 +49,16 @@ pub trait Plugin: Send + Sync + fmt::Debug {
     /// a `[plugins.NAME]` section, such as `derp.urls`. A key that is a
     /// table stands for all of it.
     ///
-    /// This is for what was part of rustscale before there were plugins
-    /// and has its settings among the server's own; a new plugin takes a
-    /// section. A plugin that names keys is built for every server, with
-    /// or without them, and decides itself whether it has anything to
-    /// add. Its [`Settings`] hold the keys where the file has them, so
-    /// `derp.urls` is `urls` inside `derp`, and only those. A key the
-    /// server reads too can be named, where the server offers it: the
-    /// plugin is given it as the server read it, defaults included.
+    /// This is for rustscale's own plugins, which were part of the server
+    /// before there were plugins and have their settings among its own.
+    /// The server refuses a plugin from outside that names keys: it
+    /// takes a section. A plugin that names keys is built for every
+    /// server, with or without them, and decides itself whether it has
+    /// anything to add. Its [`Settings`] hold the keys where the file
+    /// has them, so `derp.urls` is `urls` inside `derp`, and only those.
+    /// A key the server reads too can be named, where the server offers
+    /// it: the plugin is given it as the server read it, defaults
+    /// included.
     fn reads(&self) -> &'static [&'static str] {
         &[]
     }

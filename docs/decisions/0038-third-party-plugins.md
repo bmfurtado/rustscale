@@ -86,6 +86,11 @@ meant to be parts that can be left out.
 - **It may name a key the server reads too.** Whether the server has
   relays of its own decides what is fetched by default, so that plugin
   reads `derp.regions` and `derp.server.enabled` as well.
+- **Only our own plugins may name keys.** One from outside that did
+  would run in every server unasked, which is against "a plugin without a
+  section is off", could take any setting of the file, and could claim a
+  whole section so that no misspelt key in it is refused. The server
+  does not start with one.
 - **A Cargo feature still leaves a plugin out of a build.** A build
   without `derp-url` takes a file that asks for no fetched maps and
   refuses one that asks for some, as before.
