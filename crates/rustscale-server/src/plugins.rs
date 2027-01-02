@@ -225,8 +225,11 @@ impl Plugin for NoOidc {
     }
 
     fn build(&self, settings: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
-        let any = settings.parse::<serde_json::Map<String, serde_json::Value>>()?;
-        match any.is_empty() {
+        let file = settings.parse::<serde_json::Map<String, serde_json::Value>>()?;
+        // An empty list of providers is none, in every build.
+        let none = |more: &serde_json::Value| more.as_array().is_some_and(Vec::is_empty);
+        let any = file.contains_key("oidc") || file.get("oidc_providers").is_some_and(|m| !none(m));
+        match !any {
             true => Ok(Vec::new()),
             false => Err(PluginError::Invalid(
                 "the config has an OIDC provider, but this rustscale was built without OIDC \
@@ -1040,19 +1043,21 @@ mod tests {
     #[cfg(not(feature = "oidc"))]
     #[test]
     fn a_build_without_oidc_refuses_a_file_with_a_provider() {
-        let with = |providers: &str| {
+        let with = |top: &str, providers: &str| {
+            // Before the first table, for a key that is no table.
             let text = format!(
-                "server_url = \"https://rs.example.com\"\n[derp]\nurls = []\n\
+                "server_url = \"https://rs.example.com\"\n{top}[derp]\nurls = []\n\
                  [store]\nbackend = \"memory\"\n{providers}"
             );
             Config::from_toml(&text).unwrap()
         };
-        check_config(&with(""), &[]).unwrap();
+        check_config(&with("", ""), &[]).unwrap();
+        check_config(&with("oidc_providers = []\n", ""), &[]).unwrap();
         for providers in [
             "[oidc]\nissuer = \"https://id.example\"\nclient_id = \"id\"\n",
             "[[oidc_providers]]\nname = \"partners\"\nissuer = \"https://p.example\"\n",
         ] {
-            let error = check_config(&with(providers), &[]).unwrap_err();
+            let error = check_config(&with("", providers), &[]).unwrap_err();
             assert!(
                 format!("{error:#}").contains("built without OIDC"),
                 "{error:#}"
