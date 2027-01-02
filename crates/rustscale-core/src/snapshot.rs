@@ -271,13 +271,17 @@ impl Tailnet {
     }
 
     /// The snapshot of what the store held at `generation`.
-    fn snapshot_of(
+    pub(crate) fn snapshot_of(
         &self,
         generation: u64,
         mut nodes: Vec<Node>,
-        users: Vec<User>,
+        mut users: Vec<User>,
         settings: &TailnetSettings,
     ) -> Snapshot {
+        // A store lists them in the order it likes. A changed row is put
+        // in its place by its id, and a node is found by it.
+        nodes.sort_by_key(|node| node.id);
+        users.sort_by_key(|user| user.id);
         for node in &mut nodes {
             self.as_built_from(node);
         }

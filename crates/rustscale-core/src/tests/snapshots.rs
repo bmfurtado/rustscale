@@ -263,6 +263,35 @@ async fn nodes_that_did_not_change_are_told_as_before() {
     assert!(held.nodes[1].endpoints.is_empty());
 }
 
+/// A store may list nodes and users in any order: a snapshot holds them
+/// by their ids, which is how a changed one is put in its place.
+#[tokio::test]
+async fn a_snapshot_holds_its_rows_by_their_ids() {
+    let (setup, alice) = Setup::with_alice().await;
+    let net = setup.key("good", Grant::user(alice)).build();
+    let store = &net.plugins().store;
+    store.create_user("bob").await.unwrap();
+    for machine in 1..=3 {
+        authorized(
+            net.register(input(machine, machine, Some("good")))
+                .await
+                .unwrap(),
+        );
+    }
+    let read = net.snapshot().await.unwrap();
+
+    let mut nodes = store.list_nodes().await.unwrap();
+    let mut users = store.list_users().await.unwrap();
+    nodes.reverse();
+    users.reverse();
+    let settings = store.tailnet_settings().await.unwrap();
+    let backwards = net.snapshot_of(read.generation, nodes, users, &settings);
+    assert_eq!(backwards.nodes, read.nodes);
+    assert_eq!(backwards.users, read.users);
+    assert!(read.nodes.is_sorted_by_key(|node| node.id));
+    assert!(read.users.is_sorted_by_key(|user| user.id));
+}
+
 /// A store in which `through`, once it is set, renames the user `renames`
 /// to "second" right after the users have been listed, once.
 #[derive(Debug)]
