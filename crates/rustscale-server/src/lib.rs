@@ -16,6 +16,7 @@ pub mod client_versions;
 mod clients;
 mod commands;
 pub mod config;
+mod connections;
 mod control;
 #[cfg(feature = "derp-server")]
 pub mod derp;
@@ -72,6 +73,8 @@ pub struct AppState {
     console: Arc<web::SignIns>,
     /// Whether the admin console and its sign-in are served.
     web: bool,
+    /// Connections that are not upgraded.
+    connections: Arc<places::Places>,
     /// The reverse proxies that tell where their clients are.
     proxies: Arc<clients::Proxies>,
     /// Connections of machines that are not in the tailnet.
@@ -110,6 +113,7 @@ impl AppState {
             logging_in: Arc::default(),
             console: Arc::default(),
             web: true,
+            connections: connections::limit_connections(),
             proxies: Arc::default(),
             strangers: control::limit_strangers(),
             unproven: control::limit_unproven(),
