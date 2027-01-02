@@ -21,7 +21,9 @@ default backend. `memory` remains for tests.
   what is read outside a transaction. With a single connection every
   read waited for whatever transaction was open, for up to the
   operation timeout when a plugin was slow (#290). WAL mode lets the
-  second connection read the last committed state meanwhile.
+  second connection read the last committed state meanwhile, so a
+  database that SQLite cannot put in WAL mode, as on some network file
+  systems, is refused at startup.
 - **Tests use a database file too** (`SqliteStore::temporary`, in a
   directory that is deleted with the store, with `synchronous = OFF`).
   SQLite has no in-memory database that one connection can read while
