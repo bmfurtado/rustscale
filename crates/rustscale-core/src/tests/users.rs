@@ -51,7 +51,8 @@ async fn renaming_a_user_renames_them_to_their_peers() {
         net.create_user("bob", LocalProfile::default())
             .await
             .unwrap();
-        let carol = store
+        // Written where the core sees it, as a login would.
+        let carol = (net.plugins().store)
             .upsert_provider_user(UserProfile {
                 identity: ProviderIdentity::new("https://idp.example", "sub-1"),
                 name: "carol".into(),

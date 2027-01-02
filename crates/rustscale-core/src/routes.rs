@@ -12,7 +12,7 @@ use std::time::SystemTime;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{Ctx, PluginError, RouterRoutes, StoreOps, TailnetView};
-use rustscale_types::{Node, NodeId, is_exit_route};
+use rustscale_types::{Node, NodeId, User, is_exit_route};
 
 use crate::{CoreResult, Tailnet, commit_change, key_expired, within};
 
@@ -164,6 +164,29 @@ pub(crate) fn serving<'a>(
     serving
 }
 
+/// The tailnet as the policy is shown it to approve routes: the nodes of
+/// the devices that are approved, unlike in a snapshot with every route
+/// approved for them, served or not.
+struct Judged {
+    users: Vec<User>,
+    nodes: Vec<Node>,
+    zones: BTreeSet<String>,
+}
+
+impl Judged {
+    async fn read(state: &dyn StoreOps) -> CoreResult<Self> {
+        let users = state.list_users().await?;
+        let mut nodes = state.list_nodes().await?;
+        nodes.retain(|n| n.approved);
+        let zones = state.tailnet_settings().await?.zones;
+        Ok(Self {
+            users,
+            nodes,
+            zones,
+        })
+    }
+}
+
 impl Tailnet {
     /// Replace the routes `node` is approved to serve, and return the
     /// node as listings show it: a route that is stored and never served
@@ -218,31 +241,43 @@ impl Tailnet {
         state: &dyn StoreOps,
         node: &mut Node,
     ) -> CoreResult<bool> {
+        if !self.may_gain_routes(node) {
+            return Ok(false);
+        }
+        let mut judged = Judged::read(state).await?;
+        self.approve_among(ctx, &mut judged, node)
+    }
+
+    /// Whether the policy could approve something `node` advertises:
+    /// there is a policy engine, the node's device is approved, and not
+    /// all it advertises is approved already.
+    fn may_gain_routes(&self, node: &Node) -> bool {
+        let approved = |route| node.approved_routes.contains(route);
+        self.plugins.policy.is_some()
+            && node.approved
+            && !node.advertised_routes().iter().all(approved)
+    }
+
+    /// [`Self::approve_by_policy`] in the tailnet `judged`, in which
+    /// `node` takes the place of the one stored under its id.
+    fn approve_among(&self, ctx: &Ctx, judged: &mut Judged, node: &mut Node) -> CoreResult<bool> {
         let Some(engine) = &self.plugins.policy else {
             return Ok(false);
         };
-        if !node.approved {
-            return Ok(false);
-        }
-        let advertised = node.advertised_routes();
-        if advertised
-            .iter()
-            .all(|route| node.approved_routes.contains(route))
-        {
-            return Ok(false);
-        }
-        let users = state.list_users().await?;
-        let mut nodes = state.list_nodes().await?;
-        nodes.retain(|n| n.approved);
-        match nodes.iter_mut().find(|n| n.id == node.id) {
-            Some(stored) => *stored = node.clone(),
-            None => nodes.push(node.clone()),
-        }
-        let zones = state.tailnet_settings().await?.zones;
+        let at = match judged.nodes.iter().position(|n| n.id == node.id) {
+            Some(at) => {
+                judged.nodes[at] = node.clone();
+                at
+            }
+            None => {
+                judged.nodes.push(node.clone());
+                judged.nodes.len() - 1
+            }
+        };
         let view = TailnetView {
-            users: &users,
-            nodes: &nodes,
-            zones: &zones,
+            users: &judged.users,
+            nodes: &judged.nodes,
+            zones: &judged.zones,
         };
         let mut approved = node.approved_routes.clone();
         approved.extend(engine.auto_approved_routes(ctx, view, node.id)?);
@@ -252,6 +287,7 @@ impl Tailnet {
         }
         tracing::info!(node = node.id.0, routes = ?approved, "routes approved by the policy");
         node.approved_routes = approved;
+        judged.nodes[at] = node.clone();
         Ok(true)
     }
 
@@ -265,9 +301,15 @@ impl Tailnet {
         let changed = within(&ctx, async {
             let tx = self.store().begin().await?;
             self.follow_stored_policy(&ctx, &*tx).await?;
+            // The tailnet is read once for all nodes, and kept as the
+            // transaction leaves it: a route approved for one node is
+            // there when the next is judged.
+            let mut judged = Judged::read(&*tx).await?;
             let mut changed = false;
-            for mut node in tx.list_nodes().await? {
-                if self.approve_by_policy(&ctx, &*tx, &mut node).await? {
+            for mut node in judged.nodes.clone() {
+                if self.may_gain_routes(&node)
+                    && self.approve_among(&ctx, &mut judged, &mut node)?
+                {
                     tx.update_node(node).await?;
                     changed = true;
                 }
