@@ -10,10 +10,13 @@ repository.workspace = true
 [dependencies]
 rustscale-plugin-api.workspace = true
 rustscale-types.workspace = true
+serde.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 rustscale-plugin-api = { workspace = true, features = ["testing"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -26,6 +26,7 @@
 //! The database runs in WAL mode with `synchronous = FULL`: a change that
 //! was acknowledged, such as a spent single-use key, survives power loss.
 
+mod plugin;
 mod rows;
 mod schema;
 
@@ -45,6 +46,7 @@ use rustscale_types::{
     UserProfile,
 };
 
+pub use plugin::SqlitePlugin;
 use rows::{from_json, from_nanos, to_json, to_nanos};
 
 const PLUGIN: &str = "sqlite";
@@ -156,6 +158,9 @@ pub struct Shared {
     /// The directory of a [`SqliteStore::temporary`] database, removed
     /// with the store.
     _directory: Option<tempfile::TempDir>,
+    /// What keeps other processes off the database while this store
+    /// is there, for one that a server or a command opened.
+    in_use: Option<plugin::InUse>,
 }
 
 impl Access for Shared {
@@ -214,6 +219,12 @@ impl SqliteStore {
     /// only) if needed, and apply pending schema migrations.
     pub fn open(path: &Path) -> PluginResult<Self> {
         Self::open_in(path, None)
+    }
+
+    /// Keep `in_use` for as long as this store is there.
+    fn holding(mut self, in_use: plugin::InUse) -> Self {
+        self.access.in_use = Some(in_use);
+        self
     }
 
     /// A database of its own that is deleted when the store is dropped,
@@ -277,6 +288,7 @@ impl SqliteStore {
                 gate: Arc::default(),
                 reads: spawn("rustscale-sqlite-read", reader)?,
                 _directory: directory,
+                in_use: None,
             },
         })
     }

@@ -11,7 +11,7 @@ use rustscale_plugin_api::{
     Plugin, PluginError, PluginResult, RegistrationRequest, Service, StateCtx, async_trait,
 };
 
-use crate::config::{Config, StoreConfig};
+use crate::config::{Config, StoreBackend};
 use crate::login::{check_providers, is_provider_name};
 
 /// What the plugins of the configuration file add to the server.
@@ -23,8 +23,10 @@ pub(crate) struct Extensions {
     /// There is one in a server with `dns.certificates`.
     pub dns: Option<Arc<dyn DnsProvider>>,
     pub dns_propagation: Option<Arc<dyn rustscale_plugin_api::DnsPropagation>>,
-    /// There is one exactly when the configuration asks for a plugin's.
+    /// Every server has one: rustscale's own, or the one of the plugin
+    /// in `store_from`.
     pub store: Option<Arc<dyn OpenStore>>,
+    pub store_from: Option<String>,
     /// Each with the name of its plugin. Only a server that serves
     /// starts them.
     pub services: Vec<(String, Arc<dyn Service>)>,
@@ -36,6 +38,8 @@ pub(crate) struct Extensions {
 /// for nothing of it.
 pub(crate) fn own() -> Vec<Arc<dyn Plugin>> {
     vec![
+        Arc::new(rustscale_store_sqlite::SqlitePlugin),
+        Arc::new(rustscale_store_memory::MemoryPlugin),
         #[cfg(feature = "derp-url")]
         Arc::new(rustscale_derp_url::DerpUrl),
         #[cfg(not(feature = "derp-url"))]
@@ -115,6 +119,9 @@ impl Plugin for NoDerpUrl {
 /// What rustscale's own plugin that tells when a DNS record can be seen
 /// is called.
 const OWN_PROPAGATION: &str = "dns-propagation";
+
+/// The names of rustscale's own plugins that are kinds of database.
+const OWN_STORES: [&str; 2] = ["store-sqlite", "store-memory"];
 
 /// Whether a plugin that reads `named` reads `key` of the file: a key
 /// that is a table stands for all of it.
@@ -342,6 +349,8 @@ impl Extensions {
                         }
                         all.dns_propagation = Some(check);
                     }
+                    // The kind of database the configuration names.
+                    Extension::Store(store) if ours => all.store = Some(store),
                     Extension::Store(store) => {
                         if let Some(other) = store_from.replace(name) {
                             anyhow::bail!(
@@ -374,12 +383,13 @@ impl Extensions {
         }
         // Said in the configuration, because there is a default: a server
         // must not start on an empty database of another kind unnoticed.
-        match (store_from, &config.store) {
-            (None, StoreConfig::Plugin {}) => anyhow::bail!(
+        all.store_from = store_from.map(str::to_owned);
+        match (store_from, config.store.backend) {
+            (None, StoreBackend::Plugin) => anyhow::bail!(
                 "[store] has backend = \"plugin\", but none of the plugins with a section \
                  adds a database"
             ),
-            (Some(_), StoreConfig::Plugin {}) | (None, _) => {}
+            (Some(_), StoreBackend::Plugin) | (None, _) => {}
             (Some(name), _) => anyhow::bail!(
                 "[plugins.{name}] adds a database; set backend = \"plugin\" in [store] to \
                  use it, or leave the plugin's section out"
@@ -411,11 +421,16 @@ impl Extensions {
                 *name != OWN_PROPAGATION || matches!(error, PluginError::Invalid(_))
             });
         }
+        // A command works on the database, so what is wrong with the
+        // settings of that is said to it too.
         if !to_serve {
-            return Ok(all);
+            own_errors.retain(|(name, _)| OWN_STORES.contains(name));
         }
         if let Some((_, error)) = own_errors.into_iter().next() {
             return Err(error.into());
+        }
+        if !to_serve {
+            return Ok(all);
         }
         anyhow::ensure!(
             !config.dns.certificates.enabled || all.dns.is_some(),
@@ -975,7 +990,7 @@ mod tests {
             .unwrap();
         assert_eq!(memory.store.list_users().await.unwrap()[0].name, "alice");
 
-        let (stopped, _in_use) = crate::offline::stopped_tailnet(&config, &plugins)
+        let stopped = crate::offline::stopped_tailnet(&config, &plugins)
             .await
             .unwrap();
         stopped
@@ -986,6 +1001,62 @@ mod tests {
         assert_eq!(
             *memory.opened.lock().unwrap(),
             [StorePurpose::Serve, StorePurpose::Command]
+        );
+    }
+
+    /// The kinds of database rustscale brings come in as plugins that
+    /// read `[store]`, for a server and for a command on a stopped one.
+    #[tokio::test]
+    async fn the_databases_of_rustscale_are_plugins_that_read_the_store_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let with = |store: &str| {
+            let text = format!(
+                "server_url = \"https://rs.example.com\"\n[derp]\nurls = []\n[store]\n{store}\n"
+            );
+            Config::from_toml(&text).unwrap()
+        };
+        let offline = |config: Config| async move {
+            let stopped = crate::offline::stopped_tailnet(&config, &[]).await;
+            stopped.map(|_| ()).map_err(|error| format!("{error:#}"))
+        };
+        let sqlite = with(&format!("path = {path:?}"));
+
+        // A command makes no database, and checking a file opens none.
+        let error = offline(sqlite.clone()).await.unwrap_err();
+        assert!(error.starts_with("there is no database at"), "{error}");
+        check_config(&sqlite, &[]).unwrap();
+        assert!(!path.exists());
+
+        let tailnet = start(&sqlite, &[]).await.unwrap().tailnet;
+        tailnet
+            .create_user(Actor::Admin, "alice", Default::default())
+            .await
+            .unwrap();
+        drop(tailnet);
+        let stopped = crate::offline::stopped_tailnet(&sqlite, &[]).await.unwrap();
+        assert_eq!(stopped.plugins().store.list_users().await.unwrap().len(), 1);
+
+        // What is wrong with the settings of the database is said to a
+        // command too, unlike what is wrong with the rest.
+        let error = offline(with("backend = \"memory\"")).await.unwrap_err();
+        assert!(error.contains("keeps nothing"), "{error}");
+        let misplaced = format!("backend = \"memory\"\npath = {path:?}");
+        let error = offline(with(&misplaced)).await.unwrap_err();
+        assert!(error.contains("store.path is the file of"), "{error}");
+        let error = check_config(&with(&misplaced), &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("store.path"), "{error:#}");
+
+        let memory = start(&with("backend = \"memory\""), &[]).await.unwrap();
+        assert!(
+            memory
+                .tailnet
+                .plugins()
+                .store
+                .list_users()
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

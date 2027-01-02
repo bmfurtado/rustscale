@@ -48,6 +48,12 @@ when it has much to do.
   | No policy | 3.0 s | 0.14 s |
   | A policy naming every device | 3.3 s | 0.43 s |
 
+- **The tailnet is not read again for a change.** The snapshot the maps
+  are built from is made from the last one and the rows that changed
+  ([0007](0007-transactions.md), "The snapshot follows the changes").
+  That part was outside the figures above, which were taken on the
+  in-memory store: with SQLite it was 31 ms for each change at 1,000
+  devices, and is 0.65 ms.
 - **The cost still grows with the square of the tailnet.** Every stream
   still goes through its list of peers after each change. Most of what is
   left with a policy is the packet filter, which is copied and compared

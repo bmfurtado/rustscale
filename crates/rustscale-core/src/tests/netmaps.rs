@@ -76,7 +76,8 @@ async fn netmaps_of_a_generation_share_one_snapshot() {
         assert!(Arc::ptr_eq(&first, &net.snapshot().await.unwrap()));
 
         // A write that leaves the generation alone is not looked for.
-        store.create_user("bob").await.unwrap();
+        let watched = &net.plugins().store;
+        watched.create_user("bob").await.unwrap();
         assert!(Arc::ptr_eq(&first, &net.snapshot().await.unwrap()));
 
         let b = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());

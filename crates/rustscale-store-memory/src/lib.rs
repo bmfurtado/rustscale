@@ -6,6 +6,8 @@
 //! write, so the copy cannot go stale. A read on the store does not pass
 //! the gate: it is answered from the committed state at once.
 
+mod plugin;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,6 +22,8 @@ use rustscale_types::{
     OAuthClientId, PersonalToken, ProviderIdentity, Role, TailnetSettings, User, UserId,
     UserProfile,
 };
+
+pub use plugin::MemoryPlugin;
 
 #[derive(Debug, Default, Clone)]
 struct State {

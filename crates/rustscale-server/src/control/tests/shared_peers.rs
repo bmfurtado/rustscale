@@ -140,3 +140,37 @@ async fn deleted_nodes_are_forgotten() {
     let _map = server.whole_map(1).await;
     assert_eq!(server.state.written_peers.len(), 1);
 }
+
+/// Peers nobody holds are looked for once after each change, by the
+/// first map built, and not by every stream's map: one that a stream
+/// still held then goes after the next change.
+#[tokio::test]
+async fn unused_peers_are_looked_for_once_for_each_change() {
+    let server = three_devices().await;
+    let map = server.whole_map(1).await;
+    let other = server.whole_map(2).await;
+    assert_eq!(server.state.written_peers.len(), 3);
+    drop(map);
+    server
+        .state
+        .tailnet
+        .delete_node(Actor::Admin, NodeId(3))
+        .await
+        .unwrap();
+    // The other stream has not built its new map yet.
+    let _map = server.whole_map(1).await;
+    assert_eq!(server.state.written_peers.len(), 3);
+    drop(other);
+    let other = server.whole_map(2).await;
+    assert_eq!(server.state.written_peers.len(), 3);
+
+    // A change that leaves the peers of this map as they are.
+    let tailnet = &server.state.tailnet;
+    tailnet
+        .rename_node(Actor::Admin, NodeId(1), Some("box"))
+        .await
+        .unwrap();
+    drop(other);
+    let _map = server.whole_map(1).await;
+    assert_eq!(server.state.written_peers.len(), 1);
+}
