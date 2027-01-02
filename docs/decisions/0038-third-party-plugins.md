@@ -115,7 +115,9 @@ Headscale's where it can, for no gain to whoever runs a server.
 
 ### Proposed: a plugin's check takes the place of ours
 
-Not yet agreed; put to the maintainer on 2027-01-02.
+Not yet agreed by the maintainer (2027-01-02). The code does this for
+now, and changing it touches only how the server puts its plugins
+together.
 
 A build's plugin can add what tells when a DNS record can be seen. The
 server then asks that plugin alone, and starts even when our own check
