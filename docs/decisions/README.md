@@ -8,7 +8,8 @@ so at the top of both.
 
 The third line of a note is its status: `Status:` followed by
 `proposed`, `accepted`, `replaced` or `rejected`, and then whatever
-else there is to say. `cargo xtask conformance` fails on a note without
+else there is to say. The last column below starts with the same
+word. `cargo xtask conformance` fails on a note without
 such a line, on one this list leaves out, and on one it lists with
 another status.
 

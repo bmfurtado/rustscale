@@ -1057,7 +1057,7 @@ tests = [
 id = "policy.derp-map"
 area = "policy"
 source = "headscale"
-description = "Relays added and removed by the policy (`derpMap`), without Tailscale's refusal of its own relays' addresses"
+description = "Relays added and removed by the policy (`derpMap`); a relay on the address of one of Tailscale's own is not refused, which would take Tailscale's list of them (docs/decisions/0022)"
 status = "implemented"
 tests = [
     "rustscale-policy::relay_sections_are_accepted_and_refused_as_by_tailscale",

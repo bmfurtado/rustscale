@@ -301,7 +301,7 @@ fn decision_errors(notes: &BTreeMap<String, String>, index: &str) -> Vec<String>
             None => errors.push(format!(
                 "docs/decisions/{name}: not listed in docs/decisions/README.md"
             )),
-            Some(line) if !line.contains(status) => errors.push(format!(
+            Some(line) if row_status(line) != status => errors.push(format!(
                 "docs/decisions/{name}: status {status}, but README.md lists it otherwise"
             )),
             Some(_) => {}
@@ -318,6 +318,19 @@ fn decision_errors(notes: &BTreeMap<String, String>, index: &str) -> Vec<String>
         }
     }
     errors
+}
+
+/// The first word of the last cell of a row of the index, which is
+/// where the status goes.
+fn row_status(line: &str) -> &str {
+    let cell = line
+        .split('|')
+        .map(str::trim)
+        .rfind(|cell| !cell.is_empty())
+        .unwrap_or_default();
+    cell.split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or_default()
 }
 
 /// The first word of a note's status, if it is one a note may have.
@@ -433,6 +446,8 @@ mod tests {
             ("0004-d.md", note("accepted")),
             ("0005-e.md", note("settled")),
             ("0006-f.md", "# No status\n".to_owned()),
+            ("0007-g.md", note("replaced by 0008")),
+            ("0008-accepted-h.md", note("proposed")),
         ]
         .into_iter()
         .map(|(name, text)| (name.to_owned(), text))
@@ -440,15 +455,19 @@ mod tests {
         let index = "| [0001](0001-a.md) | A | accepted |\n\
                      | [0002](0002-b.md) | B | accepted |\n\
                      | [0003](0003-c.md) | C | accepted |\n\
+                     | [0007](0007-g.md) | G | accepted, replaced in part by 0008 |\n\
+                     | [0008](0008-accepted-h.md) | An accepted title | accepted |\n\
                      | [0009](0009-gone.md) | G | accepted |\n\
                      See [the guide](../testing.md).\n";
         let errors = decision_errors(&notes, index);
-        assert_eq!(errors.len(), 5, "{errors:?}");
+        assert_eq!(errors.len(), 7, "{errors:?}");
         assert!(errors[0].contains("0003-c.md: status proposed, but"));
         assert!(errors[1].contains("0004-d.md: not listed"));
         assert!(errors[2].contains("0005-e.md: no `Status:` line"));
         assert!(errors[3].contains("0006-f.md: no `Status:` line"));
-        assert!(errors[4].contains("lists 0009-gone.md"));
+        assert!(errors[4].contains("0007-g.md: status replaced, but"));
+        assert!(errors[5].contains("0008-accepted-h.md: status proposed, but"));
+        assert!(errors[6].contains("lists 0009-gone.md"));
     }
 
     #[test]
