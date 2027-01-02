@@ -30,17 +30,24 @@ impl Tailnet {
             let Some(mut node) = tx.get_node(node).await? else {
                 return Ok(None);
             };
+            let before = (node.key_expiry, node.paused_key_expiry);
             node.paused_key_expiry = match key_expiry {
                 Some(_) => None,
                 None => node.key_expiry.or(node.paused_key_expiry),
             };
             node.key_expiry = key_expiry;
+            if before == (node.key_expiry, node.paused_key_expiry) {
+                return Ok(Some((None, node)));
+            }
             tx.update_node(node.clone()).await?;
-            Ok(Some((tx, node)))
+            Ok(Some((Some(tx), node)))
         })
         .await?;
         let Some((tx, node)) = found else {
             return Ok(None);
+        };
+        let Some(tx) = tx else {
+            return Ok(Some(node));
         };
         self.save(tx, async move {
             audit!(by, "node.key-expiry.set", Target::Node(node.id), expiry = ?node.key_expiry, "node key expiry set");

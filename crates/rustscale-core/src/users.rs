@@ -65,10 +65,17 @@ impl Tailnet {
             if !by_owner && (role == Role::Owner || is_owner(user).await?) {
                 return Err(CoreError::NotAnOwner);
             }
+            let held = tx.get_user(user).await?.map(|user| user.role);
+            if held == Some(role) {
+                return Ok(None);
+            }
             tx.set_user_role(user, role).await?;
-            Ok(tx)
+            Ok(Some(tx))
         })
         .await?;
+        let Some(tx) = tx else {
+            return Ok(());
+        };
         let tailnet = self.clone();
         self.save(tx, async move {
             audit!(by, "user.role.set", Target::User(user), %role, "user role changed");

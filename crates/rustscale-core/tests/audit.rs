@@ -53,6 +53,8 @@ async fn a_change_is_logged_once_with_who_made_it() {
     let refused = net.create_user(Actor::User(member), "eve", profile).await;
     assert!(matches!(refused, Err(CoreError::NotAllowed)));
     assert!(!net.create_zone(Actor::Admin, "lab").await.unwrap());
+    let role = net.set_user_role(Actor::Admin, admin, Role::Admin);
+    role.await.unwrap();
 
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = (text.lines())
