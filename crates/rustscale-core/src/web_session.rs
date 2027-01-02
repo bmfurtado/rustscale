@@ -223,29 +223,33 @@ impl Tailnet {
     /// right to manage users.
     pub async fn close_web_session(&self, by: Actor, id: WebSessionId) -> CoreResult<bool> {
         let ctx = self.ctx();
-        within(&ctx, async {
+        let closing = within(&ctx, async {
             let tx = self.store().begin().await?;
             let sessions = tx.list_web_sessions().await?;
             let Some(session) = sessions.into_iter().find(|session| session.id == id) else {
-                return Ok(false);
+                return Ok(None);
             };
             if by != Actor::User(session.user) {
                 still_may(&*tx, by, Action::WriteUsers).await?;
             }
-            if !tx.delete_web_session(id).await? {
-                return Ok(false);
-            }
-            self.save_unseen(tx, async move {
-                audit!(
-                    by,
-                    "web-session.delete",
-                    Target::WebSession(id),
-                    user = session.user.0,
-                    "console session closed"
-                );
-                true
-            })
-            .await
+            Ok(tx
+                .delete_web_session(id)
+                .await?
+                .then_some((tx, session.user)))
+        })
+        .await?;
+        let Some((tx, user)) = closing else {
+            return Ok(false);
+        };
+        self.save_unseen(tx, async move {
+            audit!(
+                by,
+                "web-session.delete",
+                Target::WebSession(id),
+                user = user.0,
+                "console session closed"
+            );
+            true
         })
         .await
     }
