@@ -1151,14 +1151,13 @@ async fn decide_ssh_check(state: &AppState, id: &str, allow: bool) -> Result<Sta
     let decided = match RegistrationId::parse(id.trim()) {
         Some(id) => state
             .tailnet
-            .decide_ssh_check(&id, allow)
+            .decide_ssh_check(Actor::Admin, &id, allow)
             .await
             .map_err(core_error)?
             .then_some(id),
         None => None,
     };
-    if let Some(id) = decided {
-        tracing::info!(check = ?id, allow, "an administrator decided an SSH check");
+    if decided.is_some() {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError(

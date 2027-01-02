@@ -50,6 +50,9 @@ core itself took who asks only for keys, tokens and tags (#288). So:
   are decided by the key, the provider and the policy, not by a role.
   Ending a console session does take one: anyone ends their own,
   as signing out does, and ending another's is managing users.
+  An administrator deciding an SSH check for someone does take one,
+  needs the right to change the policy, whose rule it overrules, and
+  is recorded.
   Asking a device to update its client stores nothing, so it is
   checked when it is asked, and recorded for everyone whose request
   the device answered by starting.

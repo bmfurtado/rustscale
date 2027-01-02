@@ -225,7 +225,21 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
     let answer = tokio::spawn(async move { waiting.get(&asked).await });
     web.taken().await;
     assert!(!answer.is_finished());
-    assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
+    // Not for someone who may not change the policy that holds her
+    // back: alice herself is a member.
+    let by = Actor::User(pending.user.id);
+    let refused = tailnet.decide_ssh_check(by, &id, true).await;
+    assert!(
+        matches!(refused, Err(rustscale_core::CoreError::NotAllowed)),
+        "{refused:?}"
+    );
+    assert!(!answer.is_finished());
+    assert!(
+        tailnet
+            .decide_ssh_check(Actor::Admin, &id, true)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         answer.await.unwrap(),
         (
@@ -240,7 +254,12 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
     );
     // A sign-in lets one connection in: it cannot be decided or used
     // again.
-    assert!(!tailnet.decide_ssh_check(&id, true).await.unwrap());
+    assert!(
+        !tailnet
+            .decide_ssh_check(Actor::Admin, &id, true)
+            .await
+            .unwrap()
+    );
     assert!(tailnet.pending_ssh_check(&id).await.unwrap().is_none());
 
     // For the rule's period, her laptop is let in to that device
@@ -257,7 +276,12 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
     let (_, held) = web.get(ask).await;
     let (id, wait) = sign_in(&held);
     // Turned away by the administrator, the connection is refused.
-    assert!(tailnet.decide_ssh_check(&id, false).await.unwrap());
+    assert!(
+        tailnet
+            .decide_ssh_check(Actor::Admin, &id, false)
+            .await
+            .unwrap()
+    );
     let (status, action) = web.get(&wait).await;
     assert_eq!(status, 200);
     assert_eq!(
@@ -276,7 +300,12 @@ async fn a_check_rule_holds_a_connection_until_someone_vouches_for_it() {
         )
         .await
         .unwrap();
-    assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
+    assert!(
+        tailnet
+            .decide_ssh_check(Actor::Admin, &id, true)
+            .await
+            .unwrap()
+    );
     let (_, action) = web.get(&wait).await;
     assert_eq!(action["reject"], true, "{action}");
     assert_eq!(action["accept"], Value::Null);
@@ -403,7 +432,12 @@ async fn an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_
     // the administrator is not told they let someone in. It lets nothing
     // in and proves nothing: the device is told to hold on for a new
     // check.
-    assert!(!tailnet.decide_ssh_check(&id, true).await.unwrap());
+    assert!(
+        !tailnet
+            .decide_ssh_check(Actor::Admin, &id, true)
+            .await
+            .unwrap()
+    );
     let (_, action) = web.get(&wait).await;
     assert_eq!(action["accept"], Value::Null, "{action}");
     let (again, wait) = sign_in(&action);
@@ -424,14 +458,24 @@ async fn an_approval_counts_only_for_the_node_as_it_was_when_the_connection_was_
             .unwrap();
     });
     assert!(tailnet.pending_ssh_check(&again).await.unwrap().is_none());
-    assert!(!tailnet.decide_ssh_check(&again, true).await.unwrap());
+    assert!(
+        !tailnet
+            .decide_ssh_check(Actor::Admin, &again, true)
+            .await
+            .unwrap()
+    );
     assert_eq!(action["accept"], Value::Null, "{action}");
     assert!(action["holdAndDelegate"].is_string(), "{action}");
 
     // And for an approval that was given in time, when the node changes
     // before the device hears of it.
     let (third, wait) = sign_in(&action);
-    assert!(tailnet.decide_ssh_check(&third, true).await.unwrap());
+    assert!(
+        tailnet
+            .decide_ssh_check(Actor::Admin, &third, true)
+            .await
+            .unwrap()
+    );
     let later = SystemTime::now() + Duration::from_secs(7200);
     tailnet
         .set_node_expiry(Actor::Admin, NodeId(1), Some(later))
@@ -481,7 +525,12 @@ async fn one_source_cannot_use_up_the_checks_of_a_device_or_of_the_server() {
     assert_eq!(waiting.len(), 4);
     for (id, _) in &opened[..2] {
         assert!(tailnet.pending_ssh_check(id).await.unwrap().is_none());
-        assert!(!tailnet.decide_ssh_check(id, true).await.unwrap());
+        assert!(
+            !tailnet
+                .decide_ssh_check(Actor::Admin, id, true)
+                .await
+                .unwrap()
+        );
     }
     // The phone's connection to that device is held like any other.
     assert!(devices[0].get(&root_login(7, 2)).await.1["holdAndDelegate"].is_string());
@@ -568,7 +617,12 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
     let vouch = async |desk: &mut NoiseClient| {
         let (_, held) = desk.get(ask).await;
         let (id, wait) = sign_in(&held);
-        assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
+        assert!(
+            tailnet
+                .decide_ssh_check(Actor::Admin, &id, true)
+                .await
+                .unwrap()
+        );
         assert_eq!(desk.get(&wait).await.1["accept"], true);
     };
     vouch(&mut desk).await;
@@ -584,7 +638,12 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
     assert!(tower.get(to_tower).await.1["holdAndDelegate"].is_string());
     // Nor does an approval asked for while the rule named a period,
     // although the rule names none by the time it is given.
-    assert!(tailnet.decide_ssh_check(&under_period, true).await.unwrap());
+    assert!(
+        tailnet
+            .decide_ssh_check(Actor::Admin, &under_period, true)
+            .await
+            .unwrap()
+    );
     assert_eq!(tower.get(&wait).await.1["accept"], true);
     let to_cellar = "/machine/ssh/action/1/to/4?ssh_user=alice&local_user=alice";
     let (id, wait) = sign_in(&cellar.get(to_cellar).await.1);
@@ -592,7 +651,12 @@ async fn a_proof_for_an_ssh_check_runs_out_with_the_period_and_with_the_login() 
     // for the others too, and whoever vouches is shown that.
     let shown = tailnet.pending_ssh_check(&id).await.unwrap();
     assert_eq!(shown.unwrap().period, None);
-    assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
+    assert!(
+        tailnet
+            .decide_ssh_check(Actor::Admin, &id, true)
+            .await
+            .unwrap()
+    );
     assert_eq!(cellar.get(&wait).await.1["accept"], true);
     let to_attic = "/machine/ssh/action/1/to/5?ssh_user=alice&local_user=alice";
     assert_eq!(attic.get(to_attic).await.1["accept"], true);
@@ -697,7 +761,12 @@ async fn an_approval_is_not_reused_by_another_rule_for_longer_than_it_was_given_
         let (id, wait) = sign_in(&desk.get(ask).await.1);
         let shown = tailnet.pending_ssh_check(&id).await.unwrap().unwrap();
         assert_eq!(shown.period, covers);
-        assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
+        assert!(
+            tailnet
+                .decide_ssh_check(Actor::Admin, &id, true)
+                .await
+                .unwrap()
+        );
         assert_eq!(desk.get(&wait).await.1["accept"], true);
     };
     let held = async |desk: &mut NoiseClient, ask: &str| {
@@ -775,7 +844,12 @@ async fn a_proof_for_an_ssh_check_outlasts_a_restart() {
         tailnet.set_policy(Actor::Admin, policy).await.unwrap();
         let mut desk = server.connect(2).await;
         let (id, wait) = sign_in(&desk.get(ask).await.1);
-        assert!(tailnet.decide_ssh_check(&id, true).await.unwrap());
+        assert!(
+            tailnet
+                .decide_ssh_check(Actor::Admin, &id, true)
+                .await
+                .unwrap()
+        );
         assert_eq!(desk.get(&wait).await.1["accept"], true);
     }
 

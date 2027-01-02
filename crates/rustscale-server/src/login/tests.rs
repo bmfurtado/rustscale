@@ -1131,7 +1131,7 @@ async fn signing_in_again_lets_a_held_ssh_connection_in() {
     assert!(
         site.state
             .tailnet
-            .decide_ssh_check(&id, false)
+            .decide_ssh_check(Actor::Admin, &id, false)
             .await
             .unwrap()
     );

@@ -1418,6 +1418,7 @@ tests = [
     "rustscale-core::a_role_taken_away_meanwhile_no_longer_counts",
     "rustscale-core::a_console_session_is_ended_by_its_user_or_by_who_manages_users",
     "rustscale-core::only_an_owner_renames_or_removes_an_owner",
+    "rustscale-server::a_check_rule_holds_a_connection_until_someone_vouches_for_it",
     "rustscale-core::every_operation_that_stores_a_change_is_told_who_asks",
     "rustscale-core::a_change_is_logged_once_with_who_made_it",
     "rustscale-core::actors_and_targets_are_named_by_kind_and_id",
