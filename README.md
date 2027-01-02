@@ -19,7 +19,7 @@ posture checks
 ([#300](https://github.com/bmfurtado/rustscale/issues/300)).
 
 > **Status: pre-alpha, not ready for real use.** What works today, each
-> part checked with official clients:
+> part tested, with official clients wherever a client can observe it:
 >
 > - **Joining:** pre-auth keys, browser login through one or several
 >   OpenID Connect providers, device approval, key expiry, ephemeral and
