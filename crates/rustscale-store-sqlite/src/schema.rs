@@ -514,6 +514,7 @@ mod tests {
             tables(&conn),
             [
                 "api_tokens",
+                "audit_records",
                 "auth_keys",
                 "counters",
                 "nodes",
@@ -697,6 +698,7 @@ mod tests {
             tables(&conn),
             [
                 "api_tokens",
+                "audit_records",
                 "auth_keys",
                 "counters",
                 "nodes",
@@ -818,6 +820,7 @@ mod tests {
             tables(&conn),
             [
                 "api_tokens",
+                "audit_records",
                 "auth_keys",
                 "counters",
                 "nodes",
@@ -1041,6 +1044,7 @@ mod tests {
             tables(&conn),
             [
                 "api_tokens",
+                "audit_records",
                 "auth_keys",
                 "counters",
                 "nodes",
