@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use rustscale_core::CoreError;
-use rustscale_plugin_api::{PluginError, Store};
+use rustscale_core::{CoreError, Members, Tailnet};
+use rustscale_plugin_api::PluginError;
 use rustscale_types::{Node, Role, UnknownRole, UserId};
 use serde::{Deserialize, Serialize};
 
@@ -55,11 +55,9 @@ struct Everyone {
 }
 
 impl Everyone {
-    async fn load(store: &dyn Store) -> ApiResult<Self> {
-        Ok(Self {
-            users: store.list_users().await?,
-            nodes: store.list_nodes().await?,
-        })
+    async fn load(tailnet: &Tailnet) -> ApiResult<Self> {
+        let Members { users, nodes } = tailnet.members().await?;
+        Ok(Self { users, nodes })
     }
 
     fn view(&self, state: &AppState, user: &rustscale_types::User, now: SystemTime) -> User {
@@ -124,7 +122,7 @@ pub(super) async fn list(
         None | Some("" | "all") => None,
         Some(name) => Some(role(name)?),
     };
-    let everyone = Everyone::load(&*state.tailnet.plugins().store).await?;
+    let everyone = Everyone::load(&state.tailnet).await?;
     let now = SystemTime::now();
     let users = everyone
         .users
@@ -149,7 +147,7 @@ pub(super) async fn get(
 ) -> ApiResult<Json<User>> {
     allow(&caller, Action::ReadUsers)?;
     let id = user_id(&id)?;
-    let everyone = Everyone::load(&*state.tailnet.plugins().store).await?;
+    let everyone = Everyone::load(&state.tailnet).await?;
     let user = everyone.users.iter().find(|user| user.id == id);
     let user = user.ok_or_else(|| ApiError::not_found("user"))?;
     Ok(Json(everyone.view(&state, user, SystemTime::now())))

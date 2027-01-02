@@ -1,6 +1,6 @@
 # 0029: The store is three traits
 
-Status: proposed (2026-12-31). Replaces the part of
+Status: accepted (2027-01-02), as built. Replaces the part of
 [0007](0007-transactions.md) that made `Transaction` extend `Store`.
 
 ## The problem

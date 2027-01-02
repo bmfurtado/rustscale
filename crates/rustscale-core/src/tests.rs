@@ -31,6 +31,7 @@ mod operations;
 mod pings;
 mod policy;
 mod presence;
+mod reads;
 mod registration;
 mod relays;
 mod routes;

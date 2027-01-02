@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use ipnet::IpNet;
-use rustscale_core::CoreError;
+use rustscale_core::{CoreError, Members};
 use rustscale_plugin_api::PluginError;
 use rustscale_types::{Node, NodeId, User};
 use serde::{Deserialize, Serialize};
@@ -147,9 +147,7 @@ pub(super) async fn list(
 ) -> ApiResult<Json<Devices>> {
     check_tailnet(&state, &tailnet)?;
     allow(&caller, Action::ReadDevices)?;
-    let store = &state.tailnet.plugins().store;
-    let users = store.list_users().await?;
-    let nodes = store.list_nodes().await?;
+    let Members { users, nodes } = state.tailnet.members().await?;
     Ok(Json(Devices {
         devices: nodes
             .into_iter()
@@ -172,10 +170,10 @@ pub(super) async fn get(
     Query(fields): Query<Fields>,
 ) -> ApiResult<Json<Device>> {
     allow(&caller, Action::ReadDevices)?;
-    let store = &state.tailnet.plugins().store;
-    let node = store.get_node(device_id(&id)?).await?;
+    let id = device_id(&id)?;
+    let Members { users, nodes } = state.tailnet.members().await?;
+    let node = nodes.into_iter().find(|node| node.id == id);
     let node = node.ok_or_else(|| ApiError::not_found("device"))?;
-    let users = store.list_users().await?;
     Ok(Json(view(&state, &users, node, fields.all())))
 }
 
@@ -214,7 +212,7 @@ pub(super) async fn set_name(
 ) -> ApiResult<()> {
     allow(&caller, Action::WriteDevices)?;
     let id = device_id(&id)?;
-    let node = state.tailnet.plugins().store.get_node(id).await?;
+    let node = state.tailnet.node(id).await?;
     let node = node.ok_or_else(|| ApiError::not_found("device"))?;
     let base_domain = &state.tailnet.config().base_domain;
     let domain = rustscale_core::dns::zone_domain(node.zone.as_deref(), base_domain);
@@ -301,8 +299,7 @@ pub(super) async fn routes(
     Path(id): Path<String>,
 ) -> ApiResult<Json<DeviceRoutes>> {
     allow(&caller, Action::ReadRoutes)?;
-    let store = &state.tailnet.plugins().store;
-    let node = store.get_node(device_id(&id)?).await?;
+    let node = state.tailnet.node(device_id(&id)?).await?;
     let node = node.ok_or_else(|| ApiError::not_found("device"))?;
     Ok(Json(DeviceRoutes::of(&node)))
 }

@@ -23,9 +23,12 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
-use rustscale_core::{CoreResult, Tailnet};
-use rustscale_plugin_api::{NewOAuthClient, PluginError, PluginResult, Store};
-use rustscale_secrets::{Credential, matches, parts};
+use rustscale_core::{
+    API_TOKEN_PREFIX as TOKEN_PREFIX, CLIENT_SECRET_PREFIX, CREDENTIAL_ID_BYTES as ID_BYTES,
+    CoreResult, Tailnet, TokenHolder,
+};
+use rustscale_plugin_api::{NewOAuthClient, PluginError, PluginResult};
+use rustscale_secrets::Credential;
 use rustscale_types::{Actor, ApiToken, OAuthClient, OAuthClientId, PersonalToken, Role, UserId};
 use serde::{Deserialize, Serialize};
 
@@ -36,11 +39,6 @@ use crate::web::{NoSession, Session};
 /// How long an access token lasts. Tailscale's last as long, and there
 /// as here the time cannot be changed.
 pub const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
-
-const CLIENT_SECRET_PREFIX: &str = "tskey-client-";
-const TOKEN_PREFIX: &str = "tskey-api-";
-/// How long the public part of either is.
-const ID_BYTES: usize = 8;
 
 /// The scopes a client can hold, by Tailscale's names: each names a
 /// part of the API, with `:read` for reading it only. `devices:zones` is
@@ -293,18 +291,6 @@ pub async fn create_client(
     Ok((made.text, client))
 }
 
-/// The client `secret` is the secret of, if it is one.
-pub async fn client_for_secret(
-    store: &dyn Store,
-    secret: &str,
-) -> PluginResult<Option<OAuthClient>> {
-    let Some((client_id, secret)) = parts::<ID_BYTES>(secret, CLIENT_SECRET_PREFIX) else {
-        return Ok(None);
-    };
-    let client = store.oauth_client_by_client_id(client_id).await?;
-    Ok(client.filter(|client| matches(secret, &client.secret_hash)))
-}
-
 /// An access token for `client` that carries `scopes` and `tags`, good
 /// for [`TOKEN_LIFETIME`] from `now`. Returns the token, which is
 /// handed out once and never stored. Tokens that have expired are
@@ -377,57 +363,18 @@ pub async fn create_personal_token(
     Ok((made.text, token))
 }
 
-/// The person a personal access token speaks for at `now`, with the role
-/// they have now.
-async fn person_for_token(
-    store: &dyn Store,
-    now: SystemTime,
-    prefix: &str,
-    secret: &str,
-) -> PluginResult<Option<Caller>> {
-    let Some(stored) = store.personal_token_by_prefix(prefix).await? else {
-        return Ok(None);
-    };
-    if !matches(secret, &stored.secret_hash) || stored.expires_at <= now {
-        return Ok(None);
+impl From<TokenHolder> for Caller {
+    fn from(holder: TokenHolder) -> Self {
+        match holder {
+            TokenHolder::OAuthClient { id, scopes, tags } => {
+                Caller::OAuthClient { id, scopes, tags }
+            }
+            TokenHolder::User(user) => Caller::User {
+                id: user.id,
+                role: user.role,
+            },
+        }
     }
-    // A store deletes a user's tokens with the user; one asked in
-    // between finds no user here. The user's role may be one that could
-    // not be given a token now. It still says what the token may do.
-    let user = store.get_user(stored.user).await?;
-    Ok(user.map(|user| Caller::User {
-        id: user.id,
-        role: user.role,
-    }))
-}
-
-/// Who `token` speaks for at `now`: an OAuth client or, for a personal
-/// token, its user. Nobody if it is not a token, has expired, or its
-/// client or user is gone.
-pub async fn caller_for_token(
-    store: &dyn Store,
-    now: SystemTime,
-    token: &str,
-) -> PluginResult<Option<Caller>> {
-    let Some((prefix, secret)) = parts::<ID_BYTES>(token, TOKEN_PREFIX) else {
-        return Ok(None);
-    };
-    let Some(stored) = store.api_token_by_prefix(prefix).await? else {
-        return person_for_token(store, now, prefix, secret).await;
-    };
-    if !matches(secret, &stored.secret_hash) || stored.expires_at <= now {
-        return Ok(None);
-    }
-    // Deleting a client deletes its tokens; this covers a store that
-    // was asked for the token while the client was going.
-    if store.get_oauth_client(stored.client).await?.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(Caller::OAuthClient {
-        id: stored.client,
-        scopes: stored.scopes,
-        tags: stored.tags,
-    }))
 }
 
 /// The user name and password of an `Authorization: Basic` header.
@@ -480,9 +427,11 @@ impl FromRequestParts<AppState> for Caller {
             if !state.api_enabled {
                 return Err(nobody());
             }
-            let store = &state.tailnet.plugins().store;
-            let caller = caller_for_token(&**store, SystemTime::now(), &token).await?;
-            return caller.ok_or_else(nobody);
+            let holder = state
+                .tailnet
+                .token_holder(SystemTime::now(), &token)
+                .await?;
+            return holder.map(Caller::from).ok_or_else(nobody);
         }
         if !state.web {
             return Err(nobody());
@@ -504,6 +453,7 @@ mod tests {
 
     use rustscale_core::CoreError;
     use rustscale_plugin_api::StoreOps as _;
+    use rustscale_secrets::parts;
     use rustscale_store_memory::MemoryStore;
 
     use super::*;
@@ -702,7 +652,7 @@ mod tests {
         assert!(secret.starts_with(&format!("tskey-client-{}-", made.client_id)));
         // Neither the secret nor its hash's preimage is kept.
         assert_ne!(made.secret_hash, [0; 32]);
-        let found = async |text: &str| client_for_secret(&*store, text).await.unwrap();
+        let found = async |text: &str| net.oauth_client_for_secret(text).await.unwrap();
         assert_eq!(found(&secret).await, Some(made.clone()));
         assert_eq!(found(&other_secret).await, Some(other.clone()));
 
@@ -736,7 +686,10 @@ mod tests {
             .await
             .unwrap();
         assert!(token.starts_with("tskey-api-"));
-        let caller = async |at, text: &str| caller_for_token(&*store, at, text).await.unwrap();
+        let caller = async |at, text: &str| {
+            let holder = net.token_holder(at, text).await.unwrap();
+            holder.map(Caller::from)
+        };
         // It carries what it was issued with, not all its client holds.
         let expected = Caller::OAuthClient {
             id: made.id,

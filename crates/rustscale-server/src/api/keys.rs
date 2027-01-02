@@ -273,10 +273,10 @@ pub(super) async fn list(
         _ => None,
     };
     let now = SystemTime::now();
-    let store = &state.tailnet.plugins().store;
+    let listed = state.tailnet.credentials().await?;
     let mut keys = Vec::new();
     if caller.may(Action::ReadKeys) {
-        let mut auth_keys = store.list_auth_keys().await?;
+        let mut auth_keys = listed.auth_keys;
         if let Some(id) = only {
             auth_keys.retain(|key| key.user == Some(id) || key.created_by == Actor::User(id));
         }
@@ -284,7 +284,7 @@ pub(super) async fn list(
         keys.extend(auth_keys.into_iter().map(|key| view(key, None, now)));
     }
     if caller.may(Action::ReadTokens) {
-        let mut tokens = store.list_personal_tokens().await?;
+        let mut tokens = listed.personal_tokens;
         if let Some(id) = only {
             tokens.retain(|token| token.user == id);
         }
@@ -310,14 +310,13 @@ pub(super) async fn get(
     // Asked for first: a caller that may see neither kind learns nothing
     // about which ids exist.
     if caller.may(Action::ReadTokens)
-        && let store = &state.tailnet.plugins().store
-        && let Some(token) = store.personal_token_by_prefix(&id).await?
+        && let Some(token) = state.tailnet.personal_token(&id).await?
     {
         return Ok(Json(token_view(token, SystemTime::now())));
     }
     allow_keys(&caller, Action::ReadKeys)?;
     let id = key_id(&id)?;
-    let key = state.tailnet.plugins().store.get_auth_key(id).await?;
+    let key = state.tailnet.auth_key(id).await?;
     let key = key.ok_or_else(|| ApiError::not_found("key"))?;
     Ok(Json(view(key, None, SystemTime::now())))
 }

@@ -561,7 +561,7 @@ async fn login(
     Extension(CameFrom(source)): Extension<CameFrom>,
     Query(choice): Query<Choice>,
 ) -> Response {
-    let providers = &state.tailnet.plugins().interactive;
+    let providers = &state.tailnet.interactive();
     if providers.is_empty() {
         let body = "<p>This server has no identity provider to sign in with. An \
                     administrator can make a sign-in link, valid once and for ten minutes, by \
@@ -600,8 +600,7 @@ async fn link_page(State(state): State<AppState>, Path(token): Path<String>) -> 
     else {
         return link_gone();
     };
-    let store = &state.tailnet.plugins().store;
-    let name = match store.get_user(user).await {
+    let name = match state.tailnet.user(user).await {
         Ok(Some(user)) => match state.tailnet.login_name(&user).await {
             Ok(name) => name,
             Err(_) => return failed(),
@@ -704,7 +703,7 @@ async fn update_client(
     allow(&caller, Action::WriteDevices)?;
     let missing = || ApiError::not_found("device");
     let id = NodeId(id.parse().map_err(|_| missing())?);
-    let node = state.tailnet.plugins().store.get_node(id).await?;
+    let node = state.tailnet.node(id).await?;
     let node = node.ok_or_else(missing)?;
     let outcome = state.tailnet.update_client(id).await?;
     if let Some((status, why)) = update_refusal(&node, outcome.ok_or_else(missing)?) {

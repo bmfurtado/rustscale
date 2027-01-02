@@ -461,7 +461,7 @@ async fn start(
     let Some(device) = state.tailnet.pending_registration(&id) else {
         return expired();
     };
-    let providers = &state.tailnet.plugins().interactive;
+    let providers = state.tailnet.interactive();
     if providers.is_empty() {
         let body = format!(
             "<p>This device is waiting for an administrator to approve it:</p>{}\
@@ -526,8 +526,7 @@ async fn ssh_check(State(state): State<AppState>, Path(id): Path<String>) -> Res
     };
     let provider = state
         .tailnet
-        .plugins()
-        .interactive
+        .interactive()
         .iter()
         .find(|provider| provider.vouches_for(&check.user.provider));
     let Some(provider) = provider else {
@@ -663,7 +662,7 @@ async fn callback(
     headers: &HeaderMap,
     encoded: &[u8],
 ) -> Response {
-    let providers = &state.tailnet.plugins().interactive;
+    let providers = state.tailnet.interactive();
     let Some(provider) = providers.iter().find(|p| p.name() == name) else {
         return StatusCode::NOT_FOUND.into_response();
     };

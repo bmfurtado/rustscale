@@ -1,23 +1,50 @@
 # rustscale
 
-A memory-safe, self-hosted [Tailscale](https://tailscale.com) control server
-written in Rust. The goal is feature parity with
-[Headscale](https://github.com/juanfont/headscale), then the Tailscale
-features Headscale lacks: the Tailscale API v2 (so the official Kubernetes
-operator works), a web admin UI, VPN-provider exit nodes (Mullvad first) and
-device posture checks.
+A self-hosted backend for [Tailscale](https://tailscale.com) clients,
+written in Rust. Official, unmodified Tailscale clients use it as their
+control server, and where the behaviour of Tailscale's own service is
+known, rustscale does the same. The core is small and memory-safe (no
+`unsafe`), and what varies between deployments sits behind a plugin
+interface: logins, credentials for devices, the database, relays and
+DNS providers are plugins, and you can build rustscale with
+[plugins of your own](docs/plugins.md) for each of them. The policy
+engine sits behind the same kind of interface but cannot be replaced.
 
-> **Status: pre-alpha.** Official Tailscale clients can register with a
-> pre-auth key or by logging in through an OpenID Connect provider, see
-> each other and connect, the server keeps its state in SQLite across
-> restarts, a Tailscale policy file (`acls`, `grants`, `groups`, `hosts`,
-> `tagOwners`, `ssh`, `nodeAttrs`) decides who may reach what and who may log in over
-> Tailscale SSH, and nodes resolve each other by name (MagicDNS) and can
-> be given nameservers, split DNS and extra records. Nodes relay through
-> Tailscale's public DERP relays unless you configure your own or turn on
-> the relay and STUN server built into rustscale. Not ready for real use;
-> see [`conformance/manifest.toml`](conformance/manifest.toml) for what
-> works.
+It covers the Tailscale features that
+[Headscale](https://github.com/juanfont/headscale) covers, and beyond
+those the Tailscale API v2, an admin console and DNS zones. Planned are
+exit nodes from a VPN provider, Mullvad first
+([#299](https://github.com/bmfurtado/rustscale/issues/299)), and device
+posture checks
+([#300](https://github.com/bmfurtado/rustscale/issues/300)).
+
+> **Status: pre-alpha, not ready for real use.** What works today, each
+> part tested, with official clients wherever a client can observe it:
+>
+> - **Joining:** pre-auth keys, browser login through one or several
+>   OpenID Connect providers, device approval, key expiry, ephemeral and
+>   tagged devices, several users on one machine.
+> - **Policy:** a Tailscale policy file (`acls`, `grants`, `groups`,
+>   `hosts`, `tagOwners`, `autoApprovers`, `ssh`, `nodeAttrs`, `derpMap`,
+>   `tests`, `sshTests`) decides who reaches what, who logs in over
+>   Tailscale SSH, and which routes are approved. It is compared with
+>   what Tailscale's service answered for the same policies.
+> - **Network:** subnet routers, exit nodes, routers that stand in for
+>   each other, Taildrop, Taildrive and peer relays. Devices relay
+>   through Tailscale's public DERP relays, your own, or the relay and
+>   STUN server built into rustscale.
+> - **DNS:** MagicDNS, nameservers, split DNS, extra records, zones, and
+>   HTTPS certificates for devices (`tailscale cert`).
+> - **Administration:** the `rustscale` command, the Tailscale API v2 at
+>   `/api/v2` (Tailscale's Kubernetes operator and most of its Terraform
+>   provider work against it), the admin console at `/admin`, user
+>   roles, Prometheus metrics, and remote updates of clients.
+> - **Storage:** SQLite.
+>
+> [`conformance/manifest.toml`](conformance/manifest.toml) lists every
+> feature with the tests that prove it, and for each one that is not
+> finished, what is missing and the issue that tracks it. Open work is in
+> the [issues](https://github.com/bmfurtado/rustscale/issues).
 
 rustscale is not affiliated with Tailscale Inc. or the Headscale project.
 
@@ -153,12 +180,12 @@ them.
 | `crates/rustscale-web-ui` | The admin console's built files, embedded for the server to serve |
 | `web` | The admin console: a TypeScript and React app, built with Vite |
 | `crates/rustscale-harness` | Conformance harness: official clients, reference Headscale, a relay that is not rustscale's, a Dex identity provider, a BIND nameserver and Let's Encrypt's test certificate authority in Docker |
-| `conformance/manifest.toml` | Every feature we target, and the tests that prove it |
-| `xtask` | `cargo xtask conformance` checks the manifest; `cargo xtask import-captures` refreshes the policy test fixtures |
+| `conformance/manifest.toml` | Every feature we target, the tests that prove it, and what is still missing |
+| `xtask` | `cargo xtask conformance` checks the manifest and the list of decisions; `cargo xtask import-captures` refreshes the policy test fixtures |
 | `Dockerfile`, `packaging` | The container image, the systemd unit, the Debian package, and the checks that the image and the package work |
 | `docs/install.md` | How to install and run it |
 | `docs/plugins.md` | How to build rustscale with plugins of your own, and how to write one |
-| `docs/decisions` | Design decisions and their reasons |
+| `docs/decisions` | Design decisions and their reasons; its `README.md` lists them |
 | `AGENTS.md` | Rules for coding agents writing or reviewing changes |
 
 ## Development
