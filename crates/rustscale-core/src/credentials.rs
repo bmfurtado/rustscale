@@ -3,18 +3,20 @@
 //!
 //! Whoever makes a credential, such as the pre-auth provider or the API,
 //! makes its secret and hands the core only the lookup part and the
-//! hash; the core never sees a secret. The core decides whether the
+//! hash; the core never keeps a secret. The core decides whether the
 //! credential may exist, in the transaction that stores it, and logs who
-//! created and who removed it.
+//! created and who removed it. It also says whose a secret of the API
+//! is that someone presents, from the stored hash.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rustscale_plugin_api::{
     NewAuthKey, NewOAuthClient, PluginError, StateCtx, StoreOps, TagGiver, tags_not_permitted,
 };
+use rustscale_secrets::{matches, parts};
 use rustscale_types::{
-    Actor, ApiToken, AuthKey, AuthKeyId, OAuthClient, OAuthClientId, PersonalToken, Role,
+    Actor, ApiToken, AuthKey, AuthKeyId, OAuthClient, OAuthClientId, PersonalToken, Role, User,
 };
 
 use crate::nodes::check_tag_names;
@@ -25,6 +27,29 @@ use crate::{CoreError, CoreResult, Ctx, Tailnet, within};
 /// access token that expired, can still be seen. Creating another clears
 /// away those dead for longer, so they do not pile up.
 const DEAD_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// What the secret of an OAuth client starts with, before the client's
+/// id and the secret itself.
+pub const CLIENT_SECRET_PREFIX: &str = "tskey-client-";
+/// What an access token of the API starts with, a client's or a
+/// person's, before its public part and the secret itself.
+pub const API_TOKEN_PREFIX: &str = "tskey-api-";
+/// How long the public part of either is.
+pub const CREDENTIAL_ID_BYTES: usize = 8;
+
+/// Who an access token of the API speaks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenHolder {
+    /// An OAuth client, with the scopes and tags this token carries.
+    OAuthClient {
+        id: OAuthClientId,
+        scopes: BTreeSet<String>,
+        tags: BTreeSet<String>,
+    },
+    /// The person whose personal token it is, with the role they have
+    /// now.
+    User(User),
+}
 
 /// Fails unless `by` may do now what takes a role that `suffices`. The
 /// front end asked when the request came in; this asks in the
@@ -49,6 +74,68 @@ pub(crate) async fn still_may(
 }
 
 impl Tailnet {
+    /// The OAuth client `secret` is the secret of, if it is one.
+    pub async fn oauth_client_for_secret(&self, secret: &str) -> CoreResult<Option<OAuthClient>> {
+        let Some((client_id, secret)) = parts::<CREDENTIAL_ID_BYTES>(secret, CLIENT_SECRET_PREFIX)
+        else {
+            return Ok(None);
+        };
+        let client = self.store().oauth_client_by_client_id(client_id).await?;
+        Ok(client.filter(|client| matches(secret, &client.secret_hash)))
+    }
+
+    /// Who `token` speaks for at `now`: an OAuth client or, for a
+    /// personal token, its user. Nobody if it is not a token, has
+    /// expired, or its client or user is gone.
+    pub async fn token_holder(
+        &self,
+        now: SystemTime,
+        token: &str,
+    ) -> CoreResult<Option<TokenHolder>> {
+        let Some((prefix, secret)) = parts::<CREDENTIAL_ID_BYTES>(token, API_TOKEN_PREFIX) else {
+            return Ok(None);
+        };
+        let store = self.store();
+        let Some(stored) = store.api_token_by_prefix(prefix).await? else {
+            return self.person_for_token(now, prefix, secret).await;
+        };
+        if !matches(secret, &stored.secret_hash) || stored.expires_at <= now {
+            return Ok(None);
+        }
+        // Deleting a client deletes its tokens; this covers a store that
+        // was asked for the token while the client was going.
+        if store.get_oauth_client(stored.client).await?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(TokenHolder::OAuthClient {
+            id: stored.client,
+            scopes: stored.scopes,
+            tags: stored.tags,
+        }))
+    }
+
+    /// The person a personal access token speaks for at `now`.
+    async fn person_for_token(
+        &self,
+        now: SystemTime,
+        prefix: &str,
+        secret: &str,
+    ) -> CoreResult<Option<TokenHolder>> {
+        let store = self.store();
+        let Some(stored) = store.personal_token_by_prefix(prefix).await? else {
+            return Ok(None);
+        };
+        if !matches(secret, &stored.secret_hash) || stored.expires_at <= now {
+            return Ok(None);
+        }
+        // A store deletes a user's tokens with the user; one asked in
+        // between finds no user here. The user's role may be one that
+        // could not be given a token now. It still says what the token
+        // may do.
+        let user = store.get_user(stored.user).await?;
+        Ok(user.map(TokenHolder::User))
+    }
+
     /// Create a pre-auth key on behalf of `by`, who may differ from its
     /// creator: an administrator at the socket makes keys in a user's
     /// name.

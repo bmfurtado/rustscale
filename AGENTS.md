@@ -37,6 +37,9 @@ it in a browser.
 - Before claiming a feature works, add or update its entry in
   `conformance/manifest.toml` with the tests that prove it, and run
   `cargo xtask conformance`.
+  An entry is `implemented` only when nothing is known to be
+  missing; otherwise it is `partial` and its `missing` says what is not
+  there and names the issue (`docs/testing.md`).
 - Check behaviour visible to Tailscale clients against official clients
   through `crates/rustscale-harness`, not only against our own unit tests.
   Where Headscale implements the feature, compare against it.
@@ -44,7 +47,8 @@ it in a browser.
   tests are ignored by default only because they need Docker; CI runs them.
 - Design decisions with real trade-offs go in `docs/decisions/` as a short
   proposed note, and are discussed with the maintainer before code depends
-  on them.
+  on them. List the note in `docs/decisions/README.md`, and mark it
+  accepted, with the date, once the maintainer has agreed.
 - Never copy code from projects with incompatible licenses (see
   `docs/decisions/0001-language-and-license.md`). Porting from Headscale
   (BSD-3-Clause) is fine with attribution in the file header.

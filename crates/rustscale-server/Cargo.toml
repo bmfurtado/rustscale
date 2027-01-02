@@ -76,6 +76,7 @@ futures-util = { workspace = true, features = ["async-await-macro"] }
 jsonschema = { version = "0.68", default-features = false }
 serde_norway = "0.9"
 rustscale-derp-server = { workspace = true, features = ["test-client"] }
+rustscale-core = { workspace = true, features = ["testing"] }
 rustscale-harness.workspace = true
 rustscale-plugin-api = { workspace = true, features = ["testing"] }
 rustscale-noise = { workspace = true, features = ["test-client"] }

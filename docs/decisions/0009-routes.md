@@ -1,7 +1,11 @@
 # 0009: Subnet routes and exit nodes
 
-Status: proposed. It follows Headscale wherever Headscale has an answer;
-the places where it does not are listed under trade-offs.
+Status: accepted (2027-01-02), as built. It follows Headscale wherever
+Headscale has an answer; the places where it does not are listed under
+trade-offs. The maintainer decided on 2026-12-30 that subnet routes
+inside 100.64.0.0/10 stay allowed. [0021](0021-router-probes.md) adds
+probing of routers, and the engine's answers about routes are now part
+of one answer ([0030](0030-one-policy-answer.md)).
 
 ## Decision
 

@@ -19,6 +19,7 @@ mod nodes;
 mod pending;
 mod ping;
 mod policy;
+mod reads;
 mod registration;
 mod relays;
 mod routes;
@@ -49,6 +50,7 @@ pub use c2n::{
 pub use certificates::{ACME_CHALLENGE_PREFIX, CertificateSettings, ChallengeError};
 pub use client_versions::NewestClients;
 pub use connections::{Connection, Presence};
+pub use credentials::{API_TOKEN_PREFIX, CLIENT_SECRET_PREFIX, CREDENTIAL_ID_BYTES, TokenHolder};
 pub use dns::{DOMAIN_RULES, DnsConfig, DnsRecord, DnsSettings, is_domain};
 use ephemeral::Inactive;
 pub use ipalloc::IpAllocation;
@@ -57,6 +59,7 @@ pub use nodes::{is_tag, key_expired};
 use pending::Pending;
 pub use pending::PendingRegistration;
 pub use ping::Ping;
+pub use reads::{Credentials, Members};
 pub use registration::{Approval, RegisterInput, RegisterOutcome};
 pub use rustscale_types::{DnsChoices, Resolver, ResolverAddr};
 use snapshot::Snapshot;
@@ -397,6 +400,16 @@ impl Tailnet {
         Ok(())
     }
 
+    /// Where users log in; see [`Plugins::interactive`].
+    pub fn interactive(&self) -> &[Arc<dyn InteractiveAuth>] {
+        &self.plugins.interactive
+    }
+
+    /// The plugins, the store among them, for a test to look at what is
+    /// stored or to put there what no operation would. Nothing else
+    /// reads the store past the core: a change made here moves no
+    /// generation and is told to no client.
+    #[cfg(any(test, feature = "testing"))]
     pub fn plugins(&self) -> &Plugins {
         &self.plugins
     }

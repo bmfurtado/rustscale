@@ -1,6 +1,10 @@
 # 0006: MagicDNS names
 
-Status: proposed (2026-12-25).
+Status: accepted (2027-01-02), as built. The maintainer decided the
+sections on names an administrator gives and on NextDNS on 2026-12-30.
+[0026](0026-dns-settings.md) says which settings can change while the
+server runs, and [0039](0039-dns-zones.md) makes names unique within a
+zone.
 
 ## Decision
 

@@ -383,9 +383,8 @@ async fn token(
         Some((_, secret)) => Some(secret),
         None => request.client_secret,
     };
-    let store = &state.tailnet.plugins().store;
     let client = match &secret {
-        Some(secret) => auth::client_for_secret(&**store, secret).await?,
+        Some(secret) => state.tailnet.oauth_client_for_secret(secret).await?,
         None => None,
     };
     let Some(client) = client else {
