@@ -16,7 +16,7 @@ another status.
 | Note | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-language-and-license.md) | Rust, BSD-3-Clause, monorepo | accepted |
-| [0002](0002-plugin-traits.md) | Plugin seams are traits in one API crate | accepted, the traits have changed since: 0029, 0030, 0033, 0038 |
+| [0002](0002-plugin-traits.md) | Plugin seams are traits in one API crate | accepted, the traits have changed since: 0029, 0030, 0033, 0038, 0045 |
 | [0003](0003-sqlite-store.md) | SQLite storage through rusqlite, one crate per database | accepted |
 | [0004](0004-policy-engine.md) | Tailscale policy files, checked against Tailscale's own output | accepted, how the core asks the engine: 0030 |
 | [0005](0005-oidc-login.md) | Browser login through OpenID Connect | accepted, the login trait: 0033 |
@@ -51,6 +51,7 @@ another status.
 | [0038](0038-third-party-plugins.md) | Plugins from others are compiled in | accepted |
 | [0039](0039-dns-zones.md) | DNS zones | accepted |
 | [0044](0044-policy-specification.md) | A formal specification of the policy engine, in Lean | accepted |
+| [0045](0045-plugin-services.md) | A plugin can add a service that starts and stops with the server | accepted |
 
 ## Numbers without a note
 

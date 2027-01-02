@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// A server of `config` that has started as the program starts it, with
+/// what runs beside it: the URLs of `derp.urls` are read at that start.
+async fn started(config: Config) -> Server {
+    let key = Arc::new(ControlKey::generate().unwrap());
+    let state = AppState::build(&config, key, &[]).await.unwrap();
+    state.start_services().await.unwrap();
+    serve(state).await
+}
+
 #[tokio::test]
 async fn relays_set_in_the_policy_reach_open_map_streams() {
     let server = server_with(
@@ -177,11 +186,7 @@ async fn fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams() {
     .unwrap();
     // Shorter than a config file may say, to keep the test quick.
     config.derp.refresh_interval = Duration::from_millis(50);
-    // As the program does: the URLs are read when the server starts.
-    let key = Arc::new(ControlKey::generate().unwrap());
-    let state = AppState::build(&config, key, &[]).await.unwrap();
-    state.start_services().await.unwrap();
-    let server = serve(state).await;
+    let server = started(config).await;
     let key = server.auth_key("alice", Default::default()).await;
     let mut client = server.connect(1).await;
     client.register(1, "node-a", Some(&key)).await;
@@ -234,7 +239,13 @@ async fn the_server_starts_when_a_derp_map_cannot_be_fetched() {
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/derpmap/default", closed.local_addr().unwrap());
     drop(closed);
-    let server = server_with(&format!("[derp]\nurls = [\"{url}\"]")).await;
+    let config = Config::from_toml(&format!(
+        "server_url = \"http://localhost\"\n[store]\nbackend = \"memory\"\n\
+         [derp]\nurls = [\"{url}\"]"
+    ))
+    .unwrap();
+    // Reading the URL is part of the start, which must not fail for it.
+    let server = started(config).await;
     let key = server.auth_key("alice", Default::default()).await;
     let mut client = server.connect(1).await;
     client.register(1, "node-a", Some(&key)).await;
