@@ -5,9 +5,10 @@ written in Rust. Official, unmodified Tailscale clients use it as their
 control server, and where the behaviour of Tailscale's own service is
 known, rustscale does the same. The core is small and memory-safe (no
 `unsafe`), and what varies between deployments sits behind a plugin
-interface: logins, credentials for devices, the database, the policy
-engine, relays and DNS providers are plugins, and you can build rustscale
-with [plugins of your own](docs/plugins.md).
+interface: logins, credentials for devices, the database, relays and
+DNS providers are plugins, and you can build rustscale with
+[plugins of your own](docs/plugins.md) for each of them. The policy
+engine sits behind the same kind of interface but cannot be replaced.
 
 It covers the Tailscale features that
 [Headscale](https://github.com/juanfont/headscale) covers, and beyond
