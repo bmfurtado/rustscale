@@ -72,6 +72,14 @@ macro_rules! store_tests {
     };
 }
 
+/// What a read on the store answers while a transaction is open. A store
+/// whose reads wait for the transaction fails here and does not hang.
+async fn beside<T>(read: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("a read on the store waited for the open transaction")
+}
+
 /// A node for `user` whose keys are all `byte`.
 pub fn new_node(user: UserId, byte: u8) -> NewNode {
     NewNode {
@@ -1775,7 +1783,7 @@ pub async fn transaction_commits_everything_together(store: Arc<dyn Store>) {
 
     // Someone reading the store meanwhile sees none of it.
     assert_eq!(
-        store.list_users().await.unwrap(),
+        beside(store.list_users()).await.unwrap(),
         vec![alice.clone()],
         "uncommitted changes leaked"
     );
@@ -1834,24 +1842,38 @@ pub async fn reads_do_not_wait_for_a_transaction(store: Arc<dyn Store>) {
     tx.bump_generation().await.unwrap();
 
     // The transaction is held open the whole time: a read that waited
-    // for it would never return, and the test would hang.
-    assert_eq!(store.list_users().await.unwrap(), vec![alice.clone()]);
-    assert_eq!(store.get_user(bob.id).await.unwrap(), None);
-    assert_eq!(store.list_nodes().await.unwrap(), vec![node.clone()]);
-    assert_eq!(store.get_node(node.id).await.unwrap(), Some(node.clone()));
+    // for it would never return.
     assert_eq!(
-        store.node_by_node_key(&node.node_key).await.unwrap(),
+        beside(store.list_users()).await.unwrap(),
+        vec![alice.clone()]
+    );
+    assert_eq!(beside(store.get_user(bob.id)).await.unwrap(), None);
+    assert_eq!(
+        beside(store.list_nodes()).await.unwrap(),
+        vec![node.clone()]
+    );
+    assert_eq!(
+        beside(store.get_node(node.id)).await.unwrap(),
         Some(node.clone())
     );
     assert_eq!(
-        store.auth_key_by_prefix("k1").await.unwrap(),
+        beside(store.node_by_node_key(&node.node_key))
+            .await
+            .unwrap(),
+        Some(node.clone())
+    );
+    assert_eq!(
+        beside(store.auth_key_by_prefix("k1")).await.unwrap(),
         Some(key.clone())
     );
-    assert_eq!(store.policy().await.unwrap().as_deref(), Some("before"));
-    assert_eq!(store.policy_version().await.unwrap(), 1);
-    assert_eq!(store.generation().await.unwrap(), generation);
     assert_eq!(
-        store.tailnet_settings().await.unwrap(),
+        beside(store.policy()).await.unwrap().as_deref(),
+        Some("before")
+    );
+    assert_eq!(beside(store.policy_version()).await.unwrap(), 1);
+    assert_eq!(beside(store.generation()).await.unwrap(), generation);
+    assert_eq!(
+        beside(store.tailnet_settings()).await.unwrap(),
         TailnetSettings::default()
     );
 
