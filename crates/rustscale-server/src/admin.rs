@@ -17,10 +17,9 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use rustscale_auth_preauth::KeyOptions;
 use rustscale_core::{Approval, ClientUpdate, CoreError, Members};
 use rustscale_plugin_api::{PluginError, RegistrationId};
-use rustscale_types::{Actor, AuthKeyId, IpNet, NodeId, Role};
+use rustscale_types::{Actor, IpNet, NodeId, Role};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -242,65 +241,6 @@ pub struct Backfill {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CreatePreAuthKey {
-    /// The local user the key's nodes belong to. A key with tags may
-    /// name none: its nodes then belong to their tags alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    #[serde(default)]
-    pub reusable: bool,
-    #[serde(default)]
-    pub ephemeral: bool,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// Seconds until the key expires; `None` means it never does.
-    pub expires_in_secs: Option<u64>,
-    /// Login name of the user the key is made on behalf of: it may only
-    /// carry tags that user may apply, now and whenever it is used.
-    /// `None` makes it the administrator's own key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<String>,
-    /// A device that joins with the key does not wait for approval.
-    #[serde(default)]
-    pub preapproved: bool,
-    /// The DNS zone a device that joins with the key is placed in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreAuthKey {
-    pub id: u64,
-    /// The full key. Only present in the response to its creation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    pub prefix: String,
-    /// The user the key's nodes belong to. `None` for a key whose
-    /// nodes belong to their tags alone.
-    pub user: Option<String>,
-    /// Login name of the user the key was made on behalf of, or
-    /// `oauth-client:<client id>` for a key an OAuth client of the API
-    /// created; absent when the administrator made it as their own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<String>,
-    pub reusable: bool,
-    pub ephemeral: bool,
-    pub used: bool,
-    /// Someone revoked it, in the console or through the API.
-    #[serde(default)]
-    pub revoked: bool,
-    pub tags: Vec<String>,
-    pub created_at: String,
-    pub expires_at: Option<String>,
-    /// A device that joins with the key does not wait for approval.
-    #[serde(default)]
-    pub preapproved: bool,
-    /// The DNS zone a device that joins with the key is placed in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateOAuthClient {
     /// What the client may ask of the API, by Tailscale's scope names.
     pub scopes: Vec<String>,
@@ -461,9 +401,6 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/v1/preauthkeys", get(list_keys).post(create_key))
-        .route("/v1/preauthkeys/{id}", delete(delete_key))
-        .route("/v1/preauthkeys/{id}/expire", post(expire_key))
         .route(
             "/v1/oauth-clients",
             get(list_oauth_clients).post(create_oauth_client),
@@ -648,42 +585,6 @@ fn names_among(
     }
 }
 
-fn key_view(
-    key: rustscale_types::AuthKey,
-    name_of: impl Fn(Option<rustscale_types::UserId>) -> Option<String>,
-    clients: &[rustscale_types::OAuthClient],
-    text: Option<String>,
-) -> PreAuthKey {
-    PreAuthKey {
-        id: key.id.0,
-        key: text,
-        prefix: key.prefix,
-        user: name_of(key.user),
-        created_by: match key.created_by {
-            Actor::Admin => None,
-            Actor::User(creator) => name_of(Some(creator)),
-            Actor::OAuthClient(creator) => Some(
-                clients
-                    .iter()
-                    .find(|client| client.id == creator)
-                    .map_or_else(
-                        || format!("oauth-client:#{}", creator.0),
-                        |client| format!("oauth-client:{}", client.client_id),
-                    ),
-            ),
-        },
-        reusable: key.reusable,
-        ephemeral: key.ephemeral,
-        used: key.used_at.is_some(),
-        revoked: key.revoked_at.is_some(),
-        tags: key.tags.into_iter().collect(),
-        created_at: format_time(key.created_at),
-        expires_at: key.expires_at.map(format_time),
-        preapproved: key.preapproved,
-        zone: key.zone,
-    }
-}
-
 /// The user an administrator names with `--user`. Only users created
 /// here count: a name that came from an identity provider was chosen by
 /// its user, and must not decide who is handed a key or a node.
@@ -696,107 +597,6 @@ async fn local_user(state: &AppState, name: &str) -> Result<rustscale_types::Use
             format!("no local user named {name:?}; create one with `users create`"),
         )
     })
-}
-
-async fn create_key(
-    State(state): State<AppState>,
-    Json(req): Json<CreatePreAuthKey>,
-) -> ApiResult<PreAuthKey> {
-    let user = match &req.user {
-        Some(name) => Some(local_user(&state, name).await?.id),
-        None => None,
-    };
-    if user.is_none() && req.tags.is_empty() {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "a key without tags needs a user: name one with --user".into(),
-        ));
-    }
-    let now = SystemTime::now();
-    let expires_at = match req.expires_in_secs {
-        Some(secs) => Some(now.checked_add(Duration::from_secs(secs)).ok_or_else(|| {
-            ApiError(
-                StatusCode::BAD_REQUEST,
-                "expiration too far in the future".into(),
-            )
-        })?),
-        None => None,
-    };
-    let created_by = match &req.created_by {
-        Some(login) => Actor::User(user_by_login(&state, login).await?.id),
-        None => Actor::Admin,
-    };
-    let opts = KeyOptions {
-        reusable: req.reusable,
-        ephemeral: req.ephemeral,
-        tags: req.tags.into_iter().collect(),
-        expires_at,
-        preapproved: req.preapproved,
-        zone: req.zone,
-    };
-    let (text, key) = rustscale_auth_preauth::make_key(user, created_by, opts, String::new(), now)?;
-    let key = state.tailnet.create_auth_key(Actor::Admin, None, key).await;
-    let key = key.map_err(|e| match e {
-        CoreError::Plugin(PluginError::Invalid(reason)) => {
-            ApiError(StatusCode::BAD_REQUEST, reason)
-        }
-        e => core_error(e),
-    })?;
-    let listed = state.tailnet.credentials().await?;
-    let name_of = names_among(listed.users);
-    let clients = &listed.oauth_clients;
-    Ok(Json(key_view(key, name_of, clients, Some(text))))
-}
-
-async fn list_keys(State(state): State<AppState>) -> ApiResult<Vec<PreAuthKey>> {
-    let listed = state.tailnet.credentials().await?;
-    let name_of = names_among(listed.users);
-    let clients = &listed.oauth_clients;
-    Ok(Json(
-        (listed.auth_keys.into_iter())
-            .map(|k| key_view(k, &name_of, clients, None))
-            .collect(),
-    ))
-}
-
-fn no_such_key(id: u64) -> ApiError {
-    ApiError(
-        StatusCode::NOT_FOUND,
-        format!("no pre-auth key with id {id}"),
-    )
-}
-
-/// Stop a key from registering nodes, from now on. The key stays listed,
-/// and the nodes it registered stay.
-async fn expire_key(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<u64>,
-) -> Result<StatusCode, ApiError> {
-    match state
-        .tailnet
-        .expire_auth_key(Actor::Admin, AuthKeyId(id))
-        .await
-    {
-        Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err(no_such_key(id)),
-        Err(e) => Err(core_error(e)),
-    }
-}
-
-/// Remove a key. The nodes it registered stay.
-async fn delete_key(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<u64>,
-) -> Result<StatusCode, ApiError> {
-    match state
-        .tailnet
-        .delete_auth_key(Actor::Admin, AuthKeyId(id))
-        .await
-    {
-        Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err(no_such_key(id)),
-        Err(e) => Err(core_error(e)),
-    }
 }
 
 fn oauth_client_view(client: rustscale_types::OAuthClient, secret: Option<String>) -> OAuthClient {

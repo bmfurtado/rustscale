@@ -757,8 +757,8 @@ mod tests {
 
         for (method, path, body) in [
             ("DELETE", "/v1/nodes/1", None),
-            ("POST", "/v1/preauthkeys/1/expire", None),
-            ("DELETE", "/v1/preauthkeys/1", None),
+            ("POST", "/api/rustscale/v1/keys/1/expire", None),
+            ("DELETE", "/api/rustscale/v1/keys/1", None),
             (
                 "POST",
                 "/api/rustscale/v1/users",
@@ -790,6 +790,37 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// What a key gives the devices that join with it.
+    fn gives(key: &Value) -> &Value {
+        &key["capabilities"]["devices"]["create"]
+    }
+
+    /// rustscale's own keys at the socket.
+    const KEYS: &str = "/api/rustscale/v1/keys";
+
+    /// The request for a key as `rustscale preauthkeys create` sends it,
+    /// from the options as the command has them.
+    fn key_for(options: Value) -> Value {
+        let mut request = serde_json::Map::new();
+        let mut create = serde_json::Map::new();
+        for (name, value) in options.as_object().unwrap().clone() {
+            match name.as_str() {
+                "created_by" => request.insert("createdBy".into(), value),
+                "expires_in_secs" => request.insert("expirySeconds".into(), value),
+                "preapproved" => create.insert("preauthorized".into(), value),
+                "reusable" | "ephemeral" | "tags" | "zone" => create.insert(name, value),
+                _ => request.insert(name, value),
+            };
+        }
+        if !create.is_empty() {
+            request.insert(
+                "capabilities".into(),
+                json!({"devices": {"create": create}}),
+            );
+        }
+        request.into()
     }
 
     /// Give the user known by `login` a role, as `rustscale users
@@ -1054,8 +1085,8 @@ mod tests {
         let (status, _) = call(
             &router(state().await),
             "POST",
-            "/v1/preauthkeys",
-            Some(json!({"user": "eve"})),
+            "/v1/nodes/register",
+            Some(json!({"user": "eve", "key": "x"})),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1414,14 +1445,8 @@ mod tests {
 
         // A user goes with their keys and their device.
         let key = json!({"user": "alicia", "reusable": true});
-        let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
-        call(
-            &app,
-            "POST",
-            "/v1/preauthkeys",
-            Some(json!({"user": "bob"})),
-        )
-        .await;
+        let (_, key) = call(&app, "POST", KEYS, Some(key_for(key))).await;
+        call(&app, "POST", KEYS, Some(key_for(json!({"user": "bob"})))).await;
         let input = rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
@@ -1432,7 +1457,7 @@ mod tests {
             followup: None,
         };
         state.tailnet.register(input).await.unwrap();
-        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        let (_, keys) = call(&app, "GET", KEYS, None).await;
         assert_eq!(keys.as_array().unwrap().len(), 2);
 
         let (status, _) = call(&app, "POST", "/api/v2/users/1/delete", None).await;
@@ -1442,7 +1467,7 @@ mod tests {
         let (status, _) = call(&app, "POST", "/api/v2/users/1/delete", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // Only bob's key is left, and the name is free again.
-        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        let (_, keys) = call(&app, "GET", KEYS, None).await;
         assert_eq!(keys.as_array().unwrap().len(), 1);
         assert_eq!(keys[0]["user"], "bob@local");
         let (status, user) = call(
@@ -1466,17 +1491,20 @@ mod tests {
         let state = state().await;
         let app = admin_router(state.clone());
 
-        let (status, body) = call(&app, "POST", "/v1/preauthkeys", Some(json!({}))).await;
+        let (status, body) = call(&app, "POST", KEYS, Some(key_for(json!({})))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body["error"].as_str().unwrap().contains("--user"), "{body}");
-        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert!(
+            body["message"].as_str().unwrap().contains("--user"),
+            "{body}"
+        );
+        let (_, keys) = call(&app, "GET", KEYS, None).await;
         assert_eq!(keys, json!([]));
 
         let req = json!({"tags": ["tag:ci"], "reusable": true});
-        let (status, key) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+        let (status, key) = call(&app, "POST", KEYS, Some(key_for(req))).await;
         assert_eq!(status, StatusCode::OK, "{key}");
         assert_eq!(key["user"], Value::Null);
-        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        let (_, keys) = call(&app, "GET", KEYS, None).await;
         assert_eq!(keys[0]["user"], Value::Null);
         let stored = state.tailnet.plugins().store.list_auth_keys().await;
         assert_eq!(stored.unwrap()[0].user, None);
@@ -1639,31 +1667,26 @@ mod tests {
 
         let req =
             json!({"user": "alice", "reusable": true, "tags": ["tag:ci"], "expires_in_secs": 3600});
-        let (status, key) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+        let (status, key) = call(&app, "POST", KEYS, Some(key_for(req))).await;
         assert_eq!(status, StatusCode::OK);
         let text = key["key"].as_str().unwrap();
         assert!(text.starts_with("rskey-auth-"), "{text}");
         assert_eq!(key["user"], "alice@local");
-        assert_eq!(key["tags"], json!(["tag:ci"]));
-        assert!(key["expires_at"].is_string());
+        assert_eq!(gives(&key)["tags"], json!(["tag:ci"]));
+        assert_eq!(key["expirySeconds"], 3600);
+        assert!(key["expires"].is_string());
 
         // Listing never reveals the secret again.
-        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        let (_, keys) = call(&app, "GET", KEYS, None).await;
         assert_eq!(keys.as_array().unwrap().len(), 1);
         assert!(keys[0].get("key").is_none());
         assert_eq!(keys[0]["prefix"], key["prefix"]);
         assert!(!keys.to_string().contains(text.rsplit('-').next().unwrap()));
 
-        let (status, _) = call(
-            &app,
-            "POST",
-            "/v1/preauthkeys",
-            Some(json!({"user": "nobody"})),
-        )
-        .await;
+        let (status, _) = call(&app, "POST", KEYS, Some(key_for(json!({"user": "nobody"})))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let bad_tag = json!({"user": "alice", "tags": ["server"]});
-        let (status, _) = call(&app, "POST", "/v1/preauthkeys", Some(bad_tag)).await;
+        let (status, _) = call(&app, "POST", KEYS, Some(key_for(bad_tag))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
@@ -1680,9 +1703,9 @@ mod tests {
         .await;
         let create = || async {
             let req = json!({"user": "alice", "reusable": true, "expires_in_secs": 3600});
-            let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+            let (_, key) = call(&app, "POST", KEYS, Some(key_for(req))).await;
             (
-                key["id"].as_u64().unwrap(),
+                key["id"].as_str().unwrap().parse::<u64>().unwrap(),
                 key["key"].as_str().unwrap().to_owned(),
             )
         };
@@ -1712,7 +1735,7 @@ mod tests {
             );
         }
         let listed = || async {
-            let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+            let (_, keys) = call(&app, "GET", KEYS, None).await;
             keys.as_array().unwrap().clone()
         };
         let before = listed().await;
@@ -1720,11 +1743,11 @@ mod tests {
         let (status, _) = call(
             &app,
             "POST",
-            &format!("/v1/preauthkeys/{expired}/expire"),
+            &format!("/api/rustscale/v1/keys/{expired}/expire"),
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(
             register(3, &expired_text).await.unwrap(),
             denied("auth key expired")
@@ -1732,7 +1755,7 @@ mod tests {
         // Still listed, with only its expiry moved, to no later than now.
         let after = listed().await;
         assert_eq!(after.len(), 3);
-        let at = |keys: &[Value]| keys[0]["expires_at"].as_str().unwrap().to_owned();
+        let at = |keys: &[Value]| keys[0]["expires"].as_str().unwrap().to_owned();
         assert!(at(&after) < at(&before), "{after:?}");
         assert!(at(&after) <= crate::tailcfg::format_time(std::time::SystemTime::now()));
         assert_eq!(after[1..], before[1..]);
@@ -1740,37 +1763,37 @@ mod tests {
         let (status, _) = call(
             &app,
             "POST",
-            &format!("/v1/preauthkeys/{expired}/expire"),
+            &format!("/api/rustscale/v1/keys/{expired}/expire"),
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(listed().await, after);
 
-        let (status, _) = call(&app, "DELETE", &format!("/v1/preauthkeys/{deleted}"), None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(
+            &app,
+            "DELETE",
+            &format!("/api/rustscale/v1/keys/{deleted}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(
             register(4, &deleted_text).await.unwrap(),
             denied("invalid auth key")
         );
         let ids: Vec<_> = listed().await.iter().map(|k| k["id"].clone()).collect();
-        assert_eq!(ids, [json!(expired), json!(kept)]);
+        assert_eq!(ids, [json!(expired.to_string()), json!(kept.to_string())]);
 
         // A key that is gone, or never was, is reported as such.
         for (method, path) in [
-            ("DELETE", format!("/v1/preauthkeys/{deleted}")),
-            ("POST", format!("/v1/preauthkeys/{deleted}/expire")),
-            ("POST", "/v1/preauthkeys/99/expire".to_owned()),
+            ("DELETE", format!("/api/rustscale/v1/keys/{deleted}")),
+            ("POST", format!("/api/rustscale/v1/keys/{deleted}/expire")),
+            ("POST", "/api/rustscale/v1/keys/99/expire".to_owned()),
         ] {
             let (status, body) = call(&app, method, &path, None).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
-            assert!(
-                body["error"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("no pre-auth key with id"),
-                "{body}"
-            );
+            assert_eq!(body["message"], "key not found", "{body}");
         }
 
         // The nodes both keys registered are untouched, and the key left
@@ -2003,8 +2026,8 @@ mod tests {
             call(
                 &app,
                 "POST",
-                "/v1/preauthkeys",
-                Some(json!({"user": "alice", "tags": [tag]})),
+                KEYS,
+                Some(key_for(json!({"user": "alice", "tags": [tag]}))),
             )
         };
 
@@ -2019,11 +2042,11 @@ mod tests {
         let (status, body) = key("tag:db").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            body["error"],
-            "tag:db is not defined in the policy's tagOwners"
+            body["message"],
+            "invalid input: tag:db is not defined in the policy's tagOwners"
         );
         // The refused key was not created.
-        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        let (_, keys) = call(&app, "GET", KEYS, None).await;
         assert_eq!(keys.as_array().unwrap().len(), 2);
     }
 
@@ -2146,7 +2169,7 @@ mod tests {
         let (status, body) = set(shared, "owner").await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         let as_shared = json!({"user": "alice", "created_by": shared});
-        let (status, _) = call(&app, "POST", "/v1/preauthkeys", Some(as_shared)).await;
+        let (status, _) = call(&app, "POST", KEYS, Some(key_for(as_shared))).await;
         assert_eq!(status, StatusCode::CONFLICT);
         let (_, users) = call(&app, "GET", "/api/rustscale/v1/users", None).await;
         assert_eq!(
@@ -2203,11 +2226,15 @@ mod tests {
             call(
                 &app,
                 "POST",
-                "/v1/preauthkeys",
-                Some(json!({"user": "bob", "tags": [tag], "created_by": by})),
+                KEYS,
+                Some(key_for(
+                    json!({"user": "bob", "tags": [tag], "created_by": by}),
+                )),
             )
         };
-        let refusal = |tag: &str| format!("requested tags [{tag}] are invalid or not permitted");
+        let refusal = |tag: &str| {
+            format!("invalid input: requested tags [{tag}] are invalid or not permitted")
+        };
 
         // The administrator applies any tag the policy defines.
         let (status, made) = key(None, "tag:db").await;
@@ -2218,15 +2245,15 @@ mod tests {
         let (status, made) = key(Some("alice"), "tag:web").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            (&made["user"], &made["created_by"]),
+            (&made["user"], &made["createdBy"]),
             (&json!("bob@local"), &json!("alice@local"))
         );
         let (status, body) = key(Some("alice"), "tag:db").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], refusal("tag:db"));
+        assert_eq!(body["message"], refusal("tag:db"));
         let (status, body) = key(Some("bob"), "tag:web").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], refusal("tag:web"));
+        assert_eq!(body["message"], refusal("tag:web"));
         let (status, _) = key(Some("nobody"), "tag:web").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
@@ -2235,12 +2262,12 @@ mod tests {
         assert_eq!(key(Some("bob"), "tag:db").await.0, StatusCode::OK);
 
         // Only the keys that were allowed exist, each with its creator.
-        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        let (_, keys) = call(&app, "GET", KEYS, None).await;
         let creators: Vec<_> = keys
             .as_array()
             .unwrap()
             .iter()
-            .map(|k| k.get("created_by").cloned())
+            .map(|k| k.get("createdBy").cloned())
             .collect();
         assert_eq!(
             creators,
@@ -2269,7 +2296,7 @@ mod tests {
         let mut keys = Vec::new();
         for (by, tag) in [("alice", "tag:web"), ("bob", "tag:db")] {
             let request = json!({"user": "alice", "tags": [tag], "created_by": by});
-            let (status, made) = call(&app, "POST", "/v1/preauthkeys", Some(request)).await;
+            let (status, made) = call(&app, "POST", KEYS, Some(key_for(request))).await;
             assert_eq!(status, StatusCode::OK, "{made}");
             keys.push(made["key"].as_str().unwrap().to_owned());
         }
@@ -2341,13 +2368,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (_, made) = call(
-            &app,
-            "POST",
-            "/v1/preauthkeys",
-            Some(json!({"user": "alice"})),
-        )
-        .await;
+        let (_, made) = call(&app, "POST", KEYS, Some(key_for(json!({"user": "alice"})))).await;
         let outcome = tailnet
             .register(rustscale_core::RegisterInput {
                 machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
@@ -2501,15 +2522,18 @@ mod tests {
 
         // A key approves the devices that join with it only if made to.
         let plain = json!({"user": "alice", "reusable": true});
-        let (_, plain) = call(&app, "POST", "/v1/preauthkeys", Some(plain)).await;
-        assert_eq!(plain["preapproved"], false);
+        let (_, plain) = call(&app, "POST", KEYS, Some(key_for(plain))).await;
+        assert_eq!(gives(&plain)["preauthorized"], false);
         let approving = json!({"user": "alice", "reusable": true, "preapproved": true});
-        let (status, approving) = call(&app, "POST", "/v1/preauthkeys", Some(approving)).await;
+        let (status, approving) = call(&app, "POST", KEYS, Some(key_for(approving))).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(approving["preapproved"], true);
-        let (_, keys) = call(&app, "GET", "/v1/preauthkeys", None).await;
+        assert_eq!(gives(&approving)["preauthorized"], true);
+        let (_, keys) = call(&app, "GET", KEYS, None).await;
         assert_eq!(
-            [&keys[0]["preapproved"], &keys[1]["preapproved"]],
+            [
+                &gives(&keys[0])["preauthorized"],
+                &gives(&keys[1])["preauthorized"]
+            ],
             [&json!(false), &json!(true)]
         );
 
@@ -2786,10 +2810,10 @@ mod tests {
             ("porto", StatusCode::BAD_REQUEST),
         ] {
             let key = json!({"user": "alice", "expires_in_secs": 0, "zone": zone});
-            let (status, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
+            let (status, key) = call(&app, "POST", KEYS, Some(key_for(key))).await;
             assert_eq!(status, expected, "{key}");
             if expected == StatusCode::OK {
-                assert_eq!(key["zone"], zone);
+                assert_eq!(gives(&key)["zone"], zone);
             }
         }
         // Only an explicit null takes a node out of its zone.
@@ -3400,7 +3424,7 @@ mod tests {
                 )
                 .await;
             }
-            let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
+            let (_, key) = call(&app, "POST", KEYS, Some(key_for(key))).await;
             let machine_key = rustscale_types::MachineKey::from_bytes([n; 32]);
             let input = rustscale_core::RegisterInput {
                 machine_key,
@@ -3524,13 +3548,7 @@ mod tests {
         let provider_user = json!({"user": "ops", "key": key});
         let (status, _) = call(&app, "POST", "/v1/nodes/register", Some(provider_user)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) = call(
-            &app,
-            "POST",
-            "/v1/preauthkeys",
-            Some(json!({"user": "ops"})),
-        )
-        .await;
+        let (status, _) = call(&app, "POST", KEYS, Some(key_for(json!({"user": "ops"})))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         for bad in ["", "not-a-key", &"ab".repeat(32)] {
             let req = json!({"user": "alice", "key": bad});
@@ -3717,17 +3735,17 @@ mod tests {
         }
         for name in ["alice", "alice@local"] {
             let req = json!({"user": name, "created_by": name, "reusable": true});
-            let (status, key) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+            let (status, key) = call(&app, "POST", KEYS, Some(key_for(req))).await;
             assert_eq!(status, StatusCode::OK, "{key}");
             assert_eq!(key["user"], "alice@local");
-            assert_eq!(key["created_by"], "alice@local");
+            assert_eq!(key["createdBy"], "alice@local");
             let (status, user) = set_role(&app, name, "auditor").await;
             assert_eq!(status, StatusCode::OK, "{user}");
             assert_eq!(user["id"], "1");
             assert_eq!(user["role"], "auditor");
         }
         let key = json!({"user": "alice", "reusable": true});
-        let (_, key) = call(&app, "POST", "/v1/preauthkeys", Some(key)).await;
+        let (_, key) = call(&app, "POST", KEYS, Some(key_for(key))).await;
         let input = rustscale_core::RegisterInput {
             machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
             node_key: rustscale_types::NodeKey::from_bytes([2; 32]),
@@ -3777,7 +3795,7 @@ mod tests {
         let store = &state.tailnet.plugins().store;
         store.create_user("alice@local").await.unwrap();
         let req = json!({"user": "alice@local"});
-        let (status, body) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+        let (status, body) = call(&app, "POST", KEYS, Some(key_for(req))).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         // Asked who is known by it, the server names both, and the
         // command that gives a role gives it to neither.
@@ -3785,7 +3803,7 @@ mod tests {
         let (_, known) = call(&app, "GET", path, None).await;
         assert_eq!(known.as_array().unwrap().len(), 2, "{known}");
         let req = json!({"user": "alice"});
-        let (status, body) = call(&app, "POST", "/v1/preauthkeys", Some(req)).await;
+        let (status, body) = call(&app, "POST", KEYS, Some(key_for(req))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
