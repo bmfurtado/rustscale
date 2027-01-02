@@ -1,10 +1,13 @@
 # 0004: Tailscale policy files, checked against Tailscale's own output
 
-Status: proposed (2026-12-21). The maintainer agreed on 2026-12-24 to the
+Status: accepted. The maintainer agreed on 2026-12-24 to the
 vendored captures, the policy in the store, the configurable default and
-refusing policies that cannot be enforced in full, and on 2026-12-30 to
+refusing policies that cannot be enforced in full, on 2026-12-30 to
 Tailscale's reading of a policy with neither `acls` nor `grants` and to
-listing a user's own devices to each other.
+listing a user's own devices to each other, and on 2027-01-02 to the rest
+as built. How the core asks the engine was replaced by
+[0030](0030-one-policy-answer.md), and what a policy means is specified
+in [0044](0044-policy-specification.md).
 
 ## Decision
 
@@ -65,8 +68,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   `dst`, `src` and `accept`, are taken too, as on Tailscale; Headscale
   refuses them. Names of groups, tags, hosts and capabilities are the
   policy's own and stay as written.
-- **A field given under two names is refused.** (Proposed: the default
-  until the maintainer says otherwise, 2026-12-31.) A file with
+- **A field given under two names is refused.** (Accepted by the
+  maintainer as built, 2027-01-02.) A file with
   both `ACLs` and `acls`, or an ACL with both `src` and `users`, is an
   error, as on Headscale 0.29.8. The other choice is to let the last one
   count, as Go's JSON decoder does. Tailscale's own behaviour was not
@@ -74,8 +77,8 @@ packet filter and peer list of every node. `Policy` in that crate is pure
   access that the author thinks the other rule set replaced. A stored
   `derpMap` with such a field, which was accepted before, keeps loading
   with the last one counting, and a warning.
-- **A key given twice in one object is refused.** (Proposed in #175,
-  which the maintainer asked to have done, 2026-12-31.) Two `acls`
+- **A key given twice in one object is refused.** (Done for #175 at the
+  maintainer's request, 2026-12-31.) Two `acls`
   sections, one tag twice in `tagOwners` or `dst` twice in one rule are an error
   that names the key, at any depth, and so is one `autoApprovers` route
   in two spellings (`fd00::/8` and `fd00:0::/8`). The reason is that of

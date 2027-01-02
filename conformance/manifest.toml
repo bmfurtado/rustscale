@@ -2,6 +2,13 @@
 # Every feature rustscale aims to support. `cargo xtask conformance` fails if an
 # entry marked partial or implemented has no tests, or names a test that does not exist.
 # Tests are written `crate-name::test_fn_name`.
+#
+# status = "implemented": everything the description names is proven by the
+#   tests, and nothing is known to be missing. What is left out on purpose is
+#   in the description.
+# status = "partial" or "planned": `missing` says what is not there yet and
+#   names the issue that tracks it (`#123`). The check fails without it.
+# docs/testing.md has the full rule.
 
 [[feature]]
 id = "server.health"
@@ -9,22 +16,23 @@ area = "server"
 source = "headscale"
 description = "Health endpoint"
 status = "partial"
+missing = "Answers `ok` whatever state the server is in: it asks neither the store nor the background tasks (#295)"
 tests = ["rustscale-server::health_returns_ok"]
 
 [[feature]]
 id = "server.version"
 area = "server"
 source = "headscale"
-description = "Version endpoint (`/version`); reports the version only, no commit or build time"
-status = "partial"
+description = "Version endpoint (`/version`); reports the version only. Headscale's commit and build time are left out as specific to Headscale (#74, closed as not planned)"
+status = "implemented"
 tests = ["rustscale-server::version_endpoint_reports_the_build"]
 
 [[feature]]
 id = "cli.version"
 area = "cli"
 source = "headscale"
-description = "Print the version (`version`); the version only, no commit or build time"
-status = "partial"
+description = "Print the version (`version`); the version only. Headscale's commit and build time are left out as specific to Headscale (#74, closed as not planned)"
+status = "implemented"
 tests = ["rustscale-server::version_command_prints_the_version_without_a_server_or_config"]
 
 [[feature]]
@@ -32,7 +40,7 @@ id = "cli.configtest"
 area = "cli"
 source = "headscale"
 description = "Validate the config file (`configtest`)"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::minimal_config_uses_defaults",
     "rustscale-server::unknown_keys_are_rejected",
@@ -48,7 +56,7 @@ id = "protocol.ts2021"
 area = "protocol"
 source = "tailscale-client"
 description = "TS2021 Noise transport (`/key`, `/ts2021`)"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::key_endpoint_returns_the_noise_public_key",
@@ -65,7 +73,7 @@ id = "protocol.register-authkey"
 area = "protocol"
 source = "tailscale-client"
 description = "Register a node with a pre-auth key"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::invalid_and_spent_keys_are_rejected",
@@ -85,7 +93,7 @@ id = "protocol.register-interactive"
 area = "protocol"
 source = "tailscale-client"
 description = "Interactive registration via login URL"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::oidc_login_registers_a_node_that_reaches_its_peers",
     "rustscale-server::without_a_provider_an_administrator_approves_the_login",
@@ -102,7 +110,7 @@ id = "protocol.user-switching"
 area = "protocol"
 source = "headscale"
 description = "A node for each user who logs in on a machine (`tailscale login`, `tailscale switch`)"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::another_user_on_the_same_machine_gets_a_second_node_as_on_headscale",
     "rustscale-core::another_user_on_the_same_machine_gets_a_node_of_their_own",
@@ -120,7 +128,7 @@ description = "Streaming network map updates"
 # An open stream is sent only what changed: new and changed peers, patches
 # to single fields of a peer, removed peers, and the parts of the map that
 # differ.
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::an_open_stream_is_sent_only_what_changed",
     "rustscale-server::a_change_a_patch_cannot_say_sends_the_peer_whole",
@@ -146,7 +154,7 @@ id = "protocol.derp-map"
 area = "protocol"
 source = "tailscale-client"
 description = "DERP map delivery"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-core::derp_sources_are_merged_in_order",
@@ -176,7 +184,7 @@ id = "protocol.ephemeral"
 area = "protocol"
 source = "headscale"
 description = "Ephemeral nodes removed after inactivity"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
     "rustscale-server::an_ephemeral_node_that_reconnects_in_time_keeps_its_node",
@@ -196,7 +204,7 @@ id = "protocol.key-expiry"
 area = "protocol"
 source = "headscale"
 description = "Node key expiry and re-authentication"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::an_expired_node_is_cut_off_until_its_user_logs_in_again",
     "rustscale-server::a_node_whose_key_expires_is_cut_off_while_connected",
@@ -216,7 +224,7 @@ id = "protocol.logout"
 area = "protocol"
 source = "headscale"
 description = "`tailscale logout` keeps the node, expired, until someone logs in on it again"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::logout_and_nodes_expire_keep_the_node_as_headscale_does",
     "rustscale-server::logout_keeps_the_node_with_its_key_expired",
@@ -229,7 +237,7 @@ id = "cli.users.create"
 area = "users"
 source = "headscale"
 description = "Create a user"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::clients_show_the_profile_a_user_was_created_with",
     "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
@@ -243,7 +251,7 @@ id = "cli.users.destroy"
 area = "users"
 source = "headscale"
 description = "Delete a user"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_deleted_user_leaves_their_tagged_devices_as_on_headscale",
     "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_destroyed_one_goes_with_their_devices",
@@ -257,7 +265,7 @@ id = "cli.users.list"
 area = "users"
 source = "headscale"
 description = "List users"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::clients_show_the_profile_a_user_was_created_with",
     "rustscale-server::admin_users_create_with_a_profile_and_list_filtered",
@@ -303,7 +311,7 @@ id = "cli.users.set-role"
 area = "users"
 source = "tailscale-api"
 description = "Give a user a role (owner, admin, network-admin, it-admin, billing-admin, auditor, member)"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::admin_users_set_role_and_list_it",
     "rustscale-server::a_role_approves_the_routes_its_autogroup_approves",
@@ -318,7 +326,7 @@ id = "cli.users.rename"
 area = "users"
 source = "headscale"
 description = "Rename a user"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_renamed_user_is_renamed_on_clients_and_a_destroyed_one_goes_with_their_devices",
     "rustscale-server::admin_users_rename_and_destroy",
@@ -330,8 +338,8 @@ tests = [
 id = "protocol.c2n"
 area = "protocol"
 source = "tailscale-client"
-description = "Requests to a node's client over its map stream (`PingRequest`), answered on the node's own Noise session (`/machine/c2n-response`); only the request to update is sent"
-status = "partial"
+description = "Requests to a node's client over its map stream (`PingRequest`), answered on the node's own Noise session (`/machine/c2n-response`); used to ask a client to update"
+status = "implemented"
 tests = [
     "rustscale-server::a_client_asked_to_update_starts_updating_itself",
     "rustscale-server::a_client_answers_a_request_to_update_on_its_own_noise_session",
@@ -345,7 +353,7 @@ id = "cli.nodes.update-client"
 area = "nodes"
 source = "headscale"
 description = "Ask a node to update its Tailscale client (`nodes update-client`), and show the client version and a running update in `nodes list`"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_client_asked_to_update_starts_updating_itself",
     "rustscale-server::admin_update_client_says_why_a_node_was_not_asked",
@@ -361,7 +369,7 @@ id = "server.update-available"
 area = "nodes"
 source = "headscale"
 description = "Whether a newer Tailscale client exists for a device, from Tailscale's list of its newest clients (`auto_update.check_client_versions`, `auto_update.client_versions_url`), in `nodes list` and the API's `updateAvailable`"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_client_older_than_the_newest_listed_is_shown_as_out_of_date",
     "rustscale-server::admin_nodes_list_says_which_clients_are_out_of_date",
@@ -378,7 +386,7 @@ id = "cli.nodes.approve-routes"
 area = "nodes"
 source = "headscale"
 description = "Approve advertised routes"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
     "rustscale-server::clients_see_a_router_the_same_as_under_headscale",
@@ -391,7 +399,7 @@ id = "cli.nodes.backfillips"
 area = "nodes"
 source = "headscale"
 description = "Backfill missing node IPs"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-core::nodes_missing_an_address_are_given_the_next_free_one",
     "rustscale-server::admin_nodes_list_by_user_and_backfill",
@@ -414,7 +422,7 @@ id = "cli.nodes.delete"
 area = "nodes"
 source = "headscale"
 description = "Delete a node"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::admin_nodes_list_and_delete",
     "rustscale-server::removed_peers_and_deleted_nodes_are_signalled",
@@ -425,7 +433,7 @@ id = "cli.nodes.expire"
 area = "nodes"
 source = "headscale"
 description = "Expire (log out) a node"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::logout_and_nodes_expire_keep_the_node_as_headscale_does",
     "rustscale-server::admin_nodes_expire_sets_ends_and_disables_key_expiry",
@@ -437,7 +445,7 @@ id = "cli.nodes.list"
 area = "nodes"
 source = "headscale"
 description = "List nodes"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::admin_nodes_list_by_user_and_backfill",
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
@@ -449,7 +457,7 @@ id = "cli.nodes.list-routes"
 area = "nodes"
 source = "headscale"
 description = "List advertised and approved routes"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_subnet_router_and_exit_node_carry_traffic_once_approved",
     "rustscale-server::a_subnet_two_routers_share_fails_over_when_one_disconnects",
@@ -461,7 +469,7 @@ id = "cli.nodes.rename"
 area = "nodes"
 source = "headscale"
 description = "Rename a node"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_node_renamed_by_an_administrator_is_found_under_that_name",
     "rustscale-server::admin_nodes_rename_and_tag",
@@ -474,7 +482,7 @@ id = "cli.nodes.tag"
 area = "nodes"
 source = "headscale"
 description = "Set node tags"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::tags_set_by_an_administrator_decide_what_the_policy_allows",
     "rustscale-server::admin_nodes_rename_and_tag",
@@ -487,7 +495,7 @@ id = "cli.preauthkeys.create"
 area = "auth-keys"
 source = "headscale"
 description = "Create a pre-auth key"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::two_nodes_register_with_preauth_key_and_ping",
     "rustscale-server::peer_goes_offline_and_ephemeral_node_is_removed",
@@ -501,7 +509,7 @@ id = "cli.preauthkeys.delete"
 area = "auth-keys"
 source = "headscale"
 description = "Delete a pre-auth key"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::expired_and_deleted_keys_register_nothing_more",
     "rustscale-server::admin_preauthkeys_expire_and_delete",
@@ -513,7 +521,7 @@ id = "cli.preauthkeys.expire"
 area = "auth-keys"
 source = "headscale"
 description = "Expire a pre-auth key"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::expired_and_deleted_keys_register_nothing_more",
     "rustscale-server::admin_preauthkeys_expire_and_delete",
@@ -525,7 +533,7 @@ id = "cli.preauthkeys.list"
 area = "auth-keys"
 source = "headscale"
 description = "List pre-auth keys"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::admin_preauthkeys_create_and_list",
 ]
@@ -535,7 +543,7 @@ id = "cli.policy.check"
 area = "policy"
 source = "headscale"
 description = "Check a policy file"
-status = "partial"
+status = "implemented"
 tests = ["rustscale-server::policy_check_accepts_and_refuses_files_without_a_server"]
 
 [[feature]]
@@ -543,7 +551,7 @@ id = "cli.policy.get"
 area = "policy"
 source = "headscale"
 description = "Print the current policy"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_policy_that_keeps_the_server_from_starting_is_replaced_offline",
     "rustscale-server::admin_policy_get_and_set",
@@ -555,7 +563,7 @@ id = "cli.policy.set"
 area = "policy"
 source = "headscale"
 description = "Replace the policy"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_policy_that_keeps_the_server_from_starting_is_replaced_offline",
     "rustscale-server::admin_policy_get_and_set",
@@ -568,7 +576,7 @@ id = "auth.oidc"
 area = "auth"
 source = "headscale"
 description = "OIDC login"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::oidc_login_registers_a_node_that_reaches_its_peers",
     "rustscale-server::signing_in_is_not_enough_without_being_allowed_and_confirming",
@@ -606,7 +614,7 @@ id = "cli.nodes.register"
 area = "nodes"
 source = "headscale"
 description = "Approve a node waiting on the login page"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::without_a_provider_an_administrator_approves_the_login",
     "rustscale-server::admin_nodes_register_approves_a_waiting_node",
@@ -617,7 +625,7 @@ id = "nodes.device-approval"
 area = "nodes"
 source = "tailscale-client"
 description = "Device approval: a new device waits, told `MachineAuthorized` false and nothing of the tailnet, until an administrator approves it; a setting of the tailnet kept in the store and switched while running (`settings set --device-approval`), where Headscale reads `node.device_approval` from its config file"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
     "rustscale-server::a_device_that_waits_for_approval_is_told_so_and_joins_once_approved",
@@ -642,7 +650,7 @@ id = "cli.nodes.approve"
 area = "nodes"
 source = "headscale"
 description = "Approve a device or take its approval back (`nodes approve`, `nodes unapprove`), and list the waiting ones (`nodes list --approved false`)"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
     "rustscale-server::admin_nodes_approve_and_unapprove_and_keys_preapprove",
@@ -654,7 +662,7 @@ id = "cli.preauthkeys.preapproved"
 area = "auth"
 source = "headscale"
 description = "Pre-approved pre-auth keys (`preauthkeys create --preapproved`): a device that joins with one does not wait for approval"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_new_device_waits_until_an_administrator_approves_it",
     "rustscale-server::admin_nodes_approve_and_unapprove_and_keys_preapprove",
@@ -667,6 +675,7 @@ area = "policy"
 source = "headscale"
 description = "ACL rules compiled to packet filters"
 status = "partial"
+missing = "`ipsets`, and `ipset:` names in a rule, are refused (#301)"
 tests = [
     "rustscale-policy::policies_mean_the_same_as_on_headscale",
     "rustscale-policy::acl_packet_filters_match_tailscale",
@@ -698,8 +707,9 @@ tests = [
 id = "policy.node-attrs"
 area = "policy"
 source = "headscale"
-description = "Node attributes (`nodeAttrs`, `randomizeClientPort`), without `funnel` and `ipPool`"
+description = "Node attributes (`nodeAttrs`, `randomizeClientPort`); `funnel` is refused, since it needs Tailscale's own ingress relays"
 status = "partial"
+missing = "The `ipPool` option is refused: addresses come from one range; `disableIPv4` and `OneCGNATRoute` at the top of the file are refused when set (#301)"
 tests = [
     "rustscale-policy::node_attributes_match_tailscale",
     "rustscale-policy::node_attribute_policies_tailscale_rejects_are_rejected",
@@ -718,6 +728,7 @@ description = "Grants syntax"
 # for Taildrive and peer relays. `via` gives its sources their routes on
 # the routers it names, checked against Tailscale's captures.
 status = "partial"
+missing = "`ipsets`, and `ipset:` names in a grant, are refused (#301)"
 tests = [
     "rustscale-policy::policies_mean_the_same_as_on_headscale",
     "rustscale-policy::grant_packet_filters_match_tailscale",
@@ -749,7 +760,7 @@ id = "protocol.request-tags"
 area = "protocol"
 source = "headscale"
 description = "Tags a client asks for (`tailscale up --advertise-tags`), given only by their owners"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::clients_get_the_tags_they_ask_for_only_from_an_owner_as_on_headscale",
     "rustscale-server::admin_nodes_register_gives_requested_tags_only_for_their_owner",
@@ -773,7 +784,7 @@ id = "policy.tags"
 area = "policy"
 source = "headscale"
 description = "Tag owners and tagged nodes"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-policy::dangling_owners_are_rejected",
     "rustscale-policy::owners_that_can_never_match_are_refused_by_name",
@@ -804,7 +815,7 @@ id = "policy.role-autogroups"
 area = "policy"
 source = "tailscale-api"
 description = "Role autogroups (`autogroup:admin`, `autogroup:owner`, ...) as tag owners, in rules and as auto-approvers"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-policy::role_autogroups_are_the_untagged_devices_of_that_role_and_owners_are_admins",
     "rustscale-policy::role_autogroups_are_destinations_and_reach_their_own_devices",
@@ -819,6 +830,7 @@ area = "policy"
 source = "headscale"
 description = "Tailscale SSH rules (accept rules; for check rules see policy.ssh_check)"
 status = "partial"
+missing = "Recording of sessions (`recorder`, `enforceRecorder`) is refused (#301)"
 tests = [
     "rustscale-policy::ssh_rules_match_tailscale",
     "rustscale-policy::ssh_policies_tailscale_rejects_are_rejected_with_its_message",
@@ -871,7 +883,7 @@ id = "policy.autoapprovers"
 area = "policy"
 source = "headscale"
 description = "Auto-approvers for routes and exit nodes"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::the_policy_approves_a_tagged_routers_subnet_without_an_administrator",
     "rustscale-policy::routes_are_auto_approved_as_by_tailscale",
@@ -889,7 +901,7 @@ description = "MagicDNS names"
 # device's hostname. Renaming from the CLI is `cli.nodes.rename` (#14).
 # Clients are also told to answer reverse lookups of node addresses
 # themselves, as under Headscale.
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
     "rustscale-core::reverse_zones_cover_exactly_the_prefix",
@@ -913,7 +925,7 @@ area = "dns"
 source = "headscale"
 description = "Global and split nameservers"
 # Also `override_local_dns` and extra search domains.
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_marked_nameserver_is_asked_from_behind_an_exit_node",
     "rustscale-server::a_marked_global_nameserver_is_asked_from_behind_an_exit_node",
@@ -948,7 +960,7 @@ source = "headscale"
 description = "Extra DNS records"
 # Records listed in the config, or read from a file whose changes
 # reach clients without a restart (`extra_records_path`).
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::clients_answer_records_from_a_file_and_follow_its_changes",
     "rustscale-server::clients_report_the_same_records_from_a_file_as_under_headscale",
@@ -969,7 +981,7 @@ id = "routes.subnet"
 area = "routes"
 source = "headscale"
 description = "Subnet routers"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-policy::route_packet_filters_match_tailscale",
     "rustscale-policy::route_peer_visibility_matches_tailscale",
@@ -993,7 +1005,7 @@ id = "routes.exit-node"
 area = "routes"
 source = "headscale"
 description = "Exit nodes"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-policy::route_packet_filters_match_tailscale",
     "rustscale-policy::route_peer_visibility_matches_tailscale",
@@ -1008,7 +1020,7 @@ id = "routes.ha"
 area = "routes"
 source = "headscale"
 description = "High-availability subnet routes"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_subnet_two_routers_share_fails_over_when_one_disconnects",
     "rustscale-core::a_shared_subnet_is_served_by_one_connected_router_at_a_time",
@@ -1025,7 +1037,7 @@ id = "derp.embedded"
 area = "derp"
 source = "headscale"
 description = "Embedded DERP relay and STUN, for the server's own nodes only"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::nodes_reach_each_other_through_the_embedded_relay_as_under_headscale",
     "rustscale-server::clients_use_the_embedded_relay_through_a_reverse_proxy",
@@ -1047,8 +1059,8 @@ tests = [
 id = "policy.derp-map"
 area = "policy"
 source = "headscale"
-description = "Relays added and removed by the policy (`derpMap`), without Tailscale's refusal of its own relays' addresses"
-status = "partial"
+description = "Relays added and removed by the policy (`derpMap`); a relay on the address of one of Tailscale's own is not refused, which would take Tailscale's list of them (docs/decisions/0022)"
+status = "implemented"
 tests = [
     "rustscale-policy::relay_sections_are_accepted_and_refused_as_by_tailscale",
     "rustscale-policy::relays_a_policy_sets_are_sent_as_by_tailscale",
@@ -1066,7 +1078,7 @@ id = "derp.urls"
 area = "derp"
 source = "headscale"
 description = "DERP maps fetched from URLs and refreshed, Tailscale's public relays by default"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::clients_use_relays_from_a_fetched_derp_map_and_follow_its_changes",
     "rustscale-server::fetched_derp_maps_are_sent_to_clients_and_refreshed_on_open_streams",
@@ -1082,7 +1094,7 @@ id = "storage.sqlite"
 area = "storage"
 source = "headscale"
 description = "SQLite storage"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::nodes_survive_a_server_restart",
     "rustscale-store-sqlite::state_survives_reopening_the_file",
@@ -1284,8 +1296,9 @@ tests = [
 id = "policy.taildrive"
 area = "policy"
 source = "headscale"
-description = "Taildrive: folders a device shares are read and written by the devices a `tailscale.com/cap/drive` grant names, with the access it gives, and only a device with the `drive:share` node attribute shares; what `drive:access` changes on the reading device is not exercised"
+description = "Taildrive: folders a device shares are read and written by the devices a `tailscale.com/cap/drive` grant names, with the access it gives, and only a device with the `drive:share` node attribute shares"
 status = "partial"
+missing = "What the `drive:access` attribute changes on the reading device is not tested (#303)"
 tests = [
     "rustscale-server::folders_shared_with_taildrive_are_read_and_written_as_the_policy_grants",
 ]
@@ -1295,7 +1308,7 @@ id = "policy.peer-relay"
 area = "policy"
 source = "headscale"
 description = "Peer relays: devices that cannot reach each other directly connect through a device a `tailscale.com/cap/relay` grant lets them use"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::devices_connect_through_a_peer_relay_the_policy_grants_them",
 ]
@@ -1305,7 +1318,7 @@ id = "dns.exit-node-filter"
 area = "dns"
 source = "headscale"
 description = "With MagicDNS, `DNSConfig.ExitNodeFilteredSet` names the base domain, so an exit node looks up no name under it for the devices using it; reverse lookups stay open, as on Tailscale's service"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users",
     "rustscale-server::map_stream_sends_self_then_peer_updates",
@@ -1316,7 +1329,7 @@ id = "protocol.node-cap-version"
 area = "protocol"
 source = "tailscale-client"
 description = "Each node's own client capability version in `Node.Cap`, as it last gave it in a map request, sent to peers whole or as a patch"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::nodes_are_told_each_others_client_versions_and_who_administers",
     "rustscale-server::an_open_stream_is_sent_only_what_changed",
@@ -1328,7 +1341,7 @@ id = "protocol.oldest-client"
 area = "protocol"
 source = "headscale"
 description = "Clients older than the latest ten minor releases (today 1.86) are refused before anything they ask is acted on, and `tailscale up` prints that the client has to be updated"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::clients_older_than_the_oldest_supported_change_nothing",
     "rustscale-server::clients_older_than_the_oldest_supported_are_refused_as_on_headscale",
@@ -1339,7 +1352,7 @@ id = "protocol.is-admin"
 area = "protocol"
 source = "tailscale-client"
 description = "The `is-admin` capability for the untagged devices of Owners, Admins, Network admins and IT admins"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::nodes_are_told_each_others_client_versions_and_who_administers",
     "rustscale-server::clients_hold_the_same_network_map_as_under_headscale",
@@ -1350,7 +1363,7 @@ id = "server.auto-update-default"
 area = "server"
 source = "headscale"
 description = "The `default-auto-update` capability, from `auto_update.enabled`: what clients do about updating themselves where their user has not chosen"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::a_node_is_given_the_file_sharing_capability_unless_taildrop_is_off",
     "rustscale-server::clients_can_be_told_to_update_themselves_by_default",
@@ -1423,8 +1436,9 @@ tests = [
 id = "api.users"
 area = "api-v2"
 source = "tailscale-api"
-description = "List and read users and give them roles (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`), with when each was last seen and whether that makes them `active` or `idle`; `created` is left out for users from before the store kept it; a role given lasts until the next login where `[oidc] role_groups` is set; approving, suspending, restoring and deleting users are not served"
+description = "List and read users and give them roles (`/api/v2/tailnet/{tailnet}/users`, `/users/{id}`, `/users/{id}/role`), with when each was last seen and whether that makes them `active` or `idle`; `created` is left out for users from before the store kept it; a role given lasts until the next login where `[oidc] role_groups` is set"
 status = "partial"
+missing = "Approving, suspending, restoring and deleting users (#302)"
 tests = [
     "rustscale-server::users_are_listed_and_read",
     "rustscale-server::roles_are_given_as_tailscale_lets_them_be",
@@ -1438,6 +1452,7 @@ area = "api-v2"
 source = "tailscale-api"
 description = "List and read devices (`GET /api/v2/tailnet/{tailnet}/devices`, `GET /api/v2/device/{id}`)"
 status = "partial"
+missing = "`clientConnectivity` with `fields=all`, `postureIdentity` and the tailnet lock fields are not given (#302)"
 tests = [
     "rustscale-server::devices_are_listed_tagged_and_deleted",
     "rustscale-server::tailscales_api_client_creates_a_key_a_device_joins_with_and_manages_the_device",
@@ -1524,6 +1539,7 @@ area = "api-v2"
 source = "tailscale-api"
 description = "Read and change the tailnet's settings (`GET`, `PATCH /api/v2/tailnet/{tailnet}/settings`): `devicesApprovalOn` can be changed and `devicesAutoUpdatesOn` is shown; a change to another setting is refused"
 status = "partial"
+missing = "Only `devicesApprovalOn` can be changed; `devicesKeyDurationDays` and `httpsEnabled` are not given (#302)"
 tests = [
     "rustscale-server::device_approval_is_switched_and_given",
     "rustscale-server::a_setting_that_cannot_be_set_is_refused",
@@ -1537,7 +1553,7 @@ id = "api.dns"
 area = "api-v2"
 source = "tailscale-api"
 description = "Read and change DNS settings (`/api/v2/tailnet/{tailnet}/dns/nameservers`, `/preferences`, `/searchpaths`, `/split-dns`, `/configuration`); a setting of the configuration file is refused another value (docs/decisions/0026); MagicDNS does not depend on nameservers"
-status = "partial"
+status = "implemented"
 tests = [
     "rustscale-server::nameservers_are_marked_for_use_with_an_exit_node",
     "rustscale-server::dns_settings_are_read_and_changed",
@@ -1555,8 +1571,9 @@ tests = [
 id = "api.policy-file"
 area = "api-v2"
 source = "tailscale-api"
-description = "Read, replace, reset and validate the policy file (`/api/v2/tailnet/{tailnet}/acl`, `/acl/validate`), with `ETag` and `If-Match`; no `details=true`, no `/acl/preview`, and failed tests are not listed by user"
+description = "Read, replace, reset and validate the policy file (`/api/v2/tailnet/{tailnet}/acl`, `/acl/validate`), with `ETag` and `If-Match`"
 status = "partial"
+missing = "`details=true`, `/acl/preview`, and failed tests listed by user (#302)"
 tests = [
     "rustscale-server::the_policy_file_is_read_and_replaced_by_version",
     "rustscale-server::a_policy_file_set_through_the_api_is_in_force",
@@ -1570,8 +1587,9 @@ tests = [
 id = "api.terraform-provider"
 area = "api-v2"
 source = "tailscale-api"
-description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes`, `tailscale_device_tags`, `tailscale_dns_configuration`, `tailscale_dns_nameservers`, `tailscale_dns_preferences`, `tailscale_dns_search_paths`, `tailscale_dns_split_nameservers` and `tailscale_tailnet_key` resources; the rest need endpoints not served, but for the one of the users, which names Terraform resources by user id and so takes no id that starts with a digit"
+description = "Tailscale's Terraform provider passes its own acceptance tests for the `tailscale_acl` and `tailscale_devices` data sources and the `tailscale_acl`, `tailscale_device_authorization`, `tailscale_device_key`, `tailscale_device_subnet_routes`, `tailscale_device_tags`, `tailscale_dns_configuration`, `tailscale_dns_nameservers`, `tailscale_dns_preferences`, `tailscale_dns_search_paths`, `tailscale_dns_split_nameservers` and `tailscale_tailnet_key` resources. Two others cannot pass as written: the one of the users names Terraform resources by user id and so takes no id that starts with a digit, and the one of the tailnet settings sets every setting at once"
 status = "partial"
+missing = "The acceptance tests of the provider's other resources need endpoints that are not served (#302)"
 tests = [
     "rustscale-server::tailscales_terraform_provider_manages_the_policy_file_and_tags_devices",
 ]
@@ -1734,6 +1752,7 @@ area = "exit-providers"
 source = "rustscale"
 description = "Mullvad servers as exit nodes"
 status = "planned"
+missing = "All of it; a decision note comes first (#299)"
 
 [[feature]]
 id = "ext.posture-checks"
@@ -1741,6 +1760,7 @@ area = "posture"
 source = "rustscale"
 description = "Device posture conditions in policy"
 status = "planned"
+missing = "All of it; a decision note comes first (#300)"
 
 [[feature]]
 id = "ext.own-plugins"
