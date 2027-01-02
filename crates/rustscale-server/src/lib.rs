@@ -42,13 +42,11 @@ use axum::routing::get;
 use rustscale_auth_preauth::PreAuthKeys;
 use rustscale_core::{CoreConfig, Plugins, Tailnet};
 use rustscale_noise::ControlKey;
-use rustscale_plugin_api::{OpenStore, Plugin, StaticDerpSource, Store, StorePurpose};
+use rustscale_plugin_api::{Plugin, PluginError, StaticDerpSource, Store, StorePurpose};
 use rustscale_policy::AclPolicyEngine;
-use rustscale_store_memory::MemoryStore;
-use rustscale_store_sqlite::SqliteStore;
 use rustscale_types::DerpMap;
 
-use crate::config::{Config, StoreConfig};
+use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::plugins::Extensions;
 
@@ -191,10 +189,22 @@ impl AppState {
         control_key: Arc<ControlKey>,
         plugins: &[Arc<dyn Plugin>],
     ) -> anyhow::Result<Self> {
+        Self::build_with_key(config, plugins, || Ok(control_key)).await
+    }
+
+    /// As [`build`](Self::build), with `control_key` asked for only once
+    /// the database is this server's: a second server on a database must
+    /// not make a key of its own first.
+    pub(crate) async fn build_with_key(
+        config: &Config,
+        plugins: &[Arc<dyn Plugin>],
+        control_key: impl FnOnce() -> anyhow::Result<Arc<ControlKey>>,
+    ) -> anyhow::Result<Self> {
         let metrics = Arc::new(Metrics::new());
         let background = Background::new(Arc::clone(&metrics));
-        let (tailnet, services) =
-            tailnet_from(config, plugins, Some(&metrics), &background).await?;
+        let opened = open_for_server(config, plugins).await?;
+        let control_key = control_key()?;
+        let (tailnet, services) = tailnet_from(config, opened, Some(&metrics), &background).await?;
         let mut state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
         state.background = background;
         state.services = services;
@@ -284,32 +294,29 @@ fn is_there(path: &std::path::Path) -> anyhow::Result<bool> {
 /// the tailnet's recurring work be stopped and asked after: here it
 /// runs for as long as the process.
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
-    let (tailnet, _not_started) = tailnet_from(config, &[], None, &Background::detached()).await?;
+    let opened = open_for_server(config, &[]).await?;
+    let (tailnet, _not_started) =
+        tailnet_from(config, opened, None, &Background::detached()).await?;
     Ok(tailnet)
 }
 
-/// Open the database of `config`, or `from_plugin` if that is the one it
-/// asks for.
+/// Open the database that the plugins of a configuration came to.
+/// Opening it takes it: no other process has it meanwhile.
 async fn open_store(
-    config: &StoreConfig,
-    from_plugin: Option<Arc<dyn OpenStore>>,
+    extensions: &mut Extensions,
     purpose: StorePurpose,
 ) -> anyhow::Result<Arc<dyn Store>> {
-    Ok(match config {
-        StoreConfig::Sqlite { path } => Arc::new(
-            SqliteStore::open(path)
-                .with_context(|| format!("opening database {}", path.display()))?,
-        ),
-        StoreConfig::Memory {} => {
-            tracing::warn!("using the in-memory store: all state is lost on restart");
-            Arc::new(MemoryStore::new())
-        }
-        StoreConfig::Plugin {} => {
-            let plugin = from_plugin.context("no plugin adds a database")?;
-            let opened = plugin.open(purpose).await;
-            opened.context("opening the database of a plugin")?
-        }
-    })
+    let database = extensions.store.take();
+    let database = database.context("this build of rustscale has no database")?;
+    let opened = database.open(purpose).await;
+    match &extensions.store_from {
+        Some(name) => opened.with_context(|| format!("opening the database of [plugins.{name}]")),
+        // Ours say what they were doing.
+        None => opened.map_err(|error| match error {
+            PluginError::Backend { source, .. } => anyhow::anyhow!(source),
+            other => other.into(),
+        }),
+    }
 }
 
 fn policy_engine(config: &Config) -> Arc<AclPolicyEngine> {
@@ -350,19 +357,28 @@ fn core_config(config: &Config) -> anyhow::Result<CoreConfig> {
     })
 }
 
-async fn tailnet_from(
+/// What the plugins of `config` add to a server, and its database,
+/// opened.
+async fn open_for_server(
     config: &Config,
     plugins: &[Arc<dyn Plugin>],
-    metrics: Option<&Arc<Metrics>>,
-    background: &Background,
-) -> anyhow::Result<(Tailnet, services::Services)> {
+) -> anyhow::Result<(Extensions, Arc<dyn Store>)> {
     // First, so that a mistake in their settings is found before the
     // database is touched.
-    let extensions = Extensions::build(config, plugins)?;
+    let mut extensions = Extensions::build(config, plugins)?;
     for name in config.plugins.keys() {
         tracing::info!(plugin = name, "plugin enabled");
     }
-    let store = open_store(&config.store, extensions.store, StorePurpose::Serve).await?;
+    let store = open_store(&mut extensions, StorePurpose::Serve).await?;
+    Ok((extensions, store))
+}
+
+async fn tailnet_from(
+    config: &Config,
+    (extensions, store): (Extensions, Arc<dyn Store>),
+    metrics: Option<&Arc<Metrics>>,
+    background: &Background,
+) -> anyhow::Result<(Tailnet, services::Services)> {
     let store = match metrics {
         Some(metrics) => metrics.timed_store(store),
         None => store,
@@ -1868,7 +1884,8 @@ mod tests {
 
         // A policy an earlier version accepted keeps working where this
         // one would refuse it as a new policy, as Tailscale does.
-        let store = SqliteStore::open(&dir.path().join("db.sqlite")).unwrap();
+        let store =
+            rustscale_store_sqlite::SqliteStore::open(&dir.path().join("db.sqlite")).unwrap();
         store
             .set_policy(Some(
                 r#"{"acls": [{"action": "accept", "src": ["*"], "dst": ["0.0.0.0/0:*"]}]}"#,

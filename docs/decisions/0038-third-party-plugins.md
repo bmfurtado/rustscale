@@ -82,8 +82,9 @@ meant to be parts that can be left out.
 
 - **Our own plugins are `Plugin`s too**, and every server has them before
   the ones its build adds: the fetched relays of `derp.urls`, the DNS
-  provider of `[dns.certificates.provider]` and the look at a zone's
-  nameservers. The others follow one at a time.
+  provider of `[dns.certificates.provider]`, the look at a zone's
+  nameservers, and the SQLite and in-memory databases of `[store]`. The
+  others follow one at a time.
 - **The configuration file does not change.** A plugin can name the keys
   of the file it reads, in place of a section of its own
   (`Plugin::reads`), and gets those keys and no others. The server no
@@ -105,6 +106,12 @@ meant to be parts that can be left out.
   Someone who has both a plugin that writes DNS records and a
   `[dns.certificates.provider]` is told to leave one out, not that the
   key of the one they meant to drop cannot be read.
+- **A database keeps other processes out itself**, ours as a plugin's
+  does. The SQLite one locks a file beside the database when it is
+  opened, which the server did for it before. What one process opens
+  twice shares the lock. A command on a stopped server is told what is
+  wrong with the settings of the database, and not with those of the
+  other plugins of ours, which it does not use.
 - **A Cargo feature still leaves a plugin out of a build.** A build
   without `derp-url` takes a file that asks for no fetched maps and
   refuses one that asks for some, as before.
