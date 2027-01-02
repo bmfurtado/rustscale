@@ -814,11 +814,18 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(301)).await;
         assert_eq!(flaky.runs(), before + 1);
 
-        // A server that has stopped runs none of it again.
+        // A server that has stopped runs none of it again, and takes
+        // no new work.
         state.stop_services(LIMIT).await;
         let before = flaky.runs();
+        let late = Noted::new(AtStart::Nothing);
+        let ran = late.clone();
+        flaky.host().spawn("late", move || {
+            ran.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(()) }
+        });
         tokio::time::sleep(Duration::from_secs(3600)).await;
-        assert_eq!(flaky.runs(), before);
+        assert_eq!((flaky.runs(), late.runs()), (before, 0));
     }
 
     #[tokio::test(start_paused = true)]

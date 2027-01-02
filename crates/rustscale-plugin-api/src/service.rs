@@ -87,7 +87,8 @@ impl Host {
     /// wait that grows from a second to five minutes. A future that
     /// ends without an error is done and is not run again. When the
     /// server stops the future is dropped at its next `await`, after
-    /// [`Service::stop`] has returned.
+    /// [`Service::stop`] has returned. Work given to a server that is
+    /// already stopping is not run.
     pub fn spawn<F, W>(&self, name: &'static str, work: F)
     where
         F: Fn() -> W + Send + Sync + 'static,

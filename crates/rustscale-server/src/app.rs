@@ -285,8 +285,13 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
         started = state.start_services() => started?,
         () = signals.next() => {
             tracing::info!("asked to stop while plugins were starting");
-            state.stop_services(CLEANUP).await;
-            return Ok(());
+            tokio::select! {
+                () = state.stop_services(CLEANUP) => return Ok(()),
+                () = signals.next() => {
+                    tracing::warn!("asked to stop again: exiting without cleaning up");
+                    std::process::exit(1);
+                }
+            }
         }
     }
 

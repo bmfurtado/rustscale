@@ -136,6 +136,12 @@ impl HostOps for ServerHost {
     }
 
     fn spawn(&self, name: &'static str, work: Box<dyn Fn() -> Work + Send + Sync>) {
+        // Held from here to the end, so that work is either listed
+        // before a stopping server drops what is listed, or not begun.
+        let mut listed = lock(&self.running.work);
+        if *self.running.stopping.borrow() {
+            return;
+        }
         let plugin = self.plugin.clone();
         let metrics = self.metrics.clone();
         let stopping = self.running.stopping.subscribe();
@@ -176,7 +182,7 @@ impl HostOps for ServerHost {
                 wait = (wait * 2).min(LONGEST_WAIT);
             }
         });
-        lock(&self.running.work).push(watched.abort_handle());
+        listed.push(watched.abort_handle());
     }
 
     fn stopping(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
