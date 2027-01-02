@@ -129,6 +129,30 @@ fn the_audit_command_shows_what_was_changed() {
     assert!(refused.contains("invalid --since"), "{refused}");
 }
 
+/// `rustscale settings` asks the API at the socket, and gives its
+/// answer as JSON.
+#[test]
+fn the_settings_command_shows_and_changes_settings() {
+    let server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    let shown = server.admin_text(&["settings", "show"]).unwrap();
+    let rows: Vec<Vec<&str>> = (shown.lines())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows, [["SETTING", "VALUE"], ["device-approval", "false"]]);
+
+    let set = ["settings", "set", "--device-approval", "true"];
+    let answer = server.admin(&set).unwrap();
+    let on = serde_json::json!({"devicesApprovalOn": true, "devicesAutoUpdatesOn": false});
+    assert_eq!(answer, on);
+    assert_eq!(server.admin(&["settings", "show"]).unwrap(), on);
+    // Nothing named changes nothing.
+    assert_eq!(server.admin(&["settings", "set"]).unwrap(), on);
+    // Who changed it is the administrator.
+    let log = server.admin(&["audit", "--actor", "admin"]).unwrap();
+    let last = log["logs"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["target"]["property"], "MACHINE_APPROVAL_NEEDED");
+}
+
 #[test]
 fn version_command_prints_the_version_without_a_server_or_config() {
     let run = |args: &[&str]| {

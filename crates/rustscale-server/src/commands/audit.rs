@@ -48,7 +48,7 @@ pub(crate) async fn run(
         .checked_sub(Duration::from_secs(since))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut path = format!(
-        "/v1/audit?start={}&end={}",
+        "/api/v2/tailnet/-/logging/configuration?start={}&end={}",
         query_value(&format_time(start)),
         query_value(&format_time(now))
     );

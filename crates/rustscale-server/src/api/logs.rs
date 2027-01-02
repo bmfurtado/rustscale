@@ -100,7 +100,7 @@ struct LogTarget {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Log {
+pub(super) struct Log {
     event_time: String,
     #[serde(rename = "type")]
     kind: &'static str,
@@ -188,7 +188,7 @@ impl Log {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct Logs {
+pub(super) struct Logs {
     version: &'static str,
     tailnet: String,
     logs: Vec<Log>,
@@ -265,9 +265,8 @@ pub(super) async fn configuration(
     Ok(Json(read(&state, query.as_deref()).await?))
 }
 
-/// The audit log that a query string asks for. The server's own socket
-/// serves it too, for `rustscale audit`.
-pub(crate) async fn read(state: &AppState, query: Option<&str>) -> ApiResult<Logs> {
+/// The audit log that a query string asks for.
+async fn read(state: &AppState, query: Option<&str>) -> ApiResult<Logs> {
     let asked = Asked::read(query);
     let start = Asked::time("start", asked.start.as_deref())?;
     let end = Asked::time("end", asked.end.as_deref())?;

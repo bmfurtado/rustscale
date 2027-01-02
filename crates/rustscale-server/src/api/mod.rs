@@ -14,7 +14,7 @@ mod contract;
 mod devices;
 mod dns;
 mod keys;
-pub(crate) mod logs;
+mod logs;
 mod policy;
 mod settings;
 #[cfg(test)]
@@ -233,12 +233,6 @@ impl ApiError {
 
     fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
-    }
-
-    /// The status and the message, for the server's own socket, which
-    /// words its refusals its own way.
-    pub(crate) fn into_parts(self) -> (StatusCode, String) {
-        (self.status, self.message)
     }
 
     pub(crate) fn not_found(what: &str) -> Self {

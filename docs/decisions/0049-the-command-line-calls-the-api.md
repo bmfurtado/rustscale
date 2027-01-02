@@ -1,0 +1,56 @@
+# 0049: The command line calls the API
+
+Status: accepted. The maintainer chose this on 2027-01-02.
+
+## The problem
+
+Three HTTP interfaces changed the same things, each with handlers and
+JSON shapes of its own: `/v1` on the admin socket for the command
+line, `/api/v2` for programs and the console, and `/admin/api` for what
+the console needs and Tailscale's API lacks. Devices, keys, users,
+routes, approval, zones, DNS settings and the policy each had a handler
+in the first two, with their own parsing, views and errors, so every
+feature was built twice and the two drifted (#289). The API's test of
+who may call what did not cover the socket.
+
+The other way considered was to keep both and share what is between
+the handler and the core. It leaves two sets of request and answer
+shapes to keep alike.
+
+## Decision
+
+- **The admin socket serves `/api/v2`**, the same handlers the network
+  is served by. There the caller is the administrator
+  (`Caller::Admin`, `Actor::Admin` to the core): no token is asked
+  for, nothing is refused for who asks, and it is served whether or
+  not the API is turned on for the network.
+- **Only the socket's router says a request is the administrator's.**
+  It marks every request it serves (`AtTheSocket`, a request
+  extension); the network's router never does, and nothing a request
+  carries can. A test calls every endpoint both ways.
+- **The commands call the API at the socket.** A command's `--output
+  json` is then what the API answers, in Tailscale's shape and names,
+  and no longer a shape of the socket's own.
+- **The `/v1` handlers go one resource at a time**, each with the
+  command that used it moved over in the same change. The settings and
+  the audit log are first.
+- **What Tailscale's API lacks gets rustscale's own prefix,
+  `/api/rustscale/v1`**, served like the rest to the socket, the
+  network and the console, with the same callers and checks: creating
+  local users, zones, keys for a user, approving a login. It comes
+  with the first resource that needs it, and the console's
+  `/admin/api` moves there.
+- **A few things stay on the socket alone**, because whoever may do
+  them must already administer the server: making a console sign-in
+  link for a user, and giving addresses to devices that lack one.
+- **A key made at the socket through Tailscale's endpoint gives
+  tags**, as an OAuth client's must: the administrator is no user for
+  it to belong to. A key for a user is one of the things the own
+  prefix is for.
+
+## What it costs
+
+- Scripts that read a moved command's JSON see other field names.
+- The API's errors say `message` where the socket's said `error`; the
+  command line reads both until the last `/v1` route is gone.
+- Until every resource has moved there are two ways in at the socket.

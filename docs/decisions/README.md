@@ -55,6 +55,7 @@ another status.
 | [0046](0046-health-endpoint.md) | What `/health` answers | accepted |
 | [0047](0047-who-asks-for-a-change.md) | The core is told who asks for every change, and checks and records it | accepted |
 | [0048](0048-stored-audit-log.md) | The audit log is stored with each change and served as Tailscale's is | accepted |
+| [0049](0049-the-command-line-calls-the-api.md) | The command line calls the API | accepted |
 
 ## Numbers without a note
 

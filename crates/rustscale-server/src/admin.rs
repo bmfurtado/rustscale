@@ -192,22 +192,6 @@ pub struct ApproveNode {
     pub approved: bool,
 }
 
-/// The tailnet's settings, as `/v1/settings` answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Settings {
-    /// Whether a new device waits for an administrator's approval.
-    pub device_approval: bool,
-}
-
-/// The settings to change, for `/v1/settings`. One left out stays as it
-/// is.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChangeSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_approval: Option<bool>,
-}
-
 /// The routes a node is to be approved for, replacing the ones it has.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApproveRoutes {
@@ -463,6 +447,9 @@ pub struct Policy {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ErrorBody {
+    /// The API says `message` where the socket's own routes say
+    /// `error`.
+    #[serde(alias = "message")]
     error: String,
 }
 
@@ -514,14 +501,12 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/{id}/rename", post(rename_node))
         .route("/v1/nodes/{id}/tags", post(tag_node))
         .route("/v1/nodes/{id}/zone", put(place_node))
-        .route("/v1/audit", get(audit_log))
         .route("/v1/zones", get(list_zones).post(create_zone))
         .route("/v1/zones/{name}", delete(delete_zone))
         .route("/v1/nodes/{id}", delete(delete_node))
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
         .route("/v1/nodes/{id}/approval", put(approve_node))
-        .route("/v1/settings", get(settings).put(change_settings))
         .route("/v1/nodes/{id}/update-client", post(update_client))
         .route("/v1/ssh/checks", get(list_ssh_checks))
         .route("/v1/ssh/checks/{id}/approve", post(approve_ssh_check))
@@ -1374,19 +1359,6 @@ async fn place_node(
     changed_node(&state, id, result).await
 }
 
-/// The audit log, asked for and given as the API has it
-/// (`/api/v2/tailnet/-/logging/configuration`).
-async fn audit_log(
-    State(state): State<AppState>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
-) -> ApiResult<crate::api::logs::Logs> {
-    let logs = crate::api::logs::read(&state, query.as_deref()).await;
-    logs.map(Json).map_err(|refused| {
-        let (status, message) = refused.into_parts();
-        ApiError(status, message)
-    })
-}
-
 async fn list_zones(State(state): State<AppState>) -> ApiResult<Vec<Zone>> {
     let zones = state.tailnet.zones().await.map_err(core_error)?;
     let nodes = state.tailnet.nodes().await?;
@@ -1465,29 +1437,6 @@ async fn approve_node(
         .set_node_approval(Actor::Admin, NodeId(id), req.approved)
         .await;
     changed_node(&state, id, result).await
-}
-
-/// The tailnet's settings.
-async fn settings(State(state): State<AppState>) -> ApiResult<Settings> {
-    Ok(Json(Settings {
-        device_approval: state.tailnet.device_approval().await.map_err(core_error)?,
-    }))
-}
-
-/// Change the tailnet's settings, and answer with all of them as they
-/// now are. They take effect at once and are kept across restarts.
-async fn change_settings(
-    State(state): State<AppState>,
-    Json(req): Json<ChangeSettings>,
-) -> ApiResult<Settings> {
-    if let Some(waits) = req.device_approval {
-        state
-            .tailnet
-            .set_device_approval(Actor::Admin, waits)
-            .await
-            .map_err(core_error)?;
-    }
-    settings(State(state)).await
 }
 
 /// Give nodes that lack an address one.
@@ -1782,6 +1731,18 @@ impl Client {
     ) -> anyhow::Result<T> {
         let body = self
             .send("PUT", path, Some(serde_json::to_vec(body)?))
+            .await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// A PATCH whose response is the changed resource.
+    pub async fn patch_for<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> anyhow::Result<T> {
+        let body = self
+            .send("PATCH", path, Some(serde_json::to_vec(body)?))
             .await?;
         Ok(serde_json::from_slice(&body)?)
     }
