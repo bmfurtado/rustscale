@@ -42,7 +42,7 @@ use axum::routing::get;
 use rustscale_auth_preauth::PreAuthKeys;
 use rustscale_core::{CoreConfig, Plugins, Tailnet};
 use rustscale_noise::ControlKey;
-use rustscale_plugin_api::{DnsProvider, OpenStore, Plugin, StaticDerpSource, Store, StorePurpose};
+use rustscale_plugin_api::{OpenStore, Plugin, StaticDerpSource, Store, StorePurpose};
 use rustscale_policy::AclPolicyEngine;
 use rustscale_store_memory::MemoryStore;
 use rustscale_store_sqlite::SqliteStore;
@@ -249,13 +249,10 @@ fn names_that_fit_two_users(
 /// Not part of [`Config::load`]: commands that only talk to a running
 /// server read the config too, and must work without that access.
 pub fn check_config(config: &Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()> {
-    let extensions = Extensions::build(config, plugins)?;
+    Extensions::build(config, plugins)?;
     for oidc in config.login_providers() {
         let settings = oidc_settings(oidc).with_context(|| oidc.section())?;
         settings.check().with_context(|| oidc.section())?;
-    }
-    if config.dns.certificates.enabled {
-        dns_plugins(&config.dns.certificates, extensions.dns)?;
     }
     // The server makes these two keys itself when they are missing.
     let path = &config.noise_private_key_path;
@@ -428,9 +425,8 @@ async fn tailnet_from(
     }
     let certificates = &config.dns.certificates;
     if certificates.enabled {
-        let (provider, propagation) = dns_plugins(certificates, extensions.dns)?;
-        plugins.dns = Some(provider);
-        plugins.dns_propagation = propagation;
+        plugins.dns = extensions.dns;
+        plugins.dns_propagation = extensions.dns_propagation;
         tracing::info!(
             zone = certificates.zone(&config.dns.base_domain),
             "nodes can get HTTPS certificates; their names become public in certificate logs"
@@ -490,83 +486,6 @@ async fn tailnet_from(
     }
     services.extend(extensions.services);
     Ok((tailnet, services::Services::new(services)))
-}
-
-type DnsPlugins = (
-    Arc<dyn rustscale_plugin_api::DnsProvider>,
-    Option<Arc<dyn rustscale_plugin_api::DnsPropagation>>,
-);
-
-/// The DNS provider, `from_plugin` or the one the config names, and what
-/// tells when its records can be seen.
-#[cfg(feature = "certificates")]
-fn dns_plugins(
-    certificates: &config::Certificates,
-    from_plugin: Option<Arc<dyn DnsProvider>>,
-) -> anyhow::Result<DnsPlugins> {
-    use rustscale_dns_propagation::AuthoritativeCheck;
-
-    let provider = match from_plugin {
-        Some(provider) => provider,
-        None => configured_dns_provider(certificates)?,
-    };
-    // Also with no wait for records to show: it is what tells whether
-    // a node's name is in use already.
-    let check = if certificates.resolvers.is_empty() {
-        AuthoritativeCheck::with_system_resolvers()
-            .context("finding resolvers for dns.certificates (set dns.certificates.resolvers)")?
-    } else {
-        AuthoritativeCheck::new(&certificates.resolvers).context("dns.certificates.resolvers")?
-    };
-    Ok((provider, Some(Arc::new(check))))
-}
-
-/// The DNS provider of `[dns.certificates.provider]`.
-#[cfg(feature = "certificates")]
-fn configured_dns_provider(
-    certificates: &config::Certificates,
-) -> anyhow::Result<Arc<dyn DnsProvider>> {
-    use base64::Engine;
-    use rustscale_dns_rfc2136::Rfc2136;
-
-    let Some(config::DnsProviderConfig::Rfc2136 {
-        server,
-        key_name,
-        key_algorithm,
-        key_path,
-    }) = &certificates.provider
-    else {
-        anyhow::bail!(
-            "dns.certificates is enabled without a [dns.certificates.provider], and no plugin \
-             is one: the server needs one to publish the DNS records that prove a node holds \
-             its name"
-        );
-    };
-    let setting = "dns.certificates.provider";
-    let algorithm = key_algorithm
-        .parse()
-        .with_context(|| format!("{setting}.key_algorithm"))?;
-    // Never the file's contents in an error: they are the key.
-    let text = std::fs::read_to_string(key_path)
-        .with_context(|| format!("reading {setting}.key_path {}", key_path.display()))?;
-    let key = base64::engine::general_purpose::STANDARD
-        .decode(text.trim())
-        .ok()
-        .with_context(|| format!("{setting}.key_path {} is not base64", key_path.display()))?;
-    let provider =
-        Rfc2136::new(server, key_name, algorithm, key).with_context(|| setting.to_owned())?;
-    Ok(Arc::new(provider))
-}
-
-#[cfg(not(feature = "certificates"))]
-fn dns_plugins(
-    _: &config::Certificates,
-    _: Option<Arc<dyn DnsProvider>>,
-) -> anyhow::Result<DnsPlugins> {
-    anyhow::bail!(
-        "dns.certificates is enabled, but this build of rustscale leaves certificates out \
-         (the `certificates` feature)"
-    )
 }
 
 /// How often it is written down which nodes are connected: after a crash,
@@ -978,6 +897,64 @@ mod tests {
         )
     }
 
+    /// A store that answers nothing while someone holds `hung`, as a
+    /// database that hangs would. Holding a transaction does not do:
+    /// reads do not wait for one.
+    #[derive(Debug)]
+    struct Hangs {
+        inner: Arc<dyn rustscale_plugin_api::Store>,
+        hung: Arc<tokio::sync::Mutex<()>>,
+    }
+
+    macro_rules! hangs {
+        ($( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
+            #[rustscale_plugin_api::async_trait]
+            impl rustscale_plugin_api::StoreOps for Hangs {
+                fn name(&self) -> &'static str {
+                    self.inner.name()
+                }
+
+                $(
+                    async fn $name(
+                        &self,
+                        $( $arg: $ty ),*
+                    ) -> rustscale_plugin_api::PluginResult<$ret> {
+                        drop(self.hung.lock().await);
+                        self.inner.$name($( $arg ),*).await
+                    }
+                )*
+            }
+        };
+    }
+
+    rustscale_plugin_api::store_ops!(hangs);
+
+    #[rustscale_plugin_api::async_trait]
+    impl rustscale_plugin_api::Store for Hangs {
+        async fn begin(
+            &self,
+        ) -> rustscale_plugin_api::PluginResult<Box<dyn rustscale_plugin_api::Transaction>>
+        {
+            drop(self.hung.lock().await);
+            self.inner.begin().await
+        }
+    }
+
+    /// A server on a store that hangs while the lock is held.
+    fn state_on_a_store_that_hangs() -> (AppState, Arc<tokio::sync::Mutex<()>>) {
+        let hung = Arc::new(tokio::sync::Mutex::new(()));
+        let plugins = rustscale_core::Plugins::with_store(Arc::new(Hangs {
+            inner: Arc::new(rustscale_store_memory::MemoryStore::new()),
+            hung: Arc::clone(&hung),
+        }));
+        let state = AppState::new(
+            rustscale_core::Tailnet::new(plugins),
+            Arc::new(ControlKey::generate().unwrap()),
+            "http://localhost",
+        );
+        (state, hung)
+    }
+
     /// What `GET /health` answers.
     async fn health_of(app: &Router) -> (StatusCode, String) {
         let req = Request::get("/health").body(Body::empty()).unwrap();
@@ -997,10 +974,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn health_says_when_the_store_does_not_answer() {
-        let state = state().await;
+        let (state, hung) = state_on_a_store_that_hangs();
         let app = router(state.clone());
-        // Something holds the store, as a database that hangs would.
-        let held = state.tailnet.plugins().store.begin().await.unwrap();
+        let held = hung.lock().await;
         let (status, body) = health_of(&app).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, "the store does not answer");
@@ -1011,7 +987,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn health_names_recurring_work_that_is_not_running() {
-        let state = state().await;
+        let (state, hung) = state_on_a_store_that_hangs();
         let app = router(state.clone());
         let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
         state.background.run("steady", std::future::pending);
@@ -1034,7 +1010,7 @@ mod tests {
         let restarts = "rustscale_background_task_restarts_total{task=\"doomed\"}";
         assert_eq!(metrics::sample(&scrape, restarts), Some(1.0), "{scrape}");
         // Without the store it is both.
-        let held = state.tailnet.plugins().store.begin().await.unwrap();
+        let held = hung.lock().await;
         let (status, body) = health_of(&app).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(

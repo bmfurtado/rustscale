@@ -6,7 +6,7 @@ use super::*;
 /// name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registrations_at_once_get_distinct_addresses() {
-    let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let store = Arc::new(rustscale_store_sqlite::SqliteStore::temporary().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
     let net = Setup::on(store).key("good", Grant::user(user)).build();
 

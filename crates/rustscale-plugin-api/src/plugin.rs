@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::{
-    AuthProvider, DerpSource, DnsProvider, InteractiveAuth, PluginError, PluginResult, Service,
-    Store,
+    AuthProvider, DerpSource, DnsPropagation, DnsProvider, InteractiveAuth, PluginError,
+    PluginResult, Service, Store,
 };
 
 /// A plugin as the server's configuration file knows it: a name, and
@@ -80,6 +80,12 @@ pub enum Extension {
     /// Writes the DNS records for nodes' certificates, in place of a
     /// `[dns.certificates.provider]`. A server has one.
     Dns(Arc<dyn DnsProvider>),
+    /// Tells when a record that the DNS provider took can be seen by
+    /// those who look it up, and which records a name has in public. A
+    /// server has one; left out, rustscale asks the nameservers of the
+    /// zone itself. For a provider whose records cannot be looked up
+    /// that way.
+    DnsPropagation(Arc<dyn DnsPropagation>),
     /// The database, for a server with `backend = "plugin"` in its
     /// `[store]` section. A server has one.
     Store(Arc<dyn OpenStore>),

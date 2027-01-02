@@ -102,7 +102,7 @@ async fn a_node_is_renamed_when_its_device_is() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlapping_map_requests_do_not_undo_a_rename() {
     // A store that really suspends between reading and writing a node.
-    let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let store = Arc::new(rustscale_store_sqlite::SqliteStore::temporary().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
     let net = Setup::on(store).key("good", Grant::user(user)).build();
     let node = authorized(net.register(named(1, "web-0")).await.unwrap());

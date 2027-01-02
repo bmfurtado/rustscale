@@ -268,7 +268,7 @@ async fn operations_behind_a_stuck_one_wait_no_longer_than_the_limit() {
 /// The same on a store that really suspends, in real time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stuck_operation_frees_the_database() {
-    let store: Arc<dyn Store> = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let store: Arc<dyn Store> = Arc::new(rustscale_store_sqlite::SqliteStore::temporary().unwrap());
     let net = tailnet_with_a_stuck_provider(Arc::clone(&store), Duration::from_millis(300)).await;
 
     let err = net.register(input(1, 1, Some("stuck"))).await.unwrap_err();
@@ -304,22 +304,44 @@ async fn an_ephemeral_node_is_removed_even_if_the_first_attempt_times_out() {
     assert!(store.get_node(node.id).await.unwrap().is_none());
 }
 
-/// Building a netmap only reads. While the store is busy for longer
-/// than the limit it waits, rather than fail and have the node's map
-/// stream closed.
-#[tokio::test(start_paused = true)]
-async fn a_netmap_waits_out_a_busy_store() {
-    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+/// Building a netmap only reads, so it does not wait for an operation
+/// that holds the store, however long that takes, and it shows nothing
+/// of that operation until it is committed.
+async fn a_netmap_is_built_beside_an_open_transaction(store: Arc<dyn Store>) {
     let net = tailnet_with_a_stuck_provider(Arc::clone(&store), Duration::from_secs(10)).await;
     let node = authorized(net.register(input(2, 2, Some("good"))).await.unwrap());
+    assert_eq!(net.netmap(node.id).await.unwrap().unwrap().node, node);
 
+    // A peer joins, so the netmap above is out of date and the tailnet
+    // has to be read again.
+    let peer = authorized(net.register(input(3, 3, Some("good"))).await.unwrap());
+
+    // An operation that is halfway: it has changed the node and moved
+    // the generation, and not committed.
     let held = store.begin().await.unwrap();
-    let building = tokio::spawn({
-        let net = net.clone();
-        async move { net.netmap(node.id).await }
-    });
-    tokio::time::sleep(Duration::from_secs(25)).await;
-    assert!(!building.is_finished());
-    drop(held);
-    assert_eq!(building.await.unwrap().unwrap().unwrap().node, node);
+    let mut renamed = node.clone();
+    renamed.given_name = "renamed".into();
+    held.update_node(renamed.clone()).await.unwrap();
+    held.bump_generation().await.unwrap();
+
+    // Were the netmap to wait for the transaction, this would hang. It
+    // is not the one built above: that one did not have the peer.
+    let map = net.netmap(node.id).await.unwrap().unwrap();
+    assert_eq!(map.node, node);
+    assert_eq!(map.peers.len(), 1);
+    assert_eq!(map.peers[0].0.id, peer.id);
+
+    held.commit().await.unwrap();
+    assert_eq!(net.netmap(node.id).await.unwrap().unwrap().node, renamed);
+}
+
+#[tokio::test]
+async fn a_netmap_is_built_while_the_memory_store_is_busy() {
+    a_netmap_is_built_beside_an_open_transaction(Arc::new(MemoryStore::new())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_netmap_is_built_while_the_database_is_busy() {
+    let store = rustscale_store_sqlite::SqliteStore::temporary().unwrap();
+    a_netmap_is_built_beside_an_open_transaction(Arc::new(store)).await;
 }

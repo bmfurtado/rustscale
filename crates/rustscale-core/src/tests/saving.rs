@@ -101,7 +101,7 @@ fn personal_token(prefix: &str, user: UserId) -> PersonalToken {
 /// A tailnet with what [`Known`] lists. The store is one that really
 /// suspends.
 async fn tailnet(timeout: Duration) -> (Tailnet, Known, Arc<Permissive<RouteApprover>>) {
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::in_memory().unwrap());
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::temporary().unwrap());
     let user = store.create_user("alice").await.unwrap().id;
     let idle_user = store.create_user("erin").await.unwrap().id;
     let auth_key = store.create_auth_key(auth_key("stored")).await.unwrap().id;

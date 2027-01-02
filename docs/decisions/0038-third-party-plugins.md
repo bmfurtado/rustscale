@@ -31,7 +31,9 @@ code.
   before a plugin is asked, so a plugin does not see them. The policy
   engine stays ours: the policy commands, the API and the console expect
   Tailscale's format. A sixth kind, services that start and stop with
-  the server, came with [0045](0045-plugin-services.md).
+  the server, came with [0045](0045-plugin-services.md). A seventh, what
+  tells when a DNS record can be seen, came when our own check of that
+  became a plugin: one from outside takes its place.
 - **The configuration says that the database is a plugin's**, with
   `backend = "plugin"` in `[store]`, besides the plugin's own section. A
   server that changed to another database because a section came or went
@@ -65,7 +67,13 @@ be added without a rebuild.
 
 ## rustscale's own plugins come in the same way
 
-Added on 2027-01-02, when the maintainer chose it (#292).
+Added on 2027-01-02, when the maintainer chose it (#292). What they
+chose: our own plugins are loaded as `Plugin`s, the file stays as it is, a
+plugin names the keys it reads, and there is a kind of plugin for what
+tells when a DNS record can be seen. The other points below say how that
+was carried out so that a server does what it did before. They were not
+put to the maintainer one by one. One point was a choice of its own, which the
+maintainer made the same day: see the end of this section.
 
 What rustscale brings itself was wired into the server by hand, with its
 settings as types of the server's. So the way in for plugins was used by
@@ -73,8 +81,9 @@ the example plugin alone, and the server knew every setting of what are
 meant to be parts that can be left out.
 
 - **Our own plugins are `Plugin`s too**, and every server has them before
-  the ones its build adds. The fetched relays of `derp.urls` are the first;
-  the others follow one at a time.
+  the ones its build adds: the fetched relays of `derp.urls`, the DNS
+  provider of `[dns.certificates.provider]` and the look at a zone's
+  nameservers. The others follow one at a time.
 - **The configuration file does not change.** A plugin can name the keys
   of the file it reads, in place of a section of its own
   (`Plugin::reads`), and gets those keys and no others. The server no
@@ -91,6 +100,11 @@ meant to be parts that can be left out.
   section is off", could take any setting of the file, and could claim a
   whole section so that no misspelt key in it is refused. The server
   does not start with one.
+- **What is wrong with the settings of one of ours is said after what is
+  wrong between plugins**, as it was when the server read them itself.
+  Someone who has both a plugin that writes DNS records and a
+  `[dns.certificates.provider]` is told to leave one out, not that the
+  key of the one they meant to drop cannot be read.
 - **A Cargo feature still leaves a plugin out of a build.** A build
   without `derp-url` takes a file that asks for no fetched maps and
   refuses one that asks for some, as before.
@@ -98,6 +112,22 @@ meant to be parts that can be left out.
 The alternative was to move these settings to `[plugins.NAME]`, which
 would have every plugin configured alike. It changes a file that follows
 Headscale's where it can, for no gain to whoever runs a server.
+
+### A plugin's check takes the place of ours
+
+The maintainer chose this on 2027-01-02, over asking both.
+
+A build's plugin can add what tells when a DNS record can be seen. The
+server then asks that plugin alone, and starts even when our own check
+cannot find resolvers. A wrong `dns.certificates.resolvers` still stops
+it. Two such plugins from outside stop it too.
+
+The same check says whether a name is already in use in the zone, so
+with a plugin's check our own look at the zone's nameservers is not made
+at all. The alternative is to ask both and go by a record only when both
+see it. That guards against a plugin that answers too soon, but a
+provider whose records public DNS does not hold, which is what this kind
+of plugin is for, would still need our look to work.
 
 ## What it costs
 

@@ -232,7 +232,7 @@ async fn the_engine_never_goes_back_to_an_older_policy() {
 /// store kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn policy_changes_at_once_leave_the_engine_and_the_store_agreeing() {
-    let store = Arc::new(rustscale_store_sqlite::SqliteStore::in_memory().unwrap());
+    let store = Arc::new(rustscale_store_sqlite::SqliteStore::temporary().unwrap());
     store.create_user("alice").await.unwrap();
     let net = Setup::on(store.clone())
         .policy(Arc::new(WordPolicy::default()))

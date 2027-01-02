@@ -8,7 +8,7 @@ use anyhow::Context;
 use rustscale_plugin_api::types::ProviderIdentity;
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, OpenStore,
-    Plugin, PluginResult, RegistrationRequest, Service, StateCtx, async_trait,
+    Plugin, PluginError, PluginResult, RegistrationRequest, Service, StateCtx, async_trait,
 };
 
 use crate::config::{Config, StoreConfig};
@@ -20,7 +20,9 @@ pub(crate) struct Extensions {
     pub login: Vec<Arc<dyn InteractiveAuth>>,
     pub registration: Vec<Arc<dyn AuthProvider>>,
     pub relays: Vec<Arc<dyn DerpSource>>,
+    /// There is one in a server with `dns.certificates`.
     pub dns: Option<Arc<dyn DnsProvider>>,
+    pub dns_propagation: Option<Arc<dyn rustscale_plugin_api::DnsPropagation>>,
     /// There is one exactly when the configuration asks for a plugin's.
     pub store: Option<Arc<dyn OpenStore>>,
     /// Each with the name of its plugin. Only a server that serves
@@ -38,6 +40,12 @@ pub(crate) fn own() -> Vec<Arc<dyn Plugin>> {
         Arc::new(rustscale_derp_url::DerpUrl),
         #[cfg(not(feature = "derp-url"))]
         Arc::new(NoDerpUrl),
+        #[cfg(feature = "certificates")]
+        Arc::new(rustscale_dns_propagation::Propagation),
+        #[cfg(feature = "certificates")]
+        Arc::new(rustscale_dns_rfc2136::Rfc2136Plugin),
+        #[cfg(not(feature = "certificates"))]
+        Arc::new(NoCertificates),
     ]
 }
 
@@ -104,6 +112,10 @@ impl Plugin for NoDerpUrl {
     }
 }
 
+/// What rustscale's own plugin that tells when a DNS record can be seen
+/// is called.
+const OWN_PROPAGATION: &str = "dns-propagation";
+
 /// Whether a plugin that reads `named` reads `key` of the file: a key
 /// that is a table stands for all of it.
 fn is_read(named: &str, key: &str) -> bool {
@@ -111,19 +123,103 @@ fn is_read(named: &str, key: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
+/// Stands where the plugins for nodes' certificates would, in a build
+/// without them: it takes the settings they would, and a file that
+/// turns certificates on is told why it gets none.
+#[cfg(not(feature = "certificates"))]
+#[derive(Debug)]
+struct NoCertificates;
+
+#[cfg(not(feature = "certificates"))]
+impl Plugin for NoCertificates {
+    fn name(&self) -> &'static str {
+        "dns-certificates"
+    }
+
+    fn version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &[
+            "dns.certificates.enabled",
+            "dns.certificates.provider",
+            "dns.certificates.resolvers",
+        ]
+    }
+
+    fn build(&self, settings: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
+        use rustscale_plugin_api::PluginError;
+        use serde::Deserialize;
+        // As the plugins read them, so that a file is right or wrong
+        // for every build alike.
+        #[derive(Deserialize)]
+        #[serde(tag = "name", rename_all = "lowercase", deny_unknown_fields)]
+        #[allow(dead_code)]
+        enum Provider {
+            Rfc2136 {
+                server: String,
+                key_name: String,
+                key_algorithm: Option<String>,
+                key_path: std::path::PathBuf,
+            },
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Certificates {
+            enabled: bool,
+            provider: Option<Provider>,
+            resolvers: Vec<String>,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct Dns {
+            certificates: Certificates,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct File {
+            dns: Dns,
+        }
+        match settings.parse::<File>()?.dns.certificates.enabled {
+            false => Ok(Vec::new()),
+            true => Err(PluginError::Invalid(
+                "dns.certificates is enabled, but this build of rustscale leaves \
+                 certificates out (the `certificates` feature)"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
 impl Extensions {
     /// Build rustscale's own plugins and then those of `added`, the ones
     /// this build was given, that `config` has a section for, in the
     /// order the program lists them.
     pub(crate) fn build(config: &Config, added: &[Arc<dyn Plugin>]) -> anyhow::Result<Self> {
-        Self::build_from(config, own(), added)
+        Self::build_from(config, own(), added, true)
     }
 
-    /// As [`Self::build`], with `own` as rustscale's own plugins.
+    /// As [`Self::build`], for a command that works on the database of a
+    /// server that is stopped. It needs the database and nothing that a
+    /// server needs besides: not the key of a DNS provider, which the
+    /// one who runs the command may not be able to read.
+    pub(crate) fn build_for_command(
+        config: &Config,
+        added: &[Arc<dyn Plugin>],
+    ) -> anyhow::Result<Self> {
+        Self::build_from(config, own(), added, false)
+    }
+
+    /// As [`Self::build`], with `own` as rustscale's own plugins. A
+    /// build that is not `to_serve` passes over what is wrong with
+    /// their settings.
     fn build_from(
         config: &Config,
         own: Vec<Arc<dyn Plugin>>,
         added: &[Arc<dyn Plugin>],
+        to_serve: bool,
     ) -> anyhow::Result<Self> {
         // Only rustscale's own read keys of the file: one from outside
         // would run in every server unasked, could take any setting,
@@ -182,9 +278,16 @@ impl Extensions {
 
         let mut all = Self::default();
         let mut dns_from = None;
+        let mut propagation_from = None;
         let mut store_from = None;
+        // What is wrong with the settings of one of rustscale's own is
+        // said last: a plugin that takes its place, such as another DNS
+        // provider, is the mistake to mend first.
+        let mut own_errors = Vec::new();
         for plugin in &available {
             let name = plugin.name();
+            // Only rustscale's own read keys, and they come first.
+            let ours = !plugin.reads().is_empty();
             let added = match plugin.reads() {
                 [] => {
                     let Some(settings) = config.plugins.get(name) else {
@@ -201,7 +304,13 @@ impl Extensions {
                              which the server does not give to plugins"
                         )
                     })?;
-                    plugin.build(&settings)?
+                    match plugin.build(&settings) {
+                        Ok(added) => added,
+                        Err(error) => {
+                            own_errors.push((name, error));
+                            continue;
+                        }
+                    }
                 }
             };
             for extension in added {
@@ -209,6 +318,9 @@ impl Extensions {
                     Extension::Login(provider) => all.login.push(provider),
                     Extension::Registration(provider) => all.registration.push(provider),
                     Extension::Relays(source) => all.relays.push(source),
+                    // The provider of the configuration file. A
+                    // plugin's beside it is refused below.
+                    Extension::Dns(provider) if ours => all.dns = Some(provider),
                     Extension::Dns(provider) => {
                         if let Some(other) = dns_from.replace(name) {
                             anyhow::bail!(
@@ -217,6 +329,18 @@ impl Extensions {
                             );
                         }
                         all.dns = Some(provider);
+                    }
+                    // rustscale's own look at the zone's nameservers
+                    // gives way to a plugin's.
+                    Extension::DnsPropagation(check) if ours => all.dns_propagation = Some(check),
+                    Extension::DnsPropagation(check) => {
+                        if let Some(other) = propagation_from.replace(name) {
+                            anyhow::bail!(
+                                "[plugins.{other}] and [plugins.{name}] both tell when DNS \
+                                 records can be seen, and a server has one that does"
+                            );
+                        }
+                        all.dns_propagation = Some(check);
                     }
                     Extension::Store(store) => {
                         if let Some(other) = store_from.replace(name) {
@@ -237,7 +361,7 @@ impl Extensions {
         }
         if let Some(name) = dns_from {
             anyhow::ensure!(
-                config.dns.certificates.provider.is_none(),
+                !config.dns.certificates.names_a_provider(),
                 "[plugins.{name}] writes DNS records, and so does \
                  [dns.certificates.provider]; leave one of them out"
             );
@@ -279,6 +403,26 @@ impl Extensions {
                 );
             }
         }
+        // rustscale's own look at a zone's nameservers is not needed
+        // where a plugin's takes its place, so it does not matter there
+        // that it cannot be set up. Settings that are wrong still do.
+        if propagation_from.is_some() {
+            own_errors.retain(|(name, error)| {
+                *name != OWN_PROPAGATION || matches!(error, PluginError::Invalid(_))
+            });
+        }
+        if !to_serve {
+            return Ok(all);
+        }
+        if let Some((_, error)) = own_errors.into_iter().next() {
+            return Err(error.into());
+        }
+        anyhow::ensure!(
+            !config.dns.certificates.enabled || all.dns.is_some(),
+            "dns.certificates is enabled without a [dns.certificates.provider], and no plugin \
+             is one: the server needs one to publish the DNS records that prove a node holds \
+             its name"
+        );
         Ok(all)
     }
 }
@@ -437,20 +581,28 @@ mod tests {
     /// A public DNS with nothing at any name, which shows what is written
     /// at once.
     #[cfg(feature = "certificates")]
-    #[derive(Debug)]
-    struct Empty;
+    #[derive(Debug, Default)]
+    struct Empty {
+        /// The records it was asked to wait for, and the names it was
+        /// asked about.
+        waited_for: std::sync::Mutex<Vec<(String, String)>>,
+        looked_at: std::sync::Mutex<Vec<String>>,
+    }
 
     #[cfg(feature = "certificates")]
     #[async_trait]
     impl rustscale_plugin_api::DnsPropagation for Empty {
-        async fn wait_for_txt(&self, _: &Ctx, _: &str, _: &str) -> PluginResult<()> {
+        async fn wait_for_txt(&self, _: &Ctx, name: &str, value: &str) -> PluginResult<()> {
+            let asked = (name.to_owned(), value.to_owned());
+            self.waited_for.lock().unwrap().push(asked);
             Ok(())
         }
         async fn records_at(
             &self,
             _: &Ctx,
-            _: &str,
+            name: &str,
         ) -> PluginResult<Vec<rustscale_plugin_api::PublicRecord>> {
+            self.looked_at.lock().unwrap().push(name.to_owned());
             Ok(Vec::new())
         }
     }
@@ -638,17 +790,17 @@ mod tests {
             Extension::Dns(zone.clone()),
             Extension::Registration(Arc::new(Badges)),
         ];
-        let plugins = [fake("dns", adds), fake("other", vec![dns()])];
-        let on = config(&format!("{CERTIFICATES}[plugins.dns]"));
+        // Another plugin tells when a record can be seen, in place of
+        // rustscale's look at the zone's real nameservers.
+        let public = Arc::new(Empty::default());
+        let plugins = [
+            fake("dns", adds),
+            fake("other", vec![dns()]),
+            fake("look", vec![Extension::DnsPropagation(public.clone())]),
+        ];
+        let on = config(&format!("{CERTIFICATES}[plugins.dns]\n[plugins.look]"));
         check_config(&on, &plugins).unwrap();
         let tailnet = start(&on, &plugins).await.unwrap().tailnet;
-        assert!(tailnet.plugins().dns_propagation.is_some());
-
-        // The same server, but for the look at the real DNS.
-        let mut with_empty_dns = tailnet.plugins().clone();
-        with_empty_dns.dns_propagation = Some(Arc::new(Empty));
-        let tailnet =
-            rustscale_core::Tailnet::with_config(with_empty_dns, tailnet.config().clone());
         let profile = Default::default();
         tailnet
             .create_user(Actor::Admin, "alice", profile)
@@ -663,6 +815,14 @@ mod tests {
             .publish_challenge(&device.machine_key, &device.node_key, name, "TXT", &value)
             .await
             .unwrap();
+        // The server asked the plugin whether the name is in use, and
+        // then waited for the record until the plugin saw it.
+        assert_eq!(
+            *public.looked_at.lock().unwrap(),
+            ["printer.ts.example.com"]
+        );
+        let waited_for = public.waited_for.lock().unwrap().clone();
+        assert_eq!(waited_for, [(name.to_owned(), value.clone())]);
         let written = zone.0.lock().unwrap().clone();
         assert_eq!(written.len(), 1, "{written:?}");
         assert_eq!(written[0].name, name);
@@ -680,6 +840,79 @@ mod tests {
             let error = format!("{:#}", error.unwrap_err());
             assert!(error.contains(why), "{error}");
         }
+        // A plugin's own way to tell when a record can be seen takes the
+        // place of rustscale's look at the zone's nameservers. A server
+        // has one.
+        let looks = |name| {
+            let look = Extension::DnsPropagation(Arc::new(Empty::default()));
+            fake(name, vec![look])
+        };
+        let with = |extra: &str, more: &[Arc<dyn Plugin>]| {
+            let config = config(&format!("{CERTIFICATES}[plugins.dns]\n{extra}"));
+            let mut all = vec![plugins[0].clone()];
+            all.extend_from_slice(more);
+            Extensions::build(&config, &all)
+        };
+        let ours = with("", &[]).unwrap().dns_propagation.unwrap();
+        assert!(
+            format!("{ours:?}").contains("AuthoritativeCheck"),
+            "{ours:?}"
+        );
+        let theirs = with("[plugins.look]", &[looks("look")]).unwrap();
+        let theirs = format!("{:?}", theirs.dns_propagation.unwrap());
+        assert!(theirs.starts_with("Empty"), "{theirs}");
+        let two = "[plugins.look]\n[plugins.look-too]";
+        let error = with(two, &[looks("look"), looks("look-too")]).unwrap_err();
+        assert!(error.to_string().contains("both tell when"), "{error}");
+
+        // Where a plugin's takes its place, it does not matter that
+        // rustscale's own cannot be set up, as on a machine that names
+        // no resolvers. Settings that are wrong still matter.
+        #[derive(Debug)]
+        struct NoLook(bool);
+        impl Plugin for NoLook {
+            fn name(&self) -> &'static str {
+                OWN_PROPAGATION
+            }
+            fn version(&self) -> &'static str {
+                "1"
+            }
+            fn reads(&self) -> &'static [&'static str] {
+                &["dns.certificates.resolvers"]
+            }
+            fn build(&self, _: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
+                Err(match self.0 {
+                    true => PluginError::Invalid("a wrong resolver".into()),
+                    false => PluginError::Backend {
+                        plugin: OWN_PROPAGATION,
+                        source: "no resolvers".into(),
+                    },
+                })
+            }
+        }
+        let without_ours = |wrong_settings, extra: &str, more: &[Arc<dyn Plugin>]| {
+            let config = config(&format!("{CERTIFICATES}[plugins.dns]\n{extra}"));
+            let mut all = vec![plugins[0].clone()];
+            all.extend_from_slice(more);
+            let mut ours = super::own();
+            ours.retain(|plugin| plugin.name() != OWN_PROPAGATION);
+            ours.push(Arc::new(NoLook(wrong_settings)));
+            Extensions::build_from(&config, ours, &all, true)
+        };
+        let theirs = without_ours(false, "[plugins.look]", &[looks("look")]).unwrap();
+        assert!(theirs.dns_propagation.is_some());
+        let error = without_ours(false, "", &[]).unwrap_err();
+        assert!(error.to_string().contains("no resolvers"), "{error}");
+        let error = without_ours(true, "[plugins.look]", &[looks("look")]).unwrap_err();
+        assert!(error.to_string().contains("a wrong resolver"), "{error}");
+
+        // A command that works on a stopped server's database does not
+        // need the key of the provider.
+        let unreadable = config(&format!("{CERTIFICATES}{own}"));
+        let error = Extensions::build(&unreadable, &[]).unwrap_err();
+        assert!(error.to_string().contains("key_path /none"), "{error}");
+        Extensions::build_for_command(&unreadable, &[]).unwrap();
+
         // Another plugin does not make up for the missing provider.
         let without = config(&format!("{CERTIFICATES}[plugins.login]"));
         let error = check_config(&without, &[fake("login", vec![login("acme")])]).unwrap_err();
@@ -1057,7 +1290,7 @@ mod tests {
         let given = |config: &Config| {
             let mut ours = own();
             ours.push(plugin.clone());
-            Extensions::build_from(config, ours, &[])?;
+            Extensions::build_from(config, ours, &[], true)?;
             anyhow::Ok(plugin.1.lock().unwrap().pop().unwrap())
         };
 
@@ -1101,7 +1334,7 @@ mod tests {
             let keys = Box::leak(Box::new([key]));
             let mut ours = own();
             ours.push(reads(keys));
-            let error = Extensions::build_from(&file(""), ours, &[]).unwrap_err();
+            let error = Extensions::build_from(&file(""), ours, &[], true).unwrap_err();
             let error = error.to_string();
             assert!(error.contains(&format!("reads {key} of")), "{error}");
         }

@@ -132,7 +132,7 @@ async fn a_role_taken_away_meanwhile_creates_no_credentials() {
 async fn a_role_taken_away_at_any_point_lets_no_token_be_stored_after() {
     let (mut demoted_first, mut demoted_after) = (false, false);
     for polls in 0.. {
-        let store: Arc<dyn Store> = Arc::new(SqliteStore::in_memory().unwrap());
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::temporary().unwrap());
         let (net, alice) = with_alice(&store).await;
         let mut creation = pin!(net.create_personal_token(Actor::User(alice), token(alice)));
         let mut left = polls;

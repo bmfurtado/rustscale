@@ -6,6 +6,10 @@
 //! nameserver, and the answer counts only if it is signed with the same
 //! key.
 
+mod plugin;
+
+pub use plugin::Rfc2136Plugin;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;

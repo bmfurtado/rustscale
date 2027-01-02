@@ -2896,6 +2896,8 @@ dependencies = [
  "hickory-proto",
  "once_cell",
  "rustscale-plugin-api",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2905,10 +2907,14 @@ dependencies = [
 name = "rustscale-dns-rfc2136"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "hickory-net",
  "hickory-proto",
  "once_cell",
  "rustscale-plugin-api",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]

@@ -5,7 +5,7 @@ use rustscale_plugin_api::testing::store as suite;
 use super::*;
 
 fn store() -> SqliteStore {
-    SqliteStore::in_memory().unwrap()
+    SqliteStore::temporary().unwrap()
 }
 
 rustscale_plugin_api::store_tests!(Arc::new(store()));
@@ -198,4 +198,30 @@ async fn a_transaction_the_database_ended_refuses_further_calls() {
     assert!(tx.commit().await.is_err());
     assert!(store.list_users().await.unwrap().is_empty());
     store.begin().await.unwrap().commit().await.unwrap();
+}
+
+/// Reads beside an open transaction depend on it.
+#[tokio::test]
+async fn the_database_is_in_wal_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |store: SqliteStore| async move {
+        store
+            .read(|conn| {
+                conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                    .map_err(backend)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(mode(store()).await, "wal");
+    // Also a database that something left in another mode.
+    let path = dir.path().join("db.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    let left: String = conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(left, "delete");
+    conn.execute_batch("CREATE TABLE other (x)").unwrap();
+    drop(conn);
+    assert_eq!(mode(SqliteStore::open(&path).unwrap()).await, "wal");
 }

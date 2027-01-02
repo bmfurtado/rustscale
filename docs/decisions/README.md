@@ -17,11 +17,11 @@ another status.
 | --- | --- | --- |
 | [0001](0001-language-and-license.md) | Rust, BSD-3-Clause, monorepo | accepted |
 | [0002](0002-plugin-traits.md) | Plugin seams are traits in one API crate | accepted, the traits have changed since: 0029, 0030, 0033, 0038, 0045 |
-| [0003](0003-sqlite-store.md) | SQLite storage through rusqlite, one crate per database | accepted |
+| [0003](0003-sqlite-store.md) | SQLite storage through rusqlite, one crate per database | accepted; a read-only connection accepted 2027-01-02 |
 | [0004](0004-policy-engine.md) | Tailscale policy files, checked against Tailscale's own output | accepted, how the core asks the engine: 0030 |
 | [0005](0005-oidc-login.md) | Browser login through OpenID Connect | accepted, the login trait: 0033 |
 | [0006](0006-magicdns-names.md) | MagicDNS names | accepted |
-| [0007](0007-transactions.md) | Operations happen whole or not at all | accepted, replaced in part by 0029 |
+| [0007](0007-transactions.md) | Operations happen whole or not at all | accepted, replaced in part by 0029; reads that never wait accepted 2027-01-02 |
 | [0008](0008-derp-relays.md) | Tailscale's public DERP relays by default | accepted |
 | [0009](0009-routes.md) | Subnet routes and exit nodes | accepted |
 | [0010](0010-tailscale-ssh.md) | Tailscale SSH rules | accepted |
