@@ -85,31 +85,34 @@ pub async fn fetch(client: &reqwest::Client, url: &str) -> anyhow::Result<Newest
     parse(&body)
 }
 
-/// Read the list at `url` now and every six hours for as long as the
-/// process runs, and tell `tailnet` what it names. A read that fails
-/// keeps what the last one that worked said; until one has worked, it is
-/// tried again every 30 seconds. The server does not wait for the first
-/// read: the list is someone else's service.
-pub fn follow(tailnet: Tailnet, url: String) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+/// What the list is read with.
+pub fn client() -> anyhow::Result<reqwest::Client> {
     // Redirects are not followed: the list is read from where the
     // configuration says, not from wherever that place points.
     let client = reqwest::Client::builder()
         .timeout(TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    Ok(tokio::spawn(repeat(async move || {
-        match fetch(&client, &url).await {
-            Ok(newest) => {
-                tracing::debug!(?newest, "read the newest Tailscale clients");
-                tailnet.set_newest_clients(newest);
-                true
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "reading the newest Tailscale clients failed");
-                false
-            }
+        .redirect(reqwest::redirect::Policy::none());
+    Ok(client.build()?)
+}
+
+/// Read the list at `url` now and every six hours, without end, and
+/// tell `tailnet` what it names. A read that fails keeps what the last
+/// one that worked said; until one has worked, it is tried again every
+/// 30 seconds. The server does not wait for the first read: the list is
+/// someone else's service.
+pub async fn follow(tailnet: Tailnet, client: reqwest::Client, url: String) {
+    repeat(async move || match fetch(&client, &url).await {
+        Ok(newest) => {
+            tracing::debug!(?newest, "read the newest Tailscale clients");
+            tailnet.set_newest_clients(newest);
+            true
         }
-    })))
+        Err(e) => {
+            tracing::warn!(error = %e, "reading the newest Tailscale clients failed");
+            false
+        }
+    })
+    .await
 }
 
 /// Call `read`, which says whether it worked, every [`INTERVAL`], and

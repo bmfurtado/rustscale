@@ -310,6 +310,12 @@ pub trait InteractiveAuth: Send + Sync + fmt::Debug {
     fn vouches_for(&self, identity: &ProviderIdentity) -> bool;
 
     /// Say where to send the browser for `login`.
+    ///
+    /// A provider that cannot be asked now fails with
+    /// [`PluginError::Unavailable`](crate::PluginError::Unavailable):
+    /// the person is then shown a page that says the provider does not
+    /// answer and to try again in a few minutes, and the device goes on
+    /// waiting. Any other error is shown as a failure of the server.
     async fn begin(&self, ctx: &Ctx, login: &LoginRequest) -> PluginResult<LoginStart>;
 
     /// Judge the provider's answer. An answer that proves nothing, down

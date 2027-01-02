@@ -21,6 +21,8 @@ const PASSWORD_HASH: &str = "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZ
 pub struct Dex {
     container: Container,
     issuer: String,
+    /// Where it listens, inside and outside Docker.
+    port: u16,
     _config_dir: tempfile::TempDir,
 }
 
@@ -110,13 +112,28 @@ staticPasswords:
         let dex = Self {
             container,
             issuer,
+            port,
             _config_dir: config_dir,
         };
-        dex.wait_ready(port)?;
+        dex.wait_ready()?;
         Ok(dex)
     }
 
-    fn wait_ready(&self, port: u16) -> anyhow::Result<()> {
+    /// Take Dex down, as a provider is that has not started yet or is
+    /// being restarted: nobody listens at its address.
+    pub fn stop(&self) -> anyhow::Result<()> {
+        self.container.stop()
+    }
+
+    /// Bring Dex back at the same address after [`stop`](Self::stop). It
+    /// keeps nothing from before: its storage is memory.
+    pub fn start_again(&self) -> anyhow::Result<()> {
+        self.container.start()?;
+        self.wait_ready()
+    }
+
+    fn wait_ready(&self) -> anyhow::Result<()> {
+        let port = self.port;
         let url = format!("http://127.0.0.1:{port}/dex/.well-known/openid-configuration");
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {

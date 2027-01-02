@@ -11,6 +11,7 @@
 pub mod admin;
 pub mod api;
 mod app;
+mod background;
 #[cfg(feature = "client-versions")]
 pub mod client_versions;
 mod clients;
@@ -36,6 +37,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::Router;
 use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rustscale_auth_preauth::PreAuthKeys;
 use rustscale_core::{CoreConfig, Plugins, Tailnet};
@@ -51,6 +53,7 @@ use crate::metrics::Metrics;
 use crate::plugins::Extensions;
 
 pub use crate::app::App;
+pub use crate::background::Background;
 
 /// What every request handler needs.
 #[derive(Debug, Clone)]
@@ -61,6 +64,8 @@ pub struct AppState {
     /// trailing slash. Login URLs handed to clients are built on it.
     pub server_url: Arc<str>,
     pub metrics: Arc<Metrics>,
+    /// The server's recurring work.
+    pub background: Background,
     written_peers: Arc<control::peers::WrittenPeers>,
     /// Whether programs may call the API under `/api/v2`. The admin
     /// console calls it either way.
@@ -108,6 +113,7 @@ impl AppState {
             tailnet,
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
+            background: Background::new(Arc::clone(&metrics)),
             metrics,
             written_peers: Arc::default(),
             api_enabled: true,
@@ -186,8 +192,11 @@ impl AppState {
         plugins: &[Arc<dyn Plugin>],
     ) -> anyhow::Result<Self> {
         let metrics = Arc::new(Metrics::new());
-        let (tailnet, services) = tailnet_from(config, plugins, Some(&metrics)).await?;
+        let background = Background::new(Arc::clone(&metrics));
+        let (tailnet, services) =
+            tailnet_from(config, plugins, Some(&metrics), &background).await?;
         let mut state = Self::with_metrics(tailnet, control_key, &config.server_url, metrics);
+        state.background = background;
         state.services = services;
         state.api_enabled = config.api.enabled;
         state.default_policy = config.policy.default;
@@ -271,11 +280,14 @@ fn is_there(path: &std::path::Path) -> anyhow::Result<bool> {
 
 /// Build the tailnet from config by instantiating the selected plugins,
 /// and put the stored policy in force. With OIDC configured this contacts
-/// the provider, and fails if it cannot be reached. Takes no plugins but
-/// rustscale's own, and starts nothing that runs beside the server, so
-/// the relays at `derp.urls` are not read; see [`AppState::build`].
+/// the provider, and fails if it cannot be reached, unless the config
+/// says to start all the same. Takes no plugins but rustscale's own,
+/// and starts nothing that runs beside the server, so the relays at
+/// `derp.urls` are not read; see [`AppState::build`], which also lets
+/// the tailnet's recurring work be stopped and asked after: here it
+/// runs for as long as the process.
 pub async fn build_tailnet(config: &Config) -> anyhow::Result<Tailnet> {
-    let (tailnet, _not_started) = tailnet_from(config, &[], None).await?;
+    let (tailnet, _not_started) = tailnet_from(config, &[], None, &Background::detached()).await?;
     Ok(tailnet)
 }
 
@@ -345,6 +357,7 @@ async fn tailnet_from(
     config: &Config,
     plugins: &[Arc<dyn Plugin>],
     metrics: Option<&Arc<Metrics>>,
+    background: &Background,
 ) -> anyhow::Result<(Tailnet, services::Services)> {
     // First, so that a mistake in their settings is found before the
     // database is touched.
@@ -365,27 +378,28 @@ async fn tailnet_from(
         // says. A provider that cannot be reached, or does not answer as
         // the issuer the config names, may be started without: a provider
         // that is down behind its proxy answers wrongly too, so the two
-        // cannot be told apart.
+        // cannot be told apart. It is among the providers all the same,
+        // and is asked again when somebody logs in through it.
         let section = oidc.section();
-        let settings = oidc_settings(oidc)?;
-        match oidc_discover(settings).await {
-            Ok(login) => {
-                tracing::info!(%section, issuer = %oidc.issuer, "OIDC login enabled");
-                plugins.interactive.push(login);
-            }
+        let (login, asked) = match oidc_login(oidc_settings(oidc)?).await {
+            Ok(made) => made,
+            Err(error) => return Err(error.context(section)),
+        };
+        match asked {
+            Ok(()) => tracing::info!(%section, issuer = %oidc.issuer, "OIDC login enabled"),
             Err(error) if !oidc.only_start_if_oidc_is_available && provider_unreachable(&error) => {
                 tracing::warn!(
                     %section,
                     issuer = %oidc.issuer,
                     error = format!("{error:#}"),
-                    "OIDC login is not available and stays off until the server is restarted \
-                 (check the issuer if the provider is up); \
-                     without another provider, \
-                     nodes without a pre-auth key wait for `rustscale nodes register`"
+                    "the OIDC provider does not answer (check the issuer if it is up): \
+                     logins through it fail until it does, and it is asked again \
+                     whenever somebody logs in"
                 )
             }
             Err(error) => return Err(error.context(section)),
         }
+        plugins.interactive.push(login);
     }
     plugins.interactive.extend(extensions.login);
     login::check_providers(&config.server_url, &plugins.interactive)?;
@@ -445,7 +459,17 @@ async fn tailnet_from(
         (&config.dns.extra_records_path, config.read_extra_records()?)
     {
         tailnet.set_extra_records(records);
-        follow_extra_records(tailnet.clone(), path.clone(), text);
+        background.run("extra-records", {
+            let (tailnet, path) = (tailnet.clone(), path.clone());
+            // Only the first run knows what the tailnet was given. One
+            // started again cannot tell what the run before it got to,
+            // and gives the tailnet whatever the file holds.
+            let read_at_start = std::sync::Mutex::new(Some(text));
+            move || {
+                let mut known = read_at_start.lock().unwrap_or_else(|e| e.into_inner());
+                follow_extra_records(tailnet.clone(), path.clone(), known.take())
+            }
+        });
     }
     // Ephemeral nodes left over from before the restart get the same
     // time to come back as ones that disconnect now.
@@ -453,10 +477,16 @@ async fn tailnet_from(
         .remove_inactive_ephemeral_nodes()
         .await
         .context("reading the stored nodes")?;
-    note_connected_nodes(tailnet.clone());
+    background.run("connected-nodes", {
+        let tailnet = tailnet.clone();
+        move || note_connected_nodes(tailnet.clone())
+    });
     if let Some((interval, timeout)) = config.node.routes.ha.enabled() {
         tracing::info!(?interval, ?timeout, "probing routers that share a subnet");
-        probe_routers(tailnet.clone(), &config.server_url, interval, timeout);
+        let (tailnet, server_url) = (tailnet.clone(), config.server_url.clone());
+        background.run("router-probes", move || {
+            probe_routers(tailnet.clone(), server_url.clone(), interval, timeout)
+        });
     }
     services.extend(extensions.services);
     Ok((tailnet, services::Services::new(services)))
@@ -544,45 +574,45 @@ fn dns_plugins(
 /// early.
 const NOTE_CONNECTED_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-fn note_connected_nodes(tailnet: Tailnet) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(NOTE_CONNECTED_INTERVAL).await;
-            if let Err(e) = tailnet.note_connected_nodes().await {
-                tracing::warn!(error = %e, "noting which nodes are connected");
-            }
+async fn note_connected_nodes(tailnet: Tailnet) {
+    loop {
+        tokio::time::sleep(NOTE_CONNECTED_INTERVAL).await;
+        if let Err(e) = tailnet.note_connected_nodes().await {
+            tracing::warn!(error = %e, "noting which nodes are connected");
         }
-    });
+    }
 }
 
-/// Every `interval`, for as long as the process runs, ask the routers
-/// that share a subnet to call the server back, and move their subnets
-/// away from those that do not within `timeout`.
-fn probe_routers(tailnet: Tailnet, server_url: &str, interval: Duration, timeout: Duration) {
-    let server_url = server_url.to_owned();
-    tokio::spawn(async move {
-        let mut rounds = tokio::time::interval(interval);
-        // A round that was held up is not made up for by two in a row.
-        rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            rounds.tick().await;
-            let send = |node, id: &str| {
-                tailnet.send_ping(
-                    node,
-                    rustscale_core::Ping {
-                        url: control::ping_response_url(&server_url, id),
-                        url_is_noise: true,
-                        types: String::new(),
-                        payload: Vec::new(),
-                        log: false,
-                    },
-                )
-            };
-            if let Err(e) = tailnet.probe_routers(timeout, send).await {
-                tracing::warn!(error = %e, "probing routers failed");
-            }
+/// Every `interval`, ask the routers that share a subnet to call the
+/// server back, and move their subnets away from those that do not
+/// within `timeout`.
+async fn probe_routers(
+    tailnet: Tailnet,
+    server_url: String,
+    interval: Duration,
+    timeout: Duration,
+) {
+    let mut rounds = tokio::time::interval(interval);
+    // A round that was held up is not made up for by two in a row.
+    rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        rounds.tick().await;
+        let send = |node, id: &str| {
+            tailnet.send_ping(
+                node,
+                rustscale_core::Ping {
+                    url: control::ping_response_url(&server_url, id),
+                    url_is_noise: true,
+                    types: String::new(),
+                    payload: Vec::new(),
+                    log: false,
+                },
+            )
+        };
+        if let Err(e) = tailnet.probe_routers(timeout, send).await {
+            tracing::warn!(error = %e, "probing routers failed");
         }
-    });
+    }
 }
 
 /// How often the extra records file is read again.
@@ -592,13 +622,18 @@ const EXTRA_RECORDS_INTERVAL: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 
-/// Read the extra records file again and again for as long as the
-/// process runs, and give the tailnet its records whenever its text is
-/// not `last` any more. A file that is missing or cannot be used leaves
+/// Read the extra records file again and again, and give the tailnet
+/// its records whenever its text is
+/// not `last` any more; with no `last`, at the first reading whatever it
+/// holds. A file that is missing or cannot be used leaves
 /// the records as they were: it may be in the middle of being replaced,
 /// and names that vanish for a moment break more than stale ones.
-fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: String) {
-    tokio::spawn(async move {
+async fn follow_extra_records(
+    tailnet: Tailnet,
+    path: std::path::PathBuf,
+    mut last: Option<String>,
+) {
+    {
         let mut unreadable = false;
         loop {
             tokio::time::sleep(EXTRA_RECORDS_INTERVAL).await;
@@ -615,7 +650,7 @@ fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: St
                 }
             };
             unreadable = false;
-            if text == last {
+            if last.as_ref() == Some(&text) {
                 continue;
             }
             match config::extra_records_from_json(&text) {
@@ -629,9 +664,9 @@ fn follow_extra_records(tailnet: Tailnet, path: std::path::PathBuf, mut last: St
                 Err(error) => tracing::warn!(path = %path.display(), %error,
                     "the extra records file cannot be used; keeping the last records"),
             }
-            last = text;
+            last = Some(text);
         }
-    });
+    }
 }
 
 /// The provider settings the config describes.
@@ -655,14 +690,18 @@ fn oidc_settings(oidc: &config::OidcConfig) -> anyhow::Result<rustscale_auth_oid
     })
 }
 
-/// Ask the provider how to log in through it.
+/// The provider of `settings`, and what came of asking it how to log in
+/// through it. Settings that can never work are the error of the whole.
 #[cfg(feature = "oidc")]
-async fn oidc_discover(
+async fn oidc_login(
     settings: rustscale_auth_oidc::OidcConfig,
-) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
-    Ok(Arc::new(
-        rustscale_auth_oidc::OidcLogin::discover(settings).await?,
-    ))
+) -> anyhow::Result<(
+    Arc<dyn rustscale_plugin_api::InteractiveAuth>,
+    anyhow::Result<()>,
+)> {
+    let login = Arc::new(rustscale_auth_oidc::OidcLogin::new(settings)?);
+    let asked = login.discover_now().await.map_err(anyhow::Error::from);
+    Ok((login, asked))
 }
 
 /// Whether `error` came from asking the provider (no answer, or not the
@@ -699,9 +738,12 @@ fn oidc_settings(_: &config::OidcConfig) -> anyhow::Result<NoOidc> {
 }
 
 #[cfg(not(feature = "oidc"))]
-async fn oidc_discover(
+async fn oidc_login(
     settings: NoOidc,
-) -> anyhow::Result<Arc<dyn rustscale_plugin_api::InteractiveAuth>> {
+) -> anyhow::Result<(
+    Arc<dyn rustscale_plugin_api::InteractiveAuth>,
+    anyhow::Result<()>,
+)> {
     match settings {}
 }
 
@@ -720,12 +762,59 @@ impl VersionInfo {
     }
 }
 
+/// How long the store has to answer for the server to count as healthy:
+/// longer than a large write holds it, shorter than a health check waits.
+const HEALTH_STORE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `GET /health`: whether the server can serve its clients, which it
+/// cannot without its store. The answer is 503 while the store fails or
+/// does not answer in time, and 200 with a first line `ok` otherwise.
+///
+/// A piece of recurring work that has ended and waits to be started
+/// again is named on a line of its own after `ok`. It does not make the
+/// answer 503: clients stay connected without any of it, and a proxy
+/// that takes the server out over it would disconnect them all
+/// (`docs/decisions/0046-health-endpoint.md`). Anybody can ask, so the
+/// answer names what is wrong and not why: that is in the log.
+async fn health(axum::extract::State(state): axum::extract::State<AppState>) -> Response {
+    let asked = tokio::time::timeout(HEALTH_STORE_TIMEOUT, state.tailnet.ask_store());
+    let store = match asked.await {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "health check: the store fails");
+            Some("the store fails")
+        }
+        Err(_) => {
+            tracing::warn!(within = ?HEALTH_STORE_TIMEOUT, "health check: the store does not answer");
+            Some("the store does not answer")
+        }
+    };
+    let mut lines = vec![store.unwrap_or("ok").to_owned()];
+    for task in state.background.not_running() {
+        lines.push(format!("background task {task} is not running"));
+    }
+    for work in state.services.not_running() {
+        lines.push(format!("plugin work {work} is not running"));
+    }
+    let status = match store {
+        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
+        None => StatusCode::OK,
+    };
+    // A server with nothing wrong answers `ok` and no more, which is
+    // what scripts compare with.
+    let body = match lines.len() {
+        1 => lines.remove(0),
+        _ => lines.join("\n") + "\n",
+    };
+    (status, body).into_response()
+}
+
 /// The public router: everything Tailscale clients reach. Serve it with
 /// the peer's `SocketAddr` as connection info, or nothing is limited by
 /// address.
 pub fn router(state: AppState) -> Router {
     let router = Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health))
         .route(
             "/version",
             get(|| async { axum::Json(VersionInfo::current()) }),
@@ -887,10 +976,144 @@ mod tests {
         )
     }
 
+    /// What `GET /health` answers.
+    async fn health_of(app: &Router) -> (StatusCode, String) {
+        let req = Request::get("/health").body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
     #[tokio::test]
     async fn health_returns_ok() {
-        let (status, _) = call(&router(state().await), "GET", "/health", None).await;
+        let (status, body) = health_of(&router(state().await)).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_says_when_the_store_does_not_answer() {
+        let state = state().await;
+        let app = router(state.clone());
+        // Something holds the store, as a database that hangs would.
+        let held = state.tailnet.plugins().store.begin().await.unwrap();
+        let (status, body) = health_of(&app).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, "the store does not answer");
+        drop(held);
+        let (status, body) = health_of(&app).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_names_recurring_work_that_is_not_running() {
+        let state = state().await;
+        let app = router(state.clone());
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        state.background.run("steady", std::future::pending);
+        state.background.run("doomed", {
+            let broken = Arc::clone(&broken);
+            move || {
+                let broken = Arc::clone(&broken);
+                async move {
+                    assert!(!broken.load(std::sync::atomic::Ordering::Relaxed), "broken");
+                    std::future::pending().await
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+        // Said, but no reason to take the server away from its clients.
+        let (status, body) = health_of(&app).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok\nbackground task doomed is not running\n");
+        let scrape = metrics::scrape(&state).await;
+        let restarts = "rustscale_background_task_restarts_total{task=\"doomed\"}";
+        assert_eq!(metrics::sample(&scrape, restarts), Some(1.0), "{scrape}");
+        // Without the store it is both.
+        let held = state.tailnet.plugins().store.begin().await.unwrap();
+        let (status, body) = health_of(&app).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            "the store does not answer\nbackground task doomed is not running\n"
+        );
+        drop(held);
+
+        // It is started again by itself, and once it runs the server is
+        // healthy again.
+        broken.store(false, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let (status, body) = health_of(&app).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+
+        // Nothing is asked after once the work has been stopped.
+        state.background.stop().await;
+        let (status, body) = health_of(&app).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+    }
+
+    /// The task that follows the extra records file, started again after
+    /// it ended, does not know what the tailnet was last given.
+    #[tokio::test]
+    async fn following_the_extra_records_file_again_starts_from_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.json");
+        let at_start = r#"[{"name": "a.example.com", "type": "A", "value": "192.0.2.1"}]"#;
+        std::fs::write(&path, at_start).unwrap();
+        let tailnet = state().await.tailnet;
+        let given = || tailnet.extra_records().len();
+        let follow = |last: Option<&str>| {
+            let following =
+                follow_extra_records(tailnet.clone(), path.clone(), last.map(str::to_owned));
+            tokio::time::timeout(EXTRA_RECORDS_INTERVAL * 6, following)
+        };
+
+        // The file changed and was changed back while the tailnet kept
+        // other records: a run that goes by the text read at start sees
+        // nothing to do, one that was started again gives the tailnet
+        // the file's.
+        assert_eq!(given(), 0);
+        follow(Some(at_start)).await.unwrap_err();
+        assert_eq!(given(), 0);
+        follow(None).await.unwrap_err();
+        assert_eq!(given(), 1);
+    }
+
+    /// What a server started from a config keeps doing on its own is
+    /// there to be stopped: nothing of it runs on beside the server.
+    #[tokio::test]
+    async fn a_servers_recurring_work_is_held_by_its_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("records.json");
+        std::fs::write(&records, "[]").unwrap();
+        let cfg = Config::from_toml(&format!(
+            "{NO_FETCHING}[store]\nbackend = \"memory\"\n\
+             [dns]\nextra_records_path = {records:?}\n\
+             [node.routes.ha]\nprobe_interval = \"30s\"\n"
+        ))
+        .unwrap();
+        let key = Arc::new(ControlKey::generate().unwrap());
+        let state = AppState::build(&cfg, key, &[]).await.unwrap();
+        let tailnet = state.tailnet.clone();
+        assert!(state.background.not_running().is_empty());
+
+        // The file is followed while the work runs, and no longer once
+        // it is stopped.
+        let record = r#"[{"name": "a.example.com", "type": "A", "value": "192.0.2.1"}]"#;
+        std::fs::write(&records, record).unwrap();
+        let wait = Duration::from_secs(10);
+        let followed = async {
+            while tailnet.extra_records().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(wait, followed).await.unwrap();
+        state.background.stop().await;
+        std::fs::write(&records, "[]").unwrap();
+        tokio::time::sleep(EXTRA_RECORDS_INTERVAL * 6).await;
+        assert_eq!(tailnet.extra_records().len(), 1);
     }
 
     #[tokio::test]
@@ -3387,7 +3610,7 @@ mod tests {
     }
 
     /// A provider nobody listens at: the server refuses to start, unless
-    /// told to start without OIDC login.
+    /// told to start all the same.
     #[cfg(feature = "oidc")]
     #[tokio::test]
     async fn an_unreachable_oidc_provider_stops_startup_unless_told_otherwise() {
@@ -3437,14 +3660,19 @@ mod tests {
                 format!("{error:#}").contains("invalid OIDC configuration"),
                 "{issuer:?} {client_id:?}: {error:#}"
             );
+            // It says which provider's settings they are.
+            assert!(
+                format!("{error:#}").starts_with("[oidc]"),
+                "{issuer:?} {client_id:?}: {error:#}"
+            );
         }
 
         let tailnet = build_tailnet(&config("only_start_if_oidc_is_available = false\n"))
             .await
             .unwrap();
-        // It runs as a server without OIDC: a node without a key waits
-        // for an administrator.
-        assert!(tailnet.plugins().interactive.is_empty());
+        // The provider is there, to be asked again when somebody logs
+        // in: `login::tests` has what such a login is shown.
+        assert_eq!(tailnet.plugins().interactive.len(), 1);
 
         // Each provider is asked, and says for itself whether the server
         // may start without it.
@@ -3465,7 +3693,8 @@ mod tests {
         assert!(format!("{error:#}").contains("partners"), "{error:#}");
         let without = two("only_start_if_oidc_is_available = false\n");
         let tailnet = build_tailnet(&without).await.unwrap();
-        assert!(tailnet.plugins().interactive.is_empty());
+        let names = tailnet.plugins().interactive.iter().map(|p| p.name());
+        assert_eq!(names.collect::<Vec<_>>(), ["oidc", "partners"]);
     }
 
     #[tokio::test]

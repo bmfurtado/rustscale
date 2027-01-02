@@ -105,3 +105,99 @@ async fn the_policy_engine_has_the_last_word_on_the_relays_nodes_are_sent() {
     assert!(net.derp_map().await.unwrap().regions.is_empty());
     assert!(net.warn_if_policy_leaves_no_relays().await);
 }
+
+/// A relay source that answers with one region, or fails when told to.
+#[derive(Debug, Default)]
+struct Flaky {
+    fails: std::sync::atomic::AtomicBool,
+    region: std::sync::atomic::AtomicU32,
+}
+
+impl Flaky {
+    fn answers(&self, region: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.region.store(region, Relaxed);
+        self.fails.store(false, Relaxed);
+    }
+
+    fn fails(&self) {
+        self.fails.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[async_trait]
+impl rustscale_plugin_api::DerpSource for Flaky {
+    fn name(&self) -> &'static str {
+        "flaky"
+    }
+
+    async fn derp_map(&self, _: &Ctx) -> PluginResult<DerpMap> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.fails.load(Relaxed) {
+            return Err(PluginError::Backend {
+                plugin: "flaky",
+                source: "no answer".into(),
+            });
+        }
+        Ok(DerpMap {
+            regions: vec![DerpRegion {
+                id: self.region.load(Relaxed),
+                code: String::new(),
+                name: String::new(),
+                avoid: false,
+                no_measure_no_home: false,
+                nodes: vec![],
+            }],
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_relay_source_that_fails_is_taken_at_its_last_answer() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let user = store.create_user("alice").await.unwrap().id;
+    let mut plugins = Plugins::with_store(Arc::clone(&store));
+    plugins.auth.push(Arc::new(KeyAuth {
+        key: "good",
+        grant: Grant::user(user),
+    }));
+    let flaky = Arc::new(Flaky::default());
+    plugins.derp = vec![
+        flaky.clone(),
+        Arc::new(StaticDerpSource(DerpMap {
+            regions: vec![DerpRegion {
+                id: 9,
+                code: String::new(),
+                name: String::new(),
+                avoid: false,
+                no_measure_no_home: false,
+                nodes: vec![],
+            }],
+        })),
+    ];
+    let net = Tailnet::new(plugins);
+    let node = authorized(net.register(input(1, 1, Some("good"))).await.unwrap());
+    let relays = async || {
+        let map = net.netmap(node.id).await?;
+        let ids = map.unwrap().derp.regions.iter().map(|r| r.id).collect();
+        Ok::<Vec<u32>, CoreError>(ids)
+    };
+
+    // Nobody knows the relays of a source that has never answered: a map
+    // without them would be a map that takes them away.
+    flaky.fails();
+    assert!(relays().await.is_err());
+
+    flaky.answers(1);
+    assert_eq!(relays().await.unwrap(), [1, 9]);
+    flaky.fails();
+    assert_eq!(relays().await.unwrap(), [1, 9]);
+    assert_eq!(net.configured_derp_map().await.unwrap().regions.len(), 2);
+
+    // What it answers once it is back replaces what was kept, and is
+    // what is kept from then on.
+    flaky.answers(2);
+    assert_eq!(relays().await.unwrap(), [2, 9]);
+    flaky.fails();
+    assert_eq!(relays().await.unwrap(), [2, 9]);
+}
