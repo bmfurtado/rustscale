@@ -80,7 +80,7 @@ impl Tailnet {
         check_zone_name(name, &config.base_domain).map_err(PluginError::Invalid)?;
         let created = within(&self.ctx(), async {
             let tx = self.store().begin().await?;
-            still_may(&*tx, by, Action::PlaceDevices).await?;
+            still_may(&*tx, by, Action::WriteDns).await?;
             let mut settings = tx.tailnet_settings().await?;
             if !settings.zones.insert(name.to_owned()) {
                 return Ok(None);
@@ -127,7 +127,7 @@ impl Tailnet {
         let ctx = self.ctx();
         let deleted = within(&ctx, async {
             let tx = self.store().begin().await?;
-            still_may(&*tx, by, Action::PlaceDevices).await?;
+            still_may(&*tx, by, Action::WriteDns).await?;
             let mut settings = tx.tailnet_settings().await?;
             let before = settings.zones.clone();
             if !settings.zones.remove(name) {

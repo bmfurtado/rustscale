@@ -105,7 +105,7 @@ async fn refusals(net: &Tailnet, by: Actor, node: NodeId) -> Vec<(&'static str, 
         ),
         (
             "create_zone",
-            PlaceDevices,
+            WriteDns,
             refused(net.create_zone(by, "den").await),
         ),
         (
@@ -115,7 +115,7 @@ async fn refusals(net: &Tailnet, by: Actor, node: NodeId) -> Vec<(&'static str, 
         ),
         (
             "delete_zone",
-            PlaceDevices,
+            WriteDns,
             refused(net.delete_zone(by, "nowhere").await),
         ),
         (
