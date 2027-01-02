@@ -281,18 +281,26 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
     // that a plugin that has started is also told when the server stops.
     // A plugin may take its time, and the signals to stop are already
     // ours to act on: one that comes meanwhile ends the start.
-    tokio::select! {
-        started = state.start_services() => started?,
+    // `Some` when the server does not run after all: why, unless it was
+    // asked to stop.
+    let ended = tokio::select! {
+        started = state.start_services_only() => started.err().map(Some),
         () = signals.next() => {
             tracing::info!("asked to stop while plugins were starting");
-            tokio::select! {
-                () = state.stop_services(CLEANUP) => return Ok(()),
-                () = signals.next() => {
-                    tracing::warn!("asked to stop again: exiting without cleaning up");
-                    std::process::exit(1);
-                }
+            Some(None)
+        }
+    };
+    if let Some(why) = ended {
+        // Here and not inside the start, which the signal cuts short:
+        // what has started is stopped whichever of the two ended it.
+        tokio::select! {
+            () = state.stop_services(CLEANUP) => {}
+            () = signals.next() => {
+                tracing::warn!("asked to stop again: exiting without cleaning up");
+                std::process::exit(1);
             }
         }
+        return why.map_or(Ok(()), Err);
     }
 
     // The stored policy can take relays away too; that is said apart

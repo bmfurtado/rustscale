@@ -60,7 +60,9 @@ impl Services {
 
     /// Start every service, one after the other. The first that fails or
     /// takes longer than [`START_LIMIT`] is the error, which names its
-    /// plugin; the ones started before it are stopped again.
+    /// plugin. The caller then calls [`stop`](Self::stop), as it does
+    /// when it gives up waiting for this: that is not done here, where
+    /// giving up would cut it short.
     pub(crate) async fn start(
         &self,
         tailnet: &Tailnet,
@@ -82,10 +84,7 @@ impl Services {
                     START_LIMIT.as_secs()
                 )),
             };
-            if let Err(error) = started {
-                self.stop(tailnet, crate::app::CLEANUP).await;
-                return Err(error);
-            }
+            started?;
             tracing::debug!(plugin, "service started");
         }
         Ok(())

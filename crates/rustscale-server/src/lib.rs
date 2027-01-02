@@ -131,8 +131,21 @@ impl AppState {
     /// Start what is started with a server: the services of plugins,
     /// and the reading of the relays at `derp.urls`. Until then a state
     /// from [`build`](Self::build) answers requests without them. The
-    /// first service that fails to start is the error.
+    /// first service that fails to start is the error, and what had
+    /// started by then is stopped again.
     pub async fn start_services(&self) -> anyhow::Result<()> {
+        let started = self.start_services_only().await;
+        if started.is_err() {
+            self.stop_services(app::CLEANUP).await;
+        }
+        started
+    }
+
+    /// [`start_services`](Self::start_services) for a caller that may
+    /// give up waiting for it: nothing is stopped when a start fails, so
+    /// the caller calls [`stop_services`](Self::stop_services) then, and
+    /// when it has given up.
+    pub(crate) async fn start_services_only(&self) -> anyhow::Result<()> {
         self.services.start(&self.tailnet, &self.metrics).await
     }
 
