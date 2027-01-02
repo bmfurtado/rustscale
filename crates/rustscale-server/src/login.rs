@@ -364,6 +364,18 @@ pub(crate) fn provider_silent() -> Response {
     )
 }
 
+/// The provider does not answer, so nobody can be sent there to log in.
+fn provider_down(title: &str) -> Response {
+    message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Try again later",
+        &format!(
+            "{title} does not answer, so nobody can log in through it now. \
+             Try again in a few minutes."
+        ),
+    )
+}
+
 pub(crate) fn with_cookie(mut response: Response, cookie: &str) -> Response {
     if let Ok(value) = HeaderValue::from_str(cookie) {
         response.headers_mut().append(header::SET_COOKIE, value);
@@ -564,6 +576,11 @@ pub(crate) async fn begin_login(
     };
     let start = match provider.begin(&ctx, &request).await {
         Ok(start) => start,
+        // The provider could not be asked, and nothing has begun.
+        Err(PluginError::Unavailable { source, .. }) => {
+            tracing::warn!(provider = provider.name(), error = %source, "a login could not start");
+            return provider_down(provider.title());
+        }
         Err(e) => {
             tracing::error!(provider = provider.name(), error = %e, "starting a login failed");
             return failed();

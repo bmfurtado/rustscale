@@ -530,3 +530,125 @@ async fn nodes_are_told_each_others_client_versions_and_who_administers() {
     let on_web = c.map_stream(3, "").await.next().await.unwrap();
     assert!(on_web["Node"]["CapMap"].get(admin).is_none());
 }
+
+/// A policy engine that lets every node reach every other, and fails to
+/// answer while it is told to.
+#[derive(Debug, Default)]
+struct Faulty(AtomicBool);
+
+impl rustscale_plugin_api::PolicyEngine for Faulty {
+    fn name(&self) -> &'static str {
+        "faulty"
+    }
+
+    fn check(
+        &self,
+        _: &rustscale_plugin_api::Ctx,
+        _: Option<rustscale_plugin_api::TailnetView<'_>>,
+        _: &str,
+    ) -> rustscale_plugin_api::PluginResult<()> {
+        Ok(())
+    }
+
+    fn set_policy(
+        &self,
+        _: &rustscale_plugin_api::Ctx,
+        _: Option<&str>,
+    ) -> rustscale_plugin_api::PluginResult<()> {
+        Ok(())
+    }
+
+    fn check_tags(
+        &self,
+        _: &rustscale_plugin_api::Ctx,
+        _: &[rustscale_types::User],
+        _: rustscale_plugin_api::TagGiver<'_>,
+        _: &std::collections::BTreeSet<String>,
+    ) -> rustscale_plugin_api::PluginResult<()> {
+        Ok(())
+    }
+
+    fn evaluate(
+        &self,
+        _: &rustscale_plugin_api::Ctx,
+        view: rustscale_plugin_api::TailnetView<'_>,
+    ) -> rustscale_plugin_api::PluginResult<Arc<dyn rustscale_plugin_api::TailnetPolicy>> {
+        if self.0.load(Ordering::Relaxed) {
+            return Err(rustscale_plugin_api::PluginError::Backend {
+                plugin: "faulty",
+                source: "no answer".into(),
+            });
+        }
+        Ok(Arc::new(rustscale_plugin_api::AllowAll::new(view)))
+    }
+}
+
+#[tokio::test]
+async fn a_map_that_cannot_be_built_leaves_streams_open_and_is_built_again() {
+    pause_clock();
+    let engine = Arc::new(Faulty::default());
+    let store = Arc::new(rustscale_store_memory::MemoryStore::new());
+    let mut plugins = rustscale_core::Plugins::with_store(store);
+    plugins
+        .auth
+        .push(Arc::new(rustscale_auth_preauth::PreAuthKeys::new()));
+    plugins.policy = Some(engine.clone());
+    let server = serve(AppState::new(
+        rustscale_core::Tailnet::new(plugins),
+        Arc::new(ControlKey::generate().unwrap()),
+        "http://localhost",
+    ))
+    .await;
+    let key = server
+        .auth_key(
+            "alice",
+            rustscale_auth_preauth::KeyOptions {
+                reusable: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let failed = || async {
+        let scrape = crate::metrics::scrape(&server.state).await;
+        crate::metrics::sample(&scrape, "rustscale_map_builds_failed_total").unwrap()
+    };
+
+    let mut a = server.connect(1).await;
+    a.register(1, "node-a", Some(&key)).await;
+    let mut stream_a = a.map_stream(1, "").await;
+    let first = stream_a.next().await.unwrap();
+    assert_eq!(first["Node"]["Key"], node_key(1));
+    assert_eq!(failed().await, 0.0);
+
+    // The engine stops answering, and a second node joins: the first
+    // one's map cannot be built, and neither can the second one's.
+    engine.0.store(true, Ordering::Relaxed);
+    let mut b = server.connect(2).await;
+    b.register(2, "node-b", Some(&key)).await;
+    let mut stream_b = b.map_stream(2, "").await;
+    // Long enough for the waits between tries to have become the
+    // longest.
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let tries = failed().await;
+    // Each stream tried after 1, 2, 4, 8, 16 and then every 30 seconds:
+    // more than once, and not in a loop.
+    assert!((8.0..=20.0).contains(&tries), "{tries} tries");
+    // Both nodes are still connected.
+    assert_eq!(server.state.tailnet.connected_nodes(), 2);
+
+    // Once the engine answers again, both are sent what they missed,
+    // with nothing else having to change.
+    engine.0.store(false, Ordering::Relaxed);
+    tokio::time::sleep(LONGEST_MAP_RETRY).await;
+    let with_peer = stream_a
+        .until("the second node as a peer", |m| {
+            m["Peers"][0]["Key"] == node_key(2)
+        })
+        .await;
+    assert_eq!(with_peer["Node"]["Key"], node_key(1));
+    // The second node's stream was kept alive meanwhile.
+    let first = stream_b
+        .until("its first map", |m| m["Node"]["Key"] == node_key(2))
+        .await;
+    assert_eq!(first["Peers"][0]["Key"], node_key(1));
+}

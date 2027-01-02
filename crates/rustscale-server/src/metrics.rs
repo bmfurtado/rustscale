@@ -78,6 +78,11 @@ struct KindLabels {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct TaskLabels {
+    task: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
 struct WorkLabels {
     plugin: String,
     work: &'static str,
@@ -104,6 +109,8 @@ pub struct Metrics {
     nodes_connected: Gauge,
     registrations: Family<OutcomeLabels, Counter>,
     map_responses: Family<KindLabels, Counter>,
+    map_builds_failed: Counter,
+    task_restarts: Family<TaskLabels, Counter>,
     http_requests: Family<RequestLabels, Counter>,
     http_duration: Family<RouteLabels, Histogram>,
     store_duration: store::Timings,
@@ -136,6 +143,20 @@ impl Metrics {
             "map_responses_sent",
             "Map responses sent to clients, by what they carried",
             map_responses.clone(),
+        );
+        let map_builds_failed = Counter::default();
+        registry.register(
+            "map_builds_failed",
+            "Times a node's network map could not be built for its open map stream, \
+             which stays open and tries again",
+            map_builds_failed.clone(),
+        );
+        let task_restarts = Family::<TaskLabels, Counter>::default();
+        registry.register(
+            "background_task_restarts",
+            "Times a piece of the server's recurring work ended or panicked \
+             and was started again, by the task",
+            task_restarts.clone(),
         );
         let http_requests = Family::<RequestLabels, Counter>::default();
         registry.register(
@@ -172,6 +193,8 @@ impl Metrics {
             nodes_connected,
             registrations,
             map_responses,
+            map_builds_failed,
+            task_restarts,
             http_requests,
             http_duration,
             store_duration,
@@ -217,8 +240,16 @@ impl Metrics {
         self.map_responses.get_or_create(&KindLabels { kind }).inc();
     }
 
+    pub(crate) fn map_build_failed(&self) {
+        self.map_builds_failed.inc();
+    }
+
+    pub(crate) fn background_task_restarted(&self, task: &'static str) {
+        self.task_restarts.get_or_create(&TaskLabels { task }).inc();
+    }
+
     /// Everything, in the text format Prometheus scrapes.
-    fn encode(&self) -> Result<String, std::fmt::Error> {
+    pub(crate) fn encode(&self) -> Result<String, std::fmt::Error> {
         let mut text = String::new();
         prometheus_client::encoding::text::encode(&mut text, &self.registry)?;
         Ok(text)

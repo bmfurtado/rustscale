@@ -1,4 +1,4 @@
-# 0046: The core is told who asks for every change, and checks and records it
+# 0047: The core is told who asks for every change, and checks and records it
 
 Status: accepted. The maintainer chose this on 2027-01-02.
 

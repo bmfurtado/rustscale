@@ -441,49 +441,75 @@ fn an_expired_node_is_cut_off_until_its_user_logs_in_again() {
 
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
-fn a_server_started_without_its_oidc_provider_has_an_administrator_approve_logins() {
+fn a_server_started_before_its_oidc_provider_logs_people_in_once_it_is_up() {
     require_docker!();
     let net = Network::create().unwrap();
     let relay = start_relay!(&net).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_rustscale"));
-    // Nobody listens at the issuer.
-    let oidc = |extra: &str| {
+    let port = free_port().unwrap();
+    let callback = format!("http://host.docker.internal:{port}/oidc/callback");
+    // Dex has its address and is down, as after a reboot of the machine
+    // both run on.
+    let dex = Dex::start(&net, "127.0.0.1", &callback).unwrap();
+    dex.stop().unwrap();
+    let config = |extra: &str| {
         format!(
-            "{}\n[oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"rustscale\"\n\
-             client_secret = \"s\"\n{extra}",
-            relay.rustscale_config()
+            "{}\n{}",
+            relay.rustscale_config(),
+            dex.rustscale_config(extra)
         )
     };
-    let refused = RustscaleProcess::start(bin, &oidc("")).unwrap_err();
+    let refused = RustscaleProcess::start_on(bin, port, &config("")).unwrap_err();
     assert!(!format!("{refused:#}").contains("listening"), "{refused:#}");
 
-    let server =
-        RustscaleProcess::start(bin, &oidc("only_start_if_oidc_is_available = false\n")).unwrap();
+    let anyway = config("only_start_if_oidc_is_available = false\n");
+    let server = RustscaleProcess::start_on(bin, port, &anyway).unwrap();
     assert!(
-        server.logs().contains("OIDC login is not available"),
+        server.logs().contains("the OIDC provider does not answer"),
         "{}",
         server.logs()
     );
     server.create_user("alice").unwrap();
 
-    // A login goes the way it does on a server without `[oidc]`: to a
-    // page that waits for the administrator, not to the provider.
+    // A login is told that the provider is why it cannot go on. An
+    // administrator can still let the device in.
     let a = TailscaleNode::start(&net, "node-a").unwrap();
     let url = a
         .start_login(&server.login_server(), Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     let page = browser().get(&url).unwrap();
-    assert_eq!(page.status, 200, "{}", page.body);
-    assert!(
-        page.body.contains("rustscale nodes register"),
-        "{}",
-        page.body
-    );
+    assert_eq!(page.status, 503, "{}", page.body);
+    assert!(page.body.contains("does not answer"), "{}", page.body);
     let node = server.register_node("alice", &url).unwrap();
     assert_eq!(node["hostname"], "node-a");
     a.wait_running(Duration::from_secs(60))
         .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
     assert_eq!(a.account().unwrap().0, "alice@local");
+
+    // Dex comes up. Nobody restarts the server or tells it: a login
+    // soon after goes through Dex.
+    dex.start_again().unwrap();
+    let b = TailscaleNode::start(&net, "node-b").unwrap();
+    let login_server = b.with_address(&server.login_server()).unwrap();
+    let url = b
+        .start_login(&login_server, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    let browser = browser();
+    let page = eventually(
+        Duration::from_secs(60),
+        || server.logs(),
+        || {
+            let reached = dex.log_in(&browser, &url, "bob@example.com");
+            reached.map_err(|e| format!("no login that reaches Dex: {e:#}"))
+        },
+    );
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("bob@example.com"), "{}", page.body);
+    let done = browser.confirm_device(&page).unwrap();
+    assert_eq!(done.status, 200, "{}", done.body);
+    b.wait_running(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\nServer log:\n{}", server.logs()));
+    assert_eq!(b.account().unwrap().0, "bob@example.com");
 }
 
 /// A login held under a check rule goes through once the owner of the
