@@ -261,14 +261,17 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
     let state = AppState::build(&config, Arc::new(control_key), plugins).await?;
     #[cfg(feature = "derp-server")]
     let state = {
-        let relay = crate::derp::start(&config, &state.tailnet).await?;
+        let relay = crate::derp::start(&config, &state.tailnet, &state.background).await?;
         state.with_relay(relay)
     };
 
     #[cfg(feature = "client-versions")]
     if config.auto_update.check_client_versions {
         let url = config.auto_update.client_versions_url.clone();
-        crate::client_versions::follow(state.tailnet.clone(), url)?;
+        let (tailnet, client) = (state.tailnet.clone(), crate::client_versions::client()?);
+        state.background.run("client-versions", move || {
+            crate::client_versions::follow(tailnet.clone(), client.clone(), url.clone())
+        });
     }
 
     // The stored policy can take relays away too; that is said apart
@@ -329,6 +332,7 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
             .with_graceful_shutdown(stopped(shutdown_rx.clone()))
     });
     let tailnet = state.tailnet.clone();
+    let background = state.background.clone();
     let listener = Public::new(listener, &state);
     let router = connections::service(crate::router(state));
     let stop_public = stopped(shutdown_rx.clone());
@@ -362,6 +366,9 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
     // that take their time must not take it from the provider.
     let cleanup = async {
         stopped(shutdown_rx.clone()).await;
+        // Nothing recurring begins while the server stops. What was
+        // under way under the operation deadline ends with it.
+        background.stop().await;
         // The streams still open end with the process. It writes to the
         // store under the deadline every operation has.
         let noting = async {

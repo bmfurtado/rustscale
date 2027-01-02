@@ -205,8 +205,14 @@ async fn the_refresh_task_reports_changes_and_retries_unread_urls_sooner() {
     let changes = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&changes);
     let hour = Duration::from_secs(3600);
-    let task = source.spawn_refresh(hour, move || {
-        counter.fetch_add(1, Ordering::SeqCst);
+    let task = tokio::spawn({
+        let source = Arc::clone(&source);
+        async move {
+            let count = || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            };
+            source.keep_fresh(hour, count).await
+        }
     });
     // Let the task run up to its sleep, then move the clock by `time`
     // and let the fetch that follows finish. The clock only advances by
@@ -254,7 +260,10 @@ async fn an_unread_url_is_retried_without_asking_the_others_more_often() {
     assert_eq!((good_served.requests(), down_served.requests()), (1, 1));
 
     let hour = Duration::from_secs(3600);
-    let task = source.spawn_refresh(hour, || {});
+    let task = tokio::spawn({
+        let source = Arc::clone(&source);
+        async move { source.keep_fresh(hour, || {}).await }
+    });
     let pass = async |time: Duration| {
         tokio::time::sleep(time).await;
         for _ in 0..200 {

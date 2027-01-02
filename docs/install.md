@@ -344,8 +344,15 @@ What one address (for IPv6, one /64) can hold at once:
 Proxies and tunnels that only pass WebSocket upgrades, Cloudflare's among
 them, do not work.
 
-`GET /health` answers `ok` while the server runs, for a proxy's or an
-orchestrator's health check.
+`GET /health` answers `ok`, for a proxy's or an orchestrator's health
+check. It answers 503 instead, with a line for each thing that is wrong,
+while the database does not answer within a second, or while a piece of
+the work the server does on its own (probing routers, following the
+extra records file, fetching relay maps and the like) has ended and
+waits to be started again. Such a task is started again by itself, after
+a second at first and after up to a minute if it keeps ending; the log
+says why it ended, and `rustscale_background_task_restarts_total` counts
+it (see [metrics.md](metrics.md)).
 
 ## HTTPS certificates for nodes
 

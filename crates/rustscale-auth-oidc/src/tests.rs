@@ -37,6 +37,8 @@ struct IdpState {
     userinfo: HashMap<String, Value>,
     next: u32,
     discoveries: u32,
+    /// Whether the discovery document is not to be had now.
+    down: bool,
 }
 
 #[derive(Clone)]
@@ -94,6 +96,7 @@ impl Idp {
             userinfo: HashMap::new(),
             next: 0,
             discoveries: 0,
+            down: false,
         })));
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -197,11 +200,14 @@ impl Idp {
     }
 }
 
-async fn discovery(State(idp): State<Idp>) -> Json<Value> {
+async fn discovery(State(idp): State<Idp>) -> Result<Json<Value>, StatusCode> {
     let mut idp = idp.0.lock().unwrap();
     idp.discoveries += 1;
+    if idp.down {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
     let issuer = &idp.issuer;
-    Json(json!({
+    Ok(Json(json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}/authorize"),
         "token_endpoint": format!("{issuer}/token"),
@@ -210,7 +216,7 @@ async fn discovery(State(idp): State<Idp>) -> Json<Value> {
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["EdDSA"],
-    }))
+    })))
 }
 
 async fn jwks(State(idp): State<Idp>) -> Json<Value> {
@@ -798,15 +804,67 @@ async fn rotated_signing_keys_are_picked_up() {
 
     // Later, a token signed with the new key triggers one re-discovery.
     {
-        let mut provider = oidc.provider.write().await;
+        let mut discovery = oidc.provider.write().await;
         let earlier = Instant::now() - MIN_REDISCOVERY_INTERVAL - Duration::from_secs(1);
-        *provider = Arc::new(Provider {
+        let provider = discovery.provider.take().unwrap();
+        discovery.provider = Some(Arc::new(Provider {
             client: provider.client.clone(),
             discovered: earlier,
-        });
+        }));
     }
     identity(login(&oidc, &idp, "alice", Tamper::default()).await);
     assert_eq!(idp.0.lock().unwrap().discoveries, 2);
+}
+
+#[tokio::test]
+async fn a_provider_that_was_down_at_first_is_used_once_it_answers() {
+    let idp = Idp::start().await;
+    idp.0.lock().unwrap().down = true;
+    let discoveries = || idp.0.lock().unwrap().discoveries;
+
+    // As a server does that must not start without the provider.
+    let error = OidcLogin::discover(idp.config()).await.err().unwrap();
+    assert!(matches!(error, OidcError::Discovery { .. }), "{error}");
+    assert_eq!(discoveries(), 1);
+
+    // One that starts anyway has the provider, which is not asked until
+    // somebody logs in and knows its own users meanwhile.
+    let oidc = OidcLogin::new(idp.config()).unwrap();
+    assert_eq!(discoveries(), 1);
+    assert_eq!(oidc.title(), "127.0.0.1");
+    assert!(oidc.vouches_for(&ProviderIdentity {
+        issuer: idp.issuer(),
+        subject: "alice".into(),
+    }));
+    let request = LoginRequest {
+        state: "0".repeat(64),
+        callback_url: REDIRECT.into(),
+        purpose: LoginPurpose::Join,
+        started: SystemTime::now(),
+    };
+    // A login asks it, and fails in the way that says nothing was done
+    // and the provider is why.
+    let error = oidc.begin(&ctx(), &request).await.err().unwrap();
+    assert!(matches!(error, PluginError::Unchanged { .. }), "{error}");
+    assert_eq!(discoveries(), 2);
+    // Another one right away does not ask again.
+    let error = oidc.begin(&ctx(), &request).await.err().unwrap();
+    assert!(matches!(error, PluginError::Unchanged { .. }), "{error}");
+    assert_eq!(discoveries(), 2);
+
+    // The provider comes back. Nothing tells the server: the next login
+    // that may ask finds out, and goes through.
+    idp.0.lock().unwrap().down = false;
+    assert!(oidc.begin(&ctx(), &request).await.is_err());
+    {
+        let mut discovery = oidc.provider.write().await;
+        let failed = discovery.failed.as_mut().unwrap();
+        *failed -= MIN_DISCOVERY_RETRY_INTERVAL;
+    }
+    identity(login(&oidc, &idp, "alice", Tamper::default()).await);
+    assert_eq!(discoveries(), 3);
+    identity(login(&oidc, &idp, "bob", Tamper::default()).await);
+    assert_eq!(discoveries(), 3);
 }
 
 #[tokio::test]

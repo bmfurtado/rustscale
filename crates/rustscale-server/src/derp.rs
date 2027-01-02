@@ -148,7 +148,11 @@ pub(crate) fn load_key(server: &DerpServer) -> anyhow::Result<RelayKey> {
 /// Start what `[derp.server]` asks for: the relay, to be served by
 /// [`routes`], and the STUN server on its UDP port. `None` when the
 /// relay is not enabled.
-pub async fn start(config: &Config, tailnet: &Tailnet) -> anyhow::Result<Option<Arc<Relay>>> {
+pub async fn start(
+    config: &Config,
+    tailnet: &Tailnet,
+    background: &crate::Background,
+) -> anyhow::Result<Option<Arc<Relay>>> {
     let server = &config.derp.server;
     if !server.enabled {
         return Ok(None);
@@ -170,7 +174,11 @@ pub async fn start(config: &Config, tailnet: &Tailnet) -> anyhow::Result<Option<
         .await
         .with_context(|| format!("binding STUN on UDP {}", server.stun_listen_addr))?;
     let stun_addr = socket.local_addr()?;
-    tokio::spawn(stun::serve(socket));
+    let socket = Arc::new(socket);
+    background.run("stun", move || {
+        let socket = Arc::clone(&socket);
+        async move { stun::serve(&socket).await }
+    });
 
     if config.server_url.starts_with("http://") {
         tracing::warn!(

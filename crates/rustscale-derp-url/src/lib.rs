@@ -4,7 +4,7 @@
 
 mod wire;
 
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
@@ -241,34 +241,27 @@ impl UrlDerpSource {
         maps.iter().any(Option::is_none)
     }
 
-    /// Fetch again every `interval` for as long as the process runs, and
-    /// call `on_change` whenever the map this source serves has changed.
-    /// A URL that has never been read is retried sooner, on its own.
-    pub fn spawn_refresh(
-        self: &Arc<Self>,
-        interval: Duration,
-        on_change: impl Fn() + Send + 'static,
-    ) -> tokio::task::JoinHandle<()> {
+    /// Fetch again every `interval`, without end, and call `on_change`
+    /// whenever the map this source serves has changed. A URL that has
+    /// never been read is retried sooner, on its own.
+    pub async fn keep_fresh(&self, interval: Duration, on_change: impl Fn()) {
         use tokio::time::Instant;
-        let source = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut next_full = Instant::now() + interval;
-            loop {
-                let retry_at = Instant::now() + RETRY_INTERVAL;
-                let refresh = if source.is_incomplete() && retry_at < next_full {
-                    tokio::time::sleep_until(retry_at).await;
-                    source.retry_unread().await
-                } else {
-                    tokio::time::sleep_until(next_full).await;
-                    next_full = Instant::now() + interval;
-                    source.refresh().await
-                };
-                if refresh.changed {
-                    tracing::info!("the fetched DERP map changed");
-                    on_change();
-                }
+        let mut next_full = Instant::now() + interval;
+        loop {
+            let retry_at = Instant::now() + RETRY_INTERVAL;
+            let refresh = if self.is_incomplete() && retry_at < next_full {
+                tokio::time::sleep_until(retry_at).await;
+                self.retry_unread().await
+            } else {
+                tokio::time::sleep_until(next_full).await;
+                next_full = Instant::now() + interval;
+                self.refresh().await
+            };
+            if refresh.changed {
+                tracing::info!("the fetched DERP map changed");
+                on_change();
             }
-        })
+        }
     }
 }
 

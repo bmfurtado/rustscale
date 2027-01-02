@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ipnet::IpNet;
 use rustscale_plugin_api::{Ctx, TailnetPolicy};
@@ -360,7 +361,24 @@ impl Tailnet {
 
     /// Everything node `id` should currently be told, or `None` if the
     /// node no longer exists.
+    ///
+    /// What makes this fail (the store, the policy engine, a relay
+    /// source) fails it for every node alike, and every open map stream
+    /// asks. So the log says when it starts to fail and when it works
+    /// again, not once for each node.
     pub async fn netmap(&self, id: NodeId) -> CoreResult<Option<NetMap>> {
-        build(self, id).await
+        let built = build(self, id).await;
+        let failed_before = self.inner.maps_fail.swap(built.is_err(), Ordering::Relaxed);
+        match &built {
+            Err(error) if !failed_before => tracing::error!(
+                node = id.0,
+                %error,
+                "building network maps fails; nodes keep the map they have until it works again"
+            ),
+            Err(error) => tracing::debug!(node = id.0, %error, "building a network map"),
+            Ok(_) if failed_before => tracing::info!("building network maps works again"),
+            Ok(_) => {}
+        }
+        built
     }
 }

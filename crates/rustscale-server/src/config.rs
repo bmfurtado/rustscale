@@ -305,8 +305,9 @@ pub struct OidcConfig {
     pub use_expiry_from_token: bool,
     /// Whether the server refuses to start while the provider cannot be
     /// reached or does not answer as this issuer. Set to false, it starts
-    /// without OIDC login instead, and stays without it until it is
-    /// restarted. A mistyped issuer on a host that answers looks the same.
+    /// all the same: logins through the provider fail until it answers,
+    /// and it is asked again when somebody logs in. A mistyped issuer on
+    /// a host that answers looks the same.
     #[serde(default = "yes")]
     pub only_start_if_oidc_is_available: bool,
 }
