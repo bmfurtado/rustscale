@@ -225,6 +225,17 @@ pub(super) async fn create(
             (None, Some(held))
         }
         Caller::User { id, .. } => (Some(*id), None),
+        // The administrator is no user, so a key of theirs is for
+        // tagged devices too; any tag may be given.
+        Caller::Admin => {
+            if tags.is_empty() {
+                return Err(ApiError::bad_request(
+                    "a key created at the admin socket through the API must give tags: \
+                     set capabilities.devices.create.tags",
+                ));
+            }
+            (None, None)
+        }
     };
     let now = SystemTime::now();
     let opts = KeyOptions {

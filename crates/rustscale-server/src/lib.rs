@@ -672,9 +672,14 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The admin API router, to be served on the admin socket only.
+/// The admin API router, to be served on the admin socket only: the
+/// socket's own routes, and the API with every request taken as the
+/// administrator's.
 pub fn admin_router(state: AppState) -> Router {
-    admin::routes().with_state(state)
+    admin::routes()
+        .merge(api::routes())
+        .layer(axum::Extension(api::auth::AtTheSocket))
+        .with_state(state)
 }
 
 /// The metrics router, to be served on the metrics listener only: what
@@ -2319,34 +2324,43 @@ mod tests {
     async fn admin_settings_are_shown_and_changed_while_running() {
         let state = state().await;
         let app = admin_router(state.clone());
-        let settings = "/v1/settings";
-        let (status, shown) = call(&app, "GET", settings, None).await;
+        // The API's settings, served at the socket to its
+        // administrator without a token.
+        let settings = "/api/v2/tailnet/-/settings";
+        let shown =
+            |approval: bool| json!({"devicesApprovalOn": approval, "devicesAutoUpdatesOn": false});
+        let (status, now) = call(&app, "GET", settings, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(shown, json!({"device_approval": false}));
+        assert_eq!(now, shown(false));
 
-        let on = json!({"device_approval": true});
-        let (status, changed) = call(&app, "PUT", settings, Some(on.clone())).await;
+        let turn_on = json!({"devicesApprovalOn": true});
+        let (status, changed) = call(&app, "PATCH", settings, Some(turn_on)).await;
         assert_eq!(status, StatusCode::OK);
+        let on = shown(true);
         assert_eq!(changed, on);
         assert!(state.tailnet.device_approval().await.unwrap());
         // A setting that is not named stays as it is.
-        let (status, kept) = call(&app, "PUT", settings, Some(json!({}))).await;
+        let (status, kept) = call(&app, "PATCH", settings, Some(json!({}))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(kept, on);
         // One the server does not know, or a value that is no switch, is
         // refused and changes nothing.
         for bad in [
-            json!({"device_approval": "yes"}),
-            json!({"device_approval": false, "devices_approval": true}),
+            json!({"devicesApprovalOn": "yes"}),
+            json!({"devicesApprovalOn": false, "device_approval": true}),
         ] {
-            let (status, _) = call(&app, "PUT", settings, Some(bad.clone())).await;
+            let (status, _) = call(&app, "PATCH", settings, Some(bad.clone())).await;
             assert!(status.is_client_error(), "{bad}: {status}");
         }
         assert_eq!(call(&app, "GET", settings, None).await.1, on);
 
-        let off = json!({"device_approval": false});
-        assert_eq!(call(&app, "PUT", settings, Some(off.clone())).await.1, off);
+        let off = json!({"devicesApprovalOn": false});
+        let (_, changed) = call(&app, "PATCH", settings, Some(off)).await;
+        assert_eq!(changed, shown(false));
         assert!(!state.tailnet.device_approval().await.unwrap());
+        // The socket's own route for it is gone.
+        let (status, _) = call(&app, "GET", "/v1/settings", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -2668,7 +2682,9 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
 
         let window = "start=2020-01-01T00:00:00Z&end=2100-01-01T00:00:00Z";
-        let all = format!("/v1/audit?{window}&event=TAILNET.UPDATE.DNS_CONFIG");
+        let all = format!(
+            "/api/v2/tailnet/-/logging/configuration?{window}&event=TAILNET.UPDATE.DNS_CONFIG"
+        );
         let (status, log) = call(&app, "GET", &all, None).await;
         assert_eq!(status, StatusCode::OK, "{log}");
         let told = |log: &serde_json::Value| -> Vec<(String, String)> {
@@ -2692,14 +2708,20 @@ mod tests {
         );
         let (_, log) = call(&app, "GET", &format!("{all}&target=lis"), None).await;
         assert_eq!(told(&log), [pair("zone.create", "lisbon")]);
-        let past = "/v1/audit?start=2020-01-01T00:00:00Z&end=2020-01-02T00:00:00Z";
+        let past = "/api/v2/tailnet/-/logging/configuration?start=2020-01-01T00:00:00Z&end=2020-01-02T00:00:00Z";
         let (status, log) = call(&app, "GET", past, None).await;
         assert_eq!((status, told(&log)), (StatusCode::OK, vec![]));
 
         // A time window is required.
-        let (status, refused) = call(&app, "GET", "/v1/audit?end=soon", None).await;
+        let (status, refused) = call(
+            &app,
+            "GET",
+            "/api/v2/tailnet/-/logging/configuration?end=soon",
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(refused["error"], "start is required");
+        assert_eq!(refused["message"], "start is required");
     }
 
     #[tokio::test]

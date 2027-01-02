@@ -2,6 +2,7 @@
 
 use crate::admin;
 use clap::Subcommand;
+use serde_json::{Value, json};
 
 use super::{Output, print_table};
 
@@ -20,16 +21,22 @@ pub(crate) enum SettingsCommand {
     },
 }
 
+/// The tailnet's settings in the API, which the server's socket
+/// serves to its administrator.
+const SETTINGS: &str = "/api/v2/tailnet/-/settings";
+
 pub(crate) async fn run(
     client: &admin::Client,
     output: Output,
     cmd: SettingsCommand,
 ) -> anyhow::Result<()> {
-    let settings: admin::Settings = match cmd {
-        SettingsCommand::Show => client.get("/v1/settings").await?,
+    let settings: Value = match cmd {
+        SettingsCommand::Show => client.get(SETTINGS).await?,
         SettingsCommand::Set { device_approval } => {
-            let change = admin::ChangeSettings { device_approval };
-            client.put_for("/v1/settings", &change).await?
+            // One that is not named is sent as null, which changes
+            // nothing.
+            let change = json!({"devicesApprovalOn": device_approval});
+            client.patch_for(SETTINGS, &change).await?
         }
     };
     output.show(settings, |settings| {
@@ -37,7 +44,7 @@ pub(crate) async fn run(
             &["SETTING", "VALUE"],
             &[vec![
                 "device-approval".into(),
-                settings.device_approval.to_string(),
+                settings["devicesApprovalOn"].to_string(),
             ]],
         );
     })?;

@@ -1485,6 +1485,22 @@ tests = [
 ]
 
 [[feature]]
+id = "api.at-the-admin-socket"
+area = "api-v2"
+source = "rustscale"
+description = "The admin socket serves the API to the server's administrator, with no token and whether or not the API is turned on for the network, and records what is changed there as the administrator's; the `settings` and `audit` commands call it (docs/decisions/0049)"
+status = "partial"
+missing = "The other commands still call the socket's own `/v1` routes, and what Tailscale's API lacks has no prefix of its own yet (#289)"
+tests = [
+    "rustscale-server::the_socket_serves_the_api_to_its_administrator",
+    "rustscale-server::nothing_is_served_without_a_valid_token",
+    "rustscale-server::admin_settings_are_shown_and_changed_while_running",
+    "rustscale-server::admin_reads_the_audit_log",
+    "rustscale-server::the_settings_command_shows_and_changes_settings",
+    "rustscale-server::the_audit_command_shows_what_was_changed",
+]
+
+[[feature]]
 id = "api.audit-log"
 area = "api-v2"
 source = "tailscale-api"

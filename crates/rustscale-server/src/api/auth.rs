@@ -111,7 +111,18 @@ pub enum Caller {
     },
     /// A person, who may do what their role allows.
     User { id: UserId, role: Role },
+    /// The administrator of the server, at its own socket: whoever
+    /// reaches that is refused nothing. Only the socket's router says a
+    /// request is theirs ([`AtTheSocket`]); nothing a request carries
+    /// does.
+    Admin,
 }
+
+/// Marks a request as having come through the admin socket. The
+/// socket's router puts it on every request it serves, and no other
+/// router does, so a request from the network never has it.
+#[derive(Debug, Clone, Copy)]
+pub struct AtTheSocket;
 
 impl Caller {
     /// Whether the caller may do `action`: by its scopes for a client,
@@ -122,6 +133,7 @@ impl Caller {
                 scopes.iter().any(|held| covers(held, scope(action)))
             }
             Caller::User { role, .. } => role.may(action),
+            Caller::Admin => true,
         }
     }
 
@@ -132,7 +144,7 @@ impl Caller {
             Caller::OAuthClient { scopes, .. } => {
                 SCOPES.contains(&scope) && scopes.iter().any(|held| covers(held, scope))
             }
-            Caller::User { .. } => false,
+            Caller::User { .. } | Caller::Admin => false,
         }
     }
 
@@ -141,6 +153,7 @@ impl Caller {
         match self {
             Caller::OAuthClient { id, .. } => Actor::OAuthClient(*id),
             Caller::User { id, .. } => Actor::User(*id),
+            Caller::Admin => Actor::Admin,
         }
     }
 }
@@ -336,6 +349,11 @@ impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        // The socket serves the API to its administrator whether or not
+        // it is turned on for the network, and asks for no token.
+        if parts.extensions.get::<AtTheSocket>().is_some() {
+            return Ok(Caller::Admin);
+        }
         let nobody = || match state.api_enabled {
             true => ApiError::new(StatusCode::UNAUTHORIZED, "API token invalid"),
             // Turned off, the API is there for the console alone.
@@ -467,6 +485,11 @@ mod tests {
                 role,
             })
         };
+        // The administrator at the socket is refused nothing, and
+        // is no OAuth client with scopes.
+        assert_eq!(allowed(&Caller::Admin), ACTIONS);
+        assert_eq!(Caller::Admin.actor(), Actor::Admin);
+        assert!(!Caller::Admin.holds_scope("all"));
         assert_eq!(may(Role::Owner), ACTIONS);
         assert_eq!(may(Role::Admin), ACTIONS);
         assert_eq!(

@@ -2174,6 +2174,48 @@ async fn the_api_can_be_turned_off() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// The server's own socket serves the API to its administrator: with
+/// no token, turned off for the network or not, nothing is refused for
+/// who asks, and what is changed there is the administrator's. The
+/// same requests over the network are refused.
+#[tokio::test]
+async fn the_socket_serves_the_api_to_its_administrator() {
+    let mut state = state().await;
+    state.api_enabled = false;
+    let socket = crate::admin_router(state.clone());
+    let network = router(state.clone());
+    for Call {
+        method, path, body, ..
+    } in calls()
+    {
+        let (status, answer) = call(&socket, None, method, &path, body.clone()).await;
+        let refused = [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status);
+        assert!(!refused, "{method} {path}: {status} {answer}");
+        assert_ne!(
+            answer["message"], "the API is turned off",
+            "{method} {path}"
+        );
+        // A token does not make the caller any less the administrator.
+        let (with_token, _) =
+            call(&socket, Some("tskey-api-x-y"), method, &path, body.clone()).await;
+        assert!(with_token != StatusCode::UNAUTHORIZED, "{method} {path}");
+        let (status, _) = call(&network, None, method, &path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+
+    let settings = "/api/v2/tailnet/-/settings";
+    let on = Some(json!({"devicesApprovalOn": true}));
+    let (status, _) = call(&socket, None, "PATCH", settings, on).await;
+    assert_eq!(status, StatusCode::OK);
+    let far = SystemTime::now() + Duration::from_secs(60);
+    let log = state.tailnet.audit_log(SystemTime::UNIX_EPOCH, far).await;
+    let last = log.unwrap().pop().unwrap();
+    assert_eq!(
+        (last.actor, last.action.as_str()),
+        (Actor::Admin, "tailnet.device-approval.set")
+    );
+}
+
 /// A body is JSON whatever the request calls it, and one that is not
 /// the JSON asked for is refused with a message, as every refusal is.
 #[tokio::test]
