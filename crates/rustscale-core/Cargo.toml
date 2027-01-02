@@ -19,6 +19,10 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+[features]
+# Lets tests of other crates reach the store behind a `Tailnet`.
+testing = []
+
 [dev-dependencies]
 rustscale-plugin-api = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

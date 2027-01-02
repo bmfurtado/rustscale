@@ -45,6 +45,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: clippy without the server's optional features
         run: cargo clippy -p rustscale-server --no-default-features --all-targets -- -D warnings
+      - name: the server reaches the store only in tests
+        # Without the tests, the core is built without its `testing`
+        # feature, which is what lets a test at the store behind it.
+        run: cargo check -p rustscale-server
       - run: cargo test --workspace
       - name: Coverage manifest (testing layer 4)
         run: cargo xtask conformance --markdown compatibility.md

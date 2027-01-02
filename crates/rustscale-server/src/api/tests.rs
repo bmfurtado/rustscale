@@ -1891,6 +1891,43 @@ async fn a_devices_key_is_expired_and_its_expiry_switched() {
 /// The routes enabled for a device are replaced as a whole, whether or
 /// not it advertises them. A request that names no list, or something
 /// that is no route, is refused and changes nothing.
+/// A single address of another device is stored when approved and
+/// never served. The API shows the device as clients are told of it.
+#[tokio::test]
+async fn a_route_that_is_never_served_is_not_shown_as_enabled() {
+    let state = state().await;
+    let app = router(state.clone());
+    let token = token(&state, &["all"], &["tag:ci"]).await;
+    let token = Some(token.as_str());
+    let keys = "/api/v2/tailnet/-/keys";
+    let (_, key) = call(&app, token, "POST", keys, Some(key_request(&["tag:ci"]))).await;
+    join(&state, 1, key["key"].as_str().unwrap()).await.unwrap();
+    let store = &state.tailnet.plugins().store;
+    let own = store.get_node(NodeId(1)).await.unwrap().unwrap();
+    let taken = format!("{}/32", own.ipv4.unwrap());
+
+    let path = "/api/v2/device/1/routes";
+    let body = Some(json!({"routes": [taken, "10.0.1.0/24"]}));
+    let (status, answer) = call(&app, token, "POST", path, body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let stored = store.get_node(NodeId(1)).await.unwrap().unwrap();
+    assert_eq!(stored.approved_routes.len(), 2, "{stored:?}");
+    let enabled = json!(["10.0.1.0/24"]);
+    assert_eq!(answer["enabledRoutes"], enabled);
+    let (_, read) = call(&app, token, "GET", path, None).await;
+    assert_eq!(read["enabledRoutes"], enabled);
+    let (_, one) = call(&app, token, "GET", "/api/v2/device/1?fields=all", None).await;
+    assert_eq!(one["enabledRoutes"], enabled);
+    let all = "/api/v2/tailnet/-/devices?fields=all";
+    let (_, listed) = call(&app, token, "GET", all, None).await;
+    assert_eq!(listed["devices"][0]["enabledRoutes"], enabled);
+
+    // The command line is shown the same.
+    let admin = crate::admin_router(state.clone());
+    let (_, nodes) = call(&admin, None, "GET", "/v1/nodes", None).await;
+    assert_eq!(nodes[0]["approved_routes"], enabled, "{nodes}");
+}
+
 #[tokio::test]
 async fn the_routes_enabled_for_a_device_are_read_and_replaced() {
     let state = state().await;

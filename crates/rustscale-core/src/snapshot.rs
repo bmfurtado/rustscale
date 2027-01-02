@@ -83,31 +83,12 @@ impl Tailnet {
         let tx = store.begin().await?;
         let mut nodes = tx.list_nodes().await?;
         self.forget_deleted(&nodes);
-        // An approved route that is never served (see `routes::is_served`)
-        // is no route of the node's to anything built from the snapshot:
-        // the policy engine must not count it either, or the node would
-        // be sent peers and filter rules for an address that is another
-        // node's.
-        let config = &self.inner.config;
         for node in &mut nodes {
-            // Clients refuse a whole map over one `Hostinfo` they cannot
-            // read. The server takes none in; this is for one a store
-            // still holds from before it checked.
-            if let Some(hostinfo) = &mut node.hostinfo
-                && let Err(e) = check_hostinfo(hostinfo)
-            {
-                tracing::warn!(
-                    node = node.id.0,
-                    reason = %e,
-                    "leaving out what a node reported of itself until it reports again"
-                );
-                node.hostinfo = None;
-            }
-            node.approved_routes
-                .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
+            self.as_served(node);
         }
         // A device that waits for approval is not part of the tailnet.
         let (nodes, waiting) = nodes.into_iter().partition(|node| node.approved);
+        let config = &self.inner.config;
         let users = tx.list_users().await?;
         let settings = tx.tailnet_settings().await?;
         let snapshot = Arc::new(Snapshot {
@@ -126,6 +107,31 @@ impl Tailnet {
         drop(tx);
         *latest = Some(Arc::clone(&snapshot));
         Ok(snapshot)
+    }
+
+    /// Leave out of a stored `node` what no client is told of it, so that
+    /// maps and listings show the same node.
+    pub(crate) fn as_served(&self, node: &mut Node) {
+        // Clients refuse a whole map over one `Hostinfo` they cannot
+        // read. The server takes none in; this is for one a store
+        // still holds from before it checked.
+        if let Some(hostinfo) = &mut node.hostinfo
+            && let Err(e) = check_hostinfo(hostinfo)
+        {
+            tracing::warn!(
+                node = node.id.0,
+                reason = %e,
+                "leaving out what a node reported of itself until it reports again"
+            );
+            node.hostinfo = None;
+        }
+        // An approved route that is never served (see `routes::is_served`)
+        // is no route of the node's: the policy engine must not count it
+        // either, or the node would be sent peers and filter rules for an
+        // address that is another node's.
+        let config = &self.inner.config;
+        node.approved_routes
+            .retain(|route| routes::is_served(route, config.ipv4_prefix, config.ipv6_prefix));
     }
 
     /// What the policy in force means for the tailnet of `snapshot`. The

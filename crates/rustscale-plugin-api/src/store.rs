@@ -436,7 +436,8 @@ pub trait StoreOps: Send + Sync + std::fmt::Debug {
 }
 
 /// Persistent tailnet state. Implementations: in-memory (tests) and SQLite.
-/// The core is the only caller; front ends go through the core.
+/// The core is the only caller; front ends go through the core, which
+/// hands the store to nothing but tests.
 ///
 /// Each method takes effect on its own. To make several take effect
 /// together or not at all, run them on a [`Transaction`] from
