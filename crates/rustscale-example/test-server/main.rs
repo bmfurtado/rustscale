@@ -213,6 +213,9 @@ struct Lease;
 #[derive(Debug, serde::Deserialize)]
 struct LeaseFile {
     path: PathBuf,
+    /// Take the file and then never finish starting.
+    #[serde(default)]
+    hang_at_start: bool,
 }
 
 impl Plugin for Lease {
@@ -233,7 +236,11 @@ impl Plugin for Lease {
 #[async_trait]
 impl Service for LeaseFile {
     async fn start(self: Arc<Self>, _: Host) -> PluginResult<()> {
-        std::fs::write(&self.path, "held").map_err(|e| PluginError::Invalid(e.to_string()))
+        std::fs::write(&self.path, "held").map_err(|e| PluginError::Invalid(e.to_string()))?;
+        if self.hang_at_start {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
     }
 
     async fn stop(&self, _: &Ctx) -> PluginResult<()> {

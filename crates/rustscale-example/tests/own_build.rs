@@ -150,6 +150,46 @@ fn a_plugin_is_started_by_a_server_that_serves_and_stopped_with_it() {
     assert!(held.exists(), "{}", server.logs());
     server.stop().unwrap();
     assert!(!held.exists(), "{}", server.logs());
+
+    // A server asked to stop while a plugin is still starting stops at
+    // once, and the plugin gives back what it had taken by then.
+    let slow = std::fs::read_to_string(server.config_file()).unwrap();
+    let lease = "[plugins.lease]\n";
+    assert!(slow.contains(lease), "{slow}");
+    let slow = slow.replace(lease, &format!("{lease}hang_at_start = true\n"));
+    std::fs::write(&file, slow).unwrap();
+    let mut starting = Command::new(badges());
+    let mut starting = starting.arg("--config").arg(&file).arg("serve");
+    let mut starting = starting
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait = |what: &str, mut done: Box<dyn FnMut() -> bool>| {
+        let limit = std::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < limit, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let taken = held.clone();
+    wait("the plugin never started", Box::new(move || taken.exists()));
+    let pid = starting.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let stopped = std::time::Instant::now();
+    let status = starting.wait().unwrap();
+    assert!(status.success(), "{status}");
+    assert!(
+        stopped.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        stopped.elapsed()
+    );
+    assert!(!held.exists());
 }
 
 #[test]

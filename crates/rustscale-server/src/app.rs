@@ -279,7 +279,16 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
 
     // After everything else that can keep the server from starting, so
     // that a plugin that has started is also told when the server stops.
-    state.start_services().await?;
+    // A plugin may take its time, and the signals to stop are already
+    // ours to act on: one that comes meanwhile ends the start.
+    tokio::select! {
+        started = state.start_services() => started?,
+        () = signals.next() => {
+            tracing::info!("asked to stop while plugins were starting");
+            state.stop_services(CLEANUP).await;
+            return Ok(());
+        }
+    }
 
     // The stored policy can take relays away too; that is said apart
     // from what the configuration lacks, which only the configuration
