@@ -177,6 +177,46 @@ fn the_policy_command_reads_and_replaces_the_file() {
     assert_eq!(server.policy().unwrap().as_deref(), Some(text));
 }
 
+/// `rustscale zones` asks the API at the socket.
+#[test]
+fn the_zones_command_lists_creates_and_deletes_zones() {
+    let server = RustscaleProcess::start(bin(), NO_RELAYS).unwrap();
+    let made = server.admin_text(&["zones", "create", "lab"]).unwrap();
+    assert!(
+        made.starts_with("zone lab created for names under lab."),
+        "{made}"
+    );
+    let domain = made.trim().rsplit(' ').next().unwrap().to_owned();
+    // One that is there already is no failure.
+    let again = server.admin(&["zones", "create", "lab"]).unwrap();
+    let details = serde_json::json!([{"name": "lab", "domain": domain, "devices": 0}]);
+    assert_eq!(
+        again,
+        serde_json::json!({"zones": ["lab"], "details": details})
+    );
+
+    let listed = server.admin_text(&["zones", "list"]).unwrap();
+    let rows: Vec<Vec<&str>> = (listed.lines())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        rows,
+        [vec!["NAME", "DOMAIN", "NODES"], vec!["lab", &domain, "0"]]
+    );
+    assert_eq!(server.admin(&["zones", "list"]).unwrap(), again);
+
+    let refused = server.admin_text(&["zones", "create", "Not One"]);
+    assert!(refused.is_err());
+    let deleted = server.admin_text(&["zones", "delete", "lab"]).unwrap();
+    assert_eq!(deleted, "zone lab deleted\n");
+    let gone = server.admin_text(&["zones", "delete", "lab"]).unwrap_err();
+    assert!(gone.to_string().contains("not found"), "{gone}");
+    assert_eq!(
+        server.admin(&["zones", "list"]).unwrap()["zones"],
+        serde_json::json!([])
+    );
+}
+
 #[test]
 fn version_command_prints_the_version_without_a_server_or_config() {
     let run = |args: &[&str]| {

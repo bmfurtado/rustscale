@@ -114,7 +114,11 @@ Tailscale's API has no zones, so these are additions. A tailnet without
 zones gets the same answers as before.
 
 - `GET` and `POST /api/v2/tailnet/{tailnet}/dns/zones`, and `DELETE` with
-  the zone's name at the end.
+  the zone's name at the end. The answer lists the zones twice: their
+  names in `zones`, and in `details` each one's `name`, its `domain`
+  and `devices`, how many are in it. The count is given only to a
+  caller that may read devices, who could count them in the device
+  list; to others the field is left out.
 - `POST /api/v2/device/{id}/zone` with `{"zone": "lisbon"}`, or `null` for
   none. A device in a zone has the field `zone`.
 - `capabilities.devices.create.zone` of a key.

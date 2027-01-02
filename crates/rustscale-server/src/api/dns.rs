@@ -391,6 +391,41 @@ pub(super) async fn set_configuration(
 #[derive(Debug, Serialize)]
 pub(super) struct Zones {
     zones: BTreeSet<String>,
+    /// Each zone again, with what is to be known of it.
+    details: Vec<Zone>,
+}
+
+#[derive(Debug, Serialize)]
+struct Zone {
+    name: String,
+    /// The domain its devices are named under.
+    domain: String,
+    /// How many devices are in it, for a caller that may read devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    devices: Option<usize>,
+}
+
+impl Zones {
+    async fn now(state: &AppState, caller: &Caller) -> ApiResult<Json<Self>> {
+        let zones = state.tailnet.zones().await?;
+        let nodes = match caller.may(Action::ReadDevices) {
+            true => Some(state.tailnet.nodes().await?),
+            false => None,
+        };
+        let base_domain = &state.tailnet.config().base_domain;
+        let details = (zones.iter())
+            .map(|name| Zone {
+                name: name.clone(),
+                domain: format!("{name}.{base_domain}"),
+                devices: nodes.as_ref().map(|nodes| {
+                    (nodes.iter())
+                        .filter(|node| node.zone.as_ref() == Some(name))
+                        .count()
+                }),
+            })
+            .collect();
+        Ok(Json(Zones { zones, details }))
+    }
 }
 
 /// `GET /api/v2/tailnet/{tailnet}/dns/zones`
@@ -401,8 +436,7 @@ pub(super) async fn zones(
 ) -> ApiResult<Json<Zones>> {
     check_tailnet(&state, &tailnet)?;
     allow(&caller, Action::ReadDns)?;
-    let zones = state.tailnet.zones().await?;
-    Ok(Json(Zones { zones }))
+    Zones::now(&state, &caller).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,8 +457,7 @@ pub(super) async fn create_zone(
         .tailnet
         .create_zone(caller.actor(), &request.name)
         .await?;
-    let zones = state.tailnet.zones().await?;
-    Ok(Json(Zones { zones }))
+    Zones::now(&state, &caller).await
 }
 
 /// `DELETE /api/v2/tailnet/{tailnet}/dns/zones/{name}`

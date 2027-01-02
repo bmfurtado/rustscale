@@ -2875,13 +2875,28 @@ async fn devices_are_placed_in_dns_zones() {
         call(&app, Some(who), method, path, body).await
     };
 
-    let lisbon = json!({"zones": ["lisbon"]});
+    // Each zone by name, and again with its domain and how many
+    // devices are in it.
+    let lisbon = json!({
+        "zones": ["lisbon"],
+        "details": [{"name": "lisbon", "domain": "lisbon.ts.example.com", "devices": 0}],
+    });
     for _ in 0..2 {
         let made = ask(&nora, "POST", ZONES, json!({"name": "lisbon"})).await;
         assert_eq!(made, (StatusCode::OK, lisbon.clone()));
     }
     let listed = ask(&erin, "GET", ZONES, Value::Null).await;
     assert_eq!(listed, (StatusCode::OK, lisbon));
+    // A client that may not read devices is not told how many there
+    // are.
+    let dns_only = token(&state, &["dns:read"], &[]).await;
+    let (status, listed) = ask(&dns_only, "GET", ZONES, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let counted = json!({
+        "zones": ["lisbon"],
+        "details": [{"name": "lisbon", "domain": "lisbon.ts.example.com"}],
+    });
+    assert_eq!(listed, counted);
     for (who, name, expected) in [
         (&nora, "not.one", StatusCode::BAD_REQUEST),
         (&erin, "porto", StatusCode::FORBIDDEN),
