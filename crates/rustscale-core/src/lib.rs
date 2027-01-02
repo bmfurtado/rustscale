@@ -346,8 +346,8 @@ struct Inner {
     extra_records: std::sync::RwLock<Vec<DnsRecord>>,
     /// What the relay sources last answered.
     relays: relays::LastAnswers,
-    /// Whether the last network map asked for could not be built.
-    maps_fail: std::sync::atomic::AtomicBool,
+    /// Whether network maps can be built, as the log was last told.
+    maps_fail: netmap::Failures,
 }
 
 #[derive(Debug, Clone)]
@@ -384,7 +384,7 @@ impl Tailnet {
                 challenges: certificates::Challenges::default(),
                 extra_records,
                 relays: relays::LastAnswers::default(),
-                maps_fail: std::sync::atomic::AtomicBool::new(false),
+                maps_fail: netmap::Failures::default(),
             }),
         }
     }

@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use ipnet::IpNet;
 use rustscale_plugin_api::{Ctx, TailnetPolicy};
@@ -12,6 +11,86 @@ use rustscale_types::{
 
 use crate::snapshot::PolicyAnswer;
 use crate::{CoreResult, DnsConfig, Presence, Snapshot, Tailnet, dns};
+
+/// How long the log says nothing more about maps that cannot be built
+/// after it said they fail. When only some builds fail, each failure
+/// follows a build that worked.
+const FAILURES_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the log has been told about whether maps can be built.
+#[derive(Debug, Default)]
+pub(crate) struct Failures(std::sync::Mutex<FailuresSaid>);
+
+#[derive(Debug, Default)]
+struct FailuresSaid {
+    /// Whether the last build failed.
+    failing: bool,
+    /// When the log was last told that builds fail.
+    said: Option<tokio::time::Instant>,
+    /// Whether it has not been told since that they work again.
+    owes_word: bool,
+}
+
+/// What there is to say in the log after a build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Said {
+    Fails,
+    WorksAgain,
+}
+
+impl Failures {
+    /// Take note of a build that `failed` or not at `now`. Returns what
+    /// the log should be told: that builds fail, when the one before
+    /// worked and it was not said within [`FAILURES_SAID_EVERY`], and
+    /// that they work again, once after each time that was said.
+    pub(crate) fn note(&self, failed: bool, now: tokio::time::Instant) -> Option<Said> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let failed_before = std::mem::replace(&mut state.failing, failed);
+        match (failed_before, failed) {
+            (false, true) => {
+                let lately = |said| now.duration_since(said) < FAILURES_SAID_EVERY;
+                if state.said.is_some_and(lately) {
+                    return None;
+                }
+                state.said = Some(now);
+                state.owes_word = true;
+                Some(Said::Fails)
+            }
+            (true, false) => std::mem::take(&mut state.owes_word).then_some(Said::WorksAgain),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod failures_tests {
+    use super::*;
+
+    #[test]
+    fn the_log_is_told_when_builds_start_to_fail_and_not_at_every_turn() {
+        let failures = Failures::default();
+        let start = tokio::time::Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+
+        // Every build fails, then every build works.
+        assert_eq!(failures.note(false, at(0)), None);
+        assert_eq!(failures.note(true, at(1)), Some(Said::Fails));
+        assert_eq!(failures.note(true, at(2)), None);
+        assert_eq!(failures.note(false, at(3)), Some(Said::WorksAgain));
+        assert_eq!(failures.note(false, at(4)), None);
+
+        // Some fail and some work, in turns: nothing more for a minute
+        // after the log was told.
+        for second in 5..60 {
+            assert_eq!(failures.note(second % 2 == 1, at(second)), None);
+        }
+        assert_eq!(failures.note(false, at(60)), None);
+        assert_eq!(failures.note(true, at(61)), Some(Said::Fails));
+        assert_eq!(failures.note(false, at(62)), Some(Said::WorksAgain));
+        assert_eq!(failures.note(true, at(63)), None);
+        assert_eq!(failures.note(false, at(64)), None);
+    }
+}
 
 /// The prefix of the capabilities the server decides itself, such as
 /// file sharing. A policy's node attributes never name one.
@@ -363,21 +442,24 @@ impl Tailnet {
     /// node no longer exists.
     ///
     /// What makes this fail (the store, the policy engine, a relay
-    /// source) fails it for every node alike, and every open map stream
-    /// asks. So the log says when it starts to fail and when it works
-    /// again, not once for each node.
+    /// source) mostly fails it for every node alike, and every open map
+    /// stream asks. So the log says when it starts to fail and when it
+    /// works again, not once for each node; see [`Failures`].
     pub async fn netmap(&self, id: NodeId) -> CoreResult<Option<NetMap>> {
         let built = build(self, id).await;
-        let failed_before = self.inner.maps_fail.swap(built.is_err(), Ordering::Relaxed);
-        match &built {
-            Err(error) if !failed_before => tracing::error!(
+        let said = self
+            .inner
+            .maps_fail
+            .note(built.is_err(), tokio::time::Instant::now());
+        match (&built, said) {
+            (Err(error), Some(Said::Fails)) => tracing::error!(
                 node = id.0,
                 %error,
                 "building network maps fails; nodes keep the map they have until it works again"
             ),
-            Err(error) => tracing::debug!(node = id.0, %error, "building a network map"),
-            Ok(_) if failed_before => tracing::info!("building network maps works again"),
-            Ok(_) => {}
+            (Err(error), _) => tracing::debug!(node = id.0, %error, "building a network map"),
+            (Ok(_), Some(Said::WorksAgain)) => tracing::info!("building network maps works again"),
+            (Ok(_), _) => {}
         }
         built
     }
