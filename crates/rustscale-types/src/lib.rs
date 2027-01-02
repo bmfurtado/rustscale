@@ -14,7 +14,7 @@ mod policy;
 mod settings;
 
 pub use derp::{DerpMap, DerpNode, DerpRegion};
-pub use dns::{DnsChoices, Resolver};
+pub use dns::{DnsChoices, Resolver, ResolverAddr};
 pub use hostinfo::{MalformedHostinfo, check_hostinfo};
 pub use ipnet::IpNet;
 pub use keys::{DiscoKey, KeyParseError, MachineKey, NodeKey, hex, unhex32};

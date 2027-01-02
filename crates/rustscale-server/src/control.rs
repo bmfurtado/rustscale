@@ -1218,7 +1218,8 @@ fn dns_config(dns: &rustscale_core::DnsConfig) -> tailcfg::DnsConfig {
     let resolvers = |list: &[rustscale_core::Resolver]| {
         list.iter()
             .map(|r| tailcfg::Resolver {
-                addr: r.to_string(),
+                addr: r.addr.to_string(),
+                use_with_exit_node: r.use_with_exit_node,
             })
             .collect::<Vec<_>>()
     };

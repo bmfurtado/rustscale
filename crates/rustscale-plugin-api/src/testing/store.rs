@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use rustscale_types::{
     Actor, ApiToken, AuthKey, AuthKeyId, DiscoKey, DnsChoices, MachineKey, Node, NodeId, NodeKey,
-    OAuthClientId, PersonalToken, ProviderIdentity, Resolver, Role, TailnetSettings, User, UserId,
-    UserProfile,
+    OAuthClientId, PersonalToken, ProviderIdentity, Resolver, ResolverAddr, Role, TailnetSettings,
+    User, UserId, UserProfile,
 };
 
 use crate::{
@@ -2017,14 +2017,17 @@ pub async fn tailnet_settings_are_kept(store: Arc<dyn Store>) {
         dns: DnsChoices {
             magic_dns: Some(false),
             nameservers: Some(vec![
-                Resolver::Ip("2620:fe::fe".parse().unwrap()),
-                Resolver::Https("https://dns.example.net/dns-query".into()),
+                ResolverAddr::Ip("2620:fe::fe".parse().unwrap()).into(),
+                Resolver {
+                    addr: ResolverAddr::Https("https://dns.example.net/dns-query".into()),
+                    use_with_exit_node: true,
+                },
             ]),
             override_local_dns: None,
             split: Some(
                 [(
                     "corp.example.com".to_owned(),
-                    vec![Resolver::Ip("10.0.0.53".parse().unwrap())],
+                    vec![ResolverAddr::Ip("10.0.0.53".parse().unwrap()).into()],
                 )]
                 .into(),
             ),

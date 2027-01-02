@@ -34,8 +34,9 @@ equivalent. Five layers check this.
    `RUSTSCALE_OPENAPI_SCHEMA` names) and read strictly: a field the
    schema does not name fails. `api_v2.rs` also runs acceptance tests of
    Tailscale's Terraform provider, as released, for managing the policy
-   file, reading, approving and tagging devices; they download
-   Terraform and an older release of the provider. The provider's other acceptance tests need parts of the API
+   file and the DNS settings, and for reading, approving and tagging
+   devices; they download Terraform and an older release of the
+   provider. The provider's other acceptance tests need parts of the API
    that are not served, or a person's API key.
 4. **Coverage manifest.** `conformance/manifest.toml` lists every feature,
    CLI command, config key and endpoint. `cargo xtask conformance` fails if a

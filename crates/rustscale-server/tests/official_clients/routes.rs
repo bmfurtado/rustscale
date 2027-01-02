@@ -634,6 +634,154 @@ fn a_grant_sends_its_sources_through_the_routers_it_names() {
         .unwrap();
 }
 
+/// Have `client` use `router` as its exit node, which also takes it to
+/// the addresses of `net`.
+fn use_as_exit_node(
+    server: &RustscaleProcess,
+    net: &Network,
+    router: &TailscaleNode,
+    client: &TailscaleNode,
+) {
+    // An exit node forwards nothing to private addresses by itself, which
+    // the nameservers have: their subnet needs a route of its own.
+    let subnet = net.subnet().unwrap();
+    let advertise = format!("--advertise-routes={subnet}");
+    router.set(&[&advertise, "--advertise-exit-node"]).unwrap();
+    client.set(&["--accept-routes"]).unwrap();
+    server.eventually(Duration::from_secs(30), || {
+        let nodes = server.nodes().unwrap();
+        let routes = nodes[0]["advertised_routes"].as_array().unwrap().len();
+        (routes == 3)
+            .then_some(())
+            .ok_or(format!("not advertised yet: {nodes:?}"))
+    });
+    server
+        .approve_routes(node_id(server, "router"), &["0.0.0.0/0", &subnet])
+        .unwrap();
+    server.eventually(Duration::from_secs(30), || {
+        let peer = client.known_peer("router").unwrap();
+        (peer["ExitNodeOption"] == true)
+            .then_some(())
+            .ok_or(format!("not an exit node yet: {peer:#}"))
+    });
+    let exit_node = format!("--exit-node={}", router.ipv4().unwrap());
+    client.set(&[&exit_node]).unwrap();
+    server.eventually(Duration::from_secs(30), || {
+        let peer = client.known_peer("router").unwrap();
+        (peer["ExitNode"] == true)
+            .then_some(())
+            .ok_or(format!("not used yet: {peer:#}"))
+    });
+}
+
+/// A device that uses an exit node leaves its lookups to it, except the
+/// ones a nameserver marked for use with an exit node is there for.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_marked_nameserver_is_asked_from_behind_an_exit_node() {
+    require_docker!();
+    // Older clients do not know the mark.
+    if !tailscale_is_at_least(88) {
+        eprintln!("skipped: this client is older than v1.88");
+        return;
+    }
+    let net = Network::create().unwrap();
+    let relay = start_relay!(&net).unwrap();
+    let marked = Nameserver::start(&net, &[("db.corp.test", "10.1.1.1")]).unwrap();
+    let plain = Nameserver::start(&net, &[("db.lab.test", "10.2.2.2")]).unwrap();
+    let config = format!(
+        "[dns]\nbase_domain = \"ts.test\"\n[dns.nameservers.split]\n\
+         \"corp.test\" = [{{ address = \"{}\", use_with_exit_node = true }}]\n\
+         \"lab.test\" = [\"{}\"]\n{}",
+        marked.ip(),
+        plain.ip(),
+        relay.rustscale_config()
+    );
+    let server =
+        RustscaleProcess::start(Path::new(env!("CARGO_BIN_EXE_rustscale")), &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let router = TailscaleNode::start(&net, "router").unwrap();
+    let client = TailscaleNode::start(&net, "client").unwrap();
+    server.join(&router, &key);
+    server.join(&client, &key);
+    // Without an exit node both are asked.
+    let resolves = |name: &str, address: &str| {
+        server.eventually(Duration::from_secs(30), || match client.resolve(name) {
+            Ok(found) if found == [address] => Ok(()),
+            other => Err(format!("{name}: {other:?}")),
+        });
+    };
+    resolves("db.corp.test", "10.1.1.1");
+    resolves("db.lab.test", "10.2.2.2");
+
+    use_as_exit_node(&server, &net, &router, &client);
+
+    // The exit node is asked for the unmarked domain now, and does not
+    // know it.
+    let unresolved = || match client.resolve("db.lab.test") {
+        Ok(found) if !found.is_empty() => Err(format!("still resolved: {found:?}")),
+        _ => Ok(()),
+    };
+    server.eventually(Duration::from_secs(30), unresolved);
+    resolves("db.corp.test", "10.1.1.1");
+    unresolved().unwrap();
+}
+
+/// A nameserver for every name is asked from behind an exit node where it
+/// is marked. It has to replace the device's own: clients do not look at
+/// the mark of one that only stands in for them, which the clients here
+/// cannot show, since they have a nameserver and never ask such a one.
+#[test]
+#[ignore = "needs docker; run in the integration CI job"]
+fn a_marked_global_nameserver_is_asked_from_behind_an_exit_node() {
+    require_docker!();
+    // Older clients do not know the mark.
+    if !tailscale_is_at_least(88) {
+        eprintln!("skipped: this client is older than v1.88");
+        return;
+    }
+    let net = Network::create().unwrap();
+    let relay = start_relay!(&net).unwrap();
+    let global = Nameserver::start(&net, &[("db.corp.test", "10.1.1.1")]).unwrap();
+    // Asked for one domain, and not marked.
+    let lab = Nameserver::start(&net, &[("db.lab.test", "10.1.1.2")]).unwrap();
+    let config = format!(
+        "[dns]\nbase_domain = \"ts.test\"\noverride_local_dns = true\n\
+         [dns.nameservers]\n\
+         global = [{{ address = \"{}\", use_with_exit_node = true }}]\n\
+         split = {{ \"lab.test\" = [\"{}\"] }}\n{}",
+        global.ip(),
+        lab.ip(),
+        relay.rustscale_config()
+    );
+    let server =
+        RustscaleProcess::start(Path::new(env!("CARGO_BIN_EXE_rustscale")), &config).unwrap();
+    server.create_user("alice").unwrap();
+    let key = server.create_auth_key("alice", &["--reusable"]).unwrap();
+    let router = TailscaleNode::start(&net, "router").unwrap();
+    let client = TailscaleNode::start(&net, "client").unwrap();
+    server.join(&router, &key);
+    server.join(&client, &key);
+    // The exit node looks names up as its own machine does.
+    router.set(&["--accept-dns=false"]).unwrap();
+    let found = |name: &str| client.resolve(name).unwrap_or_default();
+    server.wait_until("both are asked", Duration::from_secs(30), || {
+        found("db.corp.test") == ["10.1.1.1"] && found("db.lab.test") == ["10.1.1.2"]
+    });
+    use_as_exit_node(&server, &net, &router, &client);
+
+    server.wait_until(
+        "the unmarked one is not asked any more",
+        Duration::from_secs(30),
+        || found("db.lab.test").is_empty(),
+    );
+    server.wait_until("the marked one is", Duration::from_secs(30), || {
+        found("db.corp.test") == ["10.1.1.1"]
+    });
+    assert!(found("db.lab.test").is_empty());
+}
+
 #[test]
 #[ignore = "needs docker; run in the integration CI job"]
 fn an_exit_node_looks_up_none_of_the_tailnets_names_for_its_users() {

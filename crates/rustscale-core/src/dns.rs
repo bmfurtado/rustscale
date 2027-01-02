@@ -8,7 +8,7 @@ use std::net::IpAddr;
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use rustscale_plugin_api::{PluginResult, StoreOps};
-use rustscale_types::{DnsChoices, Node, NodeId, Resolver};
+use rustscale_types::{DnsChoices, Node, NodeId, Resolver, ResolverAddr};
 
 use crate::{CoreError, CoreResult, Tailnet, within};
 
@@ -430,7 +430,7 @@ impl DnsConfig {
             .into_iter()
             .chain(self.routes.values_mut());
         for resolver in lists.flatten() {
-            let Resolver::Https(url) = resolver else {
+            let ResolverAddr::Https(url) = &mut resolver.addr else {
                 continue;
             };
             if !is_nextdns(url) {
@@ -767,7 +767,7 @@ mod tests {
             ("device_model", "linux".to_owned()),
             ("device_ip", "100.64.0.7".to_owned()),
         ];
-        let resolver = vec![Resolver::Https(url.to_owned())];
+        let resolver = vec![Resolver::from(ResolverAddr::Https(url.to_owned()))];
         let sent = DnsConfig {
             magic_dns: false,
             search_domains: Vec::new(),
@@ -779,7 +779,7 @@ mod tests {
             exit_node_filtered: Vec::new(),
         }
         .asked_by_device(&details, Some(&attributes));
-        let Resolver::Https(url) = &sent.resolvers[0] else {
+        let ResolverAddr::Https(url) = &sent.resolvers[0].addr else {
             panic!("{sent:?}");
         };
         // The same is done wherever a nameserver is named.
@@ -885,11 +885,11 @@ mod tests {
 
     #[test]
     fn nameservers_override_local_dns_or_stand_in_for_it() {
-        let ip = |s: &str| Resolver::Ip(s.parse().unwrap());
+        let ip = |s: &str| Resolver::from(ResolverAddr::Ip(s.parse().unwrap()));
         let mut settings = DnsSettings {
             nameservers: vec![
                 ip("9.9.9.9"),
-                Resolver::Https("https://dns.example/q".into()),
+                ResolverAddr::Https("https://dns.example/q".into()).into(),
             ],
             override_local_dns: true,
             split: BTreeMap::from([("corp.example.com".to_owned(), vec![ip("10.0.0.53")])]),
@@ -933,7 +933,7 @@ mod tests {
 
     #[test]
     fn an_administrators_resolvers_for_a_reverse_zone_are_kept() {
-        let ip = |s: &str| Resolver::Ip(s.parse().unwrap());
+        let ip = |s: &str| Resolver::from(ResolverAddr::Ip(s.parse().unwrap()));
         let settings = DnsSettings {
             split: BTreeMap::from([("64.100.in-addr.arpa".to_owned(), vec![ip("10.0.0.53")])]),
             ..DnsSettings::default()
