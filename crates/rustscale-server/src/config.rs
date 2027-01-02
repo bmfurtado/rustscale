@@ -2758,6 +2758,10 @@ mod tests {
             let error = with("urls = [\"https://example.com/map\"]").unwrap_err();
             assert!(error.to_string().contains("derp-url"), "{error}");
             assert!(with("").is_ok());
+            // The interval is checked as in a build that fetches.
+            for wrong in ["\"1s\"", "\"3 hours\"", "5"] {
+                assert!(with(&format!("refresh_interval = {wrong}")).is_err());
+            }
         }
         assert!(with("urls = []\nrefresh_interval = \"1h\"").is_ok());
     }

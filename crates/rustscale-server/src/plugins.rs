@@ -63,19 +63,39 @@ impl Plugin for NoDerpUrl {
     }
 
     fn build(&self, settings: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
+        use rustscale_plugin_api::PluginError;
         #[derive(Default, serde::Deserialize)]
         #[serde(default)]
         struct Derp {
             urls: Vec<String>,
+            refresh_interval: Option<String>,
         }
         #[derive(Default, serde::Deserialize)]
         #[serde(default)]
         struct File {
             derp: Derp,
         }
-        match settings.parse::<File>()?.derp.urls.is_empty() {
+        let Derp {
+            urls,
+            refresh_interval,
+        } = settings.parse::<File>()?.derp;
+        // Checked as the plugin checks it, so that a file is right or
+        // wrong for every build alike.
+        if let Some(text) = refresh_interval {
+            let interval = rustscale_plugin_api::parse_duration(&text).map_err(|e| {
+                PluginError::Invalid(format!(
+                    "derp.refresh_interval: invalid duration {text:?} ({e}): \
+                     expected e.g. 90s, 30m, 3h or 7d"
+                ))
+            })?;
+            if interval < std::time::Duration::from_secs(60) {
+                let error = "derp.refresh_interval must be at least 1m";
+                return Err(PluginError::Invalid(error.to_owned()));
+            }
+        }
+        match urls.is_empty() {
             true => Ok(Vec::new()),
-            false => Err(rustscale_plugin_api::PluginError::Invalid(
+            false => Err(PluginError::Invalid(
                 "derp.urls is set, but this rustscale was built without the `derp-url` \
                  feature and cannot fetch DERP maps"
                     .to_owned(),
