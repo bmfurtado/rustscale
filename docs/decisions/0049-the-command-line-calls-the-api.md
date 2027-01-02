@@ -39,7 +39,10 @@ shapes to keep alike.
   does not.
 - **The `/v1` handlers go one resource at a time**, each with the
   command that used it moved over in the same change. The settings,
-  the audit log and the policy file are first.
+  the audit log, the policy file and DNS zones are first. Where a
+  command shows more than the API told, the API's answer grows: its
+  list of zones gives each zone's domain and, to a caller that may
+  read devices, how many are in it.
 - **What Tailscale's API lacks gets rustscale's own prefix,
   `/api/rustscale/v1`**, served like the rest to the socket, the
   network and the console, with the same callers and checks: creating

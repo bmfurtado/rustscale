@@ -228,23 +228,6 @@ impl Node {
     }
 }
 
-/// A DNS zone: a subdomain of the base domain that nodes are placed in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Zone {
-    pub name: String,
-    /// The domain its nodes are named under.
-    pub domain: String,
-    /// How many nodes are in it.
-    pub nodes: usize,
-}
-
-/// The DNS zone to create.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CreateZone {
-    pub name: String,
-}
-
 /// The tags a node is to carry from now on, in place of those it has.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -501,8 +484,6 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/nodes/{id}/rename", post(rename_node))
         .route("/v1/nodes/{id}/tags", post(tag_node))
         .route("/v1/nodes/{id}/zone", put(place_node))
-        .route("/v1/zones", get(list_zones).post(create_zone))
-        .route("/v1/zones/{name}", delete(delete_zone))
         .route("/v1/nodes/{id}", delete(delete_node))
         .route("/v1/nodes/{id}/routes", put(approve_routes))
         .route("/v1/nodes/{id}/expire", post(expire_node))
@@ -1331,59 +1312,6 @@ async fn place_node(
         .set_node_zone(Actor::Admin, NodeId(id), req.zone.as_deref())
         .await;
     changed_node(&state, id, result).await
-}
-
-async fn list_zones(State(state): State<AppState>) -> ApiResult<Vec<Zone>> {
-    let zones = state.tailnet.zones().await.map_err(core_error)?;
-    let nodes = state.tailnet.nodes().await?;
-    let base_domain = &state.tailnet.config().base_domain;
-    let zones = zones.into_iter().map(|name| Zone {
-        domain: format!("{name}.{base_domain}"),
-        nodes: nodes
-            .iter()
-            .filter(|n| n.zone.as_ref() == Some(&name))
-            .count(),
-        name,
-    });
-    Ok(Json(zones.collect()))
-}
-
-/// Create a DNS zone. Creating one there already is changes nothing.
-async fn create_zone(
-    State(state): State<AppState>,
-    Json(req): Json<CreateZone>,
-) -> ApiResult<Zone> {
-    state
-        .tailnet
-        .create_zone(Actor::Admin, &req.name)
-        .await
-        .map_err(core_error)?;
-    let Json(zones) = list_zones(State(state)).await?;
-    let zone = zones.into_iter().find(|zone| zone.name == req.name);
-    zone.map(Json).ok_or_else(|| {
-        ApiError(
-            StatusCode::CONFLICT,
-            format!("the DNS zone {:?} was deleted again", req.name),
-        )
-    })
-}
-
-async fn delete_zone(
-    State(state): State<AppState>,
-    UrlPath(name): UrlPath<String>,
-) -> Result<StatusCode, ApiError> {
-    match state
-        .tailnet
-        .delete_zone(Actor::Admin, &name)
-        .await
-        .map_err(core_error)?
-    {
-        true => Ok(StatusCode::NO_CONTENT),
-        false => Err(ApiError(
-            StatusCode::NOT_FOUND,
-            format!("no DNS zone {name:?}"),
-        )),
-    }
 }
 
 /// Replace a node's tags.

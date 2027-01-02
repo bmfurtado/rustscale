@@ -2629,16 +2629,24 @@ mod tests {
         };
         state.tailnet.register(input).await.unwrap();
 
-        let (status, zone) = call(&app, "POST", "/v1/zones", Some(json!({"name": "lisbon"}))).await;
-        assert_eq!(status, StatusCode::OK, "{zone}");
+        // The API's zones, served at the socket to its administrator.
+        let zones_path = "/api/v2/tailnet/-/dns/zones";
+        let lisbon = Some(json!({"name": "lisbon"}));
+        let (status, zones) = call(&app, "POST", zones_path, lisbon).await;
+        assert_eq!(status, StatusCode::OK, "{zones}");
         let domain = format!("lisbon.{}", state.tailnet.config().base_domain);
-        let listed = |nodes: u64| json!({"name": "lisbon", "domain": domain, "nodes": nodes});
-        assert_eq!(zone, listed(0));
+        let listed = |nodes: u64| {
+            json!({
+                "zones": ["lisbon"],
+                "details": [{"name": "lisbon", "domain": domain, "devices": nodes}],
+            })
+        };
+        assert_eq!(zones, listed(0));
         for (body, expected) in [
             (json!({"name": "Lis bon"}), StatusCode::BAD_REQUEST),
             (json!({"name": "nas"}), StatusCode::CONFLICT),
         ] {
-            let (status, answer) = call(&app, "POST", "/v1/zones", Some(body)).await;
+            let (status, answer) = call(&app, "POST", zones_path, Some(body)).await;
             assert_eq!(status, expected, "{answer}");
         }
 
@@ -2651,8 +2659,8 @@ mod tests {
             (&node["name"], &node["zone"]),
             (&json!("nas"), &json!("lisbon"))
         );
-        let (_, zones) = call(&app, "GET", "/v1/zones", None).await;
-        assert_eq!(zones, json!([listed(1)]));
+        let (_, zones) = call(&app, "GET", zones_path, None).await;
+        assert_eq!(zones, listed(1));
         let (status, _) = place(json!({"zone": "porto"})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         for (zone, expected) in [
@@ -2670,13 +2678,17 @@ mod tests {
         let (status, _) = place(json!({})).await;
         assert!(status.is_client_error(), "{status}");
 
-        let (status, _) = call(&app, "DELETE", "/v1/zones/lisbon", None).await;
+        let lisbon = format!("{zones_path}/lisbon");
+        let (status, _) = call(&app, "DELETE", &lisbon, None).await;
         assert_eq!(status, StatusCode::CONFLICT);
         let (status, node) = place(json!({"zone": null})).await;
         assert_eq!((status, node.get("zone")), (StatusCode::OK, None));
-        let (status, _) = call(&app, "DELETE", "/v1/zones/lisbon", None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-        let (status, _) = call(&app, "DELETE", "/v1/zones/lisbon", None).await;
+        let (status, _) = call(&app, "DELETE", &lisbon, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(&app, "DELETE", &lisbon, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The socket's own routes for zones are gone.
+        let (status, _) = call(&app, "GET", "/v1/zones", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
@@ -2687,11 +2699,13 @@ mod tests {
         let state = state().await;
         let app = admin_router(state.clone());
         for name in ["lisbon", "porto"] {
-            let (status, _) = call(&app, "POST", "/v1/zones", Some(json!({"name": name}))).await;
+            let zone = Some(json!({"name": name}));
+            let (status, _) = call(&app, "POST", "/api/v2/tailnet/-/dns/zones", zone).await;
             assert_eq!(status, StatusCode::OK);
         }
-        let (status, _) = call(&app, "DELETE", "/v1/zones/porto", None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        let porto = "/api/v2/tailnet/-/dns/zones/porto";
+        let (status, _) = call(&app, "DELETE", porto, None).await;
+        assert_eq!(status, StatusCode::OK);
 
         let window = "start=2020-01-01T00:00:00Z&end=2100-01-01T00:00:00Z";
         let all = format!(

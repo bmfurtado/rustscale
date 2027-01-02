@@ -2,6 +2,7 @@
 
 use crate::admin;
 use clap::Subcommand;
+use serde_json::{Value, json};
 
 use super::{Output, print_table};
 
@@ -20,33 +21,47 @@ pub(crate) enum ZonesCommand {
     },
 }
 
+/// The DNS zones in the API, which the server's socket serves to its
+/// administrator.
+const ZONES: &str = "/api/v2/tailnet/-/dns/zones";
+
 pub(crate) async fn run(
     client: &admin::Client,
     output: Output,
     cmd: ZonesCommand,
 ) -> anyhow::Result<()> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     match cmd {
         ZonesCommand::List => {
-            let zones: Vec<admin::Zone> = client.get("/v1/zones").await?;
+            let zones: Value = client.get(ZONES).await?;
             output.show(zones, |zones| {
-                let rows: Vec<_> = zones
-                    .into_iter()
-                    .map(|zone| vec![zone.name, zone.domain, zone.nodes.to_string()])
+                let details = zones["details"].as_array().cloned().unwrap_or_default();
+                let rows: Vec<_> = details
+                    .iter()
+                    .map(|zone| {
+                        vec![
+                            text(&zone["name"]),
+                            text(&zone["domain"]),
+                            zone["devices"].to_string(),
+                        ]
+                    })
                     .collect();
                 print_table(&["NAME", "DOMAIN", "NODES"], &rows);
             })?;
         }
         ZonesCommand::Create { name } => {
-            let zone: admin::Zone = client
-                .post("/v1/zones", &admin::CreateZone { name })
-                .await?;
-            output.show(zone, |zone| {
-                println!("zone {} created for names under {}", zone.name, zone.domain);
+            // The answer is every zone there now is.
+            let zones: Value = client.post(ZONES, &json!({"name": name})).await?;
+            output.show(zones, |zones| {
+                let details = zones["details"].as_array().cloned().unwrap_or_default();
+                let domain = details.iter().find(|zone| zone["name"] == name.as_str());
+                let domain = domain.map(|zone| text(&zone["domain"])).unwrap_or_default();
+                println!("zone {name} created for names under {domain}");
             })?;
         }
         ZonesCommand::Delete { name } => {
             client
-                .delete(&format!("/v1/zones/{}", super::query_value(&name)))
+                .delete(&format!("{ZONES}/{}", super::query_value(&name)))
                 .await?;
             output.say(format_args!("zone {name} deleted"));
         }
