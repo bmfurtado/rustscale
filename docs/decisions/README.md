@@ -48,7 +48,7 @@ another status.
 | [0035](0035-last-seen.md) | When devices and users were last seen | accepted |
 | [0036](0036-when-map-updates-are-sent.md) | Changes are sent at once, without a batching delay | accepted |
 | [0037](0037-https-at-the-proxy.md) | HTTPS is left to a reverse proxy | accepted |
-| [0038](0038-third-party-plugins.md) | Plugins from others are compiled in | accepted |
+| [0038](0038-third-party-plugins.md) | Plugins from others are compiled in | accepted, but for one proposed point: a plugin's check of DNS records takes the place of ours |
 | [0039](0039-dns-zones.md) | DNS zones | accepted |
 | [0044](0044-policy-specification.md) | A formal specification of the policy engine, in Lean | accepted |
 | [0045](0045-plugin-services.md) | A plugin can add a service that starts and stops with the server | accepted |

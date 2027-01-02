@@ -72,8 +72,8 @@ chose: our own plugins are loaded as `Plugin`s, the file stays as it is, a
 plugin names the keys it reads, and there is a kind of plugin for what
 tells when a DNS record can be seen. The other points below say how that
 was carried out so that a server does what it did before. They were not
-put to the maintainer one by one, and neither was that such a check from
-a plugin takes the place of ours.
+put to the maintainer one by one. One point is a choice of its own and is
+still proposed: see the end of this section.
 
 What rustscale brings itself was wired into the server by hand, with its
 settings as types of the server's. So the way in for plugins was used by
@@ -112,6 +112,22 @@ meant to be parts that can be left out.
 The alternative was to move these settings to `[plugins.NAME]`, which
 would have every plugin configured alike. It changes a file that follows
 Headscale's where it can, for no gain to whoever runs a server.
+
+### Proposed: a plugin's check takes the place of ours
+
+Not yet agreed; put to the maintainer on 2027-01-02.
+
+A build's plugin can add what tells when a DNS record can be seen. The
+server then asks that plugin alone, and starts even when our own check
+cannot find resolvers. A wrong `dns.certificates.resolvers` still stops
+it. Two such plugins from outside stop it too.
+
+The same check says whether a name is already in use in the zone, so
+with a plugin's check our own look at the zone's nameservers is not made
+at all. The alternative is to ask both and go by a record only when both
+see it. That guards against a plugin that answers too soon, but a
+provider whose records public DNS does not hold, which is what this kind
+of plugin is for, would still need our look to work.
 
 ## What it costs
 
