@@ -87,6 +87,10 @@ pub struct Config {
     /// cannot stall the others.
     #[serde(default = "default_operation_timeout", deserialize_with = "duration")]
     pub operation_timeout: Duration,
+    /// The file as it was written. A config changed after it was read
+    /// still has the plugins' keys as the file had them.
+    #[serde(skip)]
+    pub(crate) written: Written,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -222,20 +226,8 @@ impl<'de> Deserialize<'de> for Expiry {
 /// Seconds in a duration written as a whole number and a unit: `s`, `m`,
 /// `h`, `d` or `w`.
 pub fn parse_duration_secs(text: &str) -> anyhow::Result<u64> {
-    let unit_at = text
-        .find(|c: char| !c.is_ascii_digit())
-        .context("missing unit")?;
-    let (count, unit) = text.split_at(unit_at);
-    let count: u64 = count.parse().context("missing number")?;
-    let unit_secs = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 604_800,
-        _ => anyhow::bail!("unknown unit {unit:?}"),
-    };
-    count.checked_mul(unit_secs).context("duration too long")
+    let duration = rustscale_plugin_api::parse_duration(text).map_err(anyhow::Error::msg)?;
+    Ok(duration.as_secs())
 }
 
 /// A value that must not reach logs: `Debug` shows a placeholder.
@@ -1093,18 +1085,66 @@ impl Dns {
 /// DERP relays clients are told to use. Clients need at least one region:
 /// they relay through it until a direct path is found, and do not report
 /// themselves as running before they have a home relay.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "DerpFile")]
+///
+/// Which maps are fetched (`urls`, `refresh_interval`) is read by the
+/// plugin that fetches them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct Derp {
-    /// URLs of DERP maps to fetch. Empty to use only `regions`.
-    pub urls: Vec<String>,
-    /// How often the URLs are fetched again.
-    pub refresh_interval: Duration,
     /// Relays of your own. A region here replaces a fetched one with the
     /// same id.
     pub regions: Vec<DerpRegion>,
     /// The relay this server runs itself.
     pub server: DerpServer,
+    /// The keys of the section that are not the server's.
+    #[serde(flatten)]
+    others: OtherKeys,
+}
+
+/// The keys of a section that the server does not read itself: they are
+/// a plugin's, or a mistake. Their values are in [`Config::keys`].
+///
+/// Like [`Written`], two of these are always equal.
+#[derive(Debug, Clone, Default)]
+struct OtherKeys(Vec<String>);
+
+impl PartialEq for OtherKeys {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for OtherKeys {}
+
+impl<'de> Deserialize<'de> for OtherKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let keys = BTreeMap::<String, serde::de::IgnoredAny>::deserialize(deserializer)?;
+        Ok(Self(keys.into_keys().collect()))
+    }
+}
+
+/// The configuration file as it was written, for the plugins that read
+/// keys of it.
+///
+/// Two of these are always equal: the same settings can be written in
+/// many ways, and what a plugin makes of its keys is compared by asking
+/// the plugin.
+#[derive(Clone, Default)]
+pub(crate) struct Written(serde_json::Map<String, serde_json::Value>);
+
+impl PartialEq for Written {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Written {}
+
+/// Shows nothing: the file holds secrets.
+impl fmt::Debug for Written {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Written").finish_non_exhaustive()
+    }
 }
 
 /// `[derp.server]`: a DERP relay and STUN server inside rustscale, so
@@ -1219,78 +1259,10 @@ impl DerpServer {
     }
 }
 
-/// `[derp]` as it is written in the config file.
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct DerpFile {
-    urls: Option<Vec<String>>,
-    #[serde(deserialize_with = "duration")]
-    refresh_interval: Duration,
-    regions: Vec<DerpRegion>,
-    server: DerpServer,
-}
-
-impl From<DerpFile> for Derp {
-    fn from(file: DerpFile) -> Self {
-        // Tailscale's public relays are for a server that has no relays
-        // of its own. One that names its own keeps to them unless it asks
-        // for more: nodes pick their home relay by latency, and would
-        // otherwise start relaying through servers nobody chose.
-        // The relay the server runs itself is a relay of its own too.
-        let own_relays = !file.regions.is_empty() || file.server.enabled;
-        let urls = file.urls.unwrap_or_else(|| match own_relays {
-            false => default_derp_urls(),
-            true => Vec::new(),
-        });
-        Self {
-            urls,
-            refresh_interval: file.refresh_interval,
-            regions: file.regions,
-            server: file.server,
-        }
-    }
-}
-
-impl Default for DerpFile {
-    fn default() -> Self {
-        Self {
-            urls: None,
-            refresh_interval: Duration::from_secs(3 * 3600),
-            regions: Vec::new(),
-            server: DerpServer::default(),
-        }
-    }
-}
-
-impl Default for Derp {
-    fn default() -> Self {
-        DerpFile::default().into()
-    }
-}
-
 impl Derp {
-    /// The shortest `refresh_interval`: the maps are other people's
-    /// servers, and relay lists change a few times a year.
-    const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-
     fn validate(&self, server_url: &str) -> anyhow::Result<()> {
         self.validate_regions()?;
-        self.server.validate(server_url, &self.regions)?;
-        #[cfg(feature = "derp-url")]
-        for url in &self.urls {
-            rustscale_derp_url::check_url(url).context("derp.urls")?;
-        }
-        #[cfg(not(feature = "derp-url"))]
-        anyhow::ensure!(
-            self.urls.is_empty(),
-            "derp.urls is set, but this rustscale was built without the `derp-url` feature \
-             and cannot fetch DERP maps"
-        );
-        anyhow::ensure!(
-            self.refresh_interval >= Self::MIN_REFRESH_INTERVAL,
-            "derp.refresh_interval must be at least 1m"
-        );
-        Ok(())
+        self.server.validate(server_url, &self.regions)
     }
 
     /// Nodes tell regions apart by id, with 0 for none, and the nodes of a
@@ -1411,13 +1383,6 @@ fn default_v6() -> Ipv6Net {
     "fd7a:115c:a1e0::/48".parse().expect("valid")
 }
 
-fn default_derp_urls() -> Vec<String> {
-    #[cfg(feature = "derp-url")]
-    return vec![rustscale_derp_url::TAILSCALE_DERP_MAP_URL.into()];
-    #[cfg(not(feature = "derp-url"))]
-    Vec::new()
-}
-
 /// Refuse a `server_url` that login links and redirect addresses could
 /// not be made from by adding a path to it.
 fn check_server_url(url: &str) -> anyhow::Result<()> {
@@ -1449,7 +1414,8 @@ fn check_server_url(url: &str) -> anyhow::Result<()> {
 
 impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
-        let config: Self = toml::from_str(text)?;
+        let mut config: Self = toml::from_str(text)?;
+        config.written = Written(toml::from_str(text)?);
         check_server_url(&config.server_url)?;
         config.prefixes.validate()?;
         config
@@ -1482,6 +1448,48 @@ impl Config {
         Ok(Some((text, records)))
     }
 
+    /// The settings a plugin gets that reads `keys` of the file, such as
+    /// `derp.urls`: those keys where the file has them, and nothing
+    /// else. A key that is a table stands for all of it.
+    pub(crate) fn keys(&self, keys: &[&str]) -> rustscale_plugin_api::Settings {
+        fn copy(from: &Table, key: &str, to: &mut Table) {
+            let (first, rest) = match key.split_once('.') {
+                Some((first, rest)) => (first, Some(rest)),
+                None => (key, None),
+            };
+            match (from.get(first), rest) {
+                (Some(value), None) => drop(to.insert(first.to_owned(), value.clone())),
+                (Some(serde_json::Value::Object(from)), Some(rest)) => {
+                    let mut inner = match to.remove(first) {
+                        Some(serde_json::Value::Object(inner)) => inner,
+                        _ => Table::new(),
+                    };
+                    copy(from, rest, &mut inner);
+                    if !inner.is_empty() {
+                        to.insert(first.to_owned(), inner.into());
+                    }
+                }
+                // Not there, or not a table: the server's own reading
+                // of the file has said so where it matters.
+                _ => {}
+            }
+        }
+        type Table = serde_json::Map<String, serde_json::Value>;
+        let mut settings = Table::new();
+        for key in keys {
+            copy(&self.written.0, key, &mut settings);
+        }
+        serde_json::from_value(settings.into()).expect("settings are a table")
+    }
+
+    /// The keys of the file that the server does not read itself, though
+    /// they are in a section of its own, such as `derp.urls`. Each needs
+    /// a plugin that reads it.
+    pub(crate) fn keys_for_plugins(&self) -> impl Iterator<Item = String> {
+        let derp = self.derp.others.0.iter();
+        derp.map(|key| format!("derp.{key}"))
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
@@ -1498,6 +1506,26 @@ mod tests {
 
     use super::*;
 
+    /// What the plugin that fetches DERP maps makes of the file, once
+    /// the file is one a server starts with.
+    #[cfg(feature = "derp-url")]
+    fn fetched(config: &Config) -> anyhow::Result<rustscale_derp_url::Fetched> {
+        use rustscale_plugin_api::Plugin as _;
+        crate::plugins::Extensions::build(config, &[])?;
+        let settings = config.keys(rustscale_derp_url::DerpUrl.reads());
+        Ok(rustscale_derp_url::DerpUrl::fetched(&settings)?)
+    }
+
+    #[cfg(feature = "derp-url")]
+    fn fetched_urls(config: &Config) -> Vec<String> {
+        fetched(config).unwrap().urls
+    }
+
+    #[cfg(feature = "derp-url")]
+    fn default_derp_urls() -> Vec<String> {
+        vec![rustscale_derp_url::TAILSCALE_DERP_MAP_URL.to_owned()]
+    }
+
     #[test]
     fn minimal_config_uses_defaults() {
         let cfg = Config::from_toml(r#"server_url = "https://ts.example.com""#).unwrap();
@@ -1513,11 +1541,12 @@ mod tests {
         assert!(cfg.taildrop.enabled);
         assert!(cfg.api.enabled);
         #[cfg(feature = "derp-url")]
-        assert_eq!(
-            cfg.derp.urls,
-            ["https://controlplane.tailscale.com/derpmap/default"]
-        );
-        assert_eq!(cfg.derp.refresh_interval, Duration::from_secs(3 * 3600));
+        {
+            let fetched = fetched(&cfg).unwrap();
+            let tailscale = ["https://controlplane.tailscale.com/derpmap/default"];
+            assert_eq!(fetched.urls, tailscale);
+            assert_eq!(fetched.every, Duration::from_secs(3 * 3600));
+        }
         assert!(cfg.derp.regions.is_empty());
         assert_eq!(cfg.policy.default, DefaultPolicy::AllowAll);
         assert_eq!(cfg.node.expiry.0, Some(Duration::from_secs(180 * 86_400)));
@@ -1878,8 +1907,12 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.listen_addr.port(), 9000);
         assert_eq!(cfg.store, StoreConfig::Memory {});
-        assert!(cfg.derp.urls.is_empty());
-        assert_eq!(cfg.derp.refresh_interval, Duration::from_secs(1800));
+        #[cfg(feature = "derp-url")]
+        {
+            let fetched = fetched(&cfg).unwrap();
+            assert!(fetched.urls.is_empty());
+            assert_eq!(fetched.every, Duration::from_secs(1800));
+        }
         let node = &cfg.derp.regions[0].nodes[0];
         assert_eq!(
             (node.derp_port, node.stun_port, node.ipv4),
@@ -2412,6 +2445,8 @@ mod tests {
         let defaults =
             Config::from_toml(r#"server_url = "https://rustscale.example.com""#).unwrap();
         assert_eq!(cfg, defaults);
+        // What plugins read of the file is not part of that comparison.
+        assert_eq!(fetched(&cfg).unwrap(), fetched(&defaults).unwrap());
 
         // The relay of your own that the example shows commented out.
         let uncommented: String = example
@@ -2422,8 +2457,8 @@ mod tests {
         let with_relay = Config::from_toml(&format!("{example}\n{uncommented}")).unwrap();
         assert_eq!(with_relay.derp.regions.len(), 1);
         // With a relay of its own the server no longer fetches Tailscale's.
-        assert_eq!(cfg.derp.urls, default_derp_urls());
-        assert!(with_relay.derp.urls.is_empty());
+        assert_eq!(fetched_urls(&cfg), default_derp_urls());
+        assert!(fetched_urls(&with_relay).is_empty());
         let node = &with_relay.derp.regions[0].nodes[0];
         assert_eq!(node.host_name, "derp.example.com");
         assert_eq!(node.ipv4, Some("203.0.113.10".parse().unwrap()));
@@ -2529,21 +2564,25 @@ mod tests {
             derp_port = 443\n";
         let with = |derp: &str| {
             let text = format!("server_url = \"https://ts.example.com\"\n{derp}");
-            Config::from_toml(&text).unwrap().derp
+            Config::from_toml(&text).unwrap()
         };
         let tailscale = default_derp_urls();
-        assert_eq!(with("").urls, tailscale);
-        assert_eq!(with("[derp]\nrefresh_interval = \"1h\"").urls, tailscale);
+        assert_eq!(fetched_urls(&with("")), tailscale);
+        let interval = with("[derp]\nrefresh_interval = \"1h\"");
+        assert_eq!(fetched_urls(&interval), tailscale);
 
         // A server with its own relays announces only those...
         let own = with(REGION);
-        assert_eq!(own.regions.len(), 1);
-        assert!(own.urls.is_empty());
+        assert_eq!(own.derp.regions.len(), 1);
+        assert!(fetched_urls(&own).is_empty());
         // ...unless it asks for fetched ones as well.
         let both = with(&format!(
             "[derp]\nurls = [\"https://controlplane.tailscale.com/derpmap/default\"]\n{REGION}"
         ));
-        assert_eq!((both.urls, both.regions.len()), (tailscale, 1));
+        assert_eq!(
+            (fetched_urls(&both), both.derp.regions.len()),
+            (tailscale, 1)
+        );
     }
 
     #[test]
@@ -2631,29 +2670,25 @@ mod tests {
     fn enabling_the_embedded_relay_stops_the_default_fetch_of_tailscales_relays() {
         let with = |derp: &str| {
             let text = format!("server_url = \"https://ts.example.com\"\n{derp}");
-            Config::from_toml(&text).unwrap().derp
+            fetched_urls(&Config::from_toml(&text).unwrap())
         };
-        assert!(with("[derp.server]\nenabled = true").urls.is_empty());
-        assert_eq!(
-            with("[derp.server]\nenabled = false").urls,
-            default_derp_urls()
-        );
+        assert!(with("[derp.server]\nenabled = true").is_empty());
+        assert_eq!(with("[derp.server]\nenabled = false"), default_derp_urls());
         let both = "[derp]\nurls = [\"https://controlplane.tailscale.com/derpmap/default\"]\n\
             [derp.server]\nenabled = true";
-        assert_eq!(with(both).urls, default_derp_urls());
+        assert_eq!(with(both), default_derp_urls());
     }
 
     #[test]
     #[cfg(feature = "derp-url")]
     fn fetching_derp_maps_can_be_turned_off_or_pointed_elsewhere() {
         let with = |derp: &str| {
-            Config::from_toml(&format!(
-                "server_url = \"https://ts.example.com\"\n[derp]\n{derp}"
-            ))
+            let text = format!("server_url = \"https://ts.example.com\"\n[derp]\n{derp}");
+            fetched(&Config::from_toml(&text)?)
         };
-        assert!(with("urls = []").unwrap().derp.urls.is_empty());
+        assert!(with("urls = []").unwrap().urls.is_empty());
         let two = r#"urls = ["https://derp.example.com/map.json", "http://127.0.0.1:8080/map"]"#;
-        assert_eq!(with(two).unwrap().derp.urls.len(), 2);
+        assert_eq!(with(two).unwrap().urls.len(), 2);
         let err = with(r#"urls = ["derp.example.com/map"]"#).unwrap_err();
         assert!(format!("{err:#}").contains("derp.urls"), "{err:#}");
         assert!(with(r#"urls = ["https://user:pw@example.com/map"]"#).is_err());
@@ -2661,10 +2696,7 @@ mod tests {
         assert!(format!("{err:#}").contains("plain http"), "{err:#}");
 
         let interval = |text: &str| with(&format!("refresh_interval = \"{text}\""));
-        assert_eq!(
-            interval("1d").unwrap().derp.refresh_interval,
-            Duration::from_secs(86_400)
-        );
+        assert_eq!(interval("1d").unwrap().every, Duration::from_secs(86_400));
         assert!(interval("1m").is_ok());
         let err = interval("59s").unwrap_err().to_string();
         assert!(err.contains("at least 1m"), "{err}");
@@ -2672,16 +2704,28 @@ mod tests {
         assert!(err.contains("invalid duration"), "{err}");
     }
 
+    /// The keys of `[derp]` that say what is fetched are the plugin's,
+    /// and the section still takes no key that nobody reads.
     #[test]
-    #[cfg(not(feature = "derp-url"))]
-    fn a_build_that_cannot_fetch_derp_maps_refuses_urls() {
-        let cfg = Config::from_toml(r#"server_url = "https://ts.example.com""#).unwrap();
-        assert!(cfg.derp.urls.is_empty());
-        let err = Config::from_toml(
-            "server_url = \"https://ts.example.com\"\n[derp]\nurls = [\"https://example.com/map\"]",
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("derp-url"), "{err}");
+    fn a_section_of_the_servers_takes_only_the_keys_that_something_reads() {
+        let with = |derp: &str| {
+            let text = format!("server_url = \"https://ts.example.com\"\n[derp]\n{derp}");
+            crate::plugins::Extensions::build(&Config::from_toml(&text)?, &[]).map(drop)
+        };
+        for unread in ["urlz = []", "refresh = \"1h\"", "secret = \"hunter2\""] {
+            let error = format!("{:#}", with(unread).unwrap_err());
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(error.contains("nothing in this build"), "{error}");
+        }
+        // A build that cannot fetch DERP maps takes a file that asks
+        // for none.
+        #[cfg(not(feature = "derp-url"))]
+        {
+            let error = with("urls = [\"https://example.com/map\"]").unwrap_err();
+            assert!(error.to_string().contains("derp-url"), "{error}");
+            assert!(with("").is_ok());
+        }
+        assert!(with("urls = []\nrefresh_interval = \"1h\"").is_ok());
     }
 
     #[test]

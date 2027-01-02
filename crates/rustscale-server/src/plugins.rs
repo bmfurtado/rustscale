@@ -28,12 +28,77 @@ pub(crate) struct Extensions {
     pub services: Vec<(String, Arc<dyn Service>)>,
 }
 
+/// rustscale's own plugins, which every server has before the ones its
+/// build adds. Each reads keys of the configuration file's own sections
+/// (see [`Plugin::reads`]), and does nothing in a server whose file asks
+/// for nothing of it.
+pub(crate) fn own() -> Vec<Arc<dyn Plugin>> {
+    vec![
+        #[cfg(feature = "derp-url")]
+        Arc::new(rustscale_derp_url::DerpUrl),
+        #[cfg(not(feature = "derp-url"))]
+        Arc::new(NoDerpUrl),
+    ]
+}
+
+/// Stands where the plugin that fetches DERP maps would, in a build
+/// without it: a file written for any build may say that nothing is
+/// fetched, and one that asks for maps is told why it gets none.
+#[cfg(not(feature = "derp-url"))]
+#[derive(Debug)]
+struct NoDerpUrl;
+
+#[cfg(not(feature = "derp-url"))]
+impl Plugin for NoDerpUrl {
+    fn name(&self) -> &'static str {
+        "derp-url"
+    }
+
+    fn version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &["derp.urls", "derp.refresh_interval"]
+    }
+
+    fn build(&self, settings: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Derp {
+            urls: Vec<String>,
+        }
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct File {
+            derp: Derp,
+        }
+        match settings.parse::<File>()?.derp.urls.is_empty() {
+            true => Ok(Vec::new()),
+            false => Err(rustscale_plugin_api::PluginError::Invalid(
+                "derp.urls is set, but this rustscale was built without the `derp-url` \
+                 feature and cannot fetch DERP maps"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
+/// Whether a plugin that reads `named` reads `key` of the file: a key
+/// that is a table stands for all of it.
+fn is_read(named: &str, key: &str) -> bool {
+    key.strip_prefix(named)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 impl Extensions {
-    /// Build the plugins that `config` has a section for, in the order
-    /// the program lists them. `available` are the ones in this build.
-    pub(crate) fn build(config: &Config, available: &[Arc<dyn Plugin>]) -> anyhow::Result<Self> {
+    /// Build rustscale's own plugins and then those of `added`, the ones
+    /// this build was given, that `config` has a section for, in the
+    /// order the program lists them.
+    pub(crate) fn build(config: &Config, added: &[Arc<dyn Plugin>]) -> anyhow::Result<Self> {
+        let available = Vec::from_iter(own().into_iter().chain(added.iter().cloned()));
         let mut names = BTreeSet::new();
-        for plugin in available {
+        for plugin in &available {
             let name = plugin.name();
             anyhow::ensure!(
                 is_provider_name(name),
@@ -45,28 +110,52 @@ impl Extensions {
                 "two plugins in this build are called {name:?}"
             );
         }
+        // Those whose settings are a section of their own.
+        let with_section = available.iter().filter(|p| p.reads().is_empty());
+        let with_section = BTreeSet::from_iter(with_section.map(|p| p.name()));
         if let Some(missing) = config.plugins.keys().find(|k| !names.contains(k.as_str())) {
-            let has = match names.is_empty() {
+            let has = match with_section.is_empty() {
                 true => "no plugins".to_owned(),
-                false => Vec::from_iter(names).join(", "),
+                false => Vec::from_iter(with_section).join(", "),
             };
             anyhow::bail!(
                 "the configuration has [plugins.{missing}], but this build of rustscale has \
                  no plugin of that name (it has {has}); see docs/plugins.md"
             );
         }
+        for plugin in &available {
+            let (name, reads) = (plugin.name(), plugin.reads());
+            anyhow::ensure!(
+                reads.is_empty() || !config.plugins.contains_key(name),
+                "the configuration has [plugins.{name}], but the settings of {name} are {}",
+                reads.join(", ")
+            );
+        }
+        // A section of the server's own takes no key that nobody reads.
+        for key in config.keys_for_plugins() {
+            let mut read = available.iter().flat_map(|p| p.reads());
+            anyhow::ensure!(
+                read.any(|named| is_read(named, &key)),
+                "the configuration has {key}, which nothing in this build of rustscale reads"
+            );
+        }
 
         let mut all = Self::default();
         let mut dns_from = None;
         let mut store_from = None;
-        for plugin in available {
+        for plugin in &available {
             let name = plugin.name();
-            let Some(settings) = config.plugins.get(name) else {
-                continue;
+            let added = match plugin.reads() {
+                [] => {
+                    let Some(settings) = config.plugins.get(name) else {
+                        continue;
+                    };
+                    let added = plugin.build(settings);
+                    added.with_context(|| format!("[plugins.{name}]"))?
+                }
+                // The plugin names the setting that is wrong.
+                keys => plugin.build(&config.keys(keys))?,
             };
-            let added = plugin
-                .build(settings)
-                .with_context(|| format!("[plugins.{name}]"))?;
             for extension in added {
                 match extension {
                     Extension::Login(provider) => all.login.push(provider),
@@ -842,6 +931,87 @@ mod tests {
         assert_eq!(began.elapsed(), LIMIT);
         // The other one was not kept waiting for its turn.
         assert_eq!(fine.log(), ["start", "stop"]);
+    }
+
+    /// Reads keys of the server's own sections, and keeps what it was
+    /// given.
+    #[derive(Debug, Default)]
+    struct ReadsKeys(std::sync::Mutex<Vec<serde_json::Value>>);
+
+    impl Plugin for ReadsKeys {
+        fn name(&self) -> &'static str {
+            "reads-keys"
+        }
+
+        fn version(&self) -> &'static str {
+            "1"
+        }
+
+        fn reads(&self) -> &'static [&'static str] {
+            &[
+                "derp.mine",
+                "derp.server.enabled",
+                "dns.certificates",
+                "log.nothing.there",
+            ]
+        }
+
+        fn build(&self, settings: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
+            self.0.lock().unwrap().push(settings.parse()?);
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_plugin_that_reads_keys_of_the_file_gets_those_and_nothing_else() {
+        let file = |derp: &str| {
+            let text = format!(
+                "server_url = \"https://rs.example.com\"\n[oidc]\nissuer = \"https://id.example\"\n\
+                 client_id = \"id\"\nclient_secret = \"hunter2\"\n\
+                 [dns.certificates]\nresolvers = [\"192.0.2.1\"]\n\
+                 [derp]\nurls = []\n{derp}\n[derp.server]\nstun_listen_addr = \"0.0.0.0:3478\"\n"
+            );
+            Config::from_toml(&text).unwrap()
+        };
+        let plugin = Arc::<ReadsKeys>::default();
+        let added: Arc<dyn Plugin> = plugin.clone();
+        let given = |config: &Config| {
+            Extensions::build(config, std::slice::from_ref(&added))?;
+            anyhow::Ok(plugin.0.lock().unwrap().pop().unwrap())
+        };
+
+        // It is built without a section, with the keys as the file has
+        // them: a table whole, a key the server reads too, and not what
+        // the file leaves out.
+        let mine = given(&file("mine = { every = \"1h\" }")).unwrap();
+        let expected = serde_json::json!({
+            "derp": {"mine": {"every": "1h"}},
+            "dns": {"certificates": {"resolvers": ["192.0.2.1"]}},
+        });
+        assert_eq!(mine, expected);
+        assert_eq!(given(&file("")).unwrap()["derp"], serde_json::Value::Null);
+
+        // Without the plugin its key is one nobody reads, and so is a
+        // key that only looks like it.
+        let error = Extensions::build(&file("mine = 1"), &[]).unwrap_err();
+        assert!(error.to_string().contains("derp.mine"), "{error}");
+        let error = given(&file("mine_too = 1")).unwrap_err();
+        assert!(error.to_string().contains("derp.mine_too"), "{error}");
+
+        // Its settings are not in a section of its own.
+        let mut with_section = file("");
+        with_section.plugins = config("[plugins.reads-keys]").plugins;
+        let error = given(&with_section).unwrap_err().to_string();
+        assert!(
+            error.contains("the settings of reads-keys are derp.mine"),
+            "{error}"
+        );
+        #[cfg(feature = "derp-url")]
+        {
+            with_section.plugins = config("[plugins.derp-url]").plugins;
+            let error = given(&with_section).unwrap_err().to_string();
+            assert!(error.contains("derp.urls"), "{error}");
+        }
     }
 
     #[tokio::test]
