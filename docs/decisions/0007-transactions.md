@@ -119,9 +119,9 @@ maintainer agreed to them on 2026-12-26.
 
 ## The snapshot follows the changes
 
-Proposed (2027-01-02), not yet agreed: this section, and with it the
-rule that every write to the store of a running server goes through the
-core's handle.
+Added and accepted by the maintainer on 2027-01-02: this section, and
+with it the rule that every write to the store of a running server goes
+through the core's handle.
 
 Reading every node and user again after each change made the most
 common change, one device reporting a new endpoint, cost as much as the
