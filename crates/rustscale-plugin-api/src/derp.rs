@@ -13,8 +13,9 @@ pub trait DerpSource: Send + Sync + std::fmt::Debug {
     /// a host name.
     ///
     /// Asked for with every update of the nodes' network maps, which waits
-    /// for the answer and fails with it. So a source that asks another
-    /// service answers with what it last heard.
+    /// for the answer. So a source that asks another service answers
+    /// with what it last heard. When a source fails, the server goes by
+    /// its last answer; until it has answered once, no map is sent.
     async fn derp_map(&self, ctx: &Ctx) -> PluginResult<DerpMap>;
 }
 

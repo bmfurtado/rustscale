@@ -184,6 +184,16 @@ impl Container {
         docker(["pause", &self.name]).map(drop)
     }
 
+    /// Stop the container's program; [`start`](Self::start) runs it
+    /// again, with what it was first given.
+    pub fn stop(&self) -> anyhow::Result<()> {
+        docker(["stop", "--time", "2", &self.name]).map(drop)
+    }
+
+    pub fn start(&self) -> anyhow::Result<()> {
+        docker(["start", &self.name]).map(drop)
+    }
+
     /// `docker restart`: the container's main process starts again, with
     /// the files, environment and arguments it had.
     pub fn restart(&self) -> anyhow::Result<()> {

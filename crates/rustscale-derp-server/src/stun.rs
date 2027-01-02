@@ -131,7 +131,7 @@ const ERROR_PAUSE: Duration = Duration::from_secs(1);
 
 /// Answer binding requests on `socket` for as long as the process runs.
 /// Anything else that arrives is dropped without an answer.
-pub async fn serve(socket: UdpSocket) {
+pub async fn serve(socket: &UdpSocket) {
     // Requests are 40 bytes; nothing longer is one.
     let mut buf = [0u8; 256];
     loop {
@@ -302,7 +302,7 @@ mod tests {
         let error = socket.peek(&mut [0u8; 1]).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
         socket.send(b"anyone there?").await.unwrap();
-        tokio::spawn(serve(socket));
+        tokio::spawn(async move { serve(&socket).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let client = UdpSocket::bind(address).await.unwrap();
@@ -318,7 +318,7 @@ mod tests {
     async fn the_server_answers_requests_and_ignores_the_rest() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server = socket.local_addr().unwrap();
-        tokio::spawn(serve(socket));
+        tokio::spawn(async move { serve(&socket).await });
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.send_to(b"not stun", server).await.unwrap();

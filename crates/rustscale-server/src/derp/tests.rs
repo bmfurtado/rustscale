@@ -50,7 +50,10 @@ async fn server(extra: &str) -> Server {
     ))
     .unwrap();
     let tailnet = build_tailnet(&config).await.unwrap();
-    let relay = super::start(&config, &tailnet).await.unwrap().unwrap();
+    let relay = super::start(&config, &tailnet, &crate::Background::detached())
+        .await
+        .unwrap()
+        .unwrap();
     let state = AppState::new(
         tailnet.clone(),
         Arc::new(ControlKey::generate().unwrap()),
@@ -340,7 +343,12 @@ async fn a_server_without_the_relay_has_no_relay_endpoints() {
     )
     .unwrap();
     let tailnet = build_tailnet(&config).await.unwrap();
-    assert!(super::start(&config, &tailnet).await.unwrap().is_none());
+    assert!(
+        super::start(&config, &tailnet, &crate::Background::detached())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let state = AppState::new(
         tailnet.clone(),
         Arc::new(ControlKey::generate().unwrap()),

@@ -48,6 +48,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The provider's signing keys are fetched again after a verification
 /// failure, in case it rotated them, but no more often than this.
 const MIN_REDISCOVERY_INTERVAL: Duration = Duration::from_secs(60);
+/// A provider whose discovery document could not be read yet is asked
+/// for it again when somebody logs in, but no more often than this: a
+/// person who tries again a moment later should not wait out
+/// [`HTTP_TIMEOUT`] a second time, and one who tries a little later
+/// should find a provider that has come back.
+const MIN_DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Parameters of the authorization request that `extra_params` must not
 /// replace: each one is part of what makes the login safe.
 const RESERVED_PARAMS: &[&str] = &[
@@ -161,6 +167,15 @@ struct Provider {
     discovered: Instant,
 }
 
+/// What is known of the provider.
+#[derive(Default)]
+struct Discovery {
+    /// What its discovery document last said, once it has been read.
+    provider: Option<Arc<Provider>>,
+    /// When reading it last failed with none read before.
+    failed: Option<Instant>,
+}
+
 /// What asks a provider to have the person sign in again instead of
 /// going by a session it has (OpenID Connect Core, section 3.1.2.1).
 const FRESH_LOGIN: [(&str, &str); 2] = [("prompt", "login"), ("max_age", "0")];
@@ -190,7 +205,7 @@ struct Kept {
 pub struct OidcLogin {
     config: OidcConfig,
     http: reqwest::Client,
-    provider: RwLock<Arc<Provider>>,
+    provider: RwLock<Discovery>,
     /// What people know the provider by.
     title: String,
 }
@@ -243,10 +258,12 @@ impl OidcConfig {
 }
 
 impl OidcLogin {
-    /// Check the configuration and read the provider's discovery
-    /// document and signing keys. Fails if the provider is unreachable,
-    /// so a typo in the issuer is found at startup, not at first login.
-    pub async fn discover(config: OidcConfig) -> Result<Self, OidcError> {
+    /// Check the configuration, without asking the provider anything:
+    /// its discovery document and signing keys are read when somebody
+    /// first logs in, or by [`discover_now`](Self::discover_now). So a
+    /// provider that is down when the server starts is there once it is
+    /// back.
+    pub fn new(config: OidcConfig) -> Result<Self, OidcError> {
         config.check()?;
         let http = reqwest::Client::builder()
             // The provider's endpoints come from its discovery document;
@@ -256,7 +273,6 @@ impl OidcLogin {
             .timeout(HTTP_TIMEOUT)
             .build()
             .map_err(|e| OidcError::Config(format!("HTTP client: {e}")))?;
-        let client = fetch_provider(&config, &http).await?;
         let title = config.title.clone().or_else(|| {
             let issuer = IssuerUrl::new(config.issuer.clone()).ok()?;
             issuer.url().host_str().map(str::to_owned)
@@ -266,31 +282,104 @@ impl OidcLogin {
             config,
             title,
             http,
-            provider: RwLock::new(Arc::new(Provider {
-                client,
-                discovered: Instant::now(),
-            })),
+            provider: RwLock::default(),
         })
     }
 
-    /// Read the discovery document again if that was not done recently.
-    /// Returns whether it was.
-    async fn rediscover(&self) -> bool {
-        let mut provider = self.provider.write().await;
-        if provider.discovered.elapsed() < MIN_REDISCOVERY_INTERVAL {
-            return false;
+    /// Check the configuration and read the provider's discovery
+    /// document and signing keys. Fails if the provider is unreachable,
+    /// so a typo in the issuer is found at startup, not at first login.
+    pub async fn discover(config: OidcConfig) -> Result<Self, OidcError> {
+        let login = Self::new(config)?;
+        login.discover_now().await?;
+        Ok(login)
+    }
+
+    /// Read the provider's discovery document and signing keys now,
+    /// whenever they were last asked for. If that fails, what was read
+    /// before stays in use, and with nothing read before the next login
+    /// asks again.
+    pub async fn discover_now(&self) -> Result<(), OidcError> {
+        let mut discovery = self.provider.write().await;
+        self.discover_into(&mut discovery).await.map(drop)
+    }
+
+    async fn discover_into(&self, discovery: &mut Discovery) -> Result<Arc<Provider>, OidcError> {
+        let fetched = fetch_provider(&self.config, &self.http).await;
+        let client = fetched.inspect_err(|_| {
+            if discovery.provider.is_none() {
+                discovery.failed = Some(Instant::now());
+            }
+        })?;
+        let provider = Arc::new(Provider {
+            client,
+            discovered: Instant::now(),
+        });
+        *discovery = Discovery {
+            provider: Some(Arc::clone(&provider)),
+            failed: None,
+        };
+        Ok(provider)
+    }
+
+    /// The provider as its discovery document describes it. Read now if
+    /// it never was, unless that was tried a moment ago.
+    async fn provider(&self) -> PluginResult<Arc<Provider>> {
+        if let Some(provider) = &self.provider.read().await.provider {
+            return Ok(Arc::clone(provider));
         }
-        match fetch_provider(&self.config, &self.http).await {
-            Ok(client) => {
-                *provider = Arc::new(Provider {
-                    client,
-                    discovered: Instant::now(),
-                });
-                true
+        let mut discovery = self.provider.write().await;
+        // Another login may have read it while this one waited.
+        if let Some(provider) = &discovery.provider {
+            return Ok(Arc::clone(provider));
+        }
+        let silent = |reason: String| PluginError::Unavailable {
+            plugin: PLUGIN,
+            source: reason.into(),
+        };
+        if discovery
+            .failed
+            .is_some_and(|at| at.elapsed() < MIN_DISCOVERY_RETRY_INTERVAL)
+        {
+            return Err(silent(format!(
+                "the provider at {} did not answer a moment ago",
+                self.config.issuer
+            )));
+        }
+        match self.discover_into(&mut discovery).await {
+            Ok(provider) => {
+                tracing::info!(
+                    provider = self.config.name,
+                    issuer = self.config.issuer,
+                    "the OIDC provider answers; logins through it work from now on"
+                );
+                Ok(provider)
             }
             Err(e) => {
+                tracing::warn!(
+                    provider = self.config.name,
+                    error = %e,
+                    "the OIDC provider still cannot be asked how to log in through it"
+                );
+                Err(silent(e.to_string()))
+            }
+        }
+    }
+
+    /// Read the discovery document again if that was not done recently.
+    /// Returns the provider as it says now, if it was read.
+    async fn rediscover(&self) -> Option<Arc<Provider>> {
+        let mut discovery = self.provider.write().await;
+        let recent =
+            |provider: &Arc<Provider>| provider.discovered.elapsed() < MIN_REDISCOVERY_INTERVAL;
+        if discovery.provider.as_ref().is_some_and(recent) {
+            return None;
+        }
+        match self.discover_into(&mut discovery).await {
+            Ok(provider) => Some(provider),
+            Err(e) => {
                 tracing::warn!(error = %e, "re-reading the OIDC discovery document failed");
-                false
+                None
             }
         }
     }
@@ -302,7 +391,7 @@ impl OidcLogin {
         kept: Kept,
         redirect: RedirectUrl,
     ) -> Result<Verified, String> {
-        let provider = self.provider.read().await.clone();
+        let provider = self.provider().await.map_err(|e| e.to_string())?;
         let tokens = provider
             .client
             .exchange_code(AuthorizationCode::new(code))
@@ -327,8 +416,10 @@ impl OidcLogin {
         let mut verified = verify(&provider);
         // The provider may have rotated its signing keys since discovery:
         // fetch them again and verify once more.
-        if verified.is_err() && self.rediscover().await {
-            provider = self.provider.read().await.clone();
+        if verified.is_err()
+            && let Some(again) = self.rediscover().await
+        {
+            provider = again;
             verified = verify(&provider);
         }
         let token_claims = verified?;
@@ -430,7 +521,7 @@ impl InteractiveAuth for OidcLogin {
 
     async fn begin(&self, _ctx: &Ctx, login: &LoginRequest) -> PluginResult<LoginStart> {
         let fresh = login.purpose == LoginPurpose::ProveNow;
-        let provider = self.provider.read().await.clone();
+        let provider = self.provider().await?;
         let (challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
         let state = CsrfToken::new(login.state.clone());
         let mut request = provider

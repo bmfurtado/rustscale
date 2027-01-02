@@ -40,6 +40,11 @@ use crate::tailcfg::{self, parse_key};
 /// How often an idle map stream gets a keep-alive. Clients treat a stream
 /// silent for two minutes as dead.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(50);
+/// How long a map stream waits before it builds its node's map again
+/// after that failed, unless something changes before. Twice as long
+/// after each failure in a row, up to [`LONGEST_MAP_RETRY`].
+const FIRST_MAP_RETRY: Duration = Duration::from_secs(1);
+const LONGEST_MAP_RETRY: Duration = Duration::from_secs(30);
 /// How often a client is asked whether it is still there (an HTTP/2 ping),
 /// and how long it has to answer. A client that is frozen or lost its
 /// network goes offline within the two together. hyper counts from the last
@@ -887,14 +892,27 @@ async fn map(
         // The map as the client holds it: what it was sent first, with
         // every change sent since.
         let mut sent_whole: Option<tailcfg::MapResponse> = None;
+        // After a map could not be built: when to try again, if nothing
+        // changes before, and how long was waited the last time.
+        let mut retry: Option<(tokio::time::Instant, Duration)> = None;
         loop {
             let until_expiry =
                 next_expiry.map(|at| at.duration_since(SystemTime::now()).unwrap_or_default());
             let key_expired = async {
                 match until_expiry {
                     // A moment late rather than early, so the rebuilt map
-                    // sees the key as expired.
-                    Some(wait) => tokio::time::sleep(wait + Duration::from_millis(50)).await,
+                    // sees the key as expired. Not while a map that
+                    // could not be built is waited for: a key that has
+                    // run out by then would ask for it without pause.
+                    Some(wait) if retry.is_none() => {
+                        tokio::time::sleep(wait + Duration::from_millis(50)).await
+                    }
+                    _ => std::future::pending().await,
+                }
+            };
+            let try_again = async {
+                match retry {
+                    Some((at, _)) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
             };
@@ -904,13 +922,16 @@ async fn map(
                     tokio::select! {
                         changed = changes.changed() => changed.is_ok(),
                         () = key_expired => true,
+                        () = try_again => true,
                     }
                 } => {
                     if !changed {
                         break;
                     }
                     let asked = SystemTime::now();
-                    match tailnet.netmap(node.id).await {
+                    let built = tailnet.netmap(node.id).await;
+                    let waited = retry.take().map(|(_, waited)| waited);
+                    match built {
                         Ok(Some(netmap)) => {
                             next_expiry = next_key_expiry(&netmap, asked);
                             let whole = map_response(&netmap, &server_url, &written);
@@ -937,9 +958,19 @@ async fn map(
                             }
                             break;
                         }
-                        Err(e) => {
-                            tracing::error!(node = node.id.0, error = %e, "building netmap");
-                            break;
+                        // Whatever fails here fails for every stream at
+                        // once. Closing them would mark every node
+                        // offline and have all clients come back
+                        // together for a whole map each. The client
+                        // keeps the map it has, and the core has said
+                        // so in the log.
+                        Err(_) => {
+                            metrics.map_build_failed();
+                            let wait = waited.map_or(FIRST_MAP_RETRY, |waited| {
+                                (waited * 2).min(LONGEST_MAP_RETRY)
+                            });
+                            retry = Some((tokio::time::Instant::now() + wait, wait));
+                            continue;
                         }
                     }
                 }
