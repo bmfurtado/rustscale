@@ -52,6 +52,8 @@ async fn serve(body: String) -> (String, Served) {
                 served.answer.lock().unwrap().clone()
             }),
         )
+        // Takes the request and never answers.
+        .route("/hang", get(std::future::pending::<()>))
         .route(
             "/moved",
             get(|| async { (StatusCode::FOUND, [("location", "/map")]) }),
@@ -338,4 +340,21 @@ fn only_https_urls_and_http_on_this_machine_are_accepted() {
 fn logs_name_a_url_without_its_query() {
     let url = Url::parse("https://example.com/map?token=abc#x").unwrap();
     assert_eq!(label(&url), "https://example.com/map");
+}
+
+#[tokio::test(start_paused = true)]
+async fn urls_that_do_not_answer_do_not_keep_a_server_from_starting() {
+    let (good, _) = serve(map_json(1, "nyc")).await;
+    let hangs = good.replace("/map", "/hang");
+    // More of them than fit, one after the other, in the half minute a
+    // server gives a service to start.
+    let urls = [&hangs, &hangs, &hangs, &good, &hangs];
+    let source = Arc::new(UrlDerpSource::new(&urls).unwrap());
+    let server = TestHost::new();
+    let began = tokio::time::Instant::now();
+    source.clone().start(server.host()).await.unwrap();
+    let took = began.elapsed();
+    assert!(took < FETCH_TIMEOUT + Duration::from_secs(1), "{took:?}");
+    assert_eq!(codes(&source).await, [region(1, "nyc")]);
+    assert_eq!(server.spawned(), ["refresh"]);
 }

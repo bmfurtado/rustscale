@@ -188,13 +188,15 @@ impl UrlDerpSource {
             let maps = self.maps.read().unwrap_or_else(|e| e.into_inner());
             maps.iter().map(Option::is_some).collect()
         };
+        // All at once: together they take no longer than the slowest,
+        // which the start of a server waits for.
+        let asked = self.urls.iter().enumerate();
+        let asked = asked.filter(|(index, _)| !(only_unread && read[*index]));
+        let answers = asked.map(async |(index, url)| (index, url, self.fetch(url).await));
         let mut fetched = Vec::new();
         let mut failed = 0;
-        for (index, url) in self.urls.iter().enumerate() {
-            if only_unread && read[index] {
-                continue;
-            }
-            match self.fetch(url).await {
+        for (index, url, answer) in futures_util::future::join_all(answers).await {
+            match answer {
                 Ok(map) => {
                     tracing::debug!(url = %label(url), regions = map.regions.len(), "read DERP map");
                     fetched.push((index, map));
@@ -287,7 +289,8 @@ impl Service for UrlDerpSource {
     async fn start(self: Arc<Self>, host: Host) -> PluginResult<()> {
         // The server starts whether or not the maps can be read: they
         // are someone else's service, and nodes that are already
-        // connected should not wait for it.
+        // connected should not wait for it. However many URLs there
+        // are, this takes no longer than one fetch may.
         let read = self.refresh().await;
         let regions = self.current().regions.len();
         tracing::info!(regions, failed_urls = read.failed, "fetched DERP maps");
