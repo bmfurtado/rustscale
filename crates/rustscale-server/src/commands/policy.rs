@@ -15,6 +15,13 @@ use rustscale_types::Actor;
 
 use super::{Output, client};
 
+/// The policy file in the API, which the server's socket serves to
+/// its administrator.
+const ACL: &str = "/api/v2/tailnet/-/acl";
+const HUJSON: &str = "application/hujson";
+/// The version of a policy file that was never set.
+const UNSET: &str = "ts-default";
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum PolicyCommand {
     /// Print the policy in force.
@@ -68,7 +75,12 @@ pub(crate) async fn run(
                 let policy = tailnet.policy().await?;
                 admin::Policy { policy }
             } else {
-                client(config, socket)?.get("/v1/policy").await?
+                // The file as it was written. While none is set the
+                // API serves one that says what the default allows,
+                // under the version Tailscale gives an unset file.
+                let (text, version) = client(config, socket)?.get_file(ACL, HUJSON).await?;
+                let policy = (version != UNSET).then_some(text);
+                admin::Policy { policy }
             };
             output.show(current, |current| match current.policy {
                 Some(text) => print!("{text}"),
@@ -82,8 +94,11 @@ pub(crate) async fn run(
                     let tailnet = stopped(config, plugins).await?;
                     return Ok(tailnet.set_policy(Actor::Admin, &text).await?);
                 }
-                let policy = admin::Policy { policy: Some(text) };
-                client(config, socket)?.put("/v1/policy", &policy).await
+                // To the API an empty file takes the policy away.
+                if text.trim().is_empty() {
+                    anyhow::bail!("{} is empty", file.display());
+                }
+                client(config, socket)?.post_file(ACL, HUJSON, text).await
             };
             set.await.context("the policy was not changed")?;
             output.say("policy updated");

@@ -1683,52 +1683,62 @@ mod tests {
     async fn admin_policy_get_and_set() {
         let state = state().await;
         let app = admin_router(state.clone());
-        let (status, body) = call(&app, "GET", "/v1/policy", None).await;
-        assert_eq!((status, body), (StatusCode::OK, json!({"policy": null})));
+        // The API's policy file, served at the socket to its
+        // administrator: the text as written, and its version.
+        let acl = "/api/v2/tailnet/-/acl";
+        let exchange = async |app: &Router, method: &str, text: Option<&str>| {
+            let req = Request::builder()
+                .method(method)
+                .uri(acl)
+                .header("accept", "application/hujson")
+                .header("content-type", "application/hujson");
+            let body = text.map_or(Body::empty(), |text| Body::from(text.to_owned()));
+            let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+            let version = res.headers().get("etag").cloned();
+            let version = version.map(|v| v.to_str().unwrap().to_owned());
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await;
+            let text = String::from_utf8(bytes.unwrap().to_vec()).unwrap();
+            (status, version, text)
+        };
+        // With none set, a file that says what the default allows,
+        // under the version of an unset file.
+        let (status, version, unset) = exchange(&app, "GET", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(version.as_deref(), Some("\"ts-default\""));
+        assert!(unset.contains("No policy file is set"), "{unset}");
 
         let text = "{\n  // nobody may reach anybody\n  \"acls\": [],\n}\n";
-        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": text}))).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _, _) = exchange(&app, "POST", Some(text)).await;
+        assert_eq!(status, StatusCode::OK);
         // The file comes back as submitted, comments included.
-        let (_, body) = call(&app, "GET", "/v1/policy", None).await;
-        assert_eq!(body, json!({"policy": text}));
+        let (_, version, body) = exchange(&app, "GET", None).await;
+        assert_eq!(body, text);
+        assert_ne!(version.as_deref(), Some("\"ts-default\""));
 
         // A file with an error is refused with the reason and changes
         // nothing.
         let broken = r#"{"acls": [{"action": "accept", "src": ["tag:nope"], "dst": ["*:*"]}]}"#;
-        let (status, body) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": broken}))).await;
+        let (status, _, body) = exchange(&app, "POST", Some(broken)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body, json!({"error": "src=tag not found: \"tag:nope\""}));
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body, json!({"message": "src=tag not found: \"tag:nope\""}));
         let unsupported = r#"{"postures": {"posture:linux": ["node:os == 'linux'"]}}"#;
-        let (status, body) = call(
-            &app,
-            "PUT",
-            "/v1/policy",
-            Some(json!({"policy": unsupported})),
-        )
-        .await;
+        let (status, _, body) = exchange(&app, "POST", Some(unsupported)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(
-            body["error"]
-                .as_str()
-                .unwrap()
-                .contains("\"postures\" is not supported")
-        );
-        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": null}))).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("\\\"postures\\\" is not supported"), "{body}");
         assert_eq!(state.tailnet.policy().await.unwrap().as_deref(), Some(text));
 
-        // Like the rest of the admin API, it is not reachable by clients.
-        let (status, _) = call(&router(state.clone()), "GET", "/v1/policy", None).await;
+        // Over the network the same asks for a token, and the socket's
+        // own route for the policy is gone.
+        let network = router(state.clone());
+        let (status, _, _) = exchange(&network, "GET", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = exchange(&network, "POST", Some("{}")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(&app, "GET", "/v1/policy", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) = call(
-            &router(state),
-            "PUT",
-            "/v1/policy",
-            Some(json!({"policy": "{}"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(state.tailnet.policy().await.unwrap().as_deref(), Some(text));
     }
 
     #[tokio::test]
@@ -1892,8 +1902,9 @@ mod tests {
         assert_eq!(key("tag:db").await.0, StatusCode::OK);
 
         let policy = r#"{"tagOwners": {"tag:web": []}, "acls": []}"#;
-        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": policy}))).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        let file = Some(serde_json::from_str(policy).unwrap());
+        let (status, _) = call(&app, "POST", "/api/v2/tailnet/-/acl", file).await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(key("tag:web").await.0, StatusCode::OK);
         let (status, body) = key("tag:db").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2070,8 +2081,9 @@ mod tests {
             call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
         }
         let policy = r#"{"tagOwners": {"tag:web": ["alice@"], "tag:db": []}, "acls": []}"#;
-        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": policy}))).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        let file = Some(serde_json::from_str(policy).unwrap());
+        let (status, _) = call(&app, "POST", "/api/v2/tailnet/-/acl", file).await;
+        assert_eq!(status, StatusCode::OK);
         let key = |by: Option<&str>, tag: &str| {
             call(
                 &app,
@@ -3414,8 +3426,9 @@ mod tests {
             call(&app, "POST", "/v1/users", Some(json!({"name": name}))).await;
         }
         let policy = r#"{"tagOwners": {"tag:server": ["alice@"]}, "acls": []}"#;
-        let (status, _) = call(&app, "PUT", "/v1/policy", Some(json!({"policy": policy}))).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        let file = Some(serde_json::from_str(policy).unwrap());
+        let (status, _) = call(&app, "POST", "/api/v2/tailnet/-/acl", file).await;
+        assert_eq!(status, StatusCode::OK);
         let asking = async |node_key: u8, tags: serde_json::Value| {
             let input = rustscale_core::RegisterInput {
                 machine_key: rustscale_types::MachineKey::from_bytes([1; 32]),
