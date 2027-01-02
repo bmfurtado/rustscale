@@ -8,7 +8,7 @@ use anyhow::Context;
 use rustscale_plugin_api::types::ProviderIdentity;
 use rustscale_plugin_api::{
     AuthDecision, AuthProvider, DerpSource, DnsProvider, Extension, InteractiveAuth, OpenStore,
-    Plugin, PluginResult, RegistrationRequest, Service, StateCtx, async_trait,
+    Plugin, PluginError, PluginResult, RegistrationRequest, Service, StateCtx, async_trait,
 };
 
 use crate::config::{Config, StoreConfig};
@@ -112,6 +112,10 @@ impl Plugin for NoDerpUrl {
     }
 }
 
+/// What rustscale's own plugin that tells when a DNS record can be seen
+/// is called.
+const OWN_PROPAGATION: &str = "dns-propagation";
+
 /// Whether a plugin that reads `named` reads `key` of the file: a key
 /// that is a table stands for all of it.
 fn is_read(named: &str, key: &str) -> bool {
@@ -194,14 +198,28 @@ impl Extensions {
     /// this build was given, that `config` has a section for, in the
     /// order the program lists them.
     pub(crate) fn build(config: &Config, added: &[Arc<dyn Plugin>]) -> anyhow::Result<Self> {
-        Self::build_from(config, own(), added)
+        Self::build_from(config, own(), added, true)
     }
 
-    /// As [`Self::build`], with `own` as rustscale's own plugins.
+    /// As [`Self::build`], for a command that works on the database of a
+    /// server that is stopped. It needs the database and nothing that a
+    /// server needs besides: not the key of a DNS provider, which the
+    /// one who runs the command may not be able to read.
+    pub(crate) fn build_for_command(
+        config: &Config,
+        added: &[Arc<dyn Plugin>],
+    ) -> anyhow::Result<Self> {
+        Self::build_from(config, own(), added, false)
+    }
+
+    /// As [`Self::build`], with `own` as rustscale's own plugins. A
+    /// build that is not `to_serve` passes over what is wrong with
+    /// their settings.
     fn build_from(
         config: &Config,
         own: Vec<Arc<dyn Plugin>>,
         added: &[Arc<dyn Plugin>],
+        to_serve: bool,
     ) -> anyhow::Result<Self> {
         // Only rustscale's own read keys of the file: one from outside
         // would run in every server unasked, could take any setting,
@@ -265,7 +283,7 @@ impl Extensions {
         // What is wrong with the settings of one of rustscale's own is
         // said last: a plugin that takes its place, such as another DNS
         // provider, is the mistake to mend first.
-        let mut own_error = None;
+        let mut own_errors = Vec::new();
         for plugin in &available {
             let name = plugin.name();
             // Only rustscale's own read keys, and they come first.
@@ -289,7 +307,7 @@ impl Extensions {
                     match plugin.build(&settings) {
                         Ok(added) => added,
                         Err(error) => {
-                            own_error.get_or_insert(error);
+                            own_errors.push((name, error));
                             continue;
                         }
                     }
@@ -385,7 +403,18 @@ impl Extensions {
                 );
             }
         }
-        if let Some(error) = own_error {
+        // rustscale's own look at a zone's nameservers is not needed
+        // where a plugin's takes its place, so it does not matter there
+        // that it cannot be set up. Settings that are wrong still do.
+        if propagation_from.is_some() {
+            own_errors.retain(|(name, error)| {
+                *name != OWN_PROPAGATION || matches!(error, PluginError::Invalid(_))
+            });
+        }
+        if !to_serve {
+            return Ok(all);
+        }
+        if let Some((_, error)) = own_errors.into_iter().next() {
             return Err(error.into());
         }
         anyhow::ensure!(
@@ -828,6 +857,54 @@ mod tests {
         let error = with(two, &[looks("look"), looks("look-too")]).unwrap_err();
         assert!(error.to_string().contains("both tell when"), "{error}");
 
+        // Where a plugin's takes its place, it does not matter that
+        // rustscale's own cannot be set up, as on a machine that names
+        // no resolvers. Settings that are wrong still matter.
+        #[derive(Debug)]
+        struct NoLook(bool);
+        impl Plugin for NoLook {
+            fn name(&self) -> &'static str {
+                OWN_PROPAGATION
+            }
+            fn version(&self) -> &'static str {
+                "1"
+            }
+            fn reads(&self) -> &'static [&'static str] {
+                &["dns.certificates.resolvers"]
+            }
+            fn build(&self, _: &rustscale_plugin_api::Settings) -> PluginResult<Vec<Extension>> {
+                Err(match self.0 {
+                    true => PluginError::Invalid("a wrong resolver".into()),
+                    false => PluginError::Backend {
+                        plugin: OWN_PROPAGATION,
+                        source: "no resolvers".into(),
+                    },
+                })
+            }
+        }
+        let without_ours = |wrong_settings, extra: &str, more: &[Arc<dyn Plugin>]| {
+            let config = config(&format!("{CERTIFICATES}[plugins.dns]\n{extra}"));
+            let mut all = vec![plugins[0].clone()];
+            all.extend_from_slice(more);
+            let mut ours = super::own();
+            ours.retain(|plugin| plugin.name() != OWN_PROPAGATION);
+            ours.push(Arc::new(NoLook(wrong_settings)));
+            Extensions::build_from(&config, ours, &all, true)
+        };
+        let theirs = without_ours(false, "[plugins.look]", &[looks("look")]).unwrap();
+        assert!(theirs.dns_propagation.is_some());
+        let error = without_ours(false, "", &[]).unwrap_err();
+        assert!(error.to_string().contains("no resolvers"), "{error}");
+        let error = without_ours(true, "[plugins.look]", &[looks("look")]).unwrap_err();
+        assert!(error.to_string().contains("a wrong resolver"), "{error}");
+
+        // A command that works on a stopped server's database does not
+        // need the key of the provider.
+        let unreadable = config(&format!("{CERTIFICATES}{own}"));
+        let error = Extensions::build(&unreadable, &[]).unwrap_err();
+        assert!(error.to_string().contains("key_path /none"), "{error}");
+        Extensions::build_for_command(&unreadable, &[]).unwrap();
+
         // Another plugin does not make up for the missing provider.
         let without = config(&format!("{CERTIFICATES}[plugins.login]"));
         let error = check_config(&without, &[fake("login", vec![login("acme")])]).unwrap_err();
@@ -1180,7 +1257,7 @@ mod tests {
         let given = |config: &Config| {
             let mut ours = own();
             ours.push(plugin.clone());
-            Extensions::build_from(config, ours, &[])?;
+            Extensions::build_from(config, ours, &[], true)?;
             anyhow::Ok(plugin.1.lock().unwrap().pop().unwrap())
         };
 
@@ -1224,7 +1301,7 @@ mod tests {
             let keys = Box::leak(Box::new([key]));
             let mut ours = own();
             ours.push(reads(keys));
-            let error = Extensions::build_from(&file(""), ours, &[]).unwrap_err();
+            let error = Extensions::build_from(&file(""), ours, &[], true).unwrap_err();
             let error = error.to_string();
             assert!(error.contains(&format!("reads {key} of")), "{error}");
         }

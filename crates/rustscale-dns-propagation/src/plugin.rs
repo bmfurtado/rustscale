@@ -64,11 +64,16 @@ impl Plugin for Propagation {
         // Also with no wait for records to show: it is what tells
         // whether a node's name is in use already.
         let check = match resolvers.is_empty() {
+            // Not a wrong setting: the machine names no resolvers. A
+            // server whose plugin tells when records can be seen does
+            // without this check, and starts all the same.
             true => AuthoritativeCheck::with_system_resolvers().map_err(|e| {
-                PluginError::Invalid(format!(
-                    "finding resolvers for dns.certificates \
-                     (set dns.certificates.resolvers): {e}"
-                ))
+                let what = "finding resolvers for dns.certificates \
+                            (set dns.certificates.resolvers)";
+                PluginError::Backend {
+                    plugin: "dns-propagation",
+                    source: format!("{what}: {e}").into(),
+                }
             })?,
             false => AuthoritativeCheck::new(&resolvers)
                 .map_err(|e| PluginError::Invalid(format!("dns.certificates.resolvers: {e}")))?,

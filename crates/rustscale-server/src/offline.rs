@@ -111,7 +111,7 @@ pub async fn stopped_tailnet(
     config: &Config,
     plugins: &[Arc<dyn Plugin>],
 ) -> anyhow::Result<(Tailnet, DatabaseInUse)> {
-    let extensions = Extensions::build(config, plugins)?;
+    let extensions = Extensions::build_for_command(config, plugins)?;
     let in_use = match &config.store {
         StoreConfig::Sqlite { path } => {
             anyhow::ensure!(
