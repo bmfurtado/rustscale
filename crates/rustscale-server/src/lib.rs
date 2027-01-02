@@ -346,7 +346,10 @@ async fn tailnet_from(
         // cannot be told apart. It is among the providers all the same,
         // and is asked again when somebody logs in through it.
         let section = oidc.section();
-        let (login, asked) = oidc_login(oidc_settings(oidc)?).await?;
+        let (login, asked) = match oidc_login(oidc_settings(oidc)?).await {
+            Ok(made) => made,
+            Err(error) => return Err(error.context(section)),
+        };
         match asked {
             Ok(()) => tracing::info!(%section, issuer = %oidc.issuer, "OIDC login enabled"),
             Err(error) if !oidc.only_start_if_oidc_is_available && provider_unreachable(&error) => {
@@ -3644,6 +3647,11 @@ mod tests {
             let error = build_tailnet(&broken).await.unwrap_err();
             assert!(
                 format!("{error:#}").contains("invalid OIDC configuration"),
+                "{issuer:?} {client_id:?}: {error:#}"
+            );
+            // It says which provider's settings they are.
+            assert!(
+                format!("{error:#}").starts_with("[oidc]"),
                 "{issuer:?} {client_id:?}: {error:#}"
             );
         }
