@@ -36,6 +36,7 @@ mod registration;
 mod relays;
 mod routes;
 mod saving;
+mod snapshots;
 mod tags;
 mod updates;
 mod users;

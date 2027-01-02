@@ -1,6 +1,7 @@
 //! Peers as they are written to clients, shared by all map streams.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
@@ -19,8 +20,15 @@ use crate::tailcfg;
 ///
 /// This only saves work. A peer that some devices see differently, as
 /// when a policy gives them other routes, is written again for them.
-#[derive(Debug, Default)]
-pub(crate) struct WrittenPeers(RwLock<HashMap<NodeId, Written>>);
+#[derive(Debug)]
+pub(crate) struct WrittenPeers {
+    written: RwLock<HashMap<NodeId, Written>>,
+    /// Counts the changes that have map streams build new maps.
+    changes: tokio::sync::watch::Receiver<u64>,
+    /// The change after which peers no map holds were last looked for,
+    /// or one before it.
+    swept: AtomicU64,
+}
 
 /// A peer as it was written, with all that it was written from.
 #[derive(Debug)]
@@ -78,6 +86,15 @@ impl Seen<'_> {
 }
 
 impl WrittenPeers {
+    /// For the maps of a tailnet whose changes `changes` counts.
+    pub(crate) fn new(changes: tokio::sync::watch::Receiver<u64>) -> Self {
+        Self {
+            written: RwLock::default(),
+            changes,
+            swept: AtomicU64::new(0),
+        }
+    }
+
     /// The peers in `netmap` as clients are sent them, sorted by id.
     pub(super) fn of(&self, netmap: &NetMap, now: SystemTime) -> Vec<Arc<tailcfg::Node>> {
         let seen: Vec<Seen<'_>> = netmap
@@ -94,7 +111,7 @@ impl WrittenPeers {
 
         // Poisoned or not, every entry is whole: each is put in place by
         // a single assignment.
-        let written = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let written = self.written.read().unwrap_or_else(|e| e.into_inner());
         let found: Vec<Option<Arc<tailcfg::Node>>> = seen
             .iter()
             .map(|seen| {
@@ -103,12 +120,25 @@ impl WrittenPeers {
                     .then(|| Arc::clone(&written.peer))
             })
             .collect();
+        // A peer that no map holds any more is of no use: nodes that
+        // were deleted do not pile up here. They are looked for by the
+        // first map built after each change, not by every stream's: the
+        // table is the whole tailnet's, and most maps hold a part of it.
+        // One that a stream still held then goes after the next change.
+        let unused = |written: &Written| Arc::strong_count(&written.peer) == 1;
+        let change = *self.changes.borrow();
+        let some_unused =
+            self.swept.swap(change, Ordering::Relaxed) != change && written.values().any(unused);
         drop(written);
 
         let mut peers: Vec<Arc<tailcfg::Node>> = if found.iter().all(Option::is_some) {
+            if some_unused {
+                let mut written = self.written.write().unwrap_or_else(|e| e.into_inner());
+                written.retain(|_, written| !unused(written));
+            }
             found.into_iter().flatten().collect()
         } else {
-            let mut written = self.0.write().unwrap_or_else(|e| e.into_inner());
+            let mut written = self.written.write().unwrap_or_else(|e| e.into_inner());
             let peers = seen
                 .iter()
                 .zip(found)
@@ -116,9 +146,7 @@ impl WrittenPeers {
                     found.unwrap_or_else(|| Self::write(&mut written, seen, netmap, now))
                 })
                 .collect();
-            // A peer that no map holds any more is of no use: nodes that
-            // were deleted do not pile up here.
-            written.retain(|_, written| Arc::strong_count(&written.peer) > 1);
+            written.retain(|_, written| !unused(written));
             peers
         };
         peers.sort_by_key(|peer| peer.id);
@@ -132,8 +160,8 @@ impl WrittenPeers {
         netmap: &NetMap,
         now: SystemTime,
     ) -> Arc<tailcfg::Node> {
-        // Every node is read from the store anew after a change, also
-        // the ones that did not change.
+        // After the tailnet is read in full every node is a new one,
+        // also the ones that did not change.
         if let Some(written) = written.get_mut(&seen.node.id)
             && seen.is_around(written)
             && (Arc::ptr_eq(seen.node, &written.node) || *seen.node == written.node)
@@ -151,6 +179,6 @@ impl WrittenPeers {
 #[cfg(test)]
 impl WrittenPeers {
     pub(super) fn len(&self) -> usize {
-        self.0.read().unwrap().len()
+        self.written.read().unwrap().len()
     }
 }

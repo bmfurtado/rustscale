@@ -190,8 +190,8 @@ impl Tailnet {
 
     /// Forget the nodes that are neither connected nor among `nodes`, all
     /// there are.
-    pub(crate) fn forget_deleted(&self, nodes: &[Node]) {
-        let stored: BTreeSet<NodeId> = nodes.iter().map(|node| node.id).collect();
+    pub(crate) fn forget_deleted<'a>(&self, nodes: impl Iterator<Item = &'a Node>) {
+        let stored: BTreeSet<NodeId> = nodes.map(|node| node.id).collect();
         let mut connections = self.connections();
         connections.retain(|id, streams| streams.open > 0 || stored.contains(id));
     }

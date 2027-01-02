@@ -108,12 +108,12 @@ impl AppState {
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
+            written_peers: Arc::new(control::peers::WrittenPeers::new(tailnet.subscribe())),
             tailnet,
             control_key,
             server_url: server_url.trim_end_matches('/').into(),
             background: Background::new(Arc::clone(&metrics)),
             metrics,
-            written_peers: Arc::default(),
             api_enabled: true,
             default_policy: config::DefaultPolicy::default(),
             logins: Arc::default(),

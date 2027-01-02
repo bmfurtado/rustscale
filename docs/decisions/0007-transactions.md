@@ -67,7 +67,8 @@ which hold only while there is one process.
   that generation, and builds every netmap of that generation from that
   snapshot, so all nodes are told about the same tailnet. It reads them
   on the store itself, so without waiting for the operation that is
-  running, and again if the generation moved while it read. Before a
+  running, and again if the generation moved while it read. It reads
+  them all only once: see "The snapshot follows the changes". Before a
   netmap it asks the store only for the generation. A write that does
   not move the generation is therefore not seen by netmaps: every
   change a client can see goes through the core, which moves it.
@@ -115,6 +116,58 @@ maintainer agreed to them on 2026-12-26.
   the engine was given, and hands the engine the stored policy if they
   differ. The engine is never handed an older version than it has, so
   two changes at once leave it with the one the store kept.
+
+## The snapshot follows the changes
+
+Added and accepted by the maintainer on 2027-01-02: this section, and
+with it the rule that every write to the store of a running server goes
+through the core's handle.
+
+Reading every node and user again after each change made the most
+common change, one device reporting a new endpoint, cost as much as the
+tailnet is large: with 1,000 devices in SQLite, 26 ms to read and check
+the rows, and 5 ms more to copy each node as its peers are told of it,
+before any map was built (#291).
+
+One server has the database to itself, so the core has seen every
+change: it made it, or handed out the transaction it was made in. It
+wraps the store it is given, and the wrapper notes which nodes and users
+a transaction writes and whether it writes the settings. When a
+transaction that moved the generation commits, the wrapper reads those
+rows in it first, and keeps them as the step from one generation to the
+next. The next snapshot is the last one with the rows of the steps since
+replaced, in place when nobody else holds the last one. A node that is in
+no step is told to its peers as the same shared node as before, so the
+streams see at a glance that it did not change. The same change now
+takes 0.25 ms and 0.4 ms.
+
+- **A generation without a step has the tailnet read in full**, as at
+  startup: a change made through a handle on the store that the core did
+  not wrap, a transaction that wrote more than 64 rows, or one whose rows
+  could not be read. Nothing is ever assumed unchanged that the core did
+  not see change.
+- **Rows written without moving the generation** go with the next step,
+  so a snapshot made from steps holds what one read in full would. When
+  a node or a user was last seen is the exception: it is written for
+  every connected node at once, and is asked of the core, not read from
+  a snapshot.
+- **Every write to the store of a running server goes through the
+  core's handle.** The core is the only caller of the store, and a
+  plugin writes through the operation's transaction, so this holds
+  already; a test that writes to the store directly uses
+  `Tailnet::plugins().store`. A write on another handle that does not
+  move the generation may not be seen until the server restarts. Before,
+  it was seen with the next change.
+- **In builds with debug assertions**, which is every test in the
+  workspace, each snapshot made from steps is compared with the store,
+  and a node reused as told before with the node as it would be told
+  now. A store method that writes a node or a user and is not noted
+  fails the tests that use it.
+
+Against: the wrapper must name the store methods that write a node, a
+user or the settings. Listing what changed at each place that saves was
+the alternative; plugins write through the operation's transaction too,
+and the core cannot list what they wrote.
 
 ## A stuck operation
 

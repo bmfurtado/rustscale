@@ -27,6 +27,7 @@ mod snapshot;
 mod source;
 mod ssh_check;
 mod users;
+mod watch;
 mod web_session;
 mod zones;
 
@@ -41,7 +42,6 @@ use rustscale_plugin_api::{
     PluginResult, PolicyEngine, RequestId, Store, Transaction,
 };
 use rustscale_types::NodeId;
-use tokio::sync::watch;
 
 pub use c2n::{
     ANSWER_PATH as C2N_ANSWER_PATH, ClientUpdate, MAX_ANSWER_BYTES as MAX_C2N_ANSWER_BYTES,
@@ -322,7 +322,12 @@ struct Inner {
     /// The users and nodes as of the latest generation read. Held while
     /// it is being replaced, so streams woken together read it once.
     snapshot: tokio::sync::Mutex<Option<Arc<Snapshot>>>,
-    changes: watch::Sender<u64>,
+    /// What changed in the store since that snapshot.
+    steps: Arc<watch::Steps>,
+    /// How often every node and user was read for a snapshot.
+    #[cfg(test)]
+    snapshots_read: AtomicU64,
+    changes: tokio::sync::watch::Sender<u64>,
     /// How many operations have started; numbers their contexts.
     requests: AtomicU64,
     /// The nodes with a map stream open, and those that had one since the
@@ -364,8 +369,10 @@ impl Tailnet {
         Self::with_config(plugins, CoreConfig::default())
     }
 
-    pub fn with_config(plugins: Plugins, config: CoreConfig) -> Self {
-        let (changes, _) = watch::channel(0);
+    pub fn with_config(mut plugins: Plugins, config: CoreConfig) -> Self {
+        let steps = Arc::new(watch::Steps::default());
+        plugins.store = watch::watched(plugins.store, Arc::clone(&steps));
+        let (changes, _) = tokio::sync::watch::channel(0);
         let extra_records = std::sync::RwLock::new(config.extra_records.clone());
         Self {
             plugins,
@@ -373,6 +380,9 @@ impl Tailnet {
                 config,
                 engine_policy: std::sync::Mutex::new(None),
                 snapshot: tokio::sync::Mutex::new(None),
+                steps,
+                #[cfg(test)]
+                snapshots_read: AtomicU64::new(0),
                 changes,
                 requests: AtomicU64::new(0),
                 connections: Mutex::new(HashMap::new()),
@@ -408,7 +418,10 @@ impl Tailnet {
     /// The plugins, the store among them, for a test to look at what is
     /// stored or to put there what no operation would. Nothing else
     /// reads the store past the core: a change made here moves no
-    /// generation and is told to no client.
+    /// generation and is told to no client. The store is the one given
+    /// to [`Self::with_config`] with its changes watched (see
+    /// [`watch`]): a test that writes to a running tailnet's store
+    /// writes to this one, not to a handle it kept from before.
     #[cfg(any(test, feature = "testing"))]
     pub fn plugins(&self) -> &Plugins {
         &self.plugins
@@ -484,7 +497,7 @@ impl Tailnet {
     /// Wakes for map streams. The value counts wakes; it is not the
     /// generation the store keeps, because a node going online or
     /// offline wakes streams too and is not stored.
-    pub fn subscribe(&self) -> watch::Receiver<u64> {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.inner.changes.subscribe()
     }
 }
