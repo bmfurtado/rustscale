@@ -5,6 +5,8 @@
 //! One gate serialises transactions with each other and with every other
 //! call, so the copy cannot go stale.
 
+mod plugin;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -19,6 +21,8 @@ use rustscale_types::{
     OAuthClientId, PersonalToken, ProviderIdentity, Role, TailnetSettings, User, UserId,
     UserProfile,
 };
+
+pub use plugin::MemoryPlugin;
 
 #[derive(Debug, Default, Clone)]
 struct State {

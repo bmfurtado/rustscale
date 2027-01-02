@@ -140,8 +140,8 @@ Things to know:
   what is in one kind of database to another.
 - rustscale's own plugins are loaded as yours are, before yours. Their
   settings are older than `[plugins.NAME]` and stay where they were, such
-  as `derp.urls`: `Plugin::reads` names the keys of the file such a
-  plugin gets. It is for them alone: the server does not start with a
+  as `derp.urls` and the `path` of `[store]`: `Plugin::reads` names the
+  keys of the file such a plugin gets. It is for them alone: the server does not start with a
   plugin of yours that names keys.
 - Until version 1.0 any version of rustscale may change these traits. You
   notice when your plugin no longer compiles.

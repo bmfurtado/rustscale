@@ -3061,7 +3061,10 @@ version = "0.0.1"
 dependencies = [
  "rustscale-plugin-api",
  "rustscale-types",
+ "serde",
+ "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

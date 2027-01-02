@@ -1309,31 +1309,30 @@ fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duratio
 }
 
 /// Where users, nodes and keys are kept.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
-pub enum StoreConfig {
+///
+/// The server reads which kind of database it is. The settings of that
+/// kind, such as the `path` of a SQLite file, are read by its plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct StoreConfig {
+    pub backend: StoreBackend,
+    /// The keys of the section that are not the server's.
+    #[serde(flatten)]
+    others: OtherKeys,
+}
+
+/// A kind of database.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreBackend {
     /// A SQLite database file, created on first start.
-    Sqlite {
-        #[serde(default = "default_sqlite_path")]
-        path: PathBuf,
-    },
+    #[default]
+    Sqlite,
     /// State is lost on restart. For tests and throwaway setups.
-    Memory {},
+    Memory,
     /// The database of the plugin that adds one, with the settings in
     /// that plugin's own section.
-    Plugin {},
-}
-
-impl Default for StoreConfig {
-    fn default() -> Self {
-        Self::Sqlite {
-            path: default_sqlite_path(),
-        }
-    }
-}
-
-fn default_sqlite_path() -> PathBuf {
-    PathBuf::from("/var/lib/rustscale/db.sqlite")
+    Plugin,
 }
 
 fn default_listen_addr() -> SocketAddr {
@@ -1486,8 +1485,9 @@ impl Config {
     /// with the keys of it that the file has and the server did not
     /// read, and the keys the server reads there itself, which are the
     /// fields of its type.
-    fn sections_for_plugins(&self) -> [(&'static str, &OtherKeys, &'static [&'static str]); 2] {
+    fn sections_for_plugins(&self) -> [(&'static str, &OtherKeys, &'static [&'static str]); 3] {
         [
+            ("store", &self.store.others, &["backend"]),
             ("derp", &self.derp.others, &["regions", "server"]),
             (
                 "dns.certificates",
@@ -1516,9 +1516,10 @@ impl Config {
             "derp.regions" => serde_json::to_value(&self.derp.regions),
             "derp.server.enabled" => Ok(self.derp.server.enabled.into()),
             "dns.certificates.enabled" => Ok(self.dns.certificates.enabled.into()),
+            "store.backend" => serde_json::to_value(self.store.backend),
             _ => return None,
         };
-        Some(value.expect("relays are written as JSON"))
+        Some(value.expect("these are written as JSON"))
     }
 
     /// The keys of the file that the server does not read itself, though
@@ -1559,6 +1560,12 @@ mod tests {
         Ok(rustscale_derp_url::DerpUrl::fetched(&settings)?)
     }
 
+    /// The database the plugins make of the file, as it shows itself.
+    fn database_of(config: &Config) -> String {
+        let extensions = crate::plugins::Extensions::build(config, &[]).unwrap();
+        format!("{:?}", extensions.store.expect("a database"))
+    }
+
     #[cfg(feature = "derp-url")]
     fn fetched_urls(config: &Config) -> Vec<String> {
         fetched(config).unwrap().urls
@@ -1573,8 +1580,8 @@ mod tests {
     fn minimal_config_uses_defaults() {
         let cfg = Config::from_toml(r#"server_url = "https://ts.example.com""#).unwrap();
         assert_eq!(cfg.listen_addr, default_listen_addr());
-        let default_db = Path::new("/var/lib/rustscale/db.sqlite").to_owned();
-        assert_eq!(cfg.store, StoreConfig::Sqlite { path: default_db });
+        assert_eq!(cfg.store.backend, StoreBackend::Sqlite);
+        assert!(database_of(&cfg).contains("\"/var/lib/rustscale/db.sqlite\""));
         assert_eq!(cfg.admin_socket, Path::new(DEFAULT_ADMIN_SOCKET));
         assert_eq!(cfg.metrics_listen_addr, None);
         assert_eq!(cfg.prefixes.v4.to_string(), "100.64.0.0/10");
@@ -1949,7 +1956,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.listen_addr.port(), 9000);
-        assert_eq!(cfg.store, StoreConfig::Memory {});
+        assert_eq!(cfg.store.backend, StoreBackend::Memory);
         #[cfg(feature = "derp-url")]
         {
             let fetched = fetched(&cfg).unwrap();
@@ -2806,30 +2813,33 @@ mod tests {
     #[test]
     fn store_backends_parse() {
         let with_store = |store: &str| {
-            Config::from_toml(&format!("server_url = \"http://x\"\n[store]\n{store}"))
-                .map(|c| c.store)
+            Config::from_toml(&format!(
+                "server_url = \"http://x\"\n[store]\n{store}\n[derp]\nurls = []\n"
+            ))
         };
-        assert_eq!(
-            with_store("backend = \"sqlite\"\npath = \"/data/rs.db\"").unwrap(),
-            StoreConfig::Sqlite {
-                path: "/data/rs.db".into()
-            }
-        );
-        assert_eq!(
-            with_store("backend = \"sqlite\"").unwrap(),
-            StoreConfig::default()
-        );
-        assert_eq!(
-            with_store("backend = \"memory\"").unwrap(),
-            StoreConfig::Memory {}
-        );
-        assert_eq!(
-            with_store("backend = \"plugin\"").unwrap(),
-            StoreConfig::Plugin {}
-        );
-        // A path only makes sense for a backend that has a file.
-        assert!(with_store("backend = \"memory\"\npath = \"/data/rs.db\"").is_err());
+        let sqlite = with_store("backend = \"sqlite\"\npath = \"/data/rs.db\"").unwrap();
+        assert_eq!(sqlite.store.backend, StoreBackend::Sqlite);
+        assert!(database_of(&sqlite).contains("\"/data/rs.db\""));
+        let sqlite = with_store("backend = \"sqlite\"").unwrap();
+        assert!(database_of(&sqlite).contains("\"/var/lib/rustscale/db.sqlite\""));
+        let memory = with_store("backend = \"memory\"").unwrap();
+        assert_eq!(memory.store.backend, StoreBackend::Memory);
+        assert_eq!(database_of(&memory), "Memory");
+        let plugin = with_store("backend = \"plugin\"").unwrap();
+        assert_eq!(plugin.store.backend, StoreBackend::Plugin);
         assert!(with_store("backend = \"postgres\"").is_err());
+
+        // A path only makes sense for a backend that has a file, and a
+        // key that no kind of database reads is a mistake.
+        let refused = |store: &str| {
+            let config = with_store(store).unwrap();
+            let error = crate::plugins::Extensions::build(&config, &[]).unwrap_err();
+            format!("{error:#}")
+        };
+        let error = refused("backend = \"memory\"\npath = \"/data/rs.db\"");
+        assert!(error.contains("store.path is the file of"), "{error}");
+        let error = refused("pth = \"/data/rs.db\"");
+        assert!(error.contains("store.pth, which nothing"), "{error}");
     }
 
     #[test]

@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use crate::config::{Config, Log, LogFormat};
 use crate::connections::{self, Public};
-use crate::offline::DatabaseInUse;
 use crate::tcp::keep_alive;
 use crate::{AppState, VersionInfo, admin};
 use anyhow::Context;
@@ -253,12 +252,14 @@ async fn serve(config: Config, plugins: &[Arc<dyn Plugin>]) -> anyhow::Result<()
     let admin_listener = admin::bind(&config.admin_socket, config.admin_socket_permission).await?;
     let _admin_socket = admin::SocketFile::new(&config.admin_socket)?;
 
-    let _database = DatabaseInUse::by_server(&config)?;
-
-    let key_path = &config.noise_private_key_path;
-    let control_key = ControlKey::load_or_create(key_path)
-        .with_context(|| format!("loading Noise key {}", key_path.display()))?;
-    let state = AppState::build(&config, Arc::new(control_key), plugins).await?;
+    // The database is taken before the key is made: see `build_with_key`.
+    let control_key = || {
+        let key_path = &config.noise_private_key_path;
+        let key = ControlKey::load_or_create(key_path)
+            .with_context(|| format!("loading Noise key {}", key_path.display()))?;
+        Ok(Arc::new(key))
+    };
+    let state = AppState::build_with_key(&config, plugins, control_key).await?;
     #[cfg(feature = "derp-server")]
     let state = {
         let relay = crate::derp::start(&config, &state.tailnet, &state.background).await?;

@@ -19,6 +19,7 @@
 //! The database runs in WAL mode with `synchronous = FULL`: a change that
 //! was acknowledged, such as a spent single-use key, survives power loss.
 
+mod plugin;
 mod rows;
 mod schema;
 
@@ -38,6 +39,7 @@ use rustscale_types::{
     UserProfile,
 };
 
+pub use plugin::SqlitePlugin;
 use rows::{from_json, from_nanos, to_json, to_nanos};
 
 const PLUGIN: &str = "sqlite";
@@ -94,11 +96,16 @@ pub trait Access: Send + Sync + std::fmt::Debug {
 /// The store itself: a call holds the gate for its duration, and so waits
 /// for an open transaction to end.
 #[derive(Debug, Default)]
-pub struct Shared(Arc<Gate>);
+pub struct Shared {
+    gate: Arc<Gate>,
+    /// What keeps other processes off the database while this store
+    /// is there, for one that a server or a command opened.
+    in_use: Option<plugin::InUse>,
+}
 
 impl Access for Shared {
     fn gate(&self) -> Option<&Gate> {
-        Some(&self.0)
+        Some(&self.gate)
     }
 }
 
@@ -145,6 +152,12 @@ impl SqliteStore {
     pub fn open(path: &Path) -> PluginResult<Self> {
         create_private(path)?;
         Self::init(Connection::open(path).map_err(backend)?)
+    }
+
+    /// Keep `in_use` for as long as this store is there.
+    fn holding(mut self, in_use: plugin::InUse) -> Self {
+        self.access.in_use = Some(in_use);
+        self
     }
 
     /// A database that lives in memory, for tests.
@@ -1167,7 +1180,7 @@ impl<A: Access> StoreOps for Sqlite<A> {
 #[async_trait]
 impl Store for SqliteStore {
     async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
-        let gate = Arc::clone(&self.access.0).lock_owned().await;
+        let gate = Arc::clone(&self.access.gate).lock_owned().await;
         let tx = Sqlite {
             jobs: self.jobs.clone(),
             access: Open {
