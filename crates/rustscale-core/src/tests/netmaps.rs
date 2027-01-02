@@ -1,6 +1,7 @@
 //! What a network map holds, and when a new one is due.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn netmap_lists_peers_with_online_state_and_allows_all_without_policy() {
@@ -131,4 +132,101 @@ async fn a_snapshot_is_of_one_generation() {
         seen.len() > 1,
         "the snapshots were read while nodes registered"
     );
+}
+
+/// A store in which a user is added, and the generation moved, each
+/// time its generation is asked, as long as `moves` is left. What a
+/// transaction is asked moves nothing.
+#[derive(Debug)]
+struct Overtaken {
+    inner: Arc<dyn Store>,
+    moves: AtomicUsize,
+    begun: AtomicUsize,
+}
+
+macro_rules! overtaken {
+    ($( $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
+        #[async_trait]
+        impl StoreOps for Overtaken {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+
+            $(
+                async fn $name(&self, $( $arg: $ty ),*) -> PluginResult<$ret> {
+                    if stringify!($name) == "generation" {
+                        let left = self.moves.load(Ordering::SeqCst);
+                        if left > 0 {
+                            self.moves.store(left - 1, Ordering::SeqCst);
+                            self.inner.create_user(&format!("user{left}")).await?;
+                            self.inner.bump_generation().await?;
+                        }
+                    }
+                    self.inner.$name($( $arg ),*).await
+                }
+            )*
+        }
+    };
+}
+
+rustscale_plugin_api::store_ops!(overtaken);
+
+#[async_trait]
+impl Store for Overtaken {
+    async fn begin(&self) -> PluginResult<Box<dyn Transaction>> {
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        self.inner.begin().await
+    }
+}
+
+/// A tailnet that changes each time it has been read is read in a
+/// transaction in the end, which holds it still: the snapshot is of the
+/// generation it says, and the store is free again afterwards.
+#[tokio::test]
+async fn a_tailnet_that_keeps_changing_is_read_in_a_transaction() {
+    use crate::snapshot::UNHELD_READS;
+
+    // The generation is asked once before the first read and once after
+    // each: one change fewer than that and the last read stands. A
+    // change more is left undone, because the transaction is asked for
+    // the generation and not the store, which would wait for it.
+    for (moves, transactions, left) in [
+        (UNHELD_READS, 0, 0),
+        (UNHELD_READS + 1, 1, 0),
+        (UNHELD_READS + 2, 1, 1),
+    ] {
+        for inner in both_stores() {
+            let store = Arc::new(Overtaken {
+                inner,
+                moves: AtomicUsize::new(0),
+                begun: AtomicUsize::new(0),
+            });
+            let net = Setup::on(store.clone()).build();
+            let base = store.generation().await.unwrap();
+            let begun = store.begun.load(Ordering::SeqCst);
+            store.moves.store(moves, Ordering::SeqCst);
+
+            let snapshot = tokio::time::timeout(Duration::from_secs(5), net.snapshot())
+                .await
+                .expect("the store is asked nothing while the transaction is open")
+                .unwrap();
+            assert_eq!(store.moves.swap(0, Ordering::SeqCst), left);
+            let moves = moves - left;
+            assert_eq!(
+                store.begun.load(Ordering::SeqCst) - begun,
+                transactions,
+                "{moves} changes"
+            );
+            // Each change added one user and moved the generation by one.
+            assert_eq!(snapshot.generation, base + moves as u64);
+            assert_eq!(snapshot.login_names.len(), moves);
+            assert_eq!(store.generation().await.unwrap(), snapshot.generation);
+
+            // The transaction was let go of: a write does not wait.
+            tokio::time::timeout(Duration::from_secs(5), store.create_user("later"))
+                .await
+                .expect("the store is free")
+                .unwrap();
+        }
+    }
 }

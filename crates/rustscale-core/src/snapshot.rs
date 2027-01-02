@@ -50,7 +50,7 @@ pub(crate) struct PolicyAnswer {
 
 /// How often the tailnet is read beside the operations that change it
 /// before one is made to wait for the read.
-const UNHELD_READS: usize = 3;
+pub(crate) const UNHELD_READS: usize = 3;
 
 /// Every node and user and the settings, as `store` holds them.
 async fn read_all(store: &dyn StoreOps) -> PluginResult<(Vec<Node>, Vec<User>, TailnetSettings)> {
